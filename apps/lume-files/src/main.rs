@@ -494,6 +494,50 @@ fn spawn_new_window_with_token(
         .map_err(|err| format!("Failed to open new window: {err}"))
 }
 
+/// What a zoom keeps in place.
+#[derive(Clone, Copy, Debug)]
+struct ZoomHold {
+    hold: view::Hold,
+    /// The item at its position, and the listing it is of.
+    item: usize,
+    scope: (u64, u64),
+    view: View,
+    pointer: Option<Point>,
+    cursor: Option<usize>,
+    /// The offset it was last held with.
+    y: f32,
+    /// The zoom goes on.
+    live: bool,
+}
+
+/// Settings read while a write of ours was on its way are read again.
+const SETTINGS_RETRY: Duration = Duration::from_millis(150);
+
+/// The zoom step (1, -1 or none) the wheel's turn makes: one per notch, or
+/// per 40 px of a touchpad, high-resolution wheels adding theirs up; one at a
+/// time, however far it turned.
+fn wheel_step(acc: &mut f32, delta: iced::mouse::ScrollDelta) -> i8 {
+    const NOTCH_PX: f32 = 40.0;
+    let turned = match delta {
+        iced::mouse::ScrollDelta::Lines { y, .. } => y,
+        iced::mouse::ScrollDelta::Pixels { y, .. } => y / NOTCH_PX,
+    };
+    if !turned.is_finite() || turned == 0.0 {
+        return 0;
+    }
+    // Turned back: what it had gathered the other way is gone.
+    if *acc * turned < 0.0 {
+        *acc = 0.0;
+    }
+    *acc += turned;
+    if acc.abs() < 0.999 {
+        return 0;
+    }
+    let step = if *acc > 0.0 { 1 } else { -1 };
+    *acc = 0.0;
+    step
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -600,7 +644,9 @@ pub enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    ZoomWheel(iced::mouse::ScrollDelta),
+    /// Ctrl and the wheel: with the pointer's place in the pane and the live
+    /// scroll offset, if there are items.
+    ZoomWheel(iced::mouse::ScrollDelta, Option<(Point, f32)>),
     Thumbnail(thumbs::Ready),
     SearchOpen,
     SearchToggle,
@@ -994,6 +1040,12 @@ pub struct App {
     wheel_zoom_acc: f32,
     /// The layout a zoom grows from, and when it started.
     zoom_from: Option<(Layout, Instant)>,
+    /// What the zoom keeps in place, and the offset that does it.
+    zoom_hold: Option<ZoomHold>,
+    zoom_pin: lume_ui::shell::fast_wheel::Pin,
+    /// When the last message came: the sizes a zoom draws and the scroll that
+    /// goes with them are of the same instant.
+    clock: Instant,
     /// The Visible Columns dialog.
     columns_dialog: Option<columns_dialog::ColumnsDialog>,
     /// Its opening, and the closed one fading out.
@@ -1065,6 +1117,7 @@ impl App {
             || self.plate.running(now)
             || self.tab_motion.running(now)
             || self.zoom_from.is_some()
+            || icons::behind()
             || self.tabs.iter().any(Tab::animating)
     }
 
@@ -1477,6 +1530,13 @@ impl App {
                 dnd::set_modifiers(mods.control(), mods.shift());
             }
             Message::Scrolled(id, y, h) => {
+                if let Some(h) = &mut self.zoom_hold
+                    && h.scope.0 == id
+                    && (h.y - y).abs() > 0.5
+                {
+                    // Scrolled by hand meanwhile.
+                    h.live = false;
+                }
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     tab.scroll_y = y;
                     tab.viewport_h = h;
@@ -1728,38 +1788,26 @@ impl App {
             Message::ZoomIn => {
                 let view = self.tab().view;
                 let cur = self.prefs.zoom(view);
-                return self.apply_zoom(view, cur.saturating_add(1));
+                return self.apply_zoom(view, cur.saturating_add(1), None);
             }
             Message::ZoomOut => {
                 let view = self.tab().view;
                 let cur = self.prefs.zoom(view);
-                return self.apply_zoom(view, cur.saturating_sub(1));
+                return self.apply_zoom(view, cur.saturating_sub(1), None);
             }
             Message::ZoomReset => {
                 let view = self.tab().view;
-                return self.apply_zoom(view, Layout::standard_zoom(view));
+                return self.apply_zoom(view, Layout::standard_zoom(view), None);
             }
-            Message::ZoomWheel(delta) => {
-                const PIXEL_THRESHOLD: f32 = 40.0;
-                match delta {
-                    iced::mouse::ScrollDelta::Lines { y, .. } => {
-                        self.wheel_zoom_acc = 0.0;
-                        if y > 0.0 {
-                            return self.update(Message::ZoomIn);
-                        } else if y < 0.0 {
-                            return self.update(Message::ZoomOut);
-                        }
+            Message::ZoomWheel(delta, at) => {
+                let step = wheel_step(&mut self.wheel_zoom_acc, delta);
+                if step != 0 {
+                    if let Some((_, scroll_y)) = at {
+                        self.tab_mut().scroll_y = scroll_y;
                     }
-                    iced::mouse::ScrollDelta::Pixels { y, .. } => {
-                        self.wheel_zoom_acc += y;
-                        if self.wheel_zoom_acc >= PIXEL_THRESHOLD {
-                            self.wheel_zoom_acc = 0.0;
-                            return self.update(Message::ZoomIn);
-                        } else if self.wheel_zoom_acc <= -PIXEL_THRESHOLD {
-                            self.wheel_zoom_acc = 0.0;
-                            return self.update(Message::ZoomOut);
-                        }
-                    }
+                    let view = self.tab().view;
+                    let next = self.prefs.zoom(view).saturating_add_signed(step);
+                    return self.apply_zoom(view, next, at.map(|(at, _)| at));
                 }
             }
             Message::Thumbnail(ready) => {
@@ -2610,6 +2658,7 @@ impl App {
                 let new_y = (tab.scroll_y + delta).clamp(0.0, max_y);
                 let moved = (new_y - tab.scroll_y).abs() >= 0.25;
                 tab.scroll_y = new_y;
+                self.zoom_hold = None;
                 self.apply_marquee_rect(rect);
                 if moved {
                     return view::scroll_task(self.tab(), new_y);
@@ -3538,7 +3587,7 @@ impl App {
         let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
         match &self.zoom_from {
             Some((from, start)) => {
-                let p = anim::Tween::at(*start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).value(Instant::now());
+                let p = anim::Tween::at(*start, 0.0, 1.0, anim::BASE, anim::ease::out_cubic).value(self.clock);
                 target.zooming_from(from, p)
             }
             None => target,
@@ -3729,11 +3778,25 @@ impl App {
         // Hidden files go through their own path (search restarts, etc.).
         self.prefs.show_hidden = before.show_hidden;
         let mut tasks = Vec::new();
+        if s.writes.is_none() || s.writes != gsettings::writes_settled() {
+            // Read while a write of ours was on its way: it may be of before
+            // the zoom on screen. Once more when it has landed.
+            (self.prefs.zoom_list, self.prefs.zoom_grid) = (before.zoom_list, before.zoom_grid);
+            tasks.push(cosmic::task::future(async {
+                tokio::time::sleep(SETTINGS_RETRY).await;
+                Message::SettingsChanged
+            }));
+        } else {
+            // A level set in Nautilus: the size kept here is past.
+            for (view, px) in [(View::List, s.list_px), (View::Grid, s.grid_px)] {
+                let step = self.prefs.zoom(view);
+                if px.is_some_and(|px| layout::step_of_px(view, px) != step) {
+                    gsettings::keep_zoom(view, step);
+                }
+            }
+        }
         if (self.prefs.zoom_list, self.prefs.zoom_grid) != (before.zoom_list, before.zoom_grid) {
-            self.zoom_from = Some((old_layout, Instant::now()));
-            let eff = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
-            self.sizes = icon_sizes(&eff, self.scale);
-            tasks.push(self.request_thumbs());
+            tasks.push(self.start_zoom(old_layout, None));
         }
         if self.prefs.tree != before.tree {
             let tree = self.prefs.tree;
@@ -3841,31 +3904,92 @@ impl App {
         Task::none()
     }
 
-    fn apply_zoom(&mut self, view: View, level: u8) -> Task<Message> {
+    /// Zooms `view` to `step`; `pointer`: where in the pane the wheel turned.
+    fn apply_zoom(&mut self, view: View, step: u8, pointer: Option<Point>) -> Task<Message> {
         let prev = self.prefs.zoom(view);
-        let next = level.min(Layout::max_zoom(view));
+        let next = step.min(Layout::max_zoom(view));
         if next == prev {
             return Task::none();
         }
         let from = self.effective_layout();
         self.prefs.set_zoom(view, next);
-        match view {
-            View::List => gsettings::set_list_zoom(next),
-            View::Grid => gsettings::set_grid_zoom(next),
+        // Nautilus hears of it when its nearest level changes.
+        if layout::nautilus_level(view, next) == layout::nautilus_level(view, prev) {
+            gsettings::keep_zoom(view, next);
+        } else {
+            gsettings::set_zoom(view, next);
         }
-        // Rows and icons grow (or shrink) to the new size.
-        self.zoom_from = Some((from, Instant::now()));
-        let eff = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
-        self.sizes = icon_sizes(&eff, self.scale);
+        self.start_zoom(from, pointer)
+    }
+
+    /// Rows and icons grow (or shrink) from `from` to the zoom in force. The
+    /// item at `pointer` stays in place; without one, the selected one if it
+    /// is on screen, else the first row.
+    fn start_zoom(&mut self, from: Layout, pointer: Option<Point>) -> Task<Message> {
+        let inset = self.header_h();
         let content_w = self.content_w();
-        let fallback_vh = (self.window_h - lume_ui::tokens::HEADER_H).max(300.0);
-        let tab = self.tab_mut();
-        let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { fallback_vh };
-        let max_y = (view::rows(tab, &eff, content_w).height() - vh).max(0.0);
-        if tab.scroll_y > max_y {
-            tab.scroll_y = max_y;
-        }
+        let last = self.zoom_hold.take();
+        let tab = self.tab();
+        // The next notch holds the same item, whatever slid under the
+        // pointer meanwhile (the grid's columns change, the ends of the
+        // listing stop it): zooming in and out ends where it began.
+        let held = last.filter(|h| {
+            h.scope == (tab.id, tab.scan_gen)
+                && h.view == tab.view
+                && tab.visible.get(h.hold.pos) == Some(&h.item)
+                && (h.y - tab.scroll_y).abs() < 0.5
+                && match (h.pointer, pointer) {
+                    (Some(a), Some(b)) => a.distance(b) < 4.0,
+                    (None, None) => h.cursor == tab.cursor,
+                    _ => false,
+                }
+        });
+        let hold = held.or_else(|| {
+            let hold = match pointer {
+                Some(at) => view::hold_at(tab, &from, content_w, inset, at),
+                None => tab
+                    .cursor
+                    .filter(|pos| tab.selected.contains(pos))
+                    .or_else(|| tab.selected.iter().copied().min())
+                    .and_then(|pos| view::hold_item(tab, &from, content_w, inset, pos))
+                    .or_else(|| view::hold_top(tab, &from, content_w, inset)),
+            }?;
+            let item = *tab.visible.get(hold.pos)?;
+            Some(ZoomHold {
+                hold,
+                item,
+                scope: (tab.id, tab.scan_gen),
+                view: tab.view,
+                pointer,
+                cursor: tab.cursor,
+                y: tab.scroll_y,
+                live: true,
+            })
+        });
+        self.zoom_hold = hold.map(|h| ZoomHold { live: true, ..h });
+        self.zoom_from = Some((from, self.clock));
+        self.zoom_pin.run = self.zoom_pin.run.wrapping_add(1);
+        let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
+        self.sizes = icon_sizes(&target, self.scale);
+        self.hold_zoom();
         self.request_thumbs()
+    }
+
+    /// The scroll that keeps the held item in place at this frame's sizes;
+    /// after the zoom's last one, nothing holds any more.
+    fn hold_zoom(&mut self) {
+        let Some(h) = self.zoom_hold.filter(|h| h.live) else { return };
+        let tab = self.tab();
+        if h.scope != (tab.id, tab.scan_gen) || h.view != tab.view || tab.visible.get(h.hold.pos) != Some(&h.item) {
+            self.zoom_hold = None;
+            return;
+        }
+        let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { (self.window_h - lume_ui::tokens::HEADER_H).max(300.0) };
+        let y = view::held_scroll(tab, &self.effective_layout(), self.content_w(), self.header_h(), vh, &h.hold);
+        self.tab_mut().scroll_y = y;
+        self.zoom_pin.step = self.zoom_pin.step.wrapping_add(1);
+        self.zoom_pin.y = y;
+        self.zoom_hold = Some(ZoomHold { y, live: self.zoom_from.is_some(), ..h });
     }
 
     /// Quick Look of `item`, its preview on its way.
@@ -4022,7 +4146,8 @@ impl App {
         match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
             Some(y) => {
                 tab.scroll_y = y;
-                view::scroll_task(tab, y)
+                self.zoom_hold = None;
+                view::scroll_task(self.tab(), y)
             }
             None => Task::none(),
         }
@@ -4681,6 +4806,9 @@ impl Application for App {
             prefs,
             wheel_zoom_acc: 0.0,
             zoom_from: None,
+            zoom_hold: None,
+            zoom_pin: Default::default(),
+            clock: Instant::now(),
             columns_dialog: None,
             columns_pop: None,
             columns_leaving: None,
@@ -4796,10 +4924,12 @@ impl Application for App {
         self.core.window.is_maximized = true;
         // Whatever has run out of time goes on any message, not only on the
         // next frame: closing rows never outlive their tween.
-        self.prune(Instant::now());
+        self.clock = Instant::now();
+        self.prune(self.clock);
         let menu_before = self.menu;
         let bookmark_menu_before = self.bookmark_menu.clone();
         let task = self.handle(message);
+        self.hold_zoom();
         let task = Task::batch([task, self.quick_look_follow()]);
         if self.tab().group == groups::GroupBy::Application {
             self.learn_default_apps();
@@ -4890,6 +5020,7 @@ impl Application for App {
             );
         }
         let eff = self.effective_layout();
+        icons::begin_view(self.zoom_from.is_some());
         // A tab switch brings the new folder in from the side it was
         // reached by (only the drawing moves).
         let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
@@ -4907,6 +5038,7 @@ impl Application for App {
                 popup_open,
                 allow_multi,
                 if self.chooser.is_none() { self.core.main_window_id() } else { None },
+                self.zoom_pin,
             ),
             self.tab_motion.content(now),
             view::content_bg,
@@ -5430,6 +5562,74 @@ mod args_tests {
         };
         let (app, _init_task) = <App as cosmic::Application>::init(Core::default(), flags);
         app
+    }
+
+    #[test]
+    fn the_wheel_zooms_a_step_per_notch_and_gathers_the_rest() {
+        use iced::mouse::ScrollDelta::{Lines, Pixels};
+        let mut acc = 0.0;
+        let mut turn = |d| wheel_step(&mut acc, d);
+        let lines = |y| Lines { x: 0.0, y };
+        let px = |y| Pixels { x: 0.0, y };
+        assert_eq!((turn(lines(1.0)), turn(lines(-1.0)), turn(lines(1.0))), (1, -1, 1));
+        // A high-resolution wheel: eighths of a notch.
+        let eighths: Vec<i8> = (0..16).map(|_| turn(lines(0.125))).collect();
+        assert_eq!(eighths.iter().filter(|s| **s == 1).count(), 2);
+        assert_eq!((eighths[7], eighths[15]), (1, 1));
+        // A touchpad: 40 px a step, one step at a time.
+        assert_eq!((turn(px(15.0)), turn(px(15.0)), turn(px(15.0)), turn(px(300.0)), turn(px(5.0))), (0, 0, 1, 1, 0));
+        // Turned back, it starts over.
+        assert_eq!((turn(px(34.0)), turn(px(-20.0)), turn(px(-20.0))), (0, 0, -1));
+        assert_eq!((turn(lines(0.0)), turn(px(f32::NAN))), (0, 0));
+    }
+
+    #[test]
+    fn a_zoom_and_back_ends_where_it_began() {
+        let mut app = make_test_app();
+        app.window_h = 700.0;
+        let items: Vec<_> = (0..300)
+            .map(|i| tab::tests::fake_item(&format!("/tmp/f{i:03}"), &format!("f{i:03}"), false, 1, "text/plain"))
+            .collect();
+        let n = items.len();
+        let (tab, scan_gen) = (app.tab().id, app.tab().scan_gen);
+        app.tab_mut().scanned(
+            tab::Scan {
+                tab,
+                scan_gen,
+                items,
+                modified: vec![String::new(); n],
+                modified_full: vec![String::new(); n],
+                free: None,
+            },
+            viewprefs::Columns::default(),
+        );
+        app.tab_mut().viewport_h = 600.0;
+        for view in [View::List, View::Grid] {
+            app.tab_mut().view = view;
+            app.tab_mut().scroll_y = 900.0;
+            let at = Some(Point::new(200.0, 400.0));
+            // Not by `apply_zoom`: a test writes no settings.
+            let mut zoom = |step: u8, at: Option<Point>| {
+                app.clock = Instant::now();
+                let from = app.effective_layout();
+                app.prefs.set_zoom(view, step);
+                let _ = app.start_zoom(from, at);
+                let run = app.zoom_pin.run;
+                // The last frame.
+                app.clock += Duration::from_secs(1);
+                app.prune(app.clock);
+                app.hold_zoom();
+                assert_eq!((app.zoom_pin.run, app.zoom_pin.y), (run, app.tab().scroll_y));
+                assert!(app.zoom_hold.is_none_or(|h| !h.live));
+                app.tab().scroll_y
+            };
+            let mut seen = Vec::new();
+            for step in [5, 6, 7, 8, 7, 6, 5, 4, 0, 4] {
+                seen.push(zoom(step, at));
+            }
+            assert!(seen[0] > 900.0 && seen[3] > seen[2], "{view:?} {seen:?}");
+            assert!((seen[7] - 900.0).abs() < 0.6 && (seen[9] - 900.0).abs() < 0.6, "{view:?} {seen:?}");
+        }
     }
 
     /// Keys let go in another window are never told here (R-F43 #1): a
