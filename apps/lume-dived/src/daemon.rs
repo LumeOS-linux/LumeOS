@@ -148,6 +148,8 @@ pub(crate) struct SharedState {
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     /// [`VOICE_READY`]; only a test changes it.
     voice_ready: bool,
+    /// How often the user turned the Dive on or off.
+    clicks: u64,
     pub(crate) mic_gate: Arc<MicGate>,
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) comp: LumeCompBackend,
@@ -279,6 +281,7 @@ impl SharedState {
             realtime_input: None,
             tts_cancel: None,
             voice_ready: VOICE_READY,
+            clicks: 0,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
             comp: session::comp(),
@@ -412,6 +415,28 @@ impl SharedState {
         }
     }
 
+    /// Writes down whether the Dive is on.
+    fn save_control(&self, config: &DiveConfig) -> io::Result<()> {
+        let saved = session::save_switch(config, &self.settings_file);
+        trace::emit("control.set", json!({ "on": config.enabled, "error": saved.as_ref().err().map(ToString::to_string) }));
+        if let Err(err) = &saved {
+            log::warn!("lume-dived: cannot save {}: {err}", self.settings_file.display());
+        }
+        saved
+    }
+
+    /// On or off, as `config` says, and why it is off when the user did not turn it off.
+    fn turn(&mut self, config: DiveConfig, notice: Option<String>) {
+        // The click is enough: it acts or only looks, as the user had it.
+        let mode = self.status.mode;
+        self.allow(mode, config.enabled);
+        self.awake.send_replace(!config.enabled);
+        self.config = config.clone();
+        self.status.off_notice = notice;
+        self.broadcast_status();
+        let _ = self.events_tx.send(DaemonEvent::ConfigUpdated { config });
+    }
+
     /// The Dive is off: what runs ends, and what was read of the screen is forgotten. The warm models
     /// end in `rest`, which has to wait for them.
     fn go_dark(&mut self) {
@@ -467,13 +492,13 @@ impl SharedState {
 
     /// The Dive is about to do something that brings `what` to the front.
     /// What the Dive did last, to put back with [`SharedState::did_not_act`].
-    fn last_act(&self) -> LastAct {
+    pub(crate) fn last_act(&self) -> LastAct {
         LastAct { acted: self.front.acted.clone(), stood: self.front.stood.clone(), front: self.front.last.clone(), sent: self.sent() }
     }
 
     /// Nothing of the input went out, so what the Dive did last is what it was before it: a try while the user holds
     /// the button is no reason for the window that they go to.
-    fn did_not_act(&mut self, before: LastAct) {
+    pub(crate) fn did_not_act(&mut self, before: LastAct) {
         if self.sent() != before.sent {
             // Something else did, as an app that opened meanwhile.
             return;
@@ -977,30 +1002,87 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>, socket: std::path::
     });
 }
 
-/// Hears lume-comp until the subscription breaks off for good.
+/// Hears lume-comp until the subscription breaks off for good, or until the one that speaks turns out to be too old.
+///
+/// Each connection may be to another lume-comp, so it is asked what it can do before anything acts through it. Until
+/// it says so the Dive stays deaf: nothing acts, nothing is turned off, and it is asked again.
 async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
+    // When to ask again, and how long to wait after that. `None`: it answered, or nobody is there.
+    let mut ask: Option<(Instant, Duration)> = None;
+    let mut known = false;
     loop {
         let doubt = shared.lock().await.doubts_the_front();
-        let heard = match doubt {
-            None => rx.hear().await,
-            Some(left) => match tokio::time::timeout(left, rx.hear()).await {
-                Ok(heard) => heard,
-                Err(_) => {
-                    // Nothing new, and the time that a click takes is over.
-                    let mut st = shared.lock().await;
+        let again = ask.map(|(at, _)| at.saturating_duration_since(Instant::now()));
+        let heard = match doubt.into_iter().chain(again).min() {
+            None => Some(rx.hear().await),
+            Some(left) => tokio::time::timeout(left, rx.hear()).await.ok(),
+        };
+        let event = match heard {
+            Some(Some(Heard::Event(event))) => Some(event),
+            Some(Some(Heard::Missed)) => {
+                missed(&mut *shared.lock().await);
+                None
+            }
+            Some(None) => break,
+            None => {
+                // Nothing new, and the time that a click takes may be over.
+                let mut st = shared.lock().await;
+                if st.doubts_the_front().is_some() {
                     let wm = st.wm_state.clone();
                     st.follow_the_front(&wm);
-                    continue;
                 }
-            },
+                None
+            }
         };
+        if event == Some(DiveStreamEvent::Disconnected) {
+            (known, ask) = (false, None);
+        } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
+            let socket = shared.lock().await.comp.socket_path().to_path_buf();
+            match DiveLeaseClient::can_act_at(&socket).await {
+                Ok(true) => (known, ask) = (true, None),
+                Ok(false) => return turn_off_for_update(shared).await,
+                Err(err) => {
+                    trace::emit("session.unasked", json!({ "error": err.to_string() }));
+                    let wait = ask.map_or(ASKS_AGAIN, |(_, wait)| (wait * 2).min(ASKS_AT_LEAST));
+                    ask = Some((Instant::now() + wait, wait));
+                }
+            }
+        }
         let mut st = shared.lock().await;
-        match heard {
-            Some(Heard::Event(event)) => hear(&mut st, event),
-            Some(Heard::Missed) => missed(&mut st),
-            None => break,
+        if let Some(event) = event {
+            hear(&mut st, event);
+        }
+        if ask.is_some() {
+            st.deaf = true;
+        } else if known {
+            st.deaf = false;
         }
     }
+}
+
+/// How soon lume-comp is asked again what it can do when it did not say, and how seldom after a while.
+const ASKS_AGAIN: Duration = Duration::from_millis(250);
+const ASKS_AT_LEAST: Duration = Duration::from_secs(2);
+
+/// Another lume-comp took the place of the one the Dive was turned on with, and it cannot do what the Dive needs. It is
+/// off from here on, in its file as well, and only the click turns it on again.
+async fn turn_off_for_update(shared: &Arc<Mutex<SharedState>>) {
+    {
+        let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return;
+        }
+        if st.turn_open {
+            st.stopped_by.get_or_insert(SIGN_OUT);
+        }
+        let mut config = st.config.clone();
+        config.switch(false);
+        let saved = st.save_control(&config);
+        st.turn(config, Some(if saved.is_ok() { NEEDS_UPDATE.into() } else { format!("{NEEDS_UPDATE} {OFF_NOT_SAVED}") }));
+    }
+    // Whoever called this ends with the Dive.
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move { rest(&shared).await });
 }
 
 fn hear(st: &mut SharedState, event: DiveStreamEvent) {
@@ -1019,7 +1101,8 @@ fn hear(st: &mut SharedState, event: DiveStreamEvent) {
                 st.broadcast_status();
             }
         }
-        DiveStreamEvent::Lease(lease) => st.set_lease_active(lease.active),
+        // One that only looks is the daemon asking what lume-comp can do.
+        DiveStreamEvent::Lease(lease) => st.set_lease_active(lease.active && lease.mode != Some(DiveMode::Guide)),
         DiveStreamEvent::Aborted { lease_id, reason, turn } => {
             on_aborted(st, lease_id, reason, turn);
             trace::emit("lease.aborted", json!({ "reason": format!("{reason:?}"), "lease_id": lease_id, "turn": turn }));
@@ -1073,7 +1156,7 @@ fn names(wm: &WmState) -> HashMap<String, String> {
 }
 
 /// See [`SharedState::last_act`].
-struct LastAct {
+pub(crate) struct LastAct {
     acted: Option<(Instant, Brings)>,
     stood: HashMap<String, String>,
     front: Option<String>,
@@ -1195,7 +1278,11 @@ pub(crate) const DEAF: &str = "Perdi o contato com a tela. Tente de novo em algu
 const OFF_SINCE_UPDATE: &str = "This update turned it off. Click Turn on once and it works as before.";
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
-const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
+const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa uma versão antiga do LumeOS. Atualize o LumeOS, saia da sessão e entre de novo.";
+/// The same for the window of the settings: why the Dive is off, and what turns it on.
+const NEEDS_UPDATE: &str = "The Dive is off: this session still runs an older LumeOS. Update LumeOS, sign out and sign in again. Then just click Turn on.";
+/// Nobody knows what lume-comp can do.
+const NOT_ASKED: &str = "The Dive is still off: it could not ask LumeOS what this session can do. Try again in a few seconds.";
 /// Asked for something while the Dive still reads the windows for the first time.
 const WAKING: &str = "O Dive ainda está começando. Tente de novo em alguns segundos.";
 const WAKES_IN: Duration = Duration::from_secs(4);
@@ -1701,24 +1788,37 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         // The button said what it knew before this. The click that counts is one on what it says now.
         return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });
     }
-    let mut config = st.config.clone();
-    config.switch(on);
-    let saved = session::save_switch(&config, &st.settings_file);
-    trace::emit("control.set", json!({ "on": on, "error": saved.as_ref().err().map(ToString::to_string) }));
-    if let Err(err) = &saved {
-        log::warn!("lume-dived: cannot save {}: {err}", st.settings_file.display());
-        if on {
-            return DaemonReply::err(ON_NOT_SAVED);
+    st.clicks += 1;
+    if on && !st.config.enabled {
+        // The one that runs, and not the one on the disk: that one begins at the next login.
+        let (click, socket) = (st.clicks, st.comp.socket_path().to_path_buf());
+        drop(st);
+        let able = DiveLeaseClient::can_act_at(&socket).await;
+        st = shared.lock().await;
+        if st.clicks != click {
+            // The user clicked again meanwhile, and that one counts.
+            return DaemonReply::ok_status(st.status.clone());
+        }
+        let why = match able {
+            Ok(true) => None,
+            Ok(false) => Some(NEEDS_UPDATE),
+            Err(_) => Some(NOT_ASKED),
+        };
+        if let Some(why) = why {
+            trace::emit("control.refused", json!({ "too_old": why == NEEDS_UPDATE, "error": able.err().map(|err| err.to_string()) }));
+            st.status.off_notice = Some(why.into());
+            st.broadcast_status();
+            return DaemonReply::err(why);
         }
     }
-    // The click is enough: it acts or only looks, as the user had it.
-    let mode = st.status.mode;
-    st.allow(mode, on);
-    st.awake.send_replace(!on);
-    st.config = config.clone();
-    st.status.off_notice = st.config.unreadable.then(|| UNREADABLE.into());
-    st.broadcast_status();
-    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config });
+    let mut config = st.config.clone();
+    config.switch(on);
+    let saved = st.save_control(&config);
+    if on && saved.is_err() {
+        return DaemonReply::err(ON_NOT_SAVED);
+    }
+    let notice = config.unreadable.then(|| UNREADABLE.into());
+    st.turn(config, notice);
     let status = st.status.clone();
     drop(st);
     if on {
@@ -3146,7 +3246,7 @@ async fn start_prompt_turn(
 /// "a step failed": the error itself is in English, and parts of it may come from a page.
 const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (DEAF, "o Dive perdeu o contato com a tela; tente de novo em alguns segundos"),
-    (SIGN_OUT, "a tela ainda usa a versão antiga do LumeOS: saia da sessão e entre de novo"),
+    (SIGN_OUT, "a tela ainda usa uma versão antiga do LumeOS: atualize, saia da sessão e entre de novo"),
     (FRONT_CHANGED, "a janela da frente mudou depois do seu pedido, então nada foi enviado"),
     (FRONT_UNREAD, "não consegui ver qual janela está na frente, então nada foi feito"),
     ("refused: the Dive is off", "o Dive está desligado (ligue no HUD, em Control)"),
@@ -3169,6 +3269,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
+    (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
+    (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
     (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
     (crate::actions::MENU_OPEN, "um menu ficou aberto na tela; o Esc o fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
@@ -4284,7 +4386,9 @@ async fn run_plan(
             });
             log.done_raw.push(line.clone());
         }
-        let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
+        // Part of this one went out: it is not owed any more, and it does not run again.
+        let halfway = usize::from(report.error.as_deref() == Some(crate::actions::POINTER_LEFT) && count < steps.len());
+        let owed: Vec<Option<Once>> = step_keys[count + halfway..].to_vec();
         // Where each click ended up says more than how it was asked for.
         let mut step_keys = step_keys;
         for (i, saw) in report.saw.iter().enumerate() {
@@ -4293,7 +4397,7 @@ async fn run_plan(
                 once.ended_at(aim);
             }
         }
-        let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
+        let mut pressed: Vec<Once> = step_keys.into_iter().take(count + halfway).flatten().collect();
         // The click that gave a step the keyboard, on something that is known and no field. The one of
         // the step that failed too, whatever it was on.
         for (i, saw) in report.saw.iter().enumerate().filter(|(_, saw)| saw.clicked) {
@@ -4307,7 +4411,7 @@ async fn run_plan(
             if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
                 ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
             }
-            let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
+            let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing || halfway > 0;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
             log.cross_off(&ran);
             spend(shared, turn, ran, true).await;
@@ -4315,8 +4419,11 @@ async fn run_plan(
             if !retry {
                 return Err(Halted::End(error));
             }
+            if halfway > 0 {
+                log.done_raw.push(format!("part of this step, which must not run again: {}", log.left[0]));
+            }
             log.owes(owed);
-            return Err(Halted::Retry { error, left: plan.ops[count..].to_vec(), changed });
+            return Err(Halted::Retry { error, left: plan.ops[count + halfway..].to_vec(), changed });
         }
         let on_screen = if astray { Effect::Unseen } else { effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt) };
         if effect != Effect::Unseen {
@@ -6317,6 +6424,8 @@ pub(crate) mod tests {
 
     mod outside;
 
+    mod another_comp;
+
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -6351,10 +6460,15 @@ pub(crate) mod tests {
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
+                    // Only what it can do is asked, and nothing is taken for that.
+                    let mut looks = false;
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         let mut note = req.clone();
-                        if req["op"] == "dive_acquire" && acquire == "ok" {
+                        looks |= req["op"] == "dive_acquire" && req["mode"] == "guide";
+                        if looks {
+                            note["op"] = json!(if req["op"] == "dive_acquire" { "can_act" } else { "can_act_over" });
+                        } else if req["op"] == "dive_acquire" && acquire == "ok" {
                             note["took"] = json!(id);
                         }
                         log.lock().unwrap().push(note);
@@ -6405,6 +6519,7 @@ pub(crate) mod tests {
                                 json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED })
                             }
                             Some("dive_acquire") if acquire == "comp25" => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") if acquire == "comp26" => json!({ "ok": true, "lease_id": id, "features": ["pinned_target", "dive_turn"] }),
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             // as lume-comp 26 does
@@ -6414,6 +6529,18 @@ pub(crate) mod tests {
                             // turned down as well, and part of it may have gone out
                             Some("dive_input") if req["target_window_id"] == "half" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
+                            }
+                            // the pointer is over something else, and nothing went out
+                            Some("dive_input") if req["target_window_id"] == "astray" => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // the same, once it is to scroll
+                            Some("dive_input") if req["target_window_id"] == "slips" && req["ops"].to_string().contains("scroll") => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // and in the middle of a scroll
+                            Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
@@ -6490,7 +6617,7 @@ pub(crate) mod tests {
 
     /// What reached lume-comp but questions: not its state, nor that a turn began.
     fn asked_to_act(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
-        let only_says = |op: &Value| ["snapshot", "dive_turn", "turn_over", "let_go"].iter().any(|quiet| op == quiet);
+        let only_says = |op: &Value| ["snapshot", "dive_turn", "turn_over", "let_go", "can_act", "can_act_over"].iter().any(|quiet| op == quiet);
         seen.lock().unwrap().iter().filter(|r| !only_says(&r["op"])).cloned().collect()
     }
 
@@ -6604,6 +6731,9 @@ pub(crate) mod tests {
         let mut st = SharedState::new(config, broadcast::channel(256).0);
         st.settings_file = file.to_path_buf();
         st.status.off_notice = notice;
+        // one that can do it all, unless the test has its own
+        let name = file.parent().and_then(Path::file_name).unwrap().to_string_lossy().into_owned();
+        st.comp = LumeCompBackend::with_socket(&fake_comp(&format!("of-{name}"), "ok").0);
         Arc::new(Mutex::new(st))
     }
 

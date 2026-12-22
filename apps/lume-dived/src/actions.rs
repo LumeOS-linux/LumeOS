@@ -838,6 +838,14 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
 
 pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, or a menu of another window is open, so nothing was sent";
 
+/// lume-comp looks where the pointer really is right before it presses or scrolls.
+pub(crate) const POINTER_ELSEWHERE: &str = "the pointer was over something else than the window of this step, so nothing was pressed or \
+     scrolled: look at the screen, and plan it again by what is there now";
+
+/// The same, after part of the step.
+pub(crate) const POINTER_LEFT: &str = "part of this step went out and the rest did not, for the pointer was over something else than its \
+     window: look at the screen and plan only what is missing, never the whole step again";
+
 /// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key.
 pub(crate) const MENU_OPEN: &str = "a menu is open over the window, so nothing was sent. To choose an entry, click on it, by its \
      name or on the picture; for anything else press Escape, which closes it, and try once more";
@@ -1282,6 +1290,8 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => return Err(BUTTON_HELD.into()),
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_ELSEWHERE.into()),
+            Err(NotSent { went: Went::Part { .. }, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_LEFT.into()),
             sent => return sent.map_err(|err| err.said),
         }
     }
