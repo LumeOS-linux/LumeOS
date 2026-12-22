@@ -25,7 +25,7 @@ pub const NOT_FOR_MODELS: &str = "refused: a model may only use the Dive tools";
 pub const ONLY_THE_HUD: &str = "refused: the settings of Lume Dive only change in its own window";
 
 /// After Esc twice, for whoever is not the Dive.
-pub const OUTSIDE_SHUT: &str = "refused: the user pressed Esc twice, so no program outside Lume Dive may act on the screen. \
+pub const OUTSIDE_SHUT: &str = "refused: the user pressed Esc twice, or Lume Dive lost the screen and cannot tell, so no program outside it may act. \
      Trying again does not help, and neither does another program or a restart: only the user lets programs act again, by \
      writing a request in the Lume Dive window or by turning Control off and on there. Tell them that, and stop";
 
