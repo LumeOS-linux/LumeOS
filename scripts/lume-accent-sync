@@ -54,20 +54,27 @@ may_write() {
     return 1
 }
 
-# Replaces $1 by stdin, whole or not at all. A link stays one: what it points
-# to is written, if it can be.
+# Replaces $1 by what the rest of the line prints, whole or not at all: with
+# the disk full, or a source that stops halfway, it stays as it was. A link
+# stays one: what it points to is written, if it can be.
 put() {
     local to tmp
     to=$(readlink -m -- "$1")
+    shift
     mkdir -p "$(dirname "$to")" 2>/dev/null || true
     if ! tmp=$(mktemp "$to.XXXXXX" 2>/dev/null); then
-        cat > /dev/null
         echo "lume-accent-sync: $to cannot be written: left alone" >&2
         return 1
     fi
-    cat > "$tmp"
-    if [[ -f "$to" ]]; then chmod --reference="$to" "$tmp"; else chmod 644 "$tmp"; fi
-    mv "$tmp" "$to"
+    # Each step by hand: set -e is off in what a caller tests.
+    if "$@" > "$tmp" \
+        && if [[ -f "$to" ]]; then chmod --reference="$to" "$tmp"; else chmod 644 "$tmp"; fi \
+        && mv "$tmp" "$to"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    echo "lume-accent-sync: $to could not be written whole: left as it was" >&2
+    return 1
 }
 
 write_if_changed() {
@@ -75,7 +82,7 @@ write_if_changed() {
     text=$(cat; printf x)
     text=${text%x}
     if [[ -f "$1" ]] && cmp -s "$1" <(printf '%s' "$text"); then return 1; fi
-    printf '%s' "$text" | put "$1" || return 1
+    put "$1" printf '%s' "$text" || return 1
     echo "lume-accent-sync: $1 -> $accent"
 }
 
@@ -95,6 +102,12 @@ if may_write "$gtk4css"; then
 CSS
 fi
 
+# $1 with the accent's import above it.
+with_import() {
+    printf '/* LumeOS accent color (managed by lume-accent-sync). */\n@import url("accent.css");\n' || return 1
+    [[ ! -f "$1" ]] || cat "$1"
+}
+
 # GTK3
 if may_write "$HOME/.config/gtk-3.0/accent.css"; then
     write_if_changed "$HOME/.config/gtk-3.0/accent.css" <<CSS || true
@@ -107,10 +120,7 @@ CSS
 
     gtk3css="$HOME/.config/gtk-3.0/gtk.css"
     if ! grep -qs 'accent.css' "$gtk3css" && may_write "$gtk3css"; then
-        {
-            printf '/* LumeOS accent color (managed by lume-accent-sync). */\n@import url("accent.css");\n'
-            [[ -f "$gtk3css" ]] && cat "$gtk3css"
-        } | put "$gtk3css" || true
+        put "$gtk3css" with_import "$gtk3css" || true
     fi
 fi
 
@@ -125,7 +135,7 @@ for kv in "$HOME"/.config/Kvantum/KvLibadwaita/*.kvconfig; do
         echo "lume-accent-sync: $kv has a colour of its own and no accent was chosen: left alone"
         continue
     fi
-    sed "s/^highlight\.color=.*/highlight.color=$accent/" "$kv" | put "$kv" || continue
+    put "$kv" sed "s/^highlight\.color=.*/highlight.color=$accent/" "$kv" || continue
     echo "lume-accent-sync: $kv -> $accent"
 done
 

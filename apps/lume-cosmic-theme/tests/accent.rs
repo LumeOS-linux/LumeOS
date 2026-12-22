@@ -29,5 +29,7 @@ fn accent_says_one_colour_and_nothing_else() {
     }
     assert_eq!(ask(Some("{\"accent\":\"#006ece\"}")), (true, "#006ECE\n".into()));
     assert_eq!(ask(Some("{\"accent\":\"#0f8\"}")), (true, "#00FF88\n".into()));
-    assert_eq!(ask(Some("{ half")), (false, String::new()), "no colour made up for a file it cannot read");
+    for broken in ["{ half", "", "[]", "null", "\"#006ECE\""] {
+        assert_eq!(ask(Some(broken)), (false, String::new()), "{broken:?}: no colour made up for a file it cannot read");
+    }
 }
