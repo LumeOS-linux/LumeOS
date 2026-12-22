@@ -1892,6 +1892,7 @@ impl SctkState {
                     let mut destroyed = vec![];
                     if let Some(subsurface) = self.subsurfaces.iter().position(|s| s.id == id) {
                         let subsurface = self.subsurfaces.remove(subsurface);
+                        self.request_ime(subsurface.instance.wl_surface.id(), ime::Request::Disable);
                         destroyed.push((subsurface.instance.wl_surface.clone(), subsurface.instance.parent.clone(), subsurface.id));
 
                         subsurface.instance.wl_surface.attach(None, 0, 0);
@@ -2086,9 +2087,14 @@ impl SctkState {
             blurred.destroy();
         }
         _ = self.corner_radii.remove(&id);
+        self.request_ime(surface.id(), ime::Request::Disable);
         for s in
             take_where(&mut self.subsurfaces, |s| s.instance.parent == *surface)
         {
+            self.request_ime(
+                s.instance.wl_surface.id(),
+                ime::Request::Disable,
+            );
             crate::subsurface_widget::remove_iced_subsurface(
                 &s.instance.wl_surface,
             );

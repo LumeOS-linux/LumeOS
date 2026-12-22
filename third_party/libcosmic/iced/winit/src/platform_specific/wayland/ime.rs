@@ -225,12 +225,14 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
             (Some((surface, old)), Some((target, new)))
                 if surface == target =>
             {
-                (old != new).then(|| Commit {
+                let commit = Commit {
                     enable: None,
                     purpose: (old.purpose != new.purpose)
                         .then_some(new.purpose),
                     area: new.area.filter(|_| old.area != new.area),
-                })
+                };
+                // A place that is no longer known cannot be taken back.
+                (commit != Commit::default()).then_some(commit)
             }
             (old, Some((target, new))) => {
                 events.extend(
@@ -542,6 +544,8 @@ mod tests {
                 purpose: None,
                 area: None,
             },
+            // Nowhere from now on: there is no request for that.
+            Request::Enable(Field { area: None, ..TEXT }),
         ] {
             let again = state.request(LAYER, request, &[at(LAYER)]);
             assert_eq!(again.commit, None);
