@@ -861,8 +861,10 @@ mod tests {
         let some = nothing.and(&at("1"), &[text("notas")], 7).and(&at("1"), &[keys("period"), keys("s")], 7);
         assert_eq!(asks(&files(&some, &[text("h")])), "Escrevo «notas.sh» em «Files»?");
         // the rest first, and then what stands before it
-        let some = nothing.and(&at("1"), &[text(".json"), keys("Home")], 7);
-        assert!(matches!(files(&some, &[text("dive")]), Say::Ask(_)));
+        for (written, more) in [(".json", "dive"), ("son", "dive.j")] {
+            let some = nothing.and(&at("1"), &[text(written), keys("Home")], 7);
+            assert!(matches!(files(&some, &[text(more)]), Say::Ask(_)), "{more}{written}");
+        }
         // a new text, or another window
         for begins in [press(LEFT, 1), keys("Escape"), keys("F2"), keys("Return")] {
             let some = nothing.and(&at("1"), &[text("dive."), begins], 7);

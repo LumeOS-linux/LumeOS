@@ -1140,6 +1140,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_model_hears_how_many_there_are_and_not_where() {
+        let home = Home::new("which");
+        for folder in ["Divorcio", "Contas"] {
+            home.put(&format!("Documents/{folder}/ata.pdf"), b"%PDF", 1);
+        }
+        crate::daemon::tests::HOME.set(Some(home.0.clone()));
+        let st = SharedState::new(lume_dive_core::config::DiveConfig::default(), tokio::sync::broadcast::channel(16).0);
+        let shared = Arc::new(TokioMutex::new(st));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // the search has 300 ms, and the machine of the tests may be busy
+        let mut tries = (0..20).map(|_| runtime.block_on(open(&shared, 0, Request::Name("ata.pdf".into(), Wanted::Either))).unwrap_err());
+        let why = tries.find(|why| why.user.contains("Achei 2")).unwrap();
+        crate::daemon::tests::HOME.set(None);
+        assert!(why.user.contains("Divorcio") && why.user.contains("Contas"), "{why:?}");
+        assert!(why.model.contains("found 2") && !["Divorcio", "Contas", "Documents"].iter().any(|name| why.model.contains(name)), "{why:?}");
+        assert!(runtime.block_on(shared.lock()).name_asked.take(Instant::now()).is_some(), "and the answer is waited for");
+    }
+
     /// `said` right after the Dive asked for a name, with `home` as the home.
     fn after_the_question(home: &Home, said: &str) -> Option<Request> {
         crate::daemon::tests::HOME.set(Some(home.0.clone()));

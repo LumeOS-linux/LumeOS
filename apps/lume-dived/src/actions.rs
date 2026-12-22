@@ -4097,6 +4097,14 @@ mod tests {
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
 
+                // the shortcuts of the others, as steps of a model
+                for (name, title, keys) in [("lume-player", "a.mp4", ["alt", "Return"]), ("lume-player", "a.mp4", ["ctrl", "o"]), ("lume-calc", "Calculator", ["ctrl", "z"])] {
+                    let mut app = open(name, title, "faz isso").await;
+                    assert_eq!(run(&shared, &[json!({ "type": "key", "keys": keys })]).await.error, None, "{name} {keys:?}");
+                    assert_eq!(sent(), 1, "{name} {keys:?}");
+                    let _ = (app.kill(), app.wait());
+                }
+
                 let mut viewer = open("lume-viewer", "praia.jpg", "gira a foto").await;
                 shared.lock().await.asked_with = "praia.jpg".into();
                 assert_eq!(run(&shared, &[json!({ "type": "key", "keys": ["ctrl", "r"] })]).await.error, None);
