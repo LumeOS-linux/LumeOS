@@ -39,11 +39,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    AIM_CAPTURE_DIM, Actor, Report, TurnGuard, after_opening, private_tab, refresh_scene, run_steps, scene_for_lookup,
-    scene_now,
+    AIM_CAPTURE_DIM, Actor, Report, TurnGuard, after_opening, fresh_wm, private_tab, refresh_scene, run_steps, scene_for_lookup,
+    scene_now, scene_of,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
+use crate::capture::{CapturedFrame, Front, ScreenCache, capture_screen, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -2197,6 +2197,48 @@ async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// The picture of the screen and the elements of the window in front, read side by side. Both are of the same
+/// screen: when another window or page came to the front meanwhile, both are read again.
+async fn look(
+    shared: &Arc<Mutex<SharedState>>,
+    config: &DiveConfig,
+    ahead: Option<&ScreenCache>,
+) -> (WmState, Result<CapturedFrame, String>, Arc<Scene>) {
+    const TRIES: usize = 3;
+    let mut wm = fresh_wm(shared).await;
+    let mut tries = 1;
+    loop {
+        let picture = async {
+            let _time = times::part(shared, Part::Picture).await;
+            let ready = match ahead.filter(|_| tries == 1) {
+                Some(cache) => cache.ahead(&wm, Duration::from_millis(1800)).await,
+                None => None,
+            };
+            match ready {
+                Some(frame) => Ok(frame),
+                None => capture_screen(&wm, config, None, Some(AIM_CAPTURE_DIM)).await,
+            }
+        };
+        let elements = async {
+            let _time = times::part(shared, Part::Tree).await;
+            scene_of(shared, &wm, "claude_fast").await
+        };
+        let (frame, scene) = tokio::join!(picture, elements);
+        let now = fresh_wm(shared).await;
+        if Front::of(&now) == Front::of(&wm) {
+            // Something private may have come up over it, too.
+            let frame = frame.and_then(|frame| still_shareable(&now, config, &frame).map(|()| frame));
+            return (now, frame, scene);
+        }
+        if tries == TRIES {
+            return (now, Err(KEEPS_CHANGING.into()), scene);
+        }
+        (wm, tries) = (now, tries + 1);
+    }
+}
+
+const KEEPS_CHANGING: &str = "A janela da frente não parou de mudar enquanto eu olhava. Não fiz nada; tente de novo.";
+
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
 /// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
 /// gets compact JSON plan in ~1.9s, and executes actions + ElevenLabs TTS IN PARALLEL!
@@ -2221,34 +2263,9 @@ async fn run_claude_skydive_loop(
             break;
         }
 
-        // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
-        let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
-            let _time = times::part(&shared, Part::Picture).await;
-            let comp = { shared.lock().await.comp.clone() };
-            let cached = if step_idx == 0 {
-                screen_cache.get_fresh(Duration::from_millis(1800)).await
-            } else {
-                None
-            };
-            let wm_snap = comp.snapshot().await;
-            let wm_now = {
-                let mut st = shared.lock().await;
-                if let Ok(snap) = wm_snap {
-                    update_wm_state(&mut st, snap);
-                }
-                st.wm_state.clone()
-            };
-            let fr = match cached {
-                Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
-                None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
-            };
-            (wm_now, fr)
-        };
-
-        let scene: Arc<Scene> = {
-            let _time = times::part(&shared, Part::Tree).await;
-            refresh_scene(&shared, "claude_fast").await
-        };
+        // The picture that the prompt started ahead of time is only for the first look.
+        let ahead = (step_idx == 0).then_some(&screen_cache);
+        let (wm_state, frame_res, scene) = look(&shared, &config, ahead).await;
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, &config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
@@ -6176,6 +6193,30 @@ sys.stdin.read()
         }
         let [settle, hands] = numbers(&steps, ["settle_ms", "hands_ms"]).map(Option::unwrap);
         assert!(settle >= 200 && settle <= hands, "the wait for the screen is of the hands: {steps}");
+    }
+
+    #[tokio::test]
+    async fn the_picture_and_the_elements_are_of_the_same_screen() {
+        let front = |id: &str| WmState { windows: vec![window(id, "firefox", (0, 0, 800, 600), true)], focused_window: Some(id.into()), ..WmState::default() };
+        let mut covered = front("1");
+        covered.windows.push(window("3", "bitwarden", (100, 100, 300, 300), false));
+        let cases = [
+            ("stays", vec![front("1")], Ok(()), "1", 2),
+            // the picture that was there is of the window before, and a test takes no other
+            ("changes", vec![front("1"), front("2")], Err("no pictures in tests"), "2", 3),
+            ("never-stands", vec![front("1"), front("2"), front("1"), front("2")], Err(KEEPS_CHANGING), "2", 4),
+            ("covered", vec![front("1"), covered], Err("capture blocked: the private window 'bitwarden' is in the picture"), "1", 2),
+        ];
+        for (name, states, wanted, shown, asked) in cases {
+            let (sock, seen) = fake_comp_showing(&format!("look-{name}"), "ok", states.into_iter().map(Some).collect());
+            let shared = acting(&sock);
+            let (cache, config) = (ScreenCache::new(), DiveConfig::default());
+            cache.store(CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() }).await;
+            let (wm, frame, _) = look(&shared, &config, Some(&cache)).await;
+            assert_eq!(frame.map(|_| ()), wanted.map_err(String::from), "{name}");
+            assert_eq!(wm.focused_window.as_deref(), Some(shown), "{name}");
+            assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "snapshot").count(), asked, "{name}");
+        }
     }
 
     #[tokio::test]

@@ -24,6 +24,8 @@ use tokio::sync::Mutex;
 
 /// Resolution of the capture shared by the voice model and the fast vision worker.
 pub const SHARED_CAPTURE_DIM: u32 = 1536;
+/// How long `grim` may take.
+const CAPTURE_LIMIT: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CapturedFrame {
@@ -38,9 +40,32 @@ pub struct CapturedFrame {
     pub target: String,
 }
 
+/// The window in front, as a picture or a list of its elements shows it. Two of them are of the same screen
+/// only when this is the same for both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Front {
+    output: String,
+    window: Option<(String, String, (i32, i32, i32, i32))>,
+}
+
+impl Front {
+    pub fn of(wm: &WmState) -> Self {
+        let front = wm
+            .focused_window
+            .as_deref()
+            .and_then(|id| wm.windows.iter().find(|w| w.id == id))
+            .or_else(|| wm.windows.iter().find(|w| w.focused));
+        Self {
+            output: wm.focused_output.clone(),
+            window: front.map(|w| (w.id.clone(), w.title.clone(), (w.x, w.y, w.width, w.height))),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ScreenCache {
-    latest: Arc<Mutex<Option<(CapturedFrame, Instant)>>>,
+    /// With what was in front when it was taken, if whoever stored it said so.
+    latest: Arc<Mutex<Option<(CapturedFrame, Instant, Option<Front>)>>>,
     in_flight: Arc<AtomicBool>,
 }
 
@@ -57,13 +82,26 @@ impl ScreenCache {
         let guard = self.latest.lock().await;
         guard
             .as_ref()
-            .filter(|(_, ts)| ts.elapsed() <= max_age)
-            .map(|(f, _)| f.clone())
+            .filter(|(_, ts, _)| ts.elapsed() <= max_age)
+            .map(|(f, _, _)| f.clone())
+    }
+
+    /// The picture that a prompt starts ahead of time, waited for when it is on its way: a second one beside
+    /// it only makes both slower. None when it is old, or of another window than the one in front in `wm`.
+    pub async fn ahead(&self, wm: &WmState, max_age: Duration) -> Option<CapturedFrame> {
+        let started = Instant::now();
+        while self.in_flight.load(Ordering::Acquire) && started.elapsed() < CAPTURE_LIMIT {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let front = Front::of(wm);
+        let guard = self.latest.lock().await;
+        let (frame, taken, of) = guard.as_ref()?;
+        (taken.elapsed() <= max_age && of.as_ref().is_none_or(|of| *of == front)).then(|| frame.clone())
     }
 
     pub async fn store(&self, frame: CapturedFrame) {
         let mut guard = self.latest.lock().await;
-        *guard = Some((frame, Instant::now()));
+        *guard = Some((frame, Instant::now(), None));
     }
 
     pub async fn invalidate(&self) {
@@ -73,17 +111,17 @@ impl ScreenCache {
 
     /// Fires a non-blocking speculative background capture (deduplicated) while the user speaks.
     pub fn trigger_speculative(&self, wm_state: WmState, config: DiveConfig) {
+        // Marked before anybody else can ask for it.
+        if self.in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let cache = self.clone();
         tokio::spawn(async move {
-            // Skip if we already have a sub-700ms frame or another capture is already running.
-            if cache.get_fresh(Duration::from_millis(700)).await.is_some() {
-                return;
-            }
-            if cache.in_flight.swap(true, Ordering::AcqRel) {
-                return;
-            }
-            if let Ok(frame) = capture_screen(&wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await {
-                cache.store(frame).await;
+            // Skip if we already have a sub-700ms frame.
+            if cache.get_fresh(Duration::from_millis(700)).await.is_none()
+                && let Ok(frame) = capture_screen(&wm_state, &config, None, Some(SHARED_CAPTURE_DIM)).await
+            {
+                *cache.latest.lock().await = Some((frame, Instant::now(), Some(Front::of(&wm_state))));
             }
             cache.in_flight.store(false, Ordering::Release);
         });
@@ -221,7 +259,7 @@ pub async fn capture_screen(
     args.push("-".into());
 
     let output = tokio::time::timeout(
-        Duration::from_secs(4),
+        CAPTURE_LIMIT,
         Command::new("grim")
             .args(&args)
             .stdin(Stdio::null())
@@ -271,7 +309,7 @@ pub async fn capture_screen(
     png_args.push("-".into());
 
     let png_out = tokio::time::timeout(
-        Duration::from_secs(4),
+        CAPTURE_LIMIT,
         Command::new("grim")
             .args(&png_args)
             .stdin(Stdio::null())
@@ -393,6 +431,27 @@ mod tests {
         cache.trigger_speculative(wm, config);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(cache.get_fresh(Duration::from_secs(5)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_picture_ahead_is_waited_for_and_only_used_for_the_window_it_shows() {
+        let front = |id: &str, title: &str| WmState {
+            windows: vec![WmWindow { title: title.into(), ..win(id, "firefox", 0, (0, 0, 800, 600)) }],
+            focused_window: Some(id.into()),
+            ..WmState::default()
+        };
+        let (cache, age) = (ScreenCache::new(), Duration::from_secs(5));
+        cache.in_flight.store(true, Ordering::Release);
+        let late = cache.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            *late.latest.lock().await = Some((CapturedFrame::default(), Instant::now(), Some(Front::of(&front("1", "Loja")))));
+            late.in_flight.store(false, Ordering::Release);
+        });
+        assert!(cache.ahead(&front("1", "Loja"), age).await.is_some(), "it was on its way");
+        assert!(cache.ahead(&front("2", "Loja"), age).await.is_none(), "another window");
+        assert!(cache.ahead(&front("1", "Carrinho"), age).await.is_none(), "another page");
+        assert!(cache.ahead(&front("1", "Loja"), Duration::ZERO).await.is_none(), "too old");
     }
 
     #[test]

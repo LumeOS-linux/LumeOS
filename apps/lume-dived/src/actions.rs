@@ -344,7 +344,7 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
         .or_else(|| wm.windows.iter().find(|w| w.focused))
 }
 
-async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
+pub(crate) async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     let comp = { shared.lock().await.comp.clone() };
     let snap = comp.snapshot().await;
     let mut st = shared.lock().await;
@@ -357,7 +357,12 @@ async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
 /// Rebuilds the scene of the focused window and traces it.
 pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> Arc<Scene> {
     let wm = fresh_wm(shared).await;
-    let scene = read_scene(shared, &wm).await;
+    scene_of(shared, &wm, trigger).await
+}
+
+/// The same for windows that were read already.
+pub(crate) async fn scene_of(shared: &Arc<Mutex<SharedState>>, wm: &WmState, trigger: &str) -> Arc<Scene> {
+    let scene = read_scene(shared, wm).await;
     trace::emit("scene.built", scene_event(&scene, trigger));
     scene
 }
