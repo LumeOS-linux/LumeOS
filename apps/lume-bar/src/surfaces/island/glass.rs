@@ -85,6 +85,17 @@ pub(crate) fn mix(a: Color, b: Color, k: f32) -> Color {
     Color::from_rgba(of(a.r, b.r), of(a.g, b.g), of(a.b, b.b), of(a.a, b.a))
 }
 
+/// Where [`draw_edge`] draws the light of the card at `bounds` with corners
+/// of `radius`: inside its rim of one physical pixel, and for a notch from
+/// above the screen.
+fn edge_of(bounds: Rectangle, radius: f32, notch: bool, scale: f32) -> (Rectangle, f32) {
+    let px = lume_ui::frame::physical_px(scale).min(bounds.width / 2.0).min(bounds.height / 2.0);
+    let inner = Rectangle { x: bounds.x + px, y: bounds.y + px, width: bounds.width - 2.0 * px, height: bounds.height - 2.0 * px };
+    let radius = (radius - px).max(0.0);
+    let lit = if notch { Rectangle { y: inner.y - radius - px, height: inner.height + radius + px, ..inner } } else { inner };
+    (lit, radius)
+}
+
 /// Says the lens of the window being drawn: `shape` with corners of `radius`,
 /// captured behind `area`, which should stay as it is while the shape moves
 /// (another area is captured anew). A notch hangs from the screen's edge,
@@ -97,6 +108,30 @@ pub(crate) fn set_lens(area: Rectangle, shape: Rectangle, radius: f32, notch: bo
         shape
     };
     lens::set(Lens { area, rect, radius });
+}
+
+/// Draws the light of the island's edge on its card at `bounds` with
+/// corners of `radius`, where it is on this frame, at `tone` (0 light, 1
+/// dark): the bar's popups' and its orbs' (`Edge::Soft`), inside its rim of
+/// one physical pixel, so that the island and its orbs have the same edge.
+/// lume-comp's lens under it bends without a light of its own (F73): lit
+/// there, under a card that hides it but where it is smoothed, it was twice
+/// as bright. A notch's top corners are above the screen, where nothing is
+/// drawn, as [`set_lens`] has them.
+pub(crate) fn draw_edge(
+    renderer: &mut cosmic::Renderer,
+    bounds: Rectangle,
+    radius: f32,
+    notch: bool,
+    tone: f32,
+    scale: f32,
+) {
+    use cosmic::iced::core::renderer::Renderer as _;
+    let (lit, radius) = edge_of(bounds, radius, notch, scale);
+    let light = lume_ui::relief::Lens::raised(tone).with_edge(lume_ui::relief::Edge::Soft);
+    renderer.with_layer(bounds, |renderer| {
+        lume_ui::relief::draw_lens(renderer, lit, radius, light, scale);
+    });
 }
 
 /// How wide the band the pill's lens is captured in is, at least: wider than
@@ -181,6 +216,23 @@ mod tests {
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
         Rectangle { x, y, width, height }
+    }
+
+    #[test]
+    fn the_edge_is_lit_inside_its_rim() {
+        let card = rect(100.0, 4.0, 220.0, 32.0);
+        // At 1.6 a physical pixel is 0.625 logical ones.
+        let (lit, radius) = edge_of(card, 16.0, false, 1.6);
+        assert_eq!(lit, rect(100.625, 4.625, 218.75, 30.75));
+        assert_eq!(radius, 15.375);
+        // A notch's square top corners are above the screen: so is its light.
+        let (lit, radius) = edge_of(card, 16.0, true, 1.6);
+        assert_eq!((lit.x, lit.width, lit.y + lit.height), (100.625, 218.75, 35.375));
+        assert_eq!(lit.y, -11.375, "a radius and a pixel above its rim");
+        assert_eq!(radius, 15.375);
+        // Smaller than its rim: nothing inside, nothing to light.
+        let (lit, _) = edge_of(rect(0.0, 0.0, 1.0, 1.0), 0.5, false, 1.0);
+        assert_eq!((lit.width, lit.height), (0.0, 0.0));
     }
 
     #[test]

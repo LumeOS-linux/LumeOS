@@ -1463,6 +1463,7 @@ impl Topbar {
                     hairline: glass.is_some(),
                 },
                 lens: glass.is_some() && !s.island_open,
+                tone: glass.map_or(0.0, |g| g.tone),
                 notch: is_notch,
                 grow_at,
                 leaving: shrinking,

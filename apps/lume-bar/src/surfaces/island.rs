@@ -788,6 +788,8 @@ struct Coat {
     notch: bool,
     /// Liquid Glass (F73): its card over a lens of lume-comp's.
     glass: bool,
+    /// Its glass's tone (0 light, 1 dark): the light of its edge.
+    tone: f32,
 }
 
 impl Coat {
@@ -1042,6 +1044,9 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             renderer::Quad { bounds, border, shadow, snap: rest.snap && !morph.is_moving() },
             Background::Color(bg),
         );
+        if self.coat.glass {
+            glass::draw_edge(renderer, bounds, shape.r, self.coat.notch, self.coat.tone, style.scale_factor as f32);
+        }
         let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
         let mut kids = layout.children();
         let children = [(1, kids.nth(1), pill_shown), (0, layout.children().next(), island_shown)];
@@ -3193,6 +3198,7 @@ impl Surface for Island {
                 live: self.is_live(shared),
                 notch: shared.config.island_style == IslandStyle::Notch,
                 glass: glass.is_some(),
+                tone: glass.map_or(0.0, |g| g.tone),
             },
             morph: &self.morph,
         });
@@ -3720,6 +3726,7 @@ mod tests {
             live,
             notch: true,
             glass: true,
+            tone: g.tone,
         }
     }
 
