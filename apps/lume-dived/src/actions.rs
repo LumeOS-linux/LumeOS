@@ -1322,7 +1322,11 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) if Instant::now() < by => {
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => return Err(BUTTON_HELD.into()),
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => {
+                // lume-comp has one word for a button that is down and for a menu; its last snapshot shows an open menu.
+                let menu = shared.lock().await.wm_state.popup_window.clone().flatten().is_some_and(|of| of != aimed.window.id);
+                return Err(if menu { MENU_OF_ANOTHER } else { BUTTON_HELD }.into());
+            }
             Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_ELSEWHERE.into()),
             Err(NotSent { went: Went::Part { .. }, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_LEFT.into()),
             sent => return sent.map_err(|err| err.said),

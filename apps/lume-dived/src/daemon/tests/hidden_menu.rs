@@ -150,6 +150,7 @@ async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_g
     let began = Instant::now();
     assert_eq!(dispatch_to(&shared, &a_click(), &window).await, Err(MENU_STAYED.into()));
     assert!((MENU_GONE_WITHIN..MENU_GONE_WITHIN * 5).contains(&began.elapsed()), "{:?}", began.elapsed());
+    assert!(MENU_GONE_WITHIN <= Duration::from_millis(500), "the user waits for it");
     // the second one would be taken by the menu as well: it does not go out either, and nobody waits again
     for (what, ops) in [("click", a_click()), ("key", press(&["Down"])), ("text", vec![DiveInputOp::TypeText { text: "oi".into() }])] {
         let asked = snapshots(&seen);
@@ -243,7 +244,7 @@ async fn a_menu_of_another_window_holds_back_what_comes_after_an_escape() {
         }
     }
     assert_eq!(proof::fate_of_failure(MENU_OF_ANOTHER, false), Fate::Refused, "nobody tries again over the menu of the user");
-    assert!(in_plain_words(MENU_OF_ANOTHER).contains("menu de outra janela"));
+    assert!(in_plain_words(MENU_OF_ANOTHER).contains("menu aberto em outra janela; feche-o"));
 }
 
 fn batches(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
