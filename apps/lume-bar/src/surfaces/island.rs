@@ -48,6 +48,9 @@ const EXPANDED_W: f32 = 468.0;
 const MAX_HEIGHT: f32 = 520.0;
 const RADIUS: f32 = 26.0;
 const CARD_RADIUS: f32 = 16.0;
+/// The player's header's veil: the cover's corners (11) and the room around
+/// it (4).
+const HEADER_RADIUS: f32 = 15.0;
 const CTL_RADIUS: f32 = 999.0;
 
 /// How long the island's window stays over the bar once it is the pill again:
@@ -441,10 +444,22 @@ struct Tokens {
     red: Color,
     red_soft: Color,
     red_edge: Color,
+    /// The veil of a clickable area that is not a button (the player's
+    /// header) under the pointer, and pressed.
+    veil_hover: Color,
+    veil_pressed: Color,
 }
 
 impl Tokens {
     fn new(look: &Look, skin: IslandSkin) -> Self {
+        let mut t = Self::skin(look, skin);
+        // As the opaque skins always had it: a control's fill, a little of it.
+        t.veil_hover = Color { a: 0.45 * t.fg.a, ..t.ctl_bg };
+        t.veil_pressed = Color { a: 0.72 * t.fg.a, ..t.ctl_hover };
+        t
+    }
+
+    fn skin(look: &Look, skin: IslandSkin) -> Self {
         let rgba = Color::from_rgba;
         if skin == IslandSkin::Obsidian {
             return Self {
@@ -480,6 +495,8 @@ impl Tokens {
                 red: Color::from_rgb8(0xFF, 0x45, 0x3A),
                 red_soft: rgba(1.0, 0.271, 0.227, 0.18),
                 red_edge: rgba(1.0, 0.271, 0.227, 0.34),
+                veil_hover: Color::TRANSPARENT,
+                veil_pressed: Color::TRANSPARENT,
             };
         }
         if look.dark {
@@ -516,6 +533,8 @@ impl Tokens {
                 red: Color::from_rgb8(0xFF, 0x45, 0x3A),
                 red_soft: rgba(1.0, 0.271, 0.227, 0.16),
                 red_edge: rgba(1.0, 0.271, 0.227, 0.32),
+                veil_hover: Color::TRANSPARENT,
+                veil_pressed: Color::TRANSPARENT,
             }
         } else {
             Self {
@@ -551,6 +570,8 @@ impl Tokens {
                 red: Color::from_rgb8(0xE5, 0x39, 0x35),
                 red_soft: rgba(0.898, 0.224, 0.208, 0.12),
                 red_edge: rgba(0.898, 0.224, 0.208, 0.32),
+                veil_hover: Color::TRANSPARENT,
+                veil_pressed: Color::TRANSPARENT,
             }
         }
     }
@@ -590,6 +611,11 @@ impl Tokens {
             t.sh_btn = Shadow::default();
             t
         };
+        // The popups' veils over their bubbles (lume_ui::palette::PopupGlass):
+        // the opaque skins' would be a plate of white over the glass.
+        let (hover, pressed) = if g.dark() { (rgba(1.0, 1.0, 1.0, 0.08), rgba(1.0, 1.0, 1.0, 0.13)) } else { (rgba(0.0, 0.0, 0.0, 0.06), rgba(0.0, 0.0, 0.0, 0.10)) };
+        t.veil_hover = hover;
+        t.veil_pressed = pressed;
         t.shell_bg = g.card(0.0);
         t.shell_edge = g.rim();
         t.fg = g.fg();
@@ -1660,44 +1686,36 @@ impl Island {
                 ..Default::default()
             })));
 
-            let clickable_info = widget::button::custom(
-                row![
-                    art_el,
-                    column![
-                        ui_text::emphasized(truncate_chars(&title, 34), TextStyle::Title3)
-                            .wrapping(Wrapping::None)
-                            .class(cosmic::style::Text::Color(t.fg)),
-                        ui_text::callout(truncate_chars(&artist, 40))
-                            .wrapping(Wrapping::None)
-                            .class(cosmic::style::Text::Color(t.sec)),
-                        source_chip,
-                    ]
-                    .spacing(3)
-                    .width(Length::Fill),
+            // Its veil the popups' over their bubbles in glass (Tokens::veil_hover),
+            // faded in and out by the veil itself, its corners the cover's (11)
+            // and the room around it (4), close to the card's 16.
+            let info = row![
+                art_el,
+                column![
+                    ui_text::emphasized(truncate_chars(&title, 34), TextStyle::Title3)
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::style::Text::Color(t.fg)),
+                    ui_text::callout(truncate_chars(&artist, 40))
+                        .wrapping(Wrapping::None)
+                        .class(cosmic::style::Text::Color(t.sec)),
+                    source_chip,
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center),
+                .spacing(3)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            let clickable_info = mouse_area(
+                crate::hover::veil(
+                    container(info)
+                        .padding(Padding { top: 4.0, right: 6.0, bottom: 4.0, left: 4.0 })
+                        .width(Length::Fill),
+                    t.veil_hover,
+                    HEADER_RADIUS,
+                )
+                .pressed(t.veil_pressed),
             )
-            .padding(Padding { top: 4.0, right: 6.0, bottom: 4.0, left: 4.0 })
-            .width(Length::Fill)
-            .class(cosmic::style::Button::Custom {
-                active: Box::new(move |_, _| widget::button::Style {
-                    background: None,
-                    border_radius: 12.0.into(),
-                    ..Default::default()
-                }),
-                hovered: Box::new(move |_, _| widget::button::Style {
-                    background: Some(Background::Color(Color { a: 0.45 * t.fg.a, ..t.ctl_bg })),
-                    border_radius: 12.0.into(),
-                    ..Default::default()
-                }),
-                pressed: Box::new(move |_, _| widget::button::Style {
-                    background: Some(Background::Color(Color { a: 0.72 * t.fg.a, ..t.ctl_hover })),
-                    border_radius: 12.0.into(),
-                    ..Default::default()
-                }),
-                disabled: Box::new(move |_| widget::button::Style::default()),
-            })
+            .interaction(mouse::Interaction::Pointer)
             .on_press(Msg::MediaFocusSource);
 
             let mut top_items: Vec<Element<'a, Msg>> = vec![clickable_info.into()];
@@ -2131,7 +2149,7 @@ impl Island {
                     t,
                     BtnKind::Normal,
                     true,
-                    ui_text::footnote("Abrir").class(cosmic::style::Text::Color(t.fg)).into(),
+                    ui_text::footnote("Open").class(cosmic::style::Text::Color(t.fg)).into(),
                     Msg::SelectTab(Tab::Focus),
                 ),
             ]
