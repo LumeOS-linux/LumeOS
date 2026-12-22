@@ -3258,7 +3258,7 @@ async fn run_claude_skydive_loop(
         }
         if mode != DiveMode::Act && plan.acts() {
             // What it says goes with an action that does not happen.
-            worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
+            worker_pool.remember(config.engine, "the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
             end = Some((false, ONLY_LOOKED.into()));
             break;
         }
@@ -3266,7 +3266,7 @@ async fn run_claude_skydive_loop(
 
         // "Pronto, enviei!" with no action at all: only what the daemon saw is told as done.
         if !acts && log.done.is_empty() && plan.guide.is_empty() && plan.say.as_deref().is_some_and(crate::proof::claims) {
-            worker_pool.remember("your last reply asked for NO action, so nothing was done".into()).await;
+            worker_pool.remember(config.engine, "your last reply asked for NO action, so nothing was done".into()).await;
             end = Some((false, if log.is_blank() { crate::proof::NOTHING_DONE.into() } else { log.unconfirmed() }));
             break;
         }
@@ -3347,7 +3347,7 @@ async fn run_claude_skydive_loop(
             Ok(Outcome { effect: Effect::Unseen, .. }) => format!("{RAN}, and nothing shows that they worked"),
             Ok(_) => RAN.into(),
         };
-        worker_pool.remember(outcome).await;
+        worker_pool.remember(config.engine, outcome).await;
         // Turned down before anything began: that was tried too.
         if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
             let mut st = shared.lock().await;
@@ -4572,6 +4572,29 @@ mod tests {
         }
         assert!(line(&asked[2], "2. ", ": UNKNOWN"), "{}", asked[2]);
         assert_eq!(others.each_ref().map(FakeCli::count), [0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn after_a_stop_gemini_hears_that_its_actions_were_cut_short() {
+        let plan = |plan: Value| crate::gemini::tests::answer(&plan.to_string());
+        let (shared, fake, _others, dir) = with_gemini("cut-short", vec![
+            plan(json!({ "window": { "type": "minimize_window", "id": "1" }, "continue_loop": true })),
+            plan(json!({ "say": "Oi.", "continue_loop": false })),
+        ])
+        .await;
+        let stop = async {
+            // it was asked for, and Dive waits for a window that does not react
+            while shared.lock().await.proof.acts().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+        };
+        let ((ok, _), ()) = tokio::join!(ask(&shared, "tira o que está na frente e me mostra o resto"), stop);
+        assert!(!ok);
+        assert_eq!(ask(&shared, "o que tem nessa tela?").await, (true, "Oi.".into()));
+        let asked = asked_of(&fake);
+        assert!(asked[1].contains(&format!("OUTCOME: {}\n", crate::worker_pool::CUT_SHORT)), "{}", asked[1]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

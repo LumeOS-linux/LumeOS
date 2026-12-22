@@ -114,7 +114,7 @@ impl FastOpenSpec {
 }
 
 /// What the model is told when nothing else is known of the actions in its last reply.
-const CUT_SHORT: &str = "the actions of your last reply were cut short: they may have run in part, or not at all";
+pub const CUT_SHORT: &str = "the actions of your last reply were cut short: they may have run in part, or not at all";
 
 struct LiveWorker {
     spec: WorkerSpec,
@@ -216,12 +216,13 @@ impl WarmWorkerPool {
     }
 
     /// Writes down what became of the actions in the last reply, for the next question to begin with. The
-    /// words are the Dive's own, never of a page.
-    pub async fn remember(&self, outcome: String) {
-        if let Some(gemini) = &self.gemini {
-            gemini.remember(&outcome).await;
-        }
-        if let Some(worker) = self.inner.lock().await.as_mut() {
+    /// words are the Dive's own, never of a page. Only `engine`, which gave the reply, is told.
+    pub async fn remember(&self, engine: DiveEngine, outcome: String) {
+        if engine == DiveEngine::Gemini {
+            if let Some(gemini) = &self.gemini {
+                gemini.remember(&outcome).await;
+            }
+        } else if let Some(worker) = self.inner.lock().await.as_mut() {
             worker.outcome = Some(outcome);
         }
     }
@@ -677,6 +678,35 @@ mod tests {
         let asked = std::fs::read_to_string(asked).unwrap();
         let told: Vec<bool> = asked.lines().map(|l| l.contains(CUT_SHORT)).collect();
         assert_eq!((told, cli.count()), (vec![false, true], 1));
+    }
+
+    #[tokio::test]
+    async fn only_the_engine_that_replied_hears_what_came_of_it() {
+        let plan = r#"{"ops":[{"type":"click","x":5,"y":5}]}"#;
+        let fake = crate::gemini::tests::FakeGemini::that(vec![crate::gemini::tests::answer(plan)]).await;
+        let (engine, dir) = crate::gemini_engine::tests::engine("whose-outcome", &fake);
+        let answer = r#"echo '{"type":"result","result":"{\"ops\":[{\"type\":\"click\",\"x\":5,\"y\":5}]}"}'"#;
+        let cli = FakeCli::saying("whose-outcome", &format!("while IFS= read -r l; do {answer}; done"));
+        let config = |engine| DiveConfig { engine, claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool::new().or_gemini(engine);
+        pool.warming.store(true, Ordering::Release);
+        for engine in [DiveEngine::Gemini, DiveEngine::Claude] {
+            let (_keep, cancel) = watch::channel(false);
+            let step = pool.run_claude_inline_vision_step(
+                &config(engine), DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", "", 0, cancel,
+            ).await;
+            assert!(step.unwrap().acts());
+        }
+        let told = async || {
+            let claude = pool.inner.lock().await.as_ref().unwrap().outcome.clone().unwrap();
+            [pool.gemini.as_ref().unwrap().last_outcome().await.unwrap(), claude]
+        };
+        assert_eq!(told().await, [CUT_SHORT, CUT_SHORT]);
+        pool.remember(DiveEngine::Claude, "one".into()).await;
+        assert_eq!(told().await, [CUT_SHORT, "one"]);
+        pool.remember(DiveEngine::Gemini, "two".into()).await;
+        assert_eq!(told().await, ["two", "one"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::capture::CapturedFrame;
 use crate::gemini::{Fault, Picture, Question};
 use crate::gemini_engine::Engine;
-use crate::worker_pool::{FastVisionPlan, Units, parse_fast_vision_plan};
+use crate::worker_pool::{CUT_SHORT, FastVisionPlan, Units, parse_fast_vision_plan};
 
 /// Exchanges that go with the next question.
 const REMEMBERED: usize = 6;
@@ -34,7 +34,8 @@ pub const UNITS: Units = Units {
 
 #[derive(Default)]
 struct Memory {
-    told: VecDeque<String>,
+    /// What was said, and what became of the actions in it.
+    told: VecDeque<(String, Option<String>)>,
 }
 
 /// The plans of Gemini, with what was said before. Clones share both.
@@ -60,7 +61,10 @@ impl Planner {
         time: Duration,
     ) -> Result<FastVisionPlan, Fault> {
         let model = config.gemini(false).map_err(|_| Fault::UnknownModel)?;
-        let before = self.memory.lock().await.told.iter().cloned().collect::<String>();
+        let before: String = self.memory.lock().await.told.iter().map(|(said, outcome)| match outcome {
+            Some(outcome) => format!("{said}OUTCOME: {outcome}\n"),
+            None => said.clone(),
+        }).collect();
         let text = if before.is_empty() { asked.to_string() } else { format!("EARLIER, oldest first:\n{before}NOW:\n{asked}") };
         let question = Question {
             model,
@@ -76,7 +80,9 @@ impl Planner {
         // What is no plan is not repeated to it as if it had been one: a page may have written it.
         if !plan.broken {
             let mut memory = self.memory.lock().await;
-            memory.told.push_back(format!("USER: {}\nYOU: {}\n", clip(request), clip(&answer)));
+            // A stop leaves it at that, and the next request must not take them for done or for never begun.
+            let outcome = plan.acts().then(|| CUT_SHORT.to_string());
+            memory.told.push_back((format!("USER: {}\nYOU: {}\n", clip(request), clip(&answer)), outcome));
             while memory.told.len() > REMEMBERED {
                 memory.told.pop_front();
             }
@@ -87,12 +93,17 @@ impl Planner {
     /// What became of the last plan. The words are the Dive's own.
     pub async fn remember(&self, outcome: &str) {
         if let Some(last) = self.memory.lock().await.told.back_mut() {
-            last.push_str(&format!("OUTCOME: {outcome}\n"));
+            last.1 = Some(outcome.into());
         }
     }
 
     pub async fn forget(&self) {
         self.memory.lock().await.told.clear();
+    }
+
+    #[cfg(test)]
+    pub async fn last_outcome(&self) -> Option<String> {
+        self.memory.lock().await.told.back()?.1.clone()
     }
 }
 
@@ -335,6 +346,28 @@ mod tests {
         );
         assert_eq!(sent(1).as_array().unwrap().len(), 2, "one picture, the new one");
         assert_eq!(sent(2)[1]["text"], "terceiro", "forgotten");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn actions_nobody_told_the_end_of_are_told_as_cut_short() {
+        let act = answer("{\"ops\":[{\"type\":\"click\",\"x\":5,\"y\":5}]}");
+        let fake = FakeGemini::that(vec![act, answer("{\"say\":\"ok\"}"), answer("{\"say\":\"ok\"}")]).await;
+        let (engine, dir) = engine("cut-short", &fake);
+        let planner = Planner::new(engine);
+        let config = DiveConfig::default();
+        let mut told = Vec::new();
+        for at in 0..3 {
+            planner.plan(&config, "", "x", "x", &FRAME, TIME).await.unwrap();
+            if at == 1 {
+                planner.memory.lock().await.told.pop_back();
+                planner.remember("all of them ran").await;
+            }
+            let body: Value = serde_json::from_str(&fake.seen.lock().unwrap()[at].body).unwrap();
+            let text = body["input"][1]["text"].as_str().unwrap().to_string();
+            told.push((text.contains(CUT_SHORT), text.matches("OUTCOME: ").count(), text.contains("OUTCOME: all of them ran\n")));
+        }
+        assert_eq!(told, [(false, 0, false), (true, 1, false), (false, 1, true)], "the end that is known takes its place");
         let _ = std::fs::remove_dir_all(dir);
     }
 
