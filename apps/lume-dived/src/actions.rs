@@ -23,6 +23,7 @@ use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
@@ -892,6 +893,34 @@ async fn send_text(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], typed:
 /// The reason of `lume-comp` for a text with characters an X11 app would get wrong.
 const NOT_TYPEABLE: &str = "text_not_typeable";
 
+/// Whether a window is of a program built on Chromium, which reads 16 bits of a key and shows another sign for
+/// what is above them.
+fn is_chromium(w: &WmWindow) -> bool {
+    let exe = std::fs::read_link(format!("/proc/{}/exe", w.pid)).unwrap_or_default();
+    let beside = format!("/proc/{}/root{}", w.pid, exe.with_file_name("chrome_100_percent.pak").display());
+    ["chrom", "brave", "vivaldi", "edge", "opera"].iter().any(|name| w.app_id.to_lowercase().contains(name)) || std::fs::exists(beside).unwrap_or(false)
+}
+
+fn is_cut(text: &str) -> bool {
+    text.chars().any(|c| u32::from(c) > 0xffff)
+}
+
+/// `text` without the signs that Chromium cuts, each with all that it is made of, nor the space of one alone.
+fn without_cut(text: &str) -> String {
+    let whole = |word: &str| word.graphemes(true).filter(|sign| !is_cut(sign)).collect::<String>();
+    text.split(' ').filter(|word| word.is_empty() || !whole(word).is_empty()).map(whole).collect::<Vec<_>>().join(" ")
+}
+
+/// The question before a text goes into `front` without its emoji, unless the user already said yes.
+fn ask_to_cut(st: &SharedState, front: Option<&WmWindow>, text: &str) -> Result<bool, String> {
+    let Some(front) = front.filter(|front| is_cut(text) && is_chromium(front)) else { return Ok(false) };
+    if without_cut(text).trim().is_empty() {
+        return Err(ONLY_CUT_SIGNS.into());
+    }
+    let agreed = st.turn_guard.told.contains(&format!("{CUTS_SIGNS} {}", front.id));
+    if agreed { Ok(true) } else { Err(only_the_user(Verdict::Ask(risk::Kind::Other)).unwrap_or_default().replace(OTHER, CUTS_SIGNS)) }
+}
+
 /// Types into a focused field and reads it back. `typed` gets what is known about the text as soon as
 /// it is sent. `Ok` when the step may go on, which for `submit` means that Enter may be pressed.
 async fn type_into(
@@ -1175,6 +1204,9 @@ fn lost_focus(field: &str) -> String {
 
 // Refusals before anything is typed or pressed: the step may be tried again another way.
 
+/// What the user is asked before a text goes without its emoji.
+const CUTS_SIGNS: &str = "this program changes emoji into other signs: the text can go without them";
+const ONLY_CUT_SIGNS: &str = "this program changes emoji into other signs, and there is nothing else in the text, so nothing was typed. Tell the user";
 pub const NO_FIELD: &str = "no text field has the keyboard, so nothing was typed. Click the field first, or give the step the \
      `element` of the field";
 pub const NO_FIELD_FOR_ENTER: &str = "no text field has the keyboard, so Enter was not pressed. Click the field first, or click \
@@ -1836,6 +1868,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 if moved {
                     return Err(FOCUS_MAY_MOVE.into());
                 }
+                ask_to_cut(&*shared.lock().await, Some(front), text)?;
                 let field = match &keyboard {
                     Keyboard::Field(field) => field,
                     // Asked about above.
@@ -2136,6 +2169,10 @@ async fn run_step(
             glide::scroll(shared, (x, y), *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
+            // Before the click that goes with it.
+            let wm = fresh_wm(shared).await;
+            let cut = ask_to_cut(&*shared.lock().await, focused_window(&wm), text)?;
+            let (text, left_out) = if cut { (&without_cut(text), ", without its emoji: tell the user") } else { (text, "") };
             if !at.is_empty() {
                 let aimed = resolve(shared, at, space).await?;
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
@@ -2154,7 +2191,7 @@ async fn run_step(
             let refused = match field {
                 Keyboard::Untold | Keyboard::Unknown if !text.split('\n').any(has_keys) => {
                     let known = typed_blind(shared, text, *submit, &window, typed).await?;
-                    return Ok(typed_line(*submit, known));
+                    return Ok(typed_line(*submit, known) + left_out);
                 }
                 Keyboard::Field(element) => {
                     ensure_focus(shared, &element).await?;
@@ -2168,7 +2205,7 @@ async fn run_step(
                         if *submit {
                             send(shared, std::slice::from_ref(&enter)).await?;
                         }
-                        Ok(typed_line(*submit, known))
+                        Ok(typed_line(*submit, known) + left_out)
                     };
                     return meaning(Meant::keys_to(&element, &window), work).await;
                 }
@@ -4201,6 +4238,49 @@ mod tests {
                 let desk = desk.lock().unwrap();
                 assert_eq!((desk.texts(), desk.acted.len()), (3, 0));
             });
+        }
+
+        #[test]
+        fn what_chromium_would_cut_is_asked_about_before_it_is_typed() {
+            let desk = Desk { app: "google-chrome", ..Desk::new(Some(0), vec![widget("Buscar", ENTRY, ""), widget("Recado", ENTRY, "")]) };
+            on("what_chromium_would_cut_is_asked_about_before_it_is_typed", desk, async |shared, desk| {
+                let text = "bom dia 👩\u{200d}🔬 Ana 🙂";
+                let there = json!({ "type": "type_text", "target": "Recado", "text": text });
+                for step in [types(text), sends(text), there] {
+                    let error = run(&shared, &[step]).await.error.unwrap();
+                    assert!(error.starts_with(ONLY_THE_USER) && error.contains(CUTS_SIGNS), "{error}");
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                }
+                let raw = [DiveInputOp::TypeText { text: text.into() }];
+                assert!(dispatch_ops(&shared, &raw).await.unwrap_err().contains(CUTS_SIGNS));
+                assert!(desk.lock().unwrap().sent.is_empty(), "not even a click");
+                // the user said yes, once for all of the request, and it is sent as any other
+                let yes = format!("{CUTS_SIGNS} 1");
+                shared.lock().await.turn_guard.told.push(yes.clone());
+                let report = run(&shared, &[sends(text)]).await;
+                assert_eq!((report.error.as_deref(), report.typed.as_slice()), (None, &[Typed::Checked][..]));
+                assert!(report.done[0].contains("without its emoji"));
+                assert_eq!(desk.lock().unwrap().acted, ["sent bom dia Ana"]);
+                assert_eq!(run(&shared, &[types("🙂🙂")]).await.error.as_deref(), Some(ONLY_CUT_SIGNS));
+                // others type what they get, and so does this one when nothing is cut
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[types("ação – 5 € ✓ 日本")]).await.error, None);
+                desk.lock().unwrap().app = "firefox";
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &[types(text)]).await;
+                assert_eq!((report.error, desk.lock().unwrap().widgets[0].text.clone()), (None, text.to_string()));
+            });
+        }
+
+        #[test]
+        fn a_sign_goes_with_all_that_it_is_made_of() {
+            for (text, left) in [
+                ("oi 👍🏽!", "oi !"), ("🇧🇷 Brasil", "Brasil"), ("a 👨\u{200d}👩\u{200d}👧 b", "a b"), ("fim🙂.", "fim."), ("um\n🙂\ndois", "um\n\ndois"), ("dois  espaços", "dois  espaços"), ("e\u{301} ✓ – €", "e\u{301} ✓ – €"), ("🙂", ""),
+            ] {
+                assert_eq!(without_cut(text), left, "{text}");
+            }
+            let me = |app: &str| WmWindow { app_id: app.into(), pid: std::process::id() as _, ..WmWindow::default() };
+            assert!(is_chromium(&me("org.chromium.Chromium")) && !is_chromium(&me("firefox")) && !is_chromium(&me("org.gnome.Evince")));
         }
 
         #[test]

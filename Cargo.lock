@@ -5658,6 +5658,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
  "zbus 5.19.0",
 ]
 
