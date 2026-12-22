@@ -806,7 +806,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
     }
 }
 
-pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, so nothing was sent";
+pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, or a menu of another window is open, so nothing was sent";
 
 /// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key.
 pub(crate) const MENU_OPEN: &str = "a menu is open over the window, so nothing was sent. To choose an entry, click on it, by its \
@@ -1126,6 +1126,10 @@ async fn resolve_inner(
             }
         }
         let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
+        if scene.menu_open() && !in_menu && Box::pin(scene_now(shared)).await.menu_open() {
+            // The picture would find it on the page, under the menu or beside it.
+            return Err(MENU_OPEN.into());
+        }
         return aim_visually(shared, &scene, text, in_menu).await;
     }
     if let Some((mut x, mut y)) = target.point {
@@ -2041,7 +2045,7 @@ async fn steps_now(
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     // The menu closes for a click beside it too.
-    report.unseen = in_menu && report.ok() && only_the_menu(&before, &after, &hand.known);
+    report.unseen = in_menu && only_the_menu(&before, &after, &hand.known);
     if report.unseen {
         changed = "it was in a menu, and nothing shows that the entry was chosen: look before saying that it is done".into();
     }

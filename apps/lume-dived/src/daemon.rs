@@ -187,6 +187,8 @@ pub(crate) struct SharedState {
     pub(crate) stops: u64,
     /// Requests under way that take the controls (`while_connected`).
     holders: usize,
+    /// How many of them are of programs outside, and act: one that only takes pictures is none.
+    outside_at_work: usize,
     /// The number of the lease a task has now (`HeldLease`), and the generation of that task: see `lent`.
     lent_to: Option<(u64, u64)>,
     /// The last turn that had a lease: it gets no other.
@@ -298,6 +300,7 @@ impl SharedState {
             lease_gate: Arc::new(Mutex::new(())),
             stops: 0,
             holders: 0,
+            outside_at_work: 0,
             lent_to: None,
             deaf: true,
             misses: 0,
@@ -553,6 +556,21 @@ impl SharedState {
         self.comp_turn.as_ref().or(ear).map(|turn| turn.number)
     }
 
+    /// Whether the turn that runs is of a program outside, and something of it went out or is on its way.
+    fn outside_acted(&self) -> bool {
+        self.turn_of_outside.is_some_and(|before| self.sent() != before || self.lent_to.is_some())
+    }
+
+    /// The one place where a turn lets go of what lume-comp has open for it. However it ended, the program outside that
+    /// asked for it may ask again, so lume-comp goes on listening, with no moment in between.
+    fn let_go_of_turn(&mut self) {
+        let acted = self.outside_acted();
+        self.turn_of_outside = None;
+        if let Some(turn) = self.comp_turn.take().filter(|_| acted && !self.status.outside_shut && self.config.enabled) {
+            self.hear_outside(turn);
+        }
+    }
+
     /// Esc twice is listened for from now on for so long, with what lume-comp has open already.
     fn hear_outside(&mut self, turn: CompTurn) {
         self.ear = Some(Ear { turn, until: Instant::now() + self.hears_outside_for });
@@ -615,6 +633,10 @@ impl SharedState {
     /// The lease is gone and nobody gave it back. Without one Esc twice stops nothing, so what runs
     /// ends here and gets no other.
     fn lose_control(&mut self) {
+        if self.outside_acted() {
+            // Nor does anybody hear it for the next request of the program that asked for this one.
+            self.shut_outside(true);
+        }
         self.end_what_runs(LOST);
     }
 
@@ -731,7 +753,7 @@ impl SharedState {
         // Dropping `DiveLeaseClient` immediately closes the lease socket, causing
         // `lume-comp` to revoke the lease and release any synthetically held inputs.
         self.lease = None;
-        self.comp_turn = None;
+        self.let_go_of_turn();
         self.status.lease_active = false;
         self.status.phase = phase;
         if let Some(msg) = message {
@@ -1166,7 +1188,7 @@ fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn
         return;
     }
     // The lock screen ends what listens as well, and what is pressed after it would not be heard.
-    if reason == DiveAbortReason::DoubleEscape || st.ear.is_some() {
+    if reason == DiveAbortReason::DoubleEscape || st.ear.is_some() || st.outside_acted() {
         st.shut_outside(true);
     }
     // Esc twice on a turn that ended may be heard only after the next one began. In any doubt it is of
@@ -1262,7 +1284,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
                 () = woken.notified() => {}
                 () = over => {
                     let mut st = shared.lock().await;
-                    let busy = st.holders > 0;
+                    let busy = st.outside_at_work > 0;
                     let Some(ear) = st.ear.as_mut().filter(|ear| ear.turn.number == number) else { return };
                     if ear.until > Instant::now() {
                         continue;
@@ -1402,11 +1424,16 @@ async fn while_connected(
     shared: &Arc<Mutex<SharedState>>,
     lines: &mut ClientLines,
     waiting: &mut VecDeque<String>,
-    delivered: &AtomicBool,
+    delivered: Option<&AtomicBool>,
     work: impl std::future::Future<Output = DaemonReply> + Send + 'static,
 ) -> Option<DaemonReply> {
     const AHEAD: usize = 16;
-    shared.lock().await.holders += 1;
+    let acts = usize::from(delivered.is_some());
+    {
+        let mut st = shared.lock().await;
+        st.holders += 1;
+        st.outside_at_work += acts;
+    }
     let mut task = tokio::spawn(work);
     let reply = loop {
         tokio::select! {
@@ -1423,11 +1450,12 @@ async fn while_connected(
             }
         }
     };
-    if delivered.load(Ordering::Acquire) {
+    if delivered.is_some_and(|delivered| delivered.load(Ordering::Acquire)) {
         listen_after_outside(shared).await;
     }
     let mut st = shared.lock().await;
     st.holders -= 1;
+    st.outside_at_work -= acts;
     if st.holders == 0 && !st.turn_open && !st.status.voice_listening {
         st.lease = None;
         st.set_lease_active(false);
@@ -1560,7 +1588,7 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
             }
         };
         let reply = if takes_controls {
-            match while_connected(&shared, &mut lines, &mut waiting, &delivered, work).await {
+            match while_connected(&shared, &mut lines, &mut waiting, outside.then_some(&*delivered), work).await {
                 Some(reply) => reply,
                 None => return Ok(()),
             }
@@ -2589,13 +2617,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     st.unsure_text = false;
     st.active_cancel = None;
     st.lease = None;
-    let held = st.comp_turn.take();
-    if st.turn_of_outside.take().is_some_and(|before| st.sent() != before) && !st.status.outside_shut && st.config.enabled {
-        // The program that asked for it may ask again: lume-comp goes on listening, with no moment in between.
-        if let Some(turn) = held {
-            st.hear_outside(turn);
-        }
-    }
+    st.let_go_of_turn();
     st.only_looks = None;
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
@@ -2728,7 +2750,7 @@ async fn start_prompt_turn(
         st.stopped_by = None;
         // It begins with nothing of before.
         st.lease = None;
-        st.comp_turn = None;
+        st.let_go_of_turn();
         st.front = Front::default();
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
@@ -3096,7 +3118,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
-    (crate::actions::BUTTON_HELD, "você ficou com o botão do mouse apertado, então o Dive não mexeu ali"),
+    (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
     (crate::actions::MENU_OPEN, "há um menu aberto; o Esc o fecha"),
     (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
@@ -10574,7 +10596,7 @@ pub(crate) mod tests {
         let epoch = shared.lock().await.turn_gen;
         in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
         later(&mut *shared.lock().await, Duration::from_secs(2));
-        let (told, heard) = lume_wm::dive_feed::dive_feed();
+        let (told, heard) = lume_wm::dive_feed();
         told.tell(DiveStreamEvent::State(showing(&["1", "2"], Some("2"))));
         let ended = tokio::select! {
             () = listen(&shared, heard) => panic!("it still listens"),
@@ -10907,7 +10929,7 @@ pub(crate) mod tests {
             assert!(owned.lock().await.lease.is_none(), "breaks off here, with the lease held");
             DaemonReply::ok()
         };
-        let reply = while_connected(&shared, &mut BufReader::new(read).lines(), &mut VecDeque::new(), &AtomicBool::new(false), work).await;
+        let reply = while_connected(&shared, &mut BufReader::new(read).lines(), &mut VecDeque::new(), None, work).await;
         assert!(!reply.unwrap().ok);
         let st = shared.lock().await;
         assert!(st.lease.is_none() && !st.status.lease_active && st.holders == 0);

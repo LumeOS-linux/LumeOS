@@ -213,3 +213,67 @@ async fn a_request_that_a_program_makes_is_listened_after_as_well() {
         }
     }
 }
+
+/// R-PILHA, N1: however the request of a program ends, Esc twice after it is heard, or nobody outside acts.
+#[tokio::test]
+async fn a_request_of_a_program_that_is_cut_short_is_listened_after_as_well() {
+    for (name, shuts) in [("stop", false), ("replaced", false), ("users", false), ("left", false), ("locked", true), ("lost", true), ("on-its-way", false)] {
+        let (shared, seen, _) = begins(&format!("turn-short-{name}"), LONG);
+        let slow = FakeCli::mute(&format!("turn-short-{name}"));
+        shared.lock().await.config.claude_bin = Some(slow.bin.clone());
+        assert!(asks_as(&shared, Peer::Other, &a_prompt("compara os dois projetos")).await.ok, "{name}");
+        until("it has the controls", async || shared.lock().await.lease.is_some()).await;
+        let (turn, epoch) = {
+            let st = shared.lock().await;
+            (st.turns, st.turn_gen)
+        };
+        assert!(shared.lock().await.turn_of_outside.is_some(), "{name}");
+        if name == "on-its-way" {
+            // its answer did not come yet, so nobody counted it
+            shared.lock().await.lent_to = Some((1, epoch));
+        } else {
+            in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
+        }
+        match name {
+            "stop" | "on-its-way" => assert!(asks_as(&shared, Peer::Other, &ClientRequest::Stop).await.ok),
+            "replaced" => assert!(asks_as(&shared, Peer::Other, &a_prompt("compara os outros dois projetos")).await.ok),
+            "users" => assert!(asks_as(&shared, Peer::Hud, &a_prompt("compara os outros dois projetos")).await.ok),
+            "left" => shared.lock().await.end_what_runs(FRONT_MOVED),
+            "locked" => on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::SessionLocked, Some(turn)),
+            _ => unheard(&mut *shared.lock().await),
+        }
+        if shuts {
+            assert!(shared.lock().await.status.outside_shut && ear(&shared).await.is_none(), "{name}");
+        } else {
+            assert_eq!(ear(&shared).await, Some(turn), "{name}: on the connection that it had");
+            assert!(!turns(&seen).1.contains(&turn), "{name}");
+            // two presses for one that was replaced and the one that runs
+            on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, Some(turn));
+        }
+        let before = inputs(&seen);
+        for act in [a_key(), a_prompt("rola pra baixo")] {
+            assert_eq!(asks_as(&shared, Peer::Other, &act).await.error.as_deref(), Some(crate::peer::OUTSIDE_SHUT), "{name}");
+        }
+        assert_eq!(inputs(&seen), before, "{name}");
+    }
+    // one that did nothing leaves nothing
+    let (shared, _, _) = begins("turn-short-quiet", LONG);
+    let slow = FakeCli::mute("turn-short-quiet");
+    shared.lock().await.config.claude_bin = Some(slow.bin.clone());
+    assert!(asks_as(&shared, Peer::Other, &a_prompt("compara os dois projetos")).await.ok);
+    until("it has the controls", async || shared.lock().await.lease.is_some()).await;
+    assert!(asks_as(&shared, Peer::Other, &ClientRequest::Stop).await.ok);
+    assert!(ear(&shared).await.is_none() && !shared.lock().await.status.outside_shut);
+}
+
+/// R-PILHA, m1.
+#[tokio::test]
+async fn a_program_that_takes_pictures_all_along_does_not_make_it_longer() {
+    let (shared, _, _) = begins("turn-pictures", Duration::from_millis(250));
+    assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
+    let began = Instant::now();
+    // a picture that takes its time is there as it runs out
+    shared.lock().await.holders += 1;
+    until("it ends", async || ear(&shared).await.is_none()).await;
+    assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+}
