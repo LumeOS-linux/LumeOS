@@ -73,11 +73,16 @@ const WAIT_DEFAULT: Duration = Duration::from_secs(10);
 const WAIT_MOST: Duration = Duration::from_secs(30);
 /// All the waits of a batch together. A quick step of a typed prompt has 60 s for everything.
 const WAITS_PER_BATCH: Duration = Duration::from_secs(30);
+/// Waits and targets of a batch of a prompt together. No step begins after it, so that the last one
+/// and the look at the result still fit in the 60 s of a quick step. Programs on MCP have no such limit.
+const MOST_PER_BATCH: Duration = Duration::from_secs(45);
 /// How long a window must stand still to count as ready.
 const WAIT_CALM: Duration = Duration::from_millis(700);
 const ELSEWHERE: &str = "another window or page came to the front while waiting, so nothing was done there";
 const STILL_LEAVING: &str = "the link was clicked and its page has not come yet, so nothing was done on the old one. \
      If it is a download, go on in a new batch";
+const WAITS_OVER: &str = "this batch has no time left to wait, so nothing was looked at. Go on in a new batch";
+const BATCH_OVER: &str = "this batch took too long, so this step and the ones after it were not done. Go on in a new batch";
 const STOPPED_WAITING: &str = "stopped while waiting: the user spoke or took the controls back";
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
@@ -612,6 +617,14 @@ struct Trail {
     more: bool,
     /// Time spent in `wait` steps.
     waited: Duration,
+    /// When the batch must be over, if it has to be.
+    deadline: Option<Instant>,
+}
+
+impl Trail {
+    fn left(&self) -> Duration {
+        self.deadline.map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()))
+    }
 }
 
 /// How long a target that is not there yet is worth waiting for. A window that stands still is given
@@ -1023,7 +1036,7 @@ async fn resolve(
     // The picture, the look at the app and the scroll to the target all end with the user's stop.
     let outcome = unless_stopped(
         shared,
-        tokio::time::timeout(MOST_PER_TARGET, resolve_inner(shared, target, space, &wm, trail)),
+        tokio::time::timeout(MOST_PER_TARGET.min(trail.left()), resolve_inner(shared, target, space, &wm, trail)),
     )
     .await
     .and_then(|found| found.unwrap_or_else(|_| Err("it did not show up in time".into())));
@@ -1501,7 +1514,8 @@ async fn steps_now(
     }
 
     let mut report = Report::default();
-    let mut trail = Trail::default();
+    let deadline = (actor == Actor::Voice).then(|| Instant::now() + MOST_PER_BATCH);
+    let mut trail = Trail { deadline, ..Trail::default() };
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
     let mut last_step = 0;
@@ -1511,6 +1525,11 @@ async fn steps_now(
         if shared.lock().await.halt.load(Ordering::Acquire) != halted_before {
             report.error = Some("stopped before this step: the user spoke or took the controls back".into());
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
+            break;
+        }
+        if trail.left().is_zero() {
+            report.error = Some(BATCH_OVER.into());
+            trace::emit("action.late", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
         last_step = i;
@@ -1628,6 +1647,11 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
     }
 }
 
+/// Whether a click on a link takes this page away. The middle button opens a tab, the right one a menu.
+fn opens_here(button: DiveMouseButton) -> bool {
+    button == DiveMouseButton::Left
+}
+
 /// Where the link about to be clicked goes, when it goes to another page.
 async fn link_ahead(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> Option<Leaving> {
     let link = aimed.element.as_ref().filter(|e| e.role == "link")?;
@@ -1652,7 +1676,7 @@ async fn run_step(
             let aimed = resolve(shared, at, space, trail).await?;
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
-            let leaving = if trail.more { link_ahead(shared, &aimed).await } else { None };
+            let leaving = if trail.more && opens_here(*button) { link_ahead(shared, &aimed).await } else { None };
             press(shared, &aimed, *button, *count).await?;
             trail.leaving = leaving;
             trail.click = Some(aimed);
@@ -1720,7 +1744,12 @@ async fn run_step(
         }
         Step::Wait { until, limit } => {
             let started = Instant::now();
-            let limit = (*limit).min(WAITS_PER_BATCH.saturating_sub(trail.waited));
+            // The keyboard may be in another field by the end: what is typed next asks where it is.
+            trail.click = None;
+            let limit = (*limit).min(WAITS_PER_BATCH.saturating_sub(trail.waited)).min(trail.left());
+            if limit.is_zero() {
+                return Err(WAITS_OVER.into());
+            }
             let outcome = wait_until(shared, until, limit, trail).await;
             trail.waited += started.elapsed();
             outcome
@@ -1992,7 +2021,14 @@ mod tests {
         st.status.mode = DiveMode::Act;
         st.config.enabled = true;
         st.wm_state = WmState {
-            windows: vec![WmWindow { id: "1".into(), app_id: "firefox".into(), focused: true, ..WmWindow::default() }],
+            windows: vec![WmWindow {
+                id: "1".into(),
+                app_id: "firefox".into(),
+                // A program that can be looked up, or no input would be sent to it anyway.
+                pid: std::process::id(),
+                focused: true,
+                ..WmWindow::default()
+            }],
             focused_window: Some("1".into()),
             ..WmState::default()
         };
@@ -2131,6 +2167,9 @@ mod tests {
         assert!(report.done.is_empty() && started.elapsed() < Duration::from_millis(1000));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(inputs.load(Ordering::Acquire), 0, "nothing reached the screen after the unlock");
+        // The same key does get there on an unlocked screen.
+        let report = run_steps(&shared, &steps[1..], None, None, Actor::Agent).await;
+        assert_eq!((report.error, inputs.load(Ordering::Acquire)), (None, 1));
     }
 
     #[tokio::test]
@@ -2193,7 +2232,9 @@ mod tests {
         let second = Patience { started: began, moved: Some(at(0)) };
         assert!(second.over(at(12_100), true) && second.over(at(8000), false));
         assert!(MOST_LOADING < MOST_PER_TARGET);
-        assert!(WAITS_PER_BATCH + MOST_PER_TARGET < Duration::from_secs(60), "the daemon gives a quick step 60 s");
+        // The last step begins before the limit and its looks end with it. What is left is for the
+        // looks at the result.
+        assert!(MOST_PER_BATCH + Duration::from_secs(10) < Duration::from_secs(60), "a quick step has 60 s");
     }
 
     #[tokio::test]
@@ -2253,5 +2294,41 @@ mod tests {
             assert_eq!(refused.map(|_| ()), Err(STILL_LEAVING.to_string()), "{target:?}");
         }
         assert!(resolve(&shared, &point, Some("global"), &Trail::default()).await.is_ok(), "nothing is leaving");
+    }
+
+    #[tokio::test]
+    async fn typing_after_a_wait_does_not_go_back_to_the_field_before_it() {
+        let shared = nowhere();
+        let mut field = Scene::listing("1", "/a", &[("Campo A", true)]).elements[0].clone();
+        field.role = "entry";
+        let clicked = Aimed { point: (1.0, 1.0), element: Some(field), method: "name".into(), hit_test: "pass" };
+        let mut trail = Trail { click: Some(clicked), ..Trail::default() };
+        let wait = Step::Wait { until: Until::Calm, limit: Duration::from_secs(3) };
+        run_step(&shared, &wait, None, None, Actor::Agent, &mut trail).await.unwrap();
+        assert!(trail.click.is_none(), "the field is asked for again");
+    }
+
+    #[test]
+    fn only_the_left_button_leaves_the_page() {
+        assert!(opens_here(DiveMouseButton::Left));
+        assert!(!opens_here(DiveMouseButton::Middle) && !opens_here(DiveMouseButton::Right));
+    }
+
+    #[tokio::test]
+    async fn a_batch_without_time_left_says_so_instead_of_waiting_blindly() {
+        let shared = nowhere();
+        let calm = Step::Wait { until: Until::Calm, limit: Duration::from_secs(5) };
+        let mut spent = Trail { waited: WAITS_PER_BATCH, ..Trail::default() };
+        let mut late = Trail { deadline: Some(Instant::now()), ..Trail::default() };
+        for trail in [&mut spent, &mut late] {
+            let outcome = run_step(&shared, &calm, None, None, Actor::Voice, trail).await;
+            assert_eq!(outcome, Err(WAITS_OVER.to_string()));
+        }
+        // A target does not outlive the batch either.
+        let trail = Trail { deadline: Some(Instant::now() + Duration::from_millis(200)), acted: Some(Instant::now()), ..Trail::default() };
+        let target = Target { text: Some("nunca".into()), ..Target::default() };
+        let started = Instant::now();
+        assert!(resolve(&shared, &target, None, &trail).await.is_err());
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
     }
 }
