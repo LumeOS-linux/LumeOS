@@ -61,6 +61,9 @@ pub struct State<T> {
     /// The latest seat which got an event.
     pub(crate) latest_seat: Option<ObjectId>,
 
+    /// Seat a pointer button was last pressed on.
+    pub(crate) press_seat: Option<ObjectId>,
+
     pub(crate) loop_handle: LoopHandle<'static, Self>,
     pub(crate) queue_handle: QueueHandle<Self>,
 
@@ -119,6 +122,7 @@ impl<T: 'static + Clone> State<T> {
             data_device_manager_state,
             data_sources: Vec::new(),
             latest_seat: None,
+            press_seat: None,
             loop_handle,
             exit: false,
             seat_state,
@@ -402,8 +406,13 @@ impl<T: 'static + Clone> PointerHandler for State<T> {
         let mut updated_serial = false;
         for event in events {
             match event.kind {
-                PointerEventKind::Press { serial, .. }
-                | PointerEventKind::Release { serial, .. } => {
+                PointerEventKind::Press { serial, .. } => {
+                    updated_serial = true;
+                    seat_state.latest_serial = serial;
+                    seat_state.press_serial = Some(serial);
+                    self.press_seat = Some(seat_id.clone());
+                },
+                PointerEventKind::Release { serial, .. } => {
                     updated_serial = true;
                     seat_state.latest_serial = serial;
                 },
@@ -752,6 +761,17 @@ pub(crate) struct ClipboardSeatState {
 
     /// The latest serial used to set the selection content.
     pub(crate) latest_serial: u32,
+
+    /// The serial of the last button press. A drag is started with it: the
+    /// compositor denies one of a key pressed since (Ctrl, to copy).
+    press_serial: Option<u32>,
+}
+
+impl ClipboardSeatState {
+    /// The serial to start a drag with.
+    pub(crate) fn drag_serial(&self) -> u32 {
+        self.press_serial.unwrap_or(self.latest_serial)
+    }
 }
 
 impl Drop for ClipboardSeatState {
