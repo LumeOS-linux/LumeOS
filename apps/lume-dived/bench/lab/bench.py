@@ -193,6 +193,9 @@ def placed(here, script):
     out, state = json.loads(json.dumps(script)), here.state()
     wide, high = here.size
     for step in (s for turn in out for s in turn.get("act") or []):
+        if past := step.pop("past", None):  # points of the desktop from the corner of a window, for what is outside of it
+            w = next(w for w in state["windows"] if past[0].lower() in f"{w['app_id']} {w['title']}".lower())
+            step["share"] = [(w["x"] + past[1]) / wide, (w["y"] + past[2]) / high]
         if spot := step.pop("spot", None):
             w = next(w for w in state["windows"] if spot[0].lower() in f"{w['app_id']} {w['title']}".lower())
             step["share"] = [(w["x"] + w["width"] * spot[1]) / wide, (w["y"] + w["height"] * spot[2]) / high]
@@ -228,7 +231,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
     try:
-        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, settled=bool(hud)) as here:
+        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late, apps=case.apps, files=case.files, settled=bool(hud) or name.startswith("menu-")) as here:
             root, web = here.root, here.web
             config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}

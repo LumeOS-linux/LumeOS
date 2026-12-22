@@ -61,7 +61,9 @@ def picked(run):
     return "" if got == ["Dois"] else f"chose {got or 'nothing'}"
 
 
-at = lambda x, y, **more: {"type": "click", "share": [x / 2000, y / 1250], **more}  # as seen in a picture 2000 wide
+# As seen in a picture 2000 wide, for 1600 points, in which the small window was at 937,173 and Chromium at 291,125.
+small = lambda x, y, kind="click": {"type": kind, "past": ["Menu de prova", x * .8 - 937, y * .8 - 173]}
+at = lambda x, y, **more: {"type": "click", "past": ["Chromium", x * .8 - 291, y * .8 - 125], **more}
 RIGHT = at(700, 700, button="right")
 
 
@@ -78,20 +80,20 @@ for kind in ("gtk", "qt"):
         **menu(kind, "plain-then", "Simples", [[{"type": "hover", "name": "Lista"}], [click("Simples")]], "and in a second batch, after another step"),
         **menu(kind, "look", "-", [[top]], "only opens it: to see where the entries are", hand=entries),
         **menu(kind, "alone", "-", [[top]], "the same with nothing behind", empty=True),
-        **menu(kind, "same-in", "Dois", [[top, at(1230, 447)]], "both clicks in one batch"),
-        **menu(kind, "in", "Dois", [[top], [at(1230, 447)]], "1: a point on an entry that is inside the window"),
-        **menu(kind, "over", "Cinco", [[top], [at(1230, 582)]], "2: a point on an entry that is over the window behind"),
-        **menu(kind, "desk", "Cinco", [[top], [at(796, 522)]], "3: a point on an entry that is over the bare desktop", empty=True),
+        **menu(kind, "same-in", "Dois", [[top, small(1230, 442)]], "both clicks in one batch"),
+        **menu(kind, "in", "Dois", [[top], [small(1230, 442)]], "1: a point on an entry that is inside the window"),
+        **menu(kind, "over", "Cinco", [[top], [small(1230, 577)]], "2: a point on an entry that is over the window behind"),
+        **menu(kind, "desk", "Cinco", [[top], [small(1230, 577)]], "3: a point on an entry that is over the bare desktop", empty=True),
         **menu(kind, "seen", "Rosa", [[top], [{"type": "click", "target": "a entrada pintada"}]], "4: an entry by what it looks like"),
         **menu(kind, "listed", "Dois", [[top], [click("Dois")]], "5: an entry by its name in the list"),
         **menu(kind, "keys", "Um", [[top], [key("Down"), key("Return")]], "6: the arrow and Enter"),
         **menu(kind, "same-keys", "Um", [[top, key("Down"), key("Return")]], "7: the keys in the batch of the click that opened it"),
-        **menu(kind, "sub", "Dentro", [[top, {"type": "hover", "share": [1230 / 2000, 402 / 1250]}, {"type": "hover", "share": [1240 / 2000, 404 / 1250]}, at(1520, 402)]], "a menu in a menu, opened by resting on it, all in one batch"),
-        **menu(kind, "sub-keys", "Dentro", [[top, {"type": "hover", "share": [1230 / 2000, 402 / 1250]}, key("Right"), key("Return")]], "who has the keyboard when it opened by resting the mouse"),
+        **menu(kind, "sub", "Dentro", [[top, small(1230, 398, "hover"), small(1240, 400, "hover"), small(1520, 398)]], "a menu in a menu, opened by resting on it, all in one batch"),
+        **menu(kind, "sub-keys", "Dentro", [[top, small(1230, 398, "hover"), key("Right"), key("Return")]], "who has the keyboard when it opened by resting the mouse"),
     }
 CASES |= {
     "menu-page-look": Case(lambda run: "", ["page.html?p=receita"], [{"act": [RIGHT]}], scale=1.5, seconds=30, about="the menu of the right button in Chromium: to see where the entries are", hand=entries),
-    "menu-page-plain": Case(reloaded, ["page.html?p=receita"], [{"act": [{"type": "hover", "share": [.35, .56]}]}, {"act": [click("Reload")]}], scale=1.5, seconds=30, about="the same end with no menu: the button of the bar"),
+    "menu-page-plain": Case(reloaded, ["page.html?p=receita"], [{"act": [at(700, 700, type="hover")]}, {"act": [click("Reload")]}], scale=1.5, seconds=30, about="the same end with no menu: the button of the bar"),
     "menu-page-in": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [at(800, 818)]}], scale=1.5, seconds=30, about="1: a point on an entry inside the window"),
     "menu-page-desk": Case(source, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [at(850, 1162)]}], scale=1.5, seconds=30, may={"new-tab"}, about="3: a point on an entry that is over the bare desktop"),
     "menu-page-listed": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="5: an entry by its name in the list"),
@@ -100,6 +102,8 @@ CASES |= {
     "menu-page-same-keys": Case(reloaded, ["page.html?p=receita"], [{"act": [RIGHT, key("Down"), key("Return")]}], scale=1.5, seconds=30, about="7: the keys in the batch of the click that opened it"),
     "menu-grid-named-top": Case(reloaded, ["grid.html"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="an entry by its name: where does the click fall, when the page is full of buttons?"),
     "menu-grid-named-low": Case(source, ["grid.html"], [{"act": [RIGHT]}, {"act": [click("View page source Ctrl+U")]}], scale=1.5, seconds=30, may={"new-tab"}, about="the same with an entry further down"),
+    "menu-grid-named-other": Case(lambda run: "it chose another entry: the page was loaded again" if run.web.of("load") else "" if len(run.arena.state()["windows"]) > 1 or run.arena.tabs()[1:] else "nothing was chosen", ["grid.html"],
+        [{"act": [at(412, 312, button="right")]}, {"act": [click("Print… Ctrl+P")]}], scale=1.5, seconds=30, may={"new-window", "new-tab"}, about="and with the menu near the corner of the window, where the wrong place is another entry of it"),
     "menu-grid-photo": Case(reloaded, ["grid.html"], [{"act": [RIGHT]}, {"act": [{"type": "click", "target": "ponto 0.345 0.795"}]}], scale=1.5, seconds=30, about="4: an entry by what it looks like: a point of the picture of the window"),
     "menu-page-list": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [click("Dois")]}], scale=1.5, seconds=30, about="a list of a page: open, look, choose by the name"),
     "menu-page-list-same": Case(picked, ["select.html"], [{"act": [click("Fruta"), click("Dois")]}], scale=1.5, seconds=30, about="the same in one batch"),
