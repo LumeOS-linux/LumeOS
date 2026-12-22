@@ -4,6 +4,7 @@
 //! strip show, recomputed by `refresh` after every change, never in `view`.
 
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,28 +12,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cosmic_edit::Config;
 use cosmic_edit::tab::EditorTab;
 use cosmic_text::{Edit, LineEnding};
+use serde::{Deserialize, Serialize};
 
 /// Last-seen file metadata on disk, used to tell our own saves apart from
 /// external edits without re-reading the file on every inotify event.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DiskStamp {
-    modified: Option<SystemTime>,
+    /// Seconds and nanoseconds since 1970, below zero before it.
+    modified: (i64, i64),
     len: u64,
-    #[cfg(unix)]
+    /// Not kept in the session: some file systems give another one on each mount.
+    #[serde(skip)]
     ino: u64,
 }
 
 impl DiskStamp {
     pub fn read(path: &Path) -> Option<Self> {
         let meta = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            modified: meta.modified().ok(),
-            len: meta.len(),
-            #[cfg(unix)]
-            ino: meta.ino(),
-        })
+        Some(Self { modified: (meta.mtime(), meta.mtime_nsec()), len: meta.len(), ino: meta.ino() })
+    }
+
+    /// Whether the file is as it was when a session kept `kept`.
+    pub fn is_as_kept(&self, kept: &Self) -> bool {
+        (self.modified, self.len) == (kept.modified, kept.len)
     }
 }
 
