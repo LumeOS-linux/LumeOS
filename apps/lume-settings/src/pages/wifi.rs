@@ -20,6 +20,7 @@ use cosmic::widget;
 use super::Ctx;
 use crate::look::{Look, mix};
 use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
+use lume_settings_core::clipboard;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -100,7 +101,11 @@ pub struct Page {
     details_has_pw: bool,
     details_show_pw: bool,
     details_copied: bool,
+    /// The last copy did not go: the button says so until it is pressed again.
+    details_copy_failed: bool,
     copy_gen: u64,
+    /// What puts the password on the clipboard; the tests put their own.
+    copy_secret: fn(&str) -> Result<(), String>,
 
     /// Smooth spring-scale + fade open/close animation state for the Tahoe sheet.
     modal_born: Option<Instant>,
@@ -137,6 +142,7 @@ pub enum Msg {
     PasswordLoaded(String, Option<String>),
     ToggleRevealPassword,
     CopyPassword,
+    CopyDone { generation: u64, ok: bool },
     CopyFlashDone(u64),
     CloseDetails,
     ToggleConnectReveal,
@@ -176,6 +182,9 @@ impl fmt::Debug for Msg {
             Msg::PasswordLoaded(n, r) => f.debug_tuple("PasswordLoaded").field(n).field(&r.as_ref().map(|_| "<redacted>")).finish(),
             Msg::ToggleRevealPassword => f.write_str("ToggleRevealPassword"),
             Msg::CopyPassword => f.write_str("CopyPassword"),
+            Msg::CopyDone { generation, ok } => {
+                f.debug_struct("CopyDone").field("generation", generation).field("ok", ok).finish()
+            }
             Msg::CopyFlashDone(g) => f.debug_tuple("CopyFlashDone").field(g).finish(),
             Msg::CloseDetails => f.write_str("CloseDetails"),
             Msg::ToggleConnectReveal => f.write_str("ToggleConnectReveal"),
@@ -258,7 +267,9 @@ impl Page {
             details_has_pw: false,
             details_show_pw: false,
             details_copied: false,
+            details_copy_failed: false,
             copy_gen: 0,
+            copy_secret: clipboard::copy_secret,
             modal_born: None,
             modal_closing: None,
         };
@@ -467,7 +478,7 @@ impl Page {
                 self.details_has_pw = false;
                 self.details_loading = true;
                 self.details_show_pw = false;
-                self.details_copied = false;
+                self.forget_copy();
                 self.modal_born = Some(Instant::now());
                 self.modal_closing = None;
                 return Task::future(async move {
@@ -494,17 +505,33 @@ impl Page {
                 if !self.details_has_pw {
                     return Task::none();
                 }
-                self.details_copied = true;
-                self.copy_gen = self.copy_gen.wrapping_add(1);
+                self.forget_copy();
                 let generation = self.copy_gen;
-                // Write directly to the Wayland clipboard instead of spawning
-                // `wl-copy <password>`, keeping the PSK out of process argv.
-                let copy = cosmic::iced::clipboard::write(self.details_password.as_str().to_string());
-                let clear = Task::future(async move {
-                    tokio::time::sleep(COPY_FLASH).await;
-                    Msg::CopyFlashDone(generation)
+                // iced's own clipboard cannot mark a secret, and unmarked it
+                // would go to the history and to the other devices.
+                let (copy, password) = (self.copy_secret, self.details_password.clone());
+                return Task::future(async move {
+                    let copied = tokio::task::spawn_blocking(move || copy(password.as_str()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    if let Err(e) = &copied {
+                        log::warn!("wifi: password not copied: {e}");
+                    }
+                    Msg::CopyDone { generation, ok: copied.is_ok() }
                 });
-                return Task::batch([copy, clear]);
+            }
+            Msg::CopyDone { generation, ok } => {
+                if generation != self.copy_gen {
+                    return Task::none();
+                }
+                self.details_copied = ok;
+                self.details_copy_failed = !ok;
+                if ok {
+                    return Task::future(async move {
+                        tokio::time::sleep(COPY_FLASH).await;
+                        Msg::CopyFlashDone(generation)
+                    });
+                }
             }
             Msg::CopyFlashDone(generation) => {
                 if generation == self.copy_gen {
@@ -578,9 +605,26 @@ impl Page {
         self.details_has_pw = false;
         self.details_loading = false;
         self.details_show_pw = false;
-        self.details_copied = false;
+        self.forget_copy();
         self.modal_born = None;
         self.modal_closing = None;
+    }
+
+    /// A copy still under way is of a dialog that is gone: its end says nothing in the next.
+    fn forget_copy(&mut self) {
+        self.copy_gen = self.copy_gen.wrapping_add(1);
+        self.details_copied = false;
+        self.details_copy_failed = false;
+    }
+
+    fn copy_label(&self) -> &'static str {
+        if self.details_copied {
+            "Copiado ✓"
+        } else if self.details_copy_failed {
+            "Não copiado"
+        } else {
+            "Copiar Senha"
+        }
     }
 
     /// Off screen: the password dialog goes as with Cancel (what was typed
@@ -981,10 +1025,9 @@ impl Page {
                 })));
             col = col.push(pw_box);
 
-            let copy_label = if self.details_copied { "Copiado ✓" } else { "Copiar Senha" };
             widget::row::with_children(vec![
                 tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look),
-                tahoe_sheet_btn(copy_label, true, self.details_copied, Some(Msg::CopyPassword), look),
+                tahoe_sheet_btn(self.copy_label(), true, self.details_copied, Some(Msg::CopyPassword), look),
             ])
             .spacing(8)
             .width(Length::Fill)
@@ -1356,5 +1399,70 @@ mod tests {
 
         let m2 = Msg::PasswordLoaded("Home".into(), Some("hunter2".into()));
         assert!(!format!("{m2:?}").contains("hunter2"));
+    }
+    /// A page with a saved password on show, and a clipboard that is not the session's.
+    fn page_with_password(ctx: &Ctx, copy: fn(&str) -> Result<(), String>) -> Page {
+        // What it would read of this machine's Wi-Fi is not run.
+        let (mut page, _reads) = Page::new(ctx);
+        page.copy_secret = copy;
+        page.details_name = Some("Home".into());
+        page.details_password = Secret::new("hunter2".into());
+        page.details_has_pw = true;
+        page
+    }
+
+    fn test_ctx(tag: &str) -> Ctx {
+        let dir = std::env::temp_dir().join(format!("lume-wifi-{tag}-{}", std::process::id()));
+        let store = lume_settings_core::store::Store::open(dir.join("settings.json"));
+        let look = Look::new(true, Color::WHITE);
+        Ctx { store, look, goto: None, page_scroll: Default::default() }
+    }
+
+    /// The first thing `task` gives, which must be a message of the page's: anything else, iced's
+    /// write to the clipboard too, is not how a secret is copied.
+    fn first_message(task: Task<Msg>) -> Msg {
+        use cosmic::iced::futures::StreamExt;
+        use cosmic::iced::runtime::{Action, task::into_stream};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut actions = into_stream(task).expect("a task");
+        match rt.block_on(actions.next()) {
+            Some(Action::Output(msg)) => msg,
+            Some(_) => panic!("the password went by a way that cannot mark it"),
+            None => panic!("nothing was copied"),
+        }
+    }
+
+    #[test]
+    fn a_saved_password_is_copied_as_a_secret() {
+        let mut ctx = test_ctx("copy");
+        let mut page = page_with_password(&ctx, |s| if s == "hunter2" { Ok(()) } else { Err("other".into()) });
+        let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
+        // Not before it is so.
+        assert_eq!(page.copy_label(), "Copiar Senha");
+        let _flash = page.update(done, &mut ctx);
+        assert_eq!(page.copy_label(), "Copiado ✓");
+        let generation = page.copy_gen;
+        let _ = page.update(Msg::CopyFlashDone(generation), &mut ctx);
+        assert_eq!(page.copy_label(), "Copiar Senha");
+    }
+
+    #[test]
+    fn a_password_that_was_not_copied_is_said_so() {
+        let mut ctx = test_ctx("refused");
+        let mut page = page_with_password(&ctx, |_| Err("wl-copy exited with exit status: 1".into()));
+        let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
+        let _ = page.update(done, &mut ctx);
+        assert!(!page.details_copied);
+        assert_eq!(page.copy_label(), "Não copiado");
+    }
+
+    #[test]
+    fn the_end_of_a_copy_says_nothing_in_the_next_dialog() {
+        let mut ctx = test_ctx("late");
+        let mut page = page_with_password(&ctx, |_| Ok(()));
+        let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
+        let _read = page.update(Msg::ShowPassword("Office".into()), &mut ctx);
+        let _ = page.update(done, &mut ctx);
+        assert_eq!(page.copy_label(), "Copiar Senha");
     }
 }

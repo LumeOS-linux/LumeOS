@@ -55,6 +55,7 @@ const STATE_FOCUSED: u32 = 12;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_HAS_POPUP: u32 = 42;
 
 const ROLE_PASSWORD: u32 = 40;
 /// `DOCUMENT_FRAME`, `DOCUMENT_TEXT`, `DOCUMENT_WEB`, `DOCUMENT_EMAIL`.
@@ -68,6 +69,8 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
+/// Menu and popup menu.
+const MENU_ROLES: &[u32] = &[33, 41];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
 const CONTAINER_ROLES: &[u32] = &[20, 30, 39, 46];
 
@@ -220,9 +223,18 @@ pub struct Element {
     /// the window's own controls, which are always in logical pixels.
     #[serde(skip)]
     pub page: Option<f64>,
+    /// In a menu that the app opened over its window. The app tells its place from the corner of that menu, and
+    /// where the menu is nobody says: `rect` is worth nothing.
+    #[serde(rename = "in_open_menu")]
+    pub menu: bool,
 }
 
 impl Element {
+    /// Whether a click on it may open a menu.
+    pub fn may_open_a_menu(&self) -> bool {
+        !self.is_editable() && (self.role == "menu" || self.has(STATE_HAS_POPUP))
+    }
+
     /// Whether `name` can be this element. Models shorten long names and drop symbols.
     pub fn is_called(&self, name: &str) -> bool {
         let letters = |s: &str| -> String {
@@ -446,6 +458,34 @@ impl Scene {
         new
     }
 
+    /// Whether a menu is open over the window. Where, only a picture shows.
+    pub fn menu_open(&self) -> bool {
+        self.elements.iter().any(|e| e.menu && !e.offscreen)
+    }
+
+    /// The entries of the open menu with this name.
+    pub fn entries_called(&self, name: &str) -> impl Iterator<Item = &Element> {
+        let wanted = normalize(name);
+        self.elements.iter().filter(move |e| e.menu && !e.offscreen && normalize(&e.name) == wanted)
+    }
+
+    /// Whether something other than a menu that came or went tells this screen from `before`.
+    pub fn differs_beside_menus(&self, before: &Scene) -> bool {
+        let same = |a: &&Element, b: &Scene| b.elements.iter().any(|e| !e.offscreen && (e.role, &e.name, e.has(STATE_CHECKED)) == (a.role, &a.name, a.has(STATE_CHECKED)));
+        let new = |a: &Scene, b: &Scene| a.elements.iter().filter(|e| !e.menu && !e.offscreen).any(|e| !same(&e, b));
+        (&self.window_id, &self.title) != (&before.window_id, &before.title) || new(self, before) || new(before, self)
+    }
+
+    /// Whether the window is still where it was as this was read.
+    pub fn is_of(&self, w: &WmWindow) -> bool {
+        self.window_id == w.id
+            && self.title == w.title
+            && self.mapping.is_none_or(|m| {
+                let place = [m.content.x, m.content.y - m.titlebar, m.content.w, m.content.h + m.titlebar];
+                place.iter().zip([w.x, w.y, w.width, w.height]).all(|(then, now)| (then - f64::from(now)).abs() < 0.5)
+            })
+    }
+
     /// The field that has the keyboard, if the app says so.
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
@@ -479,10 +519,10 @@ impl Scene {
         }
     }
 
-    /// Elements under a global point, smallest first.
-    fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
+    /// Elements under a global point, smallest first. Not the ones of a menu, which are somewhere else.
+    pub fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
         let mut under: Vec<&Element> =
-            self.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y)).collect();
+            self.elements.iter().filter(|e| !e.offscreen && !e.menu && e.rect.contains(x, y)).collect();
         under.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
         under
     }
@@ -515,6 +555,9 @@ impl Scene {
             return out;
         }
         out.push_str("ELEMENTOS CLICÁVEIS (id tipo \"nome\" @posição%x,y):\n");
+        if self.menu_open() {
+            out.push_str("Há um menu aberto. As entradas marcadas [menu] não têm posição: clique nelas pelo ponto da foto.\n");
+        }
         let area = self.mapping.map(|m| m.content);
         let mut unlisted = 0usize;
         for (i, e) in self.elements.iter().enumerate() {
@@ -527,7 +570,8 @@ impl Scene {
             let (px, py) = area.map_or((0.0, 0.0), |a| {
                 ((cx - a.x) / a.w * 100.0, (cy - a.y) / a.h * 100.0)
             });
-            out.push_str(&format!("{} {} {:?} @{px:.0},{py:.0}", e.id, e.role, e.name));
+            out.push_str(&format!("{} {} {:?}", e.id, e.role, e.name));
+            out.push_str(&if e.menu { " [menu]".into() } else { format!(" @{px:.0},{py:.0}") });
             for (bit, label) in [
                 (STATE_FOCUSED, " [foco]"),
                 (STATE_CHECKED, " [marcado]"),
@@ -678,6 +722,11 @@ impl SceneClient {
         scene
     }
 
+    #[cfg(test)]
+    pub(crate) async fn remember(&self, scene: Scene) {
+        self.inner.lock().await.recent.push(Arc::new(scene));
+    }
+
     pub async fn latest(&self) -> Option<Arc<Scene>> {
         self.inner.lock().await.recent.last().cloned()
     }
@@ -709,9 +758,13 @@ impl SceneClient {
         let toolkit = toolkit(&conn, &frame).await;
         let chromium = toolkit.as_deref() == Some("Chromium");
         let page_scale = if chromium { output_scale } else { 1.0 };
-        let (refs, pages) = find_interactive(&conn, &frame, outer, page_scale).await?;
+        let (refs, pages, menus) = find_interactive(&conn, &frame, outer, page_scale).await?;
         let found: Vec<Element> = stream::iter(refs)
-            .map(|(obj, page)| read_element(&conn, obj, page, mapping))
+            .map(|(obj, page)| {
+                // Inside a page a menu is part of it, and its place is from the page.
+                let menu = if page.is_some() { Some(false) } else { menus.as_ref().map(|inside| inside.contains(&obj)) };
+                read_element(&conn, obj, page, mapping, menu)
+            })
             .buffered(PARALLEL_CALLS)
             .filter_map(|e| async move { e })
             .collect()
@@ -762,7 +815,12 @@ impl SceneClient {
 
     /// The element that really is under a global point. Boxes overlap: on amazon.com.br the category
     /// list reaches under the search field and is smaller, so the smallest box is the wrong one.
+    ///
+    /// None while a menu is open: it may be over any of them, and the app answers for what is underneath.
     pub async fn element_under(&self, scene: &Scene, wm: &WmState, (x, y): (f64, f64)) -> Option<Element> {
+        if scene.menu_open() {
+            return None;
+        }
         let under = scene.elements_at(x, y);
         let smallest = under.first().copied()?.clone();
         // There is no app to ask, see `connection`.
@@ -1327,6 +1385,19 @@ fn page_unit(page: (i32, i32, i32, i32), frame: (i32, i32, i32, i32), scale: f64
 
 /// An object and, when it is inside a page, the unit of its positions.
 type Found = (ObjRef, Option<f64>);
+/// What is in the menus of a window. `None` when the app did not say.
+type InMenus = Option<HashSet<ObjRef>>;
+
+/// Everything in a menu that is open over the window. The name of a menu in a fixed bar is not: it is in the bar.
+async fn in_open_menus(conn: &zbus::Connection, frame: &ObjRef) -> InMenus {
+    let menus = matches(conn, frame, MENU_ROLES.iter().copied(), STATE_SHOWING).await?;
+    let inside = join_all(menus.iter().map(|menu| matches(conn, menu, interactive_roles(), STATE_SHOWING))).await;
+    let mut all = HashSet::new();
+    for (menu, inside) in menus.iter().zip(inside) {
+        all.extend(inside?.into_iter().filter(|obj| obj != menu));
+    }
+    Some(all)
+}
 
 /// Finds interactive objects in the window chrome and in every web document on screen.
 async fn find_interactive(
@@ -1334,11 +1405,14 @@ async fn find_interactive(
     frame: &ObjRef,
     outer: (i32, i32, i32, i32),
     page_scale: f64,
-) -> Result<(Vec<Found>, Vec<ObjRef>), String> {
+) -> Result<(Vec<Found>, Vec<ObjRef>, InMenus), String> {
     // Inside a page `VISIBLE` also brings what is below the fold (Dive can scroll to it); in the
     // window chrome only `SHOWING` is right, or menus and tabs that are closed would be listed.
-    let Some(chrome) = matches(conn, frame, interactive_roles(), STATE_SHOWING).await else {
-        return Ok((walk(conn, frame, outer, page_scale).await, Vec::new()));
+    let (chrome, menus) =
+        tokio::join!(matches(conn, frame, interactive_roles(), STATE_SHOWING), in_open_menus(conn, frame));
+    let Some(chrome) = chrome else {
+        let (found, menus) = walk(conn, frame, outer, page_scale).await;
+        return Ok((found, Vec::new(), Some(menus)));
     };
     let chrome = chrome.into_iter().map(|obj| (obj, None));
     let mut inside: Vec<Found> = Vec::new();
@@ -1370,9 +1444,10 @@ async fn find_interactive(
     seen.remove(frame);
     let pages: Vec<ObjRef> = seen.into_iter().collect();
     if out.is_empty() {
-        return Ok((walk(conn, frame, outer, page_scale).await, pages));
+        let (found, menus) = walk(conn, frame, outer, page_scale).await;
+        return Ok((found, pages, Some(menus)));
     }
-    Ok((out, pages))
+    Ok((out, pages, menus))
 }
 
 fn is_stop_button(e: &Element) -> bool {
@@ -1427,9 +1502,10 @@ async fn walk(
     frame: &ObjRef,
     outer: (i32, i32, i32, i32),
     page_scale: f64,
-) -> Vec<Found> {
+) -> (Vec<Found>, HashSet<ObjRef>) {
     let mut level: Vec<Found> = vec![(frame.clone(), None)];
     let mut out = Vec::new();
+    let mut in_menus = HashSet::new();
     let mut visited = 0usize;
     for _ in 0..40 {
         if level.is_empty() || visited > 4000 || out.len() >= MAX_MATCHES as usize {
@@ -1443,13 +1519,16 @@ async fn walk(
             .await;
         level = Vec::new();
         for ((obj, unit), role, kids) in batch {
+            if role.is_some_and(|r| MENU_ROLES.contains(&r)) || in_menus.contains(&obj) {
+                in_menus.extend(kids.iter().cloned());
+            }
             if role.is_some_and(|r| role_label(r).is_some()) {
                 out.push((obj, unit));
             }
             level.extend(kids.into_iter().map(|kid| (kid, unit)));
         }
     }
-    out
+    (out, in_menus)
 }
 
 async fn visit(
@@ -1472,6 +1551,8 @@ async fn read_element(
     obj: ObjRef,
     page: Option<f64>,
     mapping: WindowMapping,
+    // `None` when the app did not say what is in its menus.
+    menu: Option<bool>,
 ) -> Option<Element> {
     let (role, name, states, area) = tokio::join!(
         read_role(conn, &obj),
@@ -1480,6 +1561,7 @@ async fn read_element(
         extents(conn, &obj),
     );
     let role = role_label(role?)?;
+    let menu = menu.unwrap_or(role == "menuitem");
     let states = states?;
     let area = area.filter(|(x, y, w, h)| *w > 2 && *h > 2 && !(*x < -30_000 || *y < -30_000))?;
     if states >> STATE_DEFUNCT & 1 == 1 {
@@ -1506,11 +1588,12 @@ async fn read_element(
         id: 0,
         role: if role == "text" { "entry" } else { role },
         name: name.chars().take(90).collect(),
-        offscreen: states >> STATE_SHOWING & 1 == 0 || !mapping.content.contains(cx, cy),
+        offscreen: states >> STATE_SHOWING & 1 == 0 || !menu && !mapping.content.contains(cx, cy),
         rect,
         states,
         obj,
         page,
+        menu,
     })
 }
 
@@ -1710,7 +1793,13 @@ pub(crate) mod tests {
             states: 0,
             obj: ObjRef { bus: ":1.1".into(), path: format!("/{name}/{x}") },
             page: None,
+            menu: false,
         }
+    }
+
+    /// An entry of an open menu, `x` and `y` from the corner of the menu.
+    pub(crate) fn entry(name: &str, x: f64, y: f64) -> Element {
+        Element { role: "menuitem", menu: true, ..element(name, x, y, false) }
     }
 
     /// A screen with `win` in front and others behind it: process, title and size.

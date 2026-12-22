@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
+use crate::dive_feed::{DiveHearer, dive_feed};
+
 use crate::protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveReason, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
     WmLayerGeometry, WmOutput, WmRequest, WmResponse, WmState,
@@ -1024,8 +1026,8 @@ pub async fn popup_tones_at(path: &Path) -> io::Result<Vec<PopupTone>> {
 
 /// Subscribes to live [`WmState`], [`DiveLeaseSnapshot`], and `DiveAborted` events
 /// from `path`, reconnecting automatically when `lume-comp` restarts.
-pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStreamEvent> {
-    let (tx, rx) = broadcast::channel(128);
+pub fn subscribe_dive_events_at(path: PathBuf) -> DiveHearer {
+    let (tx, rx) = dive_feed();
     tokio::spawn(async move {
         let subscribe_line = match serde_json::to_string(&WmRequest::Subscribe) {
             Ok(mut s) => {
@@ -1037,7 +1039,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
 
         let mut wait = FIRST_RECONNECT;
         loop {
-            if tx.receiver_count() == 0 {
+            if tx.is_over() {
                 return;
             }
             let stream = match UnixStream::connect(&path).await {
@@ -1061,7 +1063,7 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                 // Nobody listens any more: the windows are not read either.
                 let line = tokio::select! {
                     biased;
-                    () = tx.closed() => return,
+                    () = tx.over() => return,
                     line = lines.next_line() => line,
                 };
                 let Ok(Some(line)) = line else { break };
@@ -1072,18 +1074,18 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                 wait = FIRST_RECONNECT;
                 match serde_json::from_str::<WmEvent>(trimmed) {
                     Ok(WmEvent::State { state }) => {
-                        let _ = tx.send(DiveStreamEvent::State(state));
+                        tx.tell(DiveStreamEvent::State(state));
                     }
                     Ok(WmEvent::DiveLease { lease }) => {
-                        let _ = tx.send(DiveStreamEvent::Lease(lease));
+                        tx.tell(DiveStreamEvent::Lease(lease));
                     }
                     Ok(WmEvent::DiveAborted { lease_id, reason, turn }) => {
-                        let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason, turn });
+                        tx.tell(DiveStreamEvent::Aborted { lease_id, reason, turn });
                     }
                     Ok(WmEvent::TouchGesture { .. } | WmEvent::PopupTone { .. }) | Err(_) => {}
                 }
             }
-            let _ = tx.send(DiveStreamEvent::Disconnected);
+            tx.tell(DiveStreamEvent::Disconnected);
             tokio::time::sleep(wait).await;
             wait = longer(wait);
         }
@@ -1784,8 +1786,8 @@ mod tests {
         let mut asked = BufReader::new(stream).lines();
         assert!(asked.next_line().await.unwrap().is_some_and(|line| line.contains("subscribe")));
         drop(asked);
-        let told = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
-        assert_eq!(told.expect("it is told").unwrap(), DiveStreamEvent::Disconnected);
+        let told = tokio::time::timeout(Duration::from_secs(5), events.hear()).await;
+        assert_eq!(told.expect("it is told"), Some(crate::Heard::Event(DiveStreamEvent::Disconnected)));
         let _ = std::fs::remove_file(&sock);
     }
 
