@@ -118,6 +118,8 @@ pub(crate) struct SharedState {
     turn_gen: u64,
     /// The end of the turn was not said yet.
     turn_open: bool,
+    /// What the user last asked for, while it is being done.
+    pub(crate) asked: String,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -181,6 +183,7 @@ impl SharedState {
             only_looks: None,
             turn_gen: 0,
             turn_open: false,
+            asked: String::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -1296,6 +1299,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.active_cancel = None;
     st.lease = None;
     st.only_looks = None;
+    st.asked.clear();
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
@@ -1342,7 +1346,7 @@ fn spawn_turn(
     });
 }
 
-async fn start_prompt_turn(
+pub(crate) async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
     prompt: String,
     mode_override: Option<DiveMode>,
@@ -1359,6 +1363,7 @@ async fn start_prompt_turn(
         st.turn_open = true;
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
+        st.asked = prompt.clone();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -1410,17 +1415,16 @@ async fn start_prompt_turn(
                     );
                 }
                 drop(st);
-                // Start voice confirmation IN PARALLEL with executing the input batch!
-                say_ahead(shared, epoch, &reply).await;
+                // Said once it is done: the input may be refused.
                 let exec_res =
-                    in_task(epoch, execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into()))).await;
+                    in_task(epoch, crate::actions::said_by_user(execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into())))).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                return finish_reflex_turn(shared, turn, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, false).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -2146,7 +2150,11 @@ pub(crate) async fn dispatch_ops(
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let target = Brake::admit(shared, &Action::Input(ops)).await?.target;
+    Brake::admit(shared, &Action::Lease).await?;
+    {
+        let st = shared.lock().await;
+        input_target(&st.wm_state, &st.config, ops)?;
+    }
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -2160,6 +2168,18 @@ pub(crate) async fn dispatch_ops(
                 return Err(OLD_SESSION.into());
             }
             return Err(format!("lume-comp refused the input: {err}"));
+        }
+    };
+    // The controls are taken before the last look, so that nothing has to be waited for after it.
+    let admitted = match crate::actions::gate(shared, ops).await {
+        Ok(seen) => Brake::admit(shared, &Action::Seen(ops, &seen)).await,
+        Err(why) => Err(why),
+    };
+    let target = match admitted {
+        Ok(admitted) => admitted.target,
+        Err(why) => {
+            return_lease(shared, Some(lease)).await;
+            return Err(why);
         }
     };
     let result = lease.send(ops.to_vec(), target).await;
@@ -2435,6 +2455,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     }
                     LiveVoiceEvent::Heard(text) => {
                         trace::heard(&text);
+                        shared_clone.lock().await.asked = text.clone();
                         if is_voice_stop_command(&text) {
                             let mut st = shared_clone.lock().await;
                             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
@@ -2540,6 +2561,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                         continue;
                     }
                     trace::heard(&text);
+                    shared_clone.lock().await.asked = text.clone();
                     if let Some(tts) = shared_clone.lock().await.tts_cancel.take() {
                         let _ = tts.send(true);
                     }
@@ -3180,9 +3202,13 @@ mod tests {
 
     /// A quick answer of the model that closes a window. Returns what the user reads.
     async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
+        plan_with_a_window_action(name, enabled, "close_window").await
+    }
+
+    async fn plan_with_a_window_action(name: &str, enabled: bool, action: &str) -> (bool, String, usize) {
         let (sock, seen) = fake_comp(name, "ok");
         let shared = acting(&sock);
-        let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
+        let plan = json!({ "say": "Fechei.", "window": { "type": action, "id": "1" } }).to_string();
         let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
         let claude = FakeCli::saying(name, &answer);
         let mut events = {
@@ -3204,9 +3230,13 @@ mod tests {
     async fn the_plan_of_the_model_moves_no_window_while_the_dive_is_off() {
         let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
         assert_eq!((ok, summary.as_str(), closed), (false, DIVE_OFF, 0));
-        // the same plan does close it when the Dive is on, so the test looks at the right thing
-        let (ok, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
-        assert_eq!((ok, summary.as_str(), closed), (true, "Fechei.", 1));
+        // With the Dive on, the plan of a model still closes nothing: what is not saved is the user's.
+        let (ok, summary, closed) = plan_with_a_window_action("plan-on", true, "close_window").await;
+        assert_eq!((ok, closed), (false, 0), "{summary}");
+        assert!(summary.starts_with(crate::actions::ONLY_THE_USER), "{summary}");
+        // another action of the same plan goes out, so the test looks at the right thing
+        let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window").await;
+        assert_eq!((ok, summary.as_str(), moved), (true, "Fechei.", 1));
     }
 
     #[tokio::test]
@@ -3278,7 +3308,7 @@ mod tests {
         let shared = acting(&sock);
         dispatch_ops(&shared, &key()).await.unwrap();
         let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
-        let bad = vec![DiveInputOp::KeyCombo { keys: vec!["bad".into()] }];
+        let bad = vec![DiveInputOp::KeySym { keysym: "bad".into(), pressed: false }];
         assert!(dispatch_ops(&shared, &bad).await.is_err());
         assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(id), "kept");
 

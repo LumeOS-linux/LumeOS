@@ -20,7 +20,9 @@ use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, shows_a_terminal, task_gen};
+use crate::actions::{Seen, only_moves, only_the_user};
 use crate::glide::Halt;
+use crate::risk::{Kind, Verdict};
 use crate::scene::Element;
 
 /// What is about to be done.
@@ -28,7 +30,10 @@ use crate::scene::Element;
 pub(crate) enum Action<'a> {
     /// The controls are taken, and nothing is sent yet.
     Lease,
+    /// The pointer moves or scrolls. Anything else has to be looked at first, see `Seen`.
     Input(&'a [DiveInputOp]),
+    /// Clicks, text and keys, and what `actions::gate` saw on the screen right before.
+    Seen(&'a [DiveInputOp], &'a Seen),
     Window(&'a WmAction),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
@@ -82,8 +87,16 @@ impl Brake {
         }
         // 3. The window and its program.
         let target = window_of(&st, action)?;
-        // 4. The focus and the field: `field_of(&st, action)?` goes here.
-        // 5. The risk of the target: `risk_of(&st, action)?` goes here.
+        // 3 to 5. The window the step began with, the field that has the keyboard and the risk of the
+        // target. What a model asks to close may not be saved.
+        match action {
+            Action::Input(ops) if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
+            Action::Seen(_, seen) => seen.holds(&st.wm_state)?,
+            Action::Window(WmAction::CloseWindow { .. }) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            _ => {}
+        }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
@@ -120,7 +133,7 @@ impl Brake {
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
     match action {
-        Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
+        Action::Input(ops) | Action::Seen(ops, _) => input_target(&st.wm_state, &st.config, ops),
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }

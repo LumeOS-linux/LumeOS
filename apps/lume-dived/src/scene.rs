@@ -27,6 +27,8 @@ use crate::brake::Brake;
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const TEXT: &str = "org.a11y.atspi.Text";
+const DOCUMENT: &str = "org.a11y.atspi.Document";
+const HYPERLINK: &str = "org.a11y.atspi.Hyperlink";
 const COLLECTION: &str = "org.a11y.atspi.Collection";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -47,13 +49,26 @@ const STATE_BUSY: u32 = 3;
 const STATE_CHECKED: u32 = 4;
 const STATE_DEFUNCT: u32 = 6;
 const STATE_EDITABLE: u32 = 7;
+const STATE_EXPANDABLE: u32 = 9;
 const STATE_EXPANDED: u32 = 10;
 const STATE_FOCUSED: u32 = 12;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
+const STATE_HAS_POPUP: u32 = 42;
 
 const ROLE_PASSWORD: u32 = 40;
+const ROLE_CANVAS: u32 = 6;
+/// Alert, dialog, file chooser and the like: what they say is about their buttons.
+const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
+const ROLE_FRAME: u32 = 23;
+const ROLE_FORM: u32 = 87;
+/// Menu, menu bar, popup menu, and the list that a combo box opens.
+const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
+/// All the time the text around one element may take.
+const AROUND_TIMEOUT: Duration = Duration::from_millis(800);
+/// Objects read for it.
+const MOST_AROUND: usize = 200;
 /// `DOCUMENT_FRAME`, `DOCUMENT_TEXT`, `DOCUMENT_WEB`, `DOCUMENT_EMAIL`.
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
@@ -230,6 +245,11 @@ impl Element {
 
     pub fn is_editable(&self) -> bool {
         matches!(self.role, "entry" | "password") || self.has(STATE_EDITABLE)
+    }
+
+    /// Whether pressing it opens a menu, or shows and hides something.
+    pub fn opens(&self) -> bool {
+        self.has(STATE_EXPANDABLE) || self.has(STATE_EXPANDED) || self.has(STATE_HAS_POPUP)
     }
 
     pub fn is_password(&self) -> bool {
@@ -533,6 +553,18 @@ fn normalize(s: &str) -> String {
     s.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What stands around an element, see [`SceneClient::text_around`].
+#[derive(Default)]
+pub struct Surroundings {
+    /// `near` is all of a dialog, and not only what is next to the element.
+    pub dialog: bool,
+    pub form: bool,
+    pub menu: bool,
+    pub near: Vec<String>,
+    /// Text of the element itself, which its name may not tell.
+    pub inside: Vec<String>,
+}
+
 /// Outcome of re-checking an element right before the click.
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveTarget {
@@ -578,14 +610,23 @@ impl SceneClient {
             .map_err(|e| e.to_string())
     }
 
+    /// A client of a bus that a test made up, and never of the one of the session.
+    #[cfg(test)]
+    pub async fn on_bus(address: &str) -> Self {
+        let conn = zbus::connection::Builder::address(address).unwrap().build().await.unwrap();
+        let client = Self::default();
+        client.inner.lock().await.conn = Some(conn);
+        client
+    }
+
     async fn connection(&self) -> Result<zbus::Connection, String> {
-        // A test must never read the windows of whoever runs it.
-        if cfg!(test) {
-            return Err("no accessibility bus in tests".into());
-        }
         let mut st = self.inner.lock().await;
         if let Some(conn) = &st.conn {
             return Ok(conn.clone());
+        }
+        // A test must never read the windows of whoever runs it: it brings its own bus, see `on_bus`.
+        if cfg!(test) {
+            return Err("no accessibility bus in tests".into());
         }
         let session = zbus::Connection::session()
             .await
@@ -882,6 +923,60 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
+    /// Whether a drawing is at a global point. What is drawn on it is not described by anyone.
+    pub async fn canvas_under(&self, scene: &Scene, wm: &WmState, (x, y): (f64, f64)) -> bool {
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
+            let frame = scene.frame.as_ref()?;
+            let mapping = WindowMapping::derive(win, extents(&conn, frame).await?)?;
+            let hit_scale = self.hit_scale(&conn, scene, output_scale(wm, win)).await;
+            let (sx, sy) = mapping.to_surface((x, y), hit_scale);
+            let found = object_at(&conn, frame, sx, sy).await?;
+            read_role(&conn, &found).await
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten() == Some(ROLE_CANVAS)
+    }
+
+    /// An element as it is right now: its name, role and state may have changed since it was listed.
+    /// `None` when it is gone or does not answer.
+    pub async fn read_again(&self, scene: &Scene, element: &Element) -> Option<Element> {
+        let conn = self.connection().await.ok()?;
+        let now = read_element(&conn, element.obj.clone(), element.page, scene.mapping?).await?;
+        Some(Element { id: element.id, rect: element.rect, ..now })
+    }
+
+    /// Where a link goes, and whether that is on the site of the page it is in. `None` when it does
+    /// not say.
+    pub async fn link_of(&self, element: &Element) -> Option<(String, bool)> {
+        let conn = self.connection().await.ok()?;
+        let look = async {
+            let reply = call(&conn, &element.obj, HYPERLINK, "GetURI", &(0i32,)).await?;
+            let to: String = reply.body().deserialize().ok()?;
+            let mut up = parent(&conn, &element.obj).await?;
+            for _ in 0..64 {
+                if DOCUMENT_ROLES.contains(&read_role(&conn, &up).await?) {
+                    let reply = call(&conn, &up, DOCUMENT, "GetAttributeValue", &("DocURL",)).await?;
+                    let from: String = reply.body().deserialize().ok()?;
+                    let Some(site) = site_of(&to) else { return Some((to, false)) };
+                    let same = site_of(&from) == Some(site);
+                    return Some((to, same));
+                }
+                up = parent(&conn, &up).await?;
+            }
+            None
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten()
+    }
+
+    /// What the dialog around an element says, or without one what stands next to it. For a decision
+    /// and nothing else: it may be private, so it goes to no model and no trace. `None` when the app
+    /// did not answer in time.
+    pub async fn text_around(&self, element: &Element) -> Option<Surroundings> {
+        let conn = self.connection().await.ok()?;
+        tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         let Ok(conn) = self.connection().await else { return false };
@@ -1063,6 +1158,77 @@ async fn count_hits(
 fn output_scale(wm: &WmState, win: &WmWindow) -> f64 {
     let scale = wm.outputs.iter().find(|o| o.name == win.output).map_or(1.0, |o| o.scale);
     if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+/// Scheme and host of a web address: what a page and the links that stay on its site share.
+fn site_of(address: &str) -> Option<&str> {
+    let start = ["http://", "https://"].iter().find(|s| address.starts_with(*s))?.len();
+    let end = address[start..].find(['/', '?', '#']).map_or(address.len(), |at| start + at);
+    (end > start).then_some(&address[..end])
+}
+
+async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surroundings> {
+    // Neighbours of an element inside a page that has no boxes, before and after it.
+    const BEFORE: usize = 6;
+    const AFTER: usize = 3;
+    const LEVELS: usize = 4;
+    let mut level: Vec<ObjRef> = Vec::new();
+    let mut below = element.clone();
+    let mut boxes = 0;
+    let mut dialog = false;
+    let (mut form, mut menu) = (false, false);
+    for _ in 0..12 {
+        let up = parent(conn, &below).await?;
+        let role = read_role(conn, &up).await?;
+        let kids = children(conn, &up).await;
+        form |= role == ROLE_FORM;
+        menu |= MENU_ROLES.contains(&role);
+        if DIALOG_ROLES.contains(&role) {
+            level = kids;
+            dialog = true;
+            break;
+        }
+        if boxes < LEVELS {
+            let at = kids.iter().position(|kid| *kid == below).unwrap_or(0);
+            level.extend(kids.into_iter().skip(at.saturating_sub(BEFORE)).take(BEFORE + AFTER + 1).filter(|kid| *kid != below));
+        }
+        boxes += 1;
+        if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
+            break;
+        }
+        below = up;
+    }
+    let mut inside = texts_below(conn, children(conn, element).await, element).await;
+    inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
+    Some(Surroundings { dialog, form, menu, near: texts_below(conn, level, element).await, inside })
+}
+
+/// Names and texts of `level` and of what is below, without `but`.
+async fn texts_below(conn: &zbus::Connection, mut level: Vec<ObjRef>, but: &ObjRef) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut read = 0;
+    let mut seen = HashSet::from([but.clone()]);
+    while !level.is_empty() && read < MOST_AROUND {
+        level.retain(|obj| seen.insert(obj.clone()));
+        level.truncate(MOST_AROUND - read);
+        read += level.len();
+        let found: Vec<_> = stream::iter(level)
+            .map(|obj| async move {
+                let (name, text, kids) =
+                    tokio::join!(property(conn, &obj, "Name"), call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)), children(conn, &obj));
+                let text = text.and_then(|reply| reply.body().deserialize::<String>().ok());
+                (name, text, kids)
+            })
+            .buffered(PARALLEL_CALLS)
+            .collect()
+            .await;
+        level = Vec::new();
+        for (name, text, kids) in found {
+            out.extend([name, text].into_iter().flatten().filter(|t| !t.trim().is_empty()));
+            level.extend(kids);
+        }
+    }
+    out
 }
 
 /// Name of the toolkit behind a window: `Chromium` (Electron too), `Gecko`, `GTK`...
@@ -1502,6 +1668,16 @@ pub(crate) mod tests {
     fn refuses_to_guess_when_geometry_disagrees() {
         assert!(WindowMapping::derive(&window(0, 0, 1280, 800), (0, 0, 640, 480)).is_none());
         assert!(WindowMapping::derive(&window(0, 0, 0, 0), (0, 0, 640, 480)).is_none());
+    }
+
+    #[test]
+    fn a_site_is_its_scheme_and_host() {
+        assert_eq!(site_of("https://a.com/x?y"), Some("https://a.com"));
+        assert_eq!(site_of("https://a.com"), site_of("https://a.com/b"));
+        assert_ne!(site_of("https://a.com.evil.com/"), site_of("https://a.com/"));
+        for none in ["javascript:x()", "file:///etc/passwd", "mailto:a@b.c", "https:///x", ""] {
+            assert_eq!(site_of(none), None, "{none}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ mod model_cli;
 mod open;
 mod peer;
 mod review;
+mod risk;
 mod router;
 mod scene;
 mod scribe;
