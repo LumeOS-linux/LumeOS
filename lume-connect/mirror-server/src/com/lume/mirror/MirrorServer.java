@@ -654,12 +654,12 @@ public final class MirrorServer {
         }
     }
 
-    /** Sends the screen until it is turned or locked, or nobody wants it. */
+    /** Whether to write the denser codec. */
     private static boolean sHevc;
 
     /** One that is ready to be given a surface. */
-    private static MediaCodec encoder(int[] size, int maxFps, int bitrate) throws IOException {
-        String mime = sHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+    private static MediaCodec encoder(boolean isHevc, int[] size, int maxFps, int bitrate) throws IOException {
+        String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
         MediaCodec codec = MediaCodec.createEncoderByType(mime);
         try {
             MediaFormat fmt = MediaFormat.createVideoFormat(mime, size[0], size[1]);
@@ -680,6 +680,7 @@ public final class MirrorServer {
         }
     }
 
+    /** Sends the screen until it is turned or locked, or nobody wants it. */
     private static void encode(VideoOut out, int maxSize, int maxFps, Bitrate bitrate)
             throws Exception {
         int[] display = display();
@@ -688,8 +689,10 @@ public final class MirrorServer {
         int[] size = computeScaledSize(display[0], display[1], maxSize);
         out.sendStatus(STATUS_SIZE, size[0], size[1]);
 
+        boolean isHevc;
         synchronized (sLock) {
             sAgain = false;
+            isHevc = sHevc;
         }
 
         MediaCodec codec = null;
@@ -697,15 +700,18 @@ public final class MirrorServer {
         VirtualDisplay mirror = null;
         try {
             try {
-                codec = encoder(size, maxFps, bitrate.now);
+                codec = encoder(isHevc, size, maxFps, bitrate.now);
             } catch (Exception e) {
-                if (!sHevc) throw e;
+                if (!isHevc) throw e;
                 // Not every phone writes the denser one, whatever it says.
                 System.err.println("lume-mirror-server: no H.265 (" + e + "): H.264");
-                sHevc = false;
-                codec = encoder(size, maxFps, bitrate.now);
+                isHevc = false;
+                synchronized (sLock) {
+                    sHevc = false;
+                }
+                codec = encoder(false, size, maxFps, bitrate.now);
             }
-            out.sendStatus(STATUS_CODEC, sHevc ? 1 : 0);
+            out.sendStatus(STATUS_CODEC, isHevc ? 1 : 0);
             surface = codec.createInputSurface();
             codec.start();
             mirror = createMirrorDisplay(size[0], size[1], surface);
@@ -827,6 +833,8 @@ public final class MirrorServer {
                         break;
                     case 14:
                         synchronized (sLock) {
+                            // Nothing there reads the denser one.
+                            if (msg.hasRemaining() && msg.get() != 0) sHevc = false;
                             sAgain = true;
                         }
                         break;

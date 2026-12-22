@@ -22,6 +22,19 @@ fn decoder(codec: Codec, on_cpu: bool) -> Option<(&'static str, bool)> {
     decoders(codec).iter().copied().find(|(name, gpu)| !(on_cpu && *gpu) && works(name))
 }
 
+/// What to read with when the decoder of `codec`, the GPU's or the CPU's, can do
+/// no more: the CPU's, then the plain codec, which has more of them.
+pub fn next(codec: Codec, on_cpu: bool, has: impl Fn(Codec, bool) -> bool) -> Option<(Codec, bool)> {
+    const ALL: [(Codec, bool); 4] =
+        [(Codec::H265, false), (Codec::H265, true), (Codec::H264, false), (Codec::H264, true)];
+    ALL.into_iter().skip_while(|way| *way != (codec, on_cpu)).skip(1).find(|(codec, on_cpu)| has(*codec, *on_cpu))
+}
+
+/// Whether there is a decoder of the GPU, or of the CPU.
+pub fn has(codec: Codec, on_cpu: bool) -> bool {
+    decoder(codec, on_cpu).is_some_and(|(_, gpu)| gpu != on_cpu)
+}
+
 /// Whether there is one, and what it needs: a driver may be broken, or gone.
 fn works(name: &str) -> bool {
     let Ok(element) = gst::ElementFactory::make(name).build() else { return false };
@@ -152,6 +165,10 @@ impl Decoder {
         self.id
     }
 
+    pub fn codec(&self) -> Codec {
+        self.codec
+    }
+
     pub fn configure(&mut self, config: Vec<u8>) {
         self.config = config;
     }
@@ -229,6 +246,21 @@ fn layout_of(caps: &gst::CapsRef) -> Option<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_decoder_is_tried_until_there_is_none() {
+        use Codec::{H264, H265};
+        let all = |_, _| true;
+        assert_eq!(next(H265, false, all), Some((H265, true)));
+        assert_eq!(next(H265, true, all), Some((H264, false)));
+        assert_eq!(next(H264, false, all), Some((H264, true)));
+        assert_eq!(next(H264, true, all), None);
+        // No libav, but openh264: the plain codec at once.
+        let no_libav = |codec, on_cpu| !(codec == H265 && on_cpu);
+        assert_eq!(next(H265, false, no_libav), Some((H264, false)));
+        assert_eq!(next(H265, false, |codec, on_cpu| codec == H264 && on_cpu), Some((H264, true)));
+        assert_eq!(next(H265, false, |_, _| false), None);
+    }
 
     #[test]
     fn a_picture_stays_on_the_gpu_if_both_ends_know_its_layout() {

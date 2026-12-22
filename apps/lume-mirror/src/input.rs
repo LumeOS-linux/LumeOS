@@ -25,7 +25,10 @@ pub enum Message {
     Rotate,
     Ping,
     /// The video from its beginning: who reads it is new.
-    Again,
+    Again {
+        /// In H.264, whatever was asked for first.
+        plain: bool,
+    },
     /// The last one: what was said before it is sent, and nothing after.
     Bye,
 }
@@ -54,7 +57,7 @@ impl Message {
             Message::Rotate => vec![12],
             // It says nothing new to the phone.
             Message::Ping | Message::Bye => vec![13],
-            Message::Again => vec![14],
+            Message::Again { plain } => vec![14, u8::from(*plain)],
         }
     }
 }

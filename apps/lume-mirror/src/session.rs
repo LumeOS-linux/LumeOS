@@ -6,8 +6,8 @@
 //! connection stays, so that the picture is back at once. The interface ends
 //! the session if it stays hidden.
 //!
-//! A decoder of the GPU that fails gives way to one of the CPU, for the rest
-//! of the session: the phone is asked for its picture once more. It says so
+//! A decoder that fails gives way to the next ([`decoder::next`]), for the
+//! rest of the session: the phone is asked for its picture once more. It says so
 //! itself, as a phone that shows nothing new sends nothing to notice it by.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 
-use crate::decoder::Decoder;
+use crate::decoder::{self, Decoder};
 use crate::input::Message;
 use crate::link::{self, Codec, Control, Hangup, Quality, Seen, Video};
 use crate::phone::{self, Trouble, Wanted};
@@ -52,6 +52,8 @@ struct Shared {
     tell: Mutex<Sender<Message>>,
     /// The GPU's decoder failed.
     on_cpu: AtomicBool,
+    /// Nothing here reads H.265: the phone was asked for H.264.
+    plain: AtomicBool,
     /// What ended it, if not the connection.
     failure: Mutex<Option<String>>,
 }
@@ -66,6 +68,7 @@ impl Shared {
             hangup: Mutex::new(None),
             tell: Mutex::new(tell),
             on_cpu: AtomicBool::new(false),
+            plain: AtomicBool::new(false),
             failure: Mutex::new(None),
         }
     }
@@ -103,21 +106,23 @@ impl Shared {
         if decoder.as_ref().is_none_or(|d| d.id() != id) {
             return;
         }
-        decoder.take();
+        let codec = decoder.take().map_or(Codec::H264, |d| d.codec());
         drop(decoder);
-        if self.decoder_is_lost(why) {
+        if self.decoder_is_lost(codec, why, decoder::has) {
             self.hang_up();
         }
     }
 
     /// Whether that is the end: there was no other one left.
-    fn decoder_is_lost(&self, why: String) -> bool {
-        if self.on_cpu.swap(true, Ordering::Relaxed) {
+    fn decoder_is_lost(&self, codec: Codec, why: String, has: impl Fn(Codec, bool) -> bool) -> bool {
+        let Some((codec, on_cpu)) = decoder::next(codec, self.on_cpu.load(Ordering::Relaxed), has) else {
             *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
             return true;
-        }
-        log::warn!("{why}: on the CPU from here on");
-        self.tell(Message::Again);
+        };
+        log::warn!("{why}: {codec:?} on the {} from here on", if on_cpu { "CPU" } else { "GPU" });
+        self.on_cpu.store(on_cpu, Ordering::Relaxed);
+        self.plain.store(codec == Codec::H264, Ordering::Relaxed);
+        self.tell(Message::Again { plain: codec == Codec::H264 });
         false
     }
 }
@@ -270,6 +275,11 @@ fn watch(
                 if shared.paused.load(Ordering::Acquire) || shared.leaving.load(Ordering::Relaxed) {
                     continue;
                 }
+                // From before it was asked for the other.
+                if codec == Codec::H265 && shared.plain.load(Ordering::Relaxed) {
+                    decoder.take();
+                    continue;
+                }
                 // The encoder is a new one: turned, unlocked or shown again.
                 decoder.take();
                 made += 1;
@@ -287,7 +297,7 @@ fn watch(
                         new.configure(config);
                         *decoder = Some(new);
                     }
-                    Err(why) if shared.decoder_is_lost(why.clone()) => return Err(Trouble::Failed(why)),
+                    Err(why) if shared.decoder_is_lost(codec, why.clone(), decoder::has) => return Err(Trouble::Failed(why)),
                     Err(_) => {}
                 }
             }
@@ -305,14 +315,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gpus_decoder_gives_way_once_and_the_next_failure_is_told() {
+    fn a_decoder_gives_way_to_the_next_and_the_failure_of_the_last_is_told() {
         let (tell, told) = channel();
         let shared = Shared::new(tell);
-        assert!(!shared.decoder_is_lost("the driver".into()));
+        // All but libav's for H.265.
+        let has = |codec, on_cpu| !(codec == Codec::H265 && on_cpu);
+        let state = || (shared.plain.load(Ordering::Relaxed), shared.on_cpu.load(Ordering::Relaxed));
+        assert!(!shared.decoder_is_lost(Codec::H265, "the driver".into(), has));
         // The phone shows nothing new by itself: it is asked to.
-        assert_eq!(told.try_recv(), Ok(Message::Again));
-        assert!(shared.on_cpu.load(Ordering::Relaxed) && shared.failure.lock().unwrap().is_none());
-        assert!(shared.decoder_is_lost("the CPU".into()));
+        assert_eq!(told.try_recv(), Ok(Message::Again { plain: true }));
+        assert_eq!(state(), (true, false));
+        assert!(!shared.decoder_is_lost(Codec::H264, "the driver".into(), has));
+        assert_eq!(told.try_recv(), Ok(Message::Again { plain: true }));
+        assert_eq!(state(), (true, true));
+        assert!(shared.failure.lock().unwrap().is_none());
+        assert!(shared.decoder_is_lost(Codec::H264, "the CPU".into(), has));
         assert_eq!(shared.failure.lock().unwrap().as_deref(), Some("the CPU"));
         assert!(told.try_recv().is_err());
     }
