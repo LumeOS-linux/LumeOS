@@ -80,7 +80,7 @@ def answer(text):
     brain = "[USUÁRIO]" in text or "[RESULTADO" in text or "[ERRO]" in text
     act = [fill(s, text) for s in turn.get("act", [])]
     window = turn.get("window")
-    if window:
+    if window and window["type"] != "focus_by_name":  # that one goes by the words of the user, with no id
         window = dict(window)
         title = window.pop("title", "")
         window["id"] = find_window(text, title, window.pop("app", ""))

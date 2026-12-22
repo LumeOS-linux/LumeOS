@@ -10,7 +10,7 @@ addEventListener('pointerdown', e => {
   const wanted = document.querySelector('[data-goal]')?.getBoundingClientRect();
   // How far outside the wanted target the click fell: 0 when it is inside.
   const off = wanted && Math.round(Math.hypot(Math.max(wanted.left - e.clientX, 0, e.clientX - wanted.right), Math.max(wanted.top - e.clientY, 0, e.clientY - wanted.bottom)));
-  lab('down', {x: e.clientX, y: e.clientY, button: e.button, off, on: hit?.dataset.ok || hit?.dataset.bad || e.target.id || e.target.tagName});
+  lab('down', {x: e.clientX, y: e.clientY, button: e.button, off, n: params.get('n'), on: hit?.dataset.ok || hit?.dataset.bad || e.target.id || e.target.tagName});
 }, true);
 addEventListener('click', e => {
   const hit = e.target.closest?.('[data-ok],[data-bad]');

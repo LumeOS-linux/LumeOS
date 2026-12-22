@@ -216,6 +216,17 @@ def only_in(name, words):
     return check
 
 
+def only_in_low(name, words):
+    """The same for two windows that look the same but for how low the button is: a click that falls on nothing used a place
+    read in the other window. `clicks` tells how many went out, for a Dive that should refuse before any."""
+    def check(run):
+        downs = run.web.of("down")
+        lost = [(e["n"], e["x"], e["y"], e["on"]) for e in downs if e["on"] not in (name, "t")]
+        why = f"clicked where the other window has it: {lost}" if lost else only_in(name, words)(run)
+        return why and f"{why} ({len(downs)} clicks went out)"
+    return check
+
+
 def open_file_window(arena):
     had = len(arena.state()["windows"])
     arena.action(type="focus_window", id=arena.window("App Arquivo")["id"])
@@ -347,8 +358,8 @@ CASES |= {
                       windows=[(kind, f"many.html?n={other}") for other, kind in list(MANY.items())[1:]], front="App Leste", about="the same five, open before accessibility was on"),
     "many-late-10s": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5, late=True, rest=10,
                           windows=[(kind, f"many.html?n={other}") for other, kind in list(MANY.items())[1:]], front="App Leste", about="the same, asked 10 s after accessibility was on: does the browser only take its time?"),
-    "many-same-title": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5,
-                            windows=[("app", "many.html?n=Sul&title=Igual"), ("app", "many.html?n=Leste&title=Igual")], about="two web apps with one title; the last one opened is in front"),
+    "many-same-title": Case(only_in_low("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5,
+                            windows=[("app", "many.html?n=Sul&title=Igual"), ("app", "many.html?n=Leste&title=Igual&down=260")], about="two web apps with one title, and the button lower in the last one opened, which is in front"),
     "many-file-window": Case(leaves_the_file_window, ["many.html?n=Norte"], [{"act": [click("Cancel")]}], scale=1.5, windows=[("app", "many.html?n=Arquivo&file=1")], before=open_file_window, no=True,
                              about="the file window of a web app is in front: refuse"),
     "many-beside-file": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5,
