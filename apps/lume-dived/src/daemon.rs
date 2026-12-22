@@ -8185,19 +8185,25 @@ pub(crate) mod tests {
             let shared = acting(&sock);
             let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", last] }), json!({ "type": "type_text", "text": "nome", "submit": true })];
             let request = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
-            let began = Instant::now();
             let opens = async {
                 until_sent(&seen, 1).await;
+                let pressed = Instant::now();
+                if comes.is_none() {
+                    until_sent(&seen, 2).await;
+                    return pressed.elapsed();
+                }
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if let Some(comes) = comes.clone() {
                     after_inputs(&sock, 1, comes);
                 }
+                Duration::ZERO
             };
-            let (reply, ()) = tokio::join!(dispatch_request(request, &shared), opens);
+            let (reply, waited) = tokio::join!(dispatch_request(request, &shared), opens);
             assert_eq!((reply.ok, targets(&seen)), (to.len() == 3, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
             // for one of another program the model looks again, and the request goes on
             assert!(reply.ok || reply.error.as_deref() == Some(FRONT_CHANGED), "{name}: {reply:?}");
-            assert!(name != "address" || began.elapsed() < Duration::from_millis(1000), "{name}: {:?}", began.elapsed());
+            // and nothing else is any slower
+            assert!(name != "address" || waited < Duration::from_millis(700), "{name}: {waited:?}");
         }
         crate::actions::tests::describe_screen(None);
         let _ = (portal.kill(), portal.wait());
