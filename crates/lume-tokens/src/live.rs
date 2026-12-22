@@ -29,8 +29,9 @@ const EXCEPT: [(&str, &[&str]); 3] = [
         ],
     ),
     ("in Settings, the Calculator and the Editor", &["palette.fg", "palette.fg_subtle"]),
-    // lume-cosmic-theme writes theirs.
-    ("in the apps of COSMIC, GTK and Qt", &["palette.accent"]),
+    // lume-cosmic-theme writes theirs, and lume-comp is told on a change of
+    // settings.json.
+    ("in the apps of COSMIC, GTK and Qt and on the windows' borders", &["palette.accent"]),
 ];
 
 /// Where a token, changed live, still shows the value built in: everywhere,

@@ -24,8 +24,7 @@ use lume_shell_core::monitors::lume_wm;
 /// The accent as the page shows it and lume-comp is told: the one chosen, or
 /// the token's, which stays out of settings.json.
 fn accent_hex(store: &lume_settings_core::store::Store, dark: bool) -> String {
-    let chosen = store.get("accent").and_then(serde_json::Value::as_str).filter(|s| parse_hex(s).is_some());
-    chosen.map_or_else(|| lume_tokens::accent(None, dark).hex(), str::to_string)
+    lume_tokens::accent(store.get("accent").and_then(serde_json::Value::as_str), dark).hex()
 }
 
 /// The accent swatches (the QML's list, in its order).
@@ -418,7 +417,7 @@ impl Page {
             .round()
             / 100.0;
         let now = island_glass::IslandGlassConfig::from_store(&ctx.store).transparency;
-        let changed = ctx.store.get(island_glass::TRANSPARENCY_KEY).is_none() || (opacity - f64::from(now)).abs() > 0.001;
+        let changed = (opacity - f64::from(now)).abs() > 0.001;
         if changed {
             ctx.set(island_glass::TRANSPARENCY_KEY, json!(opacity));
         }
@@ -496,10 +495,7 @@ impl Page {
             Msg::Dark(on) => {
                 toggle_theme(on);
                 self.sys.dark = on;
-                // Without a choice, each theme has its own.
-                let accent = accent_hex(&ctx.store, on);
-                self.hex.clone_from(&accent);
-                ctx.look = Look::new(on, lume_ui::theme::accent(Some(&accent), on));
+                let accent = self.turn(on, ctx);
                 return send_lume_action(lume_wm::WmAction::SetTheme { dark: on, accent });
             }
             Msg::Accent(hex) => return self.set_accent(hex, ctx),
@@ -507,7 +503,10 @@ impl Page {
             Msg::HexSubmit => {
                 let t = self.hex.trim();
                 let t = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
-                if t.len() == 7 && parse_hex(&t).is_some() {
+                // Enter on what is there already is no choice.
+                if t.eq_ignore_ascii_case(&accent_hex(&ctx.store, ctx.look.dark)) {
+                    self.hex = t.to_uppercase();
+                } else if t.len() == 7 && parse_hex(&t).is_some() {
                     return self.set_accent(&t.to_uppercase(), ctx);
                 } else {
                     self.hex = accent_hex(&ctx.store, ctx.look.dark);
@@ -701,6 +700,15 @@ impl Page {
             Msg::Done => {}
         }
         Task::none()
+    }
+
+    /// The page on the dark theme (`on`) or the light one, and its accent:
+    /// without a choice, each has its own.
+    fn turn(&mut self, on: bool, ctx: &mut Ctx) -> String {
+        let accent = accent_hex(&ctx.store, on);
+        self.hex.clone_from(&accent);
+        ctx.look = Look::new(on, lume_ui::theme::accent(Some(&accent), on));
+        accent
     }
 
     fn set_accent(&mut self, hex: &str, ctx: &mut Ctx) -> Task<Msg> {
@@ -1342,18 +1350,29 @@ mod tests {
         /// changed, or the page opened again, writes nothing.
         #[test]
         fn the_factory_accent_is_shown_and_never_written() {
-            use super::super::accent_hex;
+            use super::super::{Msg, accent_hex};
             use serde_json::json;
             let (mut page, mut ctx, dir) = page_and_ctx("{}");
             for dark in [true, false] {
                 assert_eq!(accent_hex(&ctx.store, dark), lume_tokens::accent(None, dark).hex());
-                ctx.look.dark = dark;
+                // The theme turned, the page opened again, and Enter on the
+                // field as it is, whatever the case.
+                assert_eq!(page.turn(dark, &mut ctx), lume_tokens::accent(None, dark).hex());
+                assert_eq!((ctx.look.dark, ctx.look.accent), (dark, lume_ui::theme::accent(None, dark)));
                 let _ = page.shown(&ctx);
                 assert_eq!(page.hex, lume_tokens::accent(None, dark).hex());
+                let _ = page.update(Msg::HexSubmit, &mut ctx);
+                page.hex = page.hex.to_lowercase();
+                let _ = page.update(Msg::HexSubmit, &mut ctx);
             }
             assert!(ctx.store.get("accent").is_none());
             ctx.set("accent", json!("#006ECE"));
             assert_eq!(accent_hex(&ctx.store, true), "#006ECE");
+            // By hand, as every other program reads it.
+            ctx.set("accent", json!("#0f8"));
+            assert_eq!(accent_hex(&ctx.store, true), "#00FF88");
+            ctx.set("accent", json!("#FF006ECE"));
+            assert_eq!(accent_hex(&ctx.store, true), lume_tokens::accent(None, true).hex());
             ctx.set("accent", json!(""));
             assert_eq!(accent_hex(&ctx.store, true), lume_tokens::accent(None, true).hex());
             std::fs::remove_dir_all(dir).unwrap();
@@ -1388,10 +1407,13 @@ mod tests {
         fn the_island_glass_is_written_as_an_opacity_and_steps() {
             let (mut page, mut ctx, dir) = page_and_ctx("{}");
             assert!(!page.write_island_transparency(&mut ctx), "nothing let go, nothing written");
-            page.island_transparency = Some(74.0);
-            assert!(page.write_island_transparency(&mut ctx), "no key yet: written");
-            assert_eq!(ctx.store.f64(island_glass::TRANSPARENCY_KEY, 0.0), 0.26);
-            page.island_transparency = Some(74.0);
+            page.island_transparency = Some((1.0 - island_glass::TRANSPARENCY_DEFAULT) * 100.0);
+            assert!(!page.write_island_transparency(&mut ctx), "let go where it was: no choice");
+            assert!(ctx.store.get(island_glass::TRANSPARENCY_KEY).is_none());
+            page.island_transparency = Some(50.0);
+            assert!(page.write_island_transparency(&mut ctx), "another than the token's: written");
+            assert_eq!(ctx.store.f64(island_glass::TRANSPARENCY_KEY, 0.0), 0.5);
+            page.island_transparency = Some(50.0);
             assert!(!page.write_island_transparency(&mut ctx), "the same: not written again");
             page.island_transparency = Some(100.0);
             assert!(page.write_island_transparency(&mut ctx));
