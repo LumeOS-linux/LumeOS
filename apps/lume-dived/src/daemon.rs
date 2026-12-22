@@ -62,6 +62,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease, Loan};
 use crate::peer::Peer;
+use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
 use crate::worker_pool::WarmWorkerPool;
 
 
@@ -120,6 +121,11 @@ pub(crate) struct SharedState {
     turn_gen: u64,
     /// The end of the turn was not said yet.
     turn_open: bool,
+    /// Where the time of a typed request goes.
+    pub(crate) times: Times,
+    /// The events of the ones that ended.
+    #[cfg(test)]
+    told_times: Vec<serde_json::Value>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -207,6 +213,9 @@ impl SharedState {
             only_looks: None,
             turn_gen: 0,
             turn_open: false,
+            times: Times::default(),
+            #[cfg(test)]
+            told_times: Vec::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -1107,6 +1116,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             start_prompt_turn(shared, prompt, mode, engine).await
         }
         ClientRequest::McpContext { include_a11y } => {
+            let _time = times::part(shared, Part::Tree).await;
             let wm_state = {
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
@@ -1139,6 +1149,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpCapture { window_id, max_dim } => {
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
+            let _time = times::part(shared, Part::Picture).await;
             let (wm_state, config, screen_cache) = {
                 let comp = { shared.lock().await.comp.clone() };
                 let fresh = comp.snapshot().await;
@@ -1225,6 +1236,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
 }
 
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+    let _time = times::part(shared, Part::Hands).await;
     let epoch = task_gen(shared).await;
     let comp = {
         let st = shared.lock().await;
@@ -1254,11 +1266,16 @@ async fn window_action(
     comp: &LumeCompBackend,
     action: Action<'_>,
 ) -> Result<(), String> {
+    let marks = times::mine(shared).await;
+    let _time = marks.part(Part::Hands);
     let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
-    match action {
-        Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
-        _ => Err("not a window action".into()),
-    }
+    let (Action::Window(action) | Action::Shortcut(action)) = action else {
+        return Err("not a window action".into());
+    };
+    let sent_at = Instant::now();
+    admitted.brake.window(comp, action.clone()).await?;
+    marks.acted(sent_at);
+    Ok(())
 }
 
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
@@ -1282,6 +1299,8 @@ async fn execute_mcp_open(
     args: Vec<String>,
 ) -> DaemonReply {
     let epoch = task_gen(shared).await;
+    let marks = times::mine(shared).await;
+    let _time = marks.part(Part::Hands);
     let config_snapshot = {
         let st = shared.lock().await;
         if st.mode() != DiveMode::Act {
@@ -1332,8 +1351,10 @@ async fn execute_mcp_open(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
+    let sent_at = Instant::now();
     match brake.start(&mut cmd) {
         Ok(_child) => {
+            marks.acted(sent_at);
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
             let cache = st.screen_cache.clone();
@@ -1759,7 +1780,19 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     st.status.last_message = Some(summary.to_string());
     st.broadcast_status();
     let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.to_string() });
+    if tell_times(st, if ok { End::Done } else { End::NotDone }) {
+        trace::end_turn(if ok { "completed" } else { "failed" });
+    }
     Some(ok)
+}
+
+/// Writes down where the time of the typed request went. `false` when there is none.
+fn tell_times(st: &mut SharedState, end: End) -> bool {
+    let Some(event) = st.times.end(end) else { return false };
+    #[cfg(test)]
+    st.told_times.push(event.clone());
+    trace::emit("turn.times", event);
+    true
 }
 
 /// Ends the turn of a shortcut and only now says what was done: never before it was. A stop that comes after
@@ -1837,8 +1870,13 @@ async fn start_prompt_turn(
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
+    let entered = Instant::now();
     let (turn, stops) = {
         let mut st = shared.lock().await;
+        // The one before, when it did not end.
+        tell_times(&mut st, End::Replaced);
+        let engine = st.config.engine.answering().0;
+        st.times.start(entered, engine);
         // What the turn before still does ends here, before this one is allowed anything.
         st.halt_motion();
         if let Some(prev) = st.active_cancel.take() {
@@ -1899,6 +1937,13 @@ async fn start_prompt_turn(
             return finish_reflex_turn(shared, turn, false, FRONT_UNREAD.into()).await;
         }
         let route = hold_shortcut(route, &st.wm_state, &st.config);
+
+        let path = match route {
+            RouteDecision::Reflex(_) => TurnPath::Shortcut,
+            RouteDecision::Fast { .. } => TurnPath::Fast,
+            RouteDecision::Deep { .. } => TurnPath::Deep,
+        };
+        st.times.routed(epoch, path);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
         match route {
@@ -1976,7 +2021,7 @@ async fn start_prompt_turn(
 
                 let (ok, err_msg) = if let Some(id) = existing_id {
                     let focus = lume_wm::WmAction::FocusWindow { id };
-                    let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    let done = in_task(epoch, window_action(shared, epoch, &comp, Action::Shortcut(&focus))).await;
                     if done.is_ok() {
                         show_done(shared, epoch, vec![cursor]).await;
                     }
@@ -2015,7 +2060,7 @@ async fn start_prompt_turn(
                     FocusedWindowKind::Minimize => lume_wm::WmAction::MinimizeWindow { id },
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
-                let (ok, summary) = match window_action(shared, epoch, &comp, Action::Shortcut(&action)).await {
+                let (ok, summary) = match in_task(epoch, window_action(shared, epoch, &comp, Action::Shortcut(&action))).await {
                     Ok(()) => {
                         show_done(shared, epoch, vec![cursor]).await;
                         (true, reply)
@@ -2113,6 +2158,8 @@ async fn start_prompt_turn(
         }
 
         // Deep: the model works through Dive's MCP tools.
+        let times = { shared_clone.lock().await.times.clone() };
+        let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx));
 
@@ -2129,7 +2176,12 @@ async fn start_prompt_turn(
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
+                TurnEvent::Spent(spent) => {
+                    drop(at_work.take());
+                    times.model(epoch, spent);
+                }
                 TurnEvent::Finished { ok, summary } => {
+                    drop(at_work.take());
                     let ended = end_turn(&mut st, turn, ok, &summary);
                     drop(st);
                     if ended == Some(true) {
@@ -2171,6 +2223,7 @@ async fn run_claude_skydive_loop(
 
         // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
         let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
+            let _time = times::part(&shared, Part::Picture).await;
             let comp = { shared.lock().await.comp.clone() };
             let cached = if step_idx == 0 {
                 screen_cache.get_fresh(Duration::from_millis(1800)).await
@@ -2192,7 +2245,10 @@ async fn run_claude_skydive_loop(
             (wm_now, fr)
         };
 
-        let scene: Arc<Scene> = refresh_scene(&shared, "claude_fast").await;
+        let scene: Arc<Scene> = {
+            let _time = times::part(&shared, Part::Tree).await;
+            refresh_scene(&shared, "claude_fast").await
+        };
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, &config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
@@ -2217,7 +2273,9 @@ async fn run_claude_skydive_loop(
             }
         };
 
-        let plan = match worker_pool
+        let time = times::part(&shared, Part::Model).await;
+        let mut spent = Spent::default();
+        let answer = worker_pool
             .run_claude_inline_vision_step(
                 &config,
                 mode,
@@ -2227,9 +2285,15 @@ async fn run_claude_skydive_loop(
                 &prompt,
                 step_idx,
                 cancel_rx.clone(),
+                &mut spent,
             )
-            .await
+            .await;
+        drop(time);
         {
+            let epoch = task_gen(&shared).await;
+            shared.lock().await.times.model(epoch, spent);
+        }
+        let plan = match answer {
             Ok(p) => p,
             Err(err) => {
                 overall_ok = false;
@@ -2340,6 +2404,7 @@ async fn execute_mcp_act_batch(
     coord_space: Option<String>,
 ) -> DaemonReply {
     let turn = { shared.lock().await.turns };
+    let _time = times::part(shared, Part::Hands).await;
     let reply = as_task(shared, act_batch_now(shared, window, ops, reason, coord_space)).await;
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -2529,6 +2594,14 @@ tokio::task_local! {
     /// The `halt` generation a task started under. A stop, a new prompt or the user speaking bumps
     /// `halt`, and from then on nothing of the old task may take the controls again.
     static TASK_GEN: u64;
+    /// Set in a task that got its generation from [`as_task`]: it works for no turn.
+    static LOOSE: ();
+}
+
+/// The generation of the turn this task is part of, `None` when it is part of none: what another client
+/// of the socket asks for runs under the generation of now, and it is not of the turn under way.
+pub(crate) fn own_task() -> Option<u64> {
+    if LOOSE.try_with(|_| ()).is_ok() { None } else { TASK_GEN.try_with(|g| *g).ok() }
 }
 
 /// What a task stopped by the user gets when it still tries to act.
@@ -2550,13 +2623,14 @@ pub(crate) async fn task_gen(shared: &Arc<Mutex<SharedState>>) -> u64 {
     }
 }
 
-/// Runs `task` under the generation it starts with, or under the one of the task it is part of.
+/// Runs `task` under the generation it starts with, or under the one of the task it is part of. Outside a
+/// turn it stays outside: see [`own_task`].
 pub(crate) async fn as_task<F: std::future::Future>(shared: &Arc<Mutex<SharedState>>, task: F) -> F::Output {
     if TASK_GEN.try_with(|_| ()).is_ok() {
         return task.await;
     }
     let epoch = shared.lock().await.halt.load(Ordering::Acquire);
-    TASK_GEN.scope(epoch, task).await
+    TASK_GEN.scope(epoch, LOOSE.scope((), task)).await
 }
 
 /// Runs `task` under `epoch`: the voice model's tools, which belong to the turn that called them.
@@ -2770,7 +2844,12 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
+    let marks = times::mine(shared).await;
+    let sent_at = Instant::now();
     let result = lease.send(ops.to_vec(), target).await;
+    if result.is_ok() {
+        marks.acted(sent_at);
+    }
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
@@ -6018,6 +6097,179 @@ sys.stdin.read()
             assert!(matches!(route(&unknown), RouteDecision::Fast { .. }), "{said} in an unknown program");
             assert!(matches!(route(&nothing), RouteDecision::Fast { .. }), "{said} with no focus");
         }
+    }
+
+    /// A Dive in front of Firefox whose model runs `answer`, with a picture of the screen at hand.
+    async fn timed(name: &str, answer: &str) -> (Arc<Mutex<SharedState>>, FakeCli, broadcast::Receiver<DaemonEvent>) {
+        let (sock, _) = fake_comp_showing(name, "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let claude = FakeCli::saying(name, answer);
+        let (events, cache) = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            (st.events_tx.subscribe(), st.screen_cache.clone())
+        };
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        cache.store(screen).await;
+        (shared, claude, events)
+    }
+
+    fn printing(lines: &[Value]) -> String {
+        lines.iter().map(|line| format!("echo '{line}'")).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Asks for `prompt` with a model that prints `lines`, and gives back the times of the request.
+    async fn times_of(name: &str, prompt: &str, lines: &[Value]) -> Value {
+        let (shared, _claude, mut events) = timed(name, &printing(lines)).await;
+        trace::CLOSED.take();
+        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+        let ok = finished(&mut events).await.0;
+        let told = std::mem::take(&mut shared.lock().await.told_times);
+        assert_eq!(told.len(), 1, "one event for each request");
+        assert_eq!(told[0]["end"], u8::from(!ok), "{prompt}");
+        assert_eq!(trace::CLOSED.take().last().map(String::as_str), Some(if ok { "completed" } else { "failed" }));
+        told.into_iter().next().unwrap()
+    }
+
+    fn numbers<const N: usize>(event: &Value, keys: [&str; N]) -> [Option<u64>; N] {
+        keys.map(|key| event[key].as_u64())
+    }
+
+    /// The last word of the model, which wrote 42 tokens.
+    fn last_word(text: &str) -> Value {
+        json!({ "type": "result", "result": text, "usage": { "output_tokens": 42 } })
+    }
+
+    fn answer_part(id: &str, wrote: u64) -> Value {
+        json!({ "type": "assistant", "message": { "id": id, "content": [], "usage": { "output_tokens": wrote } } })
+    }
+
+    #[tokio::test]
+    async fn a_typed_request_leaves_its_times_and_only_numbers() {
+        let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
+        let ops = json!([{ "type": "click", "x": 50, "y": 50 }, { "type": "key", "key": "Tab" }]);
+        let batch = json!({ "say": "Cliquei.", "ops": ops }).to_string();
+        let talk = [answer_part("a", 5), answer_part("a", 5), answer_part("b", 5), last_word("ok")];
+        let shortcut = times_of("times-shortcut", "copia", &[]).await;
+        let window = times_of("times-window", "minimiza", &[]).await;
+        let fast = times_of("times-fast", "o que tem nessa tela?", &[last_word(&plan)]).await;
+        let steps = times_of("times-steps", "clica ali", &[last_word(&batch)]).await;
+        let deep = times_of("times-deep", "compara os dois projetos", &talk).await;
+        for (event, path, trips, tokens, acts) in [
+            (&shortcut, 0, 0, None, 1),
+            (&window, 0, 0, None, 1),
+            (&fast, 1, 1, Some(42), 1),
+            (&steps, 1, 1, Some(42), 2),
+            (&deep, 2, 2, Some(42), 0),
+        ] {
+            for (key, value) in event.as_object().unwrap() {
+                assert!(value.is_u64() || value.is_null(), "{key} is not a number: {value}");
+            }
+            let seen = numbers(event, ["path", "trips", "tokens_out", "acts", "end", "untold"]);
+            assert_eq!(seen, [Some(path), Some(trips), tokens, Some(acts), Some(0), Some(0)], "{event}");
+            assert_eq!(event["first_act_ms"].is_u64(), acts > 0, "{event}");
+            let whole = event["end_ms"].as_u64().unwrap();
+            let parts: u64 = numbers(event, ["picture_ms", "tree_ms", "model_ms", "hands_ms"]).map(Option::unwrap).iter().sum();
+            assert!(parts <= whole && event["routed_ms"].as_u64().unwrap() <= whole, "no part is counted twice: {event}");
+        }
+        let [settle, hands] = numbers(&steps, ["settle_ms", "hands_ms"]).map(Option::unwrap);
+        assert!(settle >= 200 && settle <= hands, "the wait for the screen is of the hands: {steps}");
+    }
+
+    #[tokio::test]
+    async fn one_scroll_is_one_act() {
+        let event = times_of("times-scroll", "rola pra baixo", &[]).await;
+        assert_eq!(numbers(&event, ["path", "acts"]), [Some(0), Some(1)], "{event}");
+        assert!(event["first_act_ms"].as_u64() < event["end_ms"].as_u64(), "{event}");
+    }
+
+    #[tokio::test]
+    async fn what_was_turned_down_is_no_act() {
+        let mut wm = focused_on("firefox");
+        wm.windows[0].id = "bad".into();
+        wm.focused_window = Some("bad".into());
+        for said in ["copia", "minimiza", "fecha a janela"] {
+            let (sock, _) = fake_comp_showing("times-refused", "ok", vec![Some(wm.clone())]);
+            let shared = acting(&sock);
+            start_prompt_turn(&shared, said.into(), None, None).await;
+            let told = std::mem::take(&mut shared.lock().await.told_times);
+            assert_eq!(numbers(&told[0], ["acts", "end", "first_act_ms"]), [Some(0), Some(1), None], "{said}: {}", told[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_fails_still_tells_what_it_took() {
+        let failed = json!({ "type": "result", "is_error": true, "result": "limit", "usage": { "output_tokens": 35 } });
+        for (name, prompt) in [("times-error-fast", "o que tem nessa tela?"), ("times-error-deep", "compara os dois projetos")] {
+            let event = times_of(name, prompt, &[failed.clone()]).await;
+            assert_eq!(numbers(&event, ["end", "trips", "tokens_out", "untold"]), [Some(1), Some(1), Some(35), Some(0)], "{event}");
+        }
+        // one that cannot even start was not asked
+        let (shared, _claude, mut events) = timed("times-no-model", "").await;
+        shared.lock().await.config.claude_bin = Some(std::env::temp_dir().join("lume-dived-no-such-cli").to_string_lossy().into());
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        assert!(!finished(&mut events).await.0);
+        let told = std::mem::take(&mut shared.lock().await.told_times);
+        assert_eq!(numbers(&told[0], ["end", "trips", "tokens_out", "untold"]), [Some(1), Some(0), None, Some(0)], "{}", told[0]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_keeps_what_the_model_told_and_says_that_some_is_missing() {
+        let talks = printing(&[answer_part("a", 10), answer_part("b", 20)]) + "\nexec sleep 60";
+        for (name, prompt) in [("times-stop-fast", "o que tem nessa tela?"), ("times-stop-deep", "compara os dois projetos")] {
+            for escape in [false, true] {
+                let (shared, claude, mut events) = timed(&format!("{name}-{escape}"), &talks).await;
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                while claude.count() == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if escape {
+                    on_lease_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape);
+                } else {
+                    assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+                }
+                assert!(!finished(&mut events).await.0);
+                let told = std::mem::take(&mut shared.lock().await.told_times);
+                let seen = numbers(&told[0], ["end", "trips", "tokens_out", "untold", "acts"]);
+                assert_eq!((told.len(), seen), (1, [Some(1), Some(2), Some(30), Some(1), Some(0)]), "{name} {escape}: {}", told[0]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_model_of_the_request_works_for_it() {
+        let steps = || ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None };
+        let window = || ClientRequest::McpWindowAction { action: lume_wm::WmAction::MinimizeWindow { id: "1".into() } };
+        for own in [false, true] {
+            let (shared, _claude, _) = timed(&format!("times-clients-{own}"), "exec sleep 60").await;
+            assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+            let epoch = shared.lock().await.turn_gen;
+            for req in [steps(), window(), ClientRequest::McpContext { include_a11y: true }] {
+                let reply = if own { in_task(epoch, dispatch_request(req, &shared)).await } else { dispatch_request(req, &shared).await };
+                assert!(reply.ok, "{:?}", reply.error);
+            }
+            let mut events = shared.lock().await.events_tx.subscribe();
+            assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
+            finished(&mut events).await;
+            let told = std::mem::take(&mut shared.lock().await.told_times);
+            assert_eq!(told[0]["acts"], if own { 2 } else { 0 }, "own {own}: {}", told[0]);
+            assert_eq!(told[0]["hands_ms"].as_u64().unwrap() >= 200, own, "own {own}: {}", told[0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_another_one_replaced_says_so() {
+        let (shared, _claude, _) = timed("times-replaced", &(printing(&[answer_part("a", 10)]) + "\nexec sleep 60")).await;
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let st = shared.lock().await;
+        assert_eq!(st.told_times.len(), 2, "each is told once");
+        let seen = |event: &Value| numbers(event, ["end", "path", "trips", "untold", "acts"]);
+        assert_eq!(seen(&st.told_times[0]), [Some(End::Replaced as u64), Some(2), Some(0), Some(1), Some(0)], "its model never told");
+        assert_eq!(seen(&st.told_times[1]), [Some(0), Some(0), Some(0), Some(0), Some(1)], "nothing of the first is in the second");
     }
 
     /// Says `prompt` while the Dive last knew of a browser and the compositor shows `states`. Gives
