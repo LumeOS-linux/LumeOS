@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Conversa com a oficina</title><style>body{font:18px sans-serif;margin:40px}#t{font:inherit;width:80%;min-height:60px;border:1px solid #999;display:block;padding:6px}</style><script src=/_lab.js></script><h1>Oficina do Beto</h1><div id=all><p>Bom dia! O carro está pronto.</p></div><div id=d></div>
+<script>// ?como=area, editavel or linha: Enter sends what it has, empties it, and it stays open. `took` is each message that went.
+const how = params.get('como'); d.innerHTML = {area: '<textarea id=t aria-label="Mensagem"></textarea>', editavel: '<div id=t contenteditable role=textbox aria-multiline=true aria-label="Mensagem"></div>', linha: '<input id=t aria-label="Mensagem" autocomplete=off>'}[how];
+const t = document.getElementById('t'), has = () => how == 'editavel' ? t.innerText : t.value; let shrank = 0, had = 0;
+t.addEventListener('input', () => { if (has().length < had) lab('shrank', {from: had, to: has().length}); had = has().length });
+t.addEventListener('keydown', e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); const v = has().trim(); if (how == 'editavel') t.textContent = ''; else t.value = ''; had = 0; lab(v ? 'took' : 'empty', {text: v}); if (v) { all.insertAdjacentHTML('beforeend', '<p></p>'); all.lastChild.textContent = v } } });</script>

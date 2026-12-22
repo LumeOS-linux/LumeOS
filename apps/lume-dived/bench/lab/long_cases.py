@@ -101,7 +101,7 @@ for i in range(30):
 def once(want):
     def check(run):
         got = rested(lambda: [e["text"] for e in run.web.of("took")])
-        run.grade = [{"took": got, "typed_ops": sum(o.get("type") == "type_text" for e in run.arena.trace() if e["ev"] == "input.sent" for o in e.get("ops") or [])}, run.reply[:300]]
+        run.grade = [{"took": got, "wiped": len(run.web.of("shrank")), "empty_sends": len(run.web.of("empty")), "typed_ops": sum(o.get("type") == "type_text" for e in run.arena.trace() if e["ev"] == "input.sent" for o in e.get("ops") or [])}, run.reply[:300]]
         return "" if got == want else f"TWICE: {got}" if len(got) > len(want) else f"took {got}"
     return check
 
@@ -111,3 +111,7 @@ CASES |= {
     "empties-tags": Case(once(TAGS), ["etiquetas.html"], [{"act": [{"type": "type_text", "name": "Etiquetas", "text": "feira, rua, horta, "}]}], "Ponha as etiquetas feira, rua e horta.", 1.5, about="each word goes in at its comma and the field empties"),
     "empties-sends": Case(once(["402718"]), ["codigo.html"], [{"act": [{"type": "type_text", "name": "Número da mesa", "text": "402718"}]}], "Escreva 402718 no número da mesa.", 1.5, about="six figures send themselves, and the field empties"),
 }
+SAYS = "Beleza, passo aí às cinco e meia para buscar o carro."
+CASES |= {f"empties-chat-{how}": Case(once([SAYS]), [f"conversa.html?como={how}"], [{"act": [{"type": "type_text", "name": "Mensagem", "text": SAYS, "submit": True}]}], f"Mande para a oficina: {SAYS}", 1.5,
+                                      ask=f"Mande para a oficina: {SAYS}", own_words=True, about=about)
+          for how, about in (("area", "text and Enter in one step, into a field of many lines that sends, empties and stays open"), ("editavel", "the same in a box of the page that is not a form field"), ("linha", "the same in a field of one line"))}
