@@ -392,6 +392,21 @@ pub struct WmOutputSpec {
     pub disabled: bool,
 }
 
+/// When the on-screen keyboard comes up on its own (`on_screen_keyboard` in `settings.json`).
+/// The default is what a `settings.json` without the key means to the apps; `lume-comp` reads
+/// the file with a default of its own, the same one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnScreenKeyboardMode {
+    /// Only when asked for ([`WmAction::ToggleOnScreenKeyboard`]).
+    #[default]
+    Never,
+    /// For a text field reached with a finger or a pen.
+    Touch,
+    /// For any text field.
+    Always,
+}
+
 /// Action sent from shell/apps to the compositor.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -486,6 +501,10 @@ pub enum WmAction {
     /// (`lume_plume`, from the `plume` executable), for as long as the connection it was asked
     /// on stays open; never under the session lock.
     SetLayerCaptureHidden { namespace: String, hidden: bool },
+    /// When the on-screen keyboard comes up on its own, from now on.
+    SetOnScreenKeyboard { mode: OnScreenKeyboardMode },
+    /// Shows the on-screen keyboard or puts it away, whatever its mode.
+    ToggleOnScreenKeyboard,
 }
 
 /// Part of a layer surface that has to stay on an output while `lume-comp` moves it.
@@ -806,6 +825,24 @@ mod tests {
         assert!(reply.ok);
         assert_eq!(reply.tones[0].namespace, "lume_bar");
         assert_eq!(reply.tones[0].luma, None);
+    }
+
+    #[test]
+    fn on_screen_keyboard_actions_match_the_wire_of_lume_comp() {
+        for (mode, name) in [
+            (OnScreenKeyboardMode::Never, "never"),
+            (OnScreenKeyboardMode::Touch, "touch"),
+            (OnScreenKeyboardMode::Always, "always"),
+        ] {
+            let set = WmRequest::Action { action: WmAction::SetOnScreenKeyboard { mode } };
+            let json = format!(r#"{{"op":"action","action":{{"type":"set_on_screen_keyboard","mode":"{name}"}}}}"#);
+            assert_eq!(serde_json::to_string(&set).unwrap(), json);
+            assert_eq!(serde_json::from_str::<WmRequest>(&json).unwrap(), set);
+        }
+        let toggle = WmRequest::Action { action: WmAction::ToggleOnScreenKeyboard };
+        let json = r#"{"op":"action","action":{"type":"toggle_on_screen_keyboard"}}"#;
+        assert_eq!(serde_json::to_string(&toggle).unwrap(), json);
+        assert_eq!(serde_json::from_str::<WmRequest>(json).unwrap(), toggle);
     }
 
     #[test]
