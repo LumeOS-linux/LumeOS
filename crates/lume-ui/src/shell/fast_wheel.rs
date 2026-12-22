@@ -1438,10 +1438,11 @@ mod tests {
         s.take_pin(Pin { run: 1, step: 2, y: 310.0 });
         assert_eq!(s.current_offset(1000.0), 320.0);
         // A notch during the run: the rest of it is not taken.
-        assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t0));
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t1));
         s.take_pin(Pin { run: 1, step: 3, y: 330.0 });
         assert!(s.glide.is_active());
-        assert!(!s.step_anim(t0 + Duration::from_secs(1), 1000.0));
+        assert!(!s.step_anim(t1 + Duration::from_secs(1), 1000.0));
         assert_eq!(s.current_offset(1000.0), 320.0 + DEFAULT_STEP);
         s.take_pin(Pin { run: 1, step: 4, y: 340.0 });
         assert_eq!(s.current_offset(1000.0), 320.0 + DEFAULT_STEP);
