@@ -10,6 +10,8 @@ lume-comp reports windows, focus and full screen, and Chrome lists its tabs (`Wa
 """
 import collections, contextlib, http.server, json, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 
+import keys
+
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
 SWAY = HOME / ".cache/lume-dive-bench/sway/root/usr"
@@ -26,7 +28,8 @@ QUIET = ("gstatic.com", "googleapis.com", "mozilla.com", "mozilla.net", "mozilla
          "googleusercontent.com", "clients2.google.com", "update.googleapis.com", "accounts.google.com", "ogs.google.com",
          "digicert.com", "clients4.google.com", "optimizationguide-pa.googleapis.com", "apis.google.com")
 # Where browsers, the Claude CLI, the daemon and the bench write by themselves, under the home and /tmp.
-OWN_FILES = (".cache/", ".pki/", ".mozilla/", ".config/chromium/", ".config/google-chrome/", ".config/dconf/", ".config/ibus/", ".local/share/recently-used.xbel",
+OWN_FILES = (".local/state/claude/locks/",  # left behind when the CLI ends badly; only this folder of it
+             ".cache/", ".pki/", ".mozilla/", ".config/chromium/", ".config/google-chrome/", ".config/dconf/", ".config/ibus/", ".local/share/recently-used.xbel",
              ".local/share/applications/", ".config/mimeapps.list", ".claude/", ".claude.json", "dive-", ".org.chromium.", "org.chromium.", ".com.google.Chrome", "com.google.Chrome", "claude-", "node-compile-cache/",
              "mozilla_", "Temp-", ".X", ".font-unix/", ".ICE-unix/", ".XIM-unix/", ".mesa_shader_cache", ".nv/", "dbus-", "hsperfdata", "firefox")
 FIREFOX_PREFS = """
@@ -242,8 +245,10 @@ class Arena:
         return next((w for w in self.state()["windows"] if title.lower() in w["title"].lower()), None)
 
     def escape_twice(self):
-        """The user takes the controls back, on the keyboard of the outer desktop."""
-        subprocess.run(["wtype", "-k", "Escape", "-s", "120", "-k", "Escape"], env=self.env | {"WAYLAND_DISPLAY": self.env["OUTER"]}, timeout=5)
+        """The user takes the controls back, on the keyboard of the outer desktop. When each key went down."""
+        first = self.keyboard.tap(keys.ESC)
+        time.sleep(0.12)
+        return first, self.keyboard.tap(keys.ESC)
 
     def files(self):
         """Files of the home and of /tmp that are nobody's own (`OWN_FILES`), with their age and size."""
@@ -352,6 +357,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False):
             raise RuntimeError("lume-comp did not start")
         env["WAYLAND_DISPLAY"] = inner[0]
         here = Arena(root, env, start, web, scale)
+        here.keyboard = keys.Keyboard(runtime / env["OUTER"])
         if scale != 1:
             output = here.state()["outputs"][0]
             spec = {k: output.get(k) or 0 for k in ("name", "x", "y", "width", "height", "transform")}

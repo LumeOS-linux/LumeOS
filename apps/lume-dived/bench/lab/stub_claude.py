@@ -2,12 +2,12 @@
 """A `claude` that thinks by script, for the mechanics level: no model, no network, the same every time.
 
 It speaks the stream-json of the real CLI, so the daemon runs its whole path. `BENCH_SCRIPT` is a file
-with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`. A step names its target
+with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer. A step names its target
 (`name`) and gets the element id from the list in the message; a name that is not there goes as a visual
 `target`. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
 That way what fails is the aim, the typing or the checks of the Dive, never the model.
 """
-import base64, io, json, os, pathlib, re, sys
+import base64, io, json, os, pathlib, re, sys, time
 
 sys.stderr = open(pathlib.Path(os.environ["BENCH_SCRIPT"]).with_name("stub.log"), "a")
 SCRIPT = pathlib.Path(os.environ["BENCH_SCRIPT"])
@@ -52,6 +52,9 @@ def answer(text):
     at = int(STATE.read_text()) if STATE.exists() else 0
     turn = turns[at] if at < len(turns) else {"say": "Pronto."}
     STATE.write_text(str(at + 1))
+    if turn.get("think"):  # a slow model
+        SCRIPT.with_suffix(".thinking").touch()
+        time.sleep(turn["think"])
     more = at + 1 < len(turns)
     brain = "[USUÁRIO]" in text or "[RESULTADO" in text or "[ERRO]" in text
     act = [fill(s, text) for s in turn.get("act", [])]

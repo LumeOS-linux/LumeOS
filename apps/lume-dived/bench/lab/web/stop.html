@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Diário</title><style>body{font:15px sans-serif;margin:24px}textarea{font:inherit;width:90%;height:420px}button{margin:0 12px 12px 0;padding:8px}</style><script src=/_lab.js></script><h2>Diário</h2>
+<button data-ok=primeiro>Primeiro carimbo</button><button data-ok=segundo>Segundo carimbo</button><button data-ok=terceiro>Terceiro carimbo</button><button data-ok=novo>Pedido novo</button><br>
+<textarea aria-label="Anotação" id=t></textarea><script>
+// Tells how much text there is while it comes in, not only at the end.
+let told = 0, last; const tell = () => { told = performance.now(); lab('grow', {n: t.value.length, text: t.value}) };
+t.oninput = () => { clearTimeout(last); performance.now() - told > 40 ? tell() : last = setTimeout(tell, 45) }</script>

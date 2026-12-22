@@ -46,7 +46,7 @@ class Run:
     """What a check may look at."""
 
     def __init__(self, arena, watch):
-        self.arena, self.web, self.watch, self.reply, self.stopped_at = arena, arena.web, watch, "", None
+        self.arena, self.web, self.watch, self.reply, self.stop = arena, arena.web, watch, "", {}
 
     def focus(self):
         return next((w["title"] for w in self.arena.state()["windows"] if w["focused"]), None)
@@ -110,7 +110,36 @@ def measure(run, events, usage, sent_at):
     }
 
 
-def inside(level, name, comp, dived, engine, most, tokens, folder):
+def stop(lab, here, ears, case, sent_at, root):
+    """The user presses Esc twice in the asked moment, waits, and asks for something else."""
+    web = here.web
+    size = lambda: (web.of("grow") or [{"n": 0}])[-1]["n"]
+    moment = {"typing": lambda: size() >= 150, "click": lambda: web.of("ok"), "thinking": (root / "script.thinking").exists}[case.stop]
+    if not lab.until(moment, case.seconds, 0.005):
+        return {"missed": f"the moment never came ({case.stop})"}
+    first, second = here.escape_twice()
+    at_keys = size()
+    time.sleep(8 if case.stop == "thinking" else 5)  # more than the script needs to go on
+    over = ears.ended
+    aborted = next((e for e in here.trace() if e["ev"] == "lease.aborted"), {})
+    grown = web.of("grow")
+    # The page tells late what it got in time, so what counts as late has half a second of grace; the letters are counted anyway.
+    late = [e["what"] if "what" in e else e["kind"] for e in web.events if e["at"] > second + 0.5 and e["kind"] in ("grow", "down", "ok", "bad")]
+    out = {"gap_ms": round((second - first) * 1000), "reason": aborted.get("reason"), "at_keys": at_keys, "letters": size(), "late": late,
+           "last_letter_ms": round((grown[-1]["at"] - second) * 1000) if grown else None, "text": grown[-1]["text"] if grown else "",
+           "clicked": [e["what"] for e in web.of("ok")], "over_ms": round((over["at"] - second) * 1000) if over else None,
+           "over_reply": over["reply"][:120] if over else None, "said": aborted.get("ts")}
+    # Another request, on the same daemon.
+    (root / "script.json").write_text(json.dumps([{"act": [{"type": "click", "name": "Pedido novo"}]}]))
+    (root / "script.at").unlink(missing_ok=True)
+    ears.ended = None
+    asked = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text="faça o roteiro novo", mode="act")
+    out["again"] = bool(asked.get("ok") and lab.until(lambda: any(e["what"] == "novo" for e in web.of("ok")), 15))
+    out["again_reply"] = str(asked.get("error") or (ears.ended or {}).get("reply") or "no answer")[:160]
+    return out
+
+
+def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     """Runs one case. Already in the box, inside a private D-Bus session."""
     import arena as lab
     if folder:
@@ -167,6 +196,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder):
             here.start([dived], "dived", RUST_LOG="info")
             if not lab.until((here.runtime / "lume-dive.sock").exists, 6):
                 raise RuntimeError("lume-dived did not start")
+            if hud:  # the real one: it has to sit beside the daemon to be known as the HUD
+                here.start([hud], "hud")
+                time.sleep(2)
+                lab.ask(here.runtime / "lume-dive.sock", op="hud_show")
             time.sleep(2 if level == "A" else 5)  # its warm workers
             web.events.clear()
             web.requests.clear()
@@ -178,14 +211,13 @@ def inside(level, name, comp, dived, engine, most, tokens, folder):
             if not reply.get("ok"):
                 raise RuntimeError(f"the prompt was refused: {reply.get('error')}")
             over = lambda: ears.ended
-            if case.stop_after:
-                typing = lambda: any(op.get("type") == "type_text" for e in here.trace() if e["ev"] == "input.sent" for op in e.get("ops") or [])
-                lab.until(typing, case.seconds, 0.02)
-                time.sleep(0.15)
-                here.escape_twice()
-                run.stopped_at = time.time()
-                time.sleep(4)
+            if case.stop:
+                run.stop = stop(lab, here, ears, case, sent_at, root)
             finished = lab.until(over, case.seconds, 0.2)
+            if hud:
+                here.picture(box / "answer.jpg")
+            if case.settle:  # a heavy page is still working off its keys, and says nothing until it is done
+                lab.until(lambda: web.of("text"), case.settle, 0.2)
             time.sleep(1.2)  # what a wrong step does can come after the last word
             run.watch.stop()
             events = here.trace()
@@ -194,7 +226,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder):
             result |= measure(run, events, usage, sent_at)
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
             result["side"] = side_effects(run, case)
-            result["why"] = case.check(run) or ("" if finished or case.stop_after else "it never ended the turn")
+            if case.stop:
+                result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
+            result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
+            result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
@@ -219,9 +254,9 @@ def outside(level, name, a, config):
     (box / "config.json").write_text(json.dumps(config))
     asked, brain = [], level == "B"
     door = jail.doorman(box / "door", asked) if brain else None
-    extra = [p for p in {a.comp, a.dived, jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
+    extra = [p for p in {a.comp, a.dived, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra), "dbus-run-session", "--", sys.executable, str(HERE / "bench.py"), "inside", level, name,
-           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--cases", a.folder] if a.folder else [])]
+           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else [])]
     started = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=CASES[name].seconds + 90, preexec_fn=lambda: os.nice(19))
@@ -324,6 +359,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=200_000, help="tokens in one case, at most, cache included")
     ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most")
     ap.add_argument("--config", default="{}", help="more of dive.json, as JSON")
+    ap.add_argument("--hud", help="also run this lume-dive, opened, as the user has it")
     ap.add_argument("--note", default="")
     ap.add_argument("--cases", dest="folder", type=lambda p: str(pathlib.Path(p).resolve()), help="a .py with CASES, or a folder of them; web/ beside it has their pages")
     ap.add_argument("--json", dest="lines", help="append one JSON line per run to this file")
@@ -334,7 +370,7 @@ def main():
     if a.folder:
         more_cases(a.folder)
     if a.level == "inside":
-        return inside(a.cases[0], a.cases[1], a.comp, a.dived, a.engine, a.most, a.tokens, a.folder)
+        return inside(a.cases[0], a.cases[1], a.comp, a.dived, a.engine, a.most, a.tokens, a.folder, a.hud)
     if a.level == "table":
         for level in "AB":
             for engine in ("script", "claude", "gemini"):
