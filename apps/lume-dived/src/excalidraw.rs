@@ -1222,7 +1222,16 @@ pub(crate) mod tests {
         let mut line = tokio::io::BufReader::new(tokio::net::UnixStream::connect(&comp).await.unwrap());
         ask(&mut line, json!({ "op": "action", "action": { "type": "set_input", "kb_layout": layout } })).await.unwrap();
         let lease = ask(&mut line, json!({ "op": "dive_acquire", "mode": "act", "holder": "d15b" })).await.unwrap()["lease_id"].as_u64().unwrap();
-        let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
+        let mut tries = 0;
+        let borrowed = loop {
+            // a copy of the user may come just as the clipboard is read
+            match crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await {
+                Ok(borrowed) => break borrowed,
+                Err(why) => assert!(tries < 20, "{why:?}"),
+            }
+            tries += 1;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
         let view = View { x: w.x.into(), y: w.y.into(), w: w.width.into(), h: w.height.into() };
         (Real { line, lease, comp, window: w.id.clone(), ops: Vec::new(), trip: None, looked: 0 }, Lent { borrowed, to }, view)
     }
