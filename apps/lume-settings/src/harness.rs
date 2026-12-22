@@ -190,6 +190,7 @@ impl Bench {
             demo_scroll: None,
             account: ("Gabriel".into(), "G".into()),
             lights: lume_ui::lights::State::default(),
+            title: private_title::Title::default(),
         };
         let _ = app.pages.show(section, &app.ctx);
 
@@ -1486,4 +1487,101 @@ fn displays_f66_snapshot() {
         }
     }
     crate::lang::FORCE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The title the window has or is about to have, whether its secret is drawn, and the picture.
+fn seen(b: &mut Bench) -> (String, bool, Vec<u8>) {
+    let id = b.app.win.expect("a window");
+    let drawn = b.app.pages.wifi().is_some_and(|p| p.draws_secret())
+        || b.app.pages.devices().is_some_and(|p| p.draws_secret());
+    (cosmic::ApplicationExt::title(&b.app, id).to_string(), drawn, b.screenshot())
+}
+
+/// A secret comes on the screen after the private title and leaves before it, however it leaves.
+#[test]
+fn a_secret_is_only_drawn_under_the_private_title() {
+    use pages::{devices, wifi};
+    use private_title::{PLAIN, PRIVATE};
+    let mut b = Bench::new(Section::Wifi);
+    let id = b.app.win.expect("a window");
+    let tell = |b: &mut Bench, m: Message| {
+        let _ = b.app.update(m);
+    };
+    let w = |m| Message::Page(PageMsg::Wifi(m));
+    let d = |m| Message::Page(PageMsg::Devices(m));
+    tell(&mut b, Message::Titled(id));
+
+    let password = |b: &mut Bench| {
+        tell(b, w(wifi::Msg::ShowPassword("Home".into())));
+        tell(b, w(wifi::Msg::PasswordLoaded("Home".into(), Some("hunter2-f98".into()))));
+        std::thread::sleep(Duration::from_millis(260));
+    };
+    // (what shows it, what takes it away, whether the window goes on)
+    type Way = (&'static str, Section, Vec<Message>, Message);
+    let ways: Vec<Way> = vec![
+        ("the button", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], w(wifi::Msg::ToggleRevealPassword)),
+        ("another page", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], Message::Select(Section::About)),
+        ("the pairing", Section::Devices, vec![d(devices::Msg::OpenPairModal)], Message::Select(Section::About)),
+    ];
+    for (name, section, show, away) in ways {
+        tell(&mut b, Message::Select(section));
+        if section == Section::Wifi {
+            password(&mut b);
+        }
+        let (_, drawn, _) = seen(&mut b);
+        assert!(!drawn, "{name}");
+        for m in show {
+            tell(&mut b, m);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        // The title goes; the secret waits for it, and for a frame.
+        let (title, drawn, hidden) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}");
+        tell(&mut b, Message::Titled(id));
+        let (title, drawn, still) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}");
+        assert!(hidden == still, "{name}: something of it is drawn before its time");
+        tell(&mut b, Message::Drawn(id));
+        let (title, drawn, shown) = seen(&mut b);
+        assert_eq!((title.as_str(), drawn), (PRIVATE, true), "{name}");
+        assert!(shown != hidden, "{name}: the picture does not change with it");
+
+        // It goes at once; the title two frames later.
+        tell(&mut b, away);
+        for frame in 0..2 {
+            let (title, drawn, picture) = seen(&mut b);
+            assert_eq!((title.as_str(), drawn), (PRIVATE, false), "{name}, frame {frame}");
+            assert!(picture != shown, "{name}");
+            // Of another window (a menu's): it says nothing of this one.
+            tell(&mut b, Message::Drawn(window::Id::unique()));
+            tell(&mut b, Message::Drawn(id));
+        }
+        assert_eq!(seen(&mut b).0, PLAIN, "{name}");
+        tell(&mut b, Message::Titled(id));
+        tell(&mut b, Message::Select(Section::Wifi));
+        tell(&mut b, w(wifi::Msg::CloseDetails));
+    }
+
+    // The window closed with a password shown, and opened again.
+    tell(&mut b, Message::Select(Section::Wifi));
+    password(&mut b);
+    for m in [w(wifi::Msg::ToggleRevealPassword), Message::Titled(id), Message::Drawn(id)] {
+        tell(&mut b, m);
+    }
+    assert!(seen(&mut b).1);
+    tell(&mut b, Message::CloseRequested(id));
+    assert!(b.app.win.is_none() && !b.app.pages.wifi().unwrap().draws_secret());
+    let _ = b.app.show(None);
+    let (title, drawn, _) = seen(&mut b);
+    assert_eq!((title.as_str(), drawn), (PLAIN, false));
+    password(&mut b);
+    tell(&mut b, w(wifi::Msg::ToggleRevealPassword));
+    // Its first title has not come yet: nothing is shown until both have.
+    assert!(!seen(&mut b).1);
+    let id = b.app.win.unwrap();
+    for (event, drawn) in [(Message::Titled(id), false), (Message::Titled(id), false), (Message::Drawn(id), true)] {
+        tell(&mut b, event);
+        assert_eq!(seen(&mut b).1, drawn);
+    }
+    assert_eq!(seen(&mut b).0, PRIVATE);
 }

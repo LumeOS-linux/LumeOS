@@ -107,6 +107,10 @@ pub struct Page {
     /// What puts the password on the clipboard; the tests put their own.
     copy_secret: fn(&str) -> Result<(), String>,
 
+    /// The window has its private title (`private_title`): until then what is asked to be shown
+    /// stays hidden.
+    pub secret_allowed: bool,
+
     /// Smooth spring-scale + fade open/close animation state for the Tahoe sheet.
     modal_born: Option<Instant>,
     modal_closing: Option<Instant>,
@@ -270,6 +274,7 @@ impl Page {
             details_copy_failed: false,
             copy_gen: 0,
             copy_secret: clipboard::copy_secret,
+            secret_allowed: false,
             modal_born: None,
             modal_closing: None,
         };
@@ -637,6 +642,16 @@ impl Page {
         self.close_details();
     }
 
+    /// A password shown, or to be shown as it is typed.
+    pub fn wants_secret(&self) -> bool {
+        (self.details_name.is_some() && self.details_show_pw) || (self.pending_ssid.is_some() && self.connect_show_pw)
+    }
+
+    /// Whether the passwords are drawn as they are.
+    pub(crate) fn draws_secret(&self) -> bool {
+        self.secret_allowed && self.wants_secret()
+    }
+
     pub fn modal_open(&self) -> bool {
         self.pending_ssid.is_some() || self.details_name.is_some()
     }
@@ -849,7 +864,7 @@ impl Page {
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
             .width(Length::Fill);
-        if !self.connect_show_pw {
+        if !self.draws_secret() {
             input = input.password();
         }
         let reveal_icon = if self.connect_show_pw {
@@ -981,7 +996,8 @@ impl Page {
             col = col.push(info_box);
             tahoe_sheet_btn("OK", true, false, Some(Msg::CloseDetails), look)
         } else {
-            let shown_pw = if self.details_show_pw {
+            let shown = self.draws_secret();
+            let shown_pw = if shown {
                 self.details_password.as_str().to_string()
             } else {
                 self.details_password.masked_bullets()
@@ -991,10 +1007,10 @@ impl Page {
             } else {
                 "actions/symbolic/view-reveal-symbolic.svg"
             };
-            let pw_color = if self.details_show_pw { look.fg } else { look.fg_subtle };
+            let pw_color = if shown { look.fg } else { look.fg_subtle };
             let pw_text = widget::container(
                 widget::text(shown_pw)
-                    .size(if self.details_show_pw { 13.0 } else { 14.0 })
+                    .size(if shown { 13.0 } else { 14.0 })
                     .font(Font::MONOSPACE)
                     .class(cosmic::style::Text::Color(pw_color))
                     .wrapping(Wrapping::None),
