@@ -476,10 +476,10 @@ impl Hand {
 }
 
 impl Report {
-    /// Nothing was done, because the windows are not the ones the model saw. What waits for a look at a menu is a
+    /// Nothing was done, because the windows are not the ones the model saw, or it has to go to one first. What waits for a look at a menu is a
     /// try like any other: its click went out, and a menu that never shows that it closed would be clicked for ever.
     pub(crate) fn held_back(&self) -> bool {
-        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
+        self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, GO_FIRST, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
     }
 
     pub fn ok(&self) -> bool {
