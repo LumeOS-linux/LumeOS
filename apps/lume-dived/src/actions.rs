@@ -2281,6 +2281,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         (wm, ops) = look().await?;
     }
     let ops = &ops;
+    let before = {
+        let st = shared.lock().await;
+        before.may_lose(focused_window(&wm).is_some_and(|front| st.lets_go(front)))
+    };
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
     if let Some(front) = focused_window(&wm).filter(|_| input_target(&wm, &config, ops).is_ok())
@@ -2298,6 +2302,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 Some(question) => Ok(Found { asks: Some(Subject::of_app(kind, front, question, ops)), ..Found::default() }),
                 None => Err(only_the_user(found).unwrap_or_default()),
             },
+            Verdict::Free if crate::lumeos_apps::throws_away(front, ops, &meant.said) => Ok(Found { asks: None, told: vec![THROWN.into()] }),
             Verdict::Free => Ok(Default::default()),
         };
     }
@@ -5517,6 +5522,21 @@ pub(crate) mod tests {
                 let _ = (editor.kill(), editor.wait());
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
+                let _ = (editor.kill(), editor.wait());
+
+                // The question of the editor about what is not saved, whose buttons nobody sees.
+                let mut editor = open("lume-edit", "\u{2022} notas.txt", "").await;
+                for (asked, goes) in [("fecha a aba", false), ("fecha a ata.md sem salvar", false), ("fecha a aba, mas não fecha sem salvar", false), ("fecha a aba sem salvar", true)] {
+                    {
+                        let mut st = shared.lock().await;
+                        (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                        st.heard(asked);
+                    }
+                    let before = sent();
+                    let error = run_at(&shared, &[says_at(1, "Discard")]).await.error;
+                    assert_eq!((error.is_none(), sent()), (goes, before + usize::from(goes)), "{asked}: {error:?}");
+                    assert!(error.is_none_or(|why| why.contains("throws away what is not saved")), "{asked}");
+                }
                 let _ = (editor.kill(), editor.wait());
 
                 // the shortcuts of the others, as steps of a model

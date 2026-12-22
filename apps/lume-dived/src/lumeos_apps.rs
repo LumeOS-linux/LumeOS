@@ -161,6 +161,8 @@ pub(crate) struct Typed {
     trashed: Option<u64>,
     /// The title of the editor when something may have opened its question about a text that is not saved.
     leaves: Option<String>,
+    /// The user said that what the window in front has not saved may go: see `SharedState::lets_go`.
+    may_lose: bool,
     /// The title in front when the user asked.
     asked_with: String,
     /// When the last input went out, to any window.
@@ -185,7 +187,11 @@ impl std::fmt::Debug for Typed {
 
 impl Typed {
     fn of(&self, front: &WmWindow) -> Self {
-        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), last: self.last, ..Self::default() } }
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, asked_with: self.asked_with.clone(), may_lose: self.may_lose, last: self.last, ..Self::default() } }
+    }
+
+    pub(crate) fn may_lose(self, yes: bool) -> Self {
+        Self { may_lose: yes, ..self }
     }
 
     pub(crate) fn asked_with(mut self, title: &str) -> Self {
@@ -583,6 +589,12 @@ fn leaves_with(front: &WmWindow, ops: &[DiveInputOp], was: Option<String>) -> Op
     }
 }
 
+/// Whether `ops` presses the button of the editor that throws a text away.
+pub(crate) fn throws_away(front: &WmWindow, ops: &[DiveInputOp], said: &str) -> bool {
+    let clicks = ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }));
+    clicks && is_editor(front) && is_unsaved(&front.title) && crate::risk::lets_go(said)
+}
+
 /// Whether the model says that it clicks in the text itself, and not on a button.
 fn is_in_the_text(said: &str) -> bool {
     let words = low(said);
@@ -607,8 +619,7 @@ fn editor(op: &DiveInputOp, title: &str, asked: &str, said: &str, before: &Typed
     };
     match op {
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if unsaved && crate::risk::lets_go(said) => {
-            let told = crate::risk::lets_go(asked) && crate::risk::is_window_asked_for(asked, "edit", name, true);
-            if told { Say::Go } else { Say::Never(LOSES) }
+            if before.may_lose { Say::Go } else { Say::Never(LOSES) }
         }
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if unsaved && !is_in_the_text(said) => ask(Does::InApp(InApp::PressInEditor), name),
         // Tab goes from one button to the next there.
@@ -1002,11 +1013,8 @@ mod tests {
         let on = |title: &str, asked: &str, said: &str, before: &Typed| super::judge(App::Editor, title, asked, said, before, &[click()]);
         let fresh = Typed::default();
         for said in ["Discard", "o botão Descartar", "Don't Save", "Não salvar"] {
-            for asked in ["fecha a aba", "", "não descarta nada", "escreve oi", "fecha a aba, mas não fecha sem salvar"] {
-                let found = on(TITLE, asked, said, &fresh);
-                assert!(found == Say::Never(LOSES), "{asked}: {said}: {found:?}");
-            }
-            assert_eq!(on(TITLE, "fecha a aba sem salvar", said, &fresh), Say::Go, "{said}");
+            assert_eq!(on(TITLE, "fecha a aba sem salvar", said, &fresh), Say::Never(LOSES), "{said}: of what it was said is not for here");
+            assert_eq!(on(TITLE, "fecha a aba sem salvar", said, &fresh.clone().may_lose(true)), Say::Go, "{said}");
         }
         for said in ["", "o botão da esquerda", "Cancel", "o × da aba", "um botão no texto", "Salvar"] {
             assert!(matches!(on(TITLE, "fecha a aba", said, &fresh), Say::Ask(_)), "{said}");
