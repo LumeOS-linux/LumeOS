@@ -9,13 +9,12 @@ use cosmic_text::{
 use regex::Regex;
 use std::{
     fs,
-    io::{self, Write},
-    path::{self, Path, PathBuf},
-    process::{Command, Stdio},
+    io,
+    path::{self, PathBuf},
     sync::{Arc, Mutex},
 };
 
-use crate::{Config, SYNTAX_SYSTEM, fl, git::GitDiff};
+use crate::{Config, SYNTAX_SYSTEM, fl, git::GitDiff, write};
 
 /// Strips one trailing line ending for display (the final newline is implicit).
 pub fn shown_text(text: &str) -> &str {
@@ -53,23 +52,6 @@ fn new_line(text: &str) -> LineEnding {
         Some((_, LineEnding::None)) | None => LineEnding::Lf,
         Some((_, ending)) => ending,
     }
-}
-
-fn write_with_pkexec(path: &Path, text: &str) -> io::Result<()> {
-    let mut tee = Command::new("pkexec")
-        .arg("tee")
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()?;
-    // Closed when written; the process is waited for either way.
-    let written = tee.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()));
-    let status = tee.wait()?;
-    if !status.success() {
-        return Err(io::Error::other(format!("pkexec: {status}")));
-    }
-    written
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -276,7 +258,7 @@ impl EditorTab {
         editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
     }
 
-    /// On an error the text is not on the disk, whether it was changed or not.
+    /// On an error what the file had is there still, and the text is not, whether it was changed or not.
     pub fn save(&mut self) -> io::Result<()> {
         let Some(path) = &self.path_opt else {
             log::warn!("tab has no path yet");
@@ -284,16 +266,7 @@ impl EditorTab {
         };
         let mut editor = self.editor.lock().unwrap();
         let text = editor_text(&editor, self.last_ending);
-        let done = match fs::write(path, &text) {
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                log::warn!("Permission denied. Attempting to save with pkexec.");
-                write_with_pkexec(path, &text).map_err(|e| {
-                    log::error!("failed to save {:?} with pkexec: {}", path, e);
-                    err
-                })
-            }
-            done => done,
-        };
+        let done = write::write(path, text.as_bytes());
         match &done {
             Ok(()) => {
                 editor.save_point();
