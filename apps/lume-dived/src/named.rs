@@ -320,22 +320,29 @@ impl Found {
     }
 }
 
+/// The documents that open without a question, by the ending of the name.
+const TYPES: [(&str, &str); 46] = [
+    ("pdf", "application/pdf"), ("txt", "text/plain"), ("md", "text/markdown"), ("log", "text/plain"), ("csv", "text/csv"),
+    ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"),
+    ("avif", "image/avif"), ("heic", "image/heif"), ("bmp", "image/bmp"), ("tif", "image/tiff"), ("tiff", "image/tiff"),
+    ("mp3", "audio/mpeg"), ("ogg", "audio/ogg"), ("opus", "audio/ogg"), ("flac", "audio/flac"), ("wav", "audio/x-wav"),
+    ("m4a", "audio/mp4"), ("aac", "audio/aac"), ("mp4", "video/mp4"), ("mkv", "video/x-matroska"), ("webm", "video/webm"),
+    ("mov", "video/quicktime"), ("avi", "video/x-msvideo"), ("m4v", "video/mp4"), ("srt", "application/x-subrip"),
+    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("doc", "application/msword"),
+    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("xls", "application/vnd.ms-excel"),
+    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("ppt", "application/vnd.ms-powerpoint"),
+    ("odt", "application/vnd.oasis.opendocument.text"), ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
+    ("odp", "application/vnd.oasis.opendocument.presentation"), ("rtf", "application/rtf"), ("epub", "application/epub+zip"),
+    ("zip", "application/zip"), ("7z", "application/x-7z-compressed"), ("rar", "application/vnd.rar"), ("tar", "application/x-tar"),
+    ("ics", "text/calendar"), ("vcf", "text/vcard"),
+];
+
+/// Whether a name ends as one of the documents does.
+pub(crate) fn has_known_end(name: &str) -> bool {
+    low(name).rsplit_once('.').is_some_and(|(_, end)| TYPES.iter().any(|(known, _)| *known == end))
+}
+
 fn kind_of(path: &Path, mode: u32, start: &[u8]) -> Kind {
-    const TYPES: [(&str, &str); 46] = [
-        ("pdf", "application/pdf"), ("txt", "text/plain"), ("md", "text/markdown"), ("log", "text/plain"), ("csv", "text/csv"),
-        ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"), ("webp", "image/webp"),
-        ("avif", "image/avif"), ("heic", "image/heif"), ("bmp", "image/bmp"), ("tif", "image/tiff"), ("tiff", "image/tiff"),
-        ("mp3", "audio/mpeg"), ("ogg", "audio/ogg"), ("opus", "audio/ogg"), ("flac", "audio/flac"), ("wav", "audio/x-wav"),
-        ("m4a", "audio/mp4"), ("aac", "audio/aac"), ("mp4", "video/mp4"), ("mkv", "video/x-matroska"), ("webm", "video/webm"),
-        ("mov", "video/quicktime"), ("avi", "video/x-msvideo"), ("m4v", "video/mp4"), ("srt", "application/x-subrip"),
-        ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("doc", "application/msword"),
-        ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("xls", "application/vnd.ms-excel"),
-        ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("ppt", "application/vnd.ms-powerpoint"),
-        ("odt", "application/vnd.oasis.opendocument.text"), ("ods", "application/vnd.oasis.opendocument.spreadsheet"),
-        ("odp", "application/vnd.oasis.opendocument.presentation"), ("rtf", "application/rtf"), ("epub", "application/epub+zip"),
-        ("zip", "application/zip"), ("7z", "application/x-7z-compressed"), ("rar", "application/vnd.rar"), ("tar", "application/x-tar"),
-        ("ics", "text/calendar"), ("vcf", "text/vcard"),
-    ];
     let runs = mode & 0o111 != 0
         || [&b"\x7fELF"[..], b"#!", b"MZ", b"\xef\xbb\xbf#!", b"\xca\xfe\xba\xbe"].iter().any(|magic| start.starts_with(magic))
         || start.windows(15).any(|w| w == b"[Desktop Entry]");

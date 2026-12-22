@@ -60,8 +60,8 @@ const DOCUMENTS: [&str; 24] = [
 ];
 
 /// `title` is the one the window has now, `asked` what the user wrote or said, never a text of a page
-/// or of the model.
-pub(crate) fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> Say {
+/// or of the model. `said` is what the model calls the target of a click.
+pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, ops: &[DiveInputOp]) -> Say {
     if ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })) {
         return Say::Go;
     }
@@ -79,14 +79,14 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> 
     if app == App::Files && gives_a_name(ops, asked) {
         return Say::Go;
     }
-    let said = ops.iter().map(|op| match app {
+    let all = ops.iter().map(|op| match app {
         App::Settings => settings(op, &typed),
         App::Editor => editor(op, name, asked),
-        App::Files => files(op, name),
+        App::Files => files(op, name, asked, said),
         App::Chooser => chooser(op, name, &typed),
     });
     // The first question stands for the batch: a yes is for all of it.
-    said.reduce(|a, b| match (a, b) {
+    all.reduce(|a, b| match (a, b) {
         (Say::Never(why), _) | (_, Say::Never(why)) => Say::Never(why),
         (Say::Ask(what), _) | (_, Say::Ask(what)) => Say::Ask(what),
         (Say::Other, _) | (_, Say::Other) => Say::Other,
@@ -232,6 +232,44 @@ fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
     }
 }
 
+enum Target {
+    /// A folder, a file, a place, or a button that says it only goes or shows. What it says still has to
+    /// pass the rules of every app: "delete the file" is about a file too.
+    Told,
+    /// Nobody said what the press does.
+    Untold,
+}
+
+/// What the model says of the target of a click in Files, where nobody else can tell. A model that calls
+/// a button that erases a file is not found out here.
+fn target(asked: &str, said: &str) -> Target {
+    const GOES: [&str; 25] = [
+        "voltar", "volta", "back", "avancar", "forward", "subir", "acima", "up", "pasta pai", "parent folder", "lista", "list", "list view", "grade",
+        "grid", "grid view", "colunas", "columns", "nova pasta", "new folder", "nova aba", "new tab", "buscar", "pesquisar", "search",
+    ];
+    const BUTTONS: [&str; 16] = [
+        "botao", "button", "icone", "icon", "menu", "opcao", "opcoes", "option", "options", "mais", "more", "acao", "acoes", "action", "actions", "ok",
+    ];
+    const THINGS: [&str; 24] = [
+        "pasta", "pastas", "folder", "folders", "arquivo", "arquivos", "file", "files", "item", "itens", "items", "aba", "tab", "barra lateral", "sidebar",
+        "area vazia", "espaco vazio", "empty area", "empty space", "campo", "field", "linha", "row", "documento",
+    ];
+    let words: Vec<String> = low(said).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let words = format!(" {} ", words.join(" "));
+    let has = |list: &[&str]| list.iter().any(|known| words.contains(&format!(" {known} ")));
+    // The whole of it, apart from "the button": "back" goes back, "back up and delete" does not.
+    let bare = words.replace(" botao ", " ").replace(" button ", " ").replace(" de ", " ");
+    if GOES.contains(&bare.trim()) {
+        Target::Told
+    } else if words.trim().is_empty() || has(&BUTTONS) {
+        Target::Untold
+    } else if has(&THINGS) || crate::named::is_named(asked, said) || crate::named::has_known_end(said) {
+        Target::Told
+    } else {
+        Target::Untold
+    }
+}
+
 /// F2 or a new folder, a common name the user wrote, and Enter, all in one batch: nothing comes in
 /// between. With nothing selected F2 does nothing and the name is searched for instead, so Enter could
 /// open an item that already has this very name.
@@ -249,10 +287,14 @@ fn gives_a_name(ops: &[DiveInputOp], asked: &str) -> bool {
 }
 
 /// Files opens what is selected, which runs a program, and shows only the name of its folder.
-fn files(op: &DiveInputOp, folder: &str) -> Say {
+fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
     let opens = || Say::Never(NAME_IT);
     match op {
-        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => Say::Other,
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => match target(asked, said) {
+            Target::Told => Say::Other,
+            Target::Untold if said.trim().is_empty() => Say::Ask("Clico num botão do Files? Não consigo ver o que ele faz.".into()),
+            Target::Untold => Say::Ask(format!("Clico em \"{}\" no Files? Não consigo ver o que esse botão faz.", shown(said))),
+        },
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
         // A menu opens, and its "Open" is a plain click then.
         DiveInputOp::PointerClick { .. } => opens(),
@@ -415,6 +457,11 @@ mod tests {
     }
     const LEFT: DiveMouseButton = DiveMouseButton::Left;
 
+    /// With a target that says what it is.
+    fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> Say {
+        super::judge(app, title, asked, "a pasta Fotos", ops)
+    }
+
     fn asks(said: &Say) -> &str {
         let Say::Ask(what) = said else { panic!("{said:?}") };
         what
@@ -483,6 +530,32 @@ mod tests {
         assert_eq!(on(&[keys("Delete")]), Say::Other, "erasing is for the rule of every app");
         let drag = DiveInputOp::PointerButton { button: LEFT, pressed: true };
         asks(&on(&[drag]));
+    }
+
+    #[test]
+    fn a_click_in_files_is_asked_when_nobody_said_what_it_does() {
+        let on = |asked: &str, said: &str| super::judge(App::Files, "Downloads", asked, said, &[press(LEFT, 1)]);
+        for said in ["", " ", "botão", "o ícone de três pontos", "Opções", "menu do arquivo", "Mais", "X", "Fotos", "canto superior", "Back up and wipe"] {
+            assert!(asks(&on("limpa isso", said)).contains("Files"), "{said:?}");
+        }
+        // never free: what it says is weighed by the rules of every app
+        for said in ["a pasta Fotos", "arquivo nota", "relatorio.pdf", "Voltar", "botão Voltar", "New Folder", "barra lateral", "Excluir arquivo"] {
+            assert_eq!(on("limpa isso", said), Say::Other, "{said:?}");
+        }
+        assert_eq!(on("seleciona Fotos", "Fotos"), Say::Other, "the user named it");
+    }
+
+    #[test]
+    fn no_click_is_free_by_itself() {
+        for (app, title) in [(App::Files, "Downloads"), (App::Chooser, "Save As"), (App::Editor, "notas.txt"), (App::Settings, "Settings")] {
+            for button in [LEFT, DiveMouseButton::Right, DiveMouseButton::Middle] {
+                for count in [1, 2] {
+                    for said in ["", "a pasta Fotos", "Voltar"] {
+                        assert_ne!(super::judge(app, title, "Fotos", said, &[press(button, count)]), Say::Go, "{app:?} {button:?} {count} {said:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
