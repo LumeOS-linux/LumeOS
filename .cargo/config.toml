@@ -1,0 +1,3 @@
+# Tests run without the session of whoever runs them: see scripts/cargo-runner.sh.
+[target.'cfg(target_os = "linux")']
+runner = "scripts/cargo-runner.sh"
