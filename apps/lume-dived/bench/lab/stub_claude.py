@@ -80,9 +80,12 @@ def answer(text):
     at = int(STATE.read_text()) if STATE.exists() else 0
     before = turns[at - 1] if 0 < at <= len(turns) else {}
     went = SCRIPT.with_suffix(f".went{at}")
-    if before.get("go") and "nothing was sent" in text and "focus_window" in text.split("nothing was sent", 1)[1][:300] and not went.exists():  # told to go to the window first: it goes, and does that step again
+    refused = text.split("so nothing was sent: ", 1)[1][:300] if "so nothing was sent: " in text else ""
+    if before.get("go") and refused and not went.exists():  # told to go to the window first, it goes and does that step again; told to look again, it does it again
         went.touch()
         STATE.write_text(str(at - 1))
+        if "focus_window" not in refused:
+            return answer(text)
         window = {"type": "focus_window", "id": find_window(text, before["go"], "")}
         brain = "[USUÁRIO]" in text or "[RESULTADO" in text or "[ERRO]" in text
         return {"window": window} if brain else {"say": "", "reason": "roteiro", "ops": [], "window": window, "continue_loop": True}
