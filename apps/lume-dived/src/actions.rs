@@ -1181,7 +1181,8 @@ async fn steps_now(
         st.broadcast_status();
     }
 
-    let before = scene_for_lookup(shared, &fresh_wm(shared).await).await;
+    let wm = fresh_wm(shared).await;
+    let before = scene_for_lookup(shared, &wm).await;
     let mut intent = Vec::with_capacity(steps.len());
     for step in &steps {
         intent.push(describe(shared, step).await);
@@ -1198,8 +1199,8 @@ async fn steps_now(
     let mut last_click: Option<Aimed> = None;
     // Who thinks between looking and acting may find another window in front.
     if began.is_none() && steps.first().is_some_and(names_no_place) {
-        let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
+        // The windows of the screen that goes with the answer.
         let front = focused_window(&wm).map(Pinned::at);
         if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
             // It gets the screen of now with the answer.

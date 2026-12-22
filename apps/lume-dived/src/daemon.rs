@@ -1153,6 +1153,8 @@ async fn execute_mcp_open(
         Ok(_child) => {
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
+            // What comes next is for the window of this app, which may take a moment, and not for the one of before.
+            st.looked = None;
             let cache = st.screen_cache.clone();
             let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
             st.agent_cursor_pos = (cx, cy);
@@ -2681,6 +2683,20 @@ pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input
 /// something else let go of it; a click and a shortcut press and let go by themselves.
 const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
 
+/// Whether `ops` only point or scroll. Looking further down in Pyxis gives no order; in a terminal nothing is
+/// harmless enough.
+fn only_scrolls(ops: &[DiveInputOp]) -> bool {
+    ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
+}
+
+/// Why `ops` may not go to `w`, whatever the point they are on.
+pub(crate) fn left_alone(w: &lume_wm::WmWindow, config: &DiveConfig, ops: &[DiveInputOp]) -> Option<String> {
+    if is_window_blocked(&w.app_id, &w.title, config) {
+        return Some(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
+    }
+    hands_off(w).filter(|why| !(only_scrolls(ops) && may_be_shown(why))).map(String::from)
+}
+
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
 /// sensitive window, or keys while one has the focus, refuse the whole batch. The window under the
 /// first point wins. Keys, pointer ops without a point (a wheel, a click where the pointer is) and points on no known window (a popup past its parent's box) go to the focused window,
@@ -2698,9 +2714,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
     let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
-    // Looking further down in Pyxis gives no order; in a terminal nothing is harmless enough.
-    let only_scrolls =
-        ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
+    let only_scrolls = only_scrolls(ops);
     let refused =
         |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && may_be_shown(why)));
     let mut target: Option<&lume_wm::WmWindow> = None;
@@ -2745,11 +2759,8 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         let Some(win) = focused else {
             return Err(NO_FRONT.into());
         };
-        if blocked(win) {
-            return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
-        }
-        if let Some(why) = refused(win) {
-            return Err(why.into());
+        if let Some(why) = left_alone(win, config, ops) {
+            return Err(why);
         }
         target = target.or(Some(win));
     }
@@ -4198,6 +4209,75 @@ pub(crate) mod tests {
         let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
         assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains("blocklist")), "{reply:?}");
         assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn a_menu_of_what_is_left_alone_gets_nothing() {
+        let menu_of = |app: &str| {
+            let mut both = beside_a_menu();
+            both.windows[0].app_id = app.into();
+            both
+        };
+        for (app, why) in [("foot", TERMINALS_OFF), ("asterly-pyxis", AGENTS_OFF), ("org.keepassxc.KeePassXC", "blocklist")] {
+            let screen = menu_of(app);
+            let click = [DiveInputOp::PointerClick { x: Some(450.0), y: Some(100.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+            // the owner of the menu is asked for by the brake itself, for a step that names it as well
+            for only in [Pinned::menu_of(&screen.windows[0]), Pinned::anywhere("1")] {
+                let (sock, seen) = fake_comp_showing(&format!("owner-{app}-{}", only.menu), "ok", vec![Some(screen.clone())]);
+                let said = dispatch_to(&acting(&sock), &click, &only).await.unwrap_err();
+                assert!(said.contains(why) && inputs(&seen) == 0, "{app}: {said}");
+            }
+            for (kind, step) in [
+                ("click", json!({ "type": "click", "x": 450, "y": 100 })),
+                ("text", json!({ "type": "type_text", "x": 450, "y": 100, "text": "oi", "submit": true })),
+            ] {
+                let (sock, seen) = fake_comp_showing(&format!("owner-{kind}-{app}"), "ok", vec![Some(screen.clone())]);
+                let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+                let reply = dispatch_request(request, &acting(&sock)).await;
+                assert!(!reply.ok && reply.error.as_deref().is_some_and(|err| err.contains(why)), "{app} {kind}: {reply:?}");
+                assert!(targets(&seen).iter().all(|to| to == "grabbed"), "{app} {kind}: {:?}", targets(&seen));
+            }
+        }
+        // a menu of Pyxis may be pointed at, as Pyxis itself
+        let screen = menu_of("asterly-pyxis");
+        let (sock, seen) = fake_comp_showing("owner-hover", "ok", vec![Some(screen.clone())]);
+        let hover = [DiveInputOp::PointerMoveAbs { x: 450.0, y: 100.0 }];
+        assert_eq!(dispatch_to(&acting(&sock), &hover, &Pinned::menu_of(&screen.windows[0])).await.err(), None);
+        assert_eq!(targets(&seen), ["1"]);
+    }
+
+    #[tokio::test]
+    async fn after_an_app_opened_a_key_waits_for_a_look() {
+        let app = FakeCli::new("opened");
+        let (sock, seen) = fake_comp_showing("opened", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.app_aliases =
+            vec![lume_dive_core::config::AppAlias { spoken: "teste".into(), command: app.bin.clone() }];
+        let ask = |request| dispatch_request(request, &shared);
+        let key = || ClientRequest::McpSteps {
+            steps: vec![json!({ "type": "key", "key": "Return" })],
+            reason: None,
+            coord_space: None,
+        };
+        assert!(ask(key()).await.ok);
+        let opened = execute_mcp_open(&shared, None, Some("teste".into()), Vec::new()).await;
+        assert!(opened.ok, "{opened:?}");
+        // its window is not there yet, and the key was for it
+        assert_eq!((ask(key()).await.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1));
+    }
+
+    #[tokio::test]
+    async fn a_step_without_a_place_reads_the_windows_as_often_as_one_with_it() {
+        let mut reads = Vec::new();
+        for (name, step) in [("place", json!({ "type": "click", "x": 100, "y": 100 })), ("none", json!({ "type": "key", "key": "Return" }))] {
+            let (sock, seen) = fake_comp_showing(&format!("reads-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+            assert!(dispatch_request(request, &acting(&sock)).await.ok, "{name}");
+            let until_sent = seen.lock().unwrap().iter().take_while(|r| r["op"] != "dive_input").filter(|r| r["op"] == "snapshot").count();
+            reads.push(until_sent);
+        }
+        // the point asks once more, for what is under it
+        assert_eq!(reads[0], reads[1] + 1, "{reads:?}");
     }
 
     #[tokio::test]

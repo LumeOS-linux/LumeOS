@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::{
     DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, Pinned, STOPPED, SharedState, covers, first_point, hands_off, in_front, input_target,
-    is_allowed_window_action, may_be_shown, shifted, shows_a_terminal, task_gen, update_wm_state,
+    is_allowed_window_action, left_alone, may_be_shown, shifted, shows_a_terminal, task_gen, update_wm_state,
 };
 use crate::glide::Halt;
 use crate::scene::Element;
@@ -180,10 +180,14 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, 
             let target = input_target(&st.wm_state, &st.config, &ops)?;
             // A menu of the window in front may go over its edge, on another window. Whether it is one is for
             // lume-comp to say, which takes a point outside only on a popup of the window.
-            let menu = || in_front(&st.wm_state).is_some_and(|w| w.id == only.id && first_point(&ops).is_some_and(|at| !covers(w, at)));
+            let menu = || in_front(&st.wm_state).filter(|w| w.id == only.id && first_point(&ops).is_some_and(|at| !covers(w, at)));
             // Whoever is only after a menu does not get the window, which may cover the point by now.
-            let own = !only.menu && target.as_ref() == Some(&only.id);
-            if own || menu() { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
+            if !only.menu && target.as_ref() == Some(&only.id) {
+                return Ok(ops);
+            }
+            // `input_target` asked for the window under the point; the click goes to the one of the menu.
+            let owner = menu().ok_or(FRONT_CHANGED)?;
+            left_alone(owner, &st.config, &ops).map_or(Ok(ops), Err)
         }
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
