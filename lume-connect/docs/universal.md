@@ -30,6 +30,12 @@ Android: /system/bin/hid (AOSP base system) → /dev/uhid → mouse + keyboard
 
 ## Without the cable
 
+**Off for now.** It takes a key that only the desktop and the device know
+(`net.pair_key`, `PairKey` in the app), and nothing makes one yet. `lumed`
+listens for nobody and the app dials nobody. The pairing token will not do: the
+relay has it too, and the announcement of where to dial may come through the
+relay, so whoever took the relay over could be the desktop to the phone.
+
 The Lume app of a paired device dials the daemon (`net.rs`, TCP 4786) and gets
 the same visits through a sealed channel (`channel.rs`; `UniversalChannel.kt`).
 The cable is preferred: a device that has both uses it, and a change of way
@@ -42,18 +48,19 @@ never happens under a visit that still works.
   pairing within 1 s is closed. So is one of a paired device that is not waited
   for, before the desktop proves anything back: the app takes that for a refusal
   and waits five minutes, or until the desktop or the network says something new.
-- **Handshake.** Each side proves the pairing token with an HMAC over all that
-  was said, two ephemeral P-256 points included; the token is never sent. The
-  keys (HKDF, one per direction) take the ECDH secret and the token, so a token
-  that leaks later opens nothing recorded before. It does not stop somebody who
-  has the token already: the token is what the pairing is.
+- **Handshake.** Each side proves the key of the pair with an HMAC over all that
+  was said, two ephemeral P-256 points included; the key is never sent. The
+  keys (HKDF, one per direction) take the ECDH secret and that key, so one that
+  leaks later opens nothing recorded before. It does not stop somebody who has it
+  already.
 - **Records.** AES-256-GCM, counted in order: one changed, replayed, dropped or
   moved ends the connection.
 - **Gone.** During a visit the device answers four pings a second; after 1.2 s
   without a word the pointer comes back to the desktop, and after 1.5 s without
   one the device lets go of whatever was held.
 - **At rest.** A ping every 25 s, every 10 min while the device is on its cable.
-  The app dials only when it has Wi-Fi or a cabled network, or when the desktop
+  The app dials only private IPv4 addresses (RFC 1918; no Tailscale, link-local,
+  IPv6 or name), and only when it has Wi-Fi or a cabled network, or when the desktop
   has just said where it is.
 
 What the device can do depends on what it is allowed, and Settings says which:

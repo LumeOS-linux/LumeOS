@@ -27,6 +27,7 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
             LumeRow(
                 "Pelo Wi‑Fi",
                 when {
+                    !u.possible -> "Ainda não: por enquanto, só com o cabo"
                     u.inject == Inject.NONE -> "Falta permitir"
                     u.connected -> "Pronto: empurre o ponteiro para além da borda"
                     u.wanted -> "Procurando o computador"
@@ -37,7 +38,8 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
             Spacer(Modifier.height(10.dp))
             Column {
                 Text(
-                    when (u.inject) {
+                    if (!u.possible) "Com o cabo ligado e a borda escolhida em Settings > Displays, empurre o ponteiro para além dela. Sem o cabo, só depois que o computador e este aparelho tiverem uma chave só deles."
+                    else when (u.inject) {
                         Inject.HID -> "Mouse e teclado completos, pelo Shizuku."
                         Inject.TOUCH -> "Clique, arrasto, rolagem e texto. Sem botão direito e sem destaque ao passar por cima; as teclas só valem em campos de texto. Com o Shizuku ativo, mouse e teclado ficam completos."
                         Inject.NONE -> "Ligue o Lume na acessibilidade do Android para usar o mouse e o teclado do computador sem o cabo. O Lume não lê o que aparece na tela."
@@ -45,7 +47,7 @@ internal fun UniversalPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
                     fontSize = 13.sp, lineHeight = 18.sp, color = c.sub,
                 )
             }
-            if (u.inject == Inject.NONE) {
+            if (u.possible && u.inject == Inject.NONE) {
                 Spacer(Modifier.height(14.dp))
                 LumeButton("Abrir a acessibilidade", act::allowPointer)
             }
