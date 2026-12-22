@@ -6,6 +6,7 @@
 use super::*;
 use crate::actions::tests::describe_screen;
 use crate::scene::tests::{FIELD, element};
+use crate::scene::{Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
