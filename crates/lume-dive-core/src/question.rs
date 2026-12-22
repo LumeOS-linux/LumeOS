@@ -78,7 +78,7 @@ pub mod pt {
     pub const NO_ANSWER: &str = "Não fiz: faltou a sua resposta.";
 
     pub fn line(question: &Question) -> String {
-        let what = quoted(question: &Question.what, NAME_MAX);
+        let what = quoted(&question.what, NAME_MAX);
         if question.does == Does::TypeBlind {
             let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
             return format!("Uso o teclado em «{what}» até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
@@ -95,7 +95,7 @@ pub mod pt {
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
             (_, None) => format!("Clico em {}", named("algo que não sei o que é")),
         };
-        let near = Some(quoted(question: &Question.near, TITLE_MAX)).filter(|near| !near.is_empty());
+        let near = Some(quoted(&question.near, TITLE_MAX)).filter(|near| !near.is_empty());
         let near = near.map(|near| format!(", ao lado de «{near}»")).unwrap_or_default();
         // The host is never cut: whoever has a domain chooses what stands before it.
         let host = |host: &String| quoted(host, usize::MAX);
