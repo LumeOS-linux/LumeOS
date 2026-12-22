@@ -64,7 +64,7 @@ mod tests {
         let mut st = SharedState::new(DiveConfig::default(), broadcast::channel(4).0);
         st.config.enabled = true;
         st.status.mode = DiveMode::Act;
-        let window = WmWindow { id: "1".into(), app_id: "firefox".into(), pid: std::process::id(), focused: true, ..WmWindow::default() };
+        let window = WmWindow { id: "1".into(), app_id: "firefox".into(), pid: crate::daemon::tests::installed_app(), focused: true, ..WmWindow::default() };
         st.wm_state = WmState { windows: vec![window], focused_window: Some("1".into()), ..WmState::default() };
         Arc::new(Mutex::new(st))
     }
