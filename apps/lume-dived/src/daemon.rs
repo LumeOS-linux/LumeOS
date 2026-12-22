@@ -747,6 +747,35 @@ pub(crate) fn current_uid() -> u32 {
 
 type ClientLines = tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>;
 
+/// Whether `req` takes the controls for itself, and so gives them back when it ends or its client goes
+/// away (`while_connected`). Without a `_`: a new request has to say.
+fn takes_controls(req: &ClientRequest) -> bool {
+    use ClientRequest as R;
+    match req {
+        // Whatever passes `Brake::admit` takes them, a window and an app as well.
+        R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,
+        // The turn has them, and not the client: it goes on when the client is gone.
+        R::Prompt { .. } | R::VoiceStart | R::VoiceToggle => false,
+        R::Subscribe
+        | R::GetStatus
+        | R::GetConfig
+        | R::UpdateConfig { .. }
+        | R::SetControl { .. }
+        | R::SetMode { .. }
+        | R::SetEngine { .. }
+        | R::SetVoiceReply { .. }
+        | R::VoiceStop
+        | R::HudToggle
+        | R::HudShow
+        | R::HudSettings
+        | R::HudHide
+        | R::Stop
+        | R::OverlayAdd { .. }
+        | R::OverlayClear
+        | R::McpContext { .. } => false,
+    }
+}
+
 /// Carries out a request that takes the controls, in a task of its own: a panic, or the client going
 /// away (`None`), ends it there. Outside a turn nobody says when a client is done, so the last of
 /// these to end gives the controls back; a request that takes none leaves them alone.
@@ -871,7 +900,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             }
         }
 
-        let takes_controls = matches!(req, ClientRequest::McpCapture { .. } | ClientRequest::McpSteps { .. });
+        let takes_controls = takes_controls(&req);
         let owned = Arc::clone(&shared);
         let work = async move {
             match turn {
@@ -3380,6 +3409,8 @@ pub(crate) mod tests {
                             Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
                                 json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
                             }
+                            // the window "hangs" is never answered for
+                            _ if req.to_string().contains("\"hangs\"") => std::future::pending().await,
                             // the window "bad" takes nothing
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
                             Some("dive_input") if req["ops"].to_string().contains("dies") => break,
@@ -4620,6 +4651,136 @@ pub(crate) mod tests {
         let st = shared.lock().await;
         assert!(st.lease.is_none() && !st.status.lease_active && st.holders == 0);
         assert!(st.lease_gate.try_lock().is_ok() && st.status.phase == DivePhase::Idle);
+    }
+
+    fn focus_on(id: &str) -> ClientRequest {
+        ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: id.into() } }
+    }
+
+    /// An app that writes its number down and goes on, and the request that opens it.
+    async fn an_app(shared: &Arc<Mutex<SharedState>>, name: &str) -> (ClientRequest, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-dived-app-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (app, pid) = (dir.join("app"), dir.join("pid"));
+        fs::write(&app, format!("#!/bin/sh\necho $$ > {0}.new\nmv {0}.new {0}\nexec sleep 30\n", pid.display())).unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+        shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "prova".into(), command: app.to_string_lossy().into_owned() }];
+        (ClientRequest::McpOpen { url: None, app: Some("prova".into()), args: vec![] }, pid)
+    }
+
+    /// The number of the app, once it runs.
+    async fn running(pid: &Path) -> String {
+        for _ in 0..200 {
+            if let Ok(pid) = fs::read_to_string(pid) {
+                return pid.trim().to_string();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the app never ran");
+    }
+
+    fn lives(pid: &str) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+    }
+
+    async fn nothing_held(shared: &Arc<Mutex<SharedState>>) -> bool {
+        let st = shared.lock().await;
+        st.lease.is_none() && !st.status.lease_active && st.holders == 0
+    }
+
+    /// Waits for what a client that went away leaves to be put away.
+    async fn put_away(shared: &Arc<Mutex<SharedState>>) {
+        for _ in 0..200 {
+            if shared.lock().await.holders == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the request goes on without its client");
+    }
+
+    async fn takes_a_lease(shared: &Arc<Mutex<SharedState>>) -> u64 {
+        for _ in 0..200 {
+            if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it takes the controls");
+    }
+
+    #[tokio::test]
+    async fn a_window_action_from_outside_gives_the_controls_back() {
+        let (sock, seen) = fake_comp("outside-window", "ok");
+        let shared = acting(&sock);
+        let (mut lines, mut write) = connect(&shared);
+        send_line(&mut write, &focus_on("1")).await;
+        assert!(lines.next_line().await.unwrap().unwrap().contains("\"ok\":true"));
+        assert_eq!((acquired(&seen), carried_out(&seen).len()), (1, 1));
+        assert!(nothing_held(&shared).await, "answered, and the client is still there");
+        // the client goes away in the middle
+        send_line(&mut write, &focus_on("hangs")).await;
+        takes_a_lease(&shared).await;
+        drop((lines, write));
+        put_away(&shared).await;
+        assert!(nothing_held(&shared).await);
+    }
+
+    #[tokio::test]
+    async fn an_app_opened_from_outside_stays_and_the_controls_do_not() {
+        let (sock, seen) = fake_comp("outside-open", "ok");
+        let shared = acting(&sock);
+        let (open, pid) = an_app(&shared, "answered").await;
+        let (mut lines, mut write) = connect(&shared);
+        send_line(&mut write, &open).await;
+        assert!(lines.next_line().await.unwrap().unwrap().contains("\"ok\":true"));
+        assert_eq!(acquired(&seen), 1);
+        assert!(nothing_held(&shared).await, "answered, and the client is still there");
+        let first = running(&pid).await;
+        // the client goes away when the app runs already and the answer is still to come
+        let (open, pid) = an_app(&shared, "unanswered").await;
+        let cache = shared.lock().await.screen_cache.clone();
+        let busy = cache.held().await;
+        send_line(&mut write, &open).await;
+        let second = running(&pid).await;
+        takes_a_lease(&shared).await;
+        drop((lines, write));
+        put_away(&shared).await;
+        drop(busy);
+        assert!(nothing_held(&shared).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for app in [first, second] {
+            assert!(lives(&app), "the app is of the user now");
+            let _ = std::process::Command::new("kill").arg(app).status();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_goes_away_leaves_the_controls_of_the_turn() {
+        let (sock, _seen) = fake_comp("outside-turn", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("outside-turn").bin);
+        let of_the_turn = turn_that_waits(&shared).await;
+        let held = || async { shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) };
+        let (lines, mut write) = connect(&shared);
+        send_line(&mut write, &focus_on("hangs")).await;
+        while shared.lock().await.holders == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        drop((lines, write));
+        put_away(&shared).await;
+        assert_eq!(held().await, Some(of_the_turn));
+        let (open, pid) = an_app(&shared, "in-a-turn").await;
+        let (mut lines, mut write) = connect(&shared);
+        send_line(&mut write, &open).await;
+        lines.next_line().await.unwrap().unwrap();
+        drop((lines, write));
+        let app = running(&pid).await;
+        let _ = std::process::Command::new("kill").arg(app).status();
+        assert_eq!(held().await, Some(of_the_turn));
+        assert!(shared.lock().await.active_cancel.is_some(), "the turn goes on");
     }
 
     #[tokio::test]
