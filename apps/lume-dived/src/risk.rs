@@ -917,19 +917,49 @@ fn talked(text: &str) -> Verdict {
     }
 }
 
+/// The sentences of `texts`, once each and what matters first: a page can put a long harmless text before it.
+/// Beside a target, and not in its dialog, only what warns counts.
+pub fn telling(texts: &[String], beside: bool) -> String {
+    let mut found: Vec<(&str, u8)> = Vec::new();
+    for line in texts.iter().flat_map(|text| text.lines()) {
+        // "R$ 5.000" is one piece: a sentence ends where a space follows.
+        let mut from = 0;
+        let ends = line.match_indices(['.', '?', '!']).map(|(at, sign)| at + sign.len()).filter(|end| line[*end..].starts_with(char::is_whitespace));
+        for end in ends.chain([line.len()]) {
+            let said = line[from..end].trim();
+            from = end;
+            let risk = gravity(&if beside { warned(said) } else { talked(said) });
+            if !said.is_empty() && (risk > 0 || !beside) && !found.iter().any(|(was, _)| *was == said) {
+                found.push((said, risk));
+            }
+        }
+    }
+    found.sort_by_key(|(_, risk)| std::cmp::Reverse(*risk));
+    found.iter().map(|(said, _)| *said).collect::<Vec<_>>().join(" ")
+}
+
+/// Whether two texts have the same words, in any order and any number of times.
+pub fn same_words(a: &str, b: &str) -> bool {
+    let words = |text: &str| plain(text).split_whitespace().map(str::to_string).collect::<std::collections::BTreeSet<_>>();
+    words(a) == words(b)
+}
+
 fn warned(text: &str) -> Verdict {
     if has(&plain(text), WARNS) { worst([Verdict::Ask(Kind::Other), named(text)]) } else { Verdict::Free }
 }
 
 /// The gravest of them. Of two alike the first, and one with a name before one without.
 fn worst(verdicts: impl IntoIterator<Item = Verdict>) -> Verdict {
-    let grave = |v: &Verdict| match v {
+    verdicts.into_iter().reduce(|a, b| if gravity(&b) > gravity(&a) { b } else { a }).unwrap_or(Verdict::Free)
+}
+
+fn gravity(verdict: &Verdict) -> u8 {
+    match verdict {
         Verdict::Free => 0,
         Verdict::Ask(Kind::Other) => 1,
         Verdict::Ask(_) => 2,
         Verdict::Never(_) => 3,
-    };
-    verdicts.into_iter().reduce(|a, b| if grave(&b) > grave(&a) { b } else { a }).unwrap_or(Verdict::Free)
+    }
 }
 
 /// Whether nothing in a name goes beyond looking or moving.
@@ -1190,6 +1220,14 @@ mod tests {
 
     fn click(name: &str) -> Verdict {
         judge(Press::Click, Some(&named_as(name, "button")), &Around { twins: 1, ..Around::default() })
+    }
+
+    #[test]
+    fn what_matters_of_a_dialog_comes_first() {
+        let told = |texts: &[&str], beside| telling(&texts.iter().map(|t| t.to_string()).collect::<Vec<_>>(), beside);
+        assert_eq!(told(&["Bem-vindo. Excluir a conta?", "Sala 5.000 azul", "Bem-vindo."], false), "Excluir a conta? Bem-vindo. Sala 5.000 azul");
+        assert_eq!(told(&["Pedido da Ana", " "], true), "", "beside a button only a warning counts");
+        assert!(same_words("Excluir álbum", "excluir Album excluir") && !same_words("Não pagar", "pagar"));
     }
 
     #[test]

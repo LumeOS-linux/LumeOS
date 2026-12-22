@@ -1250,6 +1250,7 @@ impl Application for DiveApp {
                 return Task::batch([self.answer(false), self.sync_panel()]);
             }
             Msg::Stop => {
+                self.question = None;
                 self.overlays.clear();
                 self.active_task = None;
                 self.voice_partial.clear();
@@ -1271,6 +1272,7 @@ impl Application for DiveApp {
             }
             Msg::HideHud => {
                 self.hud_visible = false;
+                self.question = None;
                 self.settings_open = false;
                 self.drag = None;
                 self.overlays.clear();
@@ -2141,6 +2143,9 @@ mod tests {
             assert!(hud.question.is_none() && hud.settings_open);
         }
         hud.settings_open = false;
+        let _ = hud.update(asked(5));
+        let _ = hud.update(Msg::Stop);
+        assert!(hud.question.is_none(), "it goes with the press");
         let _ = hud.update(asked(5));
         let _ = hud.on_escape();
         assert!(hud.question.is_none());

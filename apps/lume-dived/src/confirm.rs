@@ -20,14 +20,14 @@ use lume_dive_core::protocol::DaemonEvent;
 use lume_dive_core::question::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
-use lume_wm::{WmAction, WmWindow};
+use lume_wm::{WmAction, WmState, WmWindow};
 use serde_json::json;
 use tokio::sync::{Mutex, broadcast, oneshot};
 
 use crate::brake::{Action, Brake};
 use crate::daemon::{SharedState, as_task, arm_kill_switch, hands_off, refresh_windows, task_gen};
-use crate::actions::is_browser;
-use crate::risk::Kind;
+use crate::actions::{NOTHING_TO_SHOW, is_browser};
+use crate::risk::{self, Kind};
 use crate::scene::{Element, ObjRef, Scene, SceneClient};
 use crate::trace;
 
@@ -59,6 +59,8 @@ pub const PAGE_SILENT: &str = "refused: the page did not answer which site it is
 pub const TAKEN_BACK: &str = "refused: stopped by the user before the answer";
 pub const CHANGED: &str = "refused: the screen changed after the user's click, so it was not done";
 
+pub const WINDOW_GONE: &str = "refused: that window is gone";
+
 /// Questions in one request. Who gets one after another stops reading them, so the third stays with the user.
 const MOST_QUESTIONS: usize = 2;
 
@@ -75,6 +77,11 @@ pub struct Subject {
     pub keys: Option<String>,
     /// What stands around the target. A list that scrolls may give the same button to another row.
     pub near: Vec<String>,
+    /// Of `near`, what tells why this is asked. In a dialog all that it says.
+    pub about: String,
+    pub dialog: bool,
+    /// What is written on the target, when that is not its name.
+    pub inside: String,
     /// Another one on the screen has the same name.
     pub alike: bool,
     pub object: Option<ObjRef>,
@@ -103,17 +110,43 @@ pub struct Setting<'a> {
     pub scene: &'a Scene,
     /// What is under the pointer or has the keyboard.
     pub element: Option<&'a Element>,
+    /// It is part of a page, also of one that the scene does not list.
+    pub in_page: bool,
     pub keys: Option<&'a [String]>,
-    /// The text around the element.
+    /// The text around the element, or of the dialog it is in.
     pub near: Vec<String>,
+    pub dialog: bool,
+    /// The text on the element.
+    pub inside: Vec<String>,
     /// Another one on the screen has the same name.
     pub alike: bool,
+}
+
+impl<'a> Setting<'a> {
+    /// Something that nobody describes.
+    pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), dialog: false, inside: Vec::new(), alike: false }
+    }
+
+    /// Of the text around, what tells why this is asked.
+    fn about(&self) -> String {
+        let button = |text: &&String| self.scene.elements.iter().any(|e| e.role == "button" && e.name == **text);
+        // The other buttons of a dialog are no part of what it says, unless it says nothing else.
+        let said: Vec<String> = self.near.iter().filter(|text| !button(text)).cloned().collect();
+        risk::telling(if said.is_empty() { &self.near } else { &said }, !self.dialog)
+    }
+
+    fn inside(&self) -> String {
+        let written = risk::telling(&self.inside, false);
+        let called = self.element.is_some_and(|e| risk::same_words(&e.name, &written));
+        if called { String::new() } else { written }
+    }
 }
 
 /// What the user is asked about. Nobody is asked while the page does not answer where it is.
 pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, String> {
     let page = match at.element {
-        Some(element) if element.page.is_some() => {
+        Some(element) if element.page.is_some() || at.in_page => {
             client.addresses(element).await.map_err(|_| PAGE_SILENT)?.map_or(Page::Unknown, |found| Page::from_addresses(&found))
         }
         // The tab in front, for a key that closes it.
@@ -147,6 +180,9 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
             _ => String::new(),
         },
         keys: at.keys.map(|keys| keys.join("+")),
+        about: at.about(),
+        dialog: at.dialog,
+        inside: at.inside(),
         near: at.near,
         alike: at.alike,
         text,
@@ -261,7 +297,13 @@ struct Open {
     id: u64,
     since: Instant,
     /// Gone once an answer was taken.
-    answer: Option<oneshot::Sender<bool>>,
+    answer: Option<oneshot::Sender<Said>>,
+}
+
+/// An answer, and the window that was in front when it came.
+struct Said {
+    go: bool,
+    front: Option<String>,
 }
 
 #[derive(Default)]
@@ -276,6 +318,8 @@ struct Inner {
     shown: Option<(u64, Instant, usize)>,
     /// Where the user let the request type without Dive seeing where the cursor is.
     typing: Option<Typing>,
+    /// The last window that was in front. Nobody is while the HUD has the keyboard.
+    front: Option<String>,
 }
 
 /// The one yes that is good for more than one act. It is for text and keys that move around: what sends,
@@ -313,8 +357,10 @@ struct Asked {
 
 impl Drop for Asked {
     fn drop(&mut self) {
-        self.desk.inner().open = None;
-        let _ = self.events.send(DaemonEvent::AskedNoMore { id: self.id });
+        // A stop closed it already, and there may be another one by now.
+        if self.desk.close(Some(self.id)).is_some() {
+            let _ = self.events.send(DaemonEvent::AskedNoMore { id: self.id });
+        }
     }
 }
 
@@ -327,29 +373,74 @@ impl Desk {
         self.inner().open.is_some()
     }
 
+    /// Takes away the question that is open, or only the one with this number.
+    fn close(&self, only: Option<u64>) -> Option<u64> {
+        self.inner().open.take_if(|open| only.is_none_or(|id| id == open.id)).map(|open| open.id)
+    }
+
+    /// The request ends here. Its question goes now and not when its task wakes up: the next request must not
+    /// find it in the way.
+    pub fn stop(&self, events: &broadcast::Sender<DaemonEvent>) {
+        self.no_more_typing();
+        if let Some(id) = self.close(None) {
+            let _ = events.send(DaemonEvent::AskedNoMore { id });
+        }
+    }
+
+    /// What the compositor shows now.
+    pub fn sees(&self, wm: &WmState) {
+        let mut inner = self.inner();
+        if let Some(front) = &wm.focused_window {
+            inner.front = Some(front.clone());
+        }
+        let holds = |given: &Typing| {
+            let there = wm.windows.iter().any(|w| w.id == given.window && same_title(&w.title, &given.title, false));
+            there && wm.focused_window.as_ref().is_none_or(|front| *front == given.window)
+        };
+        if inner.typing.as_ref().is_some_and(|given| !holds(given)) {
+            inner.typing = None;
+        }
+    }
+
     pub fn seat(&self, pid: i32) -> Seat {
         self.inner().huds.push(pid);
         Seat(self.clone(), pid)
     }
 
-    /// Why the request of `task` gets no other question.
-    fn denied(&self, task: u64, in_turn: bool) -> Option<&'static str> {
+    /// Why the request of `task` gets no other question. The same act shown `again` is no other one.
+    fn denied(&self, task: u64, in_turn: bool, again: bool) -> Option<&'static str> {
         let holds = |of: u64, at: Instant| of == task && (in_turn || at.elapsed() < NO_LASTS);
         let inner = self.inner();
         let denied = inner.denied.filter(|(of, at, _)| holds(*of, *at)).map(|(.., why)| why);
-        denied.or_else(|| inner.shown.filter(|(of, at, asked)| holds(*of, *at) && *asked >= MOST_QUESTIONS).map(|_| ENOUGH))
+        denied.or_else(|| inner.shown.filter(|(of, at, asked)| !again && holds(*of, *at) && *asked >= MOST_QUESTIONS).map(|_| ENOUGH))
     }
 
-    /// Whether the user let `task` type blindly in this very window. Ends with the request, with a stop, and
-    /// when the window shows another title or page.
+    /// Whether the user let `task` type blindly in this very window. It ends for good with the request, with a
+    /// stop, and when another window or page comes: one that comes back is asked about again.
     pub fn may_type(&self, task: u64, in_turn: bool, window: &WmWindow, page: &Page) -> bool {
-        self.inner().typing.as_ref().is_some_and(|given| {
+        let mut inner = self.inner();
+        let holds = inner.typing.as_ref().is_some_and(|given| {
             given.task == task
                 && (in_turn || given.since.elapsed() < NO_LASTS)
                 && given.window == window.id
-                && given.title == window.title
+                && same_title(&given.title, &window.title, false)
                 && given.page == *page
-        })
+        });
+        if !holds {
+            inner.typing = None;
+        }
+        holds
+    }
+
+    /// Only once the first of it went out: what changed after the click let nothing in.
+    fn lets_type(&self, task: u64, asked: &Subject) {
+        self.inner().typing = Some(Typing {
+            task,
+            since: Instant::now(),
+            window: asked.window.clone(),
+            title: asked.title.clone(),
+            page: asked.page.clone(),
+        });
     }
 
     /// Something there may be a terminal.
@@ -368,12 +459,13 @@ impl Desk {
         if !pid.is_some_and(|pid| inner.huds.contains(&pid)) {
             return Err(crate::peer::ONLY_THE_USER);
         }
+        let front = inner.front.clone();
         let open = inner.open.as_mut().filter(|open| open.id == id).ok_or("that question is over")?;
         if go && open.since.elapsed() < TOO_SOON {
             return Err("too soon: the question had just come up");
         }
         let answer = open.answer.take().ok_or("that question was answered")?;
-        answer.send(go).map_err(|_| "that question is over")
+        answer.send(Said { go, front }).map_err(|_| "that question is over")
     }
 }
 
@@ -384,11 +476,43 @@ pub fn is_final(why: &str) -> bool {
 
 /// The words for the user when what they asked for did not happen because of a question.
 pub fn for_the_user(why: &str) -> Option<&'static str> {
-    match why {
-        NO_ANSWER => Some(pt::NO_ANSWER),
-        SAID_NO => Some(pt::SAID_NO),
-        _ => None,
-    }
+    Some(match why {
+        NO_ANSWER => pt::NO_ANSWER,
+        SAID_NO => pt::SAID_NO,
+        NOT_ASKED => pt::NOT_ASKED,
+        NO_HUD => pt::NO_HUD,
+        ENOUGH => pt::ENOUGH,
+        TOO_LONG => pt::TOO_LONG,
+        PAGE_SILENT => pt::PAGE_SILENT,
+        TAKEN_BACK => pt::TAKEN_BACK,
+        CHANGED => pt::CHANGED,
+        WINDOW_GONE => pt::WINDOW_GONE,
+        ASKING => pt::ASKING,
+        NOTHING_TO_SHOW => pt::NOTHING_TO_SHOW,
+        _ => return None,
+    })
+}
+
+/// Whether a window is where it was by its title: the count of what is new in front of it says nothing, nor
+/// does the mark of what is not saved. That one counts when the window would close.
+fn same_title(a: &str, b: &str, closes: bool) -> bool {
+    let bare = |title: &str| -> String {
+        let marks: &[char] = if closes { &[] } else { &['*', '●', '•'] };
+        let mut rest = title.trim();
+        loop {
+            let counted = rest.strip_prefix('(').and_then(|rest| rest.split_once(')'));
+            let next = match counted {
+                Some((count, next)) if count.trim_end_matches('+').parse::<u32>().is_ok() => next,
+                _ => rest.trim_start_matches(marks).trim_end_matches(marks),
+            };
+            let next = next.trim();
+            if next == rest || next.is_empty() {
+                return rest.to_string();
+            }
+            rest = next;
+        }
+    };
+    bare(a) == bare(b)
 }
 
 /// The user's yes, to one thing as it was asked. Only [`ask`] makes one, and `brake.rs` takes it.
@@ -398,7 +522,12 @@ pub struct Yes(Subject);
 impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
         // Whether another one has the same name only decides what is shown.
-        Subject { alike: now.alike, ..self.0.clone() } == *now
+        same_title(&self.0.title, &now.title, now.kind == Kind::Close)
+            && Subject { alike: now.alike, title: now.title.clone(), ..self.0.clone() } == *now
+    }
+
+    pub fn window(&self) -> &str {
+        &self.0.window
     }
 }
 
@@ -436,7 +565,16 @@ where
         let mut yes: Option<Yes> = None;
         loop {
             let mut now = match Box::pin(attempt(yes.take())).await? {
-                Try::Done(done) => return Ok(done),
+                Try::Done(done) => {
+                    if let Some(asked) = asked.filter(|asked| asked.blind) {
+                        let task = task_gen(shared).await;
+                        let st = shared.lock().await;
+                        if st.may_act(task) {
+                            st.confirm.lets_type(task, &asked);
+                        }
+                    }
+                    return Ok(done);
+                }
                 Try::Asks(now) => now,
             };
             if let Some(was) = &asked {
@@ -450,7 +588,7 @@ where
                 // What stands around it may be all that changed, and the same words again would not tell.
                 now.alike = true;
             }
-            let (said, front) = ask(shared, &now).await?;
+            let (said, front) = ask(shared, &now, asked.is_some()).await?;
             yes = Some(said);
             questions += 1;
             tokio::time::sleep(QUESTION_LEAVES).await;
@@ -469,7 +607,7 @@ where
 /// what runs inside (terminals and the other apps Dive keeps its hands off).
 pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Option<Subject>, String> {
     let WmAction::CloseWindow { id } = action else { return Ok(None) };
-    let window = st.wm_state.windows.iter().find(|w| w.id == *id).ok_or("refused: that window is gone")?;
+    let window = st.wm_state.windows.iter().find(|w| w.id == *id).ok_or(WINDOW_GONE)?;
     let private = is_window_blocked(&window.app_id, &window.title, &st.config);
     if by_user && !private && hands_off(window).is_none() {
         return Ok(None);
@@ -486,6 +624,9 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
         name: "a janela toda".into(),
         keys: None,
         near: Vec::new(),
+        about: String::new(),
+        dialog: false,
+        inside: String::new(),
         alike: false,
         text: Text::None,
         blind: false,
@@ -504,11 +645,19 @@ async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
 /// took the focus, and neither was asked about.
 async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
     // The HUD lets go of the keyboard with the answer, and then the window comes back by itself.
-    let there = async || match in_front(shared).await {
-        Some(id) if id == asked.window => Ok(Some(true)),
-        Some(id) if Some(&id) != front.as_ref() => Err(CHANGED.to_string()),
-        Some(_) => Ok(Some(false)),
-        None => Ok(None),
+    let there = async || {
+        let now = in_front(shared).await;
+        // A stop ends the wait too.
+        Brake::admit(shared, &Action::Lease).await?;
+        if !shared.lock().await.wm_state.windows.iter().any(|w| w.id == asked.window) {
+            return Err(WINDOW_GONE.to_string());
+        }
+        match now {
+            Some(id) if id == asked.window => Ok(Some(true)),
+            Some(id) if Some(&id) != front.as_ref() => Err(CHANGED.to_string()),
+            Some(_) => Ok(Some(false)),
+            None => Ok(None),
+        }
     };
     for _ in 0..WINDOW_COMES_BACK {
         match there().await? {
@@ -520,10 +669,7 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
     }
     let focus = WmAction::FocusWindow { id: asked.window.clone() };
     let comp = shared.lock().await.comp.clone();
-    let done = match Brake::admit(shared, &Action::Window(&focus, None)).await {
-        Ok(admitted) => admitted.brake.window(&comp, focus.clone()).await,
-        Err(why) => Err(why),
-    };
+    let done = Brake::admit(shared, &Action::Window(&focus, None)).await?.brake.window(&comp, focus.clone()).await;
     trace::emit("confirm.window_back", json!({ "error": done.err() }));
     for _ in 0..WINDOW_COMES_BACK {
         if there().await? == Some(true) {
@@ -534,26 +680,28 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
     Err(CHANGED.into())
 }
 
-/// Asks and waits. `Ok` only after the user's yes, with the window that was in front then.
-async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<(Yes, Option<String>), String> {
+/// Asks and waits. `Ok` only after the user's yes, with the window that was in front then. `again` is for the
+/// same act with something new about it.
+async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject, again: bool) -> Result<(Yes, Option<String>), String> {
     let epoch = task_gen(shared).await;
     // Esc twice and the lock screen are only seen under a lease.
     arm_kill_switch(shared).await;
-    let (asked, mut answer) = open(shared, epoch, subject).await?;
+    // Who is in front is known before the HUD can take the keyboard.
+    refresh_windows(shared).await;
+    let (asked, mut answer) = open(shared, epoch, subject, again).await?;
     let started = Instant::now();
-    let mut front = in_front(shared).await;
     let outcome = loop {
         tokio::select! {
             biased;
             said = &mut answer => break match said {
-                Ok(true) => Ok(()),
-                Ok(false) => Err(SAID_NO),
+                Ok(Said { go: true, front }) => Ok(front),
+                Ok(_) => Err(SAID_NO),
                 Err(_) => Err(TAKEN_BACK),
             },
             () = tokio::time::sleep(CHECK_EVERY) => {}
         }
-        // Nobody is in front while the HUD has the keyboard, so the last one that was counts.
-        front = in_front(shared).await.or(front);
+        // For `Desk::sees`, which keeps the last window that was in front.
+        refresh_windows(shared).await;
         if let Err(why) = may_ask(&*shared.lock().await, epoch) {
             break Err(why);
         }
@@ -562,26 +710,18 @@ async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<(Yes
         }
     };
     // The click and a stop can come together: the stop wins.
-    let outcome = match may_ask(&*shared.lock().await, epoch) {
-        Err(why) => Err(why),
-        Ok(()) => outcome,
-    };
+    let outcome = may_ask(&*shared.lock().await, epoch).and(outcome);
     if let Err(why) = outcome {
-        asked.desk.inner().denied = Some((epoch, Instant::now(), why));
-    }
-    if outcome.is_ok() && subject.blind {
-        asked.desk.inner().typing = Some(Typing {
-            task: epoch,
-            since: Instant::now(),
-            window: subject.window.clone(),
-            title: subject.title.clone(),
-            page: subject.page.clone(),
-        });
+        let mut inner = asked.desk.inner();
+        // The next request may have been told no by now.
+        if inner.denied.is_none_or(|(of, ..)| of <= epoch) {
+            inner.denied = Some((epoch, Instant::now(), why));
+        }
     }
     trace::user_waited(started.elapsed());
     // `user.waited` is the one to take off the time of a turn, see `user_wait_ms` in its summary.
-    trace::emit("user.waited", json!({ "ms": started.elapsed().as_millis() as u64, "refused": outcome.err() }));
-    outcome.map(|()| (Yes(subject.clone()), front)).map_err(String::from)
+    trace::emit("user.waited", json!({ "ms": started.elapsed().as_millis() as u64, "refused": outcome.as_ref().err() }));
+    outcome.map(|front| (Yes(subject.clone()), front)).map_err(String::from)
 }
 
 /// Whether a question may stand: the task runs, the lease watches for Esc twice, the HUD is there.
@@ -601,14 +741,15 @@ pub async fn can_ask(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
     arm_kill_switch(shared).await;
     let st = shared.lock().await;
     may_ask(&st, task)?;
-    st.confirm.denied(task, st.active_cancel.is_some()).map_or(Ok(()), |why| Err(why.into()))
+    st.confirm.denied(task, st.active_cancel.is_some(), false).map_or(Ok(()), |why| Err(why.into()))
 }
 
 async fn open(
     shared: &Arc<Mutex<SharedState>>,
     epoch: u64,
     subject: &Subject,
-) -> Result<(Asked, oneshot::Receiver<bool>), String> {
+    again: bool,
+) -> Result<(Asked, oneshot::Receiver<Said>), String> {
     // Input that is on its way arrives first: none may come with the question up.
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
@@ -620,7 +761,7 @@ async fn open(
     }
     let in_turn = st.active_cancel.is_some();
     let desk = st.confirm.clone();
-    if let Some(why) = desk.denied(epoch, in_turn) {
+    if let Some(why) = desk.denied(epoch, in_turn, again) {
         return Err(why.into());
     }
     let (answer, said) = oneshot::channel();
@@ -632,7 +773,7 @@ async fn open(
         inner.last_id += 1;
         inner.open = Some(Open { id: inner.last_id, since: Instant::now(), answer: Some(answer) });
         let before = inner.shown.filter(|(of, at, _)| *of == epoch && (in_turn || at.elapsed() < NO_LASTS)).map_or(0, |(.., asked)| asked);
-        inner.shown = Some((epoch, Instant::now(), before + 1));
+        inner.shown = Some((epoch, Instant::now(), before + usize::from(!again)));
         inner.last_id
     };
     let events = st.events_tx.clone();
@@ -644,12 +785,14 @@ async fn open(
 }
 
 fn question(id: u64, subject: &Subject) -> Question {
-    let window = subject.blind || subject.kind == Kind::Close && subject.keys.is_none();
+    // A button that closes is a click like any other, and has a name of its own.
+    let closes = subject.kind == Kind::Close && (subject.keys.is_some() || subject.role == "window");
+    let window = subject.blind || closes;
     Question {
         id,
         does: match subject.kind {
             _ if subject.blind => Does::TypeBlind,
-            Kind::Close => Does::Close,
+            _ if closes => Does::Close,
             Kind::Send => Does::Send,
             _ => Does::Press,
         },
@@ -658,7 +801,12 @@ fn question(id: u64, subject: &Subject) -> Question {
             true => quoted(&subject.title, TITLE_MAX),
             false => quoted(&subject.name, NAME_MAX),
         },
-        near: if subject.alike { quoted(&subject.near.join(" "), TITLE_MAX) } else { String::new() },
+        inside: quoted(&subject.inside, TEXT_MAX),
+        near: match quoted(&subject.near.join(" "), TITLE_MAX) {
+            near if subject.alike && !subject.dialog => quoted(&format!("{} {near}", subject.about), TEXT_MAX),
+            _ => quoted(&subject.about, TEXT_MAX),
+        },
+        dialog: subject.dialog,
         keys: subject.keys.clone(),
         text: subject.text.shown(),
         in_page: subject.page != Page::None,
@@ -739,6 +887,9 @@ pub(crate) mod tests {
             text: Text::None,
             keys: None,
             near: Vec::new(),
+            about: String::new(),
+            dialog: false,
+            inside: String::new(),
             alike: false,
             blind: false,
         }
@@ -878,7 +1029,6 @@ pub(crate) mod tests {
                 assert_eq!(desk.answer(pid, ask.id, true), Err(crate::peer::ONLY_THE_USER));
             }
             assert!(desk.answer(Some(HUD), ask.id + 1, true).is_err(), "another question");
-            // words that say yes are a new request, and never an answer
             assert!(desk.is_open());
             drop(answer);
         };
@@ -911,16 +1061,106 @@ pub(crate) mod tests {
         }
         let desk = shared.lock().await.confirm.clone();
         let task = task + 1;
-        assert!(desk.may_type(task, true, &here, &Page::None));
-        // a new request, Esc twice and a stop all move the task on
-        assert!(!desk.may_type(task + 1, true, &here, &Page::None));
-        assert!(!desk.may_type(task, true, &window("other", &blind.title), &Page::None));
-        assert!(!desk.may_type(task, true, &window(&blind.window, "bash"), &Page::None));
-        assert!(!desk.may_type(task, true, &here, &Page::Unknown), "another page");
+        let may = |task: u64, window: &WmWindow, page: &Page| desk.may_type(task, true, window, page);
+        assert!(may(task, &here, &Page::None), "the yes counts once its first act went out");
         // it lets nothing else out: the door still wants a yes of its own for an act
         assert!(allows(Some(&delete_album()), None).is_err());
+        // what an editor and a page count in front of the title is no other window
+        assert!(may(task, &window(&blind.window, "*(2) Fotos"), &Page::None));
+        // a new request, another window, another title and another page end it, also for who comes back
+        let elsewhere = [
+            (task + 1, here.clone(), Page::None),
+            (task, window("other", &blind.title), Page::None),
+            (task, window(&blind.window, "bash"), Page::None),
+            (task, here.clone(), Page::Unknown),
+        ];
+        for (other, window, page) in elsewhere {
+            desk.lets_type(task, &blind);
+            assert!(may(task, &here, &Page::None));
+            assert!(!may(other, &window, &page));
+            assert!(!may(task, &here, &Page::None), "{window:?} came between");
+        }
+        // the compositor tells of another window, and nobody typed meanwhile
+        let shows = |front: Option<&str>, title: &str| WmState {
+            windows: vec![window(&blind.window, title), window("2", "x")],
+            focused_window: front.map(str::to_string),
+            ..WmState::default()
+        };
+        for (state, stays) in [
+            (shows(None, "Fotos"), true),
+            (shows(Some("1"), "* Fotos"), true),
+            (shows(Some("2"), "Fotos"), false),
+            (shows(None, "bash"), false),
+            (WmState::default(), false),
+        ] {
+            desk.lets_type(task, &blind);
+            desk.sees(&state);
+            assert_eq!(may(task, &here, &Page::None), stays, "{state:?}");
+        }
+        desk.lets_type(task, &blind);
         desk.no_more_typing();
-        assert!(!desk.may_type(task, true, &here, &Page::None), "a terminal showed up");
+        assert!(!may(task, &here, &Page::None), "a terminal showed up");
+        desk.lets_type(task, &blind);
+        shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
+        assert!(!may(task, &here, &Page::None), "stopped");
+    }
+
+    #[tokio::test]
+    async fn a_yes_to_the_keyboard_whose_act_did_not_go_out_lets_nothing_in() {
+        let mut room = room("blind-changed").await;
+        let shared = Arc::clone(&room.shared);
+        let blind = Subject { blind: true, keys: Some("a".into()), page: Page::None, ..delete_album() };
+        let user = async { room.asked().await.1.send(true).unwrap() };
+        let other = Subject { window: "2".into(), ..blind.clone() };
+        let (done, ()) = tokio::join!(act(&shared, vec![Some(blind.clone()), Some(other)]), user);
+        assert_eq!(done, Err(CHANGED.into()));
+        let here = WmWindow { id: blind.window.clone(), title: blind.title.clone(), ..WmWindow::default() };
+        assert!(!room.desk.may_type(task_gen(&shared).await, true, &here, &Page::None));
+    }
+
+    #[test]
+    fn a_count_or_a_mark_in_the_title_is_no_other_window() {
+        for (a, b) in [("Inbox", "(1) Inbox"), ("(3) Inbox", "(12+) Inbox"), ("nota", "*nota"), ("nota", "nota *"), ("nota", "● nota"), ("(1)", "(1)")] {
+            assert!(same_title(a, b, false) && same_title(b, a, false), "{a} {b}");
+        }
+        for (a, b) in [("Contrato (1).pdf", "Contrato (2).pdf"), ("(1)", "(2)"), ("(a) nota", "nota"), ("Inbox", "Inbox de Ana"), ("nota", "Nota"), ("", "(1) nota")] {
+            assert!(!same_title(a, b, false), "{a} {b}");
+        }
+        // for what closes, a mark that came is work that nobody saved
+        let close = Subject { kind: Kind::Close, title: "nota".into(), ..delete_album() };
+        let now = |title: &str| Subject { title: title.into(), ..close.clone() };
+        let yes = Yes(close.clone());
+        assert!(yes.covers(&now("(1) nota")) && !yes.covers(&now("*nota")));
+        let yes = Yes(delete_album());
+        for (title, covers) in [("(1) Fotos", true), ("*Fotos", true), ("Vídeos", false)] {
+            assert_eq!(yes.covers(&Subject { title: title.into(), ..delete_album() }), covers, "{title}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_act_asked_again_spends_no_other_question() {
+        let mut room = room("again").await;
+        let shared = Arc::clone(&room.shared);
+        let photo = |name: &str, near: &str| Subject { name: name.into(), near: vec![near.into()], ..delete_album() };
+        let user = async {
+            for _ in 0..3 {
+                room.asked().await.1.send(true).unwrap();
+            }
+        };
+        let acts = async {
+            assert_eq!(act(&shared, vec![Some(photo("Excluir 1", "a")), Some(photo("Excluir 1", "b"))]).await, Ok(()));
+            assert_eq!(act(&shared, vec![Some(photo("Excluir 2", "a"))]).await, Ok(()), "the second act is still asked");
+        };
+        tokio::join!(acts, user);
+        assert_eq!(act(&shared, vec![Some(photo("Excluir 3", "a"))]).await, Err(ENOUGH.into()));
+    }
+
+    #[test]
+    fn the_user_reads_every_refusal_in_portuguese() {
+        for why in [NO_ANSWER, SAID_NO, NOT_ASKED, NO_HUD, ENOUGH, TOO_LONG, PAGE_SILENT, TAKEN_BACK, CHANGED, WINDOW_GONE, ASKING, NOTHING_TO_SHOW] {
+            let said = for_the_user(why).expect(why);
+            assert!(said.chars().count() <= 70 && !said.contains("refused"), "{said}");
+        }
     }
 
     #[tokio::test]
@@ -991,7 +1231,7 @@ pub(crate) mod tests {
         let page = |address: &str| Page::from_addresses(&[address.into()]);
         let changes = [
             // the same thing, with something new about it: asked again
-            (Subject { title: "(1) Fotos".into(), ..first.clone() }, true),
+            (Subject { title: "Vídeos".into(), ..first.clone() }, true),
             (Subject { name: "Excluir tudo".into(), ..first.clone() }, true),
             (Subject { text: Text::Words("another text".into()), ..first.clone() }, true),
             // a row that took over the button of another
@@ -1030,7 +1270,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn everything_else_is_a_no() {
-        for case in ["stop", "esc", "off", "guide", "hidden", "closed", "prompt"] {
+        for case in ["stop", "esc", "lock", "off", "guide", "hidden", "closed", "prompt"] {
             let mut room = room(case).await;
             let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
             let user = async {
@@ -1043,6 +1283,10 @@ pub(crate) mod tests {
                             let id = st.lease.as_ref().expect("Esc twice is watched for").lease_id();
                             crate::daemon::on_lease_aborted(&mut st, id, DiveAbortReason::DoubleEscape);
                         }
+                        "lock" => {
+                            let id = st.lease.as_ref().expect("the lock is watched for").lease_id();
+                            crate::daemon::on_lease_aborted(&mut st, id, DiveAbortReason::SessionLocked);
+                        }
                         "off" => st.config.enabled = false,
                         "guide" => st.status.mode = DiveMode::Guide,
                         "hidden" => st.hud_visible = false,
@@ -1051,6 +1295,9 @@ pub(crate) mod tests {
                             st.halt.fetch_add(1, Ordering::AcqRel);
                         }
                     }
+                }
+                if matches!(case, "stop" | "esc" | "lock") {
+                    assert!(!desk.is_open(), "{case}: at once, and not when its task wakes up");
                 }
                 // a click that comes together with it does not win
                 let _ = answer.send(true);

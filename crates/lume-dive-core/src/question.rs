@@ -31,9 +31,15 @@ pub struct Question {
     pub does: Does,
     /// The target, or the title of the window that would close. Empty when it has none.
     pub what: String,
-    /// What stands beside the target, when another one has the same name.
+    /// What is written on the target, when that is not its name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inside: String,
+    /// What stands beside the target, when another one has the same name or that is why it is asked.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub near: String,
+    /// `near` is what the dialog says that the target is in.
+    #[serde(default)]
+    pub dialog: bool,
     /// The keys, when it is not a click.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<String>,
@@ -58,7 +64,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), near: String::new(), keys: None, text: None, site: Vec::new(), ..self.clone() }
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, site: Vec::new(), ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -76,27 +82,48 @@ pub mod pt {
     pub const FIELD: &str = "sim ou não";
     pub const SAID_NO: &str = "Certo, não fiz.";
     pub const NO_ANSWER: &str = "Não fiz: faltou a sua resposta.";
+    pub const NOT_ASKED: &str = "Não fiz: isso precisa do seu sim.";
+    pub const NO_HUD: &str = "Não fiz: abra o Lume Dive para eu poder perguntar.";
+    pub const ENOUGH: &str = "Parei: já perguntei duas vezes neste pedido. O resto fica com você.";
+    pub const TOO_LONG: &str = "Não fiz: o nome é comprido demais para mostrar inteiro.";
+    pub const PAGE_SILENT: &str = "Não fiz: a página não disse de que site é.";
+    pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
+    pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
+    pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
+    pub const ASKING: &str = "Estou esperando a sua resposta.";
+    pub const NOTHING_TO_SHOW: &str = "Não fiz: não sei o que há nesse ponto da tela.";
 
     pub fn line(question: &Question) -> String {
         let what = quoted(&question.what, NAME_MAX);
         if question.does == Does::TypeBlind {
             let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
-            return format!("Uso o teclado em «{what}» até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
+            let place = if what.is_empty() { "nesta janela".into() } else { format!("em «{what}»") };
+            return format!("Uso o teclado {place} até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
         }
         let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
         let keys = question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
         let act = match (question.does, &keys) {
             (Does::Close, None) => format!("Fecho a janela {}", named("que está na frente")),
-            (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho o que está na frente"),
+            (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho {}", named("o que está na frente")),
             (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
                 Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
                 _ => format!("Envio o que está em {}", named("um campo sem nome")),
             },
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
-            (_, None) => format!("Clico em {}", named("algo que não sei o que é")),
+            (does, None) => {
+                let inside = Some(quoted(&question.inside, TEXT_MAX)).filter(|inside| !inside.is_empty());
+                let inside = inside.map(|inside| format!(", com o texto «{inside}»")).unwrap_or_default();
+                let sends = match question.text.as_deref().filter(|_| does == Does::Send).map(|text| quoted(text, TEXT_MAX)) {
+                    Some(text) if text.is_empty() => " e envio um texto que não consegui ler".into(),
+                    Some(text) => format!(" e envio «{text}»"),
+                    None => String::new(),
+                };
+                format!("Clico em {}{inside}{sends}", named("algo que não sei o que é"))
+            }
         };
-        let near = Some(quoted(&question.near, TITLE_MAX)).filter(|near| !near.is_empty());
-        let near = near.map(|near| format!(", ao lado de «{near}»")).unwrap_or_default();
+        let near = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty());
+        let beside = if question.dialog { " no aviso" } else { ", ao lado de" };
+        let near = near.map(|near| format!("{beside} «{near}»")).unwrap_or_default();
         // The host is never cut: whoever has a domain chooses what stands before it.
         let host = |host: &String| quoted(host, usize::MAX);
         let site = match question.site.as_slice() {
@@ -145,7 +172,9 @@ mod tests {
             id: 1,
             does: Does::Press,
             what: what.into(),
+            inside: String::new(),
             near: String::new(),
+            dialog: false,
             keys: None,
             text: None,
             in_page: true,
@@ -170,7 +199,23 @@ mod tests {
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
         let blind = Question { does: Does::TypeBlind, ..close.clone() };
         assert_eq!(blind.line(), "Uso o teclado em «Conta» até o fim deste pedido? Não consigo ver onde está o cursor.");
-        assert_eq!(Question { keys: Some("ctrl+w".into()), ..close }.line(), "Aperto ctrl+w e fecho o que está na frente?");
+        assert_eq!(Question { what: String::new(), ..blind }.line(), "Uso o teclado nesta janela até o fim deste pedido? Não consigo ver onde está o cursor.");
+        let keys = Question { keys: Some("ctrl+w".into()), ..close };
+        assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
+        assert_eq!(Question { what: String::new(), ..keys }.line(), "Aperto ctrl+w e fecho o que está na frente?");
+    }
+
+    #[test]
+    fn a_click_tells_what_makes_it_matter() {
+        let notice = Question { near: "Deseja excluir sua conta?".into(), dialog: true, ..press("OK") };
+        assert_eq!(notice.line(), "Clico em «OK» no aviso «Deseja excluir sua conta?»? · loja.exemplo.com");
+        let other = Question { inside: "Assinar o plano".into(), ..press("OK") };
+        assert_eq!(other.line(), "Clico em «OK», com o texto «Assinar o plano»? · loja.exemplo.com");
+        let send = Question { does: Does::Send, text: Some("Mensagem: Chego às 8".into()), ..press("Enviar") };
+        assert_eq!(send.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com");
+        let unread = Question { text: Some(String::new()), ..send.clone() };
+        assert_eq!(unread.line(), "Clico em «Enviar» e envio um texto que não consegui ler? · loja.exemplo.com");
+        assert_eq!(Question { text: None, ..send }.line(), "Clico em «Enviar»? · loja.exemplo.com");
     }
 
     #[test]
@@ -198,7 +243,7 @@ mod tests {
 
     #[test]
     fn its_words_go_to_the_hud_alone() {
-        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), ..press("segredo") };
+        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), ..press("segredo") };
         assert!(!format!("{send:?}").contains("segredo"));
         let others = serde_json::to_string(&send.for_others()).unwrap();
         assert!(!others.contains("segredo") && !others.contains("exemplo"), "{others}");

@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::iced::widget::{column, container, row, text};
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
+use cosmic::iced::advanced::text::{Ellipsize, LineHeight, Paragraph, Renderer, Shaping, Text, Wrapping};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Size, Vector, alignment, mouse};
 use cosmic::widget::{Id, mouse_area, text_input};
 use lume_dive_core::question::{Question, pt, typed_answer};
 
@@ -20,8 +21,7 @@ const FOOT_H: f32 = 32.0;
 const BUTTON_W: f32 = 64.0;
 const GAP: f32 = 8.0;
 const LINE_H: f32 = 19.0;
-/// Characters that surely fit in one row, words that wrap early included.
-const COLS: usize = 40;
+const LINE_SIZE: f32 = 14.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Touch {
@@ -44,6 +44,8 @@ pub enum Said {
 #[derive(Debug, Clone)]
 pub struct Asked {
     question: Question,
+    /// Height of the line, as the card draws it.
+    line_h: f32,
     since: Instant,
     pressed: Option<bool>,
     typed: String,
@@ -51,7 +53,8 @@ pub struct Asked {
 
 impl Asked {
     pub fn new(question: Question) -> Self {
-        Self { question, since: Instant::now(), pressed: None, typed: String::new() }
+        let line_h = drawn(&question.line()).height;
+        Self { question, line_h, since: Instant::now(), pressed: None, typed: String::new() }
     }
 
     pub fn id(&self) -> u64 {
@@ -88,7 +91,7 @@ impl Asked {
     }
 
     pub fn height(&self) -> f32 {
-        2.0 * PAD + rows(&self.question.line()) as f32 * LINE_H + GAP + FOOT_H
+        2.0 * PAD + self.line_h + GAP + FOOT_H
     }
 
     /// Centres of "Sim" and "Não", from the top centre of the card.
@@ -99,9 +102,10 @@ impl Asked {
     }
 
     pub fn view<Msg: Clone + 'static>(&self, on: impl Fn(Touch) -> Msg + Copy + 'static) -> Element<'_, Msg> {
-        use cosmic::iced::widget::text::{LineHeight, Wrapping};
         let line = text(self.question.line())
-            .size(14.0)
+            .size(LINE_SIZE)
+            .font(cosmic::font::default())
+            .shaping(Shaping::Advanced)
             .line_height(LineHeight::Absolute(LINE_H.into()))
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill)
@@ -127,7 +131,6 @@ impl Asked {
             .width(Length::Fixed(WIDTH))
             .height(Length::Fixed(self.height()))
             .padding(Padding::new(PAD))
-            .clip(true)
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgba(0.05, 0.06, 0.09, 0.94))),
                 border: Border { radius: 16.0.into(), width: 1.0, color: Color::from_rgba(1.0, 1.0, 1.0, 0.16) },
@@ -142,10 +145,21 @@ impl Asked {
     }
 }
 
-/// Rows that `said` surely fits in, wide letters twice: nothing of the question may be cut.
-fn rows(said: &str) -> usize {
-    let wide = |c: char| !c.is_ascii() && !('\u{a0}'..='\u{24f}').contains(&c) && !matches!(c, '…' | '·') || matches!(c, 'W' | 'M' | 'm' | 'w' | '@' | '%');
-    said.chars().map(|c| if wide(c) { 2 } else { 1 }).sum::<usize>().div_ceil(COLS).max(1)
+/// The room that `said` takes in the card, measured with the font it is drawn with: nothing of it may be cut.
+fn drawn(said: &str) -> Size {
+    <cosmic::Renderer as Renderer>::Paragraph::with_text(Text {
+        content: said,
+        bounds: Size::new(WIDTH - 2.0 * PAD, f32::INFINITY),
+        size: LINE_SIZE.into(),
+        line_height: LineHeight::Absolute(LINE_H.into()),
+        font: cosmic::font::default(),
+        align_x: cosmic::iced::advanced::text::Alignment::Left,
+        align_y: alignment::Vertical::Top,
+        shaping: Shaping::Advanced,
+        wrapping: Wrapping::WordOrGlyph,
+        ellipsize: Ellipsize::None,
+    })
+    .min_bounds()
 }
 
 fn button<'a, Msg: Clone + 'static>(label: &'a str, fill: Color, alpha: f32, go: bool, on: impl Fn(Touch) -> Msg) -> Element<'a, Msg> {
@@ -175,7 +189,9 @@ pub(crate) mod tests {
             id,
             does: Does::Press,
             what: "Excluir conta".into(),
+            inside: String::new(),
             near: String::new(),
+            dialog: false,
             keys: None,
             text: None,
             in_page: true,
@@ -237,10 +253,19 @@ pub(crate) mod tests {
     fn the_whole_question_fits_in_its_card_and_the_card_in_the_panel() {
         let bank = format!("www.bb.com.br.{}golpe.com", "seguro-".repeat(8));
         let short = Asked::new(question(1)).height();
+        let room = WIDTH - 2.0 * PAD;
+        for what in ["W".repeat(NAME_MAX), "EXCLUIR TODOS OS PEDIDOS ".repeat(6), "inconstitucionalissimamente ".repeat(5)] {
+            let long = Asked::new(Question { what, site: vec![bank.clone(), bank.clone()], ..question(1) });
+            let line = drawn(&long.question.line());
+            assert!(line.width <= room && line.height >= 5.0 * LINE_H, "{line:?}");
+            // the site stands in the last rows: the line has all the room it takes, above the buttons
+            assert!(long.buttons()[0].1 - FOOT_H * 0.5 >= PAD + line.height + GAP);
+            assert!(long.height() > short);
+        }
+        // letters that the font draws wide need more rows than as many narrow ones
+        assert!(drawn(&"W".repeat(60)).height > drawn(&"i".repeat(60)).height);
         let long = Asked::new(Question { what: "W".repeat(NAME_MAX), site: vec![bank.clone(), bank], ..question(1) });
-        assert!(long.height() > short + 8.0 * LINE_H);
         let size = crate::panel::size(false, long.height());
         assert!(size.height >= crate::panel::TOP + crate::PILL_H + 8.0 + long.height());
-        assert_eq!((rows("curta"), rows(&"x".repeat(41)), rows(&"W".repeat(41))), (1, 2, 3));
     }
 }

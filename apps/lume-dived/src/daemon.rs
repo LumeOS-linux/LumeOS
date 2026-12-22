@@ -342,6 +342,7 @@ impl SharedState {
 
     fn halt_motion(&self) {
         self.halt.fetch_add(1, Ordering::AcqRel);
+        self.confirm.stop(&self.events_tx);
     }
 
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
@@ -472,6 +473,7 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
+    st.confirm.sees(&wm);
     st.wm_state = wm;
 }
 
@@ -2510,7 +2512,14 @@ async fn dispatch_once(
     };
     // The user's click took the pointer to the HUD. A page can change when it comes back, so it comes back
     // first, and the look that counts is after that, as for any click.
-    if yes.is_some() && let Some(back) = crate::actions::pointer_first(ops) {
+    if let Some(yes) = &yes && let Some(back) = crate::actions::pointer_first(ops) {
+        // Another window may have come since: not even the pointer goes there.
+        refresh_windows(shared).await;
+        let there = in_front(&shared.lock().await.wm_state).is_some_and(|w| w.id == yes.window());
+        if !there {
+            return_lease(shared, Some(lease)).await;
+            return Err(confirm::CHANGED.into());
+        }
         let moved = match Brake::admit(shared, &Action::Input(&back)).await {
             Ok(admitted) => lease.send(back.to_vec(), admitted.target).await,
             Err(why) => Err(io::Error::other(why)),
@@ -3721,6 +3730,117 @@ pub(crate) mod tests {
         let (done, ()) = tokio::join!(window_action(&shared, epoch, &comp, &close, false), others);
         assert_eq!(done, Err(confirm::SAID_NO.into()));
         assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count(), 0);
+    }
+
+    /// A model asks to close the window, and `meanwhile` runs with the question open. Gives back what came of
+    /// it and how many windows closed.
+    async fn asked_to_close(shared: &Arc<Mutex<SharedState>>, seen: &std::sync::Mutex<Vec<Value>>, meanwhile: impl Future<Output = ()>) -> (Result<(), String>, usize) {
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        let (epoch, comp) = (task_gen(shared).await, shared.lock().await.comp.clone());
+        let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        let user = async {
+            let _question = hud.recv().await.unwrap();
+            // The one who asked and everyone else of that request wait.
+            assert_eq!(in_task(epoch, Brake::admit(shared, &Action::Lease)).await.unwrap_err(), ASKING);
+            // On the heap, like the act: a test has a small stack.
+            Box::pin(meanwhile).await;
+        };
+        let (done, ()) = tokio::join!(Box::pin(window_action(shared, epoch, &comp, &close, false)), Box::pin(user));
+        let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action" && r["action"]["type"] == "close_window").count();
+        (done, closed)
+    }
+
+    #[tokio::test]
+    async fn a_new_request_does_not_wait_for_the_question_of_the_one_before() {
+        let (sock, seen) = fake_comp_showing("asked-new", "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let opens = async {
+            assert!(Box::pin(start_prompt_turn(&shared, "abre o firefox".into(), None, None)).await.ok);
+            let (ok, summary) = finished(&mut events).await;
+            assert!(ok, "{summary}");
+        };
+        let done = asked_to_close(&shared, &seen, opens).await;
+        assert_eq!(done, (Err(confirm::TAKEN_BACK.into()), 0));
+        assert!(seen.lock().unwrap().iter().any(|r| r["action"]["type"] == "focus_window"), "it came to the front");
+    }
+
+    #[tokio::test]
+    async fn every_stop_takes_the_question_away_at_once() {
+        for way in ["stop", "esc", "off"] {
+            let (sock, seen) = fake_comp(&format!("asked-{way}"), "ok");
+            let shared = acting(&sock);
+            let stops = async {
+                match way {
+                    "stop" => assert!(Box::pin(dispatch_request(ClientRequest::Stop, &shared)).await.ok),
+                    "esc" => {
+                        let mut st = shared.lock().await;
+                        let id = st.lease.as_ref().expect("Esc twice is watched for").lease_id();
+                        on_lease_aborted(&mut st, id, DiveAbortReason::DoubleEscape);
+                    }
+                    _ => shared.lock().await.allow(DiveMode::Act, false),
+                }
+                assert!(!shared.lock().await.confirm.is_open(), "{way}");
+            };
+            assert_eq!(asked_to_close(&shared, &seen, stops).await, (Err(confirm::TAKEN_BACK.into()), 0), "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_says_yes_is_a_request_and_no_answer() {
+        let (sock, seen) = fake_comp_showing("asked-yes", "ok", vec![Some(focused_on("firefox"))]);
+        let shared = acting(&sock);
+        let claude = FakeCli::new("asked-yes");
+        shared.lock().await.config.claude_bin = Some(claude.bin.clone());
+        let says = async {
+            // later than a click would be too early
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let prompt = ClientRequest::Prompt { text: "sim".into(), mode: None, engine: None };
+            assert!(Box::pin(dispatch_request(prompt, &shared)).await.ok);
+        };
+        assert_eq!(asked_to_close(&shared, &seen, says).await, (Err(confirm::TAKEN_BACK.into()), 0));
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+    }
+
+    /// The other side of `what_a_model_starts_answers_nothing`, in a process with the mark of a model.
+    const ANSWERS_AT: &str = "LUME_DIVE_TEST_ANSWERS_AT";
+
+    #[tokio::test]
+    async fn what_a_model_starts_answers_nothing() {
+        if let Some(at) = std::env::var_os(ANSWERS_AT) {
+            let (read, mut write) = UnixStream::connect(at).await.unwrap().into_split();
+            let mut replies = BufReader::new(read).lines();
+            for asks in [r#"{"op":"subscribe"}"#.to_string(), serde_json::to_string(&ClientRequest::Answer { id: 1, go: true }).unwrap()] {
+                write.write_all(format!("{asks}\n").as_bytes()).await.unwrap();
+                println!("REPLY {}", replies.next_line().await.unwrap().unwrap());
+            }
+            return;
+        }
+        let (sock, seen) = fake_comp("asked-model", "ok");
+        let shared = acting(&sock);
+        let at = sock.with_file_name("dived.sock");
+        let _ = fs::remove_file(&at);
+        let listener = UnixListener::bind(&at).unwrap();
+        let forges = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let name = format!("{}::what_a_model_starts_answers_nothing", module_path!().split_once("::").unwrap().1);
+            let model = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(ANSWERS_AT, &at)
+                .env(crate::model_cli::MARK, "1")
+                .kill_on_drop(true)
+                .output();
+            let serves = async {
+                let client = listener.accept().await.unwrap().0;
+                tokio::spawn(handle_client(client, Arc::clone(&shared)));
+            };
+            let (out, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(model, serves) }).await.unwrap();
+            let said = String::from_utf8_lossy(&out.unwrap().stdout).into_owned();
+            let refused = said.lines().filter(|l| l.contains("REPLY") && l.contains("\"ok\":false")).count();
+            assert_eq!(refused, 2, "{said}");
+        };
+        // nobody answered by then
+        assert_eq!(asked_to_close(&shared, &seen, forges).await, (Err(confirm::NO_ANSWER.into()), 0));
     }
 
     #[tokio::test]
