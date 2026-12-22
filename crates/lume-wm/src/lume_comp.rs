@@ -113,15 +113,18 @@ impl std::error::Error for InputRefused {}
 
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
-/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; one that
-/// this version does not know, or a batch without its window, ends it too. Without any reason the batch was wrong
+/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; a batch without its
+/// window ends it too. One that this version does not know is a refusal like any other, unless its sentence speaks of
+/// the lease: a newer lume-comp is no reason to give the controls up, and one that is gone is refused the next time.
+/// Without any reason the batch was wrong
 /// in itself (an unknown key, over a limit): it is not sent again, and Esc twice is still watched for.
 pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
         return match reason {
-            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
-            R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld | R::NotConfirmed => true,
+            R::TargetNotPinned | R::LeaseLost | R::SessionLocked => false,
+            R::Unknown => InputRefused::of(err).is_some_and(|refused| !refused.error.to_ascii_lowercase().contains("lease")),
         };
     }
     if let Some(refused) = InputRefused::of(err) {
@@ -1173,12 +1176,16 @@ mod tests {
             ("target_not_pinned", false),
             ("lease_lost", false),
             ("session_locked", false),
-            ("one_from_the_future", false),
         ] {
             let error = if keeps { "refused: the lease" } else { "refused: no" };
             let err = refused(&format!(r#"{{"ok":false,"error":"{error}","reason":"{reason}","ops_done":0,"typed":0}}"#));
             assert_eq!(lease_survives(&err), keeps, "{reason}");
             assert_eq!(err.to_string(), error);
+        }
+        // a reason from a newer lume-comp is a plain refusal, unless its sentence is about the lease
+        for (error, keeps) in [("refused: the pen is down", true), ("refused: dive lease 7 is not active", false)] {
+            let answer = format!(r#"{{"ok":false,"error":"{error}","reason":"one_from_the_future","ops_done":0,"typed":0}}"#);
+            assert_eq!(lease_survives(&refused(&answer)), keeps, "{error}");
         }
         // no reason at all: the batch was wrong, not the lease
         assert!(lease_survives(&refused(r#"{"ok":false,"error":"refused: limits: 65 ops","ops_done":0,"typed":0}"#)));

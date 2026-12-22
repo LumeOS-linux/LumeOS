@@ -3376,6 +3376,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp input batch rejected: refused: session locked", "a tela está bloqueada"),
     ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
+    (UNCONFIRMED, APP_IS_SLOW),
+    (TAKEN_UNCONFIRMED, INTERRUPTED),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
     ("a private ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
@@ -3471,6 +3473,8 @@ fn in_plain_words(error: &str) -> &'static str {
         "o Claude demorou demais para responder"
     } else if error.starts_with("lume-comp ") && error.contains("text_not_typeable") {
         "esse app erraria parte dos caracteres, então o Dive não digitou"
+    } else if error.starts_with("scrolled ") && error.ends_with(crate::glide::APP_DID_NOT_CONFIRM) {
+        APP_IS_SLOW
     } else if error.starts_with("scrolled ") && (error.ends_with("unless they ask") || error.ends_with("something else")) {
         "você retomou o controle"
     } else if error.ends_with("is on the sensitive-app blocklist") {
@@ -5991,7 +5995,9 @@ pub(crate) async fn dispatch(
     let mut on_its_way = OnItsWay(Some(sent));
     let result = lease.send(ops.clone(), only).await;
     let refused = result.as_ref().err().and_then(InputRefused::of);
-    if refused.is_some_and(|r| r.counted && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
+    // A 0 is no proof with a reason of doubt, nor with one that this version does not know.
+    let counts = |r: &InputRefused| r.counted && !matches!(r.reason, Some(DiveReason::NotConfirmed | DiveReason::Unknown));
+    if refused.is_some_and(|r| counts(r) && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
         on_its_way.never_left();
     }
     let nothing = on_its_way.0.is_none();
@@ -6012,20 +6018,33 @@ pub(crate) async fn dispatch(
             let why = if said == STOPPED { said } else { format!("{NOT_KNOWN}: {said}") };
             return NotSent { said: why.clone(), why, went: Went::Unknown, reason: None, surely_nothing: false };
         };
+        if refused.reason == Some(DiveReason::NotConfirmed) {
+            // Whatever it counts, the step may have happened, and may still happen.
+            let why = if refused.error == HAND_IN_BETWEEN { TAKEN_UNCONFIRMED } else { UNCONFIRMED }.to_string();
+            return NotSent { said: why.clone(), why, went: Went::Unknown, reason: refused.reason, surely_nothing: false };
+        }
         let (ops, typed) = (refused.ops_done, refused.typed);
         NotSent {
             said: format!("lume-comp input batch rejected: {refused}"),
             why: format!("lume-comp input batch rejected: {}", refused.error),
             went: match ops + typed {
-                0 if refused.counted => Went::Nothing,
+                0 if counts(refused) => Went::Nothing,
                 0 => Went::Unknown,
                 _ => Went::Part { ops, typed },
             },
             reason: refused.reason,
-            surely_nothing: refused.counted && ops + typed == 0,
+            surely_nothing: counts(refused) && ops + typed == 0,
         }
     })
 }
+
+/// What lume-comp says when it was the hand of the user that ended the wait for the app.
+pub(crate) const HAND_IN_BETWEEN: &str = "refused: the user took the pointer before the app confirmed the input";
+pub(crate) const UNCONFIRMED: &str = "the app did not confirm this step in time, and it may have happened or still happen: do NOT do it \
+     again, tell the user to look at the screen";
+pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the app confirmed this step, and it may have happened: do NOT do it \
+     again unless they ask";
+const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
 
 /// No answer came to a batch that was sent.
 const NOT_KNOWN: &str = "it is not known whether this input went out: look at the screen before doing it again";
@@ -6795,6 +6814,16 @@ pub(crate) mod tests {
                             // and in the middle of a scroll
                             Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
                                 json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // it went out, and the app said nothing: once it is to scroll, or at once
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("unsure")) && req["ops"].to_string().contains(if req["target_window_id"].as_str().unwrap().contains("scroll") { "scroll" } else { "" }) => {
+                                let id = req["target_window_id"].as_str().unwrap();
+                                let (error, reason) = match id {
+                                    _ if id.ends_with("hand") => (HAND_IN_BETWEEN, "not_confirmed"),
+                                    _ if id.ends_with("new") => ("refused: the pen is down", "one_from_the_future"),
+                                    _ => ("refused: the app did not confirm the input in time", "not_confirmed"),
+                                };
+                                json!({ "ok": false, "error": error, "reason": reason, "ops_done": u8::from(!id.contains("zero") && !id.ends_with("new")), "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
@@ -9960,6 +9989,48 @@ pub(crate) mod tests {
         assert_eq!(after, Err(STOPPED.into()));
         assert_eq!((acquired(&seen), inputs(&seen)), (1, 1));
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"), "what is asked next acts again");
+    }
+
+    /// F88: what went out and was not confirmed may have happened. It is told so, it is not sent again, and the controls
+    /// stay. A 0 of lume-comp changes nothing of that. Nor does a reason that only a newer lume-comp knows.
+    #[tokio::test]
+    async fn a_step_that_the_app_did_not_confirm_is_in_doubt_and_not_done_again() {
+        const NEW: &str = "lume-comp input batch rejected: refused: the pen is down";
+        for (id, why, words) in [
+            ("unsure", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure-zero", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure-hand", TAKEN_UNCONFIRMED, INTERRUPTED),
+            ("unsure-new", NEW, "o sistema não confirmou o passo, que pode ter acontecido em parte"),
+        ] {
+            let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.looked = Some(id.into());
+            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let down = json!({ "type": "key", "key": "Down" });
+            let report = as_task(&shared, crate::actions::run_steps(&shared, &[click, down], None, Some("global"), Actor::Agent, None)).await;
+            assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(why), &[Fate::Unknown][..], 1), "{id}: {report:?}");
+            assert_eq!(in_plain_words(why), words, "{id}");
+            assert!(report.done.is_empty() && !report.missed_whole(), "{id}");
+            let mut st = shared.lock().await;
+            assert!(st.sent() > 0 && st.guard(Actor::Agent).was_not_turned_down(), "{id}");
+        }
+        // the lease is good for what comes next
+        for (id, why) in [("unsure", UNCONFIRMED), ("unsure-new", NEW)] {
+            let (sock, seen) = fake_comp_showing(&format!("{id}-lease"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.turn_open = true;
+            assert_eq!(as_task(&shared, dispatch_to(&shared, &key(), &Pinned::anywhere(id))).await, Err(why.into()));
+            assert!(shared.lock().await.lease.is_some() && acquired(&seen) == 1, "{id}");
+        }
+        // a scroll stops there, and says that nobody knows how far it went
+        for (id, ends, words) in [("unsure-scroll", crate::glide::APP_DID_NOT_CONFIRM, APP_IS_SLOW), ("unsure-scroll-hand", "unless they ask", INTERRUPTED)] {
+            let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 600.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere(id), reach, crate::glide::Pace::default()).await.unwrap_err();
+            assert!(said.starts_with("scrolled down ") && said.ends_with(ends), "{id}: {said}");
+            assert_eq!((in_plain_words(&said), proof::fate_of_failure(&said, true), inputs(&seen)), (words, Fate::Unknown, 2), "{id}");
+        }
     }
 
     #[tokio::test]

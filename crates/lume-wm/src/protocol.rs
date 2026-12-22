@@ -71,6 +71,9 @@ pub enum DiveReason {
     BatchRunning,
     /// The user holds a key that the text needs.
     KeyHeld,
+    /// It went out, and nobody knows whether the app took it: the app did not answer in time, or the user took the
+    /// pointer meanwhile.
+    NotConfirmed,
     /// One that this version does not know.
     #[serde(other)]
     Unknown,

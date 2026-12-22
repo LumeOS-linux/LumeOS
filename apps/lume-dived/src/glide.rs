@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{POINTER_ELSEWHERE, POINTER_LEFT, refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{FRONT_CHANGED, Pinned, OLD_SESSION, SharedState, delivered, settle_lease, take_lease, task_gen};
+use crate::daemon::{FRONT_CHANGED, HAND_IN_BETWEEN, Pinned, OLD_SESSION, SharedState, delivered, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::{times, trace};
@@ -130,6 +130,8 @@ enum Stop {
     Takeover,
     /// The compositor turned it down for another reason, or did not answer.
     Refused,
+    /// The app did not say that it took the last of it.
+    Unconfirmed,
     TooLong,
     /// Another window came in front, or this one went somewhere else.
     Left,
@@ -140,7 +142,7 @@ enum Stop {
 impl Stop {
     /// Whether it ended before it got where it was to go.
     fn breaks_off(self) -> bool {
-        matches!(self, Self::Halted | Self::Takeover | Self::Refused | Self::Left | Self::Astray)
+        matches!(self, Self::Halted | Self::Takeover | Self::Refused | Self::Unconfirmed | Self::Left | Self::Astray)
     }
 }
 
@@ -211,6 +213,8 @@ pub async fn scroll(
         Some(DiveReason::PointerElsewhere) if InputRefused::of(err).is_some_and(|r| r.counted) => Stop::Astray,
         Some(DiveReason::TargetGone | DiveReason::FocusElsewhere | DiveReason::PointerElsewhere) => Stop::Left,
         Some(DiveReason::PointerGrabbed) => Stop::Takeover,
+        Some(DiveReason::NotConfirmed) if InputRefused::of(err).is_some_and(|r| r.error == HAND_IN_BETWEEN) => Stop::Takeover,
+        Some(DiveReason::NotConfirmed) => Stop::Unconfirmed,
         _ => Stop::Refused,
     };
     // From here on something may have moved.
@@ -394,6 +398,9 @@ async fn follow(
     }
 }
 
+/// How a scroll ends that the app did not confirm.
+pub const APP_DID_NOT_CONFIRM: &str = "the app did not confirm the last part in time, so look at the screen before you scroll again";
+
 /// What to tell the model. It only knows what is written here, so it must not be optimistic.
 fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, f64)) -> String {
     let way = match (dx.abs() > dy.abs(), dx > 0.0, dy > 0.0) {
@@ -418,6 +425,7 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
             "scrolled {way} some way, then stopped: the session did not take the rest. \
              Look at the screen before you scroll again"
         ),
+        Stop::Unconfirmed => format!("scrolled {way} some way, then stopped: {APP_DID_NOT_CONFIRM}"),
         Stop::Left | Stop::Astray => format!("scrolled {way} some way, then stopped: the window in front changed, or could not be read"),
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
