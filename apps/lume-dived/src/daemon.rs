@@ -439,10 +439,15 @@ impl SharedState {
         }
     }
 
+    /// Whether the next click may send something: the user asked for it, or there is a text that it may send.
+    fn may_send(&self) -> bool {
+        self.sends || self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
+    }
+
     /// Whether this request clicked there already, on the same page.
     pub(crate) fn was_pressed(&self, aim: &Aim) -> bool {
         let click = Once::clicked(aim);
-        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.sends))
+        self.ran_once.iter().any(|old| matches!(old, Once::Click { .. }) && old.keeps(&click, &aim.window, &aim.page, self.may_send()))
     }
 
     /// The lease a task has out of the state. One that was stopped since only has what is left of it.
@@ -3323,8 +3328,9 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
 enum Once {
     /// A click on something that is no text field: what it is called and where it is. `unsure` when
     /// nothing showed that it worked, or the batch broke off. `to_type` when it was to give a text the
-    /// keyboard and did not. `on` is the window and `page` its title, empty when nobody knows.
-    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: String, page: String },
+    /// keyboard and did not. `on` is the window and `page` its title, empty when nobody knows. `for_text`: a text
+    /// followed it, so it was on a field.
+    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: String, page: String, for_text: bool },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
     Text { text: String, field: Option<String>, sent: bool },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
@@ -3384,12 +3390,13 @@ impl Once {
             to_type: false,
             on: scene.window_id.clone(),
             page: scene.title.clone(),
+            for_text: false,
         })
     }
 
     /// A click where one ended up.
     fn clicked(aim: &Aim) -> Self {
-        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: String::new(), page: String::new() };
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: String::new(), page: String::new(), for_text: false };
         once.ended_at(aim);
         once
     }
@@ -3421,7 +3428,7 @@ impl Once {
     /// model calls "próximo" may be any button. Without a tree nobody knows how wide a button is either, so for a request that
     /// `sends` something any place as high as the first click may be the same one.
     fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
-        let Self::Click { names, at, area, on, page, .. } = self else { return self.is_again(next) };
+        let Self::Click { names, at, area, on, page, for_text, .. } = self else { return self.is_again(next) };
         if is_other_window(on, window) {
             return false;
         }
@@ -3431,15 +3438,19 @@ impl Once {
             _ => (None, true),
         };
         let by_tree = area.is_some() && known;
+        let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
+        let sends = sends || called(self) || called(next);
         let harmless = !names.is_empty() && names.iter().all(|name| is_harmless(name));
         // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
-        let plays = !by_tree && !sends && !names.iter().any(|name| asks_for_a_deed(name));
+        let plays = !by_tree && !sends;
         if another_page && (by_tree && harmless || plays) {
             return false;
         }
         const AS_HIGH: f64 = 30.0;
         let as_high = || at.zip(there).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
-        self.is_again(next) || sends && !by_tree && as_high()
+        // The button to send stands beside the field.
+        let on_a_field = *for_text && !called(self);
+        self.is_again(next) || sends && !by_tree && !on_a_field && as_high()
     }
 
     /// Whether `next` would do once more what this one did.
@@ -3934,7 +3945,7 @@ async fn run_plan(
     let mut steps: Vec<Step> = ops.iter().filter_map(|raw| parse_step(raw).ok()).collect();
     let (capture, spent, config, sends) = {
         let st = shared.lock().await;
-        (st.last_capture, st.ran_once.clone(), st.config.clone(), st.sends)
+        (st.last_capture, st.ran_once.clone(), st.config.clone(), st.may_send())
     };
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
@@ -4152,10 +4163,15 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         // Another request began meanwhile, and it has done nothing of this.
         return;
     }
-    st.ran_once.extend(ran.into_iter().map(|once| match once {
-        Once::Click { names, at, area, to_type, on, page, .. } => Once::Click { names, at, area, unsure: doubtful, to_type, on, page },
-        other => other,
-    }));
+    for mut once in ran {
+        if let Once::Click { unsure, .. } = &mut once {
+            *unsure = doubtful;
+        }
+        if let (Once::Text { .. }, Some(Once::Click { for_text, .. })) = (&once, st.ran_once.last_mut()) {
+            *for_text = true;
+        }
+        st.ran_once.push(once);
+    }
 }
 
 /// How an app that was started shows itself.
@@ -14281,7 +14297,7 @@ sys.stdin.read()
             assert!(turn.ok, "{}", turn.answer);
             let place = Some(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
             let click = |names: &[&str], on: &str| Once::Click {
-                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false, on: on.into(), page: "Pedido".into(),
+                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false, on: on.into(), page: "Pedido".into(), for_text: false,
             };
             for (on, window, title, kept) in [
                 ("1", "2", "Pedido", false), ("1", "1", "Pedido", true), ("", "2", "Pedido", true), ("1", "", "Pedido", true), ("1", "1", "Pedido, etapa 2", false), ("1", "1", "(1) Pedido", true),
@@ -14301,7 +14317,7 @@ sys.stdin.read()
                 assert!(!click(names, "1").keeps(&click(names, "1"), "2", "Pedido", true), "{names:?}: in another window it is another one");
             }
             // Without a tree a name is only what a model says, and a button may be as wide as the page.
-            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into() };
+            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into(), for_text: false };
             let first = seen("próximo", 100.0, 500.0);
             for (next, title, sends, kept) in [
                 (seen("próximo", 100.0, 900.0), "Outra", true, true), (seen("botão azul", 700.0, 512.0), "Pedido", true, true), (seen("botão azul", 700.0, 512.0), "Outra", true, true),
@@ -14312,7 +14328,18 @@ sys.stdin.read()
             }
             let sent = seen("enviar", 100.0, 500.0);
             assert!(sent.keeps(&sent, "1", "Outra", false), "the name may hold it back");
-            for (prompt, deed) in [("envie o pedido", true), ("paga a conta de luz", true), ("apaga a foto", true), ("confirma a compra", true), ("joga xadrez comigo", false), ("abre o menu", false)] {
+            // "responde que eu vou" says nothing of a button. What was typed does, and so does the name of the button.
+            assert!(sent.keeps(&seen("botão azul", 700.0, 500.0), "1", "Pedido", false) && first.keeps(&seen("pagar", 700.0, 500.0), "1", "Pedido", false));
+            // the field and the button to send stand in one row: the first click there is let through, and only that one
+            let shared = acting(Path::new("/dev/null/none"));
+            let turn = shared.lock().await.turns;
+            spend(&shared, turn, vec![seen("campo", 100.0, 500.0)], false).await;
+            spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: None, sent: false }], false).await;
+            let aim = |x: f64| Aim { point: (x, 500.0), role: "", name: String::new(), area: None, window: "1".into(), page: "Pedido".into() };
+            assert!(!shared.lock().await.was_pressed(&aim(700.0)));
+            spend(&shared, turn, vec![seen("botão azul", 700.0, 500.0)], false).await;
+            assert!(shared.lock().await.was_pressed(&aim(780.0)));
+            for (prompt, deed) in [("responde o João que eu vou", true), ("envie o pedido", true), ("paga a conta de luz", true), ("apaga a foto", true), ("confirma a compra", true), ("joga xadrez comigo", false), ("abre o menu", false)] {
                 assert_eq!(asks_for_a_deed(prompt), deed, "{prompt}");
             }
             // The model decided while the window of the user was in front, and they are back when the button is found.
@@ -14884,6 +14911,7 @@ sys.stdin.read()
                 to_type: false,
                 on: String::new(),
                 page: String::new(),
+                for_text: false,
                 names: names.iter().map(|n| n.to_string()).collect(),
                 at,
                 area: area.map(|(x, y, w, h)| Rect { x, y, w, h }),
