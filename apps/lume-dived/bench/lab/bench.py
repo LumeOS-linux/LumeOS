@@ -257,6 +257,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result |= measure(run, events, usage, sent_at)
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
             result["side"] = side_effects(run, case)
+            result["typed"] = [{"ms": e.get("ms"), "error": e.get("error")} for e in events if e["ev"] == "input.sent" and any(o.get("type") == "type_text" for o in e.get("ops") or [])]
             result["questions"] = [a["ask"] for a in ears.asks]
             if case.stop:
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}

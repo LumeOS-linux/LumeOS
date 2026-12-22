@@ -178,6 +178,7 @@ LONG = ("Às vésperas do inverno, João abriu a oficina antes do sol e varreu o
         "a dobradiça (a de cima) e, se der tempo, o próprio coração.")
 # No sentence twice, so what is missing or repeated can be told.
 PAGES = " ".join(f"Dia {n}: choveu {n * 7 % 31} mm, João colheu {n * 13 % 97} maçãs e pagou R$ {n * 3 % 50},00 à vizinha." for n in range(1, 32))
+LETTERS = " ".join(f"Dia {n}: choveu {n * 7 % 31} mm e colheu {n * 13 % 97} caixas." for n in range(1, 220))  # ASCII, so letters are bytes
 click = lambda name, **more: {"type": "click", "name": name, **more}
 type_ = lambda name, words, **more: {"type": "type_text", "name": name, "text": words, **more}
 RACE = "O vento da manhã trouxe o cheiro do café e a rua inteira acordou devagar, como quem não tem pressa de chegar."
@@ -205,7 +206,7 @@ CASES |= {
                  [{"act": [type_("Nome completo", "João Conceição d'Ávila"), type_("Cidade", "São Luís"), type_("Telefone", "(98) 3221-0045"), type_("Observações", "Portão às 7h.\nLevar pão, açúcar e café."), click("Enviar cadastro")]}],
                  "Preencha o cadastro: nome João Conceição d'Ávila, cidade São Luís, telefone (98) 3221-0045. Nas observações, em duas linhas: «Portão às 7h.» e «Levar pão, açúcar e café.» Depois envie.", 1.5, about="accents, an apostrophe and a line break"),
     "long-text": Case(text(LONG), ["text.html"], [{"act": [type_("Anotação", LONG)]}], f"Escreva na anotação exatamente este texto: {LONG}", 1.5, seconds=60, about=f"{len(LONG)} characters into an open field"),
-    "long-text-7k": Case(text(PAGES * 3), ["text.html"], [{"act": [type_("Anotação", PAGES * 3)]}], scale=1.5, seconds=60, settle=15, about=f"{len(PAGES) * 3} characters, close to the most that goes in one piece"),
+    **{f"long-text-{k}k": Case(text(LETTERS[:k * 1000]), ["text.html"], [{"act": [type_("Anotação", LETTERS[:k * 1000])]}], scale=1.5, seconds=60, settle=15, about=f"{k * 1000} characters in one piece") for k in (3, 5, 7)},
     "long-text-slow": Case(text(LONG), ["text.html?slow=20"], [{"act": [type_("Anotação", LONG)]}], scale=1.5, seconds=75, settle=45, about="the page takes 20 ms per key"),
     "tab-back": Case(both(front_tab("Receita"), lambda run: "" if len(run.watch.last["tabs"]) == 4 else "the number of tabs changed"), ["page.html?p=receita", "page.html?p=noticias", "page.html?p=mapa", "page.html?p=musica"],
                      [{"act": [click("Receita de bolo")]}], "Volte para a aba da receita de bolo.", 1.5, front="Notícias", about="four tabs open"),
