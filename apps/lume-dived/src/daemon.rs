@@ -2821,7 +2821,9 @@ async fn carry_out(
             continue;
         }
         let enters = *submit || text.contains(['\n', '\r']);
-        if enters || !scene.elements.is_empty() || before.iter().any(|old| matches!(old, Once::Click { to_type: true, .. })) {
+        // A button that was known is one still when the screen cannot be read this time.
+        let was_known = |old: &&&Once| matches!(old, Once::Click { to_type: true, .. } | Once::Click { area: Some(_), .. });
+        if enters || !scene.no_tree || before.iter().any(|old| was_known(&old)) {
             turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
             return Err(Halted::before_anything(REPEATED, plan));
         }
@@ -7467,44 +7469,100 @@ mod tests {
             // (the same step on a screen that did not change is turned down by the guard of `run_steps`)
             assert!(!turn.asked[2].contains(REPEATED), "{}", turn.answer);
             crate::actions::tests::describe_screen(None);
-            // where the app describes nothing: "click the field, then type there" types, and clicks once
-            let clicks = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
-            let types = r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana"}]}"#;
-            let turn = run("types-blind", &[clicks, types, r#"{"say":"Escrevi.","done":true}"#], vec![]).await;
+        }
+
+        /// An app that was asked and has no tree at all.
+        fn undescribed() -> Option<Scene> {
+            let mut scene = Scene::empty(1, None, "no tree");
+            scene.no_tree = true;
+            Some(scene)
+        }
+
+        const CLICKS: &str = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;
+        const TYPES: &str = r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana"}]}"#;
+
+        #[tokio::test]
+        async fn typing_where_nothing_is_described_goes_without_a_second_click() {
+            crate::actions::tests::describe_screen(undescribed());
+            let turn = run("types-blind", &[CLICKS, TYPES, r#"{"say":"Escrevi.","done":true}"#], vec![]).await;
             assert_eq!((turn.inputs, turn.asked.len()), (2, 3), "{}", turn.answer);
             assert!(turn.answer.contains("igitei o texto"), "{}", turn.answer);
-            // with an Enter, or a line break, it could press the button once more
-            for (i, types) in [
-                r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana","submit":true}]}"#,
-                r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana\nBia"}]}"#,
-            ].iter().enumerate() {
-                let turn = run(&format!("types-enter{i}"), &[clicks, types, GIVES_UP], vec![]).await;
-                assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{types}: {}", turn.answer);
-            }
-            // where the app describes something, and only not this spot
-            crate::actions::tests::describe_screen(screen(false));
-            let turn = run("types-unlisted", &[clicks, types, GIVES_UP], vec![]).await;
-            assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
             crate::actions::tests::describe_screen(None);
-            // the click was to give the keyboard, and did not
+        }
+
+        /// `types` after a click on the same spot is turned down, and nothing but that click goes out.
+        async fn turned_down_after_a_click(name: &str, screen: Option<Scene>, types: &str) {
+            crate::actions::tests::describe_screen(screen);
+            let turn = run(name, &[CLICKS, types, GIVES_UP], vec![]).await;
+            crate::actions::tests::describe_screen(None);
+            assert!(turn.inputs == 1 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn typing_with_an_enter_where_it_was_clicked_is_turned_down() {
+            turned_down_after_a_click("types-enter", undescribed(), r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana","submit":true}]}"#).await;
+        }
+
+        #[tokio::test]
+        async fn typing_with_a_line_break_where_it_was_clicked_is_turned_down() {
+            turned_down_after_a_click("types-line", undescribed(), r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana\nBia"}]}"#).await;
+        }
+
+        #[tokio::test]
+        async fn typing_on_a_spot_the_app_does_not_list_is_turned_down() {
+            turned_down_after_a_click("types-unlisted", screen(false), TYPES).await;
+        }
+
+        #[tokio::test]
+        async fn typing_after_a_screen_that_could_not_be_read_is_turned_down() {
+            // empty because the reading took too long, and not because there is nothing
+            turned_down_after_a_click("types-timeout", Some(Scene::empty(1, None, "accessibility query timed out")), TYPES).await;
+        }
+
+        #[tokio::test]
+        async fn typing_after_a_click_that_gave_no_keyboard_is_turned_down() {
+            crate::actions::tests::describe_screen(undescribed());
             let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None };
             let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
             let no_focus = Report { saw: vec![saw], ..failed("\"campo\" did not receive keyboard focus") };
-            let turn = run("types-no-focus", &[types, types, GIVES_UP], vec![no_focus]).await;
+            let turn = run("types-no-focus", &[TYPES, TYPES, GIVES_UP], vec![no_focus]).await;
+            crate::actions::tests::describe_screen(None);
             assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_known_button_stays_known_when_the_screen_goes_silent() {
+            // its place was known when it was clicked, and then the app says that it has no tree
+            let (sock, seen) = fake_comp("fast-silent", "ok");
+            let shared = acting(&sock);
+            crate::actions::tests::describe_screen(screen(false));
+            let clicks = r#"{"ops":[{"type":"click","target":"Seguir"}],"continue_loop":true}"#;
+            let types = r#"{"ops":[{"type":"type_text","x":100,"y":50,"text":"Ana"}]}"#;
+            let script = Script::new("silent", &[clicks, types, GIVES_UP]);
+            let (_keep, cancel) = watch::channel(false);
+            both(turn_on(&shared, &script, vec![], cancel), async {
+                while inputs(&seen) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                crate::actions::tests::describe_screen(undescribed());
+            })
+            .await;
+            crate::actions::tests::describe_screen(None);
+            assert!(inputs(&seen) == 1 && script.asked()[2].contains(REPEATED), "{:?}", shared.lock().await.status.last_message);
         }
 
         #[tokio::test]
         async fn a_text_that_went_to_no_field_is_not_told_as_typed() {
             // R-VISTO M3: this app says which field has the keyboard, and none has
-            let on_the_button = || {
+            let on_a = |role: &'static str| {
                 let mut screen = screen(false).unwrap();
-                screen.elements[0].states = 1 << 12;
+                (screen.elements[0].states, screen.elements[0].role) = (1 << 12, role);
                 Some(screen)
             };
-            crate::actions::tests::describe_screen(on_the_button());
             let types = r#"{"ops":[{"type":"type_text","text":"Ana"}]}"#;
-            for (i, last) in [r#"{"say":"Digitei.","done":true}"#, r#"{"say":"Digitei."}"#].iter().enumerate() {
+            let (done, says) = (r#"{"say":"Digitei.","done":true}"#, r#"{"say":"Digitei."}"#);
+            for (i, (role, last)) in [("button", done), ("button", says), ("combo", done), ("menuitem", done), ("item", done)].iter().enumerate() {
+                crate::actions::tests::describe_screen(on_a(role));
                 let turn = run(&format!("nowhere{i}"), &[types, last], vec![]).await;
                 assert!(!turn.ok && turn.asked.len() == 2 && turn.spoken.is_empty(), "{}", turn.answer);
                 // what the model says stands apart, and as its own words

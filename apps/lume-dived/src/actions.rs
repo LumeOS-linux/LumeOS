@@ -1059,12 +1059,11 @@ fn not_shown(field: &str, shown: &str) -> String {
 const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
      and that text is not one. To search, use the search field of the site";
 
-/// Whether an element has the keyboard and does nothing with letters.
+/// Whether an element has the keyboard and takes no text. A scene lists only what can be operated, so
+/// that is a button, a link, an item of a menu: never the page itself.
 fn is_no_place_for_text(element: &Element) -> bool {
     const FOCUSED: u32 = 12;
-    element.states >> FOCUSED & 1 == 1
-        && !element.is_editable()
-        && ["button", "link", "tab", "checkbox", "radio", "switch", "toggle", "slider"].contains(&element.role)
+    element.states >> FOCUSED & 1 == 1 && !element.is_editable()
 }
 
 /// The text field that got the keyboard after a click on something that is not one: the label of a
