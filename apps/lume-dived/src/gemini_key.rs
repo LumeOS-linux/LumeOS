@@ -156,6 +156,17 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Red until the rule that keeps the hands of Dive off this file is in: this branch goes after it.
+    #[test]
+    fn dive_neither_touches_nor_looks_at_a_window_with_the_key() {
+        let name = lume_dive_core::paths::gemini_key_path().file_name().unwrap().to_string_lossy().into_owned();
+        let config = lume_dive_core::DiveConfig { blocked_app_ids: vec![], ..Default::default() };
+        for name in [name.clone(), format!("{name}.new")] {
+            let title = format!("{name} - Lume Edit");
+            assert!(lume_dive_core::is_window_blocked("org.lumeos.Edit", &title, &config), "{title}");
+        }
+    }
+
     #[test]
     fn printing_a_request_does_not_print_the_key() {
         let req = lume_dive_core::ClientRequest::SetGeminiKey { key: Some(Secret::new(KEY)) };
