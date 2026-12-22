@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
 use lume_dive_core::safety::is_window_blocked;
+use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
@@ -25,8 +26,8 @@ use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{
-    SharedState, arm_kill_switch, as_task, dispatch_ops, hands_off, native_input, remap_point, task_gen,
-    update_wm_state,
+    DIVE_OFF, SharedState, as_task, dispatch_ops, hands_off, native_input, remap_point, return_lease,
+    take_lease, task_gen, update_wm_state,
 };
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
@@ -502,7 +503,7 @@ enum Expect {
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Scene) -> String {
-    let after = settle(shared, before, Expect::Window).await;
+    let Some(after) = settle(shared, before, Expect::Window).await else { return STOPPED_WAITING.into() };
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -518,12 +519,13 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
+/// `None` once the user stopped the task: nothing follows, so there is nothing to look at.
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Option<Arc<Scene>> {
+    unless_stopped(shared, settled(shared, before, expect)).await.ok()
+}
+
+async fn settled(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
     let started = Instant::now();
-    let task = task_gen(shared).await;
-    let halt = { Arc::clone(&shared.lock().await.halt) };
-    // After a stop nothing follows, so there is nothing to wait for.
-    let stopped = || halt.load(Ordering::Acquire) != task;
     let take = || async {
         let wm = fresh_wm(shared).await;
         read_scene(shared, &wm).await
@@ -543,7 +545,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect
             // Suggestions below a field come and go by themselves.
             || now.appeared_since(before).len() > if expect == Expect::Page { 3 } else { 0 }
     };
-    while !reacted(&scene) && started.elapsed() < patience && !stopped() {
+    while !reacted(&scene) && started.elapsed() < patience {
         tokio::time::sleep(LOOK_EVERY).await;
         scene = take().await;
     }
@@ -562,7 +564,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect
             calm_by = now + Duration::from_millis(600);
         }
         scene = next;
-        if !scene.loading && (calm || now >= calm_by) || now >= give_up || stopped() {
+        if !scene.loading && (calm || now >= calm_by) || now >= give_up {
             return scene;
         }
     }
@@ -601,29 +603,50 @@ impl Patience {
     }
 }
 
-/// Runs a wait that ends at once when the user stops the task, even in the middle of a look.
+/// Runs `work` until the user stops the task. The stop is looked at before every step of the work, so
+/// a request to an app that was not sent by then never is, and one in flight is let go.
 async fn unless_stopped<T>(
     shared: &Arc<Mutex<SharedState>>,
-    work: impl std::future::Future<Output = Result<T, String>>,
+    work: impl std::future::Future<Output = T>,
 ) -> Result<T, String> {
     let task = task_gen(shared).await;
     let halt = { Arc::clone(&shared.lock().await.halt) };
-    let stop = async {
-        while halt.load(Ordering::Acquire) == task {
-            tokio::time::sleep(STOP_EVERY).await;
-        }
-    };
+    let mut tick = tokio::time::interval(STOP_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stop = std::future::poll_fn(|cx| {
+        while tick.poll_tick(cx).is_ready() {}
+        if halt.load(Ordering::Acquire) == task { std::task::Poll::Pending } else { std::task::Poll::Ready(()) }
+    });
     tokio::select! {
         biased;
         () = stop => Err(STOPPED_WAITING.into()),
-        done = work => done,
+        done = work => Ok(done),
+    }
+}
+
+/// Holds the lease during a wait, because Esc twice and the screen lock reach the Dive through it.
+/// A `lume-comp` that refuses it (the screen is locked) ends the wait: nobody could stop it, and it
+/// would act the moment the user unlocks the screen.
+async fn hold_controls(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let _turn = gate.lock().await;
+    if shared.lock().await.lease.is_some() {
+        return Ok(());
+    }
+    match take_lease(shared).await {
+        Ok(lease) => {
+            return_lease(shared, Some(lease)).await;
+            Ok(())
+        }
+        // No compositor to refuse anything, as in an older session.
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => Ok(()),
+        Err(err) => Err(format!("stopped waiting: {err}")),
     }
 }
 
 /// The window as it is now. The scene is not kept, see [`crate::scene::SceneClient::glance`].
-async fn glance(shared: &Arc<Mutex<SharedState>>) -> (WmState, Scene) {
-    // Esc twice reaches the Dive through its lease, which may have ended since the last look.
-    arm_kill_switch(shared).await;
+async fn glance(shared: &Arc<Mutex<SharedState>>) -> Result<(WmState, Scene), String> {
+    hold_controls(shared).await?;
     let wm = fresh_wm(shared).await;
     let (client, blocked) = {
         let st = shared.lock().await;
@@ -632,7 +655,7 @@ async fn glance(shared: &Arc<Mutex<SharedState>>) -> (WmState, Scene) {
     };
     // Sensitive windows are never read, not even their labels.
     let scene = if blocked { client.glance(&WmState::default()).await } else { client.glance(&wm).await };
-    (wm, scene)
+    Ok((wm, scene))
 }
 
 /// Keeps the scene a wait ended with: its ids go to the model, and the next step looks it up.
@@ -692,9 +715,9 @@ async fn seek(
     let mut patience = Patience { started, moved: trail.acted };
     let mut content = seen.content();
     let mut looks = 0u32;
-    let sought = unless_stopped(shared, async {
+    let sought = async {
         loop {
-            let (wm, scene) = glance(shared).await;
+            let (wm, scene) = glance(shared).await?;
             looks += 1;
             if scene.content() != content {
                 content = scene.content();
@@ -721,7 +744,7 @@ async fn seek(
             }
             tokio::time::sleep(LOOK_EVERY).await;
         }
-    })
+    }
     .await;
     trace::emit(
         "aim.waited",
@@ -750,7 +773,7 @@ async fn wait_until(
         let mut absent = 0;
         let mut start: Option<(WmState, String)> = None;
         loop {
-            let (wm, scene) = glance(shared).await;
+            let (wm, scene) = glance(shared).await?;
             let (before, window) = start.get_or_insert_with(|| (wm, scene.window_id.clone()));
             // What comes next, a key or some text, goes to the window in front. The words that were
             // waited for tell a window that just opened from one that has nothing to do with it.
@@ -801,7 +824,8 @@ async fn wait_until(
             tokio::time::sleep(LOOK_EVERY.min(limit.saturating_sub(started.elapsed()))).await;
         }
     })
-    .await;
+    .await
+    .and_then(|done| done);
     trace::emit(
         "wait.done",
         json!({
@@ -930,7 +954,8 @@ async fn resolve(
     let started = Instant::now();
     let wm = fresh_wm(shared).await;
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
-    let outcome = resolve_inner(shared, target, space, &wm, trail).await;
+    // The picture, the look at the app and the scroll to the target all end with the user's stop.
+    let outcome = unless_stopped(shared, resolve_inner(shared, target, space, &wm, trail)).await.and_then(|found| found);
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(a) => trace::emit(
@@ -1083,7 +1108,11 @@ async fn resolve_inner(
 }
 
 async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label: &str, click: bool) {
+    let task = task_gen(shared).await;
     let mut st = shared.lock().await;
+    if !st.may_act(task) {
+        return;
+    }
     st.agent_cursor_pos = (x as f32, y as f32);
     let mut items = vec![OverlayItem::GhostCursor {
         id: "dive-agent-cursor".into(),
@@ -1350,6 +1379,9 @@ async fn steps_now(
     {
         let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return Report::fail(DIVE_OFF);
+        }
         if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
@@ -1406,16 +1438,20 @@ async fn steps_now(
         }
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            now = settle(shared, &now, expect).await;
+            now = settle(shared, &now, expect).await.unwrap_or(now);
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect).await;
+    let looked = settle(shared, &now, expect).await;
+    let stopped = looked.is_none();
+    let after = looked.unwrap_or(now);
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
-    if expect == Expect::Page && report.ok() && after.content() == before.content() {
+    if stopped {
+        changed = "unknown: it was stopped before looking at the result".into();
+    } else if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
@@ -1881,7 +1917,10 @@ mod tests {
         let found = as_task(&shared, async {
             shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
             let trail = Trail { acted: Some(Instant::now()), ..Trail::default() };
-            seek(&shared, Wanted::Named("Pegar cupom"), &Scene::blank(""), &WmState::default(), &trail, false).await.map(|_| ())
+            {
+                let target = Target { text: Some("Pegar cupom".into()), ..Target::default() };
+                resolve(&shared, &target, None, &trail).await.map(|_| ())
+            }
         })
         .await;
         assert_eq!(found, Err(STOPPED_WAITING.to_string()));
@@ -1934,5 +1973,93 @@ mod tests {
         assert!(events.iter().any(|e| e.starts_with("tool.call") && e.contains(&length)), "{events:?}");
         assert!(events.iter().any(|e| e.starts_with("action.effect") && e.contains("wait for 21 characters")));
         assert!(events.iter().any(|e| e.starts_with("wait.done") && e.contains("\"shows\"")));
+    }
+
+    /// A `lume-comp` whose screen is locked for the first `locked` of its life. Counts the inputs.
+    fn lockable_comp(name: &str, locked: Duration) -> (std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let path = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let inputs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (count, born) = (Arc::clone(&inputs), Instant::now());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let count = Arc::clone(&count);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let op: Value = serde_json::from_str(&line).unwrap();
+                        let reply = match op["op"].as_str() {
+                            Some("dive_acquire") if born.elapsed() < locked => {
+                                json!({ "ok": false, "error": "refused: session locked" })
+                            }
+                            Some("dive_acquire") => json!({ "ok": true, "lease_id": 1 }),
+                            Some("dive_input") => {
+                                count.fetch_add(1, Ordering::AcqRel);
+                                json!({ "ok": true })
+                            }
+                            _ => json!({ "ok": false, "error": "not here" }),
+                        };
+                        if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (path, inputs)
+    }
+
+    #[tokio::test]
+    async fn a_wait_on_a_locked_screen_ends_and_does_not_act_when_it_is_unlocked() {
+        let (sock, inputs) = lockable_comp("locked-wait", Duration::from_millis(400));
+        let shared = nowhere();
+        {
+            let mut st = shared.lock().await;
+            st.comp = lume_wm::lume_comp::LumeCompBackend::with_socket(&sock);
+            st.wm_state = WmState {
+                windows: vec![WmWindow { id: "1".into(), app_id: "firefox".into(), focused: true, ..WmWindow::default() }],
+                focused_window: Some("1".into()),
+                ..WmState::default()
+            };
+        }
+        let started = Instant::now();
+        // Calm comes 0.7 s in, when the screen is unlocked again.
+        let steps = [json!({ "type": "wait", "seconds": 3 }), json!({ "type": "key", "key": "Return" })];
+        let report = run_steps(&shared, &steps, None, None, Actor::Agent).await;
+        assert!(report.error.as_deref().is_some_and(|e| e.contains("session locked")), "{report:?}");
+        assert!(report.done.is_empty() && started.elapsed() < Duration::from_millis(1000));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(inputs.load(Ordering::Acquire), 0, "nothing reached the screen after the unlock");
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_does_not_even_wait() {
+        let shared = nowhere();
+        shared.lock().await.config.enabled = false;
+        let started = Instant::now();
+        let report = run_steps(&shared, &[json!({ "type": "wait", "seconds": 2 })], None, None, Actor::Voice).await;
+        assert_eq!(report.error.as_deref(), Some(DIVE_OFF));
+        assert!(started.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn after_a_stop_nothing_is_looked_at_and_no_cursor_is_drawn() {
+        let shared = nowhere();
+        as_task(&shared, async {
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+            let started = Instant::now();
+            settle(&shared, &Scene::blank(""), Expect::Window).await;
+            assert!(started.elapsed() < Duration::from_millis(50), "{:?}", started.elapsed());
+            show_cursor(&shared, (5.0, 5.0), "Enviar", true).await;
+            assert!(shared.lock().await.overlays.is_empty());
+            // Work that was ready to go is not even started.
+            let mut ran = false;
+            assert!(unless_stopped(&shared, async { ran = true }).await.is_err());
+            assert!(!ran);
+        })
+        .await;
     }
 }
