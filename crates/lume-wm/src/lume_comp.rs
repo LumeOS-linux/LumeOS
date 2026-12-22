@@ -106,7 +106,8 @@ impl std::error::Error for InputRefused {}
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
 /// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; one that
-/// this version does not know, or a batch without its window, ends it too.
+/// this version does not know, or a batch without its window, ends it too. Without any reason the batch was wrong
+/// in itself (an unknown key, over a limit): it is not sent again, and Esc twice is still watched for.
 pub fn lease_survives(err: &io::Error) -> bool {
     use DiveReason as R;
     if let Some(reason) = InputRefused::reason_of(err) {
@@ -1024,6 +1025,8 @@ mod tests {
             assert_eq!(lease_survives(&err), keeps, "{reason}");
             assert_eq!(err.to_string(), error);
         }
+        // no reason at all: the batch was wrong, not the lease
+        assert!(lease_survives(&refused(r#"{"ok":false,"error":"refused: limits: 65 ops","ops_done":0,"typed":0}"#)));
         let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
         assert!(half.to_string().contains("7 characters"), "{half}");
     }

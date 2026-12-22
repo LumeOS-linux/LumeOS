@@ -126,8 +126,10 @@ enum Stop {
     Edge,
     /// The user talked or pressed Stop.
     Halted,
-    /// The compositor took the control back: the user moved the mouse or pressed a key.
+    /// The user has the pointer.
     Takeover,
+    /// The compositor turned it down for another reason, or did not answer.
+    Refused,
     TooLong,
     /// Another window came in front, or this one went somewhere else.
     Left,
@@ -193,7 +195,8 @@ pub async fn scroll(
     let refused = |err: &std::io::Error| match InputRefused::reason_of(err) {
         _ if halt.load(Ordering::Acquire) != halted_before => Stop::Halted,
         Some(DiveReason::TargetGone | DiveReason::FocusElsewhere | DiveReason::PointerElsewhere) => Stop::Left,
-        _ => Stop::Takeover,
+        Some(DiveReason::PointerGrabbed) => Stop::Takeover,
+        _ => Stop::Refused,
     };
     let drive = async {
         let (mut lease, _turn) = (lease, turn);
@@ -270,7 +273,7 @@ pub async fn scroll(
     let moved = match seen {
         Some(moved) => moved,
         // Taken back by the user: nothing more is looked at.
-        None if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Left) => None,
+        None if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Refused | Stop::Left) => None,
         None => watch.await,
     };
 
@@ -287,7 +290,7 @@ pub async fn scroll(
         }),
     );
     let line = describe(stop, distance, moved, direction);
-    if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Left) { Err(line) } else { Ok(line) }
+    if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Refused | Stop::Left) { Err(line) } else { Ok(line) }
 }
 
 /// What the one that scrolls and the one that watches tell each other.
@@ -376,6 +379,10 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
         Stop::Takeover => format!(
             "scrolled {way} {far}, then stopped because the user took the mouse or the keyboard. \
              Do not scroll again unless they ask"
+        ),
+        Stop::Refused => format!(
+            "scrolled {way} some way, then stopped: the session did not take the rest. \
+             Look at the screen before you scroll again"
         ),
         Stop::Left => format!("scrolled {way} some way, then stopped: the window in front changed, or could not be read"),
         _ if moved.is_some_and(|px| px < 1.0) => {

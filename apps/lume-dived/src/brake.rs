@@ -21,7 +21,7 @@ use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, Pinned, STOPPED, SharedState, hands_off, in_front, input_target,
+    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, Pinned, STOPPED, SharedState, covers, first_point, hands_off, in_front, input_target,
     is_allowed_window_action, may_be_shown, shifted, shows_a_terminal, task_gen, update_wm_state,
 };
 use crate::glide::Halt;
@@ -87,6 +87,7 @@ impl Brake {
         if matches!(action, Action::Lease) {
             return Self::rules(&*shared.lock().await, epoch, action);
         }
+        let brake = Self { halt: Arc::clone(&shared.lock().await.halt), epoch };
         let asked = Instant::now();
         loop {
             let (comp, news) = {
@@ -96,7 +97,12 @@ impl Brake {
                 (st.comp.clone(), st.windows_news)
             };
             let left = WINDOWS_WITHIN.saturating_sub(asked.elapsed());
-            let now = match tokio::time::timeout(left, comp.snapshot()).await {
+            let read = tokio::select! {
+                biased;
+                () = brake.pulled() => return Err(STOPPED.into()),
+                read = tokio::time::timeout(left, comp.snapshot()) => read,
+            };
+            let now = match read {
                 Ok(Ok(now)) => now,
                 Ok(Err(err)) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
                 Ok(Err(_)) | Err(_) => return Err(FRONT_UNREAD.into()),
@@ -172,7 +178,10 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Vec<DiveInputOp>, 
             // Before the reasons of the window that is there now, which may name its app.
             let ops = shifted(ops, only.moved(&st.wm_state)?);
             let target = input_target(&st.wm_state, &st.config, &ops)?;
-            if target.as_ref() == Some(&only.id) { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
+            // A menu of the window in front may go over its edge, on another window. Whether it is one is for
+            // lume-comp to say, which takes a point outside only on a popup of the window.
+            let menu = || in_front(&st.wm_state).is_some_and(|w| w.id == only.id && first_point(&ops).is_some_and(|at| !covers(w, at)));
+            if target.as_ref() == Some(&only.id) || menu() { Ok(ops) } else { Err(FRONT_CHANGED.into()) }
         }
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
