@@ -67,9 +67,11 @@ const OVERRIDES: &[(&str, &str)] = &[
     ("org.quickshell", "lume-settings"),
 ];
 
+/// `for_class`'s answers, by class.
+static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
 /// The icon file for a window class (cached; `None` when nothing fits).
 pub fn for_class(class: &str) -> Option<PathBuf> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     if let Some(hit) = cache.lock().ok()?.get(class) {
         return hit.clone();
@@ -79,6 +81,14 @@ pub fn for_class(class: &str) -> Option<PathBuf> {
         c.insert(class.to_string(), found.clone());
     }
     found
+}
+
+/// Forgets the classes `for_class` found nothing for, to look for them
+/// again (an app installed since).
+pub fn forget_misses() {
+    if let Some(Ok(mut c)) = CACHE.get().map(|c| c.lock()) {
+        c.retain(|_, hit| hit.is_some());
+    }
 }
 
 fn resolve(class: &str) -> Option<PathBuf> {
