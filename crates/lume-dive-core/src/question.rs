@@ -63,29 +63,44 @@ impl Question {
 
     /// The one line the user reads.
     pub fn line(&self) -> String {
-        let what = quoted(&self.what, NAME_MAX);
-        if self.does == Does::TypeBlind {
-            let site = self.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
+        pt::line(self)
+    }
+}
+
+/// All that the user reads of a question, in Portuguese. Another language is another module like this one.
+pub mod pt {
+    use super::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, quoted};
+
+    pub const YES: &str = "Sim";
+    pub const NO: &str = "Não";
+    pub const FIELD: &str = "sim ou não";
+    pub const SAID_NO: &str = "Certo, não fiz.";
+    pub const NO_ANSWER: &str = "Não fiz: faltou a sua resposta.";
+
+    pub fn line(question: &Question) -> String {
+        let what = quoted(question: &Question.what, NAME_MAX);
+        if question.does == Does::TypeBlind {
+            let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
             return format!("Uso o teclado em «{what}» até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
         }
         let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
-        let keys = self.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
-        let act = match (self.does, &keys) {
+        let keys = question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
+        let act = match (question.does, &keys) {
             (Does::Close, None) => format!("Fecho a janela {}", named("que está na frente")),
             (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho o que está na frente"),
-            (Does::Send, Some(_)) => match self.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
+            (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
                 Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
                 _ => format!("Envio o que está em {}", named("um campo sem nome")),
             },
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
             (_, None) => format!("Clico em {}", named("algo que não sei o que é")),
         };
-        let near = Some(quoted(&self.near, TITLE_MAX)).filter(|near| !near.is_empty());
+        let near = Some(quoted(question: &Question.near, TITLE_MAX)).filter(|near| !near.is_empty());
         let near = near.map(|near| format!(", ao lado de «{near}»")).unwrap_or_default();
         // The host is never cut: whoever has a domain chooses what stands before it.
         let host = |host: &String| quoted(host, usize::MAX);
-        let site = match self.site.as_slice() {
-            [] if self.in_page => " · site desconhecido".into(),
+        let site = match question.site.as_slice() {
+            [] if question.in_page => " · site desconhecido".into(),
             [] => String::new(),
             [site] => format!(" · {}", host(site)),
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
@@ -113,10 +128,10 @@ pub fn quoted(words: &str, most: usize) -> String {
 
 /// What the user wrote in answer to a question. `None` is neither yes nor no: a new request.
 pub fn typed_answer(words: &str) -> Option<bool> {
-    let word = words.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let word = words.trim().trim_end_matches(['.', '!']).trim_end().to_lowercase();
     match word.as_str() {
-        "sim" | "yes" => Some(true),
-        "não" | "nao" | "no" => Some(false),
+        "sim" | "yes" | "ok" | "pode" => Some(true),
+        "não" | "nao" | "no" | "cancela" | "para" => Some(false),
         _ => None,
     }
 }
@@ -170,7 +185,13 @@ mod tests {
     #[test]
     fn only_the_word_itself_is_an_answer() {
         assert_eq!((typed_answer(" Sim. "), typed_answer("não"), typed_answer("NAO!")), (Some(true), Some(false), Some(false)));
-        for other in ["", "s", "y", "sim, mas antes salva", "assim", "simular"] {
+        for yes in ["YES", "Ok.", "pode"] {
+            assert_eq!(typed_answer(yes), Some(true), "{yes}");
+        }
+        for no in ["no", "Cancela", "para."] {
+            assert_eq!(typed_answer(no), Some(false), "{no}");
+        }
+        for other in ["", "s", "y", "sim, mas antes salva", "assim", "simular", "ok, mas em outra conta", "para o vídeo", "pode abrir o firefox"] {
             assert_eq!(typed_answer(other), None, "{other}");
         }
     }

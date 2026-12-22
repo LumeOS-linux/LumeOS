@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::protocol::DaemonEvent;
-use lume_dive_core::question::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, quoted};
+use lume_dive_core::question::{Does, NAME_MAX, Question, TEXT_MAX, TITLE_MAX, pt, quoted};
 use lume_dive_core::safety::is_window_blocked;
 use futures_util::future::join_all;
 use lume_wm::{WmAction, WmWindow};
@@ -385,8 +385,8 @@ pub fn is_final(why: &str) -> bool {
 /// The words for the user when what they asked for did not happen because of a question.
 pub fn for_the_user(why: &str) -> Option<&'static str> {
     match why {
-        NO_ANSWER => Some("Não fiz: faltou a sua resposta."),
-        SAID_NO => Some("Certo, não fiz."),
+        NO_ANSWER => Some(pt::NO_ANSWER),
+        SAID_NO => Some(pt::SAID_NO),
         _ => None,
     }
 }
@@ -656,7 +656,7 @@ fn question(id: u64, subject: &Subject) -> Question {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::daemon::tests::{acting, fake_comp, inputs, key};
+    use crate::daemon::tests::{acting, fake_comp, inputs};
     use crate::brake::Touch;
     use crate::daemon::{dispatch_ops, window_action as daemon_window_action};
     use lume_dive_core::overlay::{OverlayColor, OverlayItem};
@@ -757,7 +757,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// An action that needs the click and presses a key when it has it. `screens` is what it finds at
+    /// Input that is let out with no look at the screen, which there is none of here.
+    fn moves() -> [DiveInputOp; 1] {
+        [DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 }]
+    }
+
+    /// An action that needs the click and moves the pointer when it has it. `screens` is what it finds at
     /// each look, the last one from then on.
     async fn act(shared: &Shared, screens: Vec<Option<Subject>>) -> Result<(), String> {
         let looks = AtomicUsize::new(0);
@@ -769,7 +774,7 @@ pub(crate) mod tests {
                 return Ok(Try::Asks(now));
             }
             allows(screens[i].as_ref(), yes.as_ref())?;
-            dispatch_ops(shared, &key()).await.map(|_| Try::Done(()))
+            dispatch_ops(shared, &moves()).await.map(|_| Try::Done(()))
         })
         .await
     }
@@ -960,7 +965,7 @@ pub(crate) mod tests {
         let (done, ()) = tokio::join!(act(&shared, vec![Some(delete_album())]), injected);
         assert_eq!(done, Err(SAID_NO.into()));
         // the others go on after it
-        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"));
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &moves())).await, Ok("lume-comp"));
     }
 
     #[tokio::test]

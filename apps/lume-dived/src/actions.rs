@@ -3269,7 +3269,8 @@ mod tests {
             let names = ["Excluir conta", "Comprar agora", "Enviar", "Cancelar assinatura", "Pagar", "Abrir resumo"];
             let desk = Desk::new(None, names.iter().map(|n| widget(n, BUTTON, "")).collect());
             on("what_erases_sends_or_buys_is_not_clicked_in_any_way", desk, async |shared, desk| {
-                let does = ["never comes back", "buys", "sends", "", "paying"];
+                // nobody is there to be asked, and the first and the last are not asked about at all
+                let does = ["never comes back", confirm::NO_HUD, confirm::NO_HUD, "", "paying"];
                 for (i, name) in names.iter().enumerate().take(5) {
                     shared.lock().await.asked = format!("clica em {name}, eu confirmo");
                     let by_name = json!({ "type": "click", "target": name });
@@ -3670,8 +3671,9 @@ mod tests {
             on("shortcuts_of_the_user_go_on_and_those_of_a_model_do_not_close", Desk::new(None, page()), async |shared, desk| {
                 let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                 for (keys, why) in [
-                    (&["ctrl", "w"][..], "closes something"),
-                    (&["alt", "F4"], "closes something"),
+                    // nobody is there to be asked
+                    (&["ctrl", "w"][..], confirm::NO_HUD),
+                    (&["alt", "F4"], confirm::NO_HUD),
                     (&["super", "l"], NOT_THIS_SHORTCUT),
                     (&["ctrl", "Return"], ONLY_THE_USER),
                     // nobody knows what the clipboard holds
@@ -4090,6 +4092,17 @@ mod tests {
                     assert_eq!(run_at(&shared, &[click_at(1)]).await.error.as_deref(), Some(confirm::SAID_NO));
                     assert!(hud.none_came());
                     assert_eq!(desk.lock().unwrap().acted.len(), 1);
+                });
+            }
+
+            #[test]
+            fn a_key_that_closes_says_so() {
+                on("asked::a_key_that_closes_says_so", Desk::new(None, page()), async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let close = [DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "w".into()] }];
+                    let (done, asked) = tokio::join!(as_task(&shared, dispatch_ops(&shared, &close)), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!((done, asked[0].line().as_str()), (Err(confirm::SAID_NO.into()), "Aperto ctrl+w e fecho o que está na frente?"));
+                    assert!(desk.lock().unwrap().sent.is_empty());
                 });
             }
 

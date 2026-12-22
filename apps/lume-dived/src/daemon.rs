@@ -3698,11 +3698,11 @@ pub(crate) mod tests {
         }
         let comp = shared.lock().await.comp.clone();
         let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
-        refresh_windows(&shared).await;
+        shared.lock().await.wm_state.windows[0].title = "Contas da Ana".into();
         let epoch = task_gen(&shared).await;
         let others = async {
             let (question, answer) = hud.recv().await.unwrap();
-            assert!(!question.what.is_empty());
+            assert_eq!(question.what, "Contas da Ana");
             tokio::time::sleep(Duration::from_millis(80)).await;
             let told = loop {
                 let line = heard.next_line().await.unwrap().unwrap();

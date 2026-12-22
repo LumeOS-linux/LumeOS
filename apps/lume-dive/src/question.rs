@@ -10,7 +10,7 @@ use cosmic::Element;
 use cosmic::iced::widget::{column, container, row, text};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
 use cosmic::widget::{Id, mouse_area, text_input};
-use lume_dive_core::question::{Question, typed_answer};
+use lume_dive_core::question::{Question, pt, typed_answer};
 
 pub const ARMS_AFTER: Duration = Duration::from_millis(700);
 pub const WIDTH: f32 = 420.0;
@@ -106,7 +106,7 @@ impl Asked {
             .wrapping(Wrapping::WordOrGlyph)
             .width(Length::Fill)
             .class(cosmic::theme::Text::Color(Color::from_rgb(0.95, 0.97, 1.0)));
-        let field = text_input("sim ou não", &self.typed)
+        let field = text_input(pt::FIELD, &self.typed)
             .id(Self::field())
             .on_input(move |words| on(Touch::Typed(words)))
             .on_submit(move |_| on(Touch::Enter))
@@ -117,8 +117,8 @@ impl Asked {
         let go = if self.armed() { 0.95 } else { 0.40 };
         let foot = row![
             field,
-            button("Sim", Color::from_rgba(1.0, 1.0, 1.0, 0.12), go, true, on),
-            button("Não", Color::from_rgb(0.173, 0.451, 0.671), 1.0, false, on),
+            button(pt::YES, Color::from_rgba(1.0, 1.0, 1.0, 0.12), go, true, on),
+            button(pt::NO, Color::from_rgb(0.173, 0.451, 0.671), 1.0, false, on),
         ]
         .spacing(GAP)
         .height(Length::Fixed(FOOT_H))
