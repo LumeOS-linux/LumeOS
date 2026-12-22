@@ -133,7 +133,7 @@ impl Program<StageEvent, Theme, Renderer> for Stage<'_> {
                 Some(Action::capture())
             }
             // Touchpad pinch: zoom at the pointer.
-            mouse::Event::Pinched { delta } => {
+            mouse::Event::Pinched { delta, .. } => {
                 Some(Action::publish(StageEvent::ZoomAt((1.0 + delta).clamp(0.5, 2.0), at)).and_capture())
             }
             mouse::Event::WheelScrolled { delta } => {

@@ -63,6 +63,7 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::runtime::clipboard;
+use cosmic::iced::mouse::PinchPhase;
 use cosmic::iced::{self, Alignment, Color, Event, Length, Limits, Point, Size, Subscription, event, window};
 use cosmic::widget;
 use cosmic::{Application, ApplicationExt, Element, executor};
@@ -540,6 +541,39 @@ fn wheel_step(acc: &mut f32, delta: iced::mouse::ScrollDelta) -> i8 {
     step
 }
 
+/// A pinch on the touchpad: one zoom step per 20 % the fingers spread or
+/// close, about what a step grows the icons, so these follow the fingers.
+#[derive(Default)]
+struct Pinch {
+    /// The fingers' spread since they came down (1 there). None between
+    /// gestures, and for the rest of one that made no sense.
+    scale: Option<f32>,
+    /// The change (its logarithm) not yet a step.
+    acc: f32,
+}
+
+impl Pinch {
+    /// The steps an event makes. `delta` is what the scale changed by: 1 to 2
+    /// and 1 to 0.5 go as far, though by 1 and by 0.5.
+    fn step(&mut self, phase: PinchPhase, delta: f32) -> i8 {
+        if phase != PinchPhase::Moved {
+            *self = Self { scale: (phase == PinchPhase::Started).then_some(1.0), acc: 0.0 };
+            return 0;
+        }
+        let Some(was) = self.scale else { return 0 };
+        self.scale = Some(was + delta).filter(|now| now.is_finite() && *now > 0.0);
+        let Some(now) = self.scale else { return 0 };
+        let turned = (now / was).ln();
+        if self.acc * turned < 0.0 {
+            self.acc = 0.0;
+        }
+        let step = 1.2f32.ln();
+        let steps = ((self.acc + turned) / step).trunc();
+        self.acc += turned - steps * step;
+        steps as i8
+    }
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -649,6 +683,9 @@ pub enum Message {
     /// Ctrl and the wheel: with the pointer's place in the pane and the live
     /// scroll offset, if there are items.
     ZoomWheel(iced::mouse::ScrollDelta, Option<(Point, f32)>),
+    /// Two fingers on the touchpad: the part of the gesture, the change of
+    /// scale, and the same place.
+    ZoomPinch(PinchPhase, f32, Point, f32),
     Thumbnail(thumbs::Ready),
     SearchOpen,
     SearchToggle,
@@ -1041,6 +1078,7 @@ pub struct App {
     pending_rename: Option<(u64, PathBuf)>,
     prefs: ViewPrefs,
     wheel_zoom_acc: f32,
+    pinch: Pinch,
     /// The layout a zoom grows from, and when it started.
     zoom_from: Option<(Layout, Instant)>,
     /// What the zoom keeps in place, and the offset that does it.
@@ -1810,14 +1848,11 @@ impl App {
             }
             Message::ZoomWheel(delta, at) => {
                 let step = wheel_step(&mut self.wheel_zoom_acc, delta);
-                if step != 0 {
-                    if let Some((_, scroll_y)) = at {
-                        self.tab_mut().scroll_y = scroll_y;
-                    }
-                    let view = self.tab().view;
-                    let next = self.prefs.zoom(view).saturating_add_signed(step);
-                    return self.apply_zoom(view, next, at.map(|(at, _)| at));
-                }
+                return self.zoom_at(step, at);
+            }
+            Message::ZoomPinch(phase, delta, at, scroll_y) => {
+                let step = self.pinch.step(phase, delta);
+                return self.zoom_at(step, Some((at, scroll_y)));
             }
             Message::Thumbnail(ready) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == ready.tab) {
@@ -3910,6 +3945,20 @@ impl App {
         Task::none()
     }
 
+    /// One step in or out (or none) at the pointer's place in the pane and
+    /// the live scroll offset.
+    fn zoom_at(&mut self, step: i8, at: Option<(Point, f32)>) -> Task<Message> {
+        if step == 0 {
+            return Task::none();
+        }
+        if let Some((_, scroll_y)) = at {
+            self.tab_mut().scroll_y = scroll_y;
+        }
+        let view = self.tab().view;
+        let next = self.prefs.zoom(view).saturating_add_signed(step);
+        self.apply_zoom(view, next, at.map(|(at, _)| at))
+    }
+
     /// Zooms `view` to `step`; `pointer`: where in the pane the wheel turned.
     fn apply_zoom(&mut self, view: View, step: u8, pointer: Option<Point>) -> Task<Message> {
         let prev = self.prefs.zoom(view);
@@ -4810,6 +4859,7 @@ impl Application for App {
             pending_rename: None,
             prefs,
             wheel_zoom_acc: 0.0,
+            pinch: Pinch::default(),
             zoom_from: None,
             zoom_hold: None,
             zoom_pin: Default::default(),
@@ -5585,6 +5635,51 @@ mod args_tests {
         // Turned back, it starts over.
         assert_eq!((turn(px(34.0)), turn(px(-20.0)), turn(px(-20.0))), (0, 0, -1));
         assert_eq!((turn(lines(0.0)), turn(px(f32::NAN))), (0, 0));
+    }
+
+    #[test]
+    fn a_pinch_zooms_as_far_as_the_fingers_go() {
+        use PinchPhase::{Cancelled, Ended, Moved, Started};
+        // From one spread to another in 60 moves, as the compositor tells it:
+        // the difference from the last one.
+        fn moves(pinch: &mut Pinch, from: f32, to: f32) -> i32 {
+            let at = |k: i32| from + (to - from) * k as f32 / 60.0;
+            (1..=60).map(|k| i32::from(pinch.step(Moved, at(k) - at(k - 1)))).sum()
+        }
+        fn gesture(pinch: &mut Pinch, to: f32, end: PinchPhase) -> i32 {
+            assert_eq!(pinch.step(Started, 0.0), 0);
+            let steps = moves(pinch, 1.0, to);
+            assert_eq!(pinch.step(end, 0.0), 0);
+            steps
+        }
+        // ln 2.2 / ln 1.2 = 4.3, spreading and closing alike, one gesture
+        // right after another.
+        let mut pinch = Pinch::default();
+        for (to, steps) in [(2.2, 4), (1.0 / 2.2, -4), (1.0 / 2.2, -4), (2.2, 4), (1.15, 0), (1.15, 0), (1.0 / 1.15, 0)] {
+            assert_eq!(gesture(&mut pinch, to, Ended), steps, "to {to}");
+        }
+        // One the compositor took away leaves nothing to the next.
+        assert_eq!(gesture(&mut pinch, 2.2, Cancelled), 4);
+        assert_eq!(gesture(&mut pinch, 1.0 / 2.2, Ended), -4);
+        // There and back without lifting the fingers.
+        pinch.step(Started, 0.0);
+        assert_eq!((moves(&mut pinch, 1.0, 2.2), moves(&mut pinch, 2.2, 1.0)), (4, -4));
+        // Turned back, what was left the other way is gone.
+        pinch.step(Started, 0.0);
+        assert_eq!([0.19, -0.19, -0.05].map(|d| pinch.step(Moved, d)), [0, 0, -1]);
+        // One big move goes as far as many small ones.
+        pinch.step(Started, 0.0);
+        assert_eq!([1.2, -1.2].map(|d| pinch.step(Moved, d)), [4, -4]);
+        // A scale that cannot be: the rest of the gesture does nothing, the
+        // next one does.
+        for wrong in [-1.0, -1.5, f32::NAN, f32::INFINITY] {
+            pinch.step(Started, 0.0);
+            assert_eq!([wrong, 1.0, 1.0, -0.5].map(|d| pinch.step(Moved, d)), [0; 4], "{wrong}");
+            pinch.step(Ended, 0.0);
+            assert_eq!(gesture(&mut pinch, 2.2, Ended), 4);
+        }
+        // One whose start was not seen (under a menu) does nothing.
+        assert_eq!(moves(&mut pinch, 1.0, 2.2), 0);
     }
 
     #[test]

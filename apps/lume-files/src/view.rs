@@ -1688,6 +1688,7 @@ pub fn items<'a>(
             || Message::None,
             || Message::None,
         )
+        .on_pinch((!locked).then_some(Message::ZoomPinch))
         .file_drop(Some(file_drop(tab, None)))
         .into();
     }
@@ -1730,7 +1731,8 @@ pub fn items<'a>(
         || Message::EmptyClick,
     )
     // Before the scrollable has the wheel.
-    .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))));
+    .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
+    .on_pinch((!locked).then_some(Message::ZoomPinch));
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
