@@ -916,4 +916,50 @@ mod tests {
         // Never wider than 9 px.
         assert!((0..total).all(|ms| shake_at(ms).unwrap().abs() <= 9.0));
     }
+
+    /// Hears the log of the whole test process: only what is looked for in it
+    /// is this test's.
+    struct Heard;
+    static HEARD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+    impl log::Log for Heard {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            HEARD.lock().unwrap().push(r.args().to_string());
+        }
+        fn flush(&self) {}
+    }
+
+    /// Asks with an answer that may be seen, types `answer` and draws it.
+    fn draw_answer(answer: &str) {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::core::{Font, Size, mouse};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let mut dialog = Dialog::new(1, Arc::new(crate::manager::tests::shown(1)), 0);
+        dialog.ask("Verification code:", true);
+        assert!(dialog.edit(&Key::Text(Secret::new(answer.into()))));
+        let look = Palette::new(true, Color::WHITE, 1.0);
+        let new = <cosmic::Renderer as Headless>::new(Font::DEFAULT, 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let size = Size::new(SURFACE.0 as f32, SURFACE.1 as f32);
+        let mut ui = UserInterface::build(dialog.view(&look, 0.0), size, Cache::default(), &mut renderer);
+        let style = Style { icon_color: Color::WHITE, text_color: Color::WHITE, scale_factor: 1.0 };
+        ui.draw(&mut renderer, &cosmic::theme::system_dark(), &style, mouse::Cursor::Unavailable);
+    }
+
+    #[test]
+    fn an_answer_that_is_seen_is_not_in_the_log_at_trace() {
+        let heard = |mark: &str| HEARD.lock().unwrap().iter().any(|said| said.contains(mark));
+        log::set_boxed_logger(Box::new(Heard)).unwrap();
+        log::set_max_level(log::LevelFilter::Trace);
+        // Without the limit it is there: this test would see it.
+        draw_answer("zebra41");
+        assert!(heard("zebra41"));
+        crate::limit_log();
+        draw_answer("girafa72");
+        assert!(!heard("girafa72"));
+    }
 }
