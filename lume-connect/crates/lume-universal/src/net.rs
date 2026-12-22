@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
@@ -42,10 +42,13 @@ const VISIT_PING: Duration = Duration::from_millis(250);
 const VISIT_SILENCE: Duration = Duration::from_millis(1200);
 const IDLE_PING: Duration = Duration::from_secs(25);
 const IDLE_SILENCE: Duration = Duration::from_secs(40);
+/// While the device is on its cable.
+const REST_PING: Duration = Duration::from_secs(600);
+const REST_SILENCE: Duration = Duration::from_secs(630);
 /// Expedited forwarding: Wi-Fi (WMM) sends it ahead of bulk traffic.
 static TOS: libc::c_int = 0xb8;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// The pairing token; without one nothing listens.
     pub token: Option<String>,
@@ -57,6 +60,20 @@ pub struct Options {
     pub announce: Option<IpAddr>,
     /// `lumed`'s local socket, to tell the devices where to dial.
     pub lumed: PathBuf,
+    /// Told by `lumed` each time a paired device comes online.
+    pub online: Arc<Notify>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("paired", &self.token.is_some())
+            .field("port", &self.port)
+            .field("bind", &self.bind)
+            .field("announce", &self.announce)
+            .field("lumed", &self.lumed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Options {
@@ -71,6 +88,7 @@ impl Options {
                 .map(PathBuf::from)
                 .or_else(|| var("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("lume-connect.sock")))
                 .unwrap_or_default(),
+            online: Arc::default(),
         }
     }
 }
@@ -304,16 +322,14 @@ async fn listen(l: TcpListener, shared: Arc<Shared>) {
 async fn connection(mut s: TcpStream, addr: SocketAddr, shared: &Shared) -> Result<(), String> {
     let keys_of = async {
         let _slot = shared.pending.try_acquire().map_err(|_| "too many at once".to_string())?;
-        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, &shared.token))
+        let wanted = |who: &channel::Hello| shared.peers.borrow().contains(&who.device_id);
+        tokio::time::timeout(HANDSHAKE_WAIT, channel::accept(&mut s, &shared.token, wanted))
             .await
             .map_err(|_| "handshake not done in time".to_string())?
             .map_err(|e| e.to_string())
     };
     let (hello, keys) = keys_of.await?;
     let peer = hello.device_id;
-    if !shared.peers.borrow().contains(&peer) {
-        return Err(format!("{peer:?} is not a Universal Control device"));
-    }
     let _ = s.set_nodelay(true);
     set_tos(&s);
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
@@ -382,13 +398,18 @@ async fn talk(
     let (r, mut w) = s.into_split();
     let mut reader = Reader::new(r, &keys.device);
     let mut sealer = Sealer::new(&keys.desktop);
-    let mut visiting = false;
+    let (mut visiting, mut resting) = (false, false);
+    let idle_ping = |resting| if resting { REST_PING } else { IDLE_PING };
     let mut heard = Instant::now();
     let mut next_ping = Instant::now() + IDLE_PING;
     let mut n = 0u32;
     let mut out = Vec::new();
     loop {
-        let silence = if visiting { VISIT_SILENCE } else { IDLE_SILENCE };
+        let silence = match (visiting, resting) {
+            (true, _) => VISIT_SILENCE,
+            (_, true) => REST_SILENCE,
+            _ => IDLE_SILENCE,
+        };
         tokio::select! {
             m = rx.recv() => {
                 let Some(mut m) = m else { return Ok(()) };
@@ -405,7 +426,15 @@ async fn talk(
                             }
                             ToDevice::Leave => {
                                 visiting = false;
-                                next_ping = Instant::now() + IDLE_PING;
+                                next_ping = Instant::now() + idle_ping(resting);
+                            }
+                            ToDevice::Rest(on) => {
+                                resting = on;
+                                // Back from a rest it says at once whether it is there.
+                                if !visiting {
+                                    heard = Instant::now();
+                                    next_ping = if on { heard + REST_PING } else { heard };
+                                }
                             }
                             _ => {}
                         }
@@ -431,7 +460,7 @@ async fn talk(
             }
             _ = tokio::time::sleep_until(next_ping) => {
                 n = n.wrapping_add(1);
-                next_ping = Instant::now() + if visiting { VISIT_PING } else { IDLE_PING };
+                next_ping = Instant::now() + if visiting { VISIT_PING } else { idle_ping(resting) };
                 out.clear();
                 sealer.seal(&mut out, &ToDevice::Ping(n).encode())?;
                 write_in_time(&mut w, &out).await?;
@@ -498,6 +527,7 @@ mod tests {
             bind: Some("127.0.0.1".parse().unwrap()),
             announce: None,
             lumed: "/nonexistent".into(),
+            online: Arc::default(),
         };
         tokio::spawn(serve(opts, prx, etx));
         Bench { port, peers, events }
@@ -558,8 +588,8 @@ mod tests {
         let mut s = b.connect().await;
         assert!(channel::dial(&mut s, "nope", &hello("phone")).await.is_err());
         let mut s = b.connect().await;
-        channel::dial(&mut s, "tok", &hello("tablet")).await.unwrap();
-        assert_eq!(s.read(&mut buf).await.unwrap_or(0), 0);
+        let refused = channel::dial(&mut s, "tok", &hello("tablet")).await.err().map(|e| e.kind());
+        assert_eq!(refused, Some(std::io::ErrorKind::UnexpectedEof), "no proof for who is not waited for");
         assert!(b.events.try_recv().is_err());
         // Turned off in Settings: the connection ends and nothing listens.
         let mut s = b.connect().await;

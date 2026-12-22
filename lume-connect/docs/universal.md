@@ -39,7 +39,9 @@ never happens under a visit that still works.
   on the private addresses of the interfaces with a default route (never
   `0.0.0.0`, a container's or a VPN's). Each such device alone is told where, on
   the Lume Connect bus (`universal_hosts`). A connection that has not proved the
-  pairing within 1 s is closed.
+  pairing within 1 s is closed. So is one of a paired device that is not waited
+  for, before the desktop proves anything back: the app takes that for a refusal
+  and waits five minutes, or until the desktop or the network says something new.
 - **Handshake.** Each side proves the pairing token with an HMAC over all that
   was said, two ephemeral P-256 points included; the token is never sent. The
   keys (HKDF, one per direction) take the ECDH secret and the token, so a token
@@ -50,6 +52,9 @@ never happens under a visit that still works.
 - **Gone.** During a visit the device answers four pings a second; after 1.2 s
   without a word the pointer comes back to the desktop, and after 1.5 s without
   one the device lets go of whatever was held.
+- **At rest.** A ping every 25 s, every 10 min while the device is on its cable.
+  The app dials only when it has Wi-Fi or a cabled network, or when the desktop
+  has just said where it is.
 
 What the device can do depends on what it is allowed, and Settings says which:
 
@@ -67,7 +72,9 @@ no window content and no event. Files are dragged over the cable only.
 by its pairing id. `peers.rs` matches them without guessing: on the cable the app
 answers `adb shell am broadcast` (`IdentityReceiver`, shell only); without it,
 each paired device online that has Shizuku is asked for `ro.serialno` through
-`lumed`. The answer is kept in `universal-peers.json`.
+`lumed`. The answer is kept in `universal-peers.json`. It is asked five times over
+five minutes, then not until the configuration or the cable changes or a device
+comes online.
 
 Test benches: `LUME_UNIVERSAL_NET_BIND`, `LUME_UNIVERSAL_NET_PORT`,
 `LUME_UNIVERSAL_NET_ANNOUNCE`.

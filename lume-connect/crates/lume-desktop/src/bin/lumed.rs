@@ -80,6 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| rt.join("lume-devices.json")),
         headset_mac: args.headset_mac.filter(|s| !s.trim().is_empty()),
         enable_clipboard_watcher: true,
+        came_online: std::sync::Arc::default(),
     };
 
     // Universal Control runs inside lumed. Until a device is linked
@@ -90,6 +91,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The same pairing opens its sealed channel (devices without the cable).
     universal.net.token = Some(cfg.token.clone());
     universal.net.lumed = cfg.socket_path.clone();
+    universal.net.online = cfg.came_online.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {
         tokio::spawn(async move {
             if let Err(e) = lume_universal::run(universal).await {

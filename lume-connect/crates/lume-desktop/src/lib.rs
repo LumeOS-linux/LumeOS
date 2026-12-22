@@ -34,6 +34,8 @@ pub struct DaemonConfig {
     pub state_file: PathBuf,
     pub headset_mac: Option<String>,
     pub enable_clipboard_watcher: bool,
+    /// Told each time a paired device comes online (Universal Control waits for it).
+    pub came_online: Arc<tokio::sync::Notify>,
 }
 
 struct DirectPeer {
@@ -204,6 +206,7 @@ impl DaemonState {
 
     /// Hands `device`, which just came online, the last announcements meant for it.
     async fn tell_hosts(&self, device: &str) {
+        self.cfg.came_online.notify_one();
         let kept: Vec<Message> = self.hosts.read().await.values().cloned().collect();
         for msg in kept {
             let Message::Bus { from, to, topic, payload } = msg else {
@@ -1001,6 +1004,7 @@ mod tests {
             state_file,
             headset_mac: None,
             enable_clipboard_watcher: false,
+            came_online: Arc::default(),
         };
         let daemon_task = tokio::spawn(async move {
             let _ = run_daemon(cfg).await;
@@ -1101,6 +1105,7 @@ mod tests {
             state_file: tmp_dir.join("lume-devices.json"),
             headset_mac: None,
             enable_clipboard_watcher: false,
+            came_online: Arc::default(),
         };
         let daemon_task = tokio::spawn(async move {
             let _ = run_daemon(cfg).await;

@@ -281,6 +281,8 @@ struct NetDev {
     tx: mpsc::Sender<ToDevice>,
     /// What it last said of itself.
     status: Option<Status>,
+    /// Told that its cable is what is used ([`ToDevice::Rest`]).
+    resting: bool,
 }
 
 /// One HID device on the phone, whichever way its reports go.
@@ -400,6 +402,7 @@ struct Daemon {
     /// When to ask the paired devices again who they are, and after how long
     /// the next time.
     ask_peers: Option<Instant>,
+    ask_left: u8,
     ask_wait: Duration,
     /// Started at the first carried drag.
     bridge: Option<Bridge>,
@@ -429,9 +432,11 @@ struct Daemon {
     ask_adb: bool,
 }
 
-/// Asking the paired devices who they are: first wait, and the longest.
+/// Asking the paired devices who they are: first wait (each next one twice as long), and how
+/// many times. Then not until something changes: the configuration, the cable, or a device
+/// coming online.
 const ASK_PEERS: Duration = Duration::from_secs(20);
-const ASK_PEERS_MAX: Duration = Duration::from_secs(900);
+const ASK_TIMES: u8 = 5;
 
 /// How often a pause is checked against a `lume-sidecar` that may be gone.
 const PAUSE_CHECK: Duration = Duration::from_secs(5);
@@ -449,6 +454,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
     let (apk_tx, mut apk_rx) = mpsc::channel(64);
     let poke = bind_poke();
+    let online = opts.net.online.clone();
     let (net_tx, mut net_rx) = mpsc::channel(64);
     let mut d = Daemon::new(opts, tx, apk_tx);
     let net = net::serve(d.opts.net.clone(), d.peers.subscribe(), net_tx);
@@ -492,6 +498,7 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
             Some((serial, token, ev)) = apk_rx.recv() => d.apk_event(&serial, &token, ev).await,
             _ = sleep => d.tick().await,
             _ = hup.recv() => d.reload().await,
+            () = online.notified() => d.look_for_peers(),
         }
         if std::mem::take(&mut d.comp_lost) {
             d.comp_closed().await;
@@ -541,6 +548,7 @@ impl Daemon {
             layout: Layout::default(),
             known: peers::load(&known_path),
             ask_peers: None,
+            ask_left: 0,
             ask_wait: ASK_PEERS,
             bridge: None,
             apk_tx,
@@ -916,6 +924,18 @@ impl Daemon {
         if !self.devs.is_empty() {
             self.ensure_comp().await;
         }
+        self.rest_channels();
+    }
+
+    /// The sealed channel of a device that goes by its cable needs next to no
+    /// signs of life.
+    fn rest_channels(&mut self) {
+        for (peer, n) in &mut self.nets {
+            let rest = self.devs.values().any(|d| d.via == Via::Usb && d.cfg.peer() == Some(peer));
+            if rest != n.resting && n.tx.try_send(ToDevice::Rest(rest)).is_ok() {
+                n.resting = rest;
+            }
+        }
     }
 
     /// Screen size (rotation applied) and, the first time, pointer speed.
@@ -989,9 +1009,10 @@ impl Daemon {
     }
 
     /// Whether some device in use has no pairing id: then who it is is asked,
-    /// now and, while nobody answers, ever less often.
+    /// now and, while nobody answers, [`ASK_TIMES`] in all.
     fn look_for_peers(&mut self) {
         self.ask_wait = ASK_PEERS;
+        self.ask_left = ASK_TIMES;
         self.ask_peers = (self.opts.net.token.is_some() && !self.nameless().is_empty()).then(Instant::now);
     }
 
@@ -1012,8 +1033,9 @@ impl Daemon {
         if nameless.is_empty() {
             return;
         }
-        self.ask_peers = Some(Instant::now() + self.ask_wait);
-        self.ask_wait = (self.ask_wait * 2).min(ASK_PEERS_MAX);
+        self.ask_left = self.ask_left.saturating_sub(1);
+        self.ask_peers = (self.ask_left > 0).then(|| Instant::now() + self.ask_wait);
+        self.ask_wait *= 2;
         let cfg = self.load_config().unwrap_or_default();
         let taken: BTreeSet<String> = cfg.devices.iter().filter_map(|d| d.peer().map(str::to_string)).collect();
         let (cable, away): (Vec<String>, Vec<String>) =
@@ -1080,7 +1102,7 @@ impl Daemon {
         match ev {
             net::Event::Up { peer, id, tx } => {
                 // A newer connection of the same device replaces the older.
-                self.nets.insert(peer, NetDev { id, tx, status: None });
+                self.nets.insert(peer, NetDev { id, tx, status: None, resting: false });
             }
             net::Event::Status { peer, id, status } => {
                 let Some(n) = self.nets.get_mut(&peer).filter(|n| n.id == id) else {
@@ -1166,7 +1188,9 @@ impl Daemon {
         if d.ctl.as_ref().is_some_and(Controller::visiting)
             && let Some(tx) = &d.net
         {
-            let _ = tx.try_send(ToDevice::Leave);
+            for m in d.typist.as_mut().map(Typist::release).into_iter().flatten().chain([ToDevice::Leave]) {
+                let _ = tx.try_send(m);
+            }
         }
         for (link, _) in &d.links {
             self.send_comp(ToComp::Disarm { link: *link }).await;
@@ -1800,6 +1824,7 @@ impl Daemon {
             Err(e) => {
                 warn!(%serial, error = %e, "cannot start the mouse");
                 d.failed = true;
+                self.state_dirty = true;
             }
         }
     }
@@ -1818,6 +1843,7 @@ impl Daemon {
         if proc.exited() {
             warn!(%serial, "hid exited: /system/bin/hid missing or /dev/uhid refused; device not linked");
             d.failed = true;
+            self.state_dirty = true;
             return;
         }
         d.mouse = Some(proc);
@@ -2467,7 +2493,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
@@ -2570,28 +2596,33 @@ mod tests {
                 other => panic!("expected the stretch re-armed, got {other:?}"),
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        daemon.abort();
-
-        let mut mouse = String::new();
-        let mut keyboard = String::new();
-        for e in std::fs::read_dir(&dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.file_name().unwrap().to_string_lossy().starts_with("hid-") {
-                let text = std::fs::read_to_string(&p).unwrap();
-                if text.contains("\"pid\":19533") {
-                    mouse = text;
-                } else if text.contains("\"pid\":19531") {
-                    keyboard = text;
+        // Of this device only: the environment is of the whole process, so what
+        // the other tests link writes here too. Once it is all there.
+        let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
+        let (mut mouse, mut keyboard) = (String::new(), String::new());
+        for _ in 0..100 {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.file_name().unwrap().to_string_lossy().starts_with("hid-R52T-") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.contains("\"pid\":19533") {
+                        mouse = text;
+                    } else if text.contains("\"pid\":19531") {
+                        keyboard = text;
+                    }
                 }
             }
+            if keyboard.lines().count() >= 4 && mouse.lines().count() > 5 && mouse.ends_with(&format!("{park}\n")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        daemon.abort();
         let lines: Vec<&str> = mouse.lines().collect();
         assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
         assert!(lines[1].contains("\"command\":\"delay\""));
         // Parked in the top-left corner, parked again on entering, then
         // placed 800 px down the left edge.
-        let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
         assert_eq!(lines[2], park);
         assert_eq!(lines[3], park);
         assert_eq!(lines[4], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
@@ -2662,8 +2693,15 @@ mod tests {
                 other => panic!("expected the Tab disarmed, got {other:?}"),
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let st = state();
+        // DEAD is found out on its own time: nothing else comes to write it.
+        let mut st = state();
+        for _ in 0..100 {
+            if st["devices"][0]["state"] == "paused_sidecar" && st["devices"][1]["state"] == "error" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            st = state();
+        }
         assert_eq!(st["devices"][0]["serial"], "R52T");
         assert_eq!(st["devices"][0]["state"], "paused_sidecar", "{st}");
         assert_eq!(st["devices"][0]["detail"], "extend over wifi");
@@ -2684,7 +2722,12 @@ mod tests {
         })
         .await;
         assert!(back.is_ok(), "the Tab armed again once its session ended");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            if state()["devices"][0]["state"] == "active" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(state()["devices"][0]["state"], "active", "{}", state());
         daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2768,6 +2811,18 @@ mod tests {
         settle(d).await;
     }
 
+    /// The size as the device said it; the keyboard layout comes from a thread
+    /// of its own, before it or after.
+    async fn size_asked(rx: &mut mpsc::Receiver<Internal>) -> (String, Option<(u32, u32)>, Option<i32>) {
+        loop {
+            match rx.recv().await {
+                Some(Internal::Size { serial, size, speed }) => return (serial, size, speed),
+                Some(Internal::Layout(_)) => {}
+                _ => panic!("no size"),
+            }
+        }
+    }
+
     /// What the main loop does after each event.
     async fn settle(d: &mut Daemon) {
         while std::mem::take(&mut d.reroute) {
@@ -2794,7 +2849,7 @@ mod tests {
         let mut phone = phone_up(&mut d, 1, Inject::None).await;
         assert_eq!(state_of(&mut d), ("idle".into(), "wifi".into(), "not allowed in the app".into()));
         phone_says(&mut d, 1, Inject::Touch).await;
-        let Some(Internal::Size { serial, size, speed }) = rx.recv().await else { panic!("size asked of the channel") };
+        let (serial, size, speed) = size_asked(&mut rx).await;
         d.size_known(&serial, size, speed).await;
         assert_eq!(state_of(&mut d), ("active".into(), "wifi".into(), "touch only".into()));
 
@@ -2812,8 +2867,10 @@ mod tests {
         assert_eq!(phone.recv().await, Some(ToDevice::Leave));
         settle(&mut d).await;
         assert_eq!(d.devs["RXCT"].via, Via::Usb);
+        assert_eq!(phone.recv().await, Some(ToDevice::Rest(true)));
         // Unplugged: the sealed channel again, still up.
         d.devices_changed(Vec::new()).await;
+        assert_eq!(phone.recv().await, Some(ToDevice::Rest(false)));
         assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 1, .. }));
         d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
         settle(&mut d).await;
@@ -2826,7 +2883,7 @@ mod tests {
     async fn a_stuck_channel_ends_the_visit_and_an_old_one_says_nothing() {
         let (mut d, _path, mut rx) = unit_daemon("stuck", PHONE);
         let _phone = phone_up(&mut d, 1, Inject::Touch).await;
-        let Some(Internal::Size { serial, size, speed }) = rx.recv().await else { panic!() };
+        let (serial, size, speed) = size_asked(&mut rx).await;
         d.size_known(&serial, size, speed).await;
         d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
         for i in 0..100 {
@@ -2846,7 +2903,7 @@ mod tests {
     async fn a_visit_ends_on_the_phone_too_when_the_compositor_goes() {
         let (mut d, _path, mut rx) = unit_daemon("compgone", PHONE);
         let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
-        let Some(Internal::Size { serial, size, speed }) = rx.recv().await else { panic!() };
+        let (serial, size, speed) = size_asked(&mut rx).await;
         d.size_known(&serial, size, speed).await;
         let (ours, _theirs) = UnixStream::pair().unwrap();
         d.comp = Some((1, ours.into_split().1));
@@ -2861,12 +2918,67 @@ mod tests {
         assert!(matches!(heard[heard.len() - 2], ToDevice::Pointer { buttons: 0, .. }), "{heard:?}");
     }
 
+    /// The same with a key held: no more of it, and it comes up.
+    #[tokio::test]
+    async fn a_held_key_stops_when_the_compositor_goes() {
+        let (mut d, _path, mut rx) = unit_daemon("compkey", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        d.comp = Some((1, ours.into_split().1));
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Key { code: 14, pressed: true }).await;
+        d.comp_closed().await;
+        let mut heard = Vec::new();
+        while let Ok(m) = phone.try_recv() {
+            heard.push(m);
+        }
+        let up = ToDevice::Key { code: 14, mods: 0, pressed: false };
+        assert!(heard.ends_with(&[up, ToDevice::Leave]), "{heard:?}");
+        d.comp_retry = None;
+        assert_eq!(d.next_deadline(), None, "nothing left to repeat");
+    }
+
+    /// Nobody to say who a device is: asked a few times, then not until
+    /// something changes.
+    #[tokio::test]
+    async fn who_a_device_is_is_not_asked_forever() {
+        let cfg = r#"{"devices":[{"serial":"RXCT","output":"DP-1","edge":"right"}]}"#;
+        let (mut d, _path, _rx) = unit_daemon("asking", cfg);
+        d.opts.net.token = Some("t".into());
+        d.look_for_peers();
+        let mut n = 0;
+        while d.ask_peers.is_some() {
+            d.ask_paired();
+            n += 1;
+            assert!(n <= ASK_TIMES);
+        }
+        assert_eq!(n, ASK_TIMES);
+        d.look_for_peers();
+        assert!(d.ask_peers.is_some());
+    }
+
+    /// Settings hears of it by itself, not with whatever happens next.
+    #[tokio::test]
+    async fn a_refused_mouse_is_told() {
+        let (mut d, _path, mut rx) = unit_daemon("refused", PHONE);
+        let _phone = phone_up(&mut d, 1, Inject::Hid).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.net_event(net::Event::HidGone { peer: "s22".into(), id: 1, which: Which::Mouse }).await;
+        d.state_dirty = false;
+        d.mouse_settled("RXCT").await;
+        assert!(d.state_dirty);
+        assert_eq!(state_of(&mut d).0, "error");
+    }
+
     /// With Shizuku there, the phone gets the same mouse as over the cable.
     #[tokio::test]
     async fn a_real_mouse_goes_through_the_sealed_channel_as_on_the_cable() {
         let (mut d, _path, mut rx) = unit_daemon("nethid", PHONE);
         let mut phone = phone_up(&mut d, 1, Inject::Hid).await;
-        let Some(Internal::Size { serial, size, speed }) = rx.recv().await else { panic!() };
+        let (serial, size, speed) = size_asked(&mut rx).await;
         d.size_known(&serial, size, speed).await;
         let Some(ToDevice::HidOpen { which: Which::Mouse, lines }) = phone.recv().await else { panic!("a mouse") };
         assert!(lines.contains("\"command\":\"register\""));

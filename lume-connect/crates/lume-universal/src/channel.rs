@@ -101,8 +101,13 @@ async fn read_part<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> io::Result<Ve
     Ok(buf)
 }
 
-/// The desktop's side, up to the keys. The caller bounds its time.
-pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str) -> io::Result<(Hello, Keys)> {
+/// The desktop's side, up to the keys. The caller bounds its time. A device that proved the
+/// pairing but is not `wanted` gets no answer: it takes that for a refusal, and waits long.
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    token: &str,
+    wanted: impl FnOnce(&Hello) -> bool,
+) -> io::Result<(Hello, Keys)> {
     // An empty token would be a key everybody knows.
     if token.is_empty() {
         return Err(bad("not paired"));
@@ -127,6 +132,9 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, token: &str) -
         return Err(bad("the device did not prove the pairing"));
     }
     let who: Hello = serde_json::from_slice(&body[32 + POINT_LEN..]).map_err(|_| bad("hello not understood"))?;
+    if !wanted(&who) {
+        return Err(bad("not a Universal Control device"));
+    }
     let shared = mine.agree(&body[32..32 + POINT_LEN]).ok_or_else(|| bad("no shared secret"))?;
     write_part(s, &proof("desktop", token, &t)).await?;
     Ok((who, derive(token, &t, &shared)))
@@ -262,6 +270,9 @@ pub enum ToDevice {
     HidLine { which: Which, line: String },
     HidClose { which: Which },
     Ping(u32),
+    /// The device is on its cable, which is what takes the pointer: the channel stays up with
+    /// next to no signs of life until it says `false`.
+    Rest(bool),
 }
 
 /// How the device can take the pointer now.
@@ -327,6 +338,7 @@ impl ToDevice {
                 o.push(0x09);
                 o.extend_from_slice(&n.to_le_bytes());
             }
+            Self::Rest(on) => o.extend_from_slice(&[0x0a, *on as u8]),
         }
         o
     }
@@ -354,6 +366,7 @@ impl ToDevice {
             (0x07, 1..) => Self::HidLine { which: Which::from_u8(p[0])?, line: text(&p[1..])? },
             (0x08, 1) => Self::HidClose { which: Which::from_u8(p[0])? },
             (0x09, 4) => Self::Ping(u32::from_le_bytes(p.try_into().ok()?)),
+            (0x0a, 1) => Self::Rest(p[0] != 0),
             _ => return None,
         })
     }
@@ -419,7 +432,7 @@ mod tests {
     async fn both_sides_end_with_the_same_keys_and_the_token_is_never_sent() {
         let (mut a, mut b) = tokio::io::duplex(4096);
         let w = who();
-        let (desk, dev) = tokio::join!(accept(&mut a, TOKEN), dial(&mut b, TOKEN, &w));
+        let (desk, dev) = tokio::join!(accept(&mut a, TOKEN, |_| true), dial(&mut b, TOKEN, &w));
         let ((said, desk), dev) = (desk.unwrap(), dev.unwrap());
         assert_eq!(said, w);
         assert!(desk.device == dev.device && desk.desktop == dev.desktop && desk.device != desk.desktop);
@@ -431,7 +444,7 @@ mod tests {
         let w = who();
         let (desk, dev) = tokio::join!(
             async {
-                let r = accept(&mut a, TOKEN).await;
+                let r = accept(&mut a, TOKEN, |_| true).await;
                 drop(a);
                 r
             },
@@ -440,7 +453,7 @@ mod tests {
         assert!(desk.is_err() && dev.is_err());
         // No pairing: nobody gets in, not even with the same empty token.
         let (mut a, _b) = tokio::io::duplex(4096);
-        assert!(accept(&mut a, "").await.is_err());
+        assert!(accept(&mut a, "", |_| true).await.is_err());
         // A listener that does not know the token is refused by the device.
         let (mut a, mut b) = tokio::io::duplex(4096);
         let fake = async {
@@ -475,7 +488,7 @@ mod tests {
             hello.extend_from_slice(&mac);
             write_part(&mut b, &hello).await.unwrap();
         };
-        let (desk, _) = tokio::join!(accept(&mut a, TOKEN), middle);
+        let (desk, _) = tokio::join!(accept(&mut a, TOKEN, |_| true), middle);
         assert!(desk.is_err());
     }
 
@@ -545,6 +558,8 @@ mod tests {
             ToDevice::HidLine { which: Which::Keyboard, line: "x\n".into() },
             ToDevice::HidClose { which: Which::Keyboard },
             ToDevice::Ping(u32::MAX),
+            ToDevice::Rest(true),
+            ToDevice::Rest(false),
         ] {
             assert_eq!(ToDevice::decode(&m.encode()), Some(m));
         }
