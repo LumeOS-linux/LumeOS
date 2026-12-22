@@ -579,6 +579,10 @@ impl SceneClient {
     }
 
     async fn connection(&self) -> Result<zbus::Connection, String> {
+        // A test must never read the windows of whoever runs it.
+        if cfg!(test) {
+            return Err("no accessibility bus in tests".into());
+        }
         let mut st = self.inner.lock().await;
         if let Some(conn) = &st.conn {
             return Ok(conn.clone());
