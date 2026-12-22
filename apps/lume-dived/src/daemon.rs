@@ -2122,6 +2122,16 @@ async fn carry_out(
     mut before: bool,
 ) -> Result<(), String> {
     let told = |error: &str, what: &str, before: bool| not_done(error, Some(what)) + if before { DONE_BEFORE } else { "" };
+    // Read whole before anything runs: half of a plan is not what was asked.
+    let action = match plan.window.as_ref().map(|raw| serde_json::from_value::<lume_wm::WmAction>(raw.clone())) {
+        // One that cannot be read was skipped without a word, and the model's "closed!" stood.
+        Some(Err(_)) => return Err(told(BROKEN_PLAN, "mexer na janela", before)),
+        Some(Ok(action)) => Some(action),
+        None => None,
+    };
+    if let Some(err) = plan.ops.iter().find_map(|raw| parse_step(raw).err()) {
+        return Err(told(&err, "seguir com o passo", before));
+    }
     if let Some(open) = &plan.open {
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
         if let Some(err) = opened.error {
@@ -2135,11 +2145,7 @@ async fn carry_out(
         }
         before = true;
     }
-    if let Some(raw) = &plan.window {
-        // One that cannot be read was skipped without a word, and the model's "closed!" stood.
-        let Ok(action) = serde_json::from_value::<lume_wm::WmAction>(raw.clone()) else {
-            return Err(told(BROKEN_PLAN, "mexer na janela", before));
-        };
+    if let Some(action) = action {
         let what = window_words(&action);
         if let Some(err) = execute_window_action(shared, action).await.error {
             return Err(told(&err, what, before));
@@ -5003,6 +5009,32 @@ mod tests {
         assert_eq!((turn.ok, turn.summary.as_str()), (false, TOO_LONG));
         let said: String = turn.shown.iter().filter_map(|e| if let DaemonEvent::AssistantDelta { text } = e { Some(text.as_str()) } else { None }).collect();
         assert!(said.starts_with("Rolei. Olhando."), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_plan_with_something_unknown_does_nothing_and_says_so() {
+        // F89, side-by-side: "tile" was skipped and the empty answer became "Done."
+        let tile = json!({ "type": "tile" });
+        let focus = json!({ "type": "focus_window", "id": "1" });
+        let scroll = json!({ "type": "scroll", "dy": 100 });
+        for (i, (plan, words)) in [
+            (json!({ "window": tile }), "Não consegui mexer na janela: "),
+            (json!({ "say": "", "window": tile, "ops": [scroll] }), "Não consegui mexer na janela: "),
+            (json!({ "window": tile, "open": { "app": "firefox" } }), "Não consegui mexer na janela: "),
+            (json!({ "window": focus, "ops": [scroll, { "type": "search", "text": "x" }] }), NOT_UNDERSTOOD),
+        ].into_iter().enumerate() {
+            let turn = told(&format!("unknown{i}"), &plan.to_string(), None, |_| ()).await;
+            assert!(!turn.ok && turn.summary.contains(words), "{plan}: {}", turn.summary);
+            assert!(!turn.summary.contains("Done") && !turn.summary.contains("já foi feito"), "{plan}: {}", turn.summary);
+            assert_eq!(turn.inputs, 0, "{plan}");
+        }
+        // with no words of the model, "I did it" is only for what ran
+        let ran = told("silent-ran", &json!({ "ops": [scroll] }).to_string(), None, |_| ()).await;
+        assert!(ran.ok && ran.inputs > 0 && ran.summary.starts_with("Fiz os passos"), "{}", ran.summary);
+        for (i, plan) in ["{}", "", r#"{"say":""}"#, r#"{"ops":[],"window":null}"#].into_iter().enumerate() {
+            let turn = told(&format!("silent{i}"), plan, None, |_| ()).await;
+            assert!(!turn.ok && turn.inputs == 0 && turn.summary.starts_with("Não consegui"), "{plan}: {}", turn.summary);
+        }
     }
 
     #[tokio::test]
