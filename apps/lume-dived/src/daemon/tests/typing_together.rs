@@ -25,6 +25,8 @@ struct App {
     silent: Duration,
     /// Another window, which the Dive may use too, takes the keyboard.
     moves: Option<Moves>,
+    /// Each text finds the field empty, as in a chat that was just opened.
+    empties: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,7 +39,7 @@ enum Moves {
     BeforeTheEnter,
 }
 
-const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None };
+const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false };
 
 struct Typing {
     shared: Arc<Mutex<SharedState>>,
@@ -68,6 +70,9 @@ impl Typing {
             let since = began.get_or_insert_with(Instant::now).elapsed();
             if since < app.silent {
                 return None;
+            }
+            if app.empties && typed(&sent).len() > 1 {
+                return typed(&sent).pop();
             }
             let shown: String = all.chars().take(((since.as_millis() as f64 * app.pace) as usize).min(app.most)).collect();
             if shown == all {
@@ -143,6 +148,17 @@ async fn half_a_text_is_never_sent_nor_typed_again() {
         assert!(!reply.ok, "{name}");
         assert_eq!(typing.enters(), 0, "{name}: {:?}", reply.error);
         assert!(typed(&typing.seen).concat() == text, "{name}: not typed over what is there");
+    }
+}
+
+#[tokio::test]
+async fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to() {
+    // the first one is still coming in when nobody waits for it any more, and what is added is read at once
+    for (empties, enters) in [(false, 0), (true, 1)] {
+        let typing = Typing::into_an(App { pace: 0.05, empties, ..SLOW }, &format!("added-{empties}"));
+        let text = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
+        let reply = typing.does(vec![text(&"ação ".repeat(120), false), text("a", true)]).await;
+        assert_eq!((typed(&typing.seen).len(), typing.enters(), reply.ok), (2, enters, empties), "{empties}: {:?}", reply.error);
     }
 }
 
