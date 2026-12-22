@@ -2698,6 +2698,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
+    (crate::actions::WRITTEN_UNSEEN, "escrevi, mas não enviei"),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
@@ -2705,6 +2706,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
     ("refused: the Dive does not press this shortcut", "o Dive não usa esse atalho de teclado"),
     ("no key is called '", "essa tecla não existe"),
+    ("refused: a menu is open there and nobody can see", "há um menu aberto, e não dá para ver o que está marcado nele"),
     ("refused: this browser does not say where its buttons are", "este navegador não mostra os botões ao Dive"),
     ("this app does not say what has the keyboard", "esse app não diz qual campo está em uso, então o Dive não digita nele"),
     ("refused: this needs the user's click on the HUD", "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
@@ -2766,7 +2768,7 @@ const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
 
 /// What is the user's to press, by the words the refusal has between brackets.
 const ONLY_THE_USER: &str = "refused: this is for the user to press (";
-const LEFT_TO_THE_USER: [(&str, &str); 13] = [
+const LEFT_TO_THE_USER: [(&str, &str); 14] = [
     ("erases something)", "isso apaga alguma coisa"),
     ("sends something)", "isso envia alguma coisa"),
     ("buys something)", "isso faz uma compra"),
@@ -2775,7 +2777,8 @@ const LEFT_TO_THE_USER: [(&str, &str); 13] = [
     ("does something the Dive cannot tell)", "o Dive não sabe ao certo o que isso faz"),
     ("takes the money now)", "isso cobra na hora"),
     ("gives another program access to an account)", "isso dá a outro programa acesso a uma conta"),
-    ("clicks in a page whose buttons the Dive cannot see)", NOT_SEEN),
+    ("clicks and keys in a page whose buttons the Dive cannot see)", NOT_SEEN),
+    ("a key that presses what is marked, and nobody can see where it lands)", "não dá para ver onde essa tecla vai cair"),
     ("nobody can say what is there)", "não dá para saber o que esse clique aperta"),
     ("paying and moving money)", "pagar e transferir dinheiro fica só com você"),
     ("changing a password)", "trocar senha fica só com você"),
@@ -2858,10 +2861,13 @@ fn not_done(error: &str, what: Option<&str>) -> String {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
+    if error.starts_with(crate::actions::WRITTEN_UNSEEN) {
+        return format!("Escrevi, mas não enviei: confira e aperte Enter. {}", no_buttons(error));
+    }
     if error.ends_with(crate::actions::NO_BUTTONS) {
         let what = what.unwrap_or("o que você pediu");
-        let also = if why == NOT_SEEN { String::new() } else { format!(", e {NOT_SEEN}") };
-        return format!("O Dive não fez isto: {what}. Motivo: {why}{also}. {REOPEN} {BY_HAND}");
+        let because = if why == NOT_SEEN { String::new() } else { format!(" Motivo: {why}.") };
+        return format!("O Dive não fez isto: {what}.{because} {} {ASKS_FIRST}", no_buttons(error));
     }
     match (is_for_the_user(error), what) {
         (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
@@ -2871,9 +2877,16 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     }
 }
 
-/// What brings the buttons of a browser back that says nothing of its page. The only place that says so.
-const REOPEN: &str = "Para eu ver os botões, feche e abra o navegador.";
-const NOT_SEEN: &str = "não vejo os botões desta página e posso clicar no lugar errado, inclusive enviar ou comprar";
+/// Why the buttons of a page are not seen, and what brings them back where that is known. The only place that says so.
+fn no_buttons(error: &str) -> &'static str {
+    if error.ends_with(crate::actions::WAS_OPEN) {
+        "Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo."
+    } else {
+        "Não consigo ver os botões desta página."
+    }
+}
+const ASKS_FIRST: &str = "Se quiser que eu tente assim mesmo, pergunto antes de clicar.";
+const NOT_SEEN: &str = "o Dive não vê os botões desta página";
 
 const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
 
@@ -5102,6 +5115,8 @@ pub(crate) async fn dispatch(
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
             st.blind_menu = seen.menu.take();
+        } else if ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if crate::actions::is_escape(keys))) {
+            st.blind_menu = None;
         }
         before
     };
@@ -6798,6 +6813,11 @@ pub(crate) mod tests {
     }
 
     /// The app of the window `id` was asked, and has no tree: a short text may be sent there unread.
+    /// A program that says nothing of itself and is no browser: there an ordered Enter goes out.
+    fn game(id: &str) -> WmState {
+        alone(id, "jogo", PLACE)
+    }
+
     fn describes_nothing(id: &str) {
         let mut screen = crate::scene::Scene::empty(1, Some(&window(id, "firefox", PLACE, true)), "no tree");
         screen.no_tree = true;
@@ -6810,15 +6830,15 @@ pub(crate) mod tests {
         let steps = vec![json!({ "type": "type_text", "text": "oi" }), json!({ "type": "key", "key": "Return" })];
         let ask = |steps: Vec<Value>| ClientRequest::McpSteps { steps, reason: None, coord_space: None };
         for (name, next, both) in [("stays", "1", true), ("goes", "2", false)] {
-            let (sock, seen) = fake_comp_showing(&format!("enter-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let (sock, seen) = fake_comp_showing(&format!("enter-{name}"), "ok", vec![Some(game("1"))]);
             let shared = acting(&sock);
-            after_inputs(&sock, 1, alone(next, "firefox", PLACE));
+            after_inputs(&sock, 1, game(next));
             let reply = dispatch_request(ask(steps.clone()), &shared).await;
             assert_eq!((reply.ok, inputs(&seen)), (both, if both { 2 } else { 1 }), "{name}: {reply:?}");
         }
         crate::actions::tests::describe_screen(None);
         // a step that says where to type does not follow the click into another window, and says which came
-        let (sock, seen) = fake_comp_showing("type-opens", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let (sock, seen) = fake_comp_showing("type-opens", "ok", vec![Some(game("1"))]);
         let shared = acting(&sock);
         after_inputs(&sock, 1, alone("2", "thunderbird", PLACE));
         let there = json!({ "type": "type_text", "x": 100, "y": 100, "text": "oi" });
@@ -6831,9 +6851,9 @@ pub(crate) mod tests {
         assert!(payload["screen_after"].as_str().unwrap().contains("thunderbird"), "{payload}");
         // a click may open the window that the text is for
         describes_nothing("2");
-        let (sock, seen) = fake_comp_showing("enter-opens", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let (sock, seen) = fake_comp_showing("enter-opens", "ok", vec![Some(game("1"))]);
         let shared = acting(&sock);
-        after_inputs(&sock, 1, alone("2", "firefox", PLACE));
+        after_inputs(&sock, 1, game("2"));
         let click = json!({ "type": "click", "x": 100, "y": 100 });
         let request = ClientRequest::McpSteps { steps: [vec![click], steps].concat(), reason: None, coord_space: Some("global".into()) };
         let reply = dispatch_request(request, &shared).await;
@@ -6864,7 +6884,7 @@ pub(crate) mod tests {
             ("combo", json!({ "type": "key_combo", "keys": ["ctrl", "l"] })),
         ];
         for (name, step) in kinds {
-            let (sock, seen) = fake_comp_showing(&format!("kind-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let (sock, seen) = fake_comp_showing(&format!("kind-{name}"), "ok", vec![Some(if name == "combo" { alone("1", "firefox", PLACE) } else { game("1") })]);
             let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
             let reply = dispatch_request(request, &acting(&sock)).await;
             let sent = sent(&seen);
@@ -8112,7 +8132,7 @@ pub(crate) mod tests {
         // the text clicks by itself: then it is for that window alone
         let one = || vec![json!({ "type": "type_text", "x": 100, "y": 100, "name": "o campo", "text": "oi", "submit": true })];
         let before = || {
-            let mut both = alone("1", "firefox", PLACE);
+            let mut both = alone("1", "jogo", PLACE);
             both.windows.push(window("2", "thunderbird", (800, 0, 400, 600), false));
             both.windows[1].pid = 7;
             both
@@ -8120,7 +8140,7 @@ pub(crate) mod tests {
         let in_front = |id: &str, pid: Option<u32>| {
             let mut now = before();
             if !now.windows.iter().any(|w| w.id == id) {
-                now.windows.push(window(id, "firefox", PLACE, false));
+                now.windows.push(window(id, "jogo", PLACE, false));
             }
             now.focused_window = Some(id.into());
             now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
@@ -8164,14 +8184,14 @@ pub(crate) mod tests {
         let mut other = start(Path::new("/usr/bin/cat"), &[]);
         let theirs = other.id();
         let before = || {
-            let mut both = alone("1", "firefox", PLACE);
+            let mut both = alone("1", "jogo", PLACE);
             both.windows.push(WmWindow { pid: theirs, ..window("2", "thunderbird", (800, 0, 400, 600), false) });
             both
         };
         let in_front = |id: &str, pid: Option<u32>| {
             let mut now = before();
             if id == "3" {
-                let own = window("3", "firefox", PLACE, false);
+                let own = window("3", "jogo", PLACE, false);
                 now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
             }
             now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
@@ -8254,9 +8274,9 @@ pub(crate) mod tests {
         // a dialog of a portal is of another program
         let mut portal = start(Path::new("/usr/bin/cat"), &[]);
         let dialog = |pid: Option<u32>| {
-            let mut now = alone("1", "firefox", PLACE);
+            let mut now = alone("1", "jogo", PLACE);
             now.windows[0].focused = false;
-            let own = window("3", "firefox", PLACE, true);
+            let own = window("3", "jogo", PLACE, true);
             now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
             now.focused_window = Some("3".into());
             now
@@ -8265,11 +8285,12 @@ pub(crate) mod tests {
             ("open", "o", Some(dialog(None)), vec!["1", "3", "3"]),
             ("save-quietly", "s", None, vec!["1", "1", "1"]),
             ("portal", "o", Some(dialog(Some(portal.id()))), vec!["1"]),
-            // it has a field for the text at once
-            ("address", "l", None, vec!["1", "1", "1"]),
+            // it has a field for the text at once; in a browser that hides its page the Enter is left to the user
+            ("address", "l", None, vec!["1", "1"]),
         ] {
             describes_nothing(to.last().unwrap());
-            let (sock, seen) = fake_comp_showing(&format!("dialog-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let first = if name == "address" { alone("1", "firefox", PLACE) } else { game("1") };
+            let (sock, seen) = fake_comp_showing(&format!("dialog-{name}"), "ok", vec![Some(first)]);
             let shared = acting(&sock);
             shared.lock().await.asked = "salva a página com o nome nome e aperta enter".into();
             let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", last] }), json!({ "type": "type_text", "text": "nome", "submit": true })];
@@ -8290,7 +8311,8 @@ pub(crate) mod tests {
             let (reply, waited) = tokio::join!(dispatch_request(request, &shared), opens);
             assert_eq!((reply.ok, targets(&seen)), (to.len() == 3, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
             // for one of another program the model looks again, and the request goes on
-            assert!(reply.ok || reply.error.as_deref() == Some(FRONT_CHANGED), "{name}: {reply:?}");
+            let left = if name == "address" { crate::actions::WRITTEN_UNSEEN } else { FRONT_CHANGED };
+            assert!(reply.ok || reply.error.as_ref().is_some_and(|error| error.starts_with(left)), "{name}: {reply:?}");
             // and nothing else is any slower
             assert!(name != "address" || waited < Duration::from_millis(700), "{name}: {waited:?}");
         }
@@ -8311,15 +8333,15 @@ pub(crate) mod tests {
     async fn a_second_text_stays_with_the_first_and_not_with_the_click_before_it() {
         // the click opened the window 3, the first text went there, and the one of the click is back in front
         let two = |front: &str| {
-            let mut two = alone("1", "firefox", PLACE);
-            two.windows.push(window("3", "firefox", PLACE, false));
+            let mut two = alone("1", "jogo", PLACE);
+            two.windows.push(window("3", "jogo", PLACE, false));
             two.windows.iter_mut().for_each(|w| w.focused = w.id == front);
             two.focused_window = Some(front.into());
             two
         };
         for (name, back, all) in [("stays", "3", vec!["1", "3", "3", "3"]), ("back", "1", vec!["1", "3"])] {
             describes_nothing("3");
-            let (sock, seen) = fake_comp_showing(&format!("second-text-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let (sock, seen) = fake_comp_showing(&format!("second-text-{name}"), "ok", vec![Some(alone("1", "jogo", PLACE))]);
             after_inputs(&sock, 1, two("3"));
             after_inputs(&sock, 2, two(back));
             let steps = vec![
@@ -8342,9 +8364,9 @@ pub(crate) mod tests {
         let key = |key: &str| json!({ "type": "key", "key": key });
         for (name, steps, before) in [("click", vec![click, key("Tab")], 1), ("text", vec![text, key("Tab"), key("Return")], 2)] {
             for (next, all) in [("1", true), ("2", false)] {
-                let (sock, seen) = fake_comp_showing(&format!("keys-{name}-{next}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+                let (sock, seen) = fake_comp_showing(&format!("keys-{name}-{next}"), "ok", vec![Some(game("1"))]);
                 let shared = acting(&sock);
-                after_inputs(&sock, before, alone(next, "firefox", PLACE));
+                after_inputs(&sock, before, game(next));
                 let request = ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: Some("global".into()) };
                 let reply = dispatch_request(request, &shared).await;
                 assert_eq!((reply.ok, inputs(&seen)), (all, if all { steps.len() } else { before }), "{name} {next}: {reply:?}");
@@ -12589,7 +12611,11 @@ sys.stdin.read()
         }
         assert_eq!(in_plain_words("lume-comp input batch rejected: refused: session locked"), "a tela está bloqueada");
         let unseen = format!("{ONLY_THE_USER}erases something), so the Dive refused and did not press it. {}", crate::actions::NO_BUTTONS);
-        assert_eq!(not_done(&unseen, Some("clicar num ponto da tela")), format!("O Dive não fez isto: clicar num ponto da tela. Motivo: isso apaga alguma coisa, e {NOT_SEEN}. {REOPEN} {BY_HAND}"));
+        assert_eq!(not_done(&unseen, Some("clicar num ponto da tela")), "O Dive não fez isto: clicar num ponto da tela. Motivo: isso apaga alguma coisa. Não consigo ver os botões desta página. Se quiser que eu tente assim mesmo, pergunto antes de clicar.");
+        let first = format!("{ONLY_THE_USER}clicks and keys in a page whose buttons the Dive cannot see), so the Dive refused. {}", crate::actions::WAS_OPEN);
+        assert_eq!(not_done(&first, Some("clicar num ponto da tela")), "O Dive não fez isto: clicar num ponto da tela. Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo. Se quiser que eu tente assim mesmo, pergunto antes de clicar.");
+        let written = format!("{}. {}", crate::actions::WRITTEN_UNSEEN, crate::actions::NO_BUTTONS);
+        assert_eq!(not_done(&written, Some("digitar o texto")), "Escrevi, mas não enviei: confira e aperte Enter. Não consigo ver os botões desta página.");
         // what `open.rs` says today, word for word
         let config = DiveConfig { app_aliases: vec![lume_dive_core::config::AppAlias { spoken: "faz".into(), command: "sh -c x".into() }], ..Default::default() };
         let args = vec!["-x".to_string()];
@@ -13246,7 +13272,7 @@ sys.stdin.read()
             for (i, step) in [r#"{"type":"key","key":"Return"}"#, r#"{"type":"type_text","text":"oi"}"#].iter().enumerate() {
                 let batch = format!(r#"{{"ops":[{step},{{"type":"click","element":77}}]}}"#);
                 let again = format!(r#"{{"ops":[{step}]}}"#);
-                let turn = run(&format!("half-{i}"), &[&batch, &again, GIVES_UP], vec![]).await;
+                let turn = run_with(&format!("half-{i}"), &[&batch, &again, GIVES_UP], vec![], in_a_game).await;
                 assert_eq!((turn.inputs, turn.asked.len()), (1, 3), "{step}");
             }
             crate::actions::tests::describe_screen(None);
@@ -13787,9 +13813,9 @@ sys.stdin.read()
             let there = r#"{"ops":[{"type":"click","x":300,"y":300,"name":"a folha"},{"type":"type_text","text":"Ana"}]}"#;
             let turn = run("canvas", &[there], vec![]).await;
             assert!(turn.ok && turn.inputs == 2 && turn.answer.contains("digitei o texto") && turn.answer.contains("Não deu para conferir na tela"), "{} {}", turn.inputs, turn.answer);
-            // with nothing clicked, a letter may be a shortcut of the page
+            // with nothing clicked, it goes by the yes to keys there
             let turn = run("canvas-loose", &[types, done], vec![]).await;
-            assert_eq!((turn.ok, turn.inputs), (false, 0), "{}", turn.answer);
+            assert_eq!(turn.inputs, 1, "{}", turn.answer);
             crate::actions::tests::describe_screen(None);
         }
 
