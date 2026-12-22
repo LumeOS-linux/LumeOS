@@ -538,6 +538,30 @@ fn wheel_step(acc: &mut f32, delta: iced::mouse::ScrollDelta) -> i8 {
     step
 }
 
+/// Past it without moving, the fingers' next pinch is another one.
+const PINCH_GAP: Duration = Duration::from_millis(300);
+
+/// The zoom step a pinch makes: one per 20 % the fingers spread or close,
+/// about what a step grows the icons, so these follow the fingers.
+fn pinch_step(acc: &mut f32, delta: f32) -> i8 {
+    if !delta.is_finite() || delta <= -1.0 {
+        return 0;
+    }
+    let turned = delta.ln_1p();
+    if *acc * turned < 0.0 {
+        *acc = 0.0;
+    }
+    *acc += turned;
+    let step = 1.2f32.ln();
+    if acc.abs() < step {
+        return 0;
+    }
+    let way = if *acc > 0.0 { 1 } else { -1 };
+    // The rest counts for the next one, but never as a step of its own.
+    *acc = (*acc - f32::from(way) * step).clamp(-0.99 * step, 0.99 * step);
+    way
+}
+
 /// Physical-pixel icon sizes for backend scans at the current window `scale`.
 fn icon_sizes(layout: &Layout, scale: f32) -> IconSizes {
     let scale = scale.max(1.0);
@@ -647,6 +671,8 @@ pub enum Message {
     /// Ctrl and the wheel: with the pointer's place in the pane and the live
     /// scroll offset, if there are items.
     ZoomWheel(iced::mouse::ScrollDelta, Option<(Point, f32)>),
+    /// Two fingers on the touchpad: the change of scale, and the same place.
+    ZoomPinch(f32, Point, f32),
     Thumbnail(thumbs::Ready),
     SearchOpen,
     SearchToggle,
@@ -1038,6 +1064,10 @@ pub struct App {
     pending_rename: Option<(u64, PathBuf)>,
     prefs: ViewPrefs,
     wheel_zoom_acc: f32,
+    /// A pinch's change of scale (its logarithm) not yet a step, and when the
+    /// fingers last moved.
+    pinch_acc: f32,
+    pinched: Option<Instant>,
     /// The layout a zoom grows from, and when it started.
     zoom_from: Option<(Layout, Instant)>,
     /// What the zoom keeps in place, and the offset that does it.
@@ -1801,14 +1831,16 @@ impl App {
             }
             Message::ZoomWheel(delta, at) => {
                 let step = wheel_step(&mut self.wheel_zoom_acc, delta);
-                if step != 0 {
-                    if let Some((_, scroll_y)) = at {
-                        self.tab_mut().scroll_y = scroll_y;
-                    }
-                    let view = self.tab().view;
-                    let next = self.prefs.zoom(view).saturating_add_signed(step);
-                    return self.apply_zoom(view, next, at.map(|(at, _)| at));
+                return self.zoom_at(step, at);
+            }
+            Message::ZoomPinch(delta, at, scroll_y) => {
+                // Pinches have no start here: a pause makes another one.
+                if self.pinched.is_none_or(|t| self.clock.saturating_duration_since(t) > PINCH_GAP) {
+                    self.pinch_acc = 0.0;
                 }
+                self.pinched = Some(self.clock);
+                let step = pinch_step(&mut self.pinch_acc, delta);
+                return self.zoom_at(step, Some((at, scroll_y)));
             }
             Message::Thumbnail(ready) => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == ready.tab) {
@@ -3904,6 +3936,20 @@ impl App {
         Task::none()
     }
 
+    /// One step in or out (or none) at the pointer's place in the pane and
+    /// the live scroll offset.
+    fn zoom_at(&mut self, step: i8, at: Option<(Point, f32)>) -> Task<Message> {
+        if step == 0 {
+            return Task::none();
+        }
+        if let Some((_, scroll_y)) = at {
+            self.tab_mut().scroll_y = scroll_y;
+        }
+        let view = self.tab().view;
+        let next = self.prefs.zoom(view).saturating_add_signed(step);
+        self.apply_zoom(view, next, at.map(|(at, _)| at))
+    }
+
     /// Zooms `view` to `step`; `pointer`: where in the pane the wheel turned.
     fn apply_zoom(&mut self, view: View, step: u8, pointer: Option<Point>) -> Task<Message> {
         let prev = self.prefs.zoom(view);
@@ -4805,6 +4851,8 @@ impl Application for App {
             pending_rename: None,
             prefs,
             wheel_zoom_acc: 0.0,
+            pinch_acc: 0.0,
+            pinched: None,
             zoom_from: None,
             zoom_hold: None,
             zoom_pin: Default::default(),
@@ -5581,6 +5629,20 @@ mod args_tests {
         // Turned back, it starts over.
         assert_eq!((turn(px(34.0)), turn(px(-20.0)), turn(px(-20.0))), (0, 0, -1));
         assert_eq!((turn(lines(0.0)), turn(px(f32::NAN))), (0, 0));
+    }
+
+    #[test]
+    fn a_pinch_zooms_as_far_as_the_fingers_go() {
+        // Twice as wide in 2 % moves: ln 2 / ln 1.2 = 3.8 steps.
+        let mut acc = 0.0;
+        let steps: i32 = (0..35).map(|_| i32::from(pinch_step(&mut acc, 0.02))).sum();
+        assert_eq!(steps, 3);
+        // Back: what was left the other way is gone.
+        let steps: i32 = (0..35).map(|_| i32::from(pinch_step(&mut acc, -0.0196))).sum();
+        assert_eq!(steps, -3);
+        let mut acc = 0.0;
+        assert_eq!((pinch_step(&mut acc, 5.0), pinch_step(&mut acc, 0.0), pinch_step(&mut acc, f32::NAN)), (1, 0, 0));
+        assert_eq!(pinch_step(&mut acc, -2.0), 0);
     }
 
     #[test]

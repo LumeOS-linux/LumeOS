@@ -74,7 +74,8 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     use std::hash::{Hash, Hasher};
     if tab.view == View::List {
         let pitch = list_row_h(tab, layout);
-        let tree = tab.use_tree();
+        // Only an open folder may have a row that is not an item.
+        let tree = tab.use_tree() && tab.has_expanded();
         if tab.groups.is_empty() && !tree {
             return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, LIST_PAD_BOTTOM));
         }
@@ -115,7 +116,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         return Rows::tops(tops.clone(), pads);
     }
     let label_w = layout.grid_cell_w() - 2.0 * GRID_CELL_PAD;
-    let lines: Vec<u8> = names().map(|n| name_lines(n, label_w)).collect();
+    let lines: Vec<u8> = tab.name_lines.borrow_mut().at(names(), label_w);
     // A header before each group's first row.
     let mut heads = tab.groups.iter().map(|h| h.at).peekable();
     let starts = tab.grid_row_starts(columns);
@@ -139,6 +140,64 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     let tops: std::rc::Rc<[f32]> = tops.into();
     *tab.grid_tops.borrow_mut() = Some((key, tops.clone()));
     Rows::tops(tops, pads)
+}
+
+/// How many lines the grid's names take, by the width they get. A zoom asks
+/// at a new width on every frame: a name takes no more lines in more room, so
+/// one that takes as many in the steps' widths around takes them in between,
+/// and is not set again.
+#[derive(Default)]
+pub struct NameLines {
+    /// The names (and the text scale) these are of.
+    key: u64,
+    /// Each name's width in one line, and the lines measured, by width.
+    names: Vec<(f32, Vec<(f32, u8)>)>,
+}
+
+impl NameLines {
+    fn at<'n>(&mut self, names: impl Iterator<Item = &'n str> + Clone, w: f32) -> Vec<u8> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cosmic::font::text_scale().to_bits().hash(&mut h);
+        names.clone().for_each(|n| n.hash(&mut h));
+        if self.key != h.finish() || self.names.is_empty() {
+            self.key = h.finish();
+            self.names = names.clone().map(|n| (advance_w(n), Vec::new())).collect();
+        }
+        names
+            .zip(&mut self.names)
+            .map(|(name, (advance, known))| if *advance <= w - 1.0 { 1 } else { lines_at(known, w, |w| name_lines(name, w)) })
+            .collect()
+    }
+}
+
+/// The lines at `w` of a name measured at the widths `known`; `measure`d
+/// there only if the zoom steps around `w` do not say.
+fn lines_at(known: &mut Vec<(f32, u8)>, w: f32, measure: impl Fn(f32) -> u8) -> u8 {
+    fn around(known: &[(f32, u8)], w: f32) -> (Option<(f32, u8)>, Option<(f32, u8)>) {
+        let under = known.iter().filter(|k| k.0 <= w).max_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        let over = known.iter().filter(|k| k.0 >= w).min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        (under, over)
+    }
+    let label = |px: u16| f32::from(px) + 48.0 - 2.0 * GRID_CELL_PAD;
+    if around(known, w).0.is_none()
+        && let Some(step) = crate::layout::GRID_ICONS.into_iter().map(label).rfind(|&s| s <= w)
+    {
+        known.push((step, measure(step)));
+    }
+    if around(known, w).1.is_none()
+        && let Some(step) = crate::layout::GRID_ICONS.into_iter().map(label).find(|&s| s >= w)
+    {
+        known.push((step, measure(step)));
+    }
+    if let (Some(under), Some(over)) = around(known, w)
+        && under.1 == over.1
+    {
+        return under.1;
+    }
+    let lines = measure(w);
+    known.push((w, lines));
+    lines
 }
 
 /// How many lines (1 to 3) a grid name takes in `w`.
@@ -1725,7 +1784,8 @@ pub fn items<'a>(
         || Message::EmptyClick,
     )
     // Before the scrollable has the wheel.
-    .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))));
+    .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
+    .on_pinch(Message::ZoomPinch);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
@@ -2152,6 +2212,40 @@ mod tests {
             Columns::default(),
         );
         tab
+    }
+
+    #[test]
+    fn names_are_measured_at_the_steps_around_and_where_they_differ() {
+        let mut known = Vec::new();
+        let measured = std::cell::Cell::new(0);
+        // Two lines up to 130 px, one from there on.
+        let measure = |w: f32| {
+            measured.set(measured.get() + 1);
+            if w < 130.0 { 2 } else { 1 }
+        };
+        let label = |px: f32| px + 48.0 - 2.0 * GRID_CELL_PAD;
+        for px in [48.0, 50.0, 52.0, 54.0, 56.0] {
+            assert_eq!(lines_at(&mut known, label(px), measure), 2);
+        }
+        assert_eq!(measured.get(), 2);
+        for px in 48..=256 {
+            let w = label(px as f32);
+            assert_eq!(lines_at(&mut known, w, measure), if w < 130.0 { 2 } else { 1 }, "{px}");
+        }
+    }
+
+    #[test]
+    fn a_zoom_measures_the_names_as_each_frame_would() {
+        let names = ["a", "A longer name of a file.txt", "Relatório de Preparação de Servidores e Configuração (1).pdf"];
+        let mut lines = NameLines::default();
+        for tenths in 480..=2560 {
+            let w = tenths as f32 / 10.0 + 48.0 - 2.0 * GRID_CELL_PAD;
+            if tenths % 37 != 0 {
+                continue;
+            }
+            let each: Vec<u8> = names.iter().map(|n| name_lines(n, w)).collect();
+            assert_eq!(lines.at(names.into_iter(), w), each, "at {w}");
+        }
     }
 
     #[test]

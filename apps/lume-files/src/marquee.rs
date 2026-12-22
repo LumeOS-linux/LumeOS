@@ -255,6 +255,7 @@ pub struct Marquee<'a, M> {
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
+    on_pinch: Option<Box<dyn Fn(f32, Point, f32) -> M + 'a>>,
 }
 
 /// Dragging items out of the pane (to other apps, tabs and windows).
@@ -290,6 +291,13 @@ impl<'a, M> Marquee<'a, M> {
     /// in the pane and the live scroll offset.
     pub fn on_zoom(mut self, on_zoom: Option<impl Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>) -> Self {
         self.on_zoom = on_zoom.map(|f| Box::new(f) as _);
+        self
+    }
+
+    /// Two fingers pinch on the touchpad: the change of scale, the pointer in
+    /// the pane and the live scroll offset.
+    pub fn on_pinch(mut self, on_pinch: impl Fn(f32, Point, f32) -> M + 'a) -> Self {
+        self.on_pinch = Some(Box::new(on_pinch));
         self
     }
 
@@ -347,6 +355,7 @@ pub fn marquee<'a, M: 'a>(
         drag: None,
         drop: None,
         on_zoom: None,
+        on_pinch: None,
     }
 }
 
@@ -676,6 +685,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             && let Some(at) = cursor.position_in(bounds)
         {
             shell.publish(on_zoom(*delta, at, state.scroll.live_y()));
+            shell.capture_event();
+            return;
+        }
+
+        if let Event::Mouse(mouse::Event::Pinched { delta }) = event
+            && let Some(on_pinch) = &self.on_pinch
+            && let Some(at) = cursor.position_in(bounds)
+        {
+            shell.publish(on_pinch(*delta, at, state.scroll.live_y()));
             shell.capture_event();
             return;
         }
