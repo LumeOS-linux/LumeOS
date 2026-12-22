@@ -4156,9 +4156,12 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(40), as_task(&shared, round)).await.expect("it ends");
         moves.abort();
         let mut ended = None;
-        while let Ok(event) = events.try_recv() {
-            if let DaemonEvent::TurnFinished { ok, summary } = event {
-                ended = Some((ok, summary));
+        loop {
+            match events.try_recv() {
+                Ok(DaemonEvent::TurnFinished { ok, summary }) => ended = Some((ok, summary)),
+                // Five rounds say more than the channel holds, and only the last word matters.
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
             }
         }
         let (ok, summary) = ended.expect("the turn ends");
