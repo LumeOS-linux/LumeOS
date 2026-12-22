@@ -1088,10 +1088,6 @@ fn runs_others(exe: &str) -> bool {
     RUNTIMES.contains(&exe) || ["electron", "python", "perl", "ruby", "ld-linux"].iter().any(|p| exe.starts_with(p))
 }
 
-fn is_a_terminal(w: &lume_wm::WmWindow) -> bool {
-    is_terminal(&w.app_id) || names_of(w).is_some_and(|names| names.iter().any(|n| is_terminal(n)))
-}
-
 /// Why the Dive neither clicks nor types in this window: it runs what it is given, or nobody knows
 /// what it is.
 pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
@@ -1104,6 +1100,16 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else {
         names.is_none().then_some(UNKNOWN_PROGRAM)
     }
+}
+
+/// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
+/// a terminal: its title can say "chrome" too, and an unknown program may be one.
+fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmWindow> {
+    wm.windows.iter().find(|w| {
+        let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
+        names.iter().any(|name| app.contains(name) || title.contains(name))
+            && hands_off(w).is_none_or(|why| why == AGENTS_OFF)
+    })
 }
 
 /// Why a window action is refused when it would bring up a terminal, or what may be one. Putting
@@ -1294,14 +1300,7 @@ async fn start_prompt_turn(
                 reply,
             }) => {
                 // Check if a window for this app is already open -> focus in ~10 ms!
-                let existing_win = st.wm_state.windows.iter().find(|w| {
-                    let app_l = w.app_id.to_ascii_lowercase();
-                    let title_l = w.title.to_ascii_lowercase();
-                    // a terminal whose title says "chrome" is still a terminal
-                    !is_a_terminal(w) && match_tokens
-                        .iter()
-                        .any(|tok| app_l.contains(tok) || title_l.contains(tok))
-                });
+                let existing_win = open_window(&st.wm_state, &match_tokens);
                 let existing_id = existing_win.map(|w| w.id.clone());
                 let comp = st.comp.clone();
                 let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
@@ -2141,10 +2140,11 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
             .filter(|w| shown(w) && inside(w))
             .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
             .or_else(|| wm.windows.iter().filter(shown).find(inside));
-        // Every point, not only the first: a right click and "paste" runs a command too.
-        // One that floats there may be on top of the focused window.
+        // Every point, not only the first: a right click and "paste" runs a command too. One that
+        // floats there may cover the focused window, unless that one floats too and is on top.
+        let on_top = |w: &lume_wm::WmWindow| w.floating && focused.is_some_and(|f| f.id == w.id);
         let floating = wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
-        if let Some(why) = under.and_then(refused).or(floating) {
+        if let Some(why) = under.and_then(refused).or(floating.filter(|_| !under.is_some_and(on_top))) {
             return Err(why.into());
         }
         if target.is_none() {
@@ -3045,6 +3045,9 @@ mod tests {
         wm.windows[1].floating = true;
         wm.focused_window = Some("10".into());
         assert!(refused(&wm, &[click(100.0, 100.0, left)]));
+        // and one that is behind it, when the browser floats too
+        wm.windows[0].floating = true;
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 100.0, left)]), Ok(Some("10".into())));
         let _ = other.kill();
         let _ = other.wait();
     }
@@ -3071,6 +3074,14 @@ mod tests {
             w.pid = pid;
             WmState { windows: vec![w], focused_window: Some("10".into()), ..WmState::default() }
         };
+        // "abre o chrome" goes to the browser, not to what only says so
+        let mut both = wm(0);
+        both.windows[0].title = "chrome".into();
+        assert!(open_window(&both, &["chrome".into()]).is_none());
+        both.windows.push(window("11", "google-chrome", (0, 0, 800, 600), false));
+        both.windows.push(window("12", "asterly-pyxis", (0, 0, 800, 600), false));
+        assert_eq!(open_window(&both, &["chrome".into()]).unwrap().id, "11");
+        assert_eq!(open_window(&both, &["pyxis".into()]).unwrap().id, "12", "Pyxis still comes up");
         let focus = lume_wm::WmAction::FocusWindow { id: "10".into() };
         assert_eq!(shows_a_terminal(&wm(0), &focus), Some(UNKNOWN_PROGRAM));
         assert_eq!(input_target(&wm(0), &DiveConfig::default(), &key()), Err(UNKNOWN_PROGRAM.to_string()));
