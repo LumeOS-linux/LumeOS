@@ -4232,11 +4232,13 @@ impl TurnLog {
 
     /// The fact, for any request.
     fn with_menu(&self, menu: LeftMenu) -> String {
-        match menu {
-            LeftMenu::Ours(MenuNow::Open) => MENU_OURS.into(),
-            LeftMenu::Ours(_) => MENU_MAYBE_OURS.into(),
-            _ => format!("{} {MENU_THEIRS}", self.finished()),
-        }
+        let fact = match menu {
+            LeftMenu::Ours(MenuNow::Open) => MENU_OURS,
+            LeftMenu::Ours(_) => MENU_MAYBE_OURS,
+            _ => MENU_THEIRS,
+        };
+        // To have opened it is all of it, or what else was done comes first.
+        if menu != LeftMenu::Theirs && self.done.len() < 2 { fact.into() } else { format!("{} {fact}", self.finished()) }
     }
 
     /// `text`, and that there is a menu in which something was clicked.

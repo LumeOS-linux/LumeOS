@@ -1024,6 +1024,18 @@ async fn the_look_at_an_open_menu_may_choose_in_it() {
     }
 }
 
+/// What was done before the menu opened is told too.
+#[tokio::test]
+async fn an_open_menu_does_not_hide_what_was_done_before_it() {
+    let page = || vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }, element("Negrito", 300.0, 80.0, false)];
+    let click = |target: &str| json!({ "type": "click", "target": target });
+    let plan = json!({ "say": "Pronto.", "ops": [click("Negrito"), click("Arquivo")], "continue_loop": false }).to_string();
+    let open = listed([page(), vec![entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]].concat());
+    let says = [&plan[..], r#"{"say":"","done":true}"#];
+    let (ok, answer, asked) = loop_of("menu-after-another", "põe em negrito e abre o menu Arquivo", &says, listed(page()), vec![(2, open)]).await;
+    assert!(ok && asked == 2 && answer.contains("Negrito") && answer.ends_with(OURS) && answer != OURS, "{asked} {answer}");
+}
+
 /// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.
 #[tokio::test]
 async fn suggestions_under_a_field_are_no_menu() {
