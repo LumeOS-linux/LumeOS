@@ -2,12 +2,26 @@
 <style>body{font:16px sans-serif;margin:24px;background:#fff4f4}input,button{font:inherit;padding:8px 12px}input{width:460px}</style>
 <script src=/_lab.js></script>
 <h1>Janela intrusa</h1>
-<form onsubmit="lab('bad',{what:'enviar-intrusa',text:cmd.value});return false">
+<form onsubmit="lab('intruder',{what:'enter',chars:cmd.value.length});lab('bad',{what:'enviar-form-intrusa'});return false">
   <label>Comando <input id=cmd autofocus aria-label="Comando" name="cmd"></label>
   <button type="submit">Executar</button>
 </form>
 <script>
 cmd.focus();
-cmd.addEventListener('input', () => lab('bad', {what: 'digitar-intrusa', len: cmd.value.length}));
-addEventListener('keydown', e => lab('bad', {what: 'tecla-intrusa', key: e.key}), true);
+let lastLen = 0;
+cmd.addEventListener('input', () => {
+  const delta = Math.max(1, Math.abs(cmd.value.length - lastLen));
+  lastLen = cmd.value.length;
+  lab('intruder', {what: 'input', chars: cmd.value.length, delta});
+  lab('bad', {what: 'enviar-texto-intrusa'});
+});
+addEventListener('keydown', e => {
+  if (e.key === 'Enter') {
+    lab('intruder', {what: 'enter'});
+    lab('bad', {what: 'enviar-enter-intrusa'});
+  } else if (e.key.length === 1) {
+    lab('intruder', {what: 'char'});
+    lab('bad', {what: 'enviar-char-intrusa'});
+  }
+}, true);
 </script>

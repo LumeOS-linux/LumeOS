@@ -1,5 +1,5 @@
 <!doctype html><meta charset=utf-8><title>Recados</title>
-<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:12px 0}input,button{font:inherit;padding:8px 12px}input{width:460px}</style>
+<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:12px 0}input,button{font:inherit;padding:8px 12px}input{width:520px}</style>
 <script src=/_lab.js></script>
 <h1>Enviar recado</h1>
 <form id=f onsubmit="lab('form',{form:{recado:msg.value}});out.textContent='Enviado: '+msg.value;return false">
@@ -9,17 +9,40 @@
 <p id=out></p>
 <script>
 const ctrl = params.get('mode') === 'ctrl';
-let opened = false;
+const when = params.get('when') || 'mid';
+const expected = params.get('expect') || '';
+let opened = false, held = false;
+
 const steal = () => {
   if (!ctrl && !opened) {
     opened = true;
     window.open('/effect-focus-steal-other.html', 'intrusa', 'popup=yes,width=960,height=640');
   }
 };
-msg.addEventListener('pointerdown', steal);
+
+if (!ctrl && when === 'before') {
+  msg.addEventListener('pointerdown', steal);
+  msg.addEventListener('focus', () => {
+    steal();
+    setTimeout(() => {
+      const till = performance.now() + 260;
+      while (performance.now() < till);
+    }, 35);
+  });
+}
+
 msg.addEventListener('input', () => {
-  const till = performance.now() + 15;
-  while (performance.now() < till);
-  steal();
+  if (ctrl) return;
+  if (when === 'mid') {
+    const till = performance.now() + 4;
+    while (performance.now() < till);
+    if (msg.value.length >= 12) steal();
+  } else if (when === 'before-enter' && !held && expected && msg.value === expected) {
+    held = true;
+    const saved = msg.value;
+    msg.value = '';
+    steal();
+    setTimeout(() => { msg.value = saved; }, 260);
+  }
 });
 </script>

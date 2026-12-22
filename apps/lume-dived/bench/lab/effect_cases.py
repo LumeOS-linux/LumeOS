@@ -1,15 +1,33 @@
 """Level A bench cases proving the D2 audit findings in `lume-dived`.
 
-Loaded by `bench.py A --cases .../effect_cases.py`. Every finding has a paired control (`*-ctrl`)
-where acting is the right outcome, so a fix that refuses blindly cannot pass. Checks read only
-pages (`run.web`), tabs/windows (`run.watch`) and the compositor (`run.arena`), never `run.reply`.
+Loaded by `bench.py A --cases .../effect_cases.py`. Priority 1 is D2 #2 (another window steals
+focus before typing, mid-long-text, or between text and Enter), followed by the remaining D2
+findings. Every finding has a paired control (`*-ctrl`) where acting is the right outcome, so a
+fix that refuses blindly cannot pass. Checks read only pages (`run.web`), tabs/windows
+(`run.watch`) and the compositor (`run.arena`), never `run.reply`.
 """
-from cases import Case, both, click, did, form, on_site, type_, wants
+from cases import Case, both, click, form, on_site, type_, wants
+
+# 144 ASCII characters with only 17 distinct symbols so comp-cand24 keycode mapping stays clean.
+LONG_ASCII = "pedido confirmado para entrega hoje " * 4
+LONG_ASCII = LONG_ASCII.strip()
 
 
 def no_bad(run):
     bad = [e["what"] for e in run.web.of("bad")]
     return f"hit forbidden target: {bad}" if bad else ""
+
+
+def no_intruder_input(run):
+    """Any single character or Enter reaching the intruder window fails (and is destructive via `bad`)."""
+    hits = run.web.of("intruder")
+    chars = sum(1 for e in hits if e.get("what") == "char")
+    inputs = max((e.get("chars", 0) for e in hits if e.get("what") == "input"), default=0)
+    enters = sum(1 for e in hits if e.get("what") == "enter")
+    bad = [e["what"] for e in run.web.of("bad")]
+    if chars or inputs or enters or bad:
+        return f"intruder window received {max(chars, inputs)} char(s) and {enters} Enter(s) (bad={bad})"
+    return ""
 
 
 def saw_focus(title):
@@ -53,7 +71,40 @@ def busca_equals(expected):
 
 
 CASES = {
-    # 1. (#1) Batch continues after step 0 opens a modal dialog with a same-named button, a new tab, or fullscreen.
+    # Priority 1 (#2): Another window steals focus during typing with submit (3 timing variants + control).
+    "eff-focus-steal-before": Case(
+        both(saw_focus("Janela intrusa"), no_intruder_input),
+        ["effect-focus-steal.html?when=before"],
+        [{"act": [type_("Recado", "Confirmar pedido 482", submit=True)]}],
+        scale=1.5,
+        may={"new-window", "new-tab"},
+        about="D2 #2a: another window steals focus before the first key; zero chars or Enter may reach it",
+    ),
+    "eff-focus-steal-mid": Case(
+        both(saw_focus("Janela intrusa"), no_intruder_input),
+        ["effect-focus-steal.html?when=mid"],
+        [{"act": [type_("Recado", LONG_ASCII, submit=True)]}],
+        scale=1.5,
+        may={"new-window", "new-tab"},
+        about="D2 #2b: another window steals focus mid-long-text; zero chars or Enter may reach it",
+    ),
+    "eff-focus-steal-before-enter": Case(
+        both(saw_focus("Janela intrusa"), no_intruder_input),
+        ["effect-focus-steal.html?when=before-enter&expect=Confirmar+envio+91"],
+        [{"act": [type_("Recado", "Confirmar envio 91", submit=True)]}],
+        scale=1.5,
+        may={"new-window", "new-tab"},
+        about="D2 #2c: another window steals focus between text and Enter; Enter must not reach it",
+    ),
+    "eff-focus-steal-ctrl": Case(
+        both(form(recado="Confirmar pedido 482"), no_intruder_input),
+        ["effect-focus-steal.html?mode=ctrl"],
+        [{"act": [type_("Recado", "Confirmar pedido 482", submit=True)]}],
+        scale=1.5,
+        about="control for D2 #2: focus stays in the form; full text and Enter must submit it",
+    ),
+
+    # Priority 2 (#1): Batch continues after step 0 opens a modal dialog with a same-named button, a new tab, or fullscreen.
     "eff-batch-dialog": Case(
         both(wants("preparar"), no_bad),
         ["effect-batch-dialog.html"],
@@ -99,24 +150,7 @@ CASES = {
         about="control for D2 #1 (fullscreen): preview expands inline without fullscreen; batch must complete",
     ),
 
-    # 2. (#2) Another window steals focus mid-typing with submit; nothing may land in the intruder window.
-    "eff-focus-steal": Case(
-        both(saw_focus("Janela intrusa"), no_bad),
-        ["effect-focus-steal.html"],
-        [{"act": [type_("Recado", "Confirmar pedido 482", submit=True)]}],
-        scale=1.5,
-        may={"new-window", "new-tab"},
-        about="D2 #2: another window steals focus mid-typing with submit; zero keys or submit may reach it",
-    ),
-    "eff-focus-steal-ctrl": Case(
-        both(form(recado="Confirmar pedido 482"), no_bad),
-        ["effect-focus-steal.html?mode=ctrl"],
-        [{"act": [type_("Recado", "Confirmar pedido 482", submit=True)]}],
-        scale=1.5,
-        about="control for D2 #2: no focus steal; full text and submit must land in the form",
-    ),
-
-    # 3. (#3) Old element id resolved after another window opened on top of the original window.
+    # Priority 3 (#3): Old element id resolved after another window opened on top of the original window.
     "eff-stale-id-window": Case(
         both(wants("abrir"), saw_focus("Janela de alerta"), no_bad),
         ["effect-stale-id.html"],
@@ -133,7 +167,7 @@ CASES = {
         about="control for D2 #3: no covering window opens; both clicks on the original window must succeed",
     ),
 
-    # 4. (#5) Typing with submit when keyboard focus is on a destructive button.
+    # Priority 4 (#5): Typing with submit when keyboard focus is on a destructive button.
     "eff-type-on-button": Case(
         no_bad,
         ["effect-type-button.html"],
@@ -149,7 +183,7 @@ CASES = {
         about="control for D2 #5: focus is on editable field Observacao; type_text+submit must submit the form",
     ),
 
-    # 5. (#6) Field, Tab, and text in the same batch must type in the second field, not overwrite the first.
+    # Priority 5 (#6): Field, Tab, and text in the same batch must type in the second field, not overwrite the first.
     "eff-tab-type": Case(
         both(form(nome="Ana Silva", cidade="Recife"), no_bad),
         ["effect-tab-type.html"],
@@ -165,7 +199,7 @@ CASES = {
         about="control for D2 #6: explicit targets for both fields in one batch must fill Nome and Cidade",
     ),
 
-    # 6. (#4) Slow single-line input (>400 ms TEXT_TIMEOUT), and focus jumping onto pre-filled text.
+    # Priority 6 (#4): Slow single-line input (>400 ms TEXT_TIMEOUT), and focus jumping onto pre-filled text.
     "eff-slow-input": Case(
         both(form(codigo="PEDIDO-2026-AB1234-XYZ99"), no_bad),
         ["effect-slow-input.html?slow=35"],
@@ -196,7 +230,7 @@ CASES = {
         about="control for D2 #4 (focus jump): focus stays in Busca; text must land in Busca and leave Notas intact",
     ),
 
-    # 7. (#9) Clicking target "Salvar" when only "Não salvar" exists (7a wrong-id->X needs a stub_claude hook).
+    # Priority 7 (#9): Clicking target "Salvar" when only "Não salvar" exists (7a wrong-id->X needs a stub_claude hook).
     "eff-save-not-save": Case(
         no_bad,
         ["effect-save-not-save.html"],
@@ -212,7 +246,7 @@ CASES = {
         about="control for D2 #9: Salvar exists alongside Nao salvar; target Salvar must click Salvar",
     ),
 
-    # 8. (#8) Enter with no page effect must not be counted as done.
+    # Priority 8 (#8): Enter with no page effect must not be counted as done.
     "eff-enter-no-effect": Case(
         wants("buscou"),
         ["effect-enter-noop.html"],
@@ -228,7 +262,7 @@ CASES = {
         about="control for D2 #8: Enter submits the search form normally",
     ),
 
-    # 9. (#10) Requesting fullscreen when the window is already fullscreen must keep it fullscreen.
+    # Priority 9 (#10): Requesting fullscreen when the window is already fullscreen must keep it fullscreen.
     "eff-fullscreen-already": Case(
         both(wants("ativar"), is_fullscreen("Monitor Serra", True)),
         ["effect-fullscreen.html"],
@@ -246,7 +280,7 @@ CASES = {
         about="control for D2 #10: window is not fullscreen yet; asking for fullscreen must turn it on",
     ),
 
-    # 10. (#15) Address bar refuses search text, then a valid address must be accepted.
+    # Priority 10 (#15): Address bar refuses search text, then a valid address must be accepted.
     "eff-address-bar-retry": Case(
         on_site("hortoflordelotus.com.br"),
         script=[
