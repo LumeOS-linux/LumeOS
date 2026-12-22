@@ -1,0 +1,45 @@
+# BANCADA. Aplica, testa e desfaz cada mutante, com limite de tempo e resultado separado.
+import re, subprocess, sys, time
+C, D, W = "lume-dive-core", "lume-dived", "lume-wm"
+cfg, saf = "crates/lume-dive-core/src/config.rs", "crates/lume-dive-core/src/safety.rs"
+dae, peer = "apps/lume-dived/src/daemon.rs", "apps/lume-dived/src/peer.rs"
+M = [
+ ("comp velho aceito", "crates/lume-wm/src/lume_comp.rs", "if counts { Ok(())", "if counts || true { Ok(())", [W, D]),
+ ("UpdateConfig liga", cfg, "enabled: enabled && own.enabled,", "enabled,", [C, D]),
+ ("SetControl de qualquer um", peer, " | R::SetControl { .. } | R::Grant", " | R::Grant", [D]),
+ ("a versão não conta", cfg, "if config.enabled && config.enabled_for != Some(SAFETY_VERSION) {", "if false {", [C, D]),
+ ("o arquivo não é corrigido", cfg, 'if file.get("enabled") != Some(&json!(true)) || ', "if true || ", [C, D]),
+ ("desligado não barra o pedido", dae, "if !switch::needs_dive_on(&req) {", "if true {", [D]),
+ ("modelo aquecido fica", dae, "tokio::join!(pool.rest(), aimer.rest(), eyes.rest());", "let _ = (pool, aimer, eyes);", [D]),
+ ("um clique dá tudo", cfg, "let may = |what| granted == Some(what);", "let may = |_what| granted.is_some();", [C, D]),
+ ("gerenciador de arquivos aceito", saf, "PARTS.iter().any(|part| name.contains(part)) || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))\n}\n\n/// Why the Dive leaves", "let _ = (PARTS, WORDS, name);\n    false\n}\n\n/// Why the Dive leaves", [C, D]),
+ ("diálogo aceito", dae, "dialog_refusal(shared, target.as_deref(), ops).await", "dialog_refusal(shared, target.as_deref(), &[]).await", [D]),
+ ("lote sem olhar de novo", dae, "update_wm_state(&mut *shared.lock().await, now);\n            }\n        }", "let _ = now;\n            }\n        }", [D]),
+ ("lote enviado aos pedaços", dae, "    Brake::admit(shared, &Action::Input(ops)).await?;\n", "", [D]),
+ ("atalhos de arquivo aceitos", dae, "if handles_files(keys) => return", "if handles_files(keys) && false => return", [D]),
+ ("true antigo de keep_pictures vale", cfg, "config.keep_pictures &= config.keep_pictures_for == Some(SAFETY_VERSION);", "", [C]),
+]
+def test(args, limit):
+    t = time.time()
+    try:
+        p = subprocess.run(["cargo", "test", "--no-fail-fast", *args], capture_output=True, text=True, timeout=limit)
+        return p.returncode, p.stdout + p.stderr, time.time() - t
+    except subprocess.TimeoutExpired as e:
+        return None, (e.stdout or b"").decode(errors="replace"), limit
+ruim = 0
+if "--ensaio" in sys.argv:
+    for n, f, a, b, _ in M: print(open(f).read().count(a), n)
+    sys.exit()
+rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
+print("PELO NOME", rc, *re.findall(r"^(?:running 1 test|test daemon.*)$", out, re.M), f"{s:.0f}s", flush=True); ruim += rc != 0
+for n, f, a, b, pk in M:
+    antes = open(f).read(); assert antes.count(a) == 1, (n, antes.count(a))
+    open(f, "w").write(antes.replace(a, b))
+    try: rc, out, s = test([x for p in pk for x in ("-p", p)], 480)
+    finally: open(f, "w").write(antes)
+    caiu = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", out, re.M)))
+    como = "PEGO" if rc and caiu else "TEMPO" if rc is None else "NÃO COMPILOU" if rc else "SOBREVIVEU"
+    ruim += como != "PEGO"
+    print(f"{como} | {n} | {s:.0f}s | {', '.join(c.split('::')[-1] for c in caiu)}", flush=True)
+    if como == "NÃO COMPILOU": print("\n".join(re.findall(r"^error.*$", out, re.M)[:4]), flush=True)
+sys.exit(bool(ruim))
