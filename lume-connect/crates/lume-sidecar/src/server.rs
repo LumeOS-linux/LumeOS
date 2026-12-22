@@ -538,7 +538,7 @@ async fn handle_client(
     // and not the session that is on. Until then it takes one of the places of its address.
     let entered = tokio::select! {
         () = on.ended() => return Err(FORGOTTEN.into()),
-        entered = door.enter(caller.clone(), &hello.device_name) => entered,
+        entered = door.enter(caller.clone(), &hello.device_name, hello.waits_s) => entered,
     };
     if let Err(why) = entered {
         if why == Why::Waiting {

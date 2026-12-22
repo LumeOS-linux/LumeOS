@@ -48,9 +48,12 @@ const ALLOW_NEW: u64 = 2 * MINUTE;
 const ANSWER_LIMIT: Duration = Duration::from_secs(65);
 /// How long a connection waits for the answer: the app reads for 6 s at most.
 const WAIT: Duration = Duration::from_secs(5);
-/// A connection closed without a word before this long after the first is dialled again by the
-/// app, which does so for 15 s.
-const APP_TRIES: Duration = Duration::from_millis(13_500);
+/// How long the app dials again by itself ([`crate::protocol::ClientHello::waits_s`]): one that
+/// does not say, and the longest that is believed.
+const APP_TRIES: Duration = Duration::from_secs(15);
+const APP_TRIES_MOST: Duration = Duration::from_secs(60);
+/// Before its time is over it has to be told what to do next.
+const LAST_WORD: Duration = Duration::from_millis(1500);
 /// How long the connections of a forgotten device have to end.
 const END_LIMIT: Duration = Duration::from_secs(3);
 /// What `adb` said a moment ago holds: many connections at once ask it once.
@@ -125,6 +128,13 @@ impl Why {
 /// The title of the notice on this desktop when it cannot ask.
 pub fn notice_title() -> &'static str {
     if portuguese() { "Sidecar recusou um aparelho" } else { "Sidecar refused a device" }
+}
+
+fn app_tries(waits_s: Option<i64>) -> Duration {
+    match waits_s.and_then(|s| u64::try_from(s).ok()) {
+        None | Some(0) => APP_TRIES,
+        Some(s) => Duration::from_secs(s).min(APP_TRIES_MOST),
+    }
 }
 
 fn portuguese() -> bool {
@@ -517,8 +527,8 @@ impl Door {
         said
     }
 
-    /// Lets `caller` in, or says why not.
-    pub async fn enter(&self, caller: Caller, name: &str) -> Result<(), Why> {
+    /// Lets `caller` in, or says why not. `waits_s` is what its hello says.
+    pub async fn enter(&self, caller: Caller, name: &str, waits_s: Option<i64>) -> Result<(), Why> {
         // The app's time runs while `adb` is asked, too.
         let until = tokio::time::Instant::now() + WAIT;
         let serials = match caller.way {
@@ -536,7 +546,7 @@ impl Door {
         let answer = match answered {
             Ok(Ok(a)) => (*a).unwrap_or(Answer::CannotAsk),
             Ok(Err(_)) => Answer::CannotAsk,
-            Err(_) if on.since.elapsed() < APP_TRIES => return Err(Why::Waiting),
+            Err(_) if on.since.elapsed() + LAST_WORD < app_tries(waits_s) => return Err(Why::Waiting),
             Err(_) => return Err(Why::Allow),
         };
         match answer {
@@ -995,7 +1005,7 @@ mod tests {
         ] {
             let b = bench("next", Arc::new(move |_| Box::pin(async move { answer })));
             let tab = who("tab", "192.168.0.20", Way::Wifi);
-            assert_eq!(b.door.enter(tab, "Tab").await, Err(why), "{answer:?}");
+            assert_eq!(b.door.enter(tab, "Tab", None).await, Err(why), "{answer:?}");
         }
         assert_eq!(Why::Allow.text_in(true), "Permita este aparelho no computador e abra o Sidecar de novo.");
     }
@@ -1014,7 +1024,7 @@ mod tests {
     async fn an_allow_lets_in_the_connection_that_waits() {
         let b = bench("same", answers_after(3, Answer::Allow));
         let tab = who("tab", "192.168.0.20", Way::Wifi);
-        assert_eq!(b.door.enter(tab, "Tab").await, Ok(()));
+        assert_eq!(b.door.enter(tab, "Tab", None).await, Ok(()));
     }
 
     /// A slow `adb` does not make it wait past the app's 6 s.
@@ -1030,7 +1040,7 @@ mod tests {
         tokio::task::yield_now().await;
         let started = tokio::time::Instant::now();
         let tab = who("tab", "127.0.0.1", Way::Cable);
-        assert_eq!(b.door.enter(tab, "Tab").await, Err(Why::Waiting));
+        assert_eq!(b.door.enter(tab, "Tab", None).await, Err(Why::Waiting));
         assert_eq!(started.elapsed().as_secs(), WAIT.as_secs());
         slow.await.unwrap();
     }
@@ -1039,24 +1049,39 @@ mod tests {
     /// touches the tablet.
     #[tokio::test(start_paused = true)]
     async fn the_app_dialling_again_finds_the_same_question() {
-        for (secs, end) in [(10, Ok(())), (15, Ok(())), (40, Err(Why::Allow))] {
+        let (old, new) = (None, Some(60));
+        for (waits, secs, end) in [
+            (old, 10, Ok(())),
+            (old, 15, Ok(())),
+            (old, 40, Err(Why::Allow)),
+            (new, 40, Ok(())),
+            (new, 57, Ok(())),
+            (new, 64, Err(Why::Allow)),
+        ] {
             let b = bench("again-by-itself", answers_after(secs, Answer::Allow));
             let tab = who("tab", "192.168.0.20", Way::Wifi);
             let started = tokio::time::Instant::now();
             let mut last = Err(Why::Waiting);
-            for pause in [250, 500, 1_000, 2_000, 2_000] {
-                last = b.door.enter(tab.clone(), "Tab").await;
-                if last != Err(Why::Waiting) || started.elapsed() >= Duration::from_secs(15) {
+            for pause in [250, 500, 1_000].into_iter().chain(std::iter::repeat(2_000)) {
+                last = b.door.enter(tab.clone(), "Tab", waits).await;
+                if last != Err(Why::Waiting) || started.elapsed() >= app_tries(waits) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(pause)).await;
             }
-            assert_eq!(last, end, "answered after {secs} s");
+            assert_eq!(last, end, "{waits:?}, answered after {secs} s");
             // Another device does not take that question for its own.
-            if secs == 40 {
+            if (waits, secs) == (old, 40) {
                 let other = who("other", "192.168.0.21", Way::Wifi);
-                assert_eq!(b.door.enter(other, "O").await, Err(Why::Allow));
+                assert_eq!(b.door.enter(other, "O", None).await, Err(Why::Allow));
             }
+        }
+    }
+
+    #[test]
+    fn how_long_the_app_waits_is_believed_up_to_a_minute() {
+        for (said, secs) in [(None, 15), (Some(0), 15), (Some(-5), 15), (Some(60), 60), (Some(i64::MAX), 60)] {
+            assert_eq!(app_tries(said).as_secs(), secs, "{said:?}");
         }
     }
 
@@ -1065,7 +1090,7 @@ mod tests {
         let b = bench("dies", Arc::new(|_| Box::pin(async { panic!("gone") })));
         for _ in 0..2 {
             let tab = who("tab", "192.168.0.20", Way::Wifi);
-            assert_eq!(b.door.enter(tab, "Tab").await, Err(Why::CannotAsk));
+            assert_eq!(b.door.enter(tab, "Tab", None).await, Err(Why::CannotAsk));
         }
     }
 }

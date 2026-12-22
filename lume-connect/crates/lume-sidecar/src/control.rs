@@ -175,7 +175,7 @@ mod tests {
         serve(&d, door.clone(), None).unwrap();
         assert_eq!(std::fs::metadata(d.join("control.sock")).unwrap().permissions().mode() & 0o777, 0o600);
         let tab = Caller { device_id: "tab".into(), addr: "192.168.0.20".parse().unwrap(), way: Way::Wifi };
-        door.enter(tab.clone(), "Tab").await.unwrap();
+        door.enter(tab.clone(), "Tab", None).await.unwrap();
         let on = door.connected(&tab);
         let session = tokio::spawn(async move { on.ended().await });
 

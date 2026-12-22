@@ -50,7 +50,7 @@ for a device that was not let in: not the choice of cable or Wi-Fi, not the sess
 - **The cable does not prove which program of the phone dialled.** Once a phone was let in, any
   program on it that has the token comes in too.
 - **The device waits for the answer** and comes in on the same connection. The app dials again by
-  itself for about 15 seconds; after that it is told to open Sidecar again, and an «Allow» still
+  itself for 15 seconds, or for the `waits_s` of its hello (60 at most); after that it is told to open Sidecar again, and an «Allow» still
   holds for two minutes.
 - **After a no, or no answer,** nobody is asked about for 1, 5, 30, then 120 minutes. Who is known
   still comes in.

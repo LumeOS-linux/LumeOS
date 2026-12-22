@@ -81,6 +81,10 @@ pub struct ClientHello {
     pub auth: Option<ClientAuth>,
     pub device_id: String,
     pub device_name: String,
+    /// How long, in seconds, the app dials again by itself while the user of this desktop is asked
+    /// about it. An app that does not say it does so for 15.
+    #[serde(default)]
+    pub waits_s: Option<i64>,
     #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
