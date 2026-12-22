@@ -42,6 +42,7 @@ struct Sim {
     app: App,
     cache: Cache,
     renderer: cosmic::Renderer,
+    now: Instant,
     _tokio: tokio::runtime::Runtime,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
@@ -57,6 +58,7 @@ impl Sim {
             app,
             cache: Cache::default(),
             renderer: cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer"),
+            now: Instant::now(),
             _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             _turn: turn,
         }
@@ -114,19 +116,48 @@ impl Sim {
         self.done(task);
     }
 
-    fn frames(&mut self) {
-        for _ in 0..3 {
-            let mut messages = Vec::new();
-            let mut ui =
-                UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
-            let event = Event::Window(core_window::Event::RedrawRequested(Instant::now()));
-            let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
-            let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
-            self.cache = ui.into_cache();
-            for message in messages {
-                self.send(message);
-            }
+    fn event(&mut self, event: Event) {
+        let mut messages = Vec::new();
+        let mut ui =
+            UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
+        let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
+        let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+        self.cache = ui.into_cache();
+        for message in messages {
+            self.send(message);
         }
+    }
+
+    fn frame(&mut self, after: Duration) {
+        self.now += after;
+        self.event(Event::Window(core_window::Event::RedrawRequested(self.now)));
+    }
+
+    /// Long enough for what scrolled to rest, and the app to be told.
+    fn frames(&mut self) {
+        self.now = self.now.max(Instant::now());
+        for _ in 0..3 {
+            self.frame(Duration::from_millis(70));
+        }
+    }
+
+    /// Two fingers on the touchpad: where the listing glides to. It is there,
+    /// and the app was not told yet.
+    fn swipe(&mut self, down: f32) -> f32 {
+        let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -down };
+        self.event(Event::Mouse(mouse::Event::WheelScrolled { delta }));
+        self.now = self.now.max(Instant::now());
+        let (mut was, mut still) = (f32::NAN, 0);
+        // The end of the glide goes a pixel in some frames.
+        while still < 4 {
+            self.frame(Duration::from_millis(16));
+            let mut reader = Reader::default();
+            self.operate(&mut reader);
+            let at = reader.items.expect("the listing");
+            still = if at == was { still + 1 } else { 0 };
+            was = at;
+        }
+        was
     }
 
     fn key(&mut self, key: Named) -> f32 {
@@ -215,6 +246,53 @@ fn a_tab_is_where_it_was_left() {
     }
 }
 
+/// The app is told where a listing is once it rests. The tab is left before.
+#[test]
+fn a_tab_left_while_it_scrolls_is_where_it_was() {
+    for view in [View::List, View::Grid] {
+        for drawn in [true, false] {
+            let mut sim = sim(view);
+            sim.open(view, 400);
+            sim.send(Message::TabActivate(0));
+            sim.frames();
+            let at = sim.swipe(900.0);
+            assert!(at > 300.0, "{view:?}: at {at}");
+            assert_eq!(sim.app.tab().scroll_y, 0.0, "it was told");
+            sim.send(Message::TabActivate(1));
+            if drawn {
+                assert_eq!(sim.at(), 0.0, "{view:?}: the other tab");
+            }
+            sim.send(Message::TabActivate(0));
+            assert_eq!(sim.at(), at, "{view:?}, the other one drawn: {drawn}");
+
+            // Another tab closes, and then the one that scrolls.
+            let further = sim.swipe(500.0);
+            assert!(further > at);
+            sim.send(Message::TabClose(1));
+            assert_eq!(sim.at(), further, "{view:?}: another one closed");
+            sim.open(view, 400);
+            sim.swipe(700.0);
+            sim.send(Message::TabClose(1));
+            assert_eq!(sim.at(), further, "{view:?}: back from the one closed");
+        }
+    }
+}
+
+/// A folder opened while the last one scrolls starts at the top, though the
+/// tab is left at once.
+#[test]
+fn a_folder_opened_while_it_scrolls_starts_at_the_top() {
+    let mut sim = sim(View::List);
+    sim.open(View::List, 400);
+    assert!(sim.swipe(900.0) > 300.0);
+    assert_eq!(sim.app.tab().scroll_y, 0.0, "it was told");
+    sim.send(Message::Go(Location::Path("/tmp/elsewhere".into())));
+    sim.send(Message::TabActivate(0));
+    sim.send(Message::TabActivate(1));
+    sim.read(View::List, 500);
+    assert_eq!(sim.at(), 0.0);
+}
+
 #[test]
 fn another_folder_starts_at_the_top_in_every_tab() {
     for view in [View::List, View::Grid] {
@@ -273,36 +351,88 @@ fn the_item_chosen_is_in_sight() {
     }
 }
 
-/// The thumbnails asked for are of the items around the viewport, whatever
-/// groups are before them.
-#[test]
-fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
+/// A folder of photos, none of them asked for before.
+fn photos(view: View, names: impl Iterator<Item = String>) -> Sim {
     let mut sim = Sim::new();
-    sim.read(View::Grid, 1);
-    // A group for each of 26 photos: rows of one.
+    sim.read(view, 1);
+    static FOLDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let folder = FOLDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let metadata = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
-    let photo = |letter: char| {
-        let name = format!("{letter}.png");
-        let mut item = tab::tests::fake_item(&format!("/tmp/{name}"), &name, false, 1, "image/png");
-        item.metadata = cosmic_files::item::ItemMetadata::Path { metadata: metadata.clone(), children_opt: None };
-        item
-    };
+    let items: Vec<_> = names
+        .map(|name| {
+            let name = format!("{name}.png");
+            let mut item = tab::tests::fake_item(&format!("/tmp/{folder}/{name}"), &name, false, 1, "image/png");
+            item.metadata = cosmic_files::item::ItemMetadata::Path { metadata: metadata.clone(), children_opt: None };
+            item
+        })
+        .collect();
+    let n = items.len();
     let tab = sim.app.tab_mut();
     let scan = tab::Scan {
         tab: tab.id,
         scan_gen: tab.scan_gen,
-        items: ('A'..='Z').map(photo).collect(),
-        modified: vec![String::new(); 26],
-        modified_full: vec![String::new(); 26],
+        items,
+        modified: vec![String::new(); n],
+        modified_full: vec![String::new(); n],
         free: None,
     };
     tab.scanned(scan, viewprefs::Columns::default());
-    tab.set_group(groups::GroupBy::Name);
+    sim
+}
+
+fn asked(sim: &Sim, pos: usize) -> bool {
+    let tab = sim.app.tab();
+    tab.thumbs_requested.contains(&tab.path_at(pos).unwrap())
+}
+
+/// Wherever the keys or a rubber band at the edge go, the thumbnails there
+/// are asked for.
+#[test]
+fn the_keys_and_the_rubber_band_ask_for_the_thumbnails_they_get_to() {
+    let open = |view| {
+        let mut sim = photos(view, (0..600).map(|i| format!("Item {i:04}")));
+        sim.app.tab_mut().click(0, false, false);
+        sim.frames();
+        // As the app does once a folder is read.
+        let task = sim.app.request_thumbs();
+        drop(task);
+        assert!(asked(&sim, 0) && !asked(&sim, 599), "{view:?}");
+        sim
+    };
+    for view in [View::List, View::Grid] {
+        {
+            let mut sim = open(view);
+            sim.key(Named::End);
+            assert!(asked(&sim, 599) && !asked(&sim, 300), "{view:?}: End");
+        }
+        {
+            let mut sim = open(view);
+            let far = (0..600).find(|&pos| !asked(&sim, pos)).unwrap();
+            while sim.app.tab().cursor.unwrap() < far {
+                sim.key(Named::ArrowDown);
+            }
+            assert!(asked(&sim, far), "{view:?}: the arrows");
+        }
+        {
+            let mut sim = open(view);
+            let rect = Rectangle::new(Point::new(300.0, 100.0), Size::new(100.0, 100.0));
+            sim.send(Message::MarqueeStart(rect));
+            sim.send(Message::MarqueeAutoScroll(1.0e6, rect));
+            assert!(asked(&sim, 599), "{view:?}: a rubber band");
+        }
+    }
+}
+
+/// The thumbnails asked for are of the items around the viewport, whatever
+/// groups are before them.
+#[test]
+fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
+    let mut sim = photos(View::Grid, ('A'..='Z').map(String::from));
+    sim.app.tab_mut().set_group(groups::GroupBy::Name);
     let (eff, w) = (sim.app.effective_layout(), sim.app.content_w());
-    let asked = |sim: &Sim, letter: char| sim.app.tab().thumbs_requested.contains(std::path::Path::new(&format!("/tmp/{letter}.png")));
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
-    assert!(asked(&sim, 'A') && asked(&sim, 'D') && !asked(&sim, 'Z'));
+    assert!(asked(&sim, 0) && asked(&sim, 3) && !asked(&sim, 25));
     sim.app.tab_mut().scroll_y = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
-    assert!(asked(&sim, 'Z') && asked(&sim, 'W') && !asked(&sim, 'L'));
+    assert!(asked(&sim, 25) && asked(&sim, 22) && !asked(&sim, 11));
 }

@@ -2706,7 +2706,7 @@ impl App {
                 self.zoom_hold = None;
                 self.apply_marquee_rect(rect);
                 if moved {
-                    return view::scroll_task(new_y);
+                    return Task::batch([view::scroll_task(new_y), self.request_thumbs()]);
                 }
             }
             Message::MarqueeEnd => {
@@ -4204,7 +4204,7 @@ impl App {
             Some(y) => {
                 tab.scroll_y = y;
                 self.zoom_hold = None;
-                view::scroll_task(y)
+                Task::batch([view::scroll_task(y), self.request_thumbs()])
             }
             None => Task::none(),
         }
@@ -4988,6 +4988,9 @@ impl Application for App {
         let tab_before = self.tab().id;
         let mut task = self.handle(message);
         if self.tab().id != tab_before {
+            if let Some(left) = self.tabs.iter_mut().find(|t| t.id == tab_before) {
+                left.land();
+            }
             // The widget is where the other tab was.
             task = Task::batch([task, view::scroll_task(self.tab().scroll_y)]);
         }

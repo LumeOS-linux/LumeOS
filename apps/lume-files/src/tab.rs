@@ -606,6 +606,8 @@ pub struct Tab {
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
     pub viewport_h: f32,
+    /// Scrolled since, not told yet (`land`).
+    pub parked: std::cell::Cell<Option<crate::marquee::Parked>>,
     /// Item currently being renamed inline, if any.
     pub rename: Option<Rename>,
     /// Currently expanded folders in this tab (keyed by logical folder path).
@@ -673,6 +675,7 @@ impl Tab {
             marquee_base: None,
             scroll_y: 0.0,
             viewport_h: 0.0,
+            parked: std::cell::Cell::new(None),
             rename: None,
             expanded: HashMap::new(),
             expanded_memory: HashMap::new(),
@@ -754,6 +757,16 @@ impl Tab {
             }
         }
         self.refilter();
+    }
+
+    /// The tab is left: it is where it was scrolled to, told or not. Not when
+    /// it was put elsewhere since.
+    pub fn land(&mut self) {
+        if let Some(parked) = self.parked.take()
+            && (parked.from - self.scroll_y).abs() < 0.01
+        {
+            (self.scroll_y, self.viewport_h) = (parked.y, parked.viewport_h);
+        }
     }
 
     /// True when this tab's location supports expandable folders in list view
@@ -1127,6 +1140,7 @@ impl Tab {
         self.collapsing.clear();
         self.pending_thumbs.clear();
         self.scroll_y = 0.0;
+        self.parked.set(None);
         if self.is_virtual() {
             self.free = None;
         }
@@ -1181,6 +1195,7 @@ impl Tab {
         self.pending_thumbs.clear();
         self.free = None;
         self.scroll_y = 0.0;
+        self.parked.set(None);
         let scan_gen = self.bump_scan_gen();
         self.loading = true;
         self.showing_search = true;

@@ -1739,7 +1739,8 @@ pub fn items<'a>(
     )
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
-    .on_pinch((!locked).then_some(Message::ZoomPinch));
+    .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
