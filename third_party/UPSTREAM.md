@@ -38,6 +38,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **Disk font & weight cache:** Serializes discovered system font faces and variable `wght` axes to disk between runs and reads each face's weight axis once instead of once per `(family, weight)` query.
 - **Unhinted rasterization (`src/swash.rs`):** Sets `.hint(false)` globally in `swash_image` and `swash_outline_commands` so glyphs render with smooth, consistent stems across `1×` and fractional Wayland display scales.
 - **Layout fix:** Fixed last-line ellipsis truncation (`ellipsize`).
+- **Big files in the editor (`src/edit/syntect.rs`, `editor.rs`):** Highlights only the lines in view (the ones above them a little each call, `highlight_pending`), keeps a line's parse state with the line when others are put in or taken out above it, and inserts many lines at once.
 
 ### 3. `third_party/cryoglyph`
 - **Luminance-aware text shader (`src/shader.wgsl`):** Applies foreground-luminance-driven gamma curves to grayscale coverage masks:

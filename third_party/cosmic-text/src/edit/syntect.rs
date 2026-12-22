@@ -1,5 +1,6 @@
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
+use alloc::sync::Arc;
 #[cfg(feature = "std")]
 use std::{fs, io, path::Path};
 use syntect::highlighting::{
@@ -8,7 +9,7 @@ use syntect::highlighting::{
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
-    Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, Editor,
+    Action, AttrsList, BorrowedWithFontSystem, Buffer, BufferLine, BufferRef, Change, Color, Cursor, Edit, Editor,
     FontSystem, Renderer, Selection, Shaping, Style, UnderlineStyle, Weight,
 };
 
@@ -31,6 +32,23 @@ impl SyntaxSystem {
     }
 }
 
+/// Where the parser is between two lines.
+type LineState = Arc<(ParseState, ScopeStack)>;
+
+/// How a line was highlighted: from this state, up to that one. It stands
+/// for as long as the line above it ends in the state it started from,
+/// wherever lines put in or taken out above have moved it to.
+#[derive(Debug)]
+struct Highlighted {
+    from: LineState,
+    to: LineState,
+}
+
+/// The time [`Edit::shape_as_needed`] gives, each call, to the lines above
+/// the ones in view; what is left is [`SyntaxEditor::highlight_pending`].
+#[cfg(feature = "std")]
+const ABOVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
+
 /// A wrapper of [`Editor`] with syntax highlighting provided by [`SyntaxSystem`]
 #[derive(Debug)]
 pub struct SyntaxEditor<'syntax_system, 'buffer> {
@@ -39,7 +57,11 @@ pub struct SyntaxEditor<'syntax_system, 'buffer> {
     syntax: &'syntax_system SyntaxReference,
     theme: &'syntax_system SyntaxTheme,
     highlighter: Highlighter<'syntax_system>,
-    syntax_cache: Vec<(ParseState, ScopeStack)>,
+    /// A line's metadata, less `base`, is its place here.
+    highlighted: Vec<Highlighted>,
+    /// The metadata below this is from before the last [`Self::forget`].
+    base: usize,
+    pending: bool,
 }
 
 impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
@@ -64,7 +86,9 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             syntax,
             theme,
             highlighter,
-            syntax_cache: Vec::new(),
+            highlighted: Vec::new(),
+            base: 0,
+            pending: false,
         })
     }
 
@@ -74,7 +98,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             if self.theme != theme {
                 self.theme = theme;
                 self.highlighter = Highlighter::new(theme);
-                self.syntax_cache.clear();
+                self.forget();
 
                 // Reset attrs to match default foreground and no highlighting
                 self.with_buffer_mut(|buffer| {
@@ -142,7 +166,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         };
 
         // Clear syntax cache
-        self.syntax_cache.clear();
+        self.forget();
 
         // Set text
         let text = fs::read_to_string(path)?;
@@ -167,7 +191,7 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
             }
         };
 
-        self.syntax_cache.clear();
+        self.forget();
     }
 
     /// Get the default background color
@@ -217,9 +241,133 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         self.theme
     }
 
-    /// Number of per-line parse states currently held in the syntax cache.
+    /// Number of highlighted lines held, those since edited or removed and
+    /// not yet let go of included.
     pub fn syntax_cache_len(&self) -> usize {
-        self.syntax_cache.len()
+        self.highlighted.len()
+    }
+
+    /// Lines above the ones in view are still to be highlighted, so these
+    /// are coloured by a guess: another [`Edit::shape_as_needed`] goes on.
+    pub const fn highlight_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Every line is to be highlighted again.
+    fn forget(&mut self) {
+        self.base += self.highlighted.len();
+        self.highlighted.clear();
+    }
+
+    /// Lets go of what lines since edited or removed left behind.
+    fn compact(&mut self) {
+        let lines = self.with_buffer(|buffer| buffer.lines.len());
+        if self.highlighted.len() <= lines.saturating_mul(2).max(256) {
+            return;
+        }
+        let (old, old_base) = (core::mem::take(&mut self.highlighted), self.base);
+        let base = old_base + old.len();
+        let mut old: Vec<_> = old.into_iter().map(Some).collect();
+        let mut kept = Vec::with_capacity(lines);
+        self.editor.with_buffer_mut(|buffer| {
+            for line in &mut buffer.lines {
+                let place = line.metadata().and_then(|m| m.checked_sub(old_base));
+                if let Some(entry) = place.and_then(|i| old.get_mut(i)).and_then(Option::take) {
+                    line.set_metadata(base + kept.len());
+                    kept.push(entry);
+                }
+            }
+        });
+        self.highlighted = kept;
+        self.base = base;
+    }
+
+    /// Highlights the lines in view, and lays them out, after those above
+    /// them. These are given [`ABOVE_BUDGET`]; past it, the lines in view are
+    /// highlighted from the state they last were, or as if a file started
+    /// there. Returns whether a line in view changed.
+    fn highlight(&mut self, font_system: &mut FontSystem) -> bool {
+        self.compact();
+        #[cfg(feature = "std")]
+        let start = std::time::Instant::now();
+        let first: LineState = Arc::new((ParseState::new(self.syntax), ScopeStack::new()));
+        let Self { editor, syntax_system, highlighter, highlighted, base, pending, .. } = self;
+        *pending = false;
+        let mut in_view = false;
+        editor.with_buffer_mut(|buffer| {
+            let metrics = buffer.metrics();
+            let scroll = buffer.scroll();
+            let scroll_end = scroll.vertical + buffer.size().1.unwrap_or(f32::INFINITY);
+            let mut total_height = 0.0;
+            // The state is that after the entry `above`, or `first`.
+            let mut above: Option<usize> = None;
+            let mut start_state = Arc::clone(&first);
+            let mut line_i = 0;
+            while line_i < buffer.lines.len() {
+                let visible = line_i >= scroll.line;
+                if visible && total_height >= scroll_end {
+                    break;
+                }
+                let place = buffer.lines[line_i]
+                    .metadata()
+                    .and_then(|m| m.checked_sub(*base))
+                    .filter(|&i| i < highlighted.len());
+                let state = above.map_or(&start_state, |i| &highlighted[i].to);
+                let (stands, moved) = place.map_or((false, false), |i| {
+                    let from = &highlighted[i].from;
+                    let same = Arc::ptr_eq(from, state);
+                    let equal = same || from == state;
+                    (equal, equal && !same)
+                });
+                if let Some(i) = place.filter(|_| stands) {
+                    if moved {
+                        highlighted[i].from = Arc::clone(state);
+                    }
+                    above = Some(i);
+                } else {
+                    #[cfg(feature = "std")]
+                    if !visible && start.elapsed() >= ABOVE_BUDGET {
+                        *pending = true;
+                        line_i = scroll.line;
+                        above = None;
+                        start_state = buffer
+                            .lines
+                            .get(line_i)
+                            .and_then(BufferLine::metadata)
+                            .and_then(|m| m.checked_sub(*base))
+                            .and_then(|i| highlighted.get(i))
+                            .map_or_else(|| Arc::clone(&first), |entry| Arc::clone(&entry.from));
+                        continue;
+                    }
+                    let line = &mut buffer.lines[line_i];
+                    let to = highlight_line(line, state, syntax_system, highlighter);
+                    let to = if to == **state { Arc::clone(state) } else { Arc::new(to) };
+                    let entry = Highlighted { from: Arc::clone(state), to };
+                    let i = place.unwrap_or(highlighted.len());
+                    if i < highlighted.len() {
+                        highlighted[i] = entry;
+                    } else {
+                        line.set_metadata(*base + i);
+                        highlighted.push(entry);
+                    }
+                    above = Some(i);
+                    in_view |= visible;
+                }
+                if visible {
+                    if let Some(layout) = buffer.line_layout(font_system, line_i) {
+                        total_height += layout
+                            .iter()
+                            .map(|l| l.line_height_opt.unwrap_or(metrics.line_height))
+                            .sum::<f32>();
+                    }
+                }
+                line_i += 1;
+            }
+            if in_view {
+                buffer.set_redraw(true);
+            }
+        });
+        in_view
     }
 
     /// Draw the editor
@@ -266,6 +414,59 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
     }
 }
 
+/// Colours `line`, parsed from `state`; the state after it.
+fn highlight_line(
+    line: &mut BufferLine,
+    state: &(ParseState, ScopeStack),
+    syntax_system: &SyntaxSystem,
+    highlighter: &Highlighter<'_>,
+) -> (ParseState, ScopeStack) {
+    let (mut parse_state, scope_stack) = state.clone();
+    let mut highlight_state = HighlightState::new(highlighter, scope_stack);
+    let ops = parse_state
+        .parse_line(line.text(), &syntax_system.syntax_set)
+        .expect("failed to parse syntax");
+    let ranges =
+        RangedHighlightIterator::new(&mut highlight_state, &ops, line.text(), highlighter);
+
+    let attrs = line.attrs_list().defaults();
+    let mut attrs_list = AttrsList::new(&attrs);
+    let original_attrs = attrs.clone(); // Store a clone for comparison
+    for (style, _, range) in ranges {
+        let span_attrs = attrs
+            .clone() // Clone attrs for modification
+            .color(Color::rgba(
+                style.foreground.r,
+                style.foreground.g,
+                style.foreground.b,
+                style.foreground.a,
+            ))
+            //TODO: background
+            .style(if style.font_style.contains(FontStyle::ITALIC) {
+                Style::Italic
+            } else {
+                Style::Normal
+            })
+            .weight(if style.font_style.contains(FontStyle::BOLD) {
+                Weight::BOLD
+            } else {
+                Weight::NORMAL
+            })
+            .underline(if style.font_style.contains(FontStyle::UNDERLINE) {
+                UnderlineStyle::Single
+            } else {
+                UnderlineStyle::None
+            });
+        if span_attrs != original_attrs {
+            attrs_list.add_span(range, &span_attrs);
+        }
+    }
+
+    // This only resets the line if its attributes changed.
+    line.set_attrs_list(attrs_list);
+    (parse_state, highlight_state.path)
+}
+
 impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     fn buffer_ref(&self) -> &BufferRef<'buffer> {
         self.editor.buffer_ref()
@@ -308,144 +509,13 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
     }
 
     fn shape_as_needed(&mut self, font_system: &mut FontSystem, prune: bool) {
-        #[cfg(feature = "std")]
-        let now = std::time::Instant::now();
-
-        let cursor = self.cursor();
-        self.editor.with_buffer_mut(|buffer| {
-            if self.syntax_cache.len() > buffer.lines.len() {
-                self.syntax_cache.truncate(buffer.lines.len());
-                let target = buffer.lines.len().max(256);
-                if self.syntax_cache.capacity() > target.saturating_mul(2) {
-                    self.syntax_cache.shrink_to(target);
-                }
-            }
-            let metrics = buffer.metrics();
-            let scroll = buffer.scroll();
-            let scroll_end = scroll.vertical + buffer.size().1.unwrap_or(f32::INFINITY);
-            let mut total_height = 0.0;
-            let mut highlighted = 0;
-            for line_i in 0..buffer.lines.len() {
-                // Break out if we have reached the end of scroll and are past the cursor
-                if total_height > scroll_end && line_i > cursor.line {
-                    break;
-                }
-
-                let line = &mut buffer.lines[line_i];
-                if line.metadata().is_some() && line_i < self.syntax_cache.len() {
-                    //TODO: duplicated code!
-                    if line_i >= scroll.line && total_height < scroll_end {
-                        // Perform shaping and layout of this line in order to count if we have reached scroll
-                        match buffer.line_layout(font_system, line_i) {
-                            Some(layout_lines) => {
-                                for layout_line in layout_lines.iter() {
-                                    total_height +=
-                                        layout_line.line_height_opt.unwrap_or(metrics.line_height);
-                                }
-                            }
-                            None => {
-                                //TODO: should this be possible?
-                            }
-                        }
-                    }
-                    continue;
-                }
-                highlighted += 1;
-
-                let (mut parse_state, scope_stack) =
-                    if line_i > 0 && line_i <= self.syntax_cache.len() {
-                        self.syntax_cache[line_i - 1].clone()
-                    } else {
-                        (ParseState::new(self.syntax), ScopeStack::new())
-                    };
-                let mut highlight_state = HighlightState::new(&self.highlighter, scope_stack);
-                let ops = parse_state
-                    .parse_line(line.text(), &self.syntax_system.syntax_set)
-                    .expect("failed to parse syntax");
-                let ranges = RangedHighlightIterator::new(
-                    &mut highlight_state,
-                    &ops,
-                    line.text(),
-                    &self.highlighter,
-                );
-
-                let attrs = line.attrs_list().defaults();
-                let mut attrs_list = AttrsList::new(&attrs);
-                let original_attrs = attrs.clone(); // Store a clone for comparison
-                for (style, _, range) in ranges {
-                    let span_attrs = attrs
-                        .clone() // Clone attrs for modification
-                        .color(Color::rgba(
-                            style.foreground.r,
-                            style.foreground.g,
-                            style.foreground.b,
-                            style.foreground.a,
-                        ))
-                        //TODO: background
-                        .style(if style.font_style.contains(FontStyle::ITALIC) {
-                            Style::Italic
-                        } else {
-                            Style::Normal
-                        })
-                        .weight(if style.font_style.contains(FontStyle::BOLD) {
-                            Weight::BOLD
-                        } else {
-                            Weight::NORMAL
-                        })
-                        .underline(if style.font_style.contains(FontStyle::UNDERLINE) {
-                            UnderlineStyle::Single
-                        } else {
-                            UnderlineStyle::None
-                        });
-                    if span_attrs != original_attrs {
-                        attrs_list.add_span(range, &span_attrs);
-                    }
-                }
-
-                // Update line attributes. This operation only resets if the line changes
-                line.set_attrs_list(attrs_list);
-
-                // Perform shaping and layout of this line in order to count if we have reached scroll
-                if line_i >= scroll.line && total_height < scroll_end {
-                    match buffer.line_layout(font_system, line_i) {
-                        Some(layout_lines) => {
-                            for layout_line in layout_lines.iter() {
-                                total_height +=
-                                    layout_line.line_height_opt.unwrap_or(metrics.line_height);
-                            }
-                        }
-                        None => {
-                            //TODO: should this be possible?
-                        }
-                    }
-                }
-
-                let cache_item = (parse_state.clone(), highlight_state.path.clone());
-                if line_i < self.syntax_cache.len() {
-                    if self.syntax_cache[line_i] != cache_item {
-                        self.syntax_cache[line_i] = cache_item;
-                        if line_i + 1 < buffer.lines.len() {
-                            buffer.lines[line_i + 1].reset();
-                        }
-                    }
-                } else {
-                    buffer.lines[line_i].set_metadata(self.syntax_cache.len());
-                    self.syntax_cache.push(cache_item);
-                }
-            }
-
-            if highlighted > 0 {
-                buffer.set_redraw(true);
-                #[cfg(feature = "std")]
-                log::debug!(
-                    "Syntax highlighted {} lines in {:?}",
-                    highlighted,
-                    now.elapsed()
-                );
-            }
-        });
-
+        self.highlight(font_system);
+        let scroll = self.with_buffer(Buffer::scroll);
         self.editor.shape_as_needed(font_system, prune);
+        // The cursor may have brought other lines into view.
+        if self.with_buffer(Buffer::scroll) != scroll && self.highlight(font_system) {
+            self.editor.shape_as_needed(font_system, prune);
+        }
     }
 
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
@@ -502,5 +572,116 @@ impl BorrowedWithFontSystem<'_, SyntaxEditor<'_, '_>> {
         F: FnMut(i32, i32, u32, u32, Color),
     {
         self.inner.draw(self.font_system, cache, f);
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::*;
+    use crate::{Attrs, Metrics, Scroll};
+
+    const CODE: &str = "fn a() {\n    let x = \"one\";\n}\n/* a\nb */\nstruct S;\n";
+
+    fn editor<'a>(system: &'a SyntaxSystem, fonts: &mut FontSystem, text: &str) -> SyntaxEditor<'a, 'static> {
+        let mut buffer = Buffer::new(fonts, Metrics::new(15.0, 24.0));
+        buffer.set_size(Some(800.0), Some(240.0));
+        buffer.set_text(text, &Attrs::new(), Shaping::Basic, None);
+        let mut editor = SyntaxEditor::new(buffer, system, "base16-eighties.dark").unwrap();
+        editor.syntax_by_extension("rs");
+        editor
+    }
+
+    /// Calls until nothing is pending.
+    fn settle(editor: &mut SyntaxEditor, fonts: &mut FontSystem) {
+        for _ in 0..100_000 {
+            editor.shape_as_needed(fonts, true);
+            if !editor.highlight_pending() {
+                return;
+            }
+        }
+        panic!("the highlighting never ends");
+    }
+
+    fn colours(editor: &SyntaxEditor, lines: core::ops::Range<usize>) -> Vec<AttrsList> {
+        editor.with_buffer(|b| b.lines[lines].iter().map(|l| l.attrs_list().clone()).collect())
+    }
+
+    /// The lines in view are as those of the same text just opened.
+    fn as_new(system: &SyntaxSystem, fonts: &mut FontSystem, edited: &SyntaxEditor) {
+        let (text, scroll) = edited.with_buffer(|b| {
+            let lines: Vec<_> = b.lines.iter().map(|l| l.text()).collect();
+            (lines.join("\n"), b.scroll())
+        });
+        let mut new = editor(system, fonts, &text);
+        new.with_buffer_mut(|b| b.set_scroll(scroll));
+        settle(&mut new, fonts);
+        let end = edited.with_buffer(|b| b.lines.len()).min(scroll.line + 10);
+        assert_eq!(colours(edited, scroll.line..end), colours(&new, scroll.line..end));
+    }
+
+    #[test]
+    fn only_the_lines_in_view_are_highlighted_at_the_top() {
+        let (system, mut fonts) = (SyntaxSystem::new(), FontSystem::new());
+        // 240 is a whole number of lines, and 0 is before the first size.
+        for height in [250.0, 240.0, 0.0] {
+            let mut e = editor(&system, &mut fonts, &CODE.repeat(200));
+            e.with_buffer_mut(|b| b.set_size(Some(800.0), Some(height)));
+            settle(&mut e, &mut fonts);
+            assert!(e.highlighted.len() <= 11, "{height}: {}", e.highlighted.len());
+        }
+    }
+
+    #[test]
+    fn an_edit_is_highlighted_once_and_as_if_just_opened() {
+        let (system, mut fonts) = (SyntaxSystem::new(), FontSystem::new());
+        let mut e = editor(&system, &mut fonts, &CODE.repeat(200));
+        let end = Cursor::new(1100, 0);
+        e.set_cursor(end);
+        settle(&mut e, &mut fonts);
+        as_new(&system, &mut fonts, &e);
+        let paste = CODE.repeat(20);
+        let edits: [(Cursor, Cursor, &str); 6] = [
+            (Cursor::new(300, 0), Cursor::new(300, 0), &paste),
+            (Cursor::new(500, 0), Cursor::new(560, 0), ""),
+            (Cursor::new(1090, 0), Cursor::new(1090, 0), "/* "),
+            (Cursor::new(1090, 0), Cursor::new(1090, 3), ""),
+            (Cursor::new(2, 0), Cursor::new(2, 0), "\"open\n"),
+            (Cursor::new(1, 0), Cursor::new(3, 0), "/*\n"),
+        ];
+        for (from, to, text) in edits {
+            e.delete_range(from, to);
+            e.insert_at(from, text, None);
+            settle(&mut e, &mut fonts);
+            as_new(&system, &mut fonts, &e);
+            // Nothing more to do the next time.
+            assert!(!e.highlight(&mut fonts));
+        }
+    }
+
+    #[test]
+    fn what_edits_leave_behind_is_let_go() {
+        let (system, mut fonts) = (SyntaxSystem::new(), FontSystem::new());
+        let mut e = editor(&system, &mut fonts, CODE);
+        for _ in 0..2000 {
+            e.insert_at(Cursor::new(1, 0), "x", None);
+            e.shape_as_needed(&mut fonts, true);
+            e.delete_range(Cursor::new(1, 0), Cursor::new(1, 1));
+            e.shape_as_needed(&mut fonts, true);
+        }
+        assert!(e.highlighted.len() <= 257);
+        as_new(&system, &mut fonts, &e);
+    }
+
+    #[test]
+    fn far_down_the_view_is_coloured_at_once() {
+        let (system, mut fonts) = (SyntaxSystem::new(), FontSystem::new());
+        let mut e = editor(&system, &mut fonts, &CODE.repeat(4000));
+        e.with_buffer_mut(|b| b.set_scroll(Scroll::new(20_000, 0.0, 0.0)));
+        e.shape_as_needed(&mut fonts, true);
+        assert!(e.highlight_pending());
+        let guessed = colours(&e, 20_000..20_010);
+        assert!(guessed.iter().any(|l| l.spans_iter().next().is_some()));
+        settle(&mut e, &mut fonts);
+        as_new(&system, &mut fonts, &e);
     }
 }
