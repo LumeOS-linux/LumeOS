@@ -1074,6 +1074,31 @@ impl SceneClient {
         Some(out)
     }
 
+    /// Whether the app says that `element` is a search field: there an Enter sends nothing to anybody.
+    pub async fn is_for_searching(&self, element: &Element) -> bool {
+        #[cfg(test)]
+        if tests::SEARCHES.get() {
+            return true;
+        }
+        let Ok(conn) = self.connection().await else { return false };
+        says_it_searches(&conn, &element.obj).await
+    }
+
+    /// The same of what has the keyboard now in the window `id`.
+    pub async fn keyboard_is_in_a_search(&self, id: &str) -> bool {
+        #[cfg(test)]
+        if tests::SEARCHES.get() {
+            return true;
+        }
+        let Some(scene) = self.latest().await.filter(|scene| scene.window_id == id) else { return false };
+        let Ok(conn) = self.connection().await else { return false };
+        // The scene may be older than the focus, so each field is asked.
+        let asked = join_all(scene.elements.iter().filter(|e| e.is_editable()).map(|e| read_states(&conn, &e.obj))).await;
+        let fields = scene.elements.iter().filter(|e| e.is_editable()).zip(asked);
+        let used: Vec<_> = fields.filter(|(_, states)| states.is_some_and(|s| s >> STATE_FOCUSED & 1 == 1)).collect();
+        !used.is_empty() && join_all(used.iter().map(|(e, _)| says_it_searches(&conn, &e.obj))).await.into_iter().all(|yes| yes)
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         #[cfg(test)]
@@ -1190,6 +1215,19 @@ async fn read_states(conn: &zbus::Connection, obj: &ObjRef) -> Option<u64> {
     let reply = call(conn, obj, ACCESSIBLE, "GetState", &()).await?;
     let words: Vec<u32> = reply.body().deserialize().ok()?;
     Some(u64::from(words.first().copied()?) | u64::from(words.get(1).copied().unwrap_or(0)) << 32)
+}
+
+async fn says_it_searches(conn: &zbus::Connection, obj: &ObjRef) -> bool {
+    let (role, more) = tokio::join!(call(conn, obj, ACCESSIBLE, "GetRoleName", &()), call(conn, obj, ACCESSIBLE, "GetAttributes", &()));
+    let role: Option<String> = role.and_then(|reply| reply.body().deserialize().ok());
+    let more: Option<HashMap<String, String>> = more.and_then(|reply| reply.body().deserialize().ok());
+    is_a_search(&role.unwrap_or_default(), &more.unwrap_or_default())
+}
+
+/// No role number says it: GTK 4 has it in the name of the role, and a browser in what the page says of the field.
+fn is_a_search(role: &str, more: &HashMap<String, String>) -> bool {
+    let says = |key: &str, what: &str| more.get(key).is_some_and(|said| said.split_whitespace().any(|word| word == what));
+    role == "search box" || says("xml-roles", "searchbox") || says("text-input-type", "search")
 }
 
 async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
@@ -1764,6 +1802,20 @@ pub(crate) mod tests {
     thread_local! {
         /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
         pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    thread_local! {
+        /// The field of the test is one to search with.
+        pub(crate) static SEARCHES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn a_search_field_is_one_that_says_so() {
+        let more = |key: &str, said: &str| HashMap::from([(key.to_string(), said.to_string())]);
+        assert!(is_a_search("search box", &HashMap::new()) && is_a_search("entry", &more("xml-roles", "searchbox")) && is_a_search("entry", &more("text-input-type", "search")));
+        for (role, more) in [("entry", HashMap::new()), ("", HashMap::new()), ("entry", more("xml-roles", "textbox")), ("entry", more("placeholder-text", "search")), ("entry", more("text-input-type", "text"))] {
+            assert!(!is_a_search(role, &more), "{role} {more:?}");
+        }
     }
 
     pub(super) fn words() -> Option<Vec<Words>> {

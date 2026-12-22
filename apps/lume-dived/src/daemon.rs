@@ -175,6 +175,8 @@ pub(crate) struct SharedState {
     unsure_text: bool,
     /// What may have happened in the request before, which lost the controls. The next one begins with it.
     unsettled: Option<(String, Instant)>,
+    /// What the Dive asked about when the last request ended.
+    asked: Option<Asked>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -299,6 +301,7 @@ impl SharedState {
             ran_once: Vec::new(),
             unsure_text: false,
             unsettled: None,
+            asked: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -402,6 +405,7 @@ impl SharedState {
         if mode == DiveMode::Act && enabled {
             return;
         }
+        self.asked = None;
         if ends {
             // The user may have stopped it already, and reads that.
             let why = *self.stopped_by.get_or_insert(if enabled { LOOKS_ONLY } else { TURNED_OFF });
@@ -420,6 +424,7 @@ impl SharedState {
     /// The Dive is off: what runs ends, and what was read of the screen is forgotten. The warm models
     /// end in `rest`, which has to wait for them.
     fn go_dark(&mut self) {
+        self.asked = None;
         let turn = self.turns;
         if self.turn_open {
             self.stopped_by.get_or_insert(TURNED_OFF);
@@ -506,14 +511,25 @@ impl SharedState {
         front.acted = Some((Instant::now(), what));
     }
 
-    /// The Dive goes to the window `id`. The first one of a program that the user named is the one meant, unless the
-    /// request has one of it. That the model chose it says nothing otherwise.
-    pub(crate) fn goes_to(&mut self, id: &str) {
+    /// The Dive goes to the window `id` on purpose. From here on it is of the request if the user said it, as long as
+    /// what is in front was not closed or put away before that, or they said it for after that. Of a program that has
+    /// several it is the first one, unless the request has one of it. `is_a_button`: what the user said to click is
+    /// there in the window before.
+    pub(crate) fn goes_to(&mut self, id: &str, is_a_button: bool) {
+        let shut = self.front.shut(&self.wm_state);
+        let front = &mut self.front;
+        if let Some(cited) = front.cited.get_mut(id) {
+            cited.is_a_button = is_a_button;
+            cited.went |= (!shut || cited.said.after) && !is_a_button;
+            return;
+        }
+        let Some(after) = front.programs.get(id).map(|(_, after)| *after).filter(|after| !shut || *after) else { return };
         let windows = &self.wm_state.windows;
-        let Some(to) = windows.iter().find(|w| w.id == id && self.front.programs.contains_key(id)) else { return };
-        if !windows.iter().any(|w| w.app_id == to.app_id && self.front.ours.contains(&w.id)) {
-            self.front.takes(to);
-            self.front.chosen.push((to.id.clone(), false));
+        let program = |id: &String| windows.iter().find(|w| w.id == *id).map(|w| &w.app_id);
+        let to = program(&id.to_string());
+        if !front.ours.iter().chain(front.cited.keys()).any(|other| program(other) == to) {
+            front.cited.insert(id.into(), Cited { said: named::Cited { after, ..named::Cited::default() }, went: true, ..Cited::default() });
+            front.chosen.push(id.into());
         }
     }
 
@@ -521,6 +537,15 @@ impl SharedState {
     /// presses. It holds for every try of it.
     pub(crate) fn asks_for_a_window(&mut self, asks: bool) {
         self.front.asks = asks;
+    }
+
+    /// Whoever presses Enter says it before, and takes it back after.
+    pub(crate) fn searches(&mut self, searches: bool) {
+        self.front.in_a_search = searches;
+    }
+
+    pub(crate) fn in_a_search(&self) -> bool {
+        self.front.in_a_search
     }
 
     /// The program that is about to open, or show `url`, so that a window of it is known when it was there all along.
@@ -558,51 +583,116 @@ impl SharedState {
         self.front.begin(&self.wm_state, self.last_front.as_deref(), prompt);
     }
 
+    /// The same, for the answer to a question of the Dive: the request `asked` goes on with its windows. `false` when
+    /// the answer says no window that is there.
+    fn goes_on_in_front(&mut self, prompt: &str, asked: &Asked) -> bool {
+        let Some(said) = named::Said::answer(prompt).map(|answer| answer.windows(&self.wm_state, None)) else { return false };
+        if said.cited.is_empty() && said.several.is_empty() {
+            return false;
+        }
+        self.begins_in_front(&asked.prompt);
+        let front = &mut self.front;
+        front.round = asked.round;
+        front.sent_in.clone_from(&asked.sent_in);
+        front.no_sending.clone_from(&asked.sent_in);
+        // What the window in front is now was of no request before.
+        front.ours = asked.ours.iter().filter(|id| front.began.contains_key(*id)).cloned().collect();
+        // One word of the answer that is of a single window says which of the others it is.
+        if said.cited.is_empty() {
+            front.several.extend(said.several);
+        }
+        for (id, said) in said.cited {
+            if asked.to_close {
+                front.closes.insert(id.clone());
+            }
+            front.spared.remove(&id);
+            front.cited.insert(id, Cited { said: named::Cited { after: true, ..said }, ..Cited::default() });
+        }
+        true
+    }
+
     /// Whether the last input was a click or an Enter, which may open a link.
     pub(crate) fn pressed(&mut self, presses: bool) {
         self.front.presses = presses;
     }
 
-    /// Ends the request instead of an act on the window `id`, which is none of it: see [`Front::ours`]. An act on a
-    /// whole window (`whole`) may also be on one that the user said a word of, and on any of those that were there, when
-    /// they said all of them. Of those that go by the same word none is closed or put away: the user says which. The
-    /// rest of a request that lost its window may still be told.
-    pub(crate) fn keeps_off(&mut self, id: &str, whole: bool) -> bool {
-        if self.may_act_on(id, whole) {
-            return false;
+    /// Refuses an act on the window `id` that is none of the request, see [`Front::accepts`], and ends that. One that the
+    /// user said ends nothing while it may still be: the model goes there first.
+    pub(crate) fn keeps_off(&mut self, id: &str, on: On) -> Result<(), &'static str> {
+        if self.may_act_on(id, on) {
+            return Ok(());
+        }
+        let front = &self.front;
+        let shut = front.shut(&self.wm_state);
+        if on == On::Inside && !shut {
+            if front.cited.get(id).is_some_and(|cited| cited.is_a_button) {
+                return Err(IS_A_BUTTON);
+            }
+            if front.cited.contains_key(id) || front.programs.contains_key(id) && !front.chosen.iter().any(|chosen| front.programs.get(chosen).is_some_and(|(name, _)| *name == front.programs[id].0)) {
+                return Err(GO_FIRST);
+            }
         }
         let there = |id: &String| self.wm_state.windows.iter().any(|w| w.id == *id);
-        let front = &self.front;
-        let why = if let Some(alike) = front.alike.iter().find(|alike| whole && alike.contains(id)) {
-            self.front.which = self.wm_state.windows.iter().filter(|w| alike.contains(&w.id)).map(|w| called(w, &self.config)).collect();
+        let several = front.several.iter().find(|several| several.contains(id) && !front.spared.contains(id));
+        let why = if let Some(several) = several {
+            self.front.which = self.wm_state.windows.iter().filter(|w| several.contains(&w.id)).map(|w| called(w, &self.config)).collect();
+            self.front.to_close = on != On::Inside;
             Left::Which
         } else if front.heard.contains(id) || in_front(&self.wm_state).is_some_and(|w| front.ours.contains(&w.id)) {
             // They said it in another way, or their window is still where it was.
             Left::Elsewhere
-        } else if front.away.as_ref().is_some_and(|away| !there(away)) {
+        } else if front.ours.iter().any(|id| front.began.contains_key(id) && !there(id)) {
             Left::Closed
-        } else {
+        } else if front.put_away {
             Left::PutAway
+        } else {
+            Left::Elsewhere
         };
         self.leave(why);
-        true
+        Err(STOPPED)
     }
 
     /// Whether an act may go to the window `id`, or be on the whole of it.
-    pub(crate) fn may_act_on(&self, id: &str, whole: bool) -> bool {
+    pub(crate) fn may_act_on(&self, id: &str, on: On) -> bool {
         let front = &self.front;
-        if !self.turn_open || self.mode() != DiveMode::Act || !front.known && front.ours.is_empty() {
-            return true;
+        !self.turn_open || self.mode() != DiveMode::Act || !front.known && front.ours.is_empty() || front.accepts(&self.wm_state, id, on)
+    }
+
+    /// The Dive closed the window `id`, or put it away. What the user said before that is no more of the request, unless
+    /// it did something there.
+    pub(crate) fn puts_away(&mut self, id: &str) {
+        self.front.put_away |= self.front.ours.contains(id) || self.front.cited.get(id).is_some_and(|cited| cited.used);
+    }
+
+    /// Input went out to the window `id`. `sends`: with an Enter, or on a button that sends.
+    fn used(&mut self, id: &str, sends: bool) {
+        if let Some(cited) = self.front.cited.get_mut(id) {
+            cited.used = true;
         }
-        // That the Dive went to it does not say that it is the one to close.
-        let guessed = whole && !front.mentioned.contains(id) && front.chosen.iter().any(|(chosen, _)| chosen == id);
-        front.ours.contains(id) && !guessed || whole && (front.mentioned.contains(id) || front.all && front.began.contains_key(id))
+        self.front.last_used = Some(id.into());
+        if sends {
+            self.sent_in(id);
+        }
+    }
+
+    /// Something was sent in the window `id`, as far as anybody can tell.
+    pub(crate) fn sent_in(&mut self, id: &str) {
+        if let Some(w) = self.wm_state.windows.iter().find(|w| w.id == id) {
+            self.front.sent_in.push((w.id.clone(), w.title.clone()));
+        }
+    }
+
+    /// Whether something was sent in the window `id` before the Dive asked, and it shows the same as then: whatever the
+    /// text is now, it would be the second one.
+    pub(crate) fn was_sent_in(&self, id: &str) -> bool {
+        let Some(w) = self.wm_state.windows.iter().find(|w| w.id == id) else { return false };
+        self.front.no_sending.iter().any(|(sent, title)| *sent == w.id && same_title(title, &w.title, false))
     }
 
     /// Whether the window the model decided on is gone, and another one is in front that it did not see yet.
     pub(crate) fn looks_first(&self) -> bool {
         let front = in_front(&self.wm_state).map(|w| &w.id);
-        front.is_some_and(|front| self.front.ours.contains(front)) && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
+        front.is_some_and(|front| self.front.accepts(&self.wm_state, front, On::Inside)) && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
     }
 
     /// Whose the window in front is, as far as the request knows.
@@ -610,7 +700,7 @@ impl SharedState {
     pub(crate) fn whose_is_the_front(&self) -> Whose {
         match in_front(&self.wm_state) {
             Some(_) if self.front.doubt.is_some() => Whose::Unknown,
-            Some(front) if self.front.ours.contains(&front.id) => Whose::Request,
+            Some(front) if self.front.accepts(&self.wm_state, &front.id, On::Inside) => Whose::Request,
             Some(_) => Whose::User,
             None => Whose::Unknown,
         }
@@ -712,6 +802,7 @@ impl SharedState {
 
     /// The user took the controls back: whatever runs stops.
     fn user_stopped(&mut self, reason: DiveAbortReason) {
+        self.asked = None;
         let why = if reason == DiveAbortReason::SessionLocked { LOCKED } else { ESCAPED };
         // What stopped the turn before this stays, unless it was only that the lease went: Esc took it.
         let why = self.stopped_by.filter(|before| self.turn_open && *before != LOST).unwrap_or(why);
@@ -1178,33 +1269,108 @@ struct Front {
     /// A window that floats and left the list: lume-comp 25 does not list it while its title bar is dragged, and nothing
     /// has the focus meanwhile.
     held: Option<(lume_wm::WmWindow, Instant)>,
-    /// The last window of the request that was in front.
-    away: Option<String>,
     /// The request began, with the windows of `began`, also when none of them was in front.
     known: bool,
-    /// The windows of the request, and no act goes to any other. Only [`Front::begin`] and [`Front::takes`] put one
-    /// here: the one it began on, those the user named, what the Dive opened, a dialog or a window that its act asked
-    /// for, the browser that a link brought, the one on the desktop the user sent it to, and another id of any.
+    /// The windows of the request: the one it began on, what the Dive opened, a dialog or a window that its act asked for,
+    /// the browser that a link brought, the one on the desktop the user sent it to, and another id of any. Only
+    /// [`Front::begin`] and [`Front::takes`] put one here. No act goes to any other but one of `cited`.
     ours: HashSet<String>,
-    /// Those that the user said a word of: enough to close one or put it away, and not to act in it.
-    mentioned: HashSet<String>,
+    /// Those that the user said: see [`Front::accepts`].
+    cited: HashMap<String, Cited>,
     /// The windows that go by the same word that the user said, for each such word.
-    alike: Vec<HashSet<String>>,
-    /// The titles of those that the user has to choose from.
-    which: Vec<String>,
+    several: Vec<HashSet<String>>,
+    /// The windows of a program that the user named and that has more than one: what it is called, and whether they
+    /// said it after something was to be closed. Then those the Dive went to first.
+    programs: HashMap<String, (String, bool)>,
+    chosen: Vec<String>,
+    /// Those to close or to put away, and those that a "fecha" alone means after what was done in them.
+    closes: HashSet<String>,
+    then_closes: HashSet<String>,
+    /// Those the user said to leave alone.
+    spared: HashSet<String>,
     /// Those that go by any word that the user said.
     heard: HashSet<String>,
-    /// Those the Dive went to first, of several of a program that the user named, and whether it did something there.
-    chosen: Vec<(String, bool)>,
+    /// The Dive closed a window of the request, or put it away.
+    put_away: bool,
+    /// The last window that got input, and those in which something was sent, with what they showed.
+    last_used: Option<String>,
+    sent_in: Vec<(String, String)>,
+    /// The same of before the Dive asked in which window to go on: nothing is sent there again.
+    no_sending: Vec<(String, String)>,
+    /// The Enter that is on its way goes to a search field, which sends nothing.
+    in_a_search: bool,
+    /// The names that the user has to choose from, and whether that is to close one.
+    which: Vec<String>,
+    to_close: bool,
+    /// What they asked for, and how often the Dive asked back.
+    prompt: String,
+    round: u8,
     /// What came to the front because the one over it closed.
     uncovered: Option<String>,
-    /// The user said all the windows, or a desktop, and which.
-    all: bool,
+    /// The desktop that the user said, and which.
     desktop: Option<Option<i32>>,
-    /// The windows of the programs that the user named, however many each has, and what each program is called.
-    programs: HashMap<String, String>,
     /// The last act was a click or an Enter.
     presses: bool,
+}
+
+/// A window that the user said.
+#[derive(Debug, Clone, Default)]
+struct Cited {
+    said: named::Cited,
+    /// The Dive went there on purpose, while that counted. Being left in front is not that.
+    went: bool,
+    /// It did something there.
+    used: bool,
+    is_a_button: bool,
+}
+
+/// What an act is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum On {
+    /// Something in the window.
+    Inside,
+    /// The window is closed.
+    Closed,
+    /// It is put away, or somewhere else.
+    Moved,
+}
+
+/// A request that ended with a question of the Dive, kept for the answer and in memory alone.
+#[derive(Debug)]
+struct Asked {
+    at: Instant,
+    prompt: String,
+    /// What the user read.
+    question: String,
+    ours: HashSet<String>,
+    sent_in: Vec<(String, String)>,
+    /// What went out, in the words the user read.
+    done: Option<String>,
+    to_close: bool,
+    round: u8,
+}
+
+impl Asked {
+    const COUNTS: Duration = Duration::from_secs(60);
+
+    /// What the model has to know: it may have no memory of the request.
+    fn for_the_model(&self) -> String {
+        let done = self.done.as_deref().unwrap_or("Nada saiu.");
+        format!(
+            "BEFORE THIS (written by Lume Dive): the user asked: {:?}. The Dive stopped and asked: {:?}. What the user says now is the answer, \
+             and says in which window to go on. ALREADY DONE: {done:?} Do only what is left of that request, in that window, and never again what was done.\n",
+            self.prompt, self.question
+        )
+    }
+}
+
+/// Whether the user lets go of what the Dive asked about.
+fn lets_go(answer: &str) -> bool {
+    const WORDS: &[&str] = &["nao", "deixa", "deixe", "pra", "para", "la", "cancela", "cancele", "cancelar", "nenhuma", "nenhum", "esquece", "esqueca", "nada", "no", "cancel", "never", "mind", "forget", "it", "none"];
+    const SAYS: &[&str] = &["nao", "deixa", "deixe", "cancela", "cancele", "cancelar", "nenhuma", "nenhum", "esquece", "esqueca", "cancel", "never", "forget", "none"];
+    let answer = crate::router::fold_accents(answer);
+    let words: Vec<&str> = answer.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    words.iter().any(|word| SAYS.contains(word)) && words.iter().all(|word| WORDS.contains(word))
 }
 
 #[derive(Debug)]
@@ -1365,11 +1531,38 @@ impl Front {
     /// opened in it.
     const AT_ONCE: Duration = Duration::from_secs(1);
 
-    /// A program that never opens is not waited for: a window of it that comes later is of the user. A small app took
-    /// up to 1.1 s in a VM, and a browser on a busy machine takes many times that.
     /// How long the user may drag a window of the request.
     const DRAGGED: Duration = Duration::from_secs(10);
+    /// A program that never opens is not waited for: a window of it that comes later is of the user. A small app took
+    /// up to 1.1 s in a VM, and a browser on a busy machine takes many times that.
     const OPENS: Duration = Duration::from_secs(20);
+
+    /// Whether a window that was there and that the request worked in is gone, or was put away. What is in front after
+    /// that is only what was behind.
+    fn shut(&self, wm: &WmState) -> bool {
+        let used = self.cited.iter().filter(|(_, cited)| cited.used).map(|(id, _)| id);
+        self.put_away || self.ours.iter().filter(|id| self.began.contains_key(*id)).chain(used).any(|id| !wm.windows.iter().any(|w| w.id == *id))
+    }
+
+    /// Whether an act may be on the window `id`. A word of the user may be of something else than a window, so one that
+    /// they said counts once the Dive went there on purpose, while the one it began in is still there. After that only
+    /// those count that they said for then, and those in which it did something.
+    fn accepts(&self, wm: &WmState, id: &str, on: On) -> bool {
+        let ours = self.ours.contains(id);
+        let cited = self.cited.get(id).is_some_and(|cited| cited.used || if self.shut(wm) { cited.said.after } else { cited.said.sure || cited.went });
+        match on {
+            On::Inside => ours || cited && !self.cited[id].is_a_button,
+            _ if self.spared.contains(id) => false,
+            On::Closed => ours || self.closes.contains(id) || self.then_closes.contains(id) && self.last_used.as_deref() == Some(id),
+            // "ponha a receita ao lado"
+            On::Moved => ours || self.closes.contains(id) || cited || self.cited.contains_key(id) && !self.shut(wm),
+        }
+    }
+
+    /// Whether the Dive is at work in the window `id`.
+    fn has(&self, id: &str) -> bool {
+        self.ours.contains(id) || self.cited.get(id).is_some_and(|cited| cited.used || cited.went)
+    }
 
     fn begin(&mut self, wm: &WmState, last: Option<&str>, prompt: &str) {
         // One that is put away, or on another desktop, is not what the user looks at.
@@ -1377,23 +1570,29 @@ impl Front {
         let front = in_front(wm).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last && shown(w)));
         self.program = front.map(|w| (w.app_id.clone(), w.pid)).unwrap_or_default();
         self.last = front.map(|w| w.id.clone());
-        self.away.clone_from(&self.last);
         (self.began, self.stood, self.known) = (names(wm), names(wm), true);
+        self.ours = self.last.iter().cloned().collect();
+        self.prompt = prompt.into();
         let said = named::Said::of(prompt);
-        let named::Windows { named, mentioned, alike, heard } = said.windows(wm);
-        self.ours = self.last.iter().cloned().chain(named).collect();
-        (self.mentioned, self.alike, self.heard) = (mentioned, alike, heard);
-        (self.all, self.desktop, self.programs) = (said.all_windows(), said.desktop(), said.of_programs(wm));
+        self.desktop = said.desktop();
+        let named::Windows { cited, several, programs, closes, then_closes, spared, heard } = said.windows(wm, self.last.as_deref());
+        self.cited = cited.into_iter().map(|(id, said)| (id, Cited { said, ..Cited::default() })).collect();
+        (self.several, self.programs, self.closes, self.then_closes, self.spared, self.heard) = (several, programs, closes, then_closes, spared, heard);
     }
 
     /// The window `w` is one of the request from here on.
     fn takes(&mut self, w: &lume_wm::WmWindow) {
         self.ours.insert(w.id.clone());
-        self.away = Some(w.id.clone());
         self.has_opened(w);
         if let Some((_, what @ (Brings::Any | Brings::Opened { .. }))) = &mut self.acted {
             *what = Brings::This(w.id.clone());
         }
+    }
+
+    /// Another window takes the place of `id`, which did not close then.
+    fn instead_of(&mut self, id: &str) {
+        self.ours.remove(id);
+        self.cited.remove(id);
     }
 
     /// What the Dive opened shows in `w`, if it is of that program: only a splash may still come before its window.
@@ -1420,12 +1619,15 @@ impl Front {
             let late = since.elapsed() >= Self::AT_ONCE;
             // The next page of an assistant: its window takes the place of the one before, a moment later. So that one
             // is given its second, whatever the app says of the new one.
-            let may_go = new && self.ours.contains(&from);
+            let may_go = new && self.has(&from);
             let replaced = may_go && !late && there(then, &from) && !there(wm, &from);
             let over = late || dialog == Some(false) && !(may_go && there(wm, &from));
             let brought = wm.windows.iter().find(|w| w.id == to && (dialog == Some(true) || replaced || !over && self.is_another(w)));
             if let Some(w) = brought {
                 self.doubt = None;
+                if replaced {
+                    self.instead_of(&from);
+                }
                 self.takes(w);
             } else if over && !busy && front.is_none_or(|w| w.id != from) {
                 self.doubt = None;
@@ -1467,7 +1669,10 @@ impl Front {
             });
             let swapped = gone && same && (there(then, &before) || dropped);
             let asked = self.acted.is_some() && recent && (is_portal(now) || same && self.asks);
-            if opened || asked || swapped && self.ours.contains(&before) {
+            if opened || asked || swapped && self.has(&before) {
+                if swapped {
+                    self.instead_of(&before);
+                }
                 self.takes(now);
                 // One act asks for one window.
                 self.asks &= opened;
@@ -1576,6 +1781,16 @@ const SWITCHED: &str = "Parei: você trocou de janela.";
 const FRONT_MOVED: &str = "Parei: a janela da frente mudou.";
 const CLOSED: &str = "Parei: a janela fechou, e na frente ficou outra que você não citou. Diga o nome dela para eu continuar.";
 const PUT_AWAY: &str = "Parei: a janela do pedido saiu da frente, e ficou outra que você não citou. Diga o nome dela para eu continuar.";
+/// For the model: the user said this window, but the word may as well be of something in the one in front.
+const GO_FIRST: &str = "that window is not the one in front, so nothing was sent: bring it up first, with focus_window in `window`, and only then act in it";
+/// For the model: what the user said to click is in the window before.
+const IS_A_BUTTON: &str = "the user said to click something of that name, and it is in the window before this one, so nothing was sent: go back there with \
+     focus_window and click on it";
+/// For the model, and for the user in plain words.
+pub(crate) const SENT_ALREADY: &str = "something was sent in this window already for this request, so nothing more was sent there";
+const DROPPED: &str = "Tudo bem, parei por aqui.";
+/// The Dive asked twice.
+const NOT_FOUND: &str = "Parei: ainda não sei em qual janela. Peça de novo e diga o nome dela.";
 const ELSEWHERE: &str = "Parei: o próximo passo seria em outra janela. Diga em qual.";
 const WHICH: &str = "Parei: mais de uma janela tem esse nome.";
 const NEW_BROWSER: &str = "Parei: apareceu uma janela nova do navegador, talvez aberta pelo que acabei de fazer. Se for ela, é só pedir para eu continuar.";
@@ -2249,6 +2464,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 let vis = st.hud_visible;
                 if !vis {
                     st.stopped_by = Some(HIDDEN);
+                    st.asked = None;
                     st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
                     st.clear_overlays();
                 }
@@ -2285,6 +2501,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::Stop => {
             let mut st = shared.lock().await;
             st.stopped_by = Some(ASKED);
+            st.asked = None;
             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
             st.clear_overlays();
             // The voice ends its task too, whichever one runs.
@@ -2444,6 +2661,19 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     act_on_window(shared, action).await
 }
 
+/// Whether the user said to click something that goes by a word of the window `id`, and the window in front has it: then
+/// that is what they meant. Read only for such a word, and never once the request closed its window.
+async fn is_a_button_in_front(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
+    let word = {
+        let st = shared.lock().await;
+        let there = st.front.has(in_front(&st.wm_state).map_or("", |w| w.id.as_str())) && !st.front.shut(&st.wm_state);
+        st.front.cited.get(id).filter(|cited| there && !cited.used).and_then(|cited| cited.said.button.clone())
+    };
+    let Some(word) = word else { return false };
+    let screen = refresh_scene(shared, "named").await;
+    screen.window_id != id && screen.elements.iter().any(|e| crate::router::fold_accents(&e.name).split(|c: char| !c.is_alphanumeric()).any(|name| name == word))
+}
+
 /// The caller has just refreshed the windows.
 async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
     let _time = times::part(shared, Part::Hands).await;
@@ -2459,6 +2689,10 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         }
         st.comp.clone()
     };
+    if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
+        let is_a_button = is_a_button_in_front(shared, id).await;
+        shared.lock().await.goes_to(id, is_a_button);
+    }
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
@@ -3044,17 +3278,33 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         CLOSED | PUT_AWAY | NEW_BROWSER | ELSEWHERE => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what}")),
         _ => None,
     });
+    let asks = stopped.filter(|why| [CLOSED, PUT_AWAY, ELSEWHERE, WHICH].contains(why));
+    let done = st.proof.what_went(st.sent()).map(|(what, _)| what);
+    let went = if asks.is_some() && st.front.round > 1 { Some([Some(NOT_FOUND), done.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" ")) } else { went };
+    st.asked = asks.filter(|_| st.front.round < 2 && st.turn_of_outside.is_none()).map(|why| Asked {
+        at: Instant::now(),
+        prompt: std::mem::take(&mut st.front.prompt),
+        question: went.clone().unwrap_or_else(|| why.into()),
+        ours: std::mem::take(&mut st.front.ours),
+        sent_in: std::mem::take(&mut st.front.sent_in),
+        done,
+        to_close: st.front.to_close,
+        round: st.front.round + 1,
+    });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).unwrap_or(summary));
     // Of several windows of a program that the user named, they read which one it was.
     let mut summary = summary.to_string();
-    for (id, _) in st.front.chosen.iter().filter(|(_, used)| ok && *used) {
-        if let (Some(w), Some(program)) = (st.wm_state.windows.iter().find(|w| w.id == *id), st.front.programs.get(id)) {
+    for id in st.front.chosen.iter().filter(|id| ok && st.front.cited.get(*id).is_some_and(|cited| cited.used)) {
+        if let (Some(w), Some((program, _))) = (st.wm_state.windows.iter().find(|w| w.id == *id), st.front.programs.get(id)) {
             summary.push_str(&format!("\nUsei a janela {} ({program}).", called(w, &st.config)));
         }
     }
     let summary = summary.as_str();
     st.halt_motion();
-    st.ran_once.clear();
+    if st.asked.is_none() {
+        // The answer to the question goes on with it.
+        st.ran_once.clear();
+    }
     st.unsure_text = false;
     st.active_cancel = None;
     st.lease = None;
@@ -3174,7 +3424,7 @@ async fn start_prompt_turn(
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
     let entered = Instant::now();
-    let (turn, stops) = {
+    let (turn, stops, asked) = {
         let mut st = shared.lock().await;
         // The one before, when it did not end.
         tell_times(&mut st, End::Replaced);
@@ -3198,13 +3448,27 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::from(st.sent());
-        st.ran_once.clear();
+        // It counts for the next request alone.
+        let asked = st.asked.take().filter(|asked| asked.at.elapsed() < Asked::COUNTS && st.turn_of_outside.is_none() && mode_override != Some(DiveMode::Guide));
+        if asked.as_ref().is_none_or(|_| named::Said::answer(&prompt).is_none()) {
+            st.ran_once.clear();
+        }
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        (st.turns, st.stops)
+        (st.turns, st.stops, asked)
     };
+    if asked.is_some() && lets_go(&prompt) {
+        {
+            // It ends before it is given a generation of its own.
+            let mut st = shared.lock().await;
+            if st.turns == turn {
+                st.turn_gen = st.halt.load(Ordering::Acquire);
+            }
+        }
+        return finish_reflex_turn(shared, turn, true, DROPPED.into()).await;
+    }
     open_comp_turn(shared, turn).await;
     {
         let st = shared.lock().await;
@@ -3219,7 +3483,13 @@ async fn start_prompt_turn(
         let focus_read = refresh_windows(shared).await;
         let mut st = shared.lock().await;
         if st.turns == turn {
-            st.begins_in_front(&prompt);
+            if let Some(asked) = asked.filter(|asked| st.goes_on_in_front(&prompt, asked)) {
+                trace::emit("front.answered", json!({ "round": asked.round }));
+                st.unsettled = Some((asked.for_the_model(), Instant::now()));
+            } else {
+                st.ran_once.clear();
+                st.begins_in_front(&prompt);
+            }
         }
         if st.turns != turn {
             // Another prompt took over while the windows were read.
@@ -3562,6 +3832,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
+    (GO_FIRST, "a janela que você disse não veio para a frente"),
+    (IS_A_BUTTON, "o que você mandou clicar está em outra janela"),
+    (SENT_ALREADY, "já enviei uma mensagem aqui; peça de novo dizendo para quem"),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
     (crate::actions::MENU_OPEN, "há um menu aberto; o Esc o fecha"),
@@ -6052,8 +6325,10 @@ pub(crate) async fn dispatch(
     settle_lease(shared, lease, &result).await;
     if nothing {
         shared.lock().await.did_not_act(before);
-    } else if let Some((_, used)) = shared.lock().await.front.chosen.iter_mut().find(|(id, _)| *id == only.id) {
-        *used = true;
+    } else {
+        let mut st = shared.lock().await;
+        let sends = crate::brake::enters(&ops) && !st.in_a_search();
+        st.used(&only.id, sends);
     }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
@@ -11141,7 +11416,7 @@ pub(crate) mod tests {
             ("off-key", Brings::This("1".into()), without_1(), "salva e fecha", false),
             ("off-close", Brings::Any, without_1(), "salva e fecha", false),
             ("off-minimize", Brings::Any, names_two("Diário", "2"), "minimiza isto", false),
-            ("off-named", Brings::This("1".into()), without_1(), "feche o rascunho e clique em Salvar no Diário", true),
+            ("off-named", Brings::This("1".into()), without_1(), "feche o rascunho e clique no Diário", true),
         ] {
             let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Diário", "1"))]);
             let shared = acting(&sock);
@@ -11153,7 +11428,7 @@ pub(crate) mod tests {
             update_wm_state(&mut st, then);
             assert!(st.active_cancel.is_some(), "{name}: it may still answer");
             assert_eq!(st.whose_is_the_front(), if goes_on { Whose::Request } else { Whose::User }, "{name}");
-            assert_eq!((st.keeps_off("2", false), st.active_cancel.is_some()), (!goes_on, goes_on), "{name}");
+            assert_eq!((st.keeps_off("2", On::Inside).is_ok(), st.active_cancel.is_some()), (goes_on, goes_on), "{name}");
         }
     }
 
@@ -11212,7 +11487,7 @@ pub(crate) mod tests {
             update_wm_state(&mut st, showing(&["1", "2", "3"], Some("3")));
             later(&mut st, Duration::from_secs(10));
             update_wm_state(&mut st, showing(&["1", "2"], Some(front)));
-            assert_eq!(st.keeps_off(front, false), !goes_on, "{name}");
+            assert_eq!(st.keeps_off(front, On::Inside).is_ok(), goes_on, "{name}");
         }
     }
 
@@ -11413,13 +11688,12 @@ pub(crate) mod tests {
             wm
         };
         // what the user asked for, what the Dive did, what is seen and how long after, and whether an act then goes to
-        // a window, and one on the whole of it
+        // a window, and whether that is closed
         type Case = (&'static str, &'static str, Brings, Vec<(WmState, Duration)>, &'static str, (bool, bool));
         let cases: Vec<Case> = vec![
             ("own", "salva", to_1(), vec![], "1", (true, true)),
             ("other-visible", "salva", to_1(), vec![], "2", (false, false)),
-            ("named", "confirma no mapa", to_1(), vec![], "2", (true, true)),
-            ("mentioned", "fecha o mapa", to_1(), vec![], "2", (false, true)),
+            ("named", "salva na janela do mapa", to_1(), vec![], "2", (true, false)),
             ("all", "fecha as duas janelas", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, true)),
             ("not-all", "fecha a janela", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, false)),
             ("all-but-new", "fecha tudo", Brings::Any, vec![(those(&[ONE, TWO, NEW], "1"), A_MOMENT)], "3", (false, false)),
@@ -11460,10 +11734,282 @@ pub(crate) mod tests {
                     later(&mut st, ago);
                     update_wm_state(&mut st, shown);
                 }
-                let went = st.active_cancel.is_some() && !st.keeps_off(id, whole);
+                let went = st.active_cancel.is_some() && st.keeps_off(id, if whole { On::Closed } else { On::Inside }).is_ok();
                 assert_eq!((went, st.active_cancel.is_some()), (goes, goes), "{name}, whole: {whole}");
             }
         }
+    }
+
+    /// What happens before the act.
+    #[derive(Debug, Clone, Copy)]
+    enum Then {
+        /// The Dive goes to the window on purpose, or does something in it.
+        Goes(&'static str),
+        Uses(&'static str),
+        /// It is gone, or the Dive put it away.
+        Gone(&'static str),
+        Away(&'static str),
+    }
+
+    #[tokio::test]
+    async fn a_window_that_the_user_said_counts_while_it_was_meant() {
+        use Then::{Away, Goes, Gone, Uses};
+        let all = || vec![("1", "Rascunho", "org.lumeos.Edit"), ("2", "Mapa da cidade", "google-chrome"), ("3", "Agenda", "org.gnome.Calendar"), ("4", "Loja", "firefox"), ("5", "Relatório anual", "org.gnome.Papers")];
+        const SAVES: &str = "Salva o relatório anual e fecha";
+        const COPIES: &str = "Copia o preço da loja e fecha";
+        // what is asked for, what happens, the act, and why it is refused: `None` for the end of the request
+        type Case = (&'static str, &'static [Then], &'static str, On, Result<(), Option<&'static str>>);
+        let cases: &[Case] = &[
+            // the Dive goes there on purpose, and only then
+            ("Clica no mapa e aumenta o zoom", &[Goes("2")], "2", On::Inside, Ok(())),
+            ("Clica no mapa e aumenta o zoom", &[], "2", On::Inside, Err(Some(GO_FIRST))),
+            ("Marca a reunião na agenda", &[Goes("3")], "3", On::Inside, Ok(())),
+            ("salva no mapa", &[Goes("2")], "2", On::Inside, Ok(())),
+            ("Na loja, clica em Comprar", &[Goes("4")], "4", On::Inside, Ok(())),
+            ("Me mostra o mapa", &[Goes("2")], "2", On::Inside, Ok(())),
+            ("Marca a reunião na agenda", &[Goes("2")], "2", On::Inside, Err(None)),
+            ("Clica em Enviar no Firefox", &[], "4", On::Inside, Ok(())),
+            // what was behind the window that closes, or that is put away, is of nobody
+            (COPIES, &[Gone("1")], "4", On::Inside, Err(None)),
+            (COPIES, &[Gone("1"), Goes("4")], "4", On::Inside, Err(None)),
+            (COPIES, &[Goes("4"), Gone("1")], "4", On::Inside, Err(None)),
+            (COPIES, &[Away("1"), Goes("4")], "4", On::Inside, Err(None)),
+            ("Clica em Enviar no Firefox e fecha", &[Gone("1")], "4", On::Inside, Err(None)),
+            (COPIES, &[Gone("1")], "4", On::Closed, Err(None)),
+            (COPIES, &[Goes("4"), Uses("4"), Gone("1")], "4", On::Inside, Ok(())),
+            ("Salva no diário e fecha", &[Gone("1")], "2", On::Inside, Err(None)),
+            // and so is what is left behind one that was used
+            ("Copia o preço da loja, cola no mapa e fecha", &[Goes("4"), Uses("4"), Goes("2"), Uses("2"), Gone("2")], "3", On::Inside, Err(None)),
+            // said for after that
+            ("Feche o rascunho e depois clique no terceiro botão do mapa", &[Gone("1")], "2", On::Inside, Ok(())),
+            ("Feche o rascunho e clique no mapa", &[Gone("1")], "2", On::Inside, Ok(())),
+            ("Feche o rascunho e clique no mapa", &[Gone("1")], "3", On::Inside, Err(None)),
+            ("minimiza isto e marca na agenda", &[Away("1")], "3", On::Inside, Ok(())),
+            // closing
+            (SAVES, &[Goes("5"), Uses("5")], "5", On::Closed, Ok(())),
+            (SAVES, &[Goes("5")], "5", On::Closed, Err(None)),
+            (SAVES, &[Goes("5"), Uses("5"), Uses("1")], "5", On::Closed, Err(None)),
+            ("Marca na agenda", &[Goes("3"), Uses("3")], "3", On::Closed, Err(None)),
+            ("fecha o mapa", &[], "2", On::Closed, Ok(())),
+            ("fecha o mapa", &[], "3", On::Closed, Err(None)),
+            ("fecha tudo menos o mapa", &[Gone("1")], "3", On::Closed, Ok(())),
+            ("fecha tudo menos o mapa", &[Gone("1")], "2", On::Closed, Err(None)),
+            ("não fecha o rascunho", &[], "1", On::Closed, Err(None)),
+            ("clica em Salvar sem fechar o rascunho", &[], "1", On::Inside, Ok(())),
+            ("fecha as outras", &[], "4", On::Closed, Ok(())),
+            ("Ponha o mapa ao lado da agenda", &[], "2", On::Moved, Ok(())),
+            ("Ponha o mapa ao lado da agenda", &[], "2", On::Closed, Err(None)),
+            ("Ponha o mapa ao lado da agenda", &[], "4", On::Moved, Err(None)),
+        ];
+        for (at, (prompt, before, id, on, expected)) in cases.iter().enumerate() {
+            let name = format!("said-{at}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(those(&all(), "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, those(&all(), "1"));
+            st.begins_in_front(prompt);
+            let mut open = all();
+            for then in *before {
+                match then {
+                    Goes(id) => st.goes_to(id, false),
+                    Uses(id) => st.used(id, false),
+                    Away(id) => st.puts_away(id),
+                    Gone(gone) => {
+                        open.retain(|(id, ..)| id != gone);
+                        st.wm_state = those(&open, id);
+                    }
+                }
+            }
+            let went = st.keeps_off(id, *on);
+            assert_eq!(went, expected.map_err(|why| why.unwrap_or(STOPPED)), "{prompt}: {before:?} {id} {on:?}");
+            assert_eq!(st.active_cancel.is_some(), !matches!(expected, Err(None)), "{prompt}: {before:?} {id} {on:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_user_said_to_click_is_the_button_in_front_when_there_is_one() {
+        let all = |front| those(&[("1", "Rascunho", "notas"), ("2", "Mapa", "firefox")], front);
+        for (name, prompt, button, goes_on) in [("there", "Clique no mapa.", "Ver mapa", false), ("not-there", "Clique no mapa.", "Salvar", true), ("a-place", "Marca isso no mapa", "Mapa", true)] {
+            let name = format!("button-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(all("1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all("1"));
+                st.begins_in_front(prompt);
+                st.turn_gen
+            };
+            let mut screen = crate::scene::Scene::empty(1, Some(&window("1", "notas", PLACE, true)), "");
+            screen.elements = vec![crate::scene::tests::element(button, 100.0, 100.0, false)];
+            crate::actions::tests::describe_screen(Some(screen));
+            let there = lume_wm::WmAction::FocusWindow { id: "2".into() };
+            assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}: it may look there");
+            after_inputs(&sock, 0, all("2"));
+            update_wm_state(&mut *shared.lock().await, all("2"));
+            let said = in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("2"))).await;
+            assert_eq!((said.err(), inputs(&seen)), ((!goes_on).then(|| IS_A_BUTTON.to_string()), usize::from(goes_on)), "{name}");
+            assert!(shared.lock().await.active_cancel.is_some(), "{name}: it may go back");
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_nobody_can_say_whose_it_is_ends_no_request() {
+        let mut nobody = showing(&["1", "2"], None);
+        nobody.windows[1].x = 800;
+        let (sock, seen) = fake_comp_showing("menu-of-nobody", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("menu-of-nobody").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        after_inputs(&sock, 0, nobody.clone());
+        update_wm_state(&mut *shared.lock().await, nobody);
+        describes_nothing("1");
+        let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 900, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+        let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen), shared.lock().await.left), (Some(crate::actions::MENU_OPEN), 0, None));
+        crate::actions::tests::describe_screen(None);
+    }
+
+    /// A request that ended with a question: in which window, or which of the two that have the name.
+    async fn stops_and_asks(name: &str, prompt: &str, sent: bool, on: On, id: &str) -> (Arc<Mutex<SharedState>>, FakeCli) {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Loja do Zé", "firefox"), ("3", "Mapa da cidade", "google-chrome"), ("4", "Mapa do metrô", "google-chrome")], "1");
+        let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(all())]);
+        let shared = acting(&sock);
+        let cli = FakeCli::mute(name);
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+        {
+            let mut st = shared.lock().await;
+            if sent {
+                st.used("1", true);
+                st.proof.add(Act::new(Kind::TypeAndEnter, "enviar o texto".into(), Some(Fate::Ran)));
+                st.ran_once.push(Once::Text { text: "oi".into(), field: None, sent: true });
+            }
+            assert_eq!(st.keeps_off(id, on), Err(STOPPED), "{name}");
+        }
+        let (ok, said) = finished(&mut events).await;
+        assert!(!ok && said.contains("Diga"), "{name}: {said}");
+        (shared, cli)
+    }
+
+    #[tokio::test]
+    async fn a_short_answer_goes_on_with_what_was_asked_for() {
+        let (shared, _cli) = stops_and_asks("answer", "Exporta isso e compra o tênis", true, On::Inside, "2").await;
+        assert!(start_prompt_turn(&shared, "na loja".into(), None, None).await.ok);
+        let mut st = shared.lock().await;
+        assert!(st.may_act_on("2", On::Inside) && !st.may_act_on("2", On::Closed) && !st.may_act_on("3", On::Inside) && st.may_act_on("1", On::Inside));
+        // what went out is told as done, and stays locked: the same text, and any other in the same window
+        let told = st.unsettled.as_ref().unwrap().0.clone();
+        assert!(["Exporta isso e compra o tênis", "digitei o texto e apertei Enter", "never again"].iter().all(|part| told.contains(part)), "{told}");
+        assert!(st.ran_once.len() == 1 && st.was_sent_in("1") && !st.was_sent_in("2"));
+        st.wm_state.windows[0].title = "Outra conversa".into();
+        assert!(!st.was_sent_in("1"), "it shows something else");
+        assert!(st.asked.is_none(), "it counts once");
+    }
+
+    #[tokio::test]
+    async fn an_enter_does_not_go_out_twice_in_the_same_window_after_a_question() {
+        let (shared, _cli) = stops_and_asks("answer-enter", "Manda oi e compra o tênis", true, On::Inside, "2").await;
+        assert!(start_prompt_turn(&shared, "na loja".into(), None, None).await.ok);
+        let epoch = shared.lock().await.turn_gen;
+        let enter = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
+        assert_eq!(in_task(epoch, dispatch_to(&shared, &enter, &Pinned::anywhere("1"))).await, Err(SENT_ALREADY.into()));
+        assert!(in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("1"))).await.is_ok(), "nothing else is refused there");
+        // what is typed to search for goes to nobody
+        shared.lock().await.searches(true);
+        assert!(in_task(epoch, dispatch_to(&shared, &enter, &Pinned::anywhere("1"))).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_enter_in_a_search_field_sends_nothing() {
+        for searches in [true, false] {
+            let name = format!("searches-{searches}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            describes_nothing("1");
+            crate::scene::tests::SEARCHES.set(searches);
+            let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Return" })], reason: None, coord_space: None };
+            let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+            crate::scene::tests::SEARCHES.set(false);
+            crate::actions::tests::describe_screen(None);
+            let st = shared.lock().await;
+            assert_eq!((inputs(&seen), st.front.sent_in.is_empty(), st.in_a_search()), (1, searches, false), "{name}: {:?}", reply.error);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_which_one_closes_that_one_alone() {
+        let (shared, _cli) = stops_and_asks("answer-which", "fecha o mapa", false, On::Closed, "3").await;
+        assert!(start_prompt_turn(&shared, "Mapa do metrô".into(), None, None).await.ok);
+        let st = shared.lock().await;
+        assert!(st.may_act_on("4", On::Closed) && !st.may_act_on("3", On::Closed) && !st.may_act_on("2", On::Closed));
+    }
+
+    #[tokio::test]
+    async fn what_is_no_answer_is_a_request_of_its_own() {
+        const FIRST: &str = "Exporta isso e compra o tênis";
+        for (name, answer) in [("order", "clica em Comprar na loja"), ("no-window", "no xadrez"), ("late", "na loja"), ("esc", "na loja"), ("stop", "na loja"), ("off", "na loja"), ("guide", "na loja")] {
+            let (shared, _cli) = stops_and_asks(&format!("answer-{name}"), FIRST, true, On::Inside, "2").await;
+            match name {
+                "late" => shared.lock().await.asked.as_mut().unwrap().at -= Duration::from_secs(61),
+                "esc" => shared.lock().await.user_stopped(DiveAbortReason::DoubleEscape),
+                "stop" => drop(dispatch_request(ClientRequest::Stop, &shared).await),
+                "off" => {
+                    let mut st = shared.lock().await;
+                    st.allow(DiveMode::Act, false);
+                    st.allow(DiveMode::Act, true);
+                }
+                _ => {}
+            }
+            let mode = (name == "guide").then_some(DiveMode::Guide);
+            assert!(start_prompt_turn(&shared, answer.into(), mode, None).await.ok, "{name}");
+            let st = shared.lock().await;
+            assert!(st.unsettled.as_ref().is_none_or(|(told, _)| !told.contains(FIRST)) && st.ran_once.is_empty() && st.front.no_sending.is_empty() && !st.front.prompt.contains(FIRST), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_may_let_go_of_the_question() {
+        for (at, answer) in ["Deixa pra lá", "não", "cancela", "nenhuma", "esquece"].into_iter().enumerate() {
+            let (shared, _cli) = stops_and_asks(&format!("lets-go-{at}"), "Exporta isso e compra o tênis", false, On::Inside, "2").await;
+            assert!(start_prompt_turn(&shared, answer.into(), None, None).await.ok);
+            let st = shared.lock().await;
+            assert_eq!((st.status.last_message.as_deref(), st.turn_open, st.asked.is_none()), (Some(DROPPED), false, true), "{answer}");
+        }
+        assert!(["não fecha o mapa", "na loja", "", "para", "deixa a loja aberta"].iter().all(|said| !lets_go(said)));
+    }
+
+    #[tokio::test]
+    async fn the_dive_asks_twice_and_no_more() {
+        let (shared, _cli) = stops_and_asks("asks-twice", "Exporta isso e marca a rota", false, On::Inside, "3").await;
+        for (round, says) in [(1, "Diga qual: «Mapa da cidade», «Mapa do metrô»"), (2, NOT_FOUND)] {
+            let mut events = shared.lock().await.events_tx.subscribe();
+            assert!(start_prompt_turn(&shared, "no mapa".into(), None, None).await.ok);
+            assert_eq!(shared.lock().await.keeps_off("3", On::Inside), Err(STOPPED));
+            let said = finished(&mut events).await.1;
+            assert!(said.contains(says), "{round}: {said}");
+        }
+        assert!(shared.lock().await.asked.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_deep_model_which_remembers_nothing_is_told_the_whole_of_it() {
+        let (shared, _cli) = stops_and_asks("answer-deep", "Exporta isso e compra o tênis", true, On::Inside, "2").await;
+        assert!(start_prompt_turn(&shared, "na loja".into(), None, None).await.ok);
+        let told = unsettled(&shared).await;
+        assert!(told.contains("Exporta isso") && told.contains("Diga em qual") && told.contains("ALREADY DONE"), "{told}");
+        // both ways put it ahead of what the user says
+        let source = include_str!("daemon.rs").split("mod tests {").next().unwrap();
+        assert!(source.contains("format!(\"{}{prompt}\", unsettled(&shared_clone).await)") && source.contains("TurnLog { note: unsettled(&shared).await"));
     }
 
     #[tokio::test]
@@ -11499,7 +12045,7 @@ pub(crate) mod tests {
             update_wm_state(&mut st, out);
             later(&mut st, Duration::from_secs(if name == "late" { 11 } else { 4 }));
             update_wm_state(&mut st, dropped);
-            assert_eq!(st.active_cancel.is_some() && !st.keeps_off("dropped", false), goes_on, "{name}");
+            assert_eq!(st.active_cancel.is_some() && st.keeps_off("dropped", On::Inside).is_ok(), goes_on, "{name}");
         }
     }
 
@@ -11528,7 +12074,7 @@ pub(crate) mod tests {
                 let there = lume_wm::WmAction::FocusWindow { id: id.into() };
                 in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await;
             }
-            assert_eq!(!shared.lock().await.keeps_off(act_in, false), may, "{name}");
+            assert_eq!(shared.lock().await.keeps_off(act_in, On::Inside).is_ok(), may, "{name}");
         }
     }
 
@@ -11598,7 +12144,7 @@ pub(crate) mod tests {
                 let mut st = shared.lock().await;
                 update_wm_state(&mut st, all());
                 st.begins_in_front(prompt);
-                goes.iter().for_each(|id| st.goes_to(id));
+                goes.iter().for_each(|id| st.goes_to(id, false));
                 st.turn_gen
             };
             for id in acts {
@@ -11612,7 +12158,7 @@ pub(crate) mod tests {
             }
             let mut st = shared.lock().await;
             // neither of the two is closed for that
-            assert!(goes.iter().all(|id| !st.may_act_on(id, true)) || name == "chosen-by-title", "{name}");
+            assert!(goes.iter().all(|id| !st.may_act_on(id, On::Closed)), "{name}");
             let turn = st.turns;
             end_turn(&mut st, turn, ok, "Resgatei.");
             assert_eq!(st.status.last_message.as_deref(), Some(told), "{name}");
@@ -11670,8 +12216,11 @@ pub(crate) mod tests {
                 st.proof.add(Act::new(Kind::Type, "escrever o texto".into(), Some(Fate::Ran)));
                 st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), Some(Fate::Seen)));
                 st.acts(Brings::Any);
+                if why == PUT_AWAY {
+                    st.puts_away("1");
+                }
                 update_wm_state(&mut st, now);
-                assert!(st.keeps_off(id, false), "{name}");
+                assert!(st.keeps_off(id, On::Inside).is_err(), "{name}");
             }
             assert_eq!(finished(&mut events).await, (false, format!("{why}{DID}")), "{name}");
         }
@@ -11743,7 +12292,7 @@ pub(crate) mod tests {
                 st.acts(Brings::Any);
             }
             update_wm_state(&mut st, showing(&["1", "2"], Some("2")));
-            assert_eq!(!st.keeps_off("2", false), goes_on, "{name}");
+            assert_eq!(st.keeps_off("2", On::Inside).is_ok(), goes_on, "{name}");
         }
     }
 
