@@ -430,6 +430,7 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
         "lume_notification_popup",
         "lume_clipboard",
         "lume_emoji",
+        "lume_keyboard",
         "lume_ws_list",
         "lume_power_osd",
         "lume_projection_osd",
@@ -1381,6 +1382,7 @@ mod popup_material {
             "lume_decorations",
             "lume_clip_toast",
             "lume_launcher_rs",
+            "lume_keyboard",
         ] {
             assert!(is_popup_namespace(ns), "{ns}");
         }

@@ -15,6 +15,7 @@ pub mod pace;
 pub mod palette;
 pub mod relief;
 pub mod scroll;
+pub mod smooth;
 pub mod symbol;
 pub mod shell;
 pub mod sidebar;

@@ -97,16 +97,20 @@ pub fn exit_ms(normal: u64, enabled: bool) -> u64 {
 /// anywhere at the top level turns the shell's motion off.
 pub fn shell_animations() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
-        let Some(text) = config.and_then(|c| std::fs::read_to_string(c.join("lumeos/settings.json")).ok()) else {
-            return true;
-        };
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        !compact.contains("\"shell_animations\":false")
-    })
+    *ENABLED.get_or_init(read_shell_animations)
+}
+
+/// [`shell_animations`] as it is now, for a program that outlives a change of
+/// it: it reads the file.
+pub fn read_shell_animations() -> bool {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    let Some(text) = config.and_then(|c| std::fs::read_to_string(c.join("lumeos/settings.json")).ok()) else {
+        return true;
+    };
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    !compact.contains("\"shell_animations\":false")
 }
 
 /// Qt's easing curves, t in 0..=1.
