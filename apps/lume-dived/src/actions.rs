@@ -1911,4 +1911,28 @@ mod tests {
         guard.record(LastBatch { intent: wait.clone(), screen: 1, error: None });
         assert!(guard.admit(&wait, 1).is_ok());
     }
+
+    #[tokio::test]
+    async fn the_words_of_a_wait_reach_no_event() {
+        const MARK: &str = "m4rca-un1ca-da-espera";
+        let shared = nowhere();
+        for key in ["for", "gone", "target"] {
+            // The whole path: the call, the refusal, the intent and the answer that goes back.
+            let steps = json!({ "ops": [{ "type": "wait", key: MARK, "seconds": 0.2 }] });
+            let result = crate::daemon::run_voice_tool(&shared, "dive_act", &steps).await;
+            drop(result);
+        }
+        // The same steps through a typed prompt or MCP, which end in `run_steps`.
+        let both = [json!({ "type": "wait", "for": MARK, "gone": MARK })];
+        let refused = run_steps(&shared, &both, None, None, Actor::Agent).await.error.unwrap();
+        assert!(!refused.contains(MARK), "{refused}");
+        let events = trace::tests::EMITTED.lock().unwrap().clone();
+        let leaked: Vec<&String> = events.iter().filter(|e| e.contains("m4rca-un1ca")).collect();
+        assert!(leaked.is_empty(), "{leaked:?}");
+        // They did pass by, with the length and the kind.
+        let length = format!("[redacted, {} chars]", MARK.len());
+        assert!(events.iter().any(|e| e.starts_with("tool.call") && e.contains(&length)), "{events:?}");
+        assert!(events.iter().any(|e| e.starts_with("action.effect") && e.contains("wait for 21 characters")));
+        assert!(events.iter().any(|e| e.starts_with("wait.done") && e.contains("\"shows\"")));
+    }
 }
