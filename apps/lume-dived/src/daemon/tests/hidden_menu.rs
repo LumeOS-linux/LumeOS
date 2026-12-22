@@ -472,8 +472,11 @@ async fn a_menu_that_the_user_opens_in_the_middle_of_a_batch_costs_a_look_and_no
                 after_inputs(&sock, 1, with_popup(Some(None)));
             }
             let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
-            assert_eq!(report.error.as_deref(), (!closes).then_some(MENU_OF_ANOTHER), "{name}");
-            assert_eq!(batches(&seen).len() > 1, closes, "{name}");
+            assert_eq!(report.error.as_deref(), Some(if closes { LOOK_AGAIN } else { MENU_OF_ANOTHER }), "{name}");
+            assert_eq!(batches(&seen).len(), 1, "{name}");
+            // one look, and the request goes on
+            let report = run_steps(&shared, &steps[1..], None, Some("capture"), Actor::Agent, None).await;
+            assert_eq!((report.ok(), batches(&seen).len() > 1), (closes, closes), "{name}: {report:?}");
         }
     }
     // a text with a place of its own: the menu comes between its click and the text
@@ -589,7 +592,11 @@ async fn a_menu_of_another_window_has_its_time_to_close_the_second_time() {
         };
         let began = Instant::now();
         let (reply, ()) = tokio::join!(ask(), user);
-        assert_eq!((reply.error.as_deref(), batches(&seen).len()), if closes { (None, 1) } else { (Some(MENU_OF_ANOTHER), 0) }, "{closes}");
+        assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(if closes { LOOK_AGAIN } else { MENU_OF_ANOTHER }), 0), "{closes}");
+        if closes {
+            let reply = ask().await;
+            assert_eq!((reply.error.as_deref(), batches(&seen).len()), (None, 1), "one look, and it goes on");
+        }
         if !closes {
             assert!(began.elapsed() >= Duration::from_millis(600), "{:?}", began.elapsed());
             // only once for each menu
@@ -651,6 +658,59 @@ async fn a_key_for_what_was_over_the_window_does_not_fall_on_it_once_that_is_gon
                 let reply = dispatch_request(act(vec![step.clone()]), &shared).await;
                 assert_eq!((reply.error.as_deref(), batches(&seen).len()), (Some(LOOK_AGAIN), 0), "{name}");
             }
+        }
+    }
+}
+
+/// R-INSTALA, Q1 and Q2: a menu of another app held a step back, and the user closed it. What the model asks for next goes
+/// out only after a look, whatever came between.
+#[tokio::test]
+async fn nothing_goes_by_the_keyboard_without_a_look_after_a_menu_of_another_app() {
+    let text = json!({ "type": "type", "text": "Reunião" });
+    let of_step = |sent: &str| sent.contains("type_text") || sent.contains("key");
+    for between_them in ["nothing", "a click held", "an app opened", "another window focused", "a picture"] {
+        for (what, step) in [("enter", key("Enter")), ("text", text.clone())] {
+            let name = format!("no-look-{}-{what}", between_them.replace(' ', "-"));
+            // lume-comp takes no click for this one, as while a menu holds the pointer
+            let named = |mut now: WmState| {
+                if between_them == "a click held" {
+                    now.windows[0].id = "grabbed".into();
+                    now.focused_window = now.focused_window.map(|_| "grabbed".into());
+                }
+                now
+            };
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(named(with_popup(Some(None))))]);
+            let shared = acting(&sock);
+            a_picture();
+            assert!(dispatch_request(a_look(), &shared).await.ok, "{name}");
+            after_inputs(&sock, 0, named(with_popup(Some(Some("2")))));
+            let first = if between_them == "a click held" { json!({ "type": "click", "x": 200, "y": 200 }) } else { step.clone() };
+            let held = dispatch_request(act(vec![first]), &shared).await;
+            assert!([FRONT_CHANGED, LOOK_AGAIN].contains(&held.error.as_deref().unwrap_or_default()), "{name}: {held:?}");
+            match between_them {
+                "an app opened" => {
+                    let (open, pid) = an_app(&shared, &name).await;
+                    let opened = dispatch_request(open, &shared).await;
+                    assert!(opened.ok, "{name}: {:?}", opened.error);
+                    running(&pid).await;
+                }
+                "another window focused" => {
+                    let focused = dispatch_request(focus_on("2"), &shared).await;
+                    assert!(focused.ok, "{name}: {:?}", focused.error);
+                }
+                "a picture" => {
+                    // the launcher is over it by now, and the fast way takes its picture with no other word
+                    after_inputs(&sock, 0, between());
+                    refresh_windows(&shared).await;
+                    let mut st = shared.lock().await;
+                    st.last_capture.as_mut().unwrap().captured_at = Instant::now();
+                }
+                _ => {}
+            }
+            after_inputs(&sock, 0, named(with_popup(Some(None))));
+            let reply = dispatch_request(act(vec![step.clone()]), &shared).await;
+            assert_eq!(reply.error.as_deref(), Some(LOOK_AGAIN), "{name}");
+            assert!(!batches(&seen).iter().any(|sent| of_step(sent)), "{name}: {:?}", batches(&seen));
         }
     }
 }

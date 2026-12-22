@@ -1419,7 +1419,7 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
                 {
                     let mut st = shared.lock().await;
                     if let Some(of) = st.wm_state.popup_window.clone().flatten().filter(|of| *of != aimed.window.id) {
-                        return Err(st.meets_menu_of(&of, Some(&aimed.window.id)).into());
+                        return Err(st.meets_menu_of(&of).into());
                     }
                 }
                 if Instant::now() >= by {
@@ -2060,7 +2060,6 @@ async fn steps_now(
 
     let sent_before = shared.lock().await.sent();
     wait_for_the_user(shared, &steps[0], space, halted_before).await;
-    let held_for = shared.lock().await.held_for.take();
     // A key is for the window that has the keyboard again once the menu is gone.
     let wm = if names_no_place(&steps[0]) && !is_escape(&steps[0]) { wm_after_escape(shared).await } else { fresh_wm(shared).await };
     let mut before = scene_for_lookup(shared, &wm).await;
@@ -2098,13 +2097,11 @@ async fn steps_now(
         let menu = st.menu_seen().filter(|_| front.is_none() && steps.first().is_some_and(is_escape)).map(|w| Pinned::anywhere(&w.id));
         if menu.is_some() {
             began = menu;
-        } else if front.is_none() || front.as_ref().is_some_and(|w| Some(&w.id) != st.looked.as_ref() && Some(&w.id) != held_for.as_ref()) {
+        } else if front.is_none() || front.as_ref().is_some_and(|w| Some(&w.id) != st.looked.as_ref()) {
             // It gets the screen of now with the answer.
             let seen = st.last_seen().map(String::from);
             let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
             let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
-            // Whoever saw no window in front may mean the menu or the launcher that was there.
-            st.held_for = st.menu_met.is_some().then(|| st.looked.clone().or(held_for)).flatten();
             st.shows(Some(before.window_id.clone()));
             // Turned down is a try as well: a model that asks for the same for ever has an end here too.
             let (looks, menu) = (st.looks, st.wm_state.popup_window.as_ref().is_some_and(Option::is_some));

@@ -125,7 +125,7 @@ pub(crate) fn menu_owner(wm: &WmState) -> Option<&WmWindow> {
 pub(crate) fn held_by_a_menu(st: &mut SharedState, id: Option<&str>) -> Option<&'static str> {
     let owner = menu_owner(&st.wm_state)?.id.clone();
     Some(match st.escaped {
-        _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner, id),
+        _ if Some(owner.as_str()) != id => st.meets_menu_of(&owner),
         Escaped::No => MENU_OPEN,
         Escaped::Just | Escaped::Stayed => MENU_STAYED,
     })
@@ -202,7 +202,7 @@ impl Brake {
                 // the app (`left_menu` in `steps_now`), which has looked by now where there was one to look at.
                 let open = st.wm_state.popup_window.clone().flatten();
                 let since = *closing.get_or_insert_with(Instant::now);
-                let why = |st: &mut SharedState, of: &String| if *of == only.id { MENU_STAYED } else { st.meets_menu_of(of, Some(&only.id)) };
+                let why = |st: &mut SharedState, of: &String| if *of == only.id { MENU_STAYED } else { st.meets_menu_of(of) };
                 match open {
                     Some(of) if st.escaped == Escaped::Stayed => return Err(why(&mut st, &of).into()),
                     Some(_) if since.elapsed() < MENU_GONE_WITHIN => {
