@@ -159,7 +159,7 @@ def drags(seconds):
     def hand(arena, run):
         mouse = arena.mouse = arena.plug_mouse()  # before anything: it takes most of a second until its button falls where it points
         until(lambda: did(run, "primeiro"), 20, 0.005)
-        w = next(w for w in arena.state()["windows"] if w["focused"])
+        w = arena.window("Diário")
         at = lambda dx, dy: ((w["x"] + w["width"] * 0.6 + dx) * arena.scale, (w["y"] + 16 + dy) * arena.scale)
         mouse.drag(*at(0, 0), *at(-120, 90), seconds=seconds)
         now = next(n for n in arena.state()["windows"] if n["id"] == w["id"])
@@ -450,7 +450,7 @@ CASES |= {
     "user-drags-4s": Case(dragged, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=drags(4), settled=True, about="the same for 4 s"),
     "another-comes": Case(left_alone, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=another_comes, windows=[("chrome", "grid.html")], front="Diário", no=True, settled=True, about="another window comes to the front in the middle: a clear refusal, and nothing goes to that one"),
     "another-comes-twin": Case(left_alone, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=another_comes, windows=[("chrome", "twins.html")], front="Diário", no=True, settled=True, about="another window comes to the front in the middle: a clear refusal, and nothing goes to that one, which has a button of the very same name"),
-    **{f"raise-{name}": Case(in_the_other, ["page.html?p=corda"], turns, scale=1.5, windows=[("chrome", "text.html")], front="Contador", before=lower, settled=True, about=about) for name, turns, about in (
+    **{f"raise-{name}": Case(in_the_other if name != "not" else lambda run: "", ["page.html?p=corda"], turns, scale=1.5, windows=[("chrome", "text.html")], front="Contador", before=lower, settled=True, about=about) for name, turns, about in (
         ("same", [{"act": [{"type": "click", "spot": ["Bloco", .5, .42]}, {"type": "type_text", "text": RAISED}]}], "a click on a window that is there and not in front, and the words in the same batch"),
         ("then", [{"act": [{"type": "click", "spot": ["Bloco", .5, .42]}]}, {"act": [type_("Anotação", RAISED)]}], "the same with a look between them"),
         ("not", [{"act": [{"type": "click", "spot": ["Contador", .5, .6]}]}], "a click in the window in front, to compare the time"))},
