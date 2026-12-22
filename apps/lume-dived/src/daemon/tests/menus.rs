@@ -149,7 +149,9 @@ async fn a_point_of_the_picture_stays_where_it_is_over_a_button_under_the_menu()
         // the list puts an entry under the point as well
         all.extend(menu.then(|| entry("Reload", 190.0, 190.0)));
         describe_screen(Some(listed(all)));
-        assert!(dispatch_request(step(json!({ "type": "click", "target": "Recarregar" })), &shared).await.ok);
+        // with the menu open only an entry of it is looked for
+        let target = if menu { "Reload" } else { "Recarregar" };
+        assert!(dispatch_request(step(json!({ "type": "click", "target": target })), &shared).await.ok);
         assert_eq!(points(&seen), [if menu { (200.0, 200.0) } else { (205.0, 195.0) }], "{name}");
         assert_eq!(TOUCHED.take().len(), usize::from(!menu), "{name}");
         describe_screen(None);
@@ -570,6 +572,7 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
     };
     for (name, asked, goes) in [
         ("button", click(json!({ "target": "Apagar tudo" })), false),
+        ("not-listed", click(json!({ "target": "Recarregar" })), false),
         ("button-id", click(json!({ "element": 1 })), false),
         ("button-right", click(json!({ "target": "Apagar tudo", "button": "right" })), false),
         ("point", click(json!({ "x": 400, "y": 300 })), false),
@@ -587,6 +590,9 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
             let (sock, seen) = fake_comp_showing(&format!("menu-lock-{name}-{open}"), "ok", vec![Some(here())]);
             let shared = acting(&sock);
             shared.lock().await.scene_client.remember(screen.clone()).await;
+            let cli = sees(&format!("menu-lock-{name}-{open}"), &json!({ "found": true, "x": 400, "y": 300 }));
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            a_picture();
             describe_screen(Some(screen));
             let reply = dispatch_request(global(asked.clone()), &shared).await;
             if open && !goes {
@@ -739,5 +745,51 @@ async fn a_button_held_and_a_window_in_doubt_have_one_end() {
         let (ok, why) = finished(&mut events).await;
         assert!(!ok && (why == ESCAPED) == esc, "{name}: {why}");
         assert!(targets(&seen).iter().all(|to| to == "grabbed") && inputs(&seen) == 3, "{name}: {:?}", targets(&seen));
+    }
+}
+
+/// R-PILHA, N2: the second step stays in, and the click before it proves no more for that.
+#[tokio::test]
+async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_chosen() {
+    let submenu = || listed(vec![element("Apagar tudo", 20.0, 80.0, false), entry("Reload", 24.0, 88.0), entry("Print", 24.0, 148.0), entry("Cor", 200.0, 88.0)]);
+    let nobody = || {
+        let mut screen = listed(vec![]);
+        screen.window_id.clear();
+        screen
+    };
+    let closed = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let click = |x: u32| json!({ "type": "click", "x": x, "y": 200 });
+    let both = || {
+        let mut now = here();
+        now.windows.push(window("2", "gimp", (800, 0, 400, 600), true));
+        now.windows[0].focused = false;
+        now.focused_window = Some("2".into());
+        now
+    };
+    for (name, first, before, now, after, next, why) in [
+        ("submenu", here(), with_menu(), here(), submenu(), click(300), MENU_OPENED),
+        ("submenu-gtk", in_a_menu(), nobody(), in_a_menu(), nobody(), click(300), MENU_OPENED),
+        ("closed", here(), with_menu(), here(), closed(), json!({ "type": "click", "element": 77 }), ""),
+        ("closed-gtk", in_a_menu(), nobody(), here(), closed(), json!({ "type": "click", "element": 77 }), ""),
+        ("key", here(), with_menu(), here(), submenu(), json!({ "type": "key", "key": "Down" }), MENU_OPEN),
+        ("elsewhere", here(), with_menu(), both(), closed(), json!({ "type": "key", "key": "Down" }), FRONT_CHANGED),
+    ] {
+        let (sock, seen) = fake_comp_showing(&format!("menu-stops-{name}"), "ok", vec![Some(first)]);
+        let shared = acting(&sock);
+        a_picture();
+        describe_screen(Some(before));
+        assert!(dispatch_request(a_look(), &shared).await.ok);
+        after_inputs(&sock, 1, now);
+        once_sent(Arc::clone(&seen), after);
+        let report = run_steps(&shared, &[click(200), next], None, Some("capture"), Actor::Voice, None).await;
+        let error = report.error.clone().unwrap_or_default();
+        assert!(inputs(&seen) == 1 && !error.is_empty() && (why.is_empty() || error == why), "{name}: {report:?}");
+        assert!(report.unseen && report.fates[0] == Fate::Ran, "{name}: {report:?}");
+        // so no slower model may choose it once more
+        let mut proof = Proof::default();
+        proof.add(crate::proof::Act::new(crate::proof::Kind::Click, "clicar".into(), Some(report.fates[0])));
+        assert!(!proof.may_climb(), "{name}");
+        WHILE_READING.set(None);
+        describe_screen(None);
     }
 }

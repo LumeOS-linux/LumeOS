@@ -834,7 +834,7 @@ impl DiveApp {
     }
 }
 
-const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, or Dive lost the screen and cannot tell. \
+const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, the screen was locked, or Dive lost it and cannot tell. \
      Write a request here, or turn Control off and on, to let them.";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
