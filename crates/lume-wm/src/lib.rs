@@ -2,11 +2,13 @@
 //! `lume-wm`: compositor-agnostic Window Manager abstraction layer and
 //! [`lume_comp::LumeCompBackend`] for LumeOS.
 
+mod dive_feed;
 pub mod lume_comp;
 pub mod protocol;
 
 use std::path::Path;
 
+pub use dive_feed::{DiveHearer, DiveTeller, Heard, dive_feed};
 pub use lume_comp::{DiveFailure, DiveLeaseClient, DiveStreamEvent, InputRefused, LumeCompBackend, ToneNews, classify_dive_error, lease_survives};
 pub use protocol::{
     DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveMouseButton, DiveReason, PopupTone, PopupTonesReply, TouchGesture,
