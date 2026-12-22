@@ -65,6 +65,8 @@ const ROLE_FRAME: u32 = 23;
 const ROLE_FORM: u32 = 87;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
 const MENU_ROLES: &[u32] = &[33, 34, 41, 11];
+/// The way up to the page can be long, and the page slow.
+const ADDRESS_TIMEOUT: Duration = Duration::from_millis(900);
 /// All the time the text around one element may take.
 const AROUND_TIMEOUT: Duration = Duration::from_millis(800);
 /// Objects read for it.
@@ -207,6 +209,13 @@ impl WindowMapping {
 pub struct ObjRef {
     bus: String,
     path: String,
+}
+
+#[cfg(test)]
+impl ObjRef {
+    pub fn for_test(bus: &str, path: &str) -> Self {
+        Self { bus: bus.into(), path: path.into() }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1001,6 +1010,32 @@ impl SceneClient {
         tokio::time::timeout(AROUND_TIMEOUT, text_around(&conn, &element.obj)).await.ok().flatten()
     }
 
+    /// Addresses of the documents around an element, the innermost first. `None` when one of them says
+    /// that it has none, or the way up ends early. An app that does not answer at all is an error: what
+    /// it is showing may be another page by now.
+    pub async fn addresses(&self, element: &Element) -> Result<Option<Vec<String>>, NoAnswer> {
+        tokio::time::timeout(ADDRESS_TIMEOUT, self.addresses_up(element)).await.unwrap_or(Err(NoAnswer))
+    }
+
+    async fn addresses_up(&self, element: &Element) -> Result<Option<Vec<String>>, NoAnswer> {
+        let conn = self.connection().await.map_err(|_| NoAnswer)?;
+        let mut at = element.obj.clone();
+        let mut found = Vec::new();
+        for _ in 0..128 {
+            let Some(role) = answered(read_role(&conn, &at)).await? else { return Ok(None) };
+            if DOCUMENT_ROLES.contains(&role) {
+                let Some(address) = answered(address_of(&conn, &at)).await? else { return Ok(None) };
+                found.push(address);
+            }
+            at = match answered(parent(&conn, &at)).await? {
+                Some(up) if up != at && !up.path.ends_with("/null") && !up.path.ends_with("/root") => up,
+                Some(_) => return Ok(Some(found)),
+                None => return Ok(None),
+            };
+        }
+        Ok(None)
+    }
+
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
         let Ok(conn) = self.connection().await else { return false };
@@ -1018,6 +1053,17 @@ impl SceneClient {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// The app was asked and kept silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoAnswer;
+
+/// Tells an app that says no from one that says nothing, which [`call`] gives up on.
+async fn answered<T>(look: impl Future<Output = Option<T>>) -> Result<Option<T>, NoAnswer> {
+    let asked = Instant::now();
+    let found = look.await;
+    if found.is_none() && asked.elapsed() >= CALL_TIMEOUT { Err(NoAnswer) } else { Ok(found) }
 }
 
 async fn call<B>(
@@ -1077,6 +1123,17 @@ async fn read_states(conn: &zbus::Connection, obj: &ObjRef) -> Option<u64> {
     let reply = call(conn, obj, ACCESSIBLE, "GetState", &()).await?;
     let words: Vec<u32> = reply.body().deserialize().ok()?;
     Some(u64::from(words.first().copied()?) | u64::from(words.get(1).copied().unwrap_or(0)) << 32)
+}
+
+/// The address of a document. Firefox calls it `DocURL`, Chromium `URI`.
+async fn address_of(conn: &zbus::Connection, page: &ObjRef) -> Option<String> {
+    for name in ["DocURL", "URI"] {
+        let reply = call(conn, page, "org.a11y.atspi.Document", "GetAttributeValue", &(name,)).await;
+        if let Some(address) = reply.and_then(|r| r.body().deserialize::<String>().ok()).filter(|a| !a.is_empty()) {
+            return Some(address);
+        }
+    }
+    None
 }
 
 async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
