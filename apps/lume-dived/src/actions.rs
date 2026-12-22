@@ -1336,6 +1336,10 @@ pub const ACTS_ON_SELECTION: &str = "refused: outside a text field this key eras
      Tell the user that it is left for them";
 pub const NOTHING_KNOWN_THERE: &str = "refused: no known element is at that point, so nothing was clicked. Look again and give the \
      step an `element`";
+pub const WHICH_ENTRY: &str = "refused: a menu may be open there, so nothing was clicked. Look at it with dive_look and give the \
+     step the `name` of the entry, as it is written";
+/// What the user is asked when nobody can say what an entry does.
+const UNKNOWN_ENTRY: &str = "an entry of a menu, and nobody can say which one";
 pub const TARGET_CHANGED: &str = "refused: the target changed or went away since the screen was read, so nothing was clicked. Look \
      again and choose from the new list";
 pub const NOT_THIS_SHORTCUT: &str = "refused: the Dive does not press this shortcut. Click on the screen instead";
@@ -1384,7 +1388,7 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) 
     if let Err(why) = &outcome {
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|told| Seen { window, moves: only_moves(ops), told, looked: Instant::now() })
+    outcome.map(|(told, menu)| Seen { window, moves: only_moves(ops), told, menu, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -1412,6 +1416,8 @@ pub(crate) struct Seen {
     moves: bool,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
+    /// The window where a press may have opened a menu that nobody describes.
+    pub(crate) menu: Option<String>,
     /// When the last look ended.
     pub(crate) looked: Instant,
 }
@@ -1564,6 +1570,21 @@ async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Ele
     }
 }
 
+/// In a program that says nothing of itself, after a press that may have opened a menu: the model has to say
+/// which entry it clicks. It is asked once, and then the user is.
+async fn entry_of_menu(shared: &Arc<Mutex<SharedState>>, window: &str, said: &str) -> Result<(), String> {
+    let mut st = shared.lock().await;
+    if st.blind_menu.as_deref() != Some(window) || risk::says_which(said) {
+        return Ok(());
+    }
+    let asked = format!("{WHICH_ENTRY} {window}");
+    if st.turn_guard.told.contains(&asked) {
+        return only_the_user(Verdict::Ask(risk::Kind::Other)).map_or(Ok(()), |why| Err(why.replace(OTHER, UNKNOWN_ENTRY)));
+    }
+    st.turn_guard.told.push(asked);
+    Err(WHICH_ENTRY.into())
+}
+
 /// How a yes to [`BLIND`] is kept: for one window.
 fn blind_in(window: &str) -> String {
     format!("{BLIND} {window}")
@@ -1590,9 +1611,9 @@ fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -
     set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
 }
 
-async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<Vec<String>, String> {
+async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<(Vec<String>, Option<String>), String> {
     if only_moves(ops) {
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
     presses_once(ops)?;
     let presses = ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. }));
@@ -1621,7 +1642,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         if meant.window.as_ref().is_some_and(|window| *window != front.id) {
             return Err(ANOTHER_WINDOW.into());
         }
-        return only_the_user(found).map_or(Ok(Vec::new()), Err);
+        return only_the_user(found).map_or(Ok(Default::default()), Err);
     }
     let use_of = |keys: &[String]| use_of(keys, is_browser(&app), meant.by_user);
     let one = |key: &String| use_of(std::slice::from_ref(key));
@@ -1636,7 +1657,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     if ops.iter().all(idle) {
         let closes = ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if has_letter(keys, "w")));
         if closes && focused_window(&wm).is_some_and(|w| risk::is_unsaved(&w.title)) && !risk::lets_go(&asked) {
-            return only_the_user(Verdict::Ask(risk::Kind::Close)).map_or(Ok(Vec::new()), Err);
+            return only_the_user(Verdict::Ask(risk::Kind::Close)).map_or(Ok(Default::default()), Err);
         }
         // Nothing here needs a look, but Ctrl+C stops what runs in a terminal.
         let front = focused_window(&wm).filter(|_| has_key && input_target(&wm, &config, ops).is_ok());
@@ -1653,7 +1674,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 ask_blind(shared, &front.id).await?;
             }
         }
-        return Ok(Vec::new());
+        return Ok(Default::default());
     }
 
     let never = ops.iter().find_map(|op| match op {
@@ -1712,10 +1733,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let field = if let Keyboard::Field(field) = &keyboard { Some(field) } else { None };
     let hidden = matches!(keyboard, Keyboard::Untold | Keyboard::Unknown);
     let untold = has_key && may_be_terminal(&client, &scene, field).await?;
-    // Arrows and digits move a game, whose program says nothing of itself. A terminal is told by its process.
-    let moves = ops.iter().all(|op| idle(op) || matches!(op, DiveInputOp::KeyCombo { keys } if use_of(keys) == Use::NotOnControls));
     let plain_app = matches!(keyboard, Keyboard::Untold) && !is_browser(&app);
-    let blind = untold || has_key && hidden && !(plain_app && (moves || meant.by_user));
+    // A letter by itself can be a shortcut that erases: only text is asked about, and other keys stay in.
+    let writes = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
+    let blind = untold || writes && hidden && !(plain_app && meant.by_user);
     if blind {
         ask_blind(shared, &front.id).await?;
     }
@@ -1724,6 +1745,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     // Whether an op before may have moved the keyboard.
     let mut moved = false;
     let mut spends = Vec::new();
+    let mut menu = None;
     // Still what was judged, and still there. The last thing before it goes out.
     let same = async |element: &Element, point| match client.read_again(&scene, element).await {
         Some(now) if now.name == element.name && now.role == element.role => {
@@ -1758,6 +1780,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     // A drawing, or a program that says nothing: what the model calls it is all there is.
                     if !right {
                         decide(Press::Click, None, Link::Unknown, &around)?;
+                    }
+                    if hidden {
+                        entry_of_menu(shared, &front.id, &meant.said).await?;
+                        menu = (right || risk::opens_menu(&meant.said)).then(|| front.id.clone());
                     }
                     continue;
                 };
@@ -1847,16 +1873,17 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
             // In a cell of a notebook it runs the cell.
             (Use::NewLine, Some(field)) if field_in_page && client.runs_code(field).await => return Err(NO_LINE_BREAK.into()),
             (_, Some(_)) => {}
-            (Use::NotOnControls, None) if !control => {}
+            // They move a game, whose program says nothing of itself. A terminal is told by its process.
+            (Use::NotOnControls, None) if !control && (!hidden || plain_app) => {}
             // A yes to the keys is none to what an Enter sends.
             (Use::Enter, None) => return Err(keyboard.why_not(NO_FIELD_FOR_ENTER).into()),
             // Asked about above, or the user's own keys where they are.
-            (_, None) if hidden && (blind || meant.by_user && plain_app) => {}
+            (_, None) if hidden && (writes && way == Use::NewLine || meant.by_user && plain_app) => {}
             (_, None) => return Err(keyboard.why_not(NO_KEY_FOR_CONTROLS).into()),
         }
         moved |= way == Use::Enter;
     }
-    Ok(spends)
+    Ok((spends, menu))
 }
 
 /// Runs the steps in order and stops at the first failure.
@@ -3768,10 +3795,59 @@ mod tests {
                 assert_eq!(run(&shared, &[key("Return")]).await.error.as_deref(), Some(NO_TREE), "the yes is for text");
                 let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
                 assert!(dispatch_ops(&shared, &[enter]).await.is_err());
-                for keys in [&["ctrl", "Return"][..], &["ctrl", "w"], &["Delete"]] {
+                for keys in [&["ctrl", "Return"][..], &["ctrl", "w"], &["Delete"], &["shift", "Delete"], &["BackSpace"], &["d"], &["space"], &["ctrl", "x"], &["shift", "Return"]] {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, &[op]).await.is_err(), "{keys:?}");
                 }
+            });
+        }
+
+        #[test]
+        fn a_menu_that_nobody_describes_is_not_pressed_blindly() {
+            let mut viewer = Desk::new(None, vec![]);
+            viewer.tree = Tree::None;
+            on("a_menu_that_nobody_describes_is_not_pressed_blindly", viewer, async |shared, desk| {
+                shared.lock().await.asked = "mostra essa foto maior".into();
+                let clicks = || desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
+                let press = async |step: Value| {
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
+                    later(&shared).await;
+                    run_at(&shared, &[step]).await.error
+                };
+                let right = || json!({ "type": "click", "x": 150, "y": 115, "button": "right" });
+                // a game, or a drawing: one click after another, and nobody says what they are
+                for row in 0..4 {
+                    assert_eq!(press(click_at(row)).await, None);
+                }
+                for opener in [right(), says_at(0, "o menu de três pontos"), says_at(0, "More options")] {
+                    for (said, goes) in [("", false), ("a segunda opção do menu", false), ("Ampliar", true)] {
+                        shared.lock().await.turn_guard = TurnGuard::default();
+                        assert_eq!(press(opener.clone()).await, None, "{opener}");
+                        let sent = clicks();
+                        let entry = || if said.is_empty() { click_at(2) } else { says_at(2, said) };
+                        let first = press(entry()).await;
+                        assert_eq!(first.is_none(), goes, "{opener} {said:?} {first:?}");
+                        if goes {
+                            // the menu is gone
+                            assert_eq!(press(click_at(3)).await, None);
+                            continue;
+                        }
+                        assert_eq!(first.as_deref(), Some(WHICH_ENTRY), "the model is asked first");
+                        let error = press(entry()).await.unwrap();
+                        assert!(error.starts_with(ONLY_THE_USER) && error.contains(UNKNOWN_ENTRY), "{error}");
+                        assert_eq!(clicks(), sent);
+                        // and it may still say it
+                        assert_eq!(press(says_at(2, "Ampliar")).await, None);
+                    }
+                }
+                assert_eq!(press(right()).await, None);
+                assert!(press(says_at(2, "Mover para a lixeira")).await.unwrap().contains("erases"));
+                // what an app describes goes by what it says
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.tree, desk.widgets) = (Tree::Full, vec![widget("Ampliar", BUTTON, "")]);
+                }
+                assert_eq!(press(click_at(0)).await, None);
             });
         }
 
@@ -3811,7 +3887,8 @@ mod tests {
             on("an_app_that_does_not_answer_is_not_one_without_a_tree", desk, async |shared, desk| {
                 assert!(is_blind(run(&shared, &[types("oi")]).await.error));
                 assert_eq!(run(&shared, &[key("Return")]).await.error.as_deref(), Some(FOCUS_UNKNOWN));
-                assert!(is_blind(dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Down".into()] }]).await.err()), "it has fields");
+                let down = [DiveInputOp::KeyCombo { keys: vec!["Down".into()] }];
+                assert_eq!(dispatch_ops(&shared, &down).await, Err(FOCUS_UNKNOWN.to_string()), "it has fields");
                 assert!(desk.lock().unwrap().sent.is_empty());
             });
         }

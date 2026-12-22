@@ -657,6 +657,21 @@ fn is_warned_off(target: &Target, around: &Around) -> bool {
     has(&name, UNSAFE) || goes && (has(&name, &anyway) || here && !TO_SAFETY.contains(&name.trim()))
 }
 
+/// Whether what the model calls something in a menu says which entry it is. "A segunda opção" does not.
+pub fn says_which(said: &str) -> bool {
+    const PLACES: &[&str] = &[
+        "menu", "opcao", "opcoes", "option", "options", "item", "itens", "items", "entrada", "entry", "botao", "button", "icone", "icon", "contexto", "context", "de", "do", "da", "no", "na", "of", "in", "aqui", "ali", "here", "there", "isso", "isto",
+        "this", "that", "primeira", "primeiro", "segunda", "segundo", "terceira", "terceiro", "quarta", "quarto", "ultima", "ultimo", "first", "second", "third", "fourth", "last", "linha", "row", "ponto", "point", "lugar", "place", "um", "uma", "an",
+        "que", "usuario", "user", "pediu", "asked", "clique", "click", "em", "on", "coisa", "thing", "algo", "something", "alvo", "target", "os", "as", "the",
+    ];
+    plain(said).split_whitespace().any(|word| word.chars().filter(|c| c.is_alphabetic()).count() > 1 && !PLACES.contains(&word))
+}
+
+/// Whether what the model calls something is a menu, or what opens one.
+pub fn opens_menu(said: &str) -> bool {
+    has(&plain(said), &["menu", "menus", "opcoes", "options", "mais", "more", "tres pontos", "three dots", "hamburguer", "hamburger", "contexto", "context"]) || ["⋮", "⋯", "☰", "…", "..."].iter().any(|dots| said.contains(dots))
+}
+
 /// Whether the user told to press exactly this name: "clica em Salvar", "aperte o botão Gerar relatório".
 pub fn is_told(asked: &str, name: &str) -> bool {
     let (asked, name) = (plain(asked), plain(name));

@@ -140,6 +140,8 @@ pub(crate) struct SharedState {
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
     /// When and where the mouse was pressed last.
+    /// The window where the last press may have opened a menu that nobody describes.
+    pub(crate) blind_menu: Option<String>,
     pub(crate) last_press: Option<(Instant, Option<(f64, f64)>)>,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
@@ -219,6 +221,7 @@ impl SharedState {
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
+            blind_menu: None,
             last_press: None,
             aimer: VisionAimer::new(),
             eyes: VisionAimer::with(look::INSTRUCTIONS),
@@ -2477,6 +2480,7 @@ async fn dispatch_to(
         st.turn_guard.told.append(&mut seen.told);
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(ops)));
+            st.blind_menu = seen.menu.take();
         }
     }
     let before = looked.elapsed();
