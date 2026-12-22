@@ -9740,6 +9740,39 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn esc_twice_cuts_the_wait_for_a_window_in_doubt() {
+        for (name, opened) in [("esc-doubt-click", false), ("esc-doubt-open", true)] {
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            let lease = turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            after_inputs(&sock, 1, showing(&["1", "2"], Some("2")));
+            in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
+            if opened {
+                let mut st = shared.lock().await;
+                st.acts(Brings::Opened);
+                later(&mut st, Duration::from_millis(1100));
+            }
+            let (ops, other) = (key(), Pinned::anywhere("2"));
+            let next = in_task(epoch, dispatch_to(&shared, &ops, &other));
+            let esc = async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let mut st = shared.lock().await;
+                assert!(st.front.doubt.is_some() && st.active_cancel.is_some(), "{name}: it waits");
+                aborted(&mut st, lease, DiveAbortReason::DoubleEscape);
+                Instant::now()
+            };
+            let both = async { tokio::join!(async { (next.await, Instant::now()) }, esc) };
+            let ((next, over), pressed) = tokio::time::timeout(Duration::from_secs(10), both).await.expect("answered");
+            assert_eq!(next, Err(STOPPED.into()), "{name}");
+            assert!(over.duration_since(pressed) < Duration::from_millis(100), "{name}: {:?}", over.duration_since(pressed));
+            assert_eq!((finished(&mut events).await, inputs(&seen)), ((false, ESCAPED.to_string()), 1), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_doubt_ends_the_request_while_the_model_thinks_too() {
         let (sock, _seen) = fake_comp_showing("doubt-thinks", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
         let shared = acting(&sock);
