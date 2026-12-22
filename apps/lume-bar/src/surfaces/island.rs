@@ -584,6 +584,20 @@ impl Tokens {
     }
 }
 
+/// How deep `accent` is on the dark glass, 0 to 1: its contrast with the
+/// dark glass's gray (34, fixed, lume-comp's `Tint`) from [`DEEP_FROM`] (0;
+/// the owner's blue is 3.87 and every factory swatch at least 3.05) down to
+/// [`DEEP_TO`] (1), smoothly.
+fn deep(accent: Color) -> f32 {
+    let c = palette::contrast(Color { a: 1.0, ..accent }, Color::from_rgb8(34, 34, 34)) as f32;
+    let t = ((DEEP_FROM - c) / (DEEP_FROM - DEEP_TO)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+const DEEP_FROM: f32 = 3.0;
+const DEEP_TO: f32 = 1.8;
+/// How much more opaque an on button's edge is for an accent all deep.
+const DEEP_EDGE: f32 = 0.40;
+
 impl Tokens {
     /// The island in Liquid Glass (F73): its own card is `glass`'s, over
     /// lume-comp's lens; what is on it is lighter veils on the dark glass
@@ -636,6 +650,15 @@ impl Tokens {
         t.sec = g.fg_muted();
         t.ter = g.fg_faint();
         t.ink = g.accent_text(look.accent);
+        // A deep accent (a violet, a navy, black) is lost on the dark glass as
+        // a soft fill: a button that is on would not look on. As deep as it is
+        // there, and as dark as the glass is, its soft fill and edge go over to
+        // the ink, which reads, and the edge grows (a sign of being on that
+        // needs no hue): never all at once, through no cut.
+        let deep = deep(look.accent) * g.tone.clamp(0.0, 1.0);
+        let toward = |c: Color| glass::mix(Color { a: c.a, ..look.accent }, Color { a: c.a, ..t.ink }, deep);
+        t.accent_soft = toward(t.accent_soft);
+        t.accent_edge = Color { a: t.accent_edge.a + DEEP_EDGE * deep, ..toward(t.accent_edge) };
         t
     }
 }
@@ -3822,6 +3845,50 @@ mod tests {
                 let on = palette::on_accent(t.accent);
                 assert!(palette::contrast(on, t.accent) >= palette::ON_ACCENT_CONTRAST, "{accent:?}");
                 assert_eq!(on == Color::WHITE, white, "{accent:?}");
+            }
+        }
+    }
+
+    /// On the dark glass a deep accent's on buttons take the ink, by degrees:
+    /// through the tone from light to dark and through a ramp of accents (a
+    /// violet's lightness, the grays), no step jumps. The owner's blue and the
+    /// factory violet keep their own on either glass.
+    #[test]
+    fn a_deep_accent_s_on_buttons_show_on_the_dark_glass_by_degrees() {
+        let rgb = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        let far = |a: Color, b: Color| (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs());
+        let on = |accent: Color, tone: f32| {
+            let t = Tokens::glass(&Look::new(true, accent, 0.84), glass::IslandGlass { opacity: 0.71, tone });
+            (t.accent_soft, t.accent_edge, t.ink)
+        };
+        // The owner's blue and the factory swatches: their own, at any tone.
+        for h in [0x077EE4, 0x7E57C2, 0x0088FF, 0x3E86BE, 0xE91E63, 0x607D8B] {
+            for i in 0..=50 {
+                let (soft, edge, _) = on(rgb(h), i as f32 / 50.0);
+                assert_eq!(Color { a: 1.0, ..soft }, rgb(h), "#{h:06X}");
+                assert_eq!(Color { a: 1.0, ..edge }, rgb(h), "#{h:06X}");
+            }
+        }
+        // All deep and on the dark glass: the ink's, with a stronger edge.
+        let (soft, edge, ink) = on(rgb(0x4A2C82), 1.0);
+        assert_eq!(Color { a: 1.0, ..soft }, Color { a: 1.0, ..ink });
+        assert!(far(Color { a: 1.0, ..edge }, Color { a: 1.0, ..ink }) < 1e-6 && edge.a > 0.34 + 0.39);
+        let (black_soft, _, _) = on(rgb(0x000000), 1.0);
+        assert!(far(Color { a: 1.0, ..black_soft }, Color::BLACK) > 0.4, "black's on buttons show");
+        // No jump: along the tone, and along ramps of accents.
+        let violet = |l: f32| Color::from_rgb(0.29 * l, 0.17 * l, 0.51 * l);
+        let gray = |l: f32| Color::from_rgb(l, l, l);
+        for ramp in [&violet as &dyn Fn(f32) -> Color, &gray] {
+            for i in 0..=100 {
+                let accent = ramp(i as f32 * 0.01);
+                for j in 0..50 {
+                    let (a, b) = (on(accent, j as f32 / 50.0), on(accent, (j + 1) as f32 / 50.0));
+                    assert!(far(a.0, b.0) < 0.05 && far(a.1, b.1) < 0.05, "tone {j}/50, {accent:?}");
+                }
+                if i < 100 {
+                    let (a, b) = (on(accent, 1.0), on(ramp((i + 1) as f32 * 0.01), 1.0));
+                    assert!(far(a.0, b.0) < 0.08 && far(a.1, b.1) < 0.08 && (a.1.a - b.1.a).abs() < 0.08, "ramp step {i}");
+                }
             }
         }
     }
