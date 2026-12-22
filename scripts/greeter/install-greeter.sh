@@ -216,8 +216,12 @@ keep() {
     fi
 }
 
+# newdir DIR: makes it if it is missing. `install -d -m` on one that is there
+# would change its mode: polkit's rules.d is closed to others.
+newdir() { [[ -d "$1" ]] || install -d -m 0755 "$1"; }
+
 put() { # SRC DST MODE, whole or not at all (the running one keeps its inode)
-    install -d -m 0755 "$(dirname "$2")"
+    newdir "$(dirname "$2")"
     install -m "$3" "$1" "$2.new.$$"
     mv -f "$2.new.$$" "$2"
 }
@@ -226,7 +230,7 @@ sync_from_user() {
     local t; tmpdir; t="$TMP"
     gather "$t"
     rm -rf "$ETC.new"
-    install -d -m 0755 /etc/lumeos
+    newdir /etc/lumeos
     cp -r "$t" "$ETC.new"
     chown -R root:root "$ETC.new"; chmod -R u=rwX,go=rX "$ETC.new"
     rm -rf "$ETC"; mv "$ETC.new" "$ETC"
