@@ -326,28 +326,45 @@ async fn settled<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing,
     last.ok_or_else(|| "Excalidraw did not hand out its drawing, so nobody knows whether the diagram is there".into())
 }
 
-/// Ctrl+Z, only while all is as it was seen last, and then a look at whether that did it.
+/// Ctrl+Z, only while all is as it was seen last, and then a look at whether it took what is ours and nothing
+/// else. What it took of others is put back.
 async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawing, seen: &Drawing) -> Result<(), String> {
     let left = |why: &str| format!("the diagram did not come out right and is still there, {why}");
     if look(hands, board).await?.as_ref() != Some(seen) {
         return Err(left("for somebody changed the drawing meanwhile"));
     }
-    hands.send(vec![keys("z")]).await?;
+    // To select is a step of its own for Excalidraw. The paste selects itself, so our Ctrl+A after it was one
+    // more step whenever something else was there to select.
+    let steps = if before.is_empty() { 1 } else { 2 };
+    // The copy goes out with the undo, for somebody may have drawn since the look above.
+    let copied = board.expect(|text| Drawing::read(text).is_some(), PATIENCE);
+    let mut ops = vec![keys("a"), keys("c")];
+    ops.extend((0..steps).map(|_| keys("z")));
+    hands.send(ops).await?;
+    let mut others = copied.await.as_deref().and_then(Drawing::read).unwrap_or_else(|| before.clone());
+    let ours = |id: &String| seen.elements.contains_key(id) && !before.elements.contains_key(id);
+    others.elements.retain(|id, _| !ours(id));
     tokio::time::sleep(MOMENT).await;
-    let now = look(hands, board).await?;
-    // Somebody who draws along, from another computer, keeps what they drew.
-    let gone = |now: &Drawing| seen.elements.keys().all(|id| before.elements.contains_key(id) || !now.elements.contains_key(id));
-    if now.is_some_and(|now| gone(&now) && now.changed_since(before).is_none()) {
-        Ok(())
-    } else {
-        Err(left("for to undo it did not work"))
+    let unseen = "the diagram did not come out right, and Excalidraw did not show whether it was taken back";
+    let now = look(hands, board).await?.ok_or(unseen)?;
+    if now.changed_since(&others).is_some() || now.changed_since(before).is_some() {
+        let redo = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "shift".into(), "z".into()] };
+        hands.send((0..steps).map(|_| redo()).collect()).await?;
+        tokio::time::sleep(MOMENT).await;
+        let back = look(hands, board).await?;
+        return Err(match back.filter(|now| now.changed_since(&others).is_none() && now.changed_since(before).is_none()) {
+            Some(_) => left("for to undo it took more than the diagram, which was put back"),
+            None => "the diagram did not come out right, and to undo it changed something that is not ours. Look at the drawing".into(),
+        });
     }
+    if now.elements.keys().any(ours) { Err(left("for to undo it did not work")) } else { Ok(()) }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::diagram::{place, read};
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     fn order() -> Placed {
@@ -487,8 +504,16 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Canvas {
         now: Drawing,
-        /// What each paste put there. What others draw is not ours to undo.
-        undo: Vec<Vec<String>>,
+        selected: BTreeSet<String>,
+        /// What the hand at this computer did, as in Excalidraw's `history.ts`: to select is a step too, and what
+        /// others draw is not. Read in its code, not seen in a browser yet.
+        undo: Vec<Step>,
+        /// The drawing and the selection before each undo.
+        redo: Vec<(Drawing, BTreeSet<String>)>,
+        /// An Excalidraw where to select is no step, and the undo takes what others drew since the paste as well.
+        undo_takes_theirs: bool,
+        /// How many times it did.
+        took_theirs: usize,
         offered: String,
         copied: Option<String>,
         /// The place in the drawing under the pointer.
@@ -509,6 +534,38 @@ pub(crate) mod tests {
         draws_after: Option<usize>,
     }
 
+    enum Step {
+        /// What was selected before.
+        Selected(BTreeSet<String>),
+        /// What was put there, and what was there and selected before.
+        Pasted(Vec<String>, Drawing, BTreeSet<String>),
+    }
+
+    impl Canvas {
+        /// What Ctrl+A selects: a text in a shape goes with its shape.
+        fn select(&self, only: impl Fn(&String) -> bool) -> BTreeSet<String> {
+            self.now.elements.iter().filter(|(id, e)| !e["containerId"].is_string() && only(id)).map(|(id, _)| id.clone()).collect()
+        }
+
+        fn undo(&mut self) {
+            let was = (self.now.clone(), self.selected.clone());
+            match self.undo.pop() {
+                None => return,
+                Some(Step::Selected(before)) => self.selected = before,
+                Some(Step::Pasted(ids, before, selected)) => {
+                    if self.undo_takes_theirs {
+                        self.took_theirs += usize::from(self.now.elements.contains_key("theirs") && !before.elements.contains_key("theirs"));
+                        self.now = before;
+                    } else {
+                        self.now.elements.retain(|id, _| !ids.contains(id));
+                    }
+                    self.selected = selected;
+                }
+            }
+            self.redo.push(was);
+        }
+    }
+
     struct Hand(Arc<Mutex<Canvas>>);
     struct Lent(Arc<Mutex<Canvas>>);
 
@@ -525,7 +582,23 @@ pub(crate) mod tests {
                     DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
                     DiveInputOp::PointerScroll { dx, dy } => canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom),
                     DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
+                    DiveInputOp::KeyCombo { keys } if keys.len() == 3 => {
+                        assert_eq!(keys, ["ctrl", "shift", "z"]);
+                        if let Some((now, selected)) = canvas.redo.pop() {
+                            canvas.now.elements.extend(now.elements);
+                            canvas.selected = selected;
+                        }
+                    }
                     DiveInputOp::KeyCombo { keys } => match keys[1].as_str() {
+                        "a" => {
+                            let all = canvas.select(|_| true);
+                            if all != canvas.selected {
+                                let before = std::mem::replace(&mut canvas.selected, all);
+                                if !canvas.undo_takes_theirs {
+                                    canvas.undo.push(Step::Selected(before));
+                                }
+                            }
+                        }
                         "c" => canvas.copied = Some(copied(&canvas.now)),
                         "v" => {
                             canvas.pastes += 1;
@@ -538,13 +611,14 @@ pub(crate) mod tests {
                             if let Some(spoil) = canvas.spoils {
                                 spoil(&mut now);
                             }
-                            canvas.undo.push(now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect());
+                            let ids: Vec<String> = now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect();
                             canvas.now = now;
+                            let ours = canvas.select(|id| ids.contains(id));
+                            let selected = std::mem::replace(&mut canvas.selected, ours);
+                            canvas.undo.push(Step::Pasted(ids, before, selected));
+                            canvas.redo.clear();
                         }
-                        "z" => {
-                            let ours = canvas.undo.pop().unwrap_or_default();
-                            canvas.now.elements.retain(|id, _| !ours.contains(id));
-                        }
+                        "z" => canvas.undo(),
                         _ => {}
                     },
                     _ => {}
@@ -640,6 +714,34 @@ pub(crate) mod tests {
             kept += usize::from(there);
         }
         assert!(kept > 0, "it was seen in time at least once");
+    }
+
+    /// Whatever the undo of the real one does, what somebody else drew is there at the end.
+    #[tokio::test]
+    async fn an_undo_that_takes_what_somebody_else_drew_is_undone_and_said() {
+        let spoils: fn(&mut Drawing) = |now| now.elements.retain(|id, _| !id.ends_with("a0") || id.starts_with("new-90"));
+        let old = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
+        let mut took = 0;
+        for before in [Drawing::default(), old] {
+            for after in 1..16 {
+                // what was there is a step of the user's own, and one undo too many would take it
+                let own = Step::Pasted(before.elements.keys().cloned().collect(), Drawing::default(), BTreeSet::new());
+                let undo = if before.is_empty() { Vec::new() } else { vec![own] };
+                let canvas = Canvas { now: before.clone(), undo, spoils: Some(spoils), draws_after: Some(after), undo_takes_theirs: true, ..Canvas::default() };
+                let (done, canvas) = drawn(canvas, &order()).await;
+                let err = done.unwrap_err();
+                if canvas.batches < after {
+                    continue;
+                }
+                assert!(canvas.now.elements.contains_key("theirs"), "after {after}: {err}");
+                assert_eq!(canvas.now.changed_since(&before), None, "after {after}: {err}");
+                if canvas.took_theirs > 0 {
+                    assert!(err.contains("which was put back"), "after {after}: {err}");
+                }
+                took += canvas.took_theirs;
+            }
+        }
+        assert!(took > 0, "the undo took it at least once");
     }
 
     #[tokio::test]
