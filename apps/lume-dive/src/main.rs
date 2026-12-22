@@ -810,10 +810,20 @@ impl DiveApp {
     }
 
     fn tell_off(&mut self) {
-        if let Some(off) = self.off_text() {
+        if let Some(off) = self.off_text().or_else(|| self.outside_text().map(Into::into)) {
             self.bubble_text = off;
             self.bubble_updated_at = Some(Instant::now());
         }
+    }
+
+    /// Whether the programs outside were stopped just now, with no window to say so.
+    fn says_it_outside(&self, was: &DiveStatus) -> bool {
+        self.outside_text().is_some() && !was.outside_shut && !self.hud_visible
+    }
+
+    /// What the user reads while programs outside may not act, for they pressed Esc twice.
+    fn outside_text(&self) -> Option<&'static str> {
+        (self.daemon_connected && self.config.enabled && self.status.outside_shut).then_some(OUTSIDE_SHUT)
     }
 
     fn push_config_update(&self) -> Task<Msg> {
@@ -823,6 +833,9 @@ impl DiveApp {
         })
     }
 }
+
+const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, the screen was locked, or Dive lost it and cannot tell. \
+     Write a request here, or turn Control off and on, to let them.";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
 
@@ -981,12 +994,15 @@ impl Application for DiveApp {
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
                 DaemonEvent::Status { status } => {
                     let was_busy = self.is_busy();
-                    let told = std::mem::replace(&mut self.status, status).off_notice;
-                    if self.status.off_notice != told {
+                    let was = std::mem::replace(&mut self.status, status);
+                    if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut {
                         self.tell_off();
                     }
                     if !self.is_busy() && was_busy {
                         self.active_task = None;
+                    }
+                    if self.says_it_outside(&was) {
+                        std::thread::spawn(|| tell_outside(OUTSIDE_SHUT));
                     }
                     return self.sync_panel();
                 }
@@ -1901,7 +1917,7 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
-        let off_notice = self.off_text().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+        let off_notice = self.off_text().or_else(|| self.outside_text().map(Into::into)).map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         let pictures_row = row![
             section_label("Picture"),
@@ -2219,6 +2235,27 @@ mod tests {
                 assert!(told(mode, phase, false).1, "{mode:?} {phase:?}: the button is there");
             }
         }
+    }
+
+    #[test]
+    fn after_esc_twice_the_window_says_how_other_programs_may_act_again() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let status = |outside_shut| DaemonEvent::Status { status: DiveStatus { outside_shut, ..DiveStatus::default() } };
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        let _ = hud.update(event(DaemonEvent::ConfigUpdated { config: DiveConfig { enabled: true, ..DiveConfig::default() } }));
+        assert_eq!(hud.outside_text(), None);
+        let _ = hud.update(event(status(true)));
+        assert_eq!((hud.outside_text(), hud.current_bubble().as_deref()), (Some(OUTSIDE_SHUT), Some(OUTSIDE_SHUT)));
+        assert!(!hud.offers_control(), "the Dive itself is on");
+        // with no window on the screen it is said once, outside of it
+        let (shut, open) = (DiveStatus { outside_shut: true, ..DiveStatus::default() }, DiveStatus::default());
+        hud.hud_visible = true;
+        assert!(!hud.says_it_outside(&open));
+        hud.hud_visible = false;
+        assert!(hud.says_it_outside(&open) && !hud.says_it_outside(&shut));
+        let _ = hud.update(event(status(false)));
+        assert_eq!(hud.outside_text(), None);
     }
 
     #[test]
