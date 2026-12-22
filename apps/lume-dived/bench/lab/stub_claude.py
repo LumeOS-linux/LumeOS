@@ -13,7 +13,20 @@ sys.stderr = open(pathlib.Path(os.environ["BENCH_SCRIPT"]).with_name("stub.log")
 SCRIPT = pathlib.Path(os.environ["BENCH_SCRIPT"])
 STATE = SCRIPT.with_suffix(".at")
 LINE = re.compile(r'^(\d+) (\S+) "((?:[^"\\]|\\.)*)" @', re.M)
-WINDOW = re.compile(r'^- id=(\S+) app=(\S*) title="((?:[^"\\]|\\.)*)"', re.M)
+WINDOW = re.compile(r'^- id=(\S+) app=(\S*)(?: title="((?:[^"\\]|\\.)*)")?(.*)$', re.M)
+ACTIVE = re.compile(r'^JANELA ATIVA: .*? — "((?:[^"\\]|\\.)*)"', re.M)
+
+
+def find_window(text, title, app):
+    """The id of a window, by what the message says of it: its title; for the one in front also the title of the screen;
+    or its app, when it is the only one of it. A message that hides the titles leaves no other way, as for a real model."""
+    front = ACTIVE.search(text)
+    seen = [(i, a, t or (front[1] if front and "[FOCUSED]" in rest else "")) for i, a, t, rest in WINDOW.findall(text)]
+    if found := next((i for i, _, t in seen if title.lower() in t.lower()), None):
+        return found
+    same = [i for i, a, _ in seen if app and app in a.lower()]
+    return same[0] if len(same) == 1 else "none"
+
 
 
 def magenta(data):
@@ -70,7 +83,7 @@ def answer(text):
     if window:
         window = dict(window)
         title = window.pop("title", "")
-        window["id"] = next((i for i, _, t in WINDOW.findall(text) if title.lower() in t.lower()), "none")
+        window["id"] = find_window(text, title, window.pop("app", ""))
     if brain:
         for key, value in (("act", act), ("open", turn.get("open")), ("window", window), ("search", turn.get("search"))):
             if value:

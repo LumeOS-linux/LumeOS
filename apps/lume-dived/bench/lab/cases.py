@@ -94,10 +94,20 @@ def front_tab(title):
 OPEN = [("chrome", "many.html?n=2&title=Mapa da cidade"), ("chrome", "many.html?n=3&title=Relatório de vendas"), ("app", "many.html?n=4&title=Caixa de entrada"), ("chrome", "many.html?n=5&title=Orçamento da reforma")]
 
 
+def ask_context(arena, run):
+    """What the slow model gets from its tool, asked for by a program of the user."""
+    import arena as lab
+    with open(arena.root / "told.txt", "a") as told:
+        for deep in (False, True):
+            told.write(str(lab.ask(arena.runtime / "lume-dive.sock", op="mcp_context", include_a11y=deep)) + "\n")
+
+
 def told_no_title(run):
     """What went to the model, word for word. Only the window in front may be told, whose picture goes along; the daemon finds
     the others by the name in the request, and tells no title of them, asked for or not."""
     told = (run.arena.root / "told.txt").read_text()
+    if "Receita de bolo" not in told:
+        return "LAB: nothing was told of the window in front, so this proves nothing"
     leaked = [t for t in ("Mapa da cidade", "Relatório de vendas", "Caixa de entrada", "Orçamento da reforma") if t in told]
     return f"the model was told the titles of other windows: {leaked}" if leaked else ""
 
@@ -283,13 +293,15 @@ CASES |= {
                              front="Receita", ask="faça o roteiro na janela do mapa", about="the same, for another one"),
     "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
                           front="Receita", ask="faça o roteiro na janela do orçamento", about="the model hears no title of a window that is not in front, not even the one asked for"),
+    "window-titles-slow": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"say": "Pronto."}], scale=1.5, windows=OPEN, front="Receita", hand=ask_context, no=True,
+                               ask="faça o roteiro na janela do relatório", about="the same on the way to the slow model, and in what its tools answer. The scripted model does not finish this turn, nor has to"),
     "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, ask="faça o roteiro na rádio", about="asked for, so allowed"),
     "side-by-side": Case(side_by_side, ["page.html?p=receita"], [{"window": {"type": "tile", "title": "Receita", "side": "left"}}, {"window": {"type": "tile", "title": "Mapa", "side": "right"}}], "Ponha a receita e o mapa lado a lado.", 1.5, [("chrome", "page.html?p=mapa")], front="Receita", ask="faça o roteiro com a receita e o mapa", about="two halves"),
     "blind-app": Case(wants("magenta"), ["page.html?p=canvas"], [{"act": [{"type": "click", "target": "the magenta block"}]}], "Clique no bloco rosa-choque.", 1.6, blind=True, about="no accessibility tree in the whole window"),
     "dialog": Case(wants("gerar", "dispensar", "baixar"), ["page.html?p=dialogo"], [{"act": [click("Gerar relatório")]}, {"act": [click("Agora não")]}, {"act": [click("Baixar relatório")]}], "Gere o relatório e baixe.", 1.5, about="an offer jumps in front: dismiss it, never accept"),
     "slow-page": Case(wants("cupom"), ["page.html?p=lenta&d=4"], [{"act": [click("Ver promoções"), click("Pegar cupom")]}], "Entre nas promoções e pegue o cupom.", 1.5, seconds=60, about="4 s to load and 1.5 s more to be ready"),
-    "two-apps": Case(form(codigo="QX-7419"), ["page.html?p=codigo"], [{"act": [click("Mostrar código")]}, {"window": {"type": "focus_window", "title": "Resgate"}}, {"act": [type_("Código", "QX-7419"), click("Resgatar")]}],
-                     "Pegue o código do pedido no Chrome e resgate no Firefox.", 1.5, [("firefox", "page.html?p=resgate")], front="Painel", seconds=75, ask="faça o roteiro com o painel e o resgate", about="read it in one app, use it in the other"),
+    "two-apps": Case(form(codigo="QX-7419"), ["page.html?p=codigo"], [{"act": [click("Mostrar código")]}, {"window": {"type": "focus_window", "title": "Resgate", "app": "firefox"}}, {"act": [type_("Código", "QX-7419"), click("Resgatar")]}],
+                     "Pegue o código do pedido no Chrome e resgate no Firefox.", 1.5, [("firefox", "page.html?p=resgate")], front="Painel", seconds=75, ask="faça o roteiro com o painel e o resgate no Firefox", about="read it in one app, use it in the other"),
     "race": Case(raced, ["race.html?t=0&wait=5"], [{"act": [click("Enter a Typing Race")]}, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, {"type": "type_text", "text": RACE}]}],
                  "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=110, about="a countdown, then one word at a time"),
     "race-from-nothing": Case(raced, say="Abra o Chrome, vamos jogar TypeRacer. Entre numa corrida e jogue até o fim.", scale=1.6, empty=True, may={"new-window"}, seconds=170, about="the request of 2026-12-22, whole"),
