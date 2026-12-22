@@ -303,8 +303,9 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => match target(asked, said) {
             Target::Opens => opens(),
             Target::Told => Say::Other,
-            Target::Untold if said.trim().is_empty() => Say::Ask("Clico num botão do Files? Não consigo ver o que ele faz.".into()),
-            Target::Untold => Say::Ask(format!("Clico em \"{}\" no Files? Não consigo ver o que esse botão faz.", shown(said))),
+            Target::Untold if said.trim().is_empty() || said.chars().count() > MOST_SHOWN => Say::Ask("Clico num botão do Files? Não consigo ver o que ele faz.".into()),
+            // The name is a guess of the model, and the question says so.
+            Target::Untold => Say::Ask(format!("Clico no que parece ser \"{}\" no Files? Não consigo conferir o que é.", shown(said))),
         },
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
         // A menu opens, and its "Open" is a plain click then.
@@ -549,6 +550,8 @@ mod tests {
         for said in ["", " ", "botão", "o ícone de três pontos", "Opções", "menu do arquivo", "Mais", "X", "Fotos", "canto superior", "Back up and wipe"] {
             assert!(asks(&on("limpa isso", said)).contains("Files"), "{said:?}");
         }
+        assert!(asks(&on("limpa isso", "Opções")).contains("parece ser \"Opções\""), "a guess is called one");
+        assert!(!asks(&on("limpa isso", &"x".repeat(MOST_SHOWN + 1))).contains("xx"));
         // never free: what it says is weighed by the rules of every app
         for said in ["a pasta Fotos", "arquivo nota", "relatorio.pdf", "Voltar", "botão Voltar", "New Folder", "barra lateral", "Excluir arquivo"] {
             assert_eq!(on("limpa isso", said), Say::Other, "{said:?}");
