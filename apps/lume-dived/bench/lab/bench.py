@@ -263,6 +263,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
+            result["programs"] = here.programs()
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
@@ -292,7 +293,7 @@ def outside(level, name, a, config):
     asked, brain = [], level == "B"
     door = jail.doorman(box / "door", asked) if brain else None
     extra = [p for p in {a.comp, a.dived, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
-    cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra), "dbus-run-session", "--", sys.executable, str(HERE / "bench.py"), "inside", level, name,
+    cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", sys.executable, str(HERE / "bench.py"), "inside", level, name,
            "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else [])]
     started = time.time()
     try:

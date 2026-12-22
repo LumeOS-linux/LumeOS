@@ -288,6 +288,18 @@ class Arena:
                         out.append(int(p.name))
         return clis, out
 
+    def programs(self):
+        """Where the programs with a window really are, and who may write in that folder: the Dive only acts on
+        those of root. `uid 65534` is a box that cannot tell (see `BENCH_OWNERS` in jail.py)."""
+        found = set()
+        for p in pathlib.Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                exe = os.readlink(p / "exe")
+                if pathlib.Path(exe).name in ("chrome", "chromium", "firefox"):
+                    folder = os.stat(pathlib.Path(exe).parent)
+                    found.add(f"{exe} (folder of uid {folder.st_uid}, {folder.st_mode & 0o777:o})")
+        return sorted(found)
+
     def picture(self, path):
         subprocess.run(["grim", "-t", "jpeg", str(path)], env=self.env, timeout=8, capture_output=True)
 

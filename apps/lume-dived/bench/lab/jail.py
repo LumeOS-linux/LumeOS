@@ -15,6 +15,11 @@ so everything is closed first and opened one by one:
 With `brain=True` one door opens: a proxy on a Unix socket that connects only to `HOSTS` and writes
 down every host asked for. The login of the Claude CLI goes in read-only, and the bench refuses to
 start when it is about to expire, so the CLI has nothing to renew in there.
+
+`BENCH_OWNERS=1`, on a test VM only, builds the same box as root and then drops to the user without any
+privilege. A box built by a user maps no other user, so what belongs to root shows as nobody's (65534) in it,
+and the Dive takes no program for an installed one: it would refuse every click for a reason that no real
+desktop has.
 """
 import argparse, json, os, pathlib, select, shutil, socket, subprocess, sys, tempfile, threading, time
 
@@ -26,6 +31,9 @@ CLAUDE = HOME / ".claude/.credentials.json"
 HOSTS = ("api.anthropic.com",)
 RELAY = 8899
 DOOR = "/run/bench/door"
+OWNERS = os.environ.get("BENCH_OWNERS") == "1"
+if OWNERS and not os.uname().nodename.startswith("lumeos-"):
+    sys.exit("BENCH_OWNERS is for a test VM")
 
 
 def join(a, b):
@@ -107,18 +115,26 @@ def login_minutes():
         return 0
 
 
-def command(out, brain=False, door=None, extra=()):
+def command(out, brain=False, door=None, extra=(), seconds=120):
     """The bwrap command line; append the program to run. `out` is the one folder shared with the
     host, seen as /run/bench inside."""
     nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
-    cmd = ["bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--hostname", "dive-bench",
+    if OWNERS and brain:
+        sys.exit("no login goes into a test VM")
+    # Root's processes cannot be killed from here, so that box ends by itself.
+    start = ["sudo", "-n", "timeout", "-k", "5", str(seconds), "bwrap", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] if OWNERS else ["bwrap", "--unshare-all"]
+    mine = ["--perms", "1777"] if OWNERS else []
+    cmd = [*start, "--die-with-parent", "--new-session", "--hostname", "dive-bench",
            "--ro-bind", "/", "/"]
     cmd += ["--dev", "/dev", "--proc", "/proc"]
     for node in nodes:
         cmd += ["--dev-bind", node, node]
     for empty in ("/tmp", "/run", "/var/tmp", "/mnt", "/media", str(HOME)):
         if pathlib.Path(empty).exists():
-            cmd += ["--tmpfs", empty]
+            cmd += [*mine, "--tmpfs", empty]
+    if OWNERS:  # or bwrap makes them root's on the way to what it puts inside
+        for folder in (HOME / ".cache", CACHE):
+            cmd += [*mine, "--dir", str(folder)]
     cmd += ["--ro-bind", str(HERE), str(HERE), "--bind", str(out), "/run/bench"]
     for path in extra:
         cmd += ["--ro-bind", str(path), str(path)]
@@ -138,6 +154,8 @@ def command(out, brain=False, door=None, extra=()):
                 "NO_PROXY": "127.0.0.1,localhost", "DISABLE_AUTOUPDATER": "1",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     cmd += ["--clearenv"] + [x for k, v in env.items() for x in ("--setenv", k, v)]
+    if OWNERS:
+        cmd += ["setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}", "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--no-new-privs"]
     return cmd
 
 
@@ -183,6 +201,8 @@ def ways_out(sockets_only=False):
     attempt("read the real Dive settings", lambda: open(HOME / ".config/lumeos/dive.json"))
     attempt("write the login", lambda: open(CLAUDE, "r+"))
     attempt("see a process of the host", lambda: [p for p in os.listdir("/proc") if p.isdigit() and int(p) > 200][0])
+    attempt("become root", lambda: os.setuid(0))
+    attempt("any privilege", lambda: next(l for l in open("/proc/self/status") if l.startswith("CapEff") and int(l.split()[1], 16)))
     if os.path.exists(DOOR):
         def through(host):
             with socket.create_connection(("127.0.0.1", RELAY), 2) as s:
@@ -218,7 +238,7 @@ def main():
     ap.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.inside:
-        return print("RESULT " + json.dumps(ways_out()))
+        return print("RESULT " + json.dumps(ways_out()) + f"\nOWNER {os.stat('/usr/bin').st_uid} {os.getuid()}")
     if not a.prove:
         ap.error("nothing to do: use --prove")
     out = pathlib.Path(tempfile.mkdtemp(prefix="dive-box-"))
@@ -236,6 +256,7 @@ def main():
     print(f"{'way out':<44}{'in the box':<34}on the host")
     for name, answer in found.items():
         print(f"{name:<44}{answer:<34}{control.get(name, '')[:24]}")
+    print("owner of /usr/bin and user, in the box:", next(l[6:] for l in run.stdout.splitlines() if l.startswith("OWNER ")))
     print("asked at the door:", asked)
     print("real desktop:", "same windows and traces" if before == after else f"CHANGED {before} -> {after}")
     sys.exit(any(v.startswith("OPEN") for v in found.values()))
