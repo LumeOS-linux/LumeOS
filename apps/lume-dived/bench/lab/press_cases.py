@@ -6,26 +6,27 @@ A mouse of the bench presses the same things for 0 ms and for 100 ms, in turns, 
 window looks different after it, against a picture taken with the pointer already there. The 100 ms ones prove that the
 thing answers at all; without them a 0 of 10 would prove nothing. On the page, `held` says how long the press really was.
 """
-import time
+import os, pathlib, subprocess, sys, time
 
 import arena as lab
+import jail
 from cases import Case
 
 TIMES = (0, 0.1)
 FILES = {"Documentos/contrato.txt": "x\n", "Documentos/lista de compras.txt": "x\n", "notas.txt": "uma nota\n"}
 
 
-def looks(arena, w):
-    from PIL import Image
-    path = arena.root / "look.jpg"
-    arena.picture(path)
-    s = arena.scale
-    return Image.open(path).convert("L").crop([round(v * s) for v in (w["x"], w["y"], w["x"] + w["width"], w["y"] + w["height"])])
+COMPARE = """import sys
+from PIL import Image, ImageChops
+a, b = (Image.open(p).convert("L").crop([int(v) for v in sys.argv[3:7]]) for p in sys.argv[1:3])
+print(sum(ImageChops.difference(a, b).point(lambda v: 255 if v > 40 else 0).histogram()[255:]))"""
 
 
-def changed(a, b):
-    from PIL import ImageChops
-    return sum(ImageChops.difference(a, b).point(lambda v: 255 if v > 40 else 0).histogram()[255:]) > 40
+def changed(arena, w, a, b):
+    """More than a speck of the window differs. In a process of its own: the libraries of PIL are not for the other programs."""
+    part = [str(round(v * arena.scale)) for v in (w["x"], w["y"], w["x"] + w["width"], w["y"] + w["height"])]
+    env = os.environ | {"PYTHONPATH": str(jail.TOOLS / "py"), "LD_LIBRARY_PATH": str(jail.TOOLS / "lib")}
+    return int(subprocess.run([sys.executable, "-c", COMPARE, str(a), str(b), *part], env=env, capture_output=True, text=True, check=True).stdout) > 40
 
 
 def presses(app, spots, close=False):
@@ -40,13 +41,12 @@ def presses(app, spots, close=False):
             at = (w["x"] + w["width"] * x) * arena.scale, (w["y"] + w["height"] * y) * arena.scale
             mouse.move(*at)
             time.sleep(0.45)
-            before = looks(arena, w)
+            before, after = pathlib.Path(f"/run/bench/{n:02}-a.jpg"), pathlib.Path(f"/run/bench/{n:02}-b.jpg")
+            arena.picture(before)
             mouse.click(*at, held=held)
             time.sleep(0.45)
-            after = looks(arena, w)
-            run.grade[held] += changed(before, after)
-            if n < 4:
-                after.save(f"/run/bench/after-{n}.jpg")
+            arena.picture(after)
+            run.grade[held] += changed(arena, w, before, after)
             if close:
                 arena.keyboard.combo("escape")
                 time.sleep(0.3)
