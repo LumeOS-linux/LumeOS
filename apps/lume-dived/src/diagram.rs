@@ -859,11 +859,11 @@ fn sequence(diagram: &Diagram, more: f64) -> Placed {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    fn told(v: Value) -> Diagram {
+    pub(crate) fn told(v: Value) -> Diagram {
         read(&v).unwrap_or_else(|err| panic!("{err}: {v}"))
     }
 
@@ -909,7 +909,7 @@ mod tests {
         placed
     }
 
-    fn cases() -> Vec<(&'static str, Value)> {
+    pub(crate) fn cases() -> Vec<(&'static str, Value)> {
         vec![
             ("one", json!({ "nodes": [{ "id": 1, "text": "Olá, coração" }] })),
             ("two", json!({ "direction": "right", "nodes": [{ "id": "a", "text": "Início" }, { "id": "b", "text": "Fim" }], "links": [{ "from": "a", "to": "b" }] })),

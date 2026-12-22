@@ -61,6 +61,15 @@
             android:screenOrientation="sensorLandscape"
             android:theme="@style/Theme.LumeConnect" />
 
+        <!-- The question of an offer or a new address, whole (SidecarAsk). Of no task of the app's. -->
+        <activity
+            android:name=".sidecar.SidecarAskActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:taskAffinity=""
+            android:theme="@style/Theme.LumeConnect.Ask" />
+
         <service
             android:name=".service.LumeForegroundService"
             android:exported="false"

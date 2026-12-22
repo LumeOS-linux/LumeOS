@@ -77,6 +77,8 @@ depends=(
   'adwaita-icon-theme'
   'fontconfig'
   'gst-libav'
+  'gst-plugin-va'
+  'gst-plugins-bad'
   'gst-plugins-base'
   'gst-plugins-good'
   'gstreamer'
@@ -108,6 +110,7 @@ makedepends=(
   'wayland-protocols'
 )
 optdepends=(
+  'android-tools: Phone Mirroring'
   'flatpak: Flatpak application updates in LumeOS Settings'
   'fwupd: firmware updates in LumeOS Settings'
   'snapper: automatic pre-update Btrfs snapshots'
@@ -143,6 +146,7 @@ _required_binaries=(
   lume-launchpad
   lume-lock
   lume-monitor
+  lume-mirror
   lume-player
   lume-polkit-agent
   lume-settings
@@ -310,6 +314,9 @@ package() {
   for f in apps/lume-*/data/org.lumeos.*.desktop; do
     base="$(basename "$f")"
     _install_rewritten "$f" "${sharedir}/applications/${base}" 644
+  done
+  for f in apps/lume-*/data/org.lumeos.*.svg; do
+    install -Dm644 "$f" "${sharedir}/icons/hicolor/scalable/apps/$(basename "$f")"
   done
   for f in apps/lume-*/data/*.service; do
     base="$(basename "$f")"

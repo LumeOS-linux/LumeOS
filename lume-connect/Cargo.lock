@@ -1036,6 +1036,7 @@ name = "lume-secure"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "serde_json",
  "sha2",
  "subtle",
 ]
@@ -1044,10 +1045,8 @@ dependencies = [
 name = "lume-sidecar"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
  "drm-fourcc",
- "futures-util",
  "gbm",
  "gstreamer",
  "gstreamer-app",
@@ -1059,13 +1058,11 @@ dependencies = [
  "lume-secure",
  "memmap2",
  "rustix 1.1.6",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
  "subtle",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "uuid",

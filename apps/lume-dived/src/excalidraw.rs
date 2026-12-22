@@ -15,7 +15,7 @@ use std::time::Duration;
 use lume_wm::DiveInputOp;
 use serde_json::{Value, json};
 
-use crate::clipboard::Borrowed;
+use crate::clipboard::{Borrowed, Program, WhyNot};
 use crate::diagram::{Form, Placed, Shape};
 
 /// How far an arrow stays from the shape it is tied to, as when it is drawn by hand.
@@ -281,22 +281,44 @@ pub(crate) fn may_send(op: &DiveInputOp) -> bool {
 
 /// The clipboard, given back when it is dropped.
 pub(crate) trait Board {
-    fn offer(&mut self, text: String);
+    /// Puts `text` there for the program of the drawing. When this returns it is there.
+    async fn offer(&mut self, text: &str) -> Result<(), String>;
+    /// Ctrl+V goes out next.
+    async fn pressing(&mut self) -> Result<(), String>;
     async fn was_read(&mut self, within: Duration) -> bool;
     fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send;
 }
 
-impl Board for Borrowed {
-    fn offer(&mut self, text: String) {
-        Self::offer(self, text);
+/// The clipboard, lent for the program of one window.
+pub(crate) struct Lent {
+    pub(crate) borrowed: Borrowed,
+    pub(crate) to: Program,
+}
+
+fn words(why: WhyNot) -> String {
+    match why {
+        WhyNot::UserCopied => "something else was copied meanwhile".into(),
+        WhyNot::Secret => "there is a password on the clipboard".into(),
+        WhyNot::ConnectUnsafe => "Lume Connect could send the clipboard to the phone".into(),
+        WhyNot::CannotKeep(why) | WhyNot::Stopped(why) | WhyNot::Failed(why) => why,
+    }
+}
+
+impl Board for Lent {
+    async fn offer(&mut self, text: &str) -> Result<(), String> {
+        self.borrowed.offer(text, self.to).await.map_err(words)
+    }
+
+    async fn pressing(&mut self) -> Result<(), String> {
+        self.borrowed.pressing().await.map_err(words)
     }
 
     async fn was_read(&mut self, within: Duration) -> bool {
-        Self::was_read(self, within).await
+        self.borrowed.was_read(within).await
     }
 
     fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + Send {
-        Self::expect(self, is, within)
+        self.borrowed.expect(is, within)
     }
 }
 
@@ -344,7 +366,8 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
         if started.elapsed() > LONGEST {
             return Err("it took too long to find free room on the canvas for the diagram".into());
         }
-        board.offer(paste(placed));
+        board.offer(&paste(placed)).await?;
+        board.pressing().await?;
         // From here on it may be there, even when the hands say that the key did not go out.
         *left = Left::Unknown;
         press(hands, Key::Paste).await?;
@@ -655,7 +678,7 @@ pub(crate) mod tests {
     }
 
     struct Hand(Arc<Mutex<Canvas>>);
-    struct Lent(Arc<Mutex<Canvas>>);
+    struct Shelf(Arc<Mutex<Canvas>>);
 
     impl Hands for Hand {
         async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
@@ -731,9 +754,14 @@ pub(crate) mod tests {
         }
     }
 
-    impl Board for Lent {
-        fn offer(&mut self, text: String) {
-            self.0.lock().unwrap().offered = text;
+    impl Board for Shelf {
+        async fn offer(&mut self, text: &str) -> Result<(), String> {
+            self.0.lock().unwrap().offered = text.to_string();
+            Ok(())
+        }
+
+        async fn pressing(&mut self) -> Result<(), String> {
+            Ok(())
         }
 
         async fn was_read(&mut self, _: Duration) -> bool {
@@ -759,7 +787,7 @@ pub(crate) mod tests {
     /// Draws `placed` on `canvas`: what came of it, and the canvas after it.
     async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<(), Failed>, Canvas) {
         let canvas = Arc::new(Mutex::new(Canvas { zoom: if canvas.zoom == 0.0 { 1.0 } else { canvas.zoom }, ..canvas }));
-        let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Lent(Arc::clone(&canvas)));
+        let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Shelf(Arc::clone(&canvas)));
         let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, (500.0, 400.0), placed)).await.unwrap();
         drop((hands, board));
         (done, Arc::into_inner(canvas).unwrap().into_inner().unwrap())
@@ -909,5 +937,138 @@ pub(crate) mod tests {
         assert!(!may_send(&click(lume_wm::DiveMouseButton::Right, 1)));
         assert!(!may_send(&DiveInputOp::TypeText { text: "a".into() }));
         assert!(!may_send(&DiveInputOp::KeySym { keysym: "Delete".into(), pressed: true }));
+    }
+
+    // ---- by hand, in a virtual machine, with lume-comp and Excalidraw in a real browser
+
+    /// The hands of the Dive on one window, one key at a time through a lease of lume-comp.
+    struct Real {
+        lease: lume_wm::lume_comp::DiveLeaseClient,
+        comp: std::path::PathBuf,
+        window: String,
+        sent: usize,
+    }
+
+    impl Hands for Real {
+        async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
+            assert!(may_send(&op), "{op:?}");
+            self.sent += 1;
+            self.lease.send_input_to(vec![op], Some(self.window.clone())).await.map_err(|e| e.to_string())
+        }
+
+        /// Only the window: what has the focus in the page is not known here.
+        async fn focus(&mut self) -> Result<Focus, String> {
+            let state = lume_wm::lume_comp::snapshot_at(&self.comp).await.map_err(|e| e.to_string())?;
+            Ok(if state.windows.iter().any(|w| w.focused && w.id == self.window) { Focus::Canvas } else { Focus::Elsewhere })
+        }
+    }
+
+    fn var(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+    }
+
+    /// Asks the server of the page to do something, and gives its answer.
+    async fn page(what: &str) -> Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut line = tokio::net::TcpStream::connect(var("DIVE_AREA_PAGE")).await.unwrap();
+        line.write_all(format!("GET /do/{what} HTTP/1.0\r\n\r\n").as_bytes()).await.unwrap();
+        let mut all = String::new();
+        line.read_to_string(&mut all).await.unwrap();
+        let (_, body) = all.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap_or_else(|_| panic!("{what}: {all}"))
+    }
+
+    async fn hands() -> (Real, Lent, (f64, f64)) {
+        let comp = std::path::PathBuf::from(var("DIVE_AREA_COMP"));
+        let state = lume_wm::lume_comp::snapshot_at(&comp).await.unwrap();
+        let w = state.windows.iter().find(|w| w.focused).expect("a window has the focus");
+        let to = Program::of(w.pid).expect("the window has a program");
+        let lease = lume_wm::lume_comp::DiveLeaseClient::acquire_at(&comp, lume_wm::DiveMode::Act, "d15b").await.unwrap();
+        let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
+        let middle = (f64::from(w.x) + f64::from(w.width) / 2.0, f64::from(w.y) + f64::from(w.height) / 2.0);
+        (Real { lease, comp, window: w.id.clone(), sent: 0 }, Lent { borrowed, to }, middle)
+    }
+
+    fn wanted(placed: &Placed) -> Value {
+        json!({
+            "shapes": placed.shapes.iter().map(|s| json!([kind_of(s.form), s.text])).collect::<Vec<_>>(),
+            "arrows": placed.arrows.iter().map(|a| json!([a.from, a.to, a.text])).collect::<Vec<_>>(),
+            "lines": placed.lines.len(),
+        })
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a session of its own"]
+    async fn on_a_real_canvas_the_diagrams_are_drawn() {
+        let all = crate::diagram::tests::cases();
+        for round in 1..=var("DIVE_AREA_ROUNDS").parse::<usize>().unwrap() {
+            for name in var("DIVE_AREA_CASES").split(',') {
+                let placed = crate::diagram::place(&crate::diagram::tests::told(all.iter().find(|(n, _)| *n == name).unwrap().1.clone()));
+                // in the last two rounds something is there already
+                let old = round > 3;
+                page(if old { "old" } else { "clear" }).await;
+                let was = page("scene").await;
+                let (mut hands, mut board, middle) = hands().await;
+                let start = tokio::time::Instant::now();
+                let done = draw(&mut hands, &mut board, middle, &placed).await;
+                let took = start.elapsed().as_millis();
+                let back = board.borrowed.give_back().await;
+                let gave = start.elapsed().as_millis();
+                hands.lease.release().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                println!("RODADA {}", json!({
+                    "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": hands.sent, "back": format!("{back:?}"),
+                    "done": done.map_err(|f| format!("{f:?}")).err(), "wanted": wanted(&placed), "was": was, "scene": page("scene").await,
+                }));
+            }
+        }
+    }
+
+    /// Somebody else draws from another computer. `steps` is what `take_back` does without the look that makes it stop.
+    #[tokio::test]
+    #[ignore = "needs a session of its own"]
+    async fn on_a_real_canvas_an_undo_takes_only_what_is_ours() {
+        for round in 1..=3 {
+            for old in [false, true] {
+                for theirs in ["nobody", "before the last look", "without a look"] {
+                    page(if old { "old" } else { "clear" }).await;
+                    let (mut hands, mut board, middle) = hands().await;
+                    hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await.unwrap();
+                    let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
+                    board.offer(&paste(&order())).await.unwrap();
+                    board.pressing().await.unwrap();
+                    press(&mut hands, Key::Paste).await.unwrap();
+                    let read = board.was_read(PATIENCE).await;
+                    let (after, _) = settled(&mut hands, &board, &before, &order()).await.unwrap();
+                    if theirs != "nobody" {
+                        page("theirs").await;
+                    }
+                    let said = if theirs == "without a look" {
+                        let mut undos = 1;
+                        press(&mut hands, Key::Undo).await.unwrap();
+                        let now = selected(&mut hands, &board).await.unwrap();
+                        if now.is_some_and(|now| now.elements.keys().any(|id| after.elements.contains_key(id) && !before.elements.contains_key(id))) {
+                            press(&mut hands, Key::Undo).await.unwrap();
+                            undos += 1;
+                        }
+                        format!("{undos} undos")
+                    } else {
+                        format!("{:?}", take_back(&mut hands, &board, &before, &after).await)
+                    };
+                    let back = board.borrowed.give_back().await;
+                    hands.lease.release().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    let scene = page("scene").await;
+                    let ids: Vec<&str> = scene["elements"].as_array().unwrap().iter().filter(|e| e["isDeleted"] != json!(true)).filter_map(|e| e["id"].as_str()).collect();
+                    let is_there = |all: &Drawing| all.elements.keys().filter(|id| ids.contains(&id.as_str())).count();
+                    println!("DESFAZER {}", json!({
+                        "round": round, "old": old, "theirs": theirs, "read": read, "said": said, "back": format!("{back:?}"),
+                        "ours_pasted": after.elements.keys().filter(|id| !before.elements.contains_key(*id)).count(),
+                        "ours_left": after.elements.keys().filter(|id| !before.elements.contains_key(*id) && ids.contains(&id.as_str())).count(),
+                        "before": before.elements.len(), "before_left": is_there(&before), "theirs_there": ids.contains(&"theirs"),
+                    }));
+                }
+            }
+        }
     }
 }

@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! lume Phone Mirroring: an Android phone's screen in a window of its own
+//! shape, used with this computer's pointer, touch and keyboard, like
+//! macOS's iPhone Mirroring.
+//!
+//! - The picture is a subsurface under the interface, fed by the decoder
+//!   itself ([`screen`], [`decoder`]): while the phone is used, the interface
+//!   draws nothing.
+//! - The phone's side (`lume-connect/mirror-server`) comes with this program
+//!   and is started through Lume Connect or adb ([`phone`], [`link`]).
+//! - There is no title bar. Two capsules come over the phone with the pointer,
+//!   in a popup that exists only then. The border moves the window, its corner
+//!   and Ctrl +, − and 0 size it, always in the phone's proportions.
+//! - Hidden (minimized, on another workspace), the phone stops sending and the
+//!   decoder goes; still hidden half a minute later, so does the connection.
+//!
+//! `lume-mirror [device]` (a device of Lume Connect), or `--serial <serial>`
+//! for one of adb. A second one for the same phone brings the first forward.
+
+mod decoder;
+mod input;
+mod link;
+mod once;
+mod pad;
+mod phone;
+mod screen;
+mod seal;
+mod session;
+mod view;
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use cosmic::app::{Core, Settings, Task};
+use cosmic::cctk::sctk::reexports::csd_frame::WindowState;
+use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
+use cosmic::iced::core::layout::Limits;
+use cosmic::iced::event::{PlatformSpecific, wayland};
+use cosmic::iced::futures::StreamExt;
+use cosmic::iced::futures::channel::mpsc;
+use cosmic::iced::platform_specific::runtime::wayland::CornerRadius;
+use cosmic::iced::platform_specific::runtime::wayland::popup::{SctkPopupSettings, SctkPositioner};
+use cosmic::iced::platform_specific::shell::commands::glass::{Glass, set_glass};
+use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look, Motion};
+use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get_popup};
+use cosmic::iced::widget::stack;
+use cosmic::iced::{self, Event as IcedEvent, Length, Rectangle, Size, Subscription, event, keyboard, mouse, window};
+use cosmic::widget::{self, mouse_area};
+use cosmic::{ApplicationExt, Element, executor};
+use lume_ui::palette::Palette;
+use lume_ui::sidebar;
+
+use input::Message as Told;
+use link::{Codec, Quality};
+use phone::{Pick, There, Trouble, Wanted};
+use screen::Screen;
+use session::Session;
+use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Notice, Press, RADIUS, Tool, Who, Why};
+
+const APP_ID: &str = "org.lumeos.Mirror";
+/// The longest side of the phone's screen, at size 1.
+const LONG: f32 = 780.0;
+const ZOOMS: [f32; 5] = [0.7, 0.85, 1.0, 1.15, 1.3];
+/// A Galaxy S22 Ultra's, until the phone says its own.
+const SHAPE: (u32, u32) = (1440, 3088);
+
+/// How long one state takes to become the next, and the capsules to come.
+const FADE: Duration = Duration::from_millis(180);
+const BAR_FADE: Duration = Duration::from_millis(120);
+/// How long the pointer may be on its way from the phone to the capsules.
+const BAR_LINGERS: Duration = Duration::from_millis(350);
+/// How long the window has a size before it is the one it stays with.
+const SETTLES: Duration = Duration::from_millis(400);
+/// How long the connection is kept for a window nobody sees.
+const HIDDEN_FOR: Duration = Duration::from_secs(30);
+
+fn main() -> iced::Result {
+    let level = env_logger::Env::default().default_filter_or("warn,lume_mirror=info");
+    env_logger::Builder::from_env(level).init();
+    let options = match Options::read(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(e) => {
+            eprintln!("lume-mirror: {e}\nusage: lume-mirror [device] [--serial SERIAL] [--codec h264|h265] [--fps N] [--mbps N]");
+            std::process::exit(2);
+        }
+    };
+    let Some(first) = once::first(&options.wanted) else { return Ok(()) };
+    // As long as we are here, the next one finds us.
+    let _first = first;
+    if let Err(e) = gstreamer::init() {
+        eprintln!("lume-mirror: no GStreamer: {e}");
+        std::process::exit(1);
+    }
+    sidebar::init(APP_ID);
+    let size = window_size(SHAPE, 1.0);
+    let settings = Settings::default()
+        .size(size)
+        .size_limits(Limits::NONE.min_width(size.width).max_width(size.width).min_height(size.height).max_height(size.height))
+        // Its corner sizes it, by itself.
+        .resizable(Some(0.0))
+        .client_decorations(true)
+        .transparent(true);
+    cosmic::app::run::<App>(lume_ui::settings(settings), options)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Options {
+    wanted: Wanted,
+    codec: Option<Codec>,
+    fps: u32,
+    mbps: u32,
+}
+
+impl Options {
+    fn read(args: impl Iterator<Item = String>) -> Result<Options, String> {
+        let mut options = Options { wanted: Wanted::Any, codec: None, fps: 60, mbps: 14 };
+        let mut args = args;
+        while let Some(arg) = args.next() {
+            let mut value = |least: u32, most: u32| {
+                let value = args.next().and_then(|v| v.parse().ok());
+                value.filter(|v| (least..=most).contains(v)).ok_or(format!("{arg}: {least} to {most}"))
+            };
+            match arg.as_str() {
+                "--fps" => options.fps = value(10, 240)?,
+                "--mbps" => options.mbps = value(1, 80)?,
+                "--serial" => options.wanted = Wanted::Serial(args.next().ok_or("--serial: which?")?),
+                "--codec" => {
+                    options.codec = Some(match args.next().as_deref() {
+                        Some("h264") => Codec::H264,
+                        Some("h265") => Codec::H265,
+                        _ => return Err("--codec: h264 or h265".into()),
+                    });
+                }
+                _ if arg.starts_with('-') => return Err(format!("{arg}?")),
+                _ if options.wanted == Wanted::Any => options.wanted = Wanted::Device(arg),
+                _ => return Err("one phone at a time".into()),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// The window for a phone's screen of this shape.
+fn window_size((w, h): (u32, u32), zoom: f32) -> Size {
+    let (w, h) = (w as f32, h as f32);
+    let scale = LONG * zoom / w.max(h);
+    Size::new((w * scale).round() + 2.0 * BORDER, (h * scale).round() + 2.0 * BORDER)
+}
+
+/// How large it is made by its corner at `x`, `y`.
+fn zoom_to((w, h): (u32, u32), x: f32, y: f32) -> f32 {
+    let one = window_size((w, h), 1.0);
+    (x / one.width).max(y / one.height).clamp(ZOOMS[0], ZOOMS[ZOOMS.len() - 1])
+}
+
+/// The size it has to have where there is less room than for `zoom`: `given`
+/// is what the compositor made of that, which has the phone's shape no more.
+fn zoom_that_fits(shape: (u32, u32), zoom: f32, given: Size) -> Option<f32> {
+    let (asked, one) = (window_size(shape, zoom), window_size(shape, 1.0));
+    let is_less = given.width < asked.width - 1.0 || given.height < asked.height - 1.0;
+    is_less.then(|| (given.width / one.width).min(given.height / one.height).max(0.2) - 0.001)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Notice(Notice),
+    Live,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Look(Box<Palette>),
+    /// The window is there: only now can something be asked of it.
+    Mapped(window::Id),
+    Opened(Option<Screen>),
+    Sized(window::Id, Size),
+    /// Of the session with this number.
+    Session(u64, session::Event),
+    Press(Press),
+    Pad(pad::Done),
+    Tool(Tool),
+    Key(keyboard::Event),
+    Drag,
+    /// The pointer came into a window of ours, or left it.
+    Pointer(window::Id, bool),
+    /// The capsules' time is over, unless the pointer came back since.
+    Leave(u64),
+    Focus(window::Id, bool),
+    Hidden(window::Id, bool),
+    /// Whether the window is as large as asked, by now.
+    Fit(u64),
+    /// It has been hidden for long, unless it was seen since.
+    StillHidden(u64),
+    Closed(window::Id),
+    Frame,
+}
+
+struct App {
+    core: Core,
+    look: Palette,
+    options: Options,
+    name: String,
+    screen: Option<Screen>,
+    session: Option<Session>,
+    /// Which one: what an older one still says is not listened to.
+    number: u64,
+    phase: Phase,
+    /// What it was before, and since when it is not.
+    before: Option<(Phase, Instant)>,
+    connecting_since: Instant,
+    shape: (u32, u32),
+    zoom: f32,
+    /// The size the window was given, and how often it, or what is asked for, changed.
+    given: Size,
+    sizes: u64,
+    focused: bool,
+    hidden: bool,
+    hides: u64,
+    /// It was live when the connection was let go: it is to be again.
+    resume: bool,
+    bar: Option<window::Id>,
+    bar_pointers: HashSet<window::Id>,
+    bar_leaves: u64,
+    lights: lume_ui::lights::State,
+    over: Option<u8>,
+    keys_down: HashSet<i32>,
+    /// Those there are to choose from.
+    others: Vec<There>,
+    /// The phone was picked before.
+    is_kept: bool,
+}
+
+impl App {
+    fn connect(&mut self) -> Task<Message> {
+        self.connect_to(Pick::Usual)
+    }
+
+    /// Nothing is kept unless the person picked it.
+    fn pick(&mut self, number: usize) -> Task<Message> {
+        let Some(id) = self.others.get(number).map(|other| other.id.clone()) else { return Task::none() };
+        phone::keep(&self.options.wanted, &id);
+        self.connect_to(Pick::This(id))
+    }
+
+    fn connect_to(&mut self, how: Pick) -> Task<Message> {
+        let Some(screen) = self.screen.clone() else {
+            return self.go(Phase::Notice(Notice::Off(Why::Failed)));
+        };
+        self.number += 1;
+        let number = self.number;
+        let quality = Quality {
+            codec: self.options.codec.unwrap_or_else(decoder::preferred),
+            size: 1600,
+            fps: self.options.fps,
+            mbps: self.options.mbps,
+        };
+        let (say, hear) = mpsc::unbounded();
+        self.session = Some(Session::start(self.options.wanted.clone(), how, quality, screen, say));
+        self.connecting_since = Instant::now();
+        let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
+        Task::batch([self.go(Phase::Notice(Notice::Connecting)), Task::stream(events)])
+    }
+
+    fn disconnect(&mut self, why: Why) -> Task<Message> {
+        self.is_kept = phone::kept(&self.options.wanted).is_some();
+        self.leave(Notice::Off(why))
+    }
+
+    fn leave(&mut self, notice: Notice) -> Task<Message> {
+        self.let_go();
+        self.number += 1;
+        self.session = None;
+        self.resume = false;
+        self.go(Phase::Notice(notice))
+    }
+
+    fn go(&mut self, phase: Phase) -> Task<Message> {
+        if self.phase == phase {
+            return Task::none();
+        }
+        self.before = Some((self.phase, Instant::now()));
+        if self.phase == Phase::Live {
+            self.let_go();
+        }
+        self.phase = phase;
+        Task::none()
+    }
+
+    /// What is still down here comes up on the phone: we may not hear when it does.
+    fn let_go(&mut self) {
+        for code in std::mem::take(&mut self.keys_down) {
+            self.tell(Told::Key { down: false, code, meta: 0 });
+        }
+        self.tell(Told::Touch { what: input::Touch::Cancel, id: 0, at: iced::Point::ORIGIN });
+    }
+
+    /// How far the present state has come, and the last one gone.
+    fn fade(&self) -> f32 {
+        self.before.map_or(1.0, |(_, since)| (since.elapsed().as_secs_f32() / FADE.as_secs_f32()).min(1.0))
+    }
+
+    /// Glass while there is some to see: the compositor blurs behind the
+    /// window only then. With the frame that is drawn now.
+    fn declare_glass(&self) {
+        let Some(id) = self.core.main_window_id() else { return };
+        let clear = (self.phase != Phase::Live || self.before.is_some()) && sidebar::alpha(self.focused) < 1.0;
+        // Past any size it gets: it ends where the window does.
+        let all = Rectangle { x: 0.0, y: 0.0, width: 32767.0, height: 32767.0 };
+        // Declared with none too: a window without any is taken for opaque, and
+        // the phone's screen is under it.
+        set_glass(id, Some(Glass { blur: clear.then_some(all).into_iter().collect(), opaque: Vec::new() }));
+    }
+
+    fn tell(&self, told: Told) {
+        if let Some(session) = self.session.as_ref().filter(|_| self.phase == Phase::Live) {
+            session.tell(told);
+        }
+    }
+
+    fn resize(&mut self, shape: (u32, u32), zoom: f32) -> Task<Message> {
+        let (was, size) = (window_size(self.shape, self.zoom), window_size(shape, zoom));
+        (self.shape, self.zoom) = (shape, zoom);
+        if was == size {
+            return Task::none();
+        }
+        let Some(id) = self.core.main_window_id() else { return Task::none() };
+        self.sizes += 1;
+        // One of a single size floats and is not sized by anybody else. The
+        // picture follows once it has it (`Message::Sized`).
+        Task::batch([
+            window::set_min_size(id, None),
+            window::set_max_size(id, None),
+            window::resize(id, size),
+            window::set_min_size(id, Some(size)),
+            window::set_max_size(id, Some(size)),
+            self.close_bar(),
+        ])
+    }
+
+    /// The phone's screen fills the window up to its border.
+    fn fill(&self, window: Size) {
+        if let Some(screen) = &self.screen {
+            screen.resize((window.width - 2.0 * BORDER) as i32, (window.height - 2.0 * BORDER) as i32);
+        }
+    }
+
+    fn step_zoom(&mut self, by: i32) -> Task<Message> {
+        let now = ZOOMS.iter().position(|z| *z >= self.zoom - 0.01).unwrap_or(ZOOMS.len() - 1);
+        let next = now.saturating_add_signed(by as isize).min(ZOOMS.len() - 1);
+        self.resize(self.shape, if by == 0 { 1.0 } else { ZOOMS[next] })
+    }
+
+    fn open_bar(&mut self) -> Task<Message> {
+        let Some(parent) = self.core.main_window_id().filter(|_| self.bar.is_none()) else { return Task::none() };
+        let id = window::Id::unique();
+        self.bar = Some(id);
+        self.lights = lume_ui::lights::State { active: true, hovered: false };
+        self.over = None;
+        let size = window_size(self.shape, self.zoom);
+        let width = size.width.max(BAR_MIN_W);
+        let settings = SctkPopupSettings {
+            parent,
+            id,
+            positioner: SctkPositioner {
+                size: Some((width as u32, BAR_H as u32)),
+                size_limits: Limits::NONE.min_width(width).max_width(width).min_height(BAR_H).max_height(BAR_H),
+                anchor_rect: Rectangle { x: 0, y: 0, width: size.width as i32, height: size.height as i32 },
+                anchor: Anchor::Top,
+                gravity: Gravity::Top,
+                offset: (0, -BAR_GAP as i32),
+                // Slides, and never flips: at the top of the screen it is over
+                // the phone's own.
+                constraint_adjustment: 3,
+                reactive: true,
+            },
+            parent_size: None,
+            grab: false,
+            close_with_children: false,
+            input_zone: None,
+        };
+        let mut tasks = vec![get_popup(settings)];
+        if motion::is_supported() {
+            let come = Motion::to(Look::new().opacity(1.0)).from(Look::new().opacity(0.0));
+            tasks.push(motion::surface_motion(id, come.over(BAR_FADE, Curve::OutQuad).with_frame()).discard());
+        }
+        Task::batch(tasks)
+    }
+
+    fn close_bar(&mut self) -> Task<Message> {
+        let Some(id) = self.bar.take() else { return Task::none() };
+        self.bar_pointers.remove(&id);
+        if !motion::is_supported() {
+            return destroy_popup(id);
+        }
+        let go = Motion::to(Look::new().opacity(0.0)).over(BAR_FADE, Curve::OutQuad);
+        motion::surface_motion(id, go).discard().chain(destroy_popup(id))
+    }
+
+    fn pointer(&mut self, id: window::Id, here: bool) -> Task<Message> {
+        self.bar_leaves += 1;
+        if here {
+            self.bar_pointers.insert(id);
+            return self.open_bar();
+        }
+        self.bar_pointers.remove(&id);
+        let leaves = self.bar_leaves;
+        later(BAR_LINGERS, Message::Leave(leaves))
+    }
+
+    fn hide(&mut self, hidden: bool) -> Task<Message> {
+        if self.hidden == hidden {
+            return Task::none();
+        }
+        log::info!("{}", if hidden { "hidden" } else { "seen again" });
+        if hidden {
+            self.let_go();
+        }
+        self.hidden = hidden;
+        self.hides += 1;
+        if let Some(session) = &self.session {
+            session.show(!hidden);
+        }
+        if hidden {
+            let hides = self.hides;
+            return Task::batch([self.close_bar(), later(HIDDEN_FOR, Message::StillHidden(hides))]);
+        }
+        if std::mem::take(&mut self.resume) { self.connect() } else { Task::none() }
+    }
+
+    fn session(&mut self, event: session::Event) -> Task<Message> {
+        match event {
+            session::Event::Found(name) => {
+                self.name = name;
+                self.retitle()
+            }
+            session::Event::Locked(true) => self.go(Phase::Notice(Notice::Locked)),
+            // Its picture comes next.
+            session::Event::Locked(false) => Task::none(),
+            session::Event::Size(w, h) => self.resize((w, h), self.zoom),
+            session::Event::Showing => self.go(Phase::Live),
+            session::Event::Ended(trouble) => {
+                if let Trouble::Failed(why) = &trouble {
+                    log::warn!("{why}");
+                }
+                // The connection does not outlive a long sleep: once seen, it
+                // is there again.
+                if self.hidden && self.phase == Phase::Live {
+                    self.session = None;
+                    self.number += 1;
+                    self.resume = true;
+                    return Task::none();
+                }
+                self.disconnect(match trouble {
+                    Trouble::Choose(others) => {
+                        self.others = others;
+                        self.name = phone::expected_name(&self.options.wanted);
+                        return self.leave(Notice::Choose);
+                    }
+                    Trouble::Away => Why::Away,
+                    Trouble::Shizuku => Why::Shizuku,
+                    Trouble::Stopped => Why::Stopped,
+                    Trouble::Failed(_) => Why::Failed,
+                })
+            }
+        }
+    }
+
+    fn retitle(&mut self) -> Task<Message> {
+        once::note(&self.options.wanted, &self.name);
+        match self.core.main_window_id() {
+            Some(id) => self.set_window_title(self.name.clone(), id),
+            None => Task::none(),
+        }
+    }
+
+    fn key(&mut self, event: keyboard::Event) -> Task<Message> {
+        if let keyboard::Event::KeyPressed { key, modifiers, .. } = &event
+            && modifiers.control()
+            && let keyboard::Key::Character(c) = key.as_ref()
+        {
+            match c {
+                "+" | "=" => return self.step_zoom(1),
+                "-" => return self.step_zoom(-1),
+                "0" => return self.step_zoom(0),
+                _ => {}
+            }
+        }
+        match input::key(&event) {
+            Some(_) if self.phase != Phase::Live => {}
+            Some(Told::Key { down: true, code, meta }) => {
+                self.keys_down.insert(code);
+                self.tell(Told::Key { down: true, code, meta });
+            }
+            // One that was typed as text never went down there.
+            Some(Told::Key { down: false, code, .. }) if !self.keys_down.remove(&code) => {}
+            Some(told) => self.tell(told),
+            None => {}
+        }
+        Task::none()
+    }
+
+    fn tool(&mut self, tool: Tool) -> Task<Message> {
+        let key = match tool {
+            Tool::Close => return self.close(),
+            Tool::Minimize => {
+                return self.core.main_window_id().map_or(Task::none(), |id| window::minimize(id, true));
+            }
+            Tool::Grab => return self.drag(),
+            Tool::Lights(over) => {
+                self.lights.hovered = over;
+                return Task::none();
+            }
+            Tool::Over(key) => {
+                self.over = key;
+                return Task::none();
+            }
+            Tool::Rotate => {
+                self.tell(Told::Rotate);
+                return Task::none();
+            }
+            Tool::Back => input::BACK,
+            Tool::Home => input::HOME,
+            Tool::Recents => input::RECENTS,
+        };
+        input::press(key).into_iter().for_each(|told| self.tell(told));
+        Task::none()
+    }
+
+    fn close(&mut self) -> Task<Message> {
+        self.let_go();
+        // The window's connection goes with it, whoever draws there still.
+        if let Some(screen) = self.screen.take() {
+            screen.close();
+        }
+        if let Some(session) = self.session.take() {
+            session.end();
+        }
+        self.number += 1;
+        iced::exit()
+    }
+}
+
+fn later(time: Duration, message: Message) -> Task<Message> {
+    Task::future(async move {
+        tokio::time::sleep(time).await;
+        cosmic::Action::App(message)
+    })
+}
+
+impl cosmic::Application for App {
+    type Executor = executor::Default;
+    type Flags = Options;
+    type Message = Message;
+    const APP_ID: &'static str = APP_ID;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn init(mut core: Core, options: Options) -> (Self, Task<Message>) {
+        core.window.content_container = false;
+        core.window.show_headerbar = false;
+        core.window.sharp_corners = false;
+        let r = RADIUS as u32;
+        core.window.corner_radius = Some(CornerRadius { top_left: r, top_right: r, bottom_left: r, bottom_right: r });
+        // The glass is ours (`declare_glass`).
+        core.set_auto_blur(Default::default());
+        let name = phone::expected_name(&options.wanted);
+        let mut app = App {
+            core,
+            look: lume_ui::theme::current(),
+            options,
+            name,
+            screen: None,
+            session: None,
+            number: 0,
+            others: Vec::new(),
+            is_kept: false,
+            phase: Phase::Notice(Notice::Connecting),
+            before: None,
+            connecting_since: Instant::now(),
+            shape: SHAPE,
+            zoom: 1.0,
+            given: window_size(SHAPE, 1.0),
+            sizes: 0,
+            focused: true,
+            hidden: false,
+            hides: 0,
+            resume: false,
+            bar: None,
+            bar_pointers: HashSet::new(),
+            bar_leaves: 0,
+            lights: lume_ui::lights::State::default(),
+            over: None,
+            keys_down: HashSet::new(),
+        };
+        let title = app.retitle();
+        (app, title)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Look(look) => {
+                self.look = *look;
+                sidebar::reload();
+            }
+            Message::Mapped(id) => {
+                if self.core.main_window_id() == Some(id) && self.screen.is_none() {
+                    let screen = window::run(id, under).map(|screen| cosmic::Action::App(Message::Opened(screen)));
+                    return screen;
+                }
+            }
+            Message::Opened(screen) => {
+                self.screen = screen;
+                self.fill(window_size(self.shape, self.zoom));
+                return self.connect();
+            }
+            Message::Sized(id, size) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.fill(size);
+                    // Looked at once it stays so: larger ones may be on their way.
+                    self.given = size;
+                    self.sizes += 1;
+                    return later(SETTLES, Message::Fit(self.sizes));
+                }
+            }
+            Message::Fit(sizes) => {
+                if sizes == self.sizes
+                    && let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given)
+                {
+                    return self.resize(self.shape, zoom);
+                }
+            }
+            Message::Session(number, event) if number == self.number => return self.session(event),
+            Message::Session(..) => {}
+            Message::Press(Press::Connect) => return self.connect(),
+            Message::Press(Press::Disconnect) => return self.disconnect(Why::Stopped),
+            Message::Press(Press::Settings) => open_settings(),
+            Message::Press(Press::Other) => return self.connect_to(Pick::Ask),
+            Message::Press(Press::Pick(number)) => return self.pick(number),
+            Message::Pad(pad::Done::Told(told)) => self.tell(told),
+            Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
+            Message::Pad(pad::Done::Size(at)) => {
+                return self.resize(self.shape, zoom_to(self.shape, at.x, at.y));
+            }
+            Message::Tool(tool) => return self.tool(tool),
+            Message::Key(event) => return self.key(event),
+            Message::Pointer(id, here) => return self.pointer(id, here),
+            Message::Leave(leaves) => {
+                if leaves == self.bar_leaves && self.bar_pointers.is_empty() {
+                    return self.close_bar();
+                }
+            }
+            // The capsules' are nobody's.
+            Message::Focus(id, _) | Message::Hidden(id, _) if self.core.main_window_id() != Some(id) => {}
+            Message::Focus(_, focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.let_go();
+                }
+            }
+            Message::Hidden(_, hidden) => return self.hide(hidden),
+            Message::StillHidden(hides) => {
+                if hides == self.hides && self.session.is_some() {
+                    log::info!("hidden for long: the connection goes");
+                    self.session = None;
+                    self.number += 1;
+                    self.resume = true;
+                    if let Some(screen) = &self.screen {
+                        screen.hide();
+                    }
+                }
+            }
+            Message::Closed(id) => {
+                if self.core.main_window_id() == Some(id) {
+                    return self.close();
+                }
+                if self.bar == Some(id) {
+                    self.bar = None;
+                    self.bar_pointers.remove(&id);
+                }
+            }
+            Message::Frame => {
+                if self.before.is_some_and(|(_, since)| since.elapsed() >= FADE) {
+                    self.before = None;
+                    // Gone under the notice: not to be seen when it goes.
+                    if self.phase != Phase::Live
+                        && let Some(screen) = &self.screen
+                    {
+                        screen.hide();
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let fade = self.fade();
+        let opacity = sidebar::alpha(self.focused);
+        self.declare_glass();
+        let time = self.connecting_since.elapsed();
+        let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        let mut show = |phase: Phase, alpha: f32| match phase {
+            Phase::Notice(notice) => {
+                let who = Who { name: &self.name, is_kept: self.is_kept, others: &self.others };
+                layers.push(view::notice(notice, who, &self.look, alpha, time, Message::Press));
+            }
+            Phase::Live => {}
+        };
+        let was = self.before.map(|(phase, _)| phase);
+        if let Some(was) = was {
+            show(was, 1.0 - fade);
+        }
+        show(self.phase, fade);
+        // The glass goes only for the phone's screen, and comes back for the rest.
+        let plate = match (was, self.phase) {
+            (Some(Phase::Live), _) => fade,
+            (Some(_), Phase::Live) => 1.0 - fade,
+            (None, Phase::Live) => 0.0,
+            _ => 1.0,
+        };
+        if plate > 0.0 {
+            layers.insert(0, view::plate(&self.look, opacity * plate));
+        }
+        if plate < 1.0 {
+            layers.insert(0, view::border());
+        }
+        let all: Element<'_, Message> = stack(layers).width(Length::Fill).height(Length::Fill).into();
+        if self.phase == Phase::Live {
+            return stack![all, Element::from(pad::pad(BORDER, Message::Pad))].into();
+        }
+        mouse_area(all).on_press(Message::Drag).into()
+    }
+
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        if self.bar.is_some_and(|bar| bar != id) {
+            return widget::Space::new().into();
+        }
+        view::bar(&self.look, self.lights, self.over, self.phase == Phase::Live, Message::Tool)
+    }
+
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
+        Some(cosmic::iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
+    }
+
+    fn on_close_requested(&self, id: window::Id) -> Option<Message> {
+        Some(Message::Closed(id))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let connecting = self.phase == Phase::Notice(Notice::Connecting) && !self.hidden;
+        let mut all = vec![lume_ui::theme::subscription().map(|look| Message::Look(Box::new(look))), event::listen_with(heard)];
+        if self.before.is_some() || connecting {
+            all.push(lume_ui::anim::frames().map(|_| Message::Frame));
+        }
+        Subscription::batch(all)
+    }
+}
+
+/// The phone's screen under the window. `None`: the window is none it can be
+/// under, which is in the log.
+fn under(window: &dyn window::Window) -> Option<Screen> {
+    let handles = window.display_handle().and_then(|d| Ok((d.as_raw(), window.window_handle()?.as_raw())));
+    let (display, handle) = handles.map_err(|e| log::error!("no window: {e}")).ok()?;
+    // SAFETY: the window's, which is there until `App::close`.
+    let screen = unsafe { Screen::new(display, handle, (BORDER as i32, BORDER as i32)) };
+    screen.map_err(|e| log::error!("no place for the phone's screen: {e}")).ok()
+}
+
+fn heard(event: IcedEvent, _: event::Status, id: window::Id) -> Option<Message> {
+    Some(match event {
+        IcedEvent::Keyboard(event) => Message::Key(event),
+        IcedEvent::Mouse(mouse::Event::CursorEntered) => Message::Pointer(id, true),
+        IcedEvent::Mouse(mouse::Event::CursorLeft) => Message::Pointer(id, false),
+        IcedEvent::Window(window::Event::Opened { .. }) => Message::Mapped(id),
+        IcedEvent::Window(window::Event::Resized(size)) => Message::Sized(id, size),
+        IcedEvent::Window(window::Event::Focused) => Message::Focus(id, true),
+        IcedEvent::Window(window::Event::Unfocused) => Message::Focus(id, false),
+        IcedEvent::Window(window::Event::Closed) => Message::Closed(id),
+        IcedEvent::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Window(
+            wayland::WindowEvent::WindowState(state),
+        ))) => Message::Hidden(id, state.contains(WindowState::SUSPENDED)),
+        _ => return None,
+    })
+}
+
+fn open_settings() {
+    let mut settings = std::process::Command::new("lume-settings");
+    match settings.arg("devices").spawn() {
+        // Waited for, or it stays behind as a zombie.
+        Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+        Err(e) => log::warn!("no lume-settings: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(args: &[&str]) -> Result<Options, String> {
+        Options::read(args.iter().map(ToString::to_string))
+    }
+
+    #[test]
+    fn options_are_read() {
+        assert_eq!(options(&[]).unwrap().wanted, Wanted::Any);
+        assert_eq!(options(&["s22"]).unwrap().wanted, Wanted::Device("s22".into()));
+        let all = options(&["--serial", "R9", "--codec", "h264", "--fps", "120"]).unwrap();
+        assert_eq!((all.wanted, all.codec, all.fps), (Wanted::Serial("R9".into()), Some(Codec::H264), 120));
+        for bad in [&["--fps"][..], &["--fps", "9000"], &["--what"], &["a", "b"], &["--codec", "av1"]] {
+            assert!(options(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_window_has_the_shape_of_the_phone() {
+        let upright = window_size(SHAPE, 1.0);
+        assert_eq!(upright, Size::new(374.0, 790.0));
+        assert_eq!(window_size((3088, 1440), 1.0), Size::new(790.0, 374.0));
+        let small = window_size(SHAPE, 0.7);
+        assert!((small.width / small.height - upright.width / upright.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn where_there_is_no_room_it_keeps_its_shape() {
+        let given = |w, h| zoom_that_fits(SHAPE, 1.0, Size::new(w, h));
+        assert_eq!(given(374.0, 790.0), None);
+        // Another one's rounding.
+        assert_eq!(given(373.0, 790.0), None);
+        let zoom = given(374.0, 700.0).unwrap();
+        let fits = window_size(SHAPE, zoom);
+        assert!(fits.height <= 700.0 && fits.height > 690.0, "{fits:?}");
+        // It is, then.
+        assert_eq!(zoom_that_fits(SHAPE, zoom, fits), None);
+    }
+
+    #[test]
+    fn its_corner_sizes_it_within_reason() {
+        assert_eq!(zoom_to(SHAPE, 374.0, 790.0), 1.0);
+        assert_eq!(zoom_to(SHAPE, 10.0, 10.0), 0.7);
+        assert_eq!(zoom_to(SHAPE, 9000.0, 10.0), 1.3);
+    }
+}

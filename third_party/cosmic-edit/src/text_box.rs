@@ -211,6 +211,7 @@ pub struct TextBox<'a, Message> {
     padding: Padding,
     on_auto_scroll: Option<Box<dyn Fn(Option<f32>) -> Message + 'a>>,
     on_changed: Option<Message>,
+    on_typed: Option<Message>,
     on_focus: Option<Message>,
     click_timing: Duration,
     has_context_menu: bool,
@@ -239,6 +240,7 @@ where
             padding: Padding::new(0.0),
             on_auto_scroll: None,
             on_changed: None,
+            on_typed: None,
             on_focus: None,
             click_timing: Duration::from_millis(500),
             has_context_menu: false,
@@ -263,6 +265,13 @@ where
 
     pub fn on_auto_scroll(mut self, on_auto_scroll: impl Fn(Option<f32>) -> Message + 'a) -> Self {
         self.on_auto_scroll = Some(Box::new(on_auto_scroll));
+        self
+    }
+
+    /// Told at each change of the text; `on_changed` is only at the first of
+    /// them after the file was opened or saved, and once undone to there.
+    pub fn on_typed(mut self, on_typed: Message) -> Self {
+        self.on_typed = Some(on_typed);
         self
     }
 
@@ -1535,6 +1544,7 @@ where
         let (buffer_size, buffer_scroll) =
             editor.with_buffer(|buffer| (buffer.size(), buffer.scroll()));
         let last_changed = editor.changed();
+        let last_change = editor.change_index();
         //TODO: better handling of status line update
         let (last_parser_mode, last_parser_cmd) = {
             let parser = editor.parser();
@@ -2003,6 +2013,11 @@ where
             {
                 shell.publish(on_changed.clone());
             }
+        }
+        if let Some(on_typed) = &self.on_typed
+            && editor.change_index() != last_change
+        {
+            shell.publish(on_typed.clone());
         }
 
         // The frame about to be drawn shows it already.

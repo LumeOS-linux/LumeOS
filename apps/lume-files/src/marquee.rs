@@ -7,6 +7,7 @@
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +58,15 @@ pub struct ScrollFilter {
     has_sent: bool,
     pending: Option<(u64, f32, f32)>,
     last_change: Option<Instant>,
+}
+
+/// How far a tab scrolled past the offset `App` has for it (`from`): `App` is
+/// told once it rests, and takes it from here when it leaves the tab before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parked {
+    pub from: f32,
+    pub y: f32,
+    pub viewport_h: f32,
 }
 
 impl ScrollFilter {
@@ -153,6 +163,11 @@ impl ScrollFilter {
         }
     }
 
+    /// Where the listing is while `App` was not told, if anywhere.
+    pub fn parked(&self) -> Option<Parked> {
+        self.pending.map(|(_, y, viewport_h)| Parked { from: self.last_app_y, y, viewport_h })
+    }
+
     /// Instant at which a pending offset should be flushed if no new scroll
     /// movement arrives first.
     pub fn settle_deadline(&self) -> Option<Instant> {
@@ -191,10 +206,6 @@ struct State {
     drop_id: u128,
     /// A drag over the pane: where, onto what, and whether it was dropped.
     hover: Option<Hover>,
-    /// Where a drag last moved to by itself, and where a drop there went. The
-    /// same place told again (the listing's new rectangles, a new frame) is no
-    /// movement.
-    aimed: Option<(Point, Option<DropTo>)>,
     /// The item pressed, past `dnd::THRESHOLD` dragged: its tab and its path
     /// (the listing may change under the button).
     pressed: Option<(u64, PathBuf)>,
@@ -226,7 +237,7 @@ struct Hover {
 }
 
 /// Drop rectangle ids of our own, far from libcosmic's (`Id::unique`, `DragId`).
-fn next_drop_id() -> u128 {
+pub fn next_drop_id() -> u128 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     (1u128 << 100) + u128::from(NEXT.fetch_add(1, Ordering::Relaxed))
 }
@@ -266,6 +277,7 @@ pub struct Marquee<'a, M> {
     on_end: Box<dyn Fn() -> M + 'a>,
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
+    parked: Option<&'a Cell<Option<Parked>>>,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
@@ -313,6 +325,12 @@ impl<'a, M> Marquee<'a, M> {
 
     /// Two fingers pinch on the touchpad: the change of scale, the pointer in
     /// the pane and the live scroll offset.
+    /// Where the tab keeps what it scrolled and `App` was not told yet.
+    pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
+        self.parked = Some(parked);
+        self
+    }
+
     pub fn on_pinch(mut self, on_pinch: Option<impl Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>) -> Self {
         self.on_pinch = on_pinch.map(|f| Box::new(f) as _);
         self
@@ -373,6 +391,7 @@ pub fn marquee<'a, M: 'a>(
         drop: None,
         on_zoom: None,
         on_pinch: None,
+        parked: None,
     }
 }
 
@@ -461,10 +480,17 @@ impl<M> Marquee<'_, M> {
         } else if let Some(deadline) = state.scroll.settle_deadline() {
             shell.request_redraw_at(window::RedrawRequest::At(deadline));
         }
+        self.park(state);
     }
 }
 
 impl<M> Marquee<'_, M> {
+    fn park(&self, state: &State) {
+        if let Some(parked) = self.parked {
+            parked.set(state.scroll.parked());
+        }
+    }
+
     /// Whether our own drag left the folder shown: dropped here it does
     /// nothing.
     fn from_here(&self, state: &State) -> bool {
@@ -508,13 +534,8 @@ impl<M> Marquee<'_, M> {
     /// The drag is at `at`. Whether what is lit changed.
     fn aim(&self, state: &mut State, bounds: Rectangle, at: Point) -> bool {
         let (mut hit, mut to) = self.target(state, bounds, at);
-        match &state.aimed {
-            Some((from, meant)) if from.distance(at) < 1.0 => {
-                if *meant != to {
-                    (hit, to) = (Hit::None, None);
-                }
-            }
-            _ => state.aimed = Some((at, to.clone())),
+        if !crate::aim::at(state.drop_id, at, to.as_ref()) {
+            (hit, to) = (Hit::None, None);
         }
         let was = state.hover.as_ref();
         let changed = was.is_none_or(|h| h.hit != hit || h.to != to);
@@ -536,11 +557,11 @@ impl<M> Marquee<'_, M> {
     /// A drag-and-drop event: our own drag's end, or a drag over the pane.
     /// Motion only redraws when what is under the drag changes.
     fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, bounds: Rectangle, shell: &mut Shell<'_, M>) {
+        crate::aim::heard(event, Vector::ZERO);
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
             DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => {
-                state.aimed = None;
                 if state.own.take().is_some()
                     && let Some(drag) = &self.drag
                 {
@@ -560,11 +581,6 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(_, OfferEvent::Leave) => {
-                // The next one to come moved there; our own may be back, and
-                // tells when it ends.
-                if state.own.is_none() {
-                    state.aimed = None;
-                }
                 if state.hover.as_ref().is_some_and(|h| !h.dropped) {
                     state.hover = None;
                     shell.request_redraw();
@@ -590,7 +606,6 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Data { data, mime_type }) if mine(id) => {
-                state.aimed = None;
                 if let Some(h) = state.hover.take()
                     && h.dropped
                     && let Some(drop) = &self.drop
@@ -622,6 +637,7 @@ impl<M> Marquee<'_, M> {
             Box::new(crate::dnd::DragOut::new(&paths)),
             DndAction::Copy | DndAction::Move,
         );
+        crate::aim::own_starts();
         state.own = Some((self.drop.as_ref().and_then(|drop| drop.pane.clone()), paths.into_iter().collect()));
         shell.publish((drag.on_start)(path));
     }
@@ -735,6 +751,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
+        self.park(state);
 
         if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(on_zoom) = &self.on_zoom
@@ -774,11 +791,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             self.keep_aim(state, bounds);
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && state.hover.is_none() {
-            // A drag of ours that never told how it ended. One over the pane
-            // is still on: another button is pressed in the middle of it.
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && crate::aim::pressed() {
+            // A drag of ours that never told how it ended.
             state.own = None;
-            state.aimed = None;
         }
         if matches!(
             event,

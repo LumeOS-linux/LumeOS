@@ -16,19 +16,29 @@ pub struct IconSurface<E> {
 
 pub type DynIconSurface = IconSurface<Box<dyn Any>>;
 
-impl<T: 'static, R: 'static> IconSurface<Element<'static, (), T, R>> {
+impl<T: 'static, R: crate::Renderer + 'static>
+    IconSurface<Element<'static, (), T, R>>
+{
+    /// [`State::None`] is the state `element` begins with: one that keeps
+    /// something (a container has what is in it) is not drawn without it.
     pub fn new(
         element: Element<'static, (), T, R>,
         state: State,
         offset: Vector,
     ) -> Self {
+        let state = match state {
+            State::None => element.as_widget().state(),
+            state => state,
+        };
         Self {
             element,
             state,
             offset,
         }
     }
+}
 
+impl<T: 'static, R: 'static> IconSurface<Element<'static, (), T, R>> {
     fn upcast(self) -> DynIconSurface {
         IconSurface {
             element: Box::new(self.element),
