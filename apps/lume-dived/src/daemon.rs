@@ -2829,6 +2829,8 @@ async fn dispatch_to(
     let admitted = Brake::admit(shared, &Action::Input(ops)).await;
     let front = in_front(&shared.lock().await.wm_state).map(|w| w.id.clone());
     let target = kept_to(only, admitted.map(|a| a.target), front.as_deref())?;
+    // Nothing waits between taking the lease and giving it back but the send itself.
+    let marks = times::mine(shared).await;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -2844,7 +2846,6 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    let marks = times::mine(shared).await;
     let sent_at = Instant::now();
     let result = lease.send(ops.to_vec(), target).await;
     if result.is_ok() {
@@ -6493,6 +6494,23 @@ sys.stdin.read()
         }
         assert_eq!(kept_to(None, to("2"), Some("1")), to("2"), "a step of the model names no window");
         assert_eq!(kept_to(None, door(), None), door());
+    }
+
+    #[tokio::test]
+    async fn the_way_out_keeps_a_batch_to_the_window_it_is_for() {
+        for (only, front, goes) in [(Some("1"), "1", true), (Some("1"), "2", false), (None, "2", true)] {
+            let (sock, seen) = fake_comp_showing(&format!("kept-{only:?}-{front}"), "ok", vec![Some(two_windows(front))]);
+            let shared = acting(&sock);
+            shared.lock().await.wm_state = two_windows(front);
+            let sent = dispatch_to(&shared, &key(), only).await;
+            let batches: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect();
+            if goes {
+                assert_eq!((sent.is_ok(), batches.len()), (true, 1), "{only:?} {front}: {sent:?}");
+                assert_eq!(batches[0]["target_window_id"], front, "{only:?}");
+            } else {
+                assert_eq!((sent, batches.len()), (Err(FRONT_CHANGED.to_string()), 0), "it is for another window");
+            }
+        }
     }
 
     #[tokio::test]

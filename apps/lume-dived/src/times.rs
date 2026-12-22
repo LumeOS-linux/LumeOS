@@ -290,7 +290,9 @@ impl Drop for Lap {
         if self.counts {
             self.marks.times.of_task(self.marks.epoch, |r| {
                 r.count(Instant::now());
-                r.open[self.part as usize] -= 1;
+                // Never below zero, and never a panic: this runs while something else may be unwinding.
+                let open = &mut r.open[self.part as usize];
+                *open = open.saturating_sub(1);
             });
         }
     }
@@ -437,6 +439,20 @@ mod tests {
         assert_eq!((ms(&event, "hands_ms"), ms(&event, "acts"), ms(&event, "trips")), (0, 0, 0));
         assert_eq!((&event["first_act_ms"], ms(&event, "path"), ms(&event, "engine"), ms(&event, "end")), (&Value::Null, 2, 1, 1));
         assert!(times.end(End::Done).is_none(), "it is told once");
+    }
+
+    #[test]
+    fn the_end_of_an_older_part_does_not_end_the_same_part_of_the_new_request() {
+        let (times, marks) = running();
+        let old = marks.part(Part::Hands);
+        times.start(Instant::now(), DiveEngine::Claude);
+        times.routed(8, Path::Fast);
+        let new = times.of(Some(8)).part(Part::Hands);
+        drop(old);
+        wait(100);
+        drop(new);
+        let event = times.end(End::Done).unwrap();
+        assert!(ms(&event, "hands_ms") >= 100, "{event}");
     }
 
     #[test]
