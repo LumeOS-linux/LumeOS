@@ -37,9 +37,26 @@ pub enum Event {
     /// A two-finger pinch on a touchpad (lume).
     Pinched {
         /// The change of scale since the last event: positive grows
-        /// (zoom in), negative shrinks (zoom out).
+        /// (zoom in), negative shrinks (zoom out). It is the difference of
+        /// two scales, each from 1 at the start; 0 at the start and the end.
         delta: f32,
+
+        /// Where in the gesture this is.
+        phase: PinchPhase,
     },
+}
+
+/// The part of a pinch an event is of (lume).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinchPhase {
+    /// The fingers came down.
+    Started,
+    /// They moved.
+    Moved,
+    /// They were lifted.
+    Ended,
+    /// The compositor took the gesture away.
+    Cancelled,
 }
 
 /// A scroll movement.

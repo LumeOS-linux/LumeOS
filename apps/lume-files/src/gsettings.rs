@@ -379,6 +379,26 @@ pub fn flush_pending_writes(timeout: Duration) {
     GIO_TRACK.wait_until(deadline);
 }
 
+/// The last write of each key and file in `batch`: Files' own files first
+/// (whoever hears of a key finds them), then the keys in the order of those
+/// last writes.
+fn coalesce(batch: Vec<GSettingsWrite>) -> Vec<GSettingsWrite> {
+    let same = |a: &GSettingsWrite, b: &GSettingsWrite| match (a, b) {
+        (GSettingsWrite::Zoom { view: a, .. }, GSettingsWrite::Zoom { view: b, .. }) => a == b,
+        (GSettingsWrite::Set { schema: a, key: ak, .. }, GSettingsWrite::Set { schema: b, key: bk, .. }) => {
+            (a, ak) == (b, bk)
+        }
+        _ => false,
+    };
+    let mut last: Vec<GSettingsWrite> = Vec::with_capacity(batch.len());
+    for job in batch {
+        last.retain(|j| !same(j, &job));
+        last.push(job);
+    }
+    last.sort_by_key(|j| matches!(j, GSettingsWrite::Set { .. }));
+    last
+}
+
 /// Serializes `gsettings set` writes inside this process in strict FIFO order
 /// on its own lazily spawned worker thread (zero threads at startup, zero
 /// wakeups when idle), isolated from `gio set` so a stalled GVfs/network folder
@@ -390,28 +410,34 @@ fn enqueue_gsettings(job: GSettingsWrite) {
         let _ = std::thread::Builder::new()
             .name("lume-files-gsettings-write".into())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        GSettingsWrite::Set { schema, key, value } => {
-                            let status = Command::new("gsettings")
-                                .args(["set", schema, key, &value])
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .status();
-                            if !status.is_ok_and(|s| s.success()) {
-                                log::warn!("gsettings set {schema} {key} {value} failed");
+                while let Ok(first) = rx.recv() {
+                    // A burst (a fast zoom) leaves only what it ends at: the
+                    // window may be closing, with little time to wait.
+                    let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
+                    let queued = batch.len();
+                    for job in coalesce(batch) {
+                        match job {
+                            GSettingsWrite::Set { schema, key, value } => {
+                                let status = Command::new("gsettings")
+                                    .args(["set", schema, key, &value])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                                if !status.is_ok_and(|s| s.success()) {
+                                    log::warn!("gsettings set {schema} {key} {value} failed");
+                                }
                             }
-                        }
-                        GSettingsWrite::Zoom { view, px } => {
-                            let kept = zoom_file(view)
-                                .ok_or_else(|| "no state directory".to_string())
-                                .and_then(|file| crate::persist::write_atomic_unsynced(&file, format!("{px}\n").as_bytes()));
-                            if let Err(err) = kept {
-                                log::warn!("the zoom was not kept: {err}");
+                            GSettingsWrite::Zoom { view, px } => {
+                                let kept = zoom_file(view)
+                                    .ok_or_else(|| "no state directory".to_string())
+                                    .and_then(|file| crate::persist::write_atomic_unsynced(&file, format!("{px}\n").as_bytes()));
+                                if let Err(err) = kept {
+                                    log::warn!("the zoom was not kept: {err}");
+                                }
                             }
                         }
                     }
-                    GSETTINGS_TRACK.finish();
+                    (0..queued).for_each(|_| GSETTINGS_TRACK.finish());
                 }
             });
         tx
@@ -1079,6 +1105,28 @@ mod tests {
         assert_eq!((parse_zoom(""), parse_zoom("0"), parse_zoom("-3"), parse_zoom("medium")), (None, None, None, None));
     }
 
+    #[test]
+    fn a_burst_of_writes_leaves_the_last_of_each() {
+        let set = |key: &'static str, value: &str| GSettingsWrite::Set { schema: LIST, key, value: value.into() };
+        let zoom = |view, px| GSettingsWrite::Zoom { view, px };
+        let left: Vec<String> = coalesce(vec![
+            zoom(View::Grid, 56),
+            set("a", "1"),
+            zoom(View::Grid, 64),
+            set("b", "1"),
+            zoom(View::List, 40),
+            set("a", "2"),
+            zoom(View::Grid, 80),
+        ])
+        .into_iter()
+        .map(|j| match j {
+            GSettingsWrite::Set { key, value, .. } => format!("{key}={value}"),
+            GSettingsWrite::Zoom { view, px } => format!("{view:?}={px}"),
+        })
+        .collect();
+        assert_eq!(left, ["List=40", "Grid=80", "b=1", "a=2"]);
+    }
+
     const FLUSH_HELPER_DIR: &str = "LUME_TEST_FLUSH_QUEUE_DIR";
 
     #[test]
@@ -1144,11 +1192,15 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let gs_lines = std::fs::read_to_string(&gs_log).unwrap_or_default().lines().count();
+        let gs_lines = std::fs::read_to_string(&gs_log).unwrap_or_default();
+        let kept = std::fs::read_to_string(dir.join("state/lumeos/files/zoom-list")).unwrap_or_default();
         let gio_lines = std::fs::read_to_string(&gio_log).unwrap_or_default().lines().count();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(gs_lines, 4, "expected all 4 queued gsettings writes to drain before exit");
+        // small, medium, large, small: a burst may leave only its last one.
+        assert!((1..=4).contains(&gs_lines.lines().count()), "{gs_lines}");
+        assert!(gs_lines.lines().last().is_some_and(|l| l.ends_with("'small'")), "{gs_lines}");
+        assert_eq!(parse_zoom(&kept), Some(16));
         assert_eq!(gio_lines, 2, "expected both queued gio folder-sort writes to drain before exit");
     }
 }

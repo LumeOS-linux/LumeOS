@@ -327,9 +327,21 @@ pub fn window_event(
             }))
         }
         // lume: touchpad pinch (winit reports it on Wayland and macOS).
-        WindowEvent::PinchGesture { delta, .. } if delta.is_finite() => {
+        WindowEvent::PinchGesture { delta, phase, .. }
+            if delta.is_finite() =>
+        {
             Some(Event::Mouse(mouse::Event::Pinched {
                 delta: delta as f32,
+                phase: match phase {
+                    winit::event::TouchPhase::Started => {
+                        mouse::PinchPhase::Started
+                    }
+                    winit::event::TouchPhase::Moved => mouse::PinchPhase::Moved,
+                    winit::event::TouchPhase::Ended => mouse::PinchPhase::Ended,
+                    winit::event::TouchPhase::Cancelled => {
+                        mouse::PinchPhase::Cancelled
+                    }
+                },
             }))
         }
         // Ignore keyboard presses/releases during window focus/unfocus
