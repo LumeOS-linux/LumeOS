@@ -18,6 +18,7 @@ mod model_cli;
 mod open;
 mod peer;
 mod proof;
+mod refusal;
 mod review;
 mod router;
 mod scene;

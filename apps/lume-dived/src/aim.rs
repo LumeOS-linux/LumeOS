@@ -20,6 +20,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+use crate::refusal::{self, NO_ACCOUNT};
 use crate::switch::Switch;
 use crate::capture::CapturedFrame;
 use crate::model_cli::{Reach, claude, claude_bin};
@@ -226,7 +227,9 @@ impl VisionAimer {
         let done = |point, model| Aim { point, model, ms: started.elapsed().as_millis() as u64 };
 
         let race = async {
-            let answer = self.ask(config, frame, &question, false).await?;
+            let answer = self.ask(config, frame, &question, false).await.map_err(|said| {
+                if refusal::of_the_account(&said).is_some() { format!("{NO_ACCOUNT}{said}") } else { said }
+            })?;
             Ok(done(parse_answer(&answer, w, h)?, "haiku"))
         };
         let outcome = tokio::time::timeout(GIVE_UP_AFTER, race)
