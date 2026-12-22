@@ -3263,6 +3263,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no focused window", "não há janela em uso para receber isso"),
     ("refused: no window has the focus", "não há janela em uso para receber isso"),
     ("refused: a key or a button never goes down without coming up", NOT_UNDERSTOOD),
+    (ESCAPE_ALONE, NOT_UNDERSTOOD),
     ("refused: no text field has the keyboard, so this key ", "nenhum campo de texto estava em uso"),
     ("no text field has the keyboard, so ", "nenhum campo de texto estava em uso"),
     ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
@@ -5830,6 +5831,10 @@ pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input
 /// something else let go of it; a click and a shortcut press and let go by themselves.
 const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
 
+/// Why a batch with an Escape and something else is refused. lume-comp takes a batch at once, and the menu that the
+/// Escape closes would still be there for the rest of it (`brake::Escaped`).
+pub(crate) const ESCAPE_ALONE: &str = "refused: an Escape goes out alone, for the menu that it closes would take what comes with it";
+
 /// Whether `ops` only point or scroll. Looking further down in Pyxis gives no order; in a terminal nothing is
 /// harmless enough.
 pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
@@ -5862,6 +5867,9 @@ pub(crate) fn input_lands(
 ) -> Result<(Option<String>, BTreeSet<u32>), String> {
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
         return Err(PRESSED_ALONE.into());
+    }
+    if ops.len() > 1 && ops.iter().any(|op| crate::brake::escapes(std::slice::from_ref(op))) {
+        return Err(ESCAPE_ALONE.into());
     }
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
@@ -13831,7 +13839,7 @@ sys.stdin.read()
         for error in [
             TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
             SHOWN_ONLY, SETTINGS_OFF, FRONT_CHANGED, FRONT_UNREAD, DEAF, SIGN_OUT,
-            "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE,
+            "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE, ESCAPE_ALONE,
             OPEN_OPTIONS, OUT_OF_LOOKS, "missing url or app", "ops must have 1 to 6 steps",
             "lume-comp input batch rejected: refused: session locked",
             "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",

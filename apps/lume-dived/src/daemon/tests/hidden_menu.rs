@@ -196,3 +196,80 @@ async fn a_stop_does_not_wait_for_a_menu_to_close() {
     let said = tokio::time::timeout(Duration::from_millis(150), click).await.expect("at once").unwrap();
     assert_eq!((said, inputs(&seen)), (Err(STOPPED.into()), 1));
 }
+
+/// Everything that a step does with the pointer or the keyboard. There is no drag: a button never stays down.
+fn gestures() -> [(&'static str, Value); 6] {
+    [
+        ("click", json!({ "type": "click", "x": 200, "y": 200 })),
+        ("double", json!({ "type": "click", "x": 200, "y": 200, "count": 2 })),
+        ("right", json!({ "type": "click", "x": 200, "y": 200, "button": "right" })),
+        ("hover", json!({ "type": "hover", "x": 200, "y": 200 })),
+        ("scroll", json!({ "type": "scroll", "x": 200, "y": 200, "dy": 100 })),
+        ("key", json!({ "type": "key", "key": "Down" })),
+    ]
+}
+
+/// Asks for an Escape and `then`, in one act or in two, and gives back how the last one ended.
+async fn escape_and(shared: &Arc<Mutex<SharedState>>, then: &Value, in_one: bool) -> DaemonReply {
+    let act = |steps: Vec<Value>| ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) };
+    let escape = json!({ "type": "key", "key": "Escape" });
+    a_picture();
+    assert!(dispatch_request(a_look(), shared).await.ok);
+    if in_one {
+        return dispatch_request(act(vec![escape, then.clone()]), shared).await;
+    }
+    let first = dispatch_request(act(vec![escape]), shared).await;
+    assert!(first.ok, "{:?}", first.error);
+    dispatch_request(act(vec![then.clone()]), shared).await
+}
+
+fn batches(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<String> {
+    sent(seen).iter().map(|r| r["ops"].to_string()).filter(|ops| ops != "[]").collect()
+}
+
+#[tokio::test]
+async fn whatever_is_asked_after_an_escape_goes_out_by_itself_once_the_menu_is_gone() {
+    for (gesture, step) in gestures() {
+        for in_one in [true, false] {
+            let name = format!("escape-then-{gesture}-{in_one}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(Some("1"))))]);
+            let shared = acting(&sock);
+            let closes = async {
+                until_sent(&seen, 1).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let before = batches(&seen);
+                after_inputs(&sock, 1, with_popup(Some(None)));
+                before
+            };
+            let (reply, before) = tokio::join!(escape_and(&shared, &step, in_one), closes);
+            assert_eq!(before.len(), 1, "{name}: the menu is there, and {before:?} went out");
+            assert!(reply.ok, "{name}: {:?}", reply.error);
+            let all = batches(&seen);
+            assert!(all.len() > 1 && all[0].contains("Escape"), "{name}: {all:?}");
+            assert!(!all[1..].iter().any(|ops| ops.contains("Escape")), "{name}: {all:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_that_is_asked_after_an_escape_goes_out_or_is_said_to_be_done_while_the_menu_stays() {
+    for (gesture, step) in gestures() {
+        for in_one in [true, false] {
+            let name = format!("escape-stays-{gesture}-{in_one}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(with_popup(Some(Some("1"))))]);
+            let reply = escape_and(&acting(&sock), &step, in_one).await;
+            assert!(!reply.ok && reply.error.as_ref().is_some_and(|why| why.contains(MENU_STAYED)), "{name}: {:?}", reply.error);
+            assert_eq!(batches(&seen).len(), 1, "{name}: only the Escape");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_escape_never_shares_a_batch() {
+    let (sock, seen) = fake_comp_showing("escape-shares", "ok", vec![Some(with_popup(Some(None)))]);
+    let shared = acting(&sock);
+    for ops in [[press(&["Escape"]), a_click()].concat(), [a_click(), press(&["esc"])].concat(), [press(&["Escape"]), press(&["Escape"])].concat()] {
+        assert_eq!(dispatch_to(&shared, &ops, &Pinned::anywhere("1")).await, Err(ESCAPE_ALONE.into()), "{ops:?}");
+    }
+    assert_eq!(inputs(&seen), 0);
+}
