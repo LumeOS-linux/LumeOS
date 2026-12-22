@@ -1,8 +1,13 @@
 //! What makes a session private: one P-256 key pair on each side, made for
 //! it, and AES-256-GCM with the keys both work out (`MirrorServer.Keys` is the
-//! other half). The public keys travel by the connection that starts the
-//! phone's side, which knows who is there; no secret is ever on a command
-//! line, and what listens on the network answers to nobody else.
+//! other half). No secret is ever on a command line, and what listens on the
+//! network answers to nobody else.
+//!
+//! The public keys travel by the connection that starts the phone's side:
+//! nobody who only listens, there or here, reads a thing. But that connection
+//! may be Lume Connect's relay, and nothing says yet that a key is the
+//! phone's: a relay that is not to be trusted could put itself in between. It
+//! takes a key the two have had since they were paired, which it never saw.
 
 use std::io::{self, Read, Write};
 
@@ -15,6 +20,9 @@ use ring::{digest, hmac};
 
 /// The longest record: a keyframe of a large screen is far from it.
 const MAX_RECORD: usize = 16 << 20;
+
+/// Far more than a session has, and what one key is good for.
+const MAX_RECORDS: u64 = 1 << 32;
 
 /// Our half, until the phone's is known.
 pub struct Offer {
@@ -72,11 +80,14 @@ impl Seal {
         Seal { key: LessSafeKey::new(key), count: 0 }
     }
 
-    fn nonce(&mut self) -> Nonce {
+    fn nonce(&mut self) -> io::Result<Nonce> {
+        if self.count >= MAX_RECORDS {
+            return Err(io::Error::other("too long a session"));
+        }
         let mut nonce = [0; 12];
         nonce[4..].copy_from_slice(&self.count.to_be_bytes());
         self.count += 1;
-        Nonce::assume_unique_for_key(nonce)
+        Ok(Nonce::assume_unique_for_key(nonce))
     }
 }
 
@@ -100,7 +111,7 @@ impl<R: Read> Opener<R> {
         }
         let mut record = vec![0; size];
         self.from.read_exact(&mut record)?;
-        let nonce = self.seal.nonce();
+        let nonce = self.seal.nonce()?;
         let open = self.seal.key.open_in_place(nonce, Aad::empty(), &mut record);
         let len = open.map_err(|_| io::Error::other("a record that is not the phone's"))?.len();
         record.truncate(len);
@@ -121,7 +132,7 @@ impl<W: Write> Sealer<W> {
 
     pub fn send(&mut self, message: &[u8]) -> io::Result<()> {
         let mut record = message.to_vec();
-        let nonce = self.seal.nonce();
+        let nonce = self.seal.nonce()?;
         self.seal
             .key
             .seal_in_place_append_tag(nonce, Aad::empty(), &mut record)
@@ -178,6 +189,14 @@ mod tests {
         let mut from = Opener::new(twice.as_slice(), &pc, "video");
         assert!(from.next().is_ok() && from.next().is_err());
         assert!(Opener::new([0xff; 8].as_slice(), &pc, "video").next().is_err());
+    }
+
+    #[test]
+    fn a_key_is_not_used_forever() {
+        let (_, phone) = pair();
+        let mut out = Sealer::new(Vec::new(), &phone, "video");
+        out.seal.count = MAX_RECORDS - 1;
+        assert!(out.send(b"last").is_ok() && out.send(b"one more").is_err());
     }
 
     #[test]

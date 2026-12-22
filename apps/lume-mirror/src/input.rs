@@ -24,6 +24,10 @@ pub enum Message {
     Stream(bool),
     Rotate,
     Ping,
+    /// The video from its beginning: who reads it is new.
+    Again,
+    /// The last one: what was said before it is sent, and nothing after.
+    Bye,
 }
 
 pub const BACK: i32 = 4;
@@ -48,7 +52,9 @@ impl Message {
             }
             Message::Stream(on) => vec![11, u8::from(*on)],
             Message::Rotate => vec![12],
-            Message::Ping => vec![13],
+            // It says nothing new to the phone.
+            Message::Ping | Message::Bye => vec![13],
+            Message::Again => vec![14],
         }
     }
 }

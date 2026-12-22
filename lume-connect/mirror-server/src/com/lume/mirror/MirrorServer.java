@@ -5,6 +5,9 @@ import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.SystemClock;
@@ -24,6 +27,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -46,6 +50,8 @@ import java.security.spec.ECPublicKeySpec;
 import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyAgreement;
@@ -61,13 +67,17 @@ import javax.net.ssl.SSLSocketFactory;
  *
  * Runs as the shell user (Shizuku through Lume Connect, or adb):
  *   CLASSPATH=lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
- *       key=&lt;the PC's public key&gt; listen=0 | relay=&lt;ws url&gt; session=&lt;id&gt; \
+ *       key=&lt;the PC's public key&gt; listen=0 [from=adb] | relay=&lt;ws url&gt; session=&lt;id&gt; \
  *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000
  *
  * No secret is on that command line, nor on any other. Each side makes a P-256 key pair for the
  * session; ours is printed ("LUME_KEY="), and both public keys travel by the connection that
- * started us, which knows who is at the other end. Everything else is sealed with what they agree
- * on ({@link Keys}): what listens on the network only talks to whoever holds the other key.
+ * started us, which has to be trusted to pass them on as they are. Everything else is sealed with
+ * what they agree on ({@link Keys}): what listens on the network only talks to whoever holds the
+ * other key.
+ *
+ * There is one of us at a time ({@link #takeOver}), and whatever ends us, nothing stays pressed on
+ * the phone and it is turned as it was ({@link #quit}).
  *
  * Records, both ways: length (u32), AES-256-GCM of the message. What is in them, big endian:
  *   video:   flags and time (u64: 63 codec config, 62 keyframe, 61 {@link #sendStatus}), payload
@@ -78,6 +88,7 @@ import javax.net.ssl.SSLSocketFactory;
  *            11 STREAM on(u8): off lets go of the encoder and of the virtual display
  *            12 ROTATE
  *            13 PING   nothing for {@link #SILENCE_MS} ends us
+ *            14 AGAIN  the video from its beginning: the decoder there is a new one
  * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
@@ -104,6 +115,7 @@ public final class MirrorServer {
     private static final Object sLock = new Object();
     private static boolean sRunning = true;
     private static boolean sStreaming = true;
+    private static boolean sAgain;
     private static long sHeard;
 
     // The size of the display as it is turned now.
@@ -125,6 +137,7 @@ public final class MirrorServer {
         String relayUrl = null;
         String relaySession = null;
         int listenPort = 0;
+        boolean fromAdb = false;
         String codec = "h265";
         int maxSize = 1600;
         int maxFps = 60;
@@ -139,6 +152,7 @@ public final class MirrorServer {
                 case "relay": relayUrl = v; break;
                 case "session": relaySession = v; break;
                 case "listen": listenPort = Integer.parseInt(v); break;
+                case "from": fromAdb = "adb".equals(v); break;
                 case "codec": codec = v; break;
                 case "max_size": maxSize = Integer.parseInt(v); break;
                 case "max_fps": maxFps = Integer.parseInt(v); break;
@@ -154,10 +168,11 @@ public final class MirrorServer {
         int status = 0;
         try {
             initSystemServices();
+            takeOver();
             Keys keys = new Keys(pcKey);
             Link link = relayUrl != null
                     ? Link.overRelay(keys, relayUrl, relaySession)
-                    : Link.overTcp(keys, listenPort);
+                    : Link.overTcp(keys, listenPort, fromAdb);
             synchronized (sLock) {
                 sHeard = SystemClock.elapsedRealtime();
             }
@@ -173,10 +188,71 @@ public final class MirrorServer {
             t.printStackTrace(System.err);
             status = 1;
         }
+        quit(status);
+    }
+
+    /** The only way out: whoever comes first lets go of what is down, and ends the process. */
+    private static synchronized void quit(int status) {
+        Held.letGo();
         restoreRotation();
         // Not left to the threads: one may wait for a socket nobody will write to anymore.
         System.out.flush();
         System.exit(status);
+    }
+
+    /**
+     * Ends the one of us that still runs, whose PC went without a word, and stands where the next
+     * one looks for us. The name is anybody's to take, so both ends look at who the other one is.
+     */
+    private static void takeOver() {
+        LocalSocketAddress name = new LocalSocketAddress("lume-mirror-server");
+        for (int i = 0; i < 40; i++) {
+            try {
+                LocalServerSocket ours = new LocalServerSocket(name.getName());
+                Thread next = new Thread(() -> awaitNext(ours), "lume-mirror-next");
+                next.setDaemon(true);
+                next.start();
+                return;
+            } catch (IOException taken) {
+                // By one of us, or it would not do what we ask.
+            }
+            try (LocalSocket other = new LocalSocket()) {
+                other.connect(name);
+                if (!isOurs(other)) break;
+                // It closes when that one is gone.
+                other.setSoTimeout(1500);
+                try {
+                    if (other.getInputStream().read() < 0) continue;
+                } catch (IOException stuck) {
+                    android.os.Process.killProcess(other.getPeerCredentials().getPid());
+                }
+            } catch (IOException gone) {
+                // Just now.
+            }
+            SystemClock.sleep(50);
+        }
+        System.err.println("lume-mirror-server: another one may still run");
+    }
+
+    private static void awaitNext(LocalServerSocket ours) {
+        while (true) {
+            try {
+                LocalSocket next = ours.accept();
+                if (isOurs(next)) {
+                    System.err.println("lume-mirror-server: another one takes over");
+                    quit(0);
+                }
+                next.close();
+            } catch (IOException e) {
+                return;
+            }
+        }
+    }
+
+    /** Whether the shell user or root is at the other end: no app is. */
+    private static boolean isOurs(LocalSocket other) throws IOException {
+        int uid = other.getPeerCredentials().getUid();
+        return uid == 0 || uid == 2000;
     }
 
     // -------------------------------------------------------------------------
@@ -242,6 +318,9 @@ public final class MirrorServer {
 
     /** One direction of the connection. Each has a key of its own, so that counting is enough. */
     private static final class Seal {
+        /** Far more than a session has, and what one key is good for. */
+        private static final long MAX_RECORDS = 1L << 32;
+
         private final Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         private final SecretKeySpec key;
         private final int mode;
@@ -254,6 +333,7 @@ public final class MirrorServer {
         }
 
         Cipher next() throws GeneralSecurityException {
+            if (count >= MAX_RECORDS) throw new GeneralSecurityException("too long a session");
             putLongBE(nonce, 4, count++);
             cipher.init(mode, key, new GCMParameterSpec(128, nonce));
             return cipher;
@@ -326,12 +406,14 @@ public final class MirrorServer {
         }
 
         /** The PC opens one socket for each, and says which with something only it can know. */
-        static Link overTcp(Keys keys, int port) throws Exception {
+        static Link overTcp(Keys keys, int port, boolean fromAdb) throws Exception {
             byte[] openVideo = keys.derive("open video");
             byte[] openControl = keys.derive("open control");
             Socket video = null;
             Socket control = null;
-            try (ServerSocket server = new ServerSocket(port)) {
+            // adb brings it to the loopback: nobody on the network needs to see it.
+            InetAddress on = fromAdb ? InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }) : null;
+            try (ServerSocket server = new ServerSocket(port, 0, on)) {
                 System.out.println("LUME_LISTEN=" + server.getLocalPort());
                 System.out.flush();
                 long until = SystemClock.elapsedRealtime() + LISTEN_MS;
@@ -525,6 +607,13 @@ public final class MirrorServer {
         }
     }
 
+    /** Whether the video is to begin anew. */
+    private static boolean isAgain() {
+        synchronized (sLock) {
+            return sAgain;
+        }
+    }
+
     /** With {@link #sLock}. */
     private static boolean isConnected() {
         return sRunning && SystemClock.elapsedRealtime() - sHeard < SILENCE_MS;
@@ -599,6 +688,10 @@ public final class MirrorServer {
         int[] size = computeScaledSize(display[0], display[1], maxSize);
         out.sendStatus(STATUS_SIZE, size[0], size[1]);
 
+        synchronized (sLock) {
+            sAgain = false;
+        }
+
         MediaCodec codec = null;
         Surface surface = null;
         VirtualDisplay mirror = null;
@@ -619,7 +712,7 @@ public final class MirrorServer {
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long looked = SystemClock.elapsedRealtime();
-            while (wanted()) {
+            while (wanted() && !isAgain()) {
                 int index = codec.dequeueOutputBuffer(info, 50_000L);
                 if (index >= 0) {
                     try {
@@ -702,7 +795,6 @@ public final class MirrorServer {
     // -------------------------------------------------------------------------
 
     private static void runControlLoop(ControlIn in) {
-        Touches touches = new Touches();
         try {
             while (true) {
                 ByteBuffer msg = in.next();
@@ -711,14 +803,13 @@ public final class MirrorServer {
                 }
                 switch (msg.get()) {
                     case 0:
-                        injectKey(msg.get() == 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
-                                msg.getInt(), msg.getInt());
+                        Held.key(msg.get() == 0, msg.getInt(), msg.getInt());
                         break;
                     case 1:
                         type(StandardCharsets.UTF_8.decode(msg).toString());
                         break;
                     case 2:
-                        touches.touch(msg.get(), msg.get(), x(msg), y(msg));
+                        Held.touch(msg.get(), msg.get(), x(msg), y(msg));
                         break;
                     case 3:
                         scroll(x(msg), y(msg), msg.getFloat(), msg.getFloat());
@@ -734,6 +825,11 @@ public final class MirrorServer {
                     case 12:
                         rotate();
                         break;
+                    case 14:
+                        synchronized (sLock) {
+                            sAgain = true;
+                        }
+                        break;
                     default:
                         // PING, and what a newer PC may say.
                         break;
@@ -744,15 +840,46 @@ public final class MirrorServer {
         } catch (Throwable t) {
             System.err.println("lume-mirror-server: control: " + t);
         }
-        touches.cancel();
+        Held.letGo();
         synchronized (sLock) {
             sRunning = false;
             sLock.notifyAll();
         }
         // The other thread may wait for a write nobody reads.
         SystemClock.sleep(1500);
-        restoreRotation();
-        System.exit(0);
+        quit(0);
+    }
+
+    /**
+     * What the PC holds down on the phone. It comes up when the PC says so, and when we end,
+     * whichever thread hears of it first: nobody else would let go of it.
+     */
+    private static final class Held {
+        private static final Touches touches = new Touches();
+        private static final Set<Integer> keys = new LinkedHashSet<>();
+        private static boolean over;
+
+        static synchronized void key(boolean down, int code, int meta) {
+            if (over) return;
+            if (down) {
+                keys.add(code);
+            } else {
+                keys.remove(code);
+            }
+            injectKey(down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, code, meta);
+        }
+
+        static synchronized void touch(int action, int id, float x, float y) {
+            if (!over) touches.touch(action, id, x, y);
+        }
+
+        /** All of it, and nothing goes down after it. */
+        static synchronized void letGo() {
+            over = true;
+            touches.cancel();
+            for (int code : keys) injectKey(KeyEvent.ACTION_UP, code, 0);
+            keys.clear();
+        }
     }
 
     private static float x(ByteBuffer msg) {

@@ -1,7 +1,7 @@
 //! The connection to the phone's side (`lume-connect/mirror-server`): puts it
 //! there, starts it, and reaches it directly when it is on this network or
 //! this tailnet, else by Lume Connect's relay. Everything on it is sealed
-//! ([`crate::seal`]).
+//! ([`crate::seal`], which says against whom).
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
@@ -19,7 +19,12 @@ use crate::phone::{Phone, Trouble, Way, relay};
 use crate::seal::{Keys, Offer, Opener, Sealer};
 
 const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
-const DIR: &str = "/data/local/tmp";
+/// Says where the phone's side is kept (`D`), with nothing there that can be
+/// read or followed by others. The shell's folder is every shell's: when
+/// Shizuku runs as root it is one of root's own.
+const FOLDER: &str = "umask 077; U=$(id -u); D=/data/local/tmp; \
+    if [ \"$U\" = 0 ]; then D=/data/local/lume-mirror; mkdir -p $D; chmod 700 $D; \
+    [ ! -L $D ] && [ \"$(stat -c %u:%a $D)\" = 0:700 ] || { echo \"$D is not ours\"; exit 0; }; fi";
 /// How long the phone may take to say it listens. A cold start is half a second.
 const START: Duration = Duration::from_secs(8);
 /// How long to try each of its addresses.
@@ -215,7 +220,8 @@ impl Link {
 /// Starts the phone's side and connects to it.
 pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
     let offer = Offer::new()?;
-    let started = start(phone, &offer, "listen=0", quality)?;
+    let how = if matches!(phone.way, Way::Adb(_)) { "listen=0 from=adb" } else { "listen=0" };
+    let started = start(phone, &offer, how, quality)?;
     let port = started.port.ok_or_else(|| Trouble::Failed("the phone does not listen".into()))?;
     let keys = offer.agree(&started.key)?;
 
@@ -263,33 +269,51 @@ struct Started {
     addresses: Vec<IpAddr>,
 }
 
-/// The name says what is in it: it is only sent once, and never the wrong one.
-fn server_file() -> String {
-    let sum = digest::digest(&digest::SHA256, SERVER);
-    let sum: String = sum.as_ref()[..8].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{DIR}/lume-mirror-{sum}.dex")
+/// What it is, all of it: the name of its file, and what is looked at before
+/// it is run.
+fn server_sum() -> String {
+    digest::digest(&digest::SHA256, SERVER).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn start(phone: &Phone, offer: &Offer, how: &str, quality: Quality) -> Result<Started, Trouble> {
-    let file = server_file();
+/// Starts the server on the phone, or says it is not there. Its file has to be
+/// a plain one, of the user that runs it, and byte for byte ours.
+fn start_command(key: &str, how: &str, quality: Quality) -> String {
+    let sum = server_sum();
     let ready = if how.starts_with("listen") { "LUME_LISTEN=" } else { "LUME_KEY=" };
     let Quality { codec, size, fps, mbps } = quality;
-    let command = format!(
-        "[ -f {file} ] || {{ echo LUME_NEEDS; exit 0; }}; rm -f {DIR}/lume-mirror*.log; \
-         O={DIR}/lume-mirror.$$.log; : >$O; \
-         CLASSPATH={file} setsid app_process / com.lume.mirror.MirrorServer key={} {how} \
-         codec={} max_size={size} max_fps={fps} bitrate={} >$O 2>&1 </dev/null & \
+    format!(
+        "{FOLDER}; F=$D/lume-mirror-{sum}.dex; \
+         [ ! -L $F ] && [ -f $F ] && [ \"$(stat -c %u $F)\" = \"$U\" ] && \
+         [ \"$(sha256sum $F | cut -d ' ' -f 1)\" = {sum} ] || {{ echo LUME_NEEDS; exit 0; }}; \
+         find $D -maxdepth 1 -name 'lume-mirror.*.log' -mmin +1 -delete 2>/dev/null; \
+         O=$D/lume-mirror.$$.log; rm -f $O; set -C; : >$O || exit 0; set +C; \
+         CLASSPATH=$F setsid app_process / com.lume.mirror.MirrorServer key={key} {how} \
+         codec={} max_size={size} max_fps={fps} bitrate={} >>$O 2>&1 </dev/null & \
          i=0; while [ $i -lt {} ]; do grep -qe {ready} -e lume-mirror-server: $O && break; \
          sleep 0.05; i=$((i+1)); done; cat $O; ip -4 -o addr show 2>/dev/null",
-        offer.public(),
         codec.name(),
         mbps * 1_000_000,
         START.as_millis() / 50,
-    );
+    )
+}
+
+/// Puts it there anew, over whatever has its name, and takes away those of
+/// other versions. `set -C`: it is written to a file made for it, or not at all.
+fn send_command() -> String {
+    let sum = server_sum();
+    format!(
+        "{FOLDER}; F=$D/lume-mirror-{sum}.dex; N=$F.$$; rm -rf $D/lume-mirror-*; set -C; \
+         echo '{}' | base64 -d >$N && chmod 400 $N && mv $N $F",
+        STANDARD.encode(SERVER)
+    )
+}
+
+fn start(phone: &Phone, offer: &Offer, how: &str, quality: Quality) -> Result<Started, Trouble> {
+    let command = start_command(&offer.public(), how, quality);
     let patience = START + Duration::from_secs(4);
     let mut said = phone.run(&command, patience)?;
     if said.contains("LUME_NEEDS") {
-        send_server(phone, &file)?;
+        phone.run(&send_command(), Duration::from_secs(15))?;
         said = phone.run(&command, patience)?;
     }
     let started = Started::read(&said);
@@ -297,16 +321,6 @@ fn start(phone: &Phone, offer: &Offer, how: &str, quality: Quality) -> Result<St
         return Err(Trouble::Failed(format!("the phone's side did not start: {}", said.trim())));
     }
     Ok(started)
-}
-
-/// Puts the phone's side where only the shell user can write, and takes away
-/// those of other versions.
-fn send_server(phone: &Phone, file: &str) -> Result<(), Trouble> {
-    let command = format!(
-        "rm -f {DIR}/lume-mirror-*; echo '{}' | base64 -d >{file}.new && chmod 444 {file}.new && mv {file}.new {file}",
-        STANDARD.encode(SERVER)
-    );
-    phone.run(&command, Duration::from_secs(15)).map(|_| ())
 }
 
 impl Started {
@@ -446,6 +460,84 @@ async fn carry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const QUALITY: Quality = Quality { codec: Codec::H264, size: 1600, fps: 60, mbps: 14 };
+
+    /// The commands, run by the shell there is here, on a folder that is not
+    /// the phone's. What runs the server says it did.
+    struct Here(std::path::PathBuf);
+
+    impl Here {
+        fn new(name: &str) -> Here {
+            let dir = std::env::temp_dir().join(format!("lume-mirror-test-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            Here(dir)
+        }
+
+        fn run(&self, command: &str) -> String {
+            let dir = self.0.to_str().unwrap();
+            let command = command
+                .replace("/data/local/tmp", dir)
+                .replace("U=$(id -u);", "U=$(id -u); true;")
+                .replace("[ \"$U\" = 0 ]", "false")
+                .replace("setsid app_process", "echo LUME_KEY=ran LUME_LISTEN=;: app_process");
+            let out = Command::new("bash").args(["-c", &command]).stdin(Stdio::null()).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        }
+
+        fn server(&self) -> std::path::PathBuf {
+            self.0.join(format!("lume-mirror-{}.dex", server_sum()))
+        }
+
+        fn starts(&self) -> bool {
+            let said = self.run(&start_command("KEY", "listen=0", QUALITY));
+            assert_ne!(said.contains("LUME_NEEDS"), said.contains("LUME_KEY=ran"), "{said}");
+            said.contains("LUME_KEY=ran")
+        }
+    }
+
+    impl Drop for Here {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_our_own_server_is_run() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let here = Here::new("run");
+        assert!(!here.starts());
+        here.run(&send_command());
+        assert!(here.starts());
+        let file = here.server();
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o400);
+
+        // Another one with its name, even as long.
+        let mut other = SERVER.to_vec();
+        other[100] ^= 1;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, &other).unwrap();
+        assert!(!here.starts());
+        // The right one, but where somebody else may change it.
+        let elsewhere = here.0.join("elsewhere");
+        std::fs::write(&elsewhere, SERVER).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&elsewhere, &file).unwrap();
+        assert!(!here.starts());
+
+        // Sent again, in its place: what the link leads to is let be.
+        std::fs::write(&elsewhere, "theirs").unwrap();
+        here.run(&send_command());
+        assert!(here.starts() && !file.is_symlink());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"theirs");
+        // Nor into a folder of that name.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!here.starts());
+        here.run(&send_command());
+        assert!(here.starts() && file.is_file());
+    }
 
     #[test]
     fn the_start_is_read_whatever_else_is_printed() {

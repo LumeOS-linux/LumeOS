@@ -2,9 +2,6 @@
 //! decoder for it (VA-API, NVIDIA), else on the CPU. Nothing waits in it: a
 //! picture is shown as it comes, and one that is late gives way to the next.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-
 use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
@@ -21,8 +18,8 @@ fn decoders(codec: Codec) -> &'static [(&'static str, bool)] {
     }
 }
 
-fn decoder(codec: Codec) -> Option<(&'static str, bool)> {
-    decoders(codec).iter().copied().find(|(name, _)| works(name))
+fn decoder(codec: Codec, on_cpu: bool) -> Option<(&'static str, bool)> {
+    decoders(codec).iter().copied().find(|(name, gpu)| !(on_cpu && *gpu) && works(name))
 }
 
 /// Whether there is one, and what it needs: a driver may be broken, or gone.
@@ -36,25 +33,33 @@ fn works(name: &str) -> bool {
 /// The codec to ask the phone for: the denser one if the GPU reads it. On the
 /// CPU, the lighter one.
 pub fn preferred() -> Codec {
-    match (decoder(Codec::H265), decoder(Codec::H264)) {
+    match (decoder(Codec::H265, false), decoder(Codec::H264, false)) {
         (Some((_, true)), _) | (Some(_), None) => Codec::H265,
         _ => Codec::H264,
     }
 }
 
 pub struct Decoder {
+    id: u64,
     pipeline: gst::Pipeline,
     source: AppSrc,
     codec: Codec,
     /// The codec's parameters, for the keyframe that comes next.
     config: Vec<u8>,
-    failed: Arc<AtomicBool>,
 }
 
 impl Decoder {
-    /// `first` is called with the first picture on the screen.
-    pub fn new(codec: Codec, screen: &Screen, first: impl FnOnce() + Send + 'static) -> Result<Decoder, String> {
-        let (name, _) = decoder(codec).ok_or("no decoder for the phone's video")?;
+    /// `first` is called with the first picture on the screen, and `failed`,
+    /// on one of its threads, when no other one comes.
+    pub fn new(
+        id: u64,
+        codec: Codec,
+        on_cpu: bool,
+        screen: &Screen,
+        first: impl FnOnce() + Send + 'static,
+        failed: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Decoder, String> {
+        let (name, _) = decoder(codec, on_cpu).ok_or("no decoder for the phone's video")?;
         let parser = match codec {
             Codec::H264 => "h264parse",
             Codec::H265 => "h265parse",
@@ -100,8 +105,7 @@ impl Decoder {
             }
             _ => gst::PadProbeReturn::Ok,
         });
-        let failed = Arc::new(AtomicBool::new(false));
-        let (shows, fails) = (screen.clone(), failed.clone());
+        let shows = screen.clone();
         let mut first = Some(first);
         let mut layout: Option<(gst::Caps, Layout)> = None;
         sink.set_callbacks(
@@ -119,7 +123,6 @@ impl Decoder {
                     let (_, layout) = layout.as_ref().ok_or(gst::FlowError::NotNegotiated)?;
                     if let Err(e) = shows.show(&sample, layout) {
                         log::warn!("the picture could not be shown: {e}");
-                        fails.store(true, Ordering::Relaxed);
                         return Err(gst::FlowError::Error);
                     }
                     if let Some(first) = first.take() {
@@ -129,22 +132,31 @@ impl Decoder {
                 })
                 .build(),
         );
-        pipeline.set_state(gst::State::Playing).map_err(|e| format!("{name}: {e}"))?;
+        // A picture that could not be shown is one, too: the elements before it say so.
+        let bus = pipeline.bus().ok_or("no bus")?;
+        bus.set_sync_handler(move |_, message| {
+            if let gst::MessageView::Error(e) = message.view() {
+                failed(format!("{name}: {} ({:?})", e.error(), e.debug()));
+            }
+            gst::BusSyncReply::Drop
+        });
+        if let Err(e) = pipeline.set_state(gst::State::Playing) {
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(format!("{name}: {e}"));
+        }
         log::info!("decoding with {name}");
-        Ok(Decoder { pipeline, source, codec, config: Vec::new(), failed })
+        Ok(Decoder { id, pipeline, source, codec, config: Vec::new() })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn configure(&mut self, config: Vec<u8>) {
         self.config = config;
     }
 
-    pub fn decode(&mut self, key: bool, data: &[u8]) -> Result<(), String> {
-        if let Some(e) = self.error() {
-            return Err(e);
-        }
-        if self.failed.load(Ordering::Relaxed) {
-            return Err("the picture could not be shown".into());
-        }
+    pub fn decode(&mut self, key: bool, data: &[u8]) {
         // An access unit delimiter in front of each: the parser lets go of a
         // picture at once instead of with the next one.
         let delimiter: &[u8] = match self.codec {
@@ -153,15 +165,8 @@ impl Decoder {
         };
         let config = if key { self.config.as_slice() } else { &[] };
         let unit = [delimiter, config, data].concat();
-        self.source.push_buffer(gst::Buffer::from_mut_slice(unit)).map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    fn error(&self) -> Option<String> {
-        let message = self.pipeline.bus()?.pop_filtered(&[gst::MessageType::Error])?;
-        match message.view() {
-            gst::MessageView::Error(e) => Some(format!("{} ({:?})", e.error(), e.debug())),
-            _ => None,
-        }
+        // One that takes no more has said why.
+        let _ = self.source.push_buffer(gst::Buffer::from_mut_slice(unit));
     }
 }
 

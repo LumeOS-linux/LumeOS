@@ -209,16 +209,23 @@ pub fn relay() -> Option<(String, String)> {
     let token = std::fs::read_to_string(token).ok()?.trim().to_string();
     let url = value("LUME_RELAY_URL")?;
     if !is_plain_url(&url) {
-        log::warn!("LUME_RELAY_URL is no ws:// or wss:// address");
+        log::warn!("LUME_RELAY_URL is no wss:// address");
         return None;
     }
     Some((url, token))
 }
 
-/// It goes on a command line of the phone: nothing in it is a shell's.
+/// It goes on a command line of the phone: nothing in it is a shell's. And the
+/// token goes there: in the clear only to this computer.
 fn is_plain_url(url: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-._~:/?=&%[]@".contains(c);
-    url.strip_prefix("wss://").or(url.strip_prefix("ws://")).is_some_and(|rest| !rest.is_empty() && rest.chars().all(plain))
+    let rest = url.strip_prefix("wss://").or_else(|| {
+        let rest = url.strip_prefix("ws://")?;
+        let host = rest.split(['/', '?']).next()?;
+        let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+        ["127.0.0.1", "localhost", "[::1]"].contains(&name).then_some(rest)
+    });
+    rest.is_some_and(|rest| !rest.is_empty() && rest.chars().all(plain))
 }
 
 #[cfg(test)]
@@ -227,8 +234,10 @@ mod tests {
 
     #[test]
     fn a_relay_is_an_address_and_no_command() {
-        assert!(is_plain_url("wss://relay.example.com:8443/lume?a=b"));
-        for bad in ["wss://", "https://a.b", "wss://a'$(id)'", "wss://a b", "wss://a;id", "wss://a\nid"] {
+        for good in ["wss://relay.example.com:8443/lume?a=b", "ws://127.0.0.1:4799", "ws://localhost/ws", "ws://[::1]:80"] {
+            assert!(is_plain_url(good), "{good}");
+        }
+        for bad in ["ws://relay.example.com/", "ws://127.0.0.1.example.com", "ws://127.0.0.1@example.com:1", "wss://", "https://a.b", "wss://a'$(id)'", "wss://a b", "wss://a;id", "wss://a\nid"] {
             assert!(!is_plain_url(bad), "{bad}");
         }
     }

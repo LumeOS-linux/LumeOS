@@ -69,6 +69,8 @@ const FADE: Duration = Duration::from_millis(180);
 const BAR_FADE: Duration = Duration::from_millis(120);
 /// How long the pointer may be on its way from the phone to the capsules.
 const BAR_LINGERS: Duration = Duration::from_millis(350);
+/// How long the window has a size before it is the one it stays with.
+const SETTLES: Duration = Duration::from_millis(400);
 /// How long the connection is kept for a window nobody sees.
 const HIDDEN_FOR: Duration = Duration::from_secs(30);
 
@@ -151,6 +153,14 @@ fn zoom_to((w, h): (u32, u32), x: f32, y: f32) -> f32 {
     (x / one.width).max(y / one.height).clamp(ZOOMS[0], ZOOMS[ZOOMS.len() - 1])
 }
 
+/// The size it has to have where there is less room than for `zoom`: `given`
+/// is what the compositor made of that, which has the phone's shape no more.
+fn zoom_that_fits(shape: (u32, u32), zoom: f32, given: Size) -> Option<f32> {
+    let (asked, one) = (window_size(shape, zoom), window_size(shape, 1.0));
+    let is_less = given.width < asked.width - 1.0 || given.height < asked.height - 1.0;
+    is_less.then(|| (given.width / one.width).min(given.height / one.height).max(0.2) - 0.001)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Notice(Notice),
@@ -175,8 +185,10 @@ enum Message {
     Pointer(window::Id, bool),
     /// The capsules' time is over, unless the pointer came back since.
     Leave(u64),
-    Focus(bool),
-    Hidden(bool),
+    Focus(window::Id, bool),
+    Hidden(window::Id, bool),
+    /// Whether the window is as large as asked, by now.
+    Fit(u64),
     /// It has been hidden for long, unless it was seen since.
     StillHidden(u64),
     Closed(window::Id),
@@ -198,6 +210,9 @@ struct App {
     connecting_since: Instant,
     shape: (u32, u32),
     zoom: f32,
+    /// The size the window was given, and how often it, or what is asked for, changed.
+    given: Size,
+    sizes: u64,
     focused: bool,
     hidden: bool,
     hides: u64,
@@ -232,6 +247,7 @@ impl App {
     }
 
     fn disconnect(&mut self, why: Why) -> Task<Message> {
+        self.let_go();
         self.number += 1;
         self.session = None;
         self.resume = false;
@@ -288,6 +304,7 @@ impl App {
             return Task::none();
         }
         let Some(id) = self.core.main_window_id() else { return Task::none() };
+        self.sizes += 1;
         // One of a single size floats and is not sized by anybody else. The
         // picture follows once it has it (`Message::Sized`).
         Task::batch([
@@ -444,6 +461,7 @@ impl App {
             }
         }
         match input::key(&event) {
+            Some(_) if self.phase != Phase::Live => {}
             Some(Told::Key { down: true, code, meta }) => {
                 self.keys_down.insert(code);
                 self.tell(Told::Key { down: true, code, meta });
@@ -484,6 +502,7 @@ impl App {
     }
 
     fn close(&mut self) -> Task<Message> {
+        self.let_go();
         // The window's connection goes with it, whoever draws there still.
         if let Some(screen) = self.screen.take() {
             screen.close();
@@ -539,6 +558,8 @@ impl cosmic::Application for App {
             connecting_since: Instant::now(),
             shape: SHAPE,
             zoom: 1.0,
+            given: window_size(SHAPE, 1.0),
+            sizes: 0,
             focused: true,
             hidden: false,
             hides: 0,
@@ -574,6 +595,17 @@ impl cosmic::Application for App {
             Message::Sized(id, size) => {
                 if self.core.main_window_id() == Some(id) {
                     self.fill(size);
+                    // Looked at once it stays so: larger ones may be on their way.
+                    self.given = size;
+                    self.sizes += 1;
+                    return later(SETTLES, Message::Fit(self.sizes));
+                }
+            }
+            Message::Fit(sizes) => {
+                if sizes == self.sizes
+                    && let Some(zoom) = zoom_that_fits(self.shape, self.zoom, self.given)
+                {
+                    return self.resize(self.shape, zoom);
                 }
             }
             Message::Session(number, event) if number == self.number => return self.session(event),
@@ -594,13 +626,15 @@ impl cosmic::Application for App {
                     return self.close_bar();
                 }
             }
-            Message::Focus(focused) => {
+            // The capsules' are nobody's.
+            Message::Focus(id, _) | Message::Hidden(id, _) if self.core.main_window_id() != Some(id) => {}
+            Message::Focus(_, focused) => {
                 self.focused = focused;
                 if !focused {
                     self.let_go();
                 }
             }
-            Message::Hidden(hidden) => return self.hide(hidden),
+            Message::Hidden(_, hidden) => return self.hide(hidden),
             Message::StillHidden(hides) => {
                 if hides == self.hides && self.session.is_some() {
                     log::info!("hidden for long: the connection goes");
@@ -719,12 +753,12 @@ fn heard(event: IcedEvent, _: event::Status, id: window::Id) -> Option<Message> 
         IcedEvent::Mouse(mouse::Event::CursorLeft) => Message::Pointer(id, false),
         IcedEvent::Window(window::Event::Opened { .. }) => Message::Mapped(id),
         IcedEvent::Window(window::Event::Resized(size)) => Message::Sized(id, size),
-        IcedEvent::Window(window::Event::Focused) => Message::Focus(true),
-        IcedEvent::Window(window::Event::Unfocused) => Message::Focus(false),
+        IcedEvent::Window(window::Event::Focused) => Message::Focus(id, true),
+        IcedEvent::Window(window::Event::Unfocused) => Message::Focus(id, false),
         IcedEvent::Window(window::Event::Closed) => Message::Closed(id),
         IcedEvent::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Window(
             wayland::WindowEvent::WindowState(state),
-        ))) => Message::Hidden(state.contains(WindowState::SUSPENDED)),
+        ))) => Message::Hidden(id, state.contains(WindowState::SUSPENDED)),
         _ => return None,
     })
 }
@@ -764,6 +798,19 @@ mod tests {
         assert_eq!(window_size((3088, 1440), 1.0), Size::new(790.0, 374.0));
         let small = window_size(SHAPE, 0.7);
         assert!((small.width / small.height - upright.width / upright.height).abs() < 0.01);
+    }
+
+    #[test]
+    fn where_there_is_no_room_it_keeps_its_shape() {
+        let given = |w, h| zoom_that_fits(SHAPE, 1.0, Size::new(w, h));
+        assert_eq!(given(374.0, 790.0), None);
+        // Another one's rounding.
+        assert_eq!(given(373.0, 790.0), None);
+        let zoom = given(374.0, 700.0).unwrap();
+        let fits = window_size(SHAPE, zoom);
+        assert!(fits.height <= 700.0 && fits.height > 690.0, "{fits:?}");
+        // It is, then.
+        assert_eq!(zoom_that_fits(SHAPE, zoom, fits), None);
     }
 
     #[test]
