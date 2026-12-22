@@ -23,7 +23,7 @@ sudo pacman -S --needed \
   hyprland hyprlock hypridle hyprpaper xdg-desktop-portal-hyprland \
   wayland wayland-protocols libxkbcommon libdrm mesa vulkan-icd-loader \
   gtk3 gtk4 libadwaita qt6-base qt6ct kvantum xsettingsd \
-  glib2 gvfs gstreamer gst-plugins-base gst-plugins-good gst-libav \
+  glib2 gvfs gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugin-va gst-libav \
   libheif libjpeg-turbo zstd dbus systemd-libs fontconfig freetype2 \
   libqalculate pipewire wireplumber playerctl brightnessctl \
   wl-clipboard grim slurp wf-recorder networkmanager bluez upower \
@@ -47,7 +47,7 @@ sudo dnf install -y \
   mesa-libEGL-devel mesa-vulkan-drivers vulkan-loader-devel \
   gtk3-devel gtk4 libadwaita qt6-qtbase qt6ct kvantum xsettingsd \
   glib2-devel gvfs gstreamer1-devel gstreamer1-plugins-base-devel \
-  gstreamer1-plugins-good libheif-devel turbojpeg-devel libzstd-devel \
+  gstreamer1-plugins-good gstreamer1-plugins-bad-free gstreamer1-plugin-openh264 libheif-devel turbojpeg-devel libzstd-devel \
   dbus-devel systemd-devel fontconfig-devel freetype-devel openssl-devel \
   qalc pipewire wireplumber playerctl brightnessctl \
   wl-clipboard grim slurp jq python3
@@ -62,7 +62,7 @@ sudo apt update && sudo apt install -y \
   libegl-dev libvulkan-dev libudev-dev libdbus-1-dev libssl-dev \
   libfontconfig1-dev libfreetype-dev libglib2.0-dev libgtk-3-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-  gstreamer1.0-plugins-good gstreamer1.0-libav \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \
   libheif-dev libturbojpeg0-dev libzstd-dev \
   gvfs qt6ct qt6-style-kvantum xsettingsd \
   qalc pipewire wireplumber playerctl brightnessctl \

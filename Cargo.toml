@@ -25,6 +25,7 @@ members = [
     "apps/lume-launcherd",
     "apps/lume-launchpad",
     "apps/lume-lock",
+    "apps/lume-mirror",
     "apps/lume-monitor",
     "apps/lume-player",
     "apps/lume-polkit-agent",

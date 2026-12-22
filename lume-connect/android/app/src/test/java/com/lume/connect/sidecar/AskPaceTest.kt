@@ -73,4 +73,15 @@ class AskPaceTest {
         assertEquals("192.168.0.10, 100.85.1.2", SidecarAsk.places(listOf("192.168.0.10", "100.85.1.2"), 4785))
         assertEquals("192.168.0.10:4999, 100.85.1.2:4999", SidecarAsk.places(listOf("192.168.0.10", "100.85.1.2"), 4999))
     }
+
+    /** The app was killed with a question up: its number is nobody's in the new run. */
+    @Test
+    fun aQuestionOfBeforeAnswersNoneOfNow() {
+        val before = AskPace(1_000) { t }.ask(W)!!
+        val now = AskPace(77_000) { t }
+        val b = now.ask(W)!!
+        assertFalse(now.isOpen(before))
+        assertNull(now.answered(before, true))
+        assertTrue(now.isOpen(b))
+    }
 }

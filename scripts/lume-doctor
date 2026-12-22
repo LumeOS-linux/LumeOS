@@ -315,6 +315,7 @@ LUME_BINARIES=(
   lume-files
   lume-term
   lume-edit
+  lume-mirror
   lume-player
   lume-calc
   lume-cosmic-theme

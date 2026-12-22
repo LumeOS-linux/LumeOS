@@ -17,4 +17,12 @@
         <item name="android:windowSplashScreenAnimationDuration">620</item>
         <item name="android:windowSplashScreenBrandingImage">@drawable/ic_lume_word</item>
     </style>
+    <style name="Theme.LumeConnect.Ask" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:colorBackgroundCacheHint">@null</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowActionBar">false</item>
+    </style>
 </resources>

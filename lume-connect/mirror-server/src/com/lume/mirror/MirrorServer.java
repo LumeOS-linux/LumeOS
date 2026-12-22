@@ -5,6 +5,7 @@ import android.hardware.display.VirtualDisplay;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.net.LocalServerSocket;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Bundle;
@@ -25,309 +26,570 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
+import java.math.BigInteger;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.security.AlgorithmParameters;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
+import java.security.spec.ECParameterSpec;
+import java.security.spec.ECPoint;
+import java.security.spec.ECPublicKeySpec;
+import java.text.Normalizer;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.LinkedHashSet;
+import java.util.Set;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyAgreement;
+import javax.crypto.Mac;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 
 /**
- * Native, zero-dependency Android screen mirror & input server for LumeOS.
+ * The phone's side of lume-mirror: its screen as video, and the input that comes back.
  *
- * Launched over ADB via:
- *   CLASSPATH=/data/local/tmp/lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
- *       socket=lume_mirror_<id> codec=h265 max_size=1600 max_fps=60 bitrate=24000000
+ * Runs as the shell user (Shizuku through Lume Connect, or adb):
+ *   CLASSPATH=lume-mirror-server.dex app_process / com.lume.mirror.MirrorServer \
+ *       key=&lt;the PC's public key&gt; listen=0 [from=adb] | relay=&lt;ws url&gt; session=&lt;id&gt; \
+ *       codec=h265 max_size=1600 max_fps=60 bitrate=14000000
  *
- * Wire protocol (100% LumeOS-owned):
- * - Video socket (connection 1):
- *   16-byte header: "LMV1" (4B) | codec ("h265"/"h264", 4B) | width (u32 BE) | height (u32 BE)
- *   Followed by frames: flags_pts (u64 BE: bit63=CONFIG, bit62=KEYFRAME, bits0..61=pts_us) | size (u32 BE) | payload
- * - Control socket (connection 2):
- *   type=0  KEY    (14B): [0, action(u8), keycode(u32 BE), repeat(u32 BE), metastate(u32 BE)]
- *   type=2  TOUCH  (32B): [2, action(u8), pointerId(u64 BE), x(i32 BE), y(i32 BE), w(u16 BE), h(u16 BE), pressure(u16 BE), actionBtn(u32 BE), buttons(u32 BE)]
- *   type=3  SCROLL (21B): [3, x(i32 BE), y(i32 BE), w(u16 BE), h(u16 BE), hscroll(i16 BE), vscroll(i16 BE), buttons(i32 BE)]
- *   type=10 POWER  ( 2B): [10, on(u8: 0|1)]
+ * No secret is on that command line, nor on any other. Each side makes a P-256 key pair for the
+ * session; ours is printed ("LUME_KEY="), and both public keys travel by the connection that
+ * started us, which has to be trusted to pass them on as they are. Everything else is sealed with
+ * what they agree on ({@link Keys}): what listens on the network only talks to whoever holds the
+ * other key.
+ *
+ * There is one of us at a time ({@link #takeOver}), and whatever ends us, nothing stays pressed on
+ * the phone and it is turned as it was ({@link #quit}).
+ *
+ * Records, both ways: length (u32), AES-256-GCM of the message. What is in them, big endian:
+ *   video:   flags and time (u64: 63 codec config, 62 keyframe, 61 {@link #sendStatus}), payload
+ *   control: 0  KEY    action(u8) keycode(i32) meta(i32)
+ *            1  TEXT   utf-8
+ *            2  TOUCH  action(u8: 0 down, 1 up, 2 move, 3 cancel) id(u8) x(u16) y(u16)
+ *            3  SCROLL x(u16) y(u16) horizontal(f32) vertical(f32)
+ *            11 STREAM on(u8): off lets go of the encoder and of the virtual display
+ *            12 ROTATE
+ *            13 PING   nothing for {@link #SILENCE_MS} ends us
+ *            14 AGAIN  the video from its beginning: the decoder there is a new one
+ * Points are fractions of the screen, 65535 its far edge.
  */
 public final class MirrorServer {
     private static final int MAX_POINTERS = 10;
     private static final long FLAG_CONFIG = 1L << 63;
     private static final long FLAG_KEYFRAME = 1L << 62;
-    private static final long PTS_MASK = (1L << 62) - 1L;
+    private static final long FLAG_STATUS = 1L << 61;
+    private static final long PTS_MASK = FLAG_STATUS - 1L;
 
-    // Live logical Android display dimensions (updated automatically on rotation).
-    private static final AtomicInteger sDisplayW = new AtomicInteger(1080);
-    private static final AtomicInteger sDisplayH = new AtomicInteger(1920);
-    private static final AtomicBoolean sRunning = new AtomicBoolean(true);
+    private static final int STATUS_LOCKED = 1;
+    private static final int STATUS_SIZE = 2;
+    private static final int STATUS_CODEC = 3;
 
-    // Cached reflection handles for zero-overhead runtime calls.
-    private static Object sDisplayManagerService;
+    /** How long the PC may take to connect. */
+    private static final long CONNECT_MS = 15_000;
+    /** Not longer: a PC that cannot reach us goes to the relay, and starts another one of us. */
+    private static final long LISTEN_MS = 8_000;
+    /** The PC says something every 10 s. */
+    private static final long SILENCE_MS = 35_000;
+    /** How often to look whether the phone was turned or locked. */
+    private static final long LOOK_MS = 250;
+
+    /** Guards the ones below, and is told when they change. */
+    private static final Object sLock = new Object();
+    private static boolean sRunning = true;
+    private static boolean sStreaming = true;
+    private static boolean sAgain;
+    private static long sHeard;
+
+    // The size of the display as it is turned now.
+    private static volatile int sDisplayW = 1080;
+    private static volatile int sDisplayH = 1920;
+
+    private static Object sDisplayManager;
     private static Method sGetDisplayInfo;
     private static Object sInputManager;
     private static Method sInjectInputEvent;
+    private static Object sWindowManager;
+    private static Object sPowerManager;
+
+    /** The rotation the phone had to keep before we turned it: -1 for none, null if we did not. */
+    private static Integer sRotationBefore;
 
     public static void main(String[] args) {
-        String socketName = null;
-        String tcpAddr = null;
+        String pcKey = null;
         String relayUrl = null;
         String relaySession = null;
-        int listenPort = -1;
-        String authToken = System.getenv("LUME_MIRROR_TOKEN");
+        int listenPort = 0;
+        boolean fromAdb = false;
         String codec = "h265";
         int maxSize = 1600;
         int maxFps = 60;
-        int bitrate = 24_000_000;
+        int bitrate = 14_000_000;
 
         for (String arg : args) {
             int eq = arg.indexOf('=');
             if (eq <= 0) continue;
-            String k = arg.substring(0, eq);
             String v = arg.substring(eq + 1);
-            switch (k) {
-                case "socket":
-                    socketName = v;
-                    break;
-                case "tcp":
-                    tcpAddr = v;
-                    break;
-                case "relay":
-                    relayUrl = v;
-                    break;
-                case "session":
-                    relaySession = v;
-                    break;
-                case "listen":
-                    listenPort = Integer.parseInt(v);
-                    break;
-                case "auth":
-                    authToken = v;
-                    break;
-                case "codec":
-                    codec = v;
-                    break;
-                case "max_size":
-                    maxSize = Integer.parseInt(v);
-                    break;
-                case "max_fps":
-                    maxFps = Integer.parseInt(v);
-                    break;
-                case "bitrate":
-                    bitrate = Integer.parseInt(v);
-                    break;
-                default:
-                    break;
+            switch (arg.substring(0, eq)) {
+                case "key": pcKey = v; break;
+                case "relay": relayUrl = v; break;
+                case "session": relaySession = v; break;
+                case "listen": listenPort = Integer.parseInt(v); break;
+                case "from": fromAdb = "adb".equals(v); break;
+                case "codec": codec = v; break;
+                case "max_size": maxSize = Integer.parseInt(v); break;
+                case "max_fps": maxFps = Integer.parseInt(v); break;
+                case "bitrate": bitrate = Integer.parseInt(v); break;
+                default: break;
             }
         }
-
-        if ((socketName == null || socketName.isEmpty())
-                && (tcpAddr == null || tcpAddr.isEmpty())
-                && (relayUrl == null || relayUrl.isEmpty())
-                && listenPort < 0) {
-            System.err.println("lume-mirror-server: missing socket=<name>, tcp=<host:port>, listen=<port>, or relay=<ws-url>");
+        if (pcKey == null || (relayUrl != null && relaySession == null)) {
+            System.err.println("lume-mirror-server: missing key=, or session= with relay=");
             System.exit(2);
         }
 
+        int status = 0;
         try {
             initSystemServices();
-
-            int[] dims = queryDisplaySize();
-            sDisplayW.set(dims[0]);
-            sDisplayH.set(dims[1]);
-            int[] encDims = computeScaledSize(dims[0], dims[1], maxSize);
-
-            final OutputStream videoOut;
-            final InputStream ctrlIn;
-            final AutoCloseable videoClose;
-            final AutoCloseable ctrlClose;
-
-            if (relayUrl != null && !relayUrl.isEmpty()) {
-                if (relaySession == null || relaySession.isEmpty() || authToken == null || authToken.isEmpty()) {
-                    throw new IllegalArgumentException("relay mode requires session=<id> and LUME_MIRROR_TOKEN");
-                }
-                RelayWsClient ws = RelayWsClient.connect(relayUrl, authToken, relaySession);
-                videoOut = ws.binaryOutputStream();
-                ctrlIn = ws.binaryInputStream();
-                videoClose = ws;
-                ctrlClose = () -> {};
-            } else if (listenPort >= 0) {
-                try (ServerSocket srv = new ServerSocket(listenPort)) {
-                    srv.setSoTimeout(8000);
-                    System.out.println("LUME_LISTEN=" + srv.getLocalPort());
-                    System.out.flush();
-                    Socket vs = acceptAuthedTcp(srv, authToken);
-                    Socket cs = acceptAuthedTcp(srv, authToken);
-                    videoOut = vs.getOutputStream();
-                    ctrlIn = cs.getInputStream();
-                    videoClose = vs;
-                    ctrlClose = cs;
-                }
-            } else if (tcpAddr != null && !tcpAddr.isEmpty()) {
-                int colon = tcpAddr.lastIndexOf(':');
-                String host = tcpAddr.substring(0, colon);
-                int port = Integer.parseInt(tcpAddr.substring(colon + 1));
-                Socket vs = connectTcp(host, port, authToken);
-                Socket cs = connectTcp(host, port, authToken);
-                videoOut = vs.getOutputStream();
-                ctrlIn = cs.getInputStream();
-                videoClose = vs;
-                ctrlClose = cs;
-            } else {
-                LocalSocket vs = connectLocalSocket(socketName);
-                LocalSocket cs = connectLocalSocket(socketName);
-                videoOut = vs.getOutputStream();
-                ctrlIn = cs.getInputStream();
-                videoClose = vs;
-                ctrlClose = cs;
+            takeOver();
+            Keys keys = new Keys(pcKey);
+            Link link = relayUrl != null
+                    ? Link.overRelay(keys, relayUrl, relaySession)
+                    : Link.overTcp(keys, listenPort, fromAdb);
+            synchronized (sLock) {
+                sHeard = SystemClock.elapsedRealtime();
             }
+            Thread control = new Thread(() -> runControlLoop(link.control), "lume-mirror-ctrl");
+            control.setPriority(Thread.MAX_PRIORITY);
+            control.setDaemon(true);
+            control.start();
 
-            // Start control input thread at maximum priority for <1 ms input dispatch.
-            Thread ctrlThread = new Thread(() -> runControlLoop(ctrlIn), "lume-mirror-ctrl");
-            ctrlThread.setPriority(Thread.MAX_PRIORITY);
-            ctrlThread.setDaemon(true);
-            ctrlThread.start();
-
-            // Write 16-byte Lume Mirror v1 video header.
-            boolean isHevc = "h265".equalsIgnoreCase(codec) || "hevc".equalsIgnoreCase(codec);
-            String codecTag = isHevc ? "h265" : "h264";
-            byte[] header = new byte[16];
-            header[0] = 'L';
-            header[1] = 'M';
-            header[2] = 'V';
-            header[3] = '1';
-            header[4] = (byte) codecTag.charAt(0);
-            header[5] = (byte) codecTag.charAt(1);
-            header[6] = (byte) codecTag.charAt(2);
-            header[7] = (byte) codecTag.charAt(3);
-            putIntBE(header, 8, encDims[0]);
-            putIntBE(header, 12, encDims[1]);
-            videoOut.write(header);
-            videoOut.flush();
-
-            // Stream loop: automatically restarts encoder + virtual display if device rotates.
-            String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
-            boolean isRelay = relayUrl != null && !relayUrl.isEmpty();
-            boolean isWireless = isRelay || listenPort >= 0 || (tcpAddr != null && !tcpAddr.isEmpty());
-            runVideoLoop(videoOut, mime, maxSize, maxFps, bitrate, isWireless, isRelay);
-
-            sRunning.set(false);
-            try { videoClose.close(); } catch (Exception ignored) {}
-            try { ctrlClose.close(); } catch (Exception ignored) {}
+            sHevc = "h265".equalsIgnoreCase(codec);
+            runVideo(link.video, maxSize, maxFps, bitrate, relayUrl != null);
         } catch (Throwable t) {
-            System.err.println("lume-mirror-server fatal: " + t);
+            System.err.println("lume-mirror-server: " + t);
             t.printStackTrace(System.err);
-            System.exit(1);
+            status = 1;
         }
+        quit(status);
     }
 
-    private static LocalSocket connectLocalSocket(String name) throws IOException {
-        LocalSocket sock = new LocalSocket();
-        sock.connect(new LocalSocketAddress(name, LocalSocketAddress.Namespace.ABSTRACT));
-        return sock;
+    /** The only way out: whoever comes first lets go of what is down, and ends the process. */
+    private static synchronized void quit(int status) {
+        Held.letGo();
+        restoreRotation();
+        // Not left to the threads: one may wait for a socket nobody will write to anymore.
+        System.out.flush();
+        System.exit(status);
     }
 
-    private static Socket acceptAuthedTcp(ServerSocket srv, String authToken) throws IOException {
-        byte[] expected = (authToken != null && !authToken.isEmpty())
-                ? authToken.getBytes(StandardCharsets.US_ASCII)
-                : null;
-        while (true) {
-            Socket sock = srv.accept();
-            sock.setTcpNoDelay(true);
-            // Cap Wi-Fi LAN TCP send buffer to 96 KB so radio jitter triggers fast ABR
-            // instead of queueing hundreds of ms of stale frames in the kernel!
-            try { sock.setSendBufferSize(98304); } catch (Throwable ignored) {}
-            try { sock.setTrafficClass(0x90); } catch (Throwable ignored) {}
-            if (expected == null) {
-                return sock;
-            }
-            sock.setSoTimeout(2000);
-            byte[] got = new byte[expected.length];
+    /**
+     * Ends the one of us that still runs, whose PC went without a word, and stands where the next
+     * one looks for us. The name is anybody's to take, so both ends look at who the other one is.
+     */
+    private static void takeOver() {
+        LocalSocketAddress name = new LocalSocketAddress("lume-mirror-server");
+        for (int i = 0; i < 40; i++) {
             try {
-                new DataInputStream(sock.getInputStream()).readFully(got);
+                LocalServerSocket ours = new LocalServerSocket(name.getName());
+                Thread next = new Thread(() -> awaitNext(ours), "lume-mirror-next");
+                next.setDaemon(true);
+                next.start();
+                return;
+            } catch (IOException taken) {
+                // By one of us, or it would not do what we ask.
+            }
+            try (LocalSocket other = new LocalSocket()) {
+                other.connect(name);
+                if (!isOurs(other)) break;
+                // It closes when that one is gone.
+                other.setSoTimeout(1500);
+                try {
+                    if (other.getInputStream().read() < 0) continue;
+                } catch (IOException stuck) {
+                    android.os.Process.killProcess(other.getPeerCredentials().getPid());
+                }
+            } catch (IOException gone) {
+                // Just now.
+            }
+            SystemClock.sleep(50);
+        }
+        System.err.println("lume-mirror-server: another one may still run");
+    }
+
+    private static void awaitNext(LocalServerSocket ours) {
+        while (true) {
+            try {
+                LocalSocket next = ours.accept();
+                if (isOurs(next)) {
+                    System.err.println("lume-mirror-server: another one takes over");
+                    quit(0);
+                }
+                next.close();
             } catch (IOException e) {
-                try { sock.close(); } catch (IOException ignored) {}
-                continue;
+                return;
             }
-            if (Arrays.equals(got, expected)) {
-                sock.setSoTimeout(0);
-                return sock;
-            }
-            try { sock.close(); } catch (IOException ignored) {}
         }
     }
 
-    private static Socket connectTcp(String host, int port, String authToken) throws IOException {
-        Socket sock = new Socket();
-        sock.connect(new InetSocketAddress(host, port), 5000);
-        sock.setTcpNoDelay(true);
-        // DSCP CS4 / EF-like low-delay TOS for Wi-Fi WMM priority queue (reduces power-save spikes).
-        try { sock.setTrafficClass(0x90); } catch (Throwable ignored) {}
-        if (authToken != null && !authToken.isEmpty()) {
-            OutputStream out = sock.getOutputStream();
-            out.write(authToken.getBytes(StandardCharsets.US_ASCII));
-            out.flush();
+    /** Whether the shell user or root is at the other end: no app is. */
+    private static boolean isOurs(LocalSocket other) throws IOException {
+        int uid = other.getPeerCredentials().getUid();
+        return uid == 0 || uid == 2000;
+    }
+
+    // -------------------------------------------------------------------------
+    // The connection
+    // -------------------------------------------------------------------------
+
+    /** What both sides know, from the two public keys and their own private one. */
+    private static final class Keys {
+        private final byte[] root;
+
+        Keys(String pcKey) throws GeneralSecurityException {
+            KeyPairGenerator gen = KeyPairGenerator.getInstance("EC");
+            gen.initialize(new ECGenParameterSpec("secp256r1"));
+            KeyPair ours = gen.generateKeyPair();
+
+            byte[] theirs = Base64.getDecoder().decode(pcKey);
+            if (theirs.length != 65 || theirs[0] != 4) {
+                throw new GeneralSecurityException("not a P-256 public key");
+            }
+            AlgorithmParameters curve = AlgorithmParameters.getInstance("EC");
+            curve.init(new ECGenParameterSpec("secp256r1"));
+            ECPoint point = new ECPoint(
+                    new BigInteger(1, Arrays.copyOfRange(theirs, 1, 33)),
+                    new BigInteger(1, Arrays.copyOfRange(theirs, 33, 65)));
+            KeyAgreement agreement = KeyAgreement.getInstance("ECDH");
+            agreement.init(ours.getPrivate());
+            agreement.doPhase(KeyFactory.getInstance("EC").generatePublic(
+                    new ECPublicKeySpec(point, curve.getParameterSpec(ECParameterSpec.class))), true);
+
+            byte[] mine = new byte[65];
+            ECPoint w = ((ECPublicKey) ours.getPublic()).getW();
+            mine[0] = 4;
+            putUnsigned(mine, 1, w.getAffineX());
+            putUnsigned(mine, 33, w.getAffineY());
+            MessageDigest salt = MessageDigest.getInstance("SHA-256");
+            salt.update(theirs);
+            salt.update(mine);
+            root = hmac(salt.digest(), agreement.generateSecret());
+            System.out.println("LUME_KEY=" + Base64.getEncoder().encodeToString(mine));
+            System.out.flush();
         }
-        return sock;
+
+        /** HKDF, one block. */
+        byte[] derive(String what) throws GeneralSecurityException {
+            byte[] info = what.getBytes(StandardCharsets.US_ASCII);
+            byte[] block = Arrays.copyOf(info, info.length + 1);
+            block[info.length] = 1;
+            return hmac(root, block);
+        }
+
+        private static byte[] hmac(byte[] key, byte[] data) throws GeneralSecurityException {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            return mac.doFinal(data);
+        }
+
+        private static void putUnsigned(byte[] out, int off, BigInteger v) {
+            byte[] b = v.toByteArray();
+            int from = Math.max(0, b.length - 32);
+            System.arraycopy(b, from, out, off + 32 - (b.length - from), b.length - from);
+        }
+    }
+
+    /** One direction of the connection. Each has a key of its own, so that counting is enough. */
+    private static final class Seal {
+        /** Far more than a session has, and what one key is good for. */
+        private static final long MAX_RECORDS = 1L << 32;
+
+        private final Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        private final SecretKeySpec key;
+        private final int mode;
+        private final byte[] nonce = new byte[12];
+        private long count;
+
+        Seal(Keys keys, String what, int mode) throws GeneralSecurityException {
+            this.key = new SecretKeySpec(keys.derive(what), "AES");
+            this.mode = mode;
+        }
+
+        Cipher next() throws GeneralSecurityException {
+            if (count >= MAX_RECORDS) throw new GeneralSecurityException("too long a session");
+            putLongBE(nonce, 4, count++);
+            cipher.init(mode, key, new GCMParameterSpec(128, nonce));
+            return cipher;
+        }
+    }
+
+    private static final class VideoOut {
+        private final OutputStream out;
+        private final Seal seal;
+        private byte[] plain = new byte[256 * 1024];
+        private byte[] record = new byte[256 * 1024 + 64];
+
+        VideoOut(OutputStream out, Seal seal) {
+            this.out = out;
+            this.seal = seal;
+        }
+
+        void send(long flags, ByteBuffer payload) throws IOException {
+            int size = 8 + payload.remaining();
+            if (plain.length < size) {
+                plain = new byte[size * 2];
+                record = new byte[size * 2 + 64];
+            }
+            putLongBE(plain, 0, flags);
+            payload.get(plain, 8, size - 8);
+            try {
+                int sealed = seal.next().doFinal(plain, 0, size, record, 4);
+                putIntBE(record, 0, sealed);
+                out.write(record, 0, 4 + sealed);
+                out.flush();
+            } catch (GeneralSecurityException e) {
+                throw new IOException(e);
+            }
+        }
+
+        void sendStatus(int kind, int... words) throws IOException {
+            ByteBuffer b = ByteBuffer.allocate(1 + 2 * words.length);
+            b.put((byte) kind);
+            for (int word : words) b.putShort((short) word);
+            b.flip();
+            send(FLAG_STATUS, b);
+        }
+    }
+
+    private static final class ControlIn {
+        private final DataInputStream in;
+        private final Seal seal;
+
+        ControlIn(InputStream in, Seal seal) {
+            this.in = new DataInputStream(new BufferedInputStream(in, 4096));
+            this.seal = seal;
+        }
+
+        ByteBuffer next() throws IOException, GeneralSecurityException {
+            int size = in.readInt();
+            if (size < 17 || size > 64 * 1024) throw new IOException("a record of " + size);
+            byte[] sealed = new byte[size];
+            in.readFully(sealed);
+            return ByteBuffer.wrap(seal.next().doFinal(sealed));
+        }
+    }
+
+    private static final class Link {
+        final VideoOut video;
+        final ControlIn control;
+
+        private Link(Keys keys, OutputStream out, InputStream in) throws GeneralSecurityException {
+            video = new VideoOut(out, new Seal(keys, "video", Cipher.ENCRYPT_MODE));
+            control = new ControlIn(in, new Seal(keys, "control", Cipher.DECRYPT_MODE));
+        }
+
+        /** The PC opens one socket for each, and says which with something only it can know. */
+        static Link overTcp(Keys keys, int port, boolean fromAdb) throws Exception {
+            byte[] openVideo = keys.derive("open video");
+            byte[] openControl = keys.derive("open control");
+            Socket video = null;
+            Socket control = null;
+            // adb brings it to the loopback: nobody on the network needs to see it.
+            InetAddress on = fromAdb ? InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }) : null;
+            try (ServerSocket server = new ServerSocket(port, 0, on)) {
+                System.out.println("LUME_LISTEN=" + server.getLocalPort());
+                System.out.flush();
+                long until = SystemClock.elapsedRealtime() + LISTEN_MS;
+                while (video == null || control == null) {
+                    long left = until - SystemClock.elapsedRealtime();
+                    if (left <= 0) throw new SocketTimeoutException("the PC did not connect");
+                    server.setSoTimeout((int) left);
+                    Socket sock = server.accept();
+                    try {
+                        sock.setTcpNoDelay(true);
+                        // A small buffer: what does not fit through the air lowers the bitrate
+                        // instead of waiting in line.
+                        sock.setSendBufferSize(98304);
+                        sock.setTrafficClass(0x90);
+                        sock.setSoTimeout(1000);
+                        byte[] open = new byte[32];
+                        new DataInputStream(sock.getInputStream()).readFully(open);
+                        sock.setSoTimeout(0);
+                        if (video == null && MessageDigest.isEqual(open, openVideo)) {
+                            video = sock;
+                            continue;
+                        }
+                        if (control == null && MessageDigest.isEqual(open, openControl)) {
+                            // It pings: a silence is a network that went without a word.
+                            sock.setSoTimeout((int) SILENCE_MS);
+                            control = sock;
+                            continue;
+                        }
+                    } catch (IOException ignored) {
+                        // Somebody else.
+                    }
+                    sock.close();
+                }
+            }
+            return new Link(keys, video.getOutputStream(), control.getInputStream());
+        }
+
+        /** We may be there first: only the PC can open the session, for whoever has this key. */
+        static Link overRelay(Keys keys, String url, String session) throws Exception {
+            StringBuilder key = new StringBuilder();
+            for (byte b : keys.derive("relay")) key.append(String.format("%02x", b));
+            long until = SystemClock.elapsedRealtime() + CONNECT_MS;
+            while (true) {
+                try {
+                    RelayWsClient ws = RelayWsClient.connect(url, key.toString(), session);
+                    return new Link(keys, ws.binaryOutputStream(), ws.binaryInputStream());
+                } catch (IOException e) {
+                    if (SystemClock.elapsedRealtime() > until) throw e;
+                    Thread.sleep(400);
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // The system
+    // -------------------------------------------------------------------------
+
+    private static Object service(String name, String stub) throws Exception {
+        IBinder binder = (IBinder) Class.forName("android.os.ServiceManager")
+                .getDeclaredMethod("getService", String.class).invoke(null, name);
+        return Class.forName(stub).getMethod("asInterface", IBinder.class).invoke(null, binder);
     }
 
     private static void initSystemServices() throws Exception {
-        Class<?> smClass = Class.forName("android.os.ServiceManager");
-        Method getService = smClass.getDeclaredMethod("getService", String.class);
+        sDisplayManager = service("display", "android.hardware.display.IDisplayManager$Stub");
+        sGetDisplayInfo = sDisplayManager.getClass().getMethod("getDisplayInfo", int.class);
+        sWindowManager = service("window", "android.view.IWindowManager$Stub");
+        sPowerManager = service("power", "android.os.IPowerManager$Stub");
 
-        // Display service (IDisplayManager)
-        IBinder dispBinder = (IBinder) getService.invoke(null, "display");
-        Class<?> idmStub = Class.forName("android.hardware.display.IDisplayManager$Stub");
-        sDisplayManagerService = idmStub.getMethod("asInterface", IBinder.class).invoke(null, dispBinder);
-        sGetDisplayInfo = sDisplayManagerService.getClass().getMethod("getDisplayInfo", int.class);
-
-        // Input service (InputManagerGlobal on API 34+, fallback InputManager on older APIs)
+        // InputManagerGlobal since Android 14.
+        Class<?> input;
         try {
-            Class<?> imgClass = Class.forName("android.hardware.input.InputManagerGlobal");
-            sInputManager = imgClass.getMethod("getInstance").invoke(null);
-            sInjectInputEvent = imgClass.getMethod("injectInputEvent", InputEvent.class, int.class);
+            input = Class.forName("android.hardware.input.InputManagerGlobal");
+        } catch (ClassNotFoundException e) {
+            input = Class.forName("android.hardware.input.InputManager");
+        }
+        sInputManager = input.getMethod("getInstance").invoke(null);
+        sInjectInputEvent = input.getMethod("injectInputEvent", InputEvent.class, int.class);
+    }
+
+    /** Width, height and rotation of the display. */
+    private static int[] display() {
+        try {
+            Object info = sGetDisplayInfo.invoke(sDisplayManager, 0);
+            Class<?> type = info.getClass();
+            int w = type.getField("logicalWidth").getInt(info);
+            int h = type.getField("logicalHeight").getInt(info);
+            if (w > 0 && h > 0) {
+                return new int[] { w, h, type.getField("rotation").getInt(info) };
+            }
         } catch (Throwable t) {
-            Class<?> imClass = Class.forName("android.hardware.input.InputManager");
-            sInputManager = imClass.getMethod("getInstance").invoke(null);
-            sInjectInputEvent = imClass.getMethod("injectInputEvent", InputEvent.class, int.class);
+            System.err.println("lume-mirror-server: no display info: " + t);
+        }
+        return new int[] { sDisplayW, sDisplayH, 0 };
+    }
+
+    private static boolean ask(Object service, String method, boolean otherwise) {
+        try {
+            return (Boolean) service.getClass().getMethod(method).invoke(service);
+        } catch (Throwable t) {
+            return otherwise;
         }
     }
 
-    private static int[] queryDisplaySize() {
-        try {
-            Object info = sGetDisplayInfo.invoke(sDisplayManagerService, 0);
-            if (info != null) {
-                int w = info.getClass().getField("logicalWidth").getInt(info);
-                int h = info.getClass().getField("logicalHeight").getInt(info);
-                if (w > 0 && h > 0) {
-                    return new int[] { w, h };
+    private static boolean isLocked() {
+        return ask(sWindowManager, "isKeyguardLocked", false);
+    }
+
+    /** Turns the screen on, and asks for the lock's PIN, or passes one that has none. */
+    private static void wake() {
+        if (!ask(sPowerManager, "isInteractive", true)) {
+            pressKey(KeyEvent.KEYCODE_WAKEUP);
+        }
+        if (isLocked()) {
+            callFirst(sWindowManager, "dismissKeyguard", new Object[][] { { null, null } });
+        }
+    }
+
+    /** Calls the version of `method` this Android has, of those with these arguments. */
+    private static boolean callFirst(Object service, String method, Object[][] versions) {
+        for (Object[] args : versions) {
+            for (Method m : service.getClass().getMethods()) {
+                if (!m.getName().equals(method) || m.getParameterCount() != args.length) continue;
+                try {
+                    m.invoke(service, args);
+                    return true;
+                } catch (Throwable ignored) {
+                    // Another one, then.
                 }
             }
-        } catch (Throwable t) {
-            System.err.println("lume-mirror-server: queryDisplaySize failed: " + t);
         }
-        return new int[] { 1080, 1920 };
+        return false;
     }
 
-    private static int[] computeScaledSize(int srcW, int srcH, int maxSize) {
-        int w = srcW;
-        int h = srcH;
-        if (maxSize > 0) {
-            int maxDim = Math.max(w, h);
-            if (maxDim > maxSize) {
-                double scale = (double) maxSize / (double) maxDim;
-                w = (int) Math.round(w * scale);
-                h = (int) Math.round(h * scale);
-            }
+    private static boolean freezeRotation(int rotation) {
+        return callFirst(sWindowManager, "freezeDisplayRotation", new Object[][] {
+                { 0, rotation, "lume-mirror" }, { 0, rotation } })
+                || callFirst(sWindowManager, "freezeRotation", new Object[][] {
+                        { rotation, "lume-mirror" }, { rotation } });
+    }
+
+    private static synchronized void rotate() {
+        int now = display()[2];
+        if (sRotationBefore == null) {
+            sRotationBefore = ask(sWindowManager, "isRotationFrozen", false) ? now : -1;
         }
-        // Round down to multiple of 8 (required by Qualcomm/Exynos/MTK hardware encoders).
-        w = Math.max(160, w & ~7);
-        h = Math.max(160, h & ~7);
-        return new int[] { w, h };
+        if (!freezeRotation(now % 2 == 0 ? Surface.ROTATION_90 : Surface.ROTATION_0)) {
+            System.err.println("lume-mirror-server: this Android cannot be turned");
+        }
+    }
+
+    private static synchronized void restoreRotation() {
+        if (sRotationBefore == null) return;
+        if (sRotationBefore >= 0) {
+            freezeRotation(sRotationBefore);
+        } else if (!callFirst(sWindowManager, "thawDisplayRotation", new Object[][] {
+                { 0, "lume-mirror" }, { 0 } })) {
+            callFirst(sWindowManager, "thawRotation", new Object[][] { { "lume-mirror" }, {} });
+        }
+        sRotationBefore = null;
+    }
+
+    // -------------------------------------------------------------------------
+    // Video
+    // -------------------------------------------------------------------------
+
+    private static int[] computeScaledSize(int w, int h, int maxSize) {
+        int longest = Math.max(w, h);
+        if (maxSize > 0 && longest > maxSize) {
+            double scale = (double) maxSize / longest;
+            w = (int) Math.round(w * scale);
+            h = (int) Math.round(h * scale);
+        }
+        // Hardware encoders take multiples of 8.
+        return new int[] { Math.max(160, w & ~7), Math.max(160, h & ~7) };
     }
 
     private static VirtualDisplay createMirrorDisplay(int w, int h, Surface surface) throws Exception {
@@ -338,420 +600,441 @@ public final class MirrorServer {
         return (VirtualDisplay) m.invoke(null, "lume-mirror", w, h, 0, surface);
     }
 
-    private static void runVideoLoop(
-            OutputStream out,
-            String mime,
-            int maxSize,
-            int maxFps,
-            int targetBitrate,
-            boolean isWireless,
-            boolean isRelay
-    ) throws Exception {
-        byte[] packetBuf = new byte[256 * 1024];
-        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        int curBitrate = targetBitrate;
-        int minBitrate = isRelay
-                ? Math.max(1_500_000, targetBitrate / 4)
-                : Math.max(3_000_000, targetBitrate / 4);
-        long dropThresholdMs = isRelay ? 22L : 14L;
+    /** Whether the PC is still there and wants to see something. */
+    private static boolean wanted() {
+        synchronized (sLock) {
+            return sStreaming && isConnected();
+        }
+    }
 
-        while (sRunning.get()) {
-            int[] dispDims = queryDisplaySize();
-            int curDispW = dispDims[0];
-            int curDispH = dispDims[1];
-            sDisplayW.set(curDispW);
-            sDisplayH.set(curDispH);
-            int[] encDims = computeScaledSize(curDispW, curDispH, maxSize);
-            int encW = encDims[0];
-            int encH = encDims[1];
+    /** Whether the video is to begin anew. */
+    private static boolean isAgain() {
+        synchronized (sLock) {
+            return sAgain;
+        }
+    }
 
-            MediaCodec codec = null;
-            Surface inputSurface = null;
-            VirtualDisplay vd = null;
-            try {
-                codec = MediaCodec.createEncoderByType(mime);
-                MediaFormat fmt = MediaFormat.createVideoFormat(mime, encW, encH);
-                fmt.setInteger(MediaFormat.KEY_BIT_RATE, curBitrate);
-                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
-                fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, isWireless ? 4 : 10);
-                fmt.setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
-                );
-                if (isWireless) {
-                    // CBR prevents giant VBR keyframe/scroll bursts from bloating Wi-Fi/4G TCP queues!
-                    fmt.setInteger(
-                            MediaFormat.KEY_BITRATE_MODE,
-                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                    );
+    /** With {@link #sLock}. */
+    private static boolean isConnected() {
+        return sRunning && SystemClock.elapsedRealtime() - sHeard < SILENCE_MS;
+    }
+
+    /** Waits until the PC wants to see something. False once it has gone. */
+    private static boolean awaitWanted() throws InterruptedException {
+        synchronized (sLock) {
+            while (isConnected() && !sStreaming) {
+                sLock.wait(SILENCE_MS);
+            }
+            return isConnected();
+        }
+    }
+
+    private static void runVideo(VideoOut out, int maxSize, int maxFps,
+            int targetBitrate, boolean isRelay) throws Exception {
+        Bitrate bitrate = new Bitrate(targetBitrate, isRelay);
+        while (true) {
+            // It has nothing to do with whether the PC looks: it goes on when it does again.
+            if (!awaitWanted()) return;
+            wake();
+            Boolean told = null;
+            while (wanted()) {
+                boolean locked = isLocked();
+                if (told == null || told != locked) {
+                    out.sendStatus(STATUS_LOCKED, locked ? 1 : 0);
+                    told = locked;
                 }
-                if (maxFps > 0) {
-                    fmt.setFloat("max-fps-to-encoder", (float) maxFps);
-                }
-                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-                inputSurface = codec.createInputSurface();
-                codec.start();
-                vd = createMirrorDisplay(encW, encH, inputSurface);
-
-                long lastRotCheckNs = System.nanoTime();
-                long lastAbrChangeNs = System.nanoTime();
-                int fastWritesStreak = 0;
-
-                while (sRunning.get()) {
-                    int outIdx = codec.dequeueOutputBuffer(info, 50_000L);
-                    if (outIdx >= 0) {
-                        try {
-                            if (info.size > 0) {
-                                ByteBuffer bb = codec.getOutputBuffer(outIdx);
-                                if (bb != null) {
-                                    bb.position(info.offset);
-                                    bb.limit(info.offset + info.size);
-
-                                    int totalLen = 12 + info.size;
-                                    if (packetBuf.length < totalLen) {
-                                        packetBuf = new byte[Math.max(totalLen, packetBuf.length * 2)];
-                                    }
-
-                                    long flagsPts = info.presentationTimeUs & PTS_MASK;
-                                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                                        flagsPts |= FLAG_CONFIG;
-                                    }
-                                    if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
-                                        flagsPts |= FLAG_KEYFRAME;
-                                    }
-                                    putLongBE(packetBuf, 0, flagsPts);
-                                    putIntBE(packetBuf, 8, info.size);
-                                    bb.get(packetBuf, 12, info.size);
-
-                                    long tWrite0 = System.nanoTime();
-                                    out.write(packetBuf, 0, totalLen);
-                                    long writeMs = (System.nanoTime() - tWrite0) / 1_000_000L;
-
-                                    // Live Adaptive Bitrate (ABR) for ALL wireless transports (Wi-Fi LAN & 4G):
-                                    // If TCP send buffer exerts backpressure, drop bitrate immediately so
-                                    // wireless never builds up queue/lag; gently recover when clear!
-                                    if (isWireless) {
-                                        long nowAbr = System.nanoTime();
-                                        if (writeMs >= dropThresholdMs && curBitrate > minBitrate
-                                                && (nowAbr - lastAbrChangeNs) >= 400_000_000L) {
-                                            curBitrate = Math.max(minBitrate, (int) (curBitrate * 0.72));
-                                            Bundle b = new Bundle();
-                                            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, curBitrate);
-                                            codec.setParameters(b);
-                                            lastAbrChangeNs = nowAbr;
-                                            fastWritesStreak = 0;
-                                        } else if (writeMs <= 5) {
-                                            fastWritesStreak++;
-                                            if (fastWritesStreak >= 75 && curBitrate < targetBitrate
-                                                    && (nowAbr - lastAbrChangeNs) >= 1_500_000_000L) {
-                                                curBitrate = Math.min(targetBitrate, (int) (curBitrate * 1.12));
-                                                Bundle b = new Bundle();
-                                                b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, curBitrate);
-                                                codec.setParameters(b);
-                                                lastAbrChangeNs = nowAbr;
-                                                fastWritesStreak = 0;
-                                            }
-                                        } else {
-                                            fastWritesStreak = 0;
-                                        }
-                                    }
-                                }
-                            }
-                        } finally {
-                            codec.releaseOutputBuffer(outIdx, false);
-                        }
+                if (!locked) {
+                    encode(out, maxSize, maxFps, bitrate);
+                } else {
+                    synchronized (sLock) {
+                        if (sRunning && sStreaming) sLock.wait(LOOK_MS);
                     }
-
-                    // Check for display rotation every 250 ms without blocking frame pumping.
-                    long nowNs = System.nanoTime();
-                    if (nowNs - lastRotCheckNs >= 250_000_000L) {
-                        lastRotCheckNs = nowNs;
-                        int[] nextDims = queryDisplaySize();
-                        if (nextDims[0] != curDispW || nextDims[1] != curDispH) {
-                            break; // Recreate VirtualDisplay + MediaCodec in new orientation!
-                        }
-                    }
-                }
-            } catch (IOException io) {
-                // Host closed the mirror window cleanly.
-                sRunning.set(false);
-                break;
-            } finally {
-                if (vd != null) {
-                    try { vd.release(); } catch (Throwable ignored) {}
-                }
-                if (codec != null) {
-                    try { codec.stop(); } catch (Throwable ignored) {}
-                    try { codec.release(); } catch (Throwable ignored) {}
-                }
-                if (inputSurface != null) {
-                    try { inputSurface.release(); } catch (Throwable ignored) {}
                 }
             }
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Input Control Loop (Multi-touch, Scroll, Keyboard, Display Power)
-    // -------------------------------------------------------------------------
+    /** Whether to write the denser codec. */
+    private static boolean sHevc;
 
-    private static final class PointerSlot {
-        long id;
-        float x;
-        float y;
-        float pressure;
-        boolean active;
+    /** One that is ready to be given a surface. */
+    private static MediaCodec encoder(boolean isHevc, int[] size, int maxFps, int bitrate) throws IOException {
+        String mime = isHevc ? MediaFormat.MIMETYPE_VIDEO_HEVC : MediaFormat.MIMETYPE_VIDEO_AVC;
+        MediaCodec codec = MediaCodec.createEncoderByType(mime);
+        try {
+            MediaFormat fmt = MediaFormat.createVideoFormat(mime, size[0], size[1]);
+            fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
+            fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps);
+            fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10);
+            fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            // Without it, big frames after a scroll stand in line in the air.
+            fmt.setInteger(MediaFormat.KEY_BITRATE_MODE,
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR);
+            fmt.setFloat("max-fps-to-encoder", (float) maxFps);
+            codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            return codec;
+        } catch (RuntimeException e) {
+            codec.release();
+            throw e;
+        }
     }
 
-    private static void runControlLoop(InputStream rawIn) {
-        PointerSlot[] slots = new PointerSlot[MAX_POINTERS];
-        for (int i = 0; i < MAX_POINTERS; i++) {
-            slots[i] = new PointerSlot();
+    /** Sends the screen until it is turned or locked, or nobody wants it. */
+    private static void encode(VideoOut out, int maxSize, int maxFps, Bitrate bitrate)
+            throws Exception {
+        int[] display = display();
+        sDisplayW = display[0];
+        sDisplayH = display[1];
+        int[] size = computeScaledSize(display[0], display[1], maxSize);
+        out.sendStatus(STATUS_SIZE, size[0], size[1]);
+
+        boolean isHevc;
+        synchronized (sLock) {
+            sAgain = false;
+            isHevc = sHevc;
         }
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[MAX_POINTERS];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[MAX_POINTERS];
-        for (int i = 0; i < MAX_POINTERS; i++) {
-            props[i] = new MotionEvent.PointerProperties();
-            coords[i] = new MotionEvent.PointerCoords();
+
+        MediaCodec codec = null;
+        Surface surface = null;
+        VirtualDisplay mirror = null;
+        try {
+            try {
+                codec = encoder(isHevc, size, maxFps, bitrate.now);
+            } catch (Exception e) {
+                if (!isHevc) throw e;
+                // Not every phone writes the denser one, whatever it says.
+                System.err.println("lume-mirror-server: no H.265 (" + e + "): H.264");
+                isHevc = false;
+                synchronized (sLock) {
+                    sHevc = false;
+                }
+                codec = encoder(false, size, maxFps, bitrate.now);
+            }
+            out.sendStatus(STATUS_CODEC, isHevc ? 1 : 0);
+            surface = codec.createInputSurface();
+            codec.start();
+            mirror = createMirrorDisplay(size[0], size[1], surface);
+
+            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+            long looked = SystemClock.elapsedRealtime();
+            while (wanted() && !isAgain()) {
+                int index = codec.dequeueOutputBuffer(info, 50_000L);
+                if (index >= 0) {
+                    try {
+                        ByteBuffer data = codec.getOutputBuffer(index);
+                        if (info.size > 0 && data != null) {
+                            data.position(info.offset);
+                            data.limit(info.offset + info.size);
+                            long flags = info.presentationTimeUs & PTS_MASK;
+                            if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                                flags |= FLAG_CONFIG;
+                            }
+                            if ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                                flags |= FLAG_KEYFRAME;
+                            }
+                            long before = System.nanoTime();
+                            out.send(flags, data);
+                            bitrate.wrote(codec, (System.nanoTime() - before) / 1_000_000L);
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(index, false);
+                    }
+                }
+                long now = SystemClock.elapsedRealtime();
+                if (now - looked >= LOOK_MS) {
+                    looked = now;
+                    int[] next = display();
+                    if (next[0] != display[0] || next[1] != display[1] || isLocked()) return;
+                }
+            }
+        } finally {
+            if (mirror != null) mirror.release();
+            if (codec != null) {
+                try { codec.stop(); } catch (IllegalStateException ignored) {}
+                codec.release();
+            }
+            if (surface != null) surface.release();
         }
-        long touchDownTime = 0;
+    }
 
-        try (DataInputStream in = new DataInputStream(new BufferedInputStream(rawIn, 4096))) {
-            while (sRunning.get()) {
-                int type = in.read();
-                if (type < 0) break;
+    /** Lowers the bitrate as soon as a write has to wait, and raises it slowly once none does. */
+    private static final class Bitrate {
+        private final int target;
+        private final int least;
+        private final long slowMs;
+        int now;
+        private long changed = System.nanoTime();
+        private int fast;
 
-                switch (type) {
-                    case 0: {
-                        // KEY: action(u8), keycode(u32), repeat(u32), metastate(u32)
-                        int action = in.readUnsignedByte();
-                        int keyCode = in.readInt();
-                        int repeat = in.readInt();
-                        int meta = in.readInt();
-                        long now = SystemClock.uptimeMillis();
-                        KeyEvent ev = new KeyEvent(
-                                now, now,
-                                action == 0 ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP,
-                                keyCode, repeat, meta,
-                                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0,
-                                InputDevice.SOURCE_KEYBOARD
-                        );
-                        injectEvent(ev);
+        Bitrate(int target, boolean isRelay) {
+            this.target = target;
+            this.least = Math.min(target, Math.max(isRelay ? 1_500_000 : 3_000_000, target / 4));
+            this.slowMs = isRelay ? 22 : 14;
+            this.now = target;
+        }
+
+        void wrote(MediaCodec codec, long ms) {
+            long since = System.nanoTime() - changed;
+            if (ms >= slowMs) {
+                fast = 0;
+                if (now > least && since >= 400_000_000L) set(codec, Math.max(least, (int) (now * 0.72)));
+            } else if (ms > 5) {
+                fast = 0;
+            } else if (++fast >= 75 && now < target && since >= 1_500_000_000L) {
+                set(codec, Math.min(target, (int) (now * 1.12)));
+            }
+        }
+
+        private void set(MediaCodec codec, int bitrate) {
+            now = bitrate;
+            Bundle b = new Bundle();
+            b.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate);
+            codec.setParameters(b);
+            changed = System.nanoTime();
+            fast = 0;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Input
+    // -------------------------------------------------------------------------
+
+    private static void runControlLoop(ControlIn in) {
+        try {
+            while (true) {
+                ByteBuffer msg = in.next();
+                synchronized (sLock) {
+                    sHeard = SystemClock.elapsedRealtime();
+                }
+                switch (msg.get()) {
+                    case 0:
+                        Held.key(msg.get() == 0, msg.getInt(), msg.getInt());
+                        break;
+                    case 1:
+                        type(StandardCharsets.UTF_8.decode(msg).toString());
+                        break;
+                    case 2:
+                        Held.touch(msg.get(), msg.get(), x(msg), y(msg));
+                        break;
+                    case 3:
+                        scroll(x(msg), y(msg), msg.getFloat(), msg.getFloat());
+                        break;
+                    case 11: {
+                        boolean on = msg.get() != 0;
+                        synchronized (sLock) {
+                            sStreaming = on;
+                            sLock.notifyAll();
+                        }
                         break;
                     }
-                    case 2: {
-                        // TOUCH: action(u8), pointerId(u64), x(i32), y(i32), w(u16), h(u16),
-                        //        pressure(u16), actionBtn(u32), buttons(u32)
-                        int action = in.readUnsignedByte();
-                        long pointerId = in.readLong();
-                        int rawX = in.readInt();
-                        int rawY = in.readInt();
-                        int srcW = Math.max(1, in.readUnsignedShort());
-                        int srcH = Math.max(1, in.readUnsignedShort());
-                        int rawPressure = in.readUnsignedShort();
-                        in.readInt(); // actionButton (reserved)
-                        int buttons = in.readInt();
-
-                        float dx = (float) rawX * (float) sDisplayW.get() / (float) srcW;
-                        float dy = (float) rawY * (float) sDisplayH.get() / (float) srcH;
-                        float pressure = Math.min(1.0f, rawPressure / 65535.0f);
-
-                        touchDownTime = handleTouch(
-                                slots, props, coords, touchDownTime,
-                                action, pointerId, dx, dy, pressure, buttons
-                        );
+                    case 12:
+                        rotate();
                         break;
-                    }
-                    case 3: {
-                        // SCROLL: x(i32), y(i32), w(u16), h(u16), hscroll(i16), vscroll(i16), buttons(i32)
-                        int rawX = in.readInt();
-                        int rawY = in.readInt();
-                        int srcW = Math.max(1, in.readUnsignedShort());
-                        int srcH = Math.max(1, in.readUnsignedShort());
-                        float hs = in.readShort() / 32767.0f * 16.0f;
-                        float vs = in.readShort() / 32767.0f * 16.0f;
-                        int buttons = in.readInt();
-
-                        float dx = (float) rawX * (float) sDisplayW.get() / (float) srcW;
-                        float dy = (float) rawY * (float) sDisplayH.get() / (float) srcH;
-
-                        MotionEvent.PointerProperties[] sp = new MotionEvent.PointerProperties[] { props[0] };
-                        MotionEvent.PointerCoords[] sc = new MotionEvent.PointerCoords[] { coords[0] };
-                        sp[0].clear();
-                        sp[0].id = 0;
-                        sp[0].toolType = MotionEvent.TOOL_TYPE_MOUSE;
-                        sc[0].clear();
-                        sc[0].x = dx;
-                        sc[0].y = dy;
-                        sc[0].setAxisValue(MotionEvent.AXIS_HSCROLL, hs);
-                        sc[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vs);
-                        long now = SystemClock.uptimeMillis();
-                        MotionEvent ev = MotionEvent.obtain(
-                                now, now, MotionEvent.ACTION_SCROLL,
-                                1, sp, sc, 0, buttons, 1.0f, 1.0f, 0, 0,
-                                InputDevice.SOURCE_MOUSE, 0
-                        );
-                        injectEvent(ev);
-                        ev.recycle();
+                    case 14:
+                        synchronized (sLock) {
+                            // Nothing there reads the denser one.
+                            if (msg.hasRemaining() && msg.get() != 0) sHevc = false;
+                            sAgain = true;
+                        }
                         break;
-                    }
-                    case 10: {
-                        // DISPLAY_POWER: on(u8)
-                        boolean on = in.readUnsignedByte() != 0;
-                        setDisplayPower(on);
-                        break;
-                    }
                     default:
-                        System.err.println("lume-mirror-server: unknown control msg type=" + type);
-                        return;
+                        // PING, and what a newer PC may say.
+                        break;
                 }
             }
         } catch (EOFException ignored) {
-            sRunning.set(false);
+            // The window was closed.
         } catch (Throwable t) {
-            if (sRunning.get()) {
-                System.err.println("lume-mirror-server control error: " + t);
+            System.err.println("lume-mirror-server: control: " + t);
+        }
+        Held.letGo();
+        synchronized (sLock) {
+            sRunning = false;
+            sLock.notifyAll();
+        }
+        // The other thread may wait for a write nobody reads.
+        SystemClock.sleep(1500);
+        quit(0);
+    }
+
+    /**
+     * What the PC holds down on the phone. It comes up when the PC says so, and when we end,
+     * whichever thread hears of it first: nobody else would let go of it.
+     */
+    private static final class Held {
+        private static final Touches touches = new Touches();
+        private static final Set<Integer> keys = new LinkedHashSet<>();
+        private static boolean over;
+
+        static synchronized void key(boolean down, int code, int meta) {
+            if (over) return;
+            if (down) {
+                keys.add(code);
+            } else {
+                keys.remove(code);
             }
-            sRunning.set(false);
+            injectKey(down ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP, code, meta);
+        }
+
+        static synchronized void touch(int action, int id, float x, float y) {
+            if (!over) touches.touch(action, id, x, y);
+        }
+
+        /** All of it, and nothing goes down after it. */
+        static synchronized void letGo() {
+            over = true;
+            touches.cancel();
+            for (int code : keys) injectKey(KeyEvent.ACTION_UP, code, 0);
+            keys.clear();
         }
     }
 
-    private static long handleTouch(
-            PointerSlot[] slots,
-            MotionEvent.PointerProperties[] props,
-            MotionEvent.PointerCoords[] coords,
-            long downTime,
-            int action,
-            long pointerId,
-            float x,
-            float y,
-            float pressure,
-            int buttons
-    ) {
-        int slotIdx = -1;
-        for (int i = 0; i < MAX_POINTERS; i++) {
-            if (slots[i].active && slots[i].id == pointerId) {
-                slotIdx = i;
-                break;
+    private static float x(ByteBuffer msg) {
+        return (msg.getShort() & 0xffff) / 65535f * (sDisplayW - 1);
+    }
+
+    private static float y(ByteBuffer msg) {
+        return (msg.getShort() & 0xffff) / 65535f * (sDisplayH - 1);
+    }
+
+    private static final class Touches {
+        private final boolean[] down = new boolean[MAX_POINTERS];
+        private final int[] ids = new int[MAX_POINTERS];
+        private final float[] xs = new float[MAX_POINTERS];
+        private final float[] ys = new float[MAX_POINTERS];
+        private long since;
+
+        void touch(int action, int id, float x, float y) {
+            if (action == 3) {
+                cancel();
+                return;
             }
-        }
-        if (slotIdx < 0) {
-            if (action != 0) {
-                return downTime; // Ignore stray MOVE/UP for inactive pointer
+            int slot = -1;
+            for (int i = 0; i < MAX_POINTERS && slot < 0; i++) {
+                if (down[i] && ids[i] == id) slot = i;
             }
-            for (int i = 0; i < MAX_POINTERS; i++) {
-                if (!slots[i].active) {
-                    slotIdx = i;
-                    break;
+            if (slot < 0) {
+                // A move or an end of one that never began.
+                if (action != 0) return;
+                for (int i = 0; i < MAX_POINTERS && slot < 0; i++) {
+                    if (!down[i]) slot = i;
                 }
+                if (slot < 0) return;
+                down[slot] = true;
+                ids[slot] = id;
             }
-            if (slotIdx < 0) return downTime;
-            slots[slotIdx].active = true;
-            slots[slotIdx].id = pointerId;
-        }
-        slots[slotIdx].x = x;
-        slots[slotIdx].y = y;
-        slots[slotIdx].pressure = pressure;
-
-        // Pack all active pointers into contiguous arrays for MotionEvent.obtain.
-        int count = 0;
-        int actionIndex = 0;
-        for (int i = 0; i < MAX_POINTERS; i++) {
-            if (slots[i].active) {
-                if (i == slotIdx) actionIndex = count;
-                props[count].clear();
-                props[count].id = i;
-                props[count].toolType = MotionEvent.TOOL_TYPE_FINGER;
-                coords[count].clear();
-                coords[count].x = slots[i].x;
-                coords[count].y = slots[i].y;
-                coords[count].pressure = slots[i].pressure;
-                coords[count].size = 1.0f;
-                count++;
-            }
-        }
-        if (count == 0) return downTime;
-
-        long now = SystemClock.uptimeMillis();
-        int androidAction;
-        if (action == 0) { // DOWN
-            if (count == 1) {
-                downTime = now;
-                androidAction = MotionEvent.ACTION_DOWN;
+            xs[slot] = x;
+            ys[slot] = y;
+            int count = count();
+            if (count == 1 && action == 0) since = SystemClock.uptimeMillis();
+            int what;
+            if (action == 2) {
+                what = MotionEvent.ACTION_MOVE;
+            } else if (count == 1) {
+                what = action == 0 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP;
             } else {
-                androidAction = MotionEvent.ACTION_POINTER_DOWN
-                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                int index = 0;
+                for (int i = 0; i < slot; i++) if (down[i]) index++;
+                what = (action == 0 ? MotionEvent.ACTION_POINTER_DOWN : MotionEvent.ACTION_POINTER_UP)
+                        | index << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
             }
-        } else if (action == 1) { // UP
-            if (count == 1) {
-                androidAction = MotionEvent.ACTION_UP;
-            } else {
-                androidAction = MotionEvent.ACTION_POINTER_UP
-                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
-            }
-        } else if (action == 3) { // CANCEL
-            androidAction = MotionEvent.ACTION_CANCEL;
-        } else { // MOVE
-            androidAction = MotionEvent.ACTION_MOVE;
+            send(what, count);
+            if (action == 1) down[slot] = false;
         }
 
-        MotionEvent ev = MotionEvent.obtain(
-                downTime, now, androidAction,
-                count, props, coords,
-                0, buttons, 1.0f, 1.0f, 0, 0,
-                InputDevice.SOURCE_TOUCHSCREEN, 0
-        );
-        injectEvent(ev);
-        ev.recycle();
-
-        if (action == 1) {
-            slots[slotIdx].active = false;
-        } else if (action == 3) {
-            for (int i = 0; i < MAX_POINTERS; i++) {
-                slots[i].active = false;
-            }
+        void cancel() {
+            int count = count();
+            if (count > 0) send(MotionEvent.ACTION_CANCEL, count);
+            Arrays.fill(down, false);
         }
-        return downTime;
+
+        private int count() {
+            int count = 0;
+            for (boolean d : down) if (d) count++;
+            return count;
+        }
+
+        private void send(int what, int count) {
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+            for (int i = 0, n = 0; i < MAX_POINTERS; i++) {
+                if (!down[i]) continue;
+                props[n] = new MotionEvent.PointerProperties();
+                props[n].id = i;
+                props[n].toolType = MotionEvent.TOOL_TYPE_FINGER;
+                coords[n] = new MotionEvent.PointerCoords();
+                coords[n].x = xs[i];
+                coords[n].y = ys[i];
+                coords[n].pressure = 1f;
+                coords[n].size = 1f;
+                n++;
+            }
+            MotionEvent ev = MotionEvent.obtain(since, SystemClock.uptimeMillis(), what, count,
+                    props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+            inject(ev);
+            ev.recycle();
+        }
     }
 
-    private static void injectEvent(InputEvent ev) {
+    private static void scroll(float x, float y, float horizontal, float vertical) {
+        MotionEvent.PointerProperties props = new MotionEvent.PointerProperties();
+        // None of its own is an invalid one, and the event is dropped.
+        props.id = 0;
+        props.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+        coords.x = x;
+        coords.y = y;
+        coords.setAxisValue(MotionEvent.AXIS_HSCROLL, horizontal);
+        coords.setAxisValue(MotionEvent.AXIS_VSCROLL, vertical);
+        long now = SystemClock.uptimeMillis();
+        MotionEvent ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_SCROLL, 1,
+                new MotionEvent.PointerProperties[] { props },
+                new MotionEvent.PointerCoords[] { coords },
+                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0);
+        inject(ev);
+        ev.recycle();
+    }
+
+    private static KeyCharacterMap sKeys;
+
+    /** Types it on Android's virtual keyboard, where an accented letter is a dead key and one. */
+    private static void type(String text) {
+        if (sKeys == null) sKeys = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        for (int i = 0; i < text.length(); ) {
+            int point = text.codePointAt(i);
+            i += Character.charCount(point);
+            String one = new String(Character.toChars(point));
+            KeyEvent[] events = sKeys.getEvents(one.toCharArray());
+            String parts = Normalizer.normalize(one, Normalizer.Form.NFD);
+            if (events == null && parts.length() == 2) {
+                events = sKeys.getEvents(new char[] { parts.charAt(1), parts.charAt(0) });
+            }
+            if (events == null) {
+                System.err.println("lume-mirror-server: no key for U+" + Integer.toHexString(point));
+                continue;
+            }
+            for (KeyEvent ev : events) inject(ev);
+        }
+    }
+
+    private static void pressKey(int keyCode) {
+        injectKey(KeyEvent.ACTION_DOWN, keyCode, 0);
+        injectKey(KeyEvent.ACTION_UP, keyCode, 0);
+    }
+
+    private static void injectKey(int action, int keyCode, int meta) {
+        long now = SystemClock.uptimeMillis();
+        inject(new KeyEvent(now, now, action, keyCode, 0, meta,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD));
+    }
+
+    private static void inject(InputEvent ev) {
         try {
-            // INJECT_INPUT_EVENT_MODE_ASYNC = 0 (never blocks the control thread!)
+            // INJECT_INPUT_EVENT_MODE_ASYNC: never waits for the app.
             sInjectInputEvent.invoke(sInputManager, ev, 0);
         } catch (Throwable t) {
-            System.err.println("lume-mirror-server: injectInputEvent failed: " + t);
-        }
-    }
-
-    private static void setDisplayPower(boolean on) {
-        int mode = on ? 2 : 0; // POWER_MODE_NORMAL : POWER_MODE_OFF
-        try {
-            Class<?> sc = Class.forName("android.view.SurfaceControl");
-            long[] ids = (long[]) sc.getMethod("getPhysicalDisplayIds").invoke(null);
-            if (ids != null && ids.length > 0) {
-                IBinder token = (IBinder) sc.getMethod("getPhysicalDisplayToken", long.class)
-                        .invoke(null, ids[0]);
-                if (token != null) {
-                    sc.getMethod("setDisplayPowerMode", IBinder.class, int.class)
-                            .invoke(null, token, mode);
-                    return;
-                }
-            }
-        } catch (Throwable ignored) {}
-        try {
-            Class<?> dc = Class.forName("com.android.server.display.DisplayControl");
-            long[] ids = (long[]) dc.getMethod("getPhysicalDisplayIds").invoke(null);
-            if (ids != null && ids.length > 0) {
-                IBinder token = (IBinder) dc.getMethod("getPhysicalDisplayToken", long.class)
-                        .invoke(null, ids[0]);
-                if (token != null) {
-                    Class<?> sc = Class.forName("android.view.SurfaceControl");
-                    sc.getMethod("setDisplayPowerMode", IBinder.class, int.class)
-                            .invoke(null, token, mode);
-                }
-            }
-        } catch (Throwable t) {
-            System.err.println("lume-mirror-server: setDisplayPower failed: " + t);
+            System.err.println("lume-mirror-server: input: " + t);
         }
     }
 
@@ -792,7 +1075,7 @@ public final class MirrorServer {
             this.out = sock.getOutputStream();
         }
 
-        static RelayWsClient connect(String urlStr, String token, String session) throws IOException {
+        static RelayWsClient connect(String urlStr, String peerKey, String session) throws IOException {
             URI uri = URI.create(urlStr);
             boolean tls = "wss".equalsIgnoreCase(uri.getScheme());
             String host = uri.getHost();
@@ -806,8 +1089,12 @@ public final class MirrorServer {
             if (tls) {
                 Socket raw = new Socket();
                 raw.connect(new InetSocketAddress(host, port), 8000);
-                sock = ((SSLSocketFactory) SSLSocketFactory.getDefault())
+                SSLSocket secure = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault())
                         .createSocket(raw, host, port, true);
+                SSLParameters params = secure.getSSLParameters();
+                params.setEndpointIdentificationAlgorithm("HTTPS");
+                secure.setSSLParameters(params);
+                sock = secure;
             } else {
                 sock = new Socket();
                 sock.connect(new InetSocketAddress(host, port), 8000);
@@ -820,7 +1107,19 @@ public final class MirrorServer {
             sock.setSoTimeout(15_000);
 
             RelayWsClient client = new RelayWsClient(sock);
+            try {
+                client.join(host, port, tls, path, peerKey, session);
+                return client;
+            } catch (IOException | RuntimeException e) {
+                sock.close();
+                throw e;
+            }
+        }
 
+        /** The handshake, and the wait for the PC. */
+        private void join(String host, int port, boolean tls, String path, String peerKey, String session)
+                throws IOException {
+            RelayWsClient client = this;
             byte[] keyBytes = new byte[16];
             client.rng.nextBytes(keyBytes);
             String wsKey = Base64.getEncoder().encodeToString(keyBytes);
@@ -852,8 +1151,8 @@ public final class MirrorServer {
             }
 
             // Send stream_join JSON frame and wait for stream_ready.
-            String joinJson = "{\"type\":\"stream_join\",\"token\":\"" + escapeJson(token)
-                    + "\",\"session\":\"" + escapeJson(session) + "\"}";
+            String joinJson = "{\"type\":\"stream_join\",\"session\":\"" + escapeJson(session)
+                    + "\",\"peer_key\":\"" + escapeJson(peerKey) + "\"}";
             byte[] joinBytes = joinJson.getBytes(StandardCharsets.UTF_8);
             client.sendFrame(0x1, joinBytes, 0, joinBytes.length);
 
@@ -863,8 +1162,8 @@ public final class MirrorServer {
                 if (f.opcode == 0x1) {
                     String txt = new String(f.payload, StandardCharsets.UTF_8);
                     if (txt.contains("stream_ready")) {
-                        sock.setSoTimeout(0);
-                        return client;
+                        sock.setSoTimeout((int) SILENCE_MS);
+                        return;
                     }
                     if (txt.contains("\"error\"")) {
                         throw new IOException("relay rejected stream_join: " + txt);
@@ -971,7 +1270,8 @@ public final class MirrorServer {
                             sendFrame(0xA, f.payload, 0, f.payload.length);
                             continue;
                         }
-                        if (f.opcode == 0x2 && f.payload.length > 0) {
+                        // 0: the rest of one that was cut on the way.
+                        if ((f.opcode == 0x2 || f.opcode == 0x0) && f.payload.length > 0) {
                             cur = f.payload;
                             pos = 0;
                             return true;

@@ -167,13 +167,16 @@ class SidecarClient(
         val reason: String?,
         val retry: Boolean,
         val wasConnected: Boolean,
-        val closedAtPreamble: Boolean = false
+        val closedAtPreamble: Boolean = false,
+        /** The desktop is asking there ([SidecarProtocol.ClosedWhileAsking]). */
+        val asking: Boolean = false
     )
 
     /**
      * Connects and keeps the session: when the stream drops (Wi-Fi swapped, the PC slept, a Tailscale
      * route changed) it connects again on its own, with a new handshake and new keys, for up to
-     * [RECONNECT_FOR_MS] (only [FIRST_CONNECT_FOR_MS] if it never got in). A host that refuses,
+     * [RECONNECT_FOR_MS] (only [FIRST_CONNECT_FOR_MS] if it never got in, unless the desktop is
+     * asking the person: [ASKED_FOR_MS]). A host that refuses,
      * can't prove the token, speaks another protocol or sends a record that does not open is not
      * tried again ([SidecarProtocol.isFinal]); one that closes before its preamble
      * [CLOSED_AT_PREAMBLE_TIMES] times in a row is an old lume-sidecar, and is not either.
@@ -183,6 +186,7 @@ class SidecarClient(
         var everConnected = false
         var attempt = 0
         var closedAtPreamble = 0
+        var asked = false
         try {
             while (!closed.get()) {
                 val ended = runOnce(attempt)
@@ -193,22 +197,23 @@ class SidecarClient(
                     downSince = System.nanoTime()
                     attempt = 0
                 }
-                val limitMs = if (everConnected) RECONNECT_FOR_MS else FIRST_CONNECT_FOR_MS
+                asked = asked || ended.asking
+                val limitMs = limitMs(everConnected, asked)
                 val downMs = (System.nanoTime() - downSince) / 1_000_000
                 val final = !ended.retry || closedAtPreamble >= CLOSED_AT_PREAMBLE_TIMES
                 if (final || downMs >= limitMs) {
                     _stats.value = _stats.value.copy(
                         connected = false,
                         statusText = if (final) "Desconectado" else "Host indisponível",
-                        error = ended.reason
+                        error = if (ended.asking) ASKED_TOO_LONG else ended.reason
                     )
                     break
                 }
                 attempt++
                 _stats.value = _stats.value.copy(
                     connected = false,
-                    statusText = "Reconectando...",
-                    error = ended.reason
+                    statusText = if (ended.asking) ASKING else "Reconectando...",
+                    error = if (ended.asking) null else ended.reason
                 )
                 delay(RETRY_DELAYS_MS[minOf(attempt - 1, RETRY_DELAYS_MS.size - 1)])
             }
@@ -444,7 +449,8 @@ class SidecarClient(
                 e.message,
                 retry = !closed.get() && !SidecarProtocol.isFinal(e),
                 wasConnected = connected,
-                closedAtPreamble = e is SidecarProtocol.ClosedAtPreamble
+                closedAtPreamble = e is SidecarProtocol.ClosedAtPreamble,
+                asking = !connected && e is SidecarProtocol.ClosedWhileAsking
             )
         } finally {
             sessionOver.set(true)
@@ -655,6 +661,16 @@ class SidecarClient(
         const val RECONNECT_FOR_MS = 60_000L
         /** How long the first connection keeps trying. */
         const val FIRST_CONNECT_FOR_MS = 15_000L
+        /** How long it does while the desktop asks whether this device may come in: a person's time. */
+        const val ASKED_FOR_MS = 60_000L
+        internal const val ASKING = "Permita este aparelho no computador"
+        internal const val ASKED_TOO_LONG = "O computador não permitiu a tempo. Permita este aparelho no computador e abra o Sidecar de novo."
+
+        internal fun limitMs(everConnected: Boolean, asked: Boolean) = when {
+            everConnected -> RECONNECT_FOR_MS
+            asked -> ASKED_FOR_MS
+            else -> FIRST_CONNECT_FOR_MS
+        }
         private val RETRY_DELAYS_MS = longArrayOf(250, 500, 1_000, 2_000)
         private const val PING_EVERY_MS = 1_000L
         /** No Pong for this long and the link is taken for gone. */
