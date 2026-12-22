@@ -38,7 +38,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    AIM_CAPTURE_DIM, Actor, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    Actor, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
     scene_for_lookup, scene_now,
 };
 use crate::aim::VisionAimer;
@@ -1442,32 +1442,42 @@ pub(crate) async fn voice_view(shared: &Arc<Mutex<SharedState>>, trigger: &str) 
 }
 
 pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text: String) {
-    let clean = text.trim().to_string();
+    speak(&mut *shared.lock().await, &text);
+}
+
+/// Speaks `text` if the user wants a voice. The caller holds the lock from its last look at a stop,
+/// so a stop either comes before and nothing is said, or finds the voice and cuts it.
+fn speak(st: &mut SharedState, text: &str) {
+    let clean = text.trim();
     if clean.is_empty() {
         return;
     }
-    let speak_cfg = {
-        let mut st = shared.lock().await;
-        st.status.voice_reply.then(|| {
-            let (tts_tx, tts_rx) = watch::channel(false);
-            if let Some(prev) = st.tts_cancel.replace(tts_tx) {
-                let _ = prev.send(true);
-            }
-            (
-                st.config.elevenlabs_voice_id.clone(),
-                st.config.elevenlabs_tts_model.clone(),
-                st.config.voice_language.clone(),
-                clean,
-                Arc::clone(&st.mic_gate),
-                tts_rx,
-            )
-        })
-    };
-    if let Some((voice_id, model_id, lang, spoken, flag, tts_rx)) = speak_cfg {
+    #[cfg(test)]
+    tests::heard(clean);
+    if !st.status.voice_reply {
+        return;
+    }
+    let (tts_tx, tts_rx) = watch::channel(false);
+    if let Some(prev) = st.tts_cancel.replace(tts_tx) {
+        let _ = prev.send(true);
+    }
+    // A test never calls the voice service.
+    if session::reach("voice").is_ok() {
         tokio::spawn(speak_reply_elevenlabs(
-            voice_id, model_id, lang, spoken, flag, tts_rx,
+            st.config.elevenlabs_voice_id.clone(),
+            st.config.elevenlabs_tts_model.clone(),
+            st.config.voice_language.clone(),
+            clean.to_string(),
+            Arc::clone(&st.mic_gate),
+            tts_rx,
         ));
     }
+}
+
+/// Whether the turn still runs: nothing stopped it and no other took its place. What is shown, spoken
+/// or ended because of the answer happens under the same lock.
+fn still_on(st: &SharedState, turn: u64, epoch: u64, cancel: &watch::Receiver<bool>) -> bool {
+    st.turns == turn && st.turn_open && st.halt.load(Ordering::Acquire) == epoch && !*cancel.borrow()
 }
 
 /// Ends the turn, unless it ended already or another prompt took its place: then the controls and the HUD are of that
@@ -1698,7 +1708,7 @@ async fn start_prompt_turn(
                         shared,
                         turn,
                         false,
-                        "No focused window.".into(),
+                        "refused: no focused window".into(),
                         false,
                     )
                     .await;
@@ -1805,7 +1815,7 @@ async fn start_prompt_turn(
 
         // Deep: the model works through Dive's MCP tools.
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
-        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx));
+        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -1814,17 +1824,24 @@ async fn start_prompt_turn(
                 break;
             }
             match ev {
-                TurnEvent::Delta(text) => {
-                    let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
-                }
+                // Said before the next tool was used, and maybe turned down: only the last message is the answer.
+                TurnEvent::Delta(_) => {}
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
                 TurnEvent::Finished { ok, summary } => {
-                    let ended = end_turn(&mut st, turn, ok, &summary);
-                    drop(st);
-                    if ended && ok {
-                        spawn_tts_if_enabled(&shared_clone, summary).await;
+                    let on = still_on(&st, turn, epoch, &cancel_rx);
+                    let ok = ok && on;
+                    let summary = if ok {
+                        summary
+                    } else if on {
+                        log::warn!("lume-dived: the Deep turn failed: {summary}");
+                        model_failure(&summary)
+                    } else {
+                        not_done(STOPPED, None)
+                    };
+                    if end_turn(&mut st, turn, ok, &summary) && ok {
+                        speak(&mut st, &summary);
                     }
                     break;
                 }
@@ -1845,6 +1862,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("stopped before this step", INTERRUPTED),
     ("refused: this session cannot carry out what Dive does", "esta sessão é antiga demais para o Dive: saia e entre de novo no LumeOS"),
     ("refused: no focused window", "não há janela em uso para receber isso"),
+    ("refused: no window has the focus", "não há janela em uso para receber isso"),
+    ("refused: a key or a button never goes down without coming up", NOT_UNDERSTOOD),
     ("refused: no text field has the keyboard, so this key ", "nenhum campo de texto estava em uso"),
     ("no text field has the keyboard, so ", "nenhum campo de texto estava em uso"),
     ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
@@ -1898,8 +1917,12 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("key needs ", NOT_UNDERSTOOD),
     ("key_combo needs ", NOT_UNDERSTOOD),
     ("unknown step type ", NOT_UNDERSTOOD),
-    (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada foi feito"),
+    (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
 ];
+const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
+const TOO_LONG: &str = "Não terminei: o pedido precisava de mais passos do que o Dive dá de uma vez. O que vinha antes disso já foi feito.";
+const NOTHING_SAID: &str = "Fiz os passos, mas o modelo não disse o resultado. Confira na tela.";
+const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
@@ -1925,17 +1948,17 @@ fn in_plain_words(error: &str) -> &'static str {
     if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
         let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
         known.map_or("essa ação fica só com você", |(_, words)| words)
+    } else if error.starts_with('"') && error.ends_with("\" did not receive keyboard focus") {
+        "o campo não ficou pronto para digitar"
+    } else if error.starts_with('"') && error.ends_with("\" is not visible on this window") {
+        "o alvo não está mais na tela, ou não foi encontrado"
     } else if quoted("\" is covered by \"") {
         "outra coisa na tela cobre o alvo"
     } else if quoted("\" lost the keyboard while the text was typed") {
         "o campo perdeu o teclado no meio da digitação, e parte do texto pode ter ido para outro lugar"
     } else if quoted("\" does not show the requested text (") {
         "o texto não ficou como pedido no campo"
-    } else if quoted("\" did not receive keyboard focus") {
-        "o campo não ficou pronto para digitar"
-    } else if quoted("\" is not visible on this window")
-        || ["element ", "the target window was closed", "window geometry changed"].iter().any(|b| error.starts_with(b))
-    {
+    } else if ["element ", "the target window was closed", "window geometry changed"].iter().any(|b| error.starts_with(b)) {
         "o alvo não está mais na tela, ou não foi encontrado"
     } else if error == TERMINALS_OFF {
         "o Dive não abre nem usa terminais"
@@ -1994,6 +2017,7 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     }
 }
 
+const DONE_BEFORE: &str = " O que vinha antes disso já foi feito.";
 const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
 
 /// A name from the screen, short and on one line.
@@ -2007,17 +2031,46 @@ fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
 }
 
-/// A step in the user's words. Typed text is not repeated: it may be a secret.
-fn step_words(step: &Step, scene: &Scene) -> String {
-    let name = |at: &Target| element_of(at, scene).map(|e| e.name.as_str()).or(at.text.as_deref()).map(quoted);
+/// A step in the user's words. Typed text is not repeated: it may be a secret. Neither is a name of
+/// the page or of the model, unless the user said it: the answer is of the Dive.
+fn step_words(step: &Step, scene: &Scene, prompt: &str) -> String {
     match step {
-        Step::Click { at, .. } => name(at).map_or("clicar num ponto da tela".into(), |n| format!("clicar em {n}")),
+        Step::Click { at, .. } => {
+            let element = element_of(at, scene).map(|e| e.name.as_str());
+            match element.filter(|name| was_said(name, prompt)) {
+                Some(name) => format!("clicar em {}", quoted(name)),
+                None if element.is_some() => "clicar num item da tela".into(),
+                None => "clicar num ponto da tela".into(),
+            }
+        }
         Step::Type { submit: true, .. } => "digitar o texto e apertar Enter".into(),
         Step::Type { .. } => "digitar o texto".into(),
         Step::Scroll { .. } => "rolar a página".into(),
-        Step::Keys { keys } => format!("apertar {}", quoted(&keys.join("+"))),
+        Step::Keys { keys } => key_words(keys).map_or("apertar uma tecla".into(), |k| format!("apertar {k}")),
         _ => "seguir com o passo".into(),
     }
+}
+
+/// Whether the user's own words have `name` in them, as whole words.
+fn was_said(name: &str, prompt: &str) -> bool {
+    let words = |text: &str| {
+        let words: Vec<String> = text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
+        format!(" {} ", words.join(" "))
+    };
+    let name = words(name);
+    name.trim().chars().count() > 1 && words(prompt).contains(&name)
+}
+
+/// The keys, when all of them are known: the model may write anything there.
+fn key_words(keys: &[String]) -> Option<String> {
+    const KNOWN: [&str; 29] = [
+        "ctrl", "control", "shift", "alt", "super", "meta", "enter", "return", "tab", "esc", "escape", "space", "backspace",
+        "delete", "home", "end", "pageup", "pagedown", "up", "down", "left", "right", "insert", "f1", "f2", "f3", "f5", "f11", "f12",
+    ];
+    let known = |k: &String| KNOWN.contains(&k.to_lowercase().as_str());
+    // one letter tells nothing next to Ctrl; alone it may be part of a password
+    let letter = |k: &String| k.chars().count() == 1 && keys.first().is_some_and(known);
+    (!keys.is_empty() && keys.iter().all(|k| known(k) || letter(k))).then(|| quoted(&keys.join("+")))
 }
 
 /// How many of `steps` are behind `done` lines: scrolls that follow each other in one direction run
@@ -2042,35 +2095,42 @@ fn steps_behind(done: usize, steps: &[Step]) -> usize {
     at.min(steps.len())
 }
 
-/// A window action in the user's words.
-fn window_words(action: &lume_wm::WmAction, wm: &WmState) -> String {
+/// A window action in the user's words. The title is left out: it comes from the page, and the window
+/// may be a private one.
+fn window_words(action: &lume_wm::WmAction) -> &'static str {
     use lume_wm::WmAction as A;
-    let (what, id) = match action {
-        A::FocusWindow { id } => ("trazer para a frente a janela", id),
-        A::CloseWindow { id } => ("fechar a janela", id),
-        A::MinimizeWindow { id } => ("minimizar a janela", id),
-        A::RestoreWindow { id } => ("restaurar a janela", id),
-        A::ToggleFloat { id } => ("soltar ou encaixar a janela", id),
-        A::ToggleFullscreen { id } => ("mudar a tela cheia da janela", id),
-        A::MoveWindowToWorkspace { id, .. } => ("levar para outra área de trabalho a janela", id),
-        A::FocusWorkspace { .. } => return "ir para outra área de trabalho".into(),
-        _ => return "mexer no sistema".into(),
-    };
-    let title = wm.windows.iter().find(|w| w.id == *id).map(|w| quoted(&w.title));
-    format!("{what} {}", title.unwrap_or_default()).trim_end().to_string()
+    match action {
+        A::FocusWindow { .. } => "trazer a janela para a frente",
+        A::CloseWindow { .. } => "fechar a janela",
+        A::MinimizeWindow { .. } => "minimizar a janela",
+        A::RestoreWindow { .. } => "restaurar a janela",
+        A::ToggleFloat { .. } => "soltar ou encaixar a janela",
+        A::ToggleFullscreen { .. } => "mudar a tela cheia da janela",
+        A::MoveWindowToWorkspace { .. } => "levar a janela para outra área de trabalho",
+        A::FocusWorkspace { .. } => "ir para outra área de trabalho",
+        _ => "mexer no sistema",
+    }
 }
 
 /// Runs the actions of a plan and stops at the first that fails, which it tells in the user's words.
-async fn carry_out(shared: &Arc<Mutex<SharedState>>, plan: &FastVisionPlan, scene: &Scene) -> Result<(), String> {
-    let mut before = false;
-    let told = |error: &str, what: &str, before: bool| {
-        let rest = if before { " O que vinha antes disso já foi feito." } else { "" };
-        not_done(error, Some(what)) + rest
-    };
+/// `before` when an earlier plan of the same request did something.
+async fn carry_out(
+    shared: &Arc<Mutex<SharedState>>,
+    plan: &FastVisionPlan,
+    scene: &Scene,
+    prompt: &str,
+    mut before: bool,
+) -> Result<(), String> {
+    let told = |error: &str, what: &str, before: bool| not_done(error, Some(what)) + if before { DONE_BEFORE } else { "" };
     if let Some(open) = &plan.open {
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
         if let Some(err) = opened.error {
-            let what = open.app.as_deref().or(open.url.as_deref()).map_or("abrir o app".into(), |w| format!("abrir {}", quoted(w)));
+            // An address may carry a password or a path: it is never repeated.
+            let what = match open.app.as_deref().filter(|app| was_said(app, prompt)) {
+                Some(app) => format!("abrir {}", quoted(app)),
+                None if open.app.is_none() && open.url.is_some() => "abrir esse endereço".into(),
+                None => "abrir o app".into(),
+            };
             return Err(told(&err, &what, before));
         }
         before = true;
@@ -2080,9 +2140,9 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, plan: &FastVisionPlan, scen
         let Ok(action) = serde_json::from_value::<lume_wm::WmAction>(raw.clone()) else {
             return Err(told(BROKEN_PLAN, "mexer na janela", before));
         };
-        let what = window_words(&action, &shared.lock().await.wm_state);
+        let what = window_words(&action);
         if let Some(err) = execute_window_action(shared, action).await.error {
-            return Err(told(&err, &what, before));
+            return Err(told(&err, what, before));
         }
         before = true;
     }
@@ -2091,26 +2151,20 @@ async fn carry_out(shared: &Arc<Mutex<SharedState>>, plan: &FastVisionPlan, scen
         let report = run_steps(shared, &plan.ops, None, Some("capture"), Actor::Voice).await;
         if let Some(err) = report.error {
             let steps: Option<Vec<Step>> = plan.ops.iter().map(|raw| parse_step(raw).ok()).collect();
-            let what = steps.as_ref().and_then(|s| s.get(steps_behind(report.done.len(), s))).map(|s| step_words(s, scene));
+            let what = steps.as_ref().and_then(|s| s.get(steps_behind(report.done.len(), s))).map(|s| step_words(s, scene, prompt));
             return Err(told(&err, what.as_deref().unwrap_or("seguir com o passo"), before || !report.done.is_empty()));
         }
     }
     Ok(())
 }
 
-async fn say_aloud(shared: &Arc<Mutex<SharedState>>, words: String) {
-    #[cfg(test)]
-    return tests::heard(shared, words).await;
-    #[cfg(not(test))]
-    spawn_tts_if_enabled(shared, words).await;
-}
-
 /// The model's own process failed. What it wrote goes to the log.
 fn model_failure(error: &str) -> String {
+    if error == crate::engine::NO_ANSWER {
+        return error.into();
+    }
     let lower = error.to_lowercase();
-    let why = if error == crate::engine::NO_ANSWER {
-        in_plain_words(error)
-    } else if lower.contains("limit") {
+    let why = if lower.contains("limit") {
         "o limite de uso do Claude acabou por enquanto"
     } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
         "o Claude pede para entrar na conta de novo"
@@ -2118,6 +2172,17 @@ fn model_failure(error: &str) -> String {
         "o Claude não conseguiu responder"
     };
     format!("Não consegui: {why}.")
+}
+
+/// Looks at the screen in one request.
+const MAX_LOOKS: usize = 5;
+
+/// The picture for the next look. Tests get a blank one: they never photograph the screen.
+async fn picture_now(wm: &WmState, config: &DiveConfig) -> Result<CapturedFrame, String> {
+    #[cfg(test)]
+    return still_shareable(wm, config, &tests::blank()).map(|()| tests::blank());
+    #[cfg(not(test))]
+    capture_screen(wm, config, None, Some(crate::actions::AIM_CAPTURE_DIM)).await
 }
 
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
@@ -2137,13 +2202,14 @@ async fn run_claude_skydive_loop(
     cancel_rx: watch::Receiver<bool>,
 ) {
     let mut final_say = String::new();
-    let mut spoke_early = false;
     let mut overall_ok = true;
     let mut stopped = false;
+    // An earlier plan of this request did something.
+    let mut acted = false;
     let epoch = task_gen(&shared).await;
 
-    for step_idx in 0..5usize {
-        if *cancel_rx.borrow() {
+    for step_idx in 0..MAX_LOOKS {
+        if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
             break;
         }
@@ -2166,7 +2232,7 @@ async fn run_claude_skydive_loop(
             };
             let fr = match cached {
                 Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
-                None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
+                None => picture_now(&wm_now, &config).await,
             };
             (wm_now, fr)
         };
@@ -2175,6 +2241,11 @@ async fn run_claude_skydive_loop(
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, &config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
+        // A stop makes the picture and the model fail too: it is told as a stop.
+        if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+            stopped = true;
+            break;
+        }
         let frame = match frame_res {
             Ok(f) => {
                 let mut st = shared.lock().await;
@@ -2191,12 +2262,12 @@ async fn run_claude_skydive_loop(
             }
             Err(err) => {
                 overall_ok = false;
-                final_say = not_done(&err, None);
+                final_say = not_done(&err, None) + if acted { DONE_BEFORE } else { "" };
                 break;
             }
         };
 
-        let plan = match worker_pool
+        let answer = worker_pool
             .run_claude_inline_vision_step(
                 &config,
                 mode,
@@ -2207,33 +2278,39 @@ async fn run_claude_skydive_loop(
                 step_idx,
                 cancel_rx.clone(),
             )
-            .await
-        {
+            .await;
+        // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done.
+        if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+            stopped = true;
+            break;
+        }
+        let plan = match answer {
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
                 overall_ok = false;
-                final_say = model_failure(&err);
+                final_say = model_failure(&err) + if acted { DONE_BEFORE } else { "" };
                 break;
             }
         };
-
-        // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done. In Guide
-        // there is nothing to do, and the answer stands.
-        if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
-            stopped = true;
-            break;
-        }
         if plan.broken {
             overall_ok = false;
-            final_say = not_done(BROKEN_PLAN, None);
+            final_say = not_done(BROKEN_PLAN, None) + if acted { DONE_BEFORE } else { "" };
+            break;
+        }
+        if mode != DiveMode::Act && plan.acts() {
+            // What it says goes with an action that does not happen.
+            overall_ok = false;
+            final_say = ONLY_LOOKED.into();
             break;
         }
 
-        let mutated_ui = mode == DiveMode::Act && plan.acts();
-        if mutated_ui {
-            let outcome = carry_out(&shared, &plan, &scene).await;
-            if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
+        let mutated_ui = plan.acts();
+        let outcome = if mutated_ui { carry_out(&shared, &plan, &scene, &prompt, acted).await } else { Ok(()) };
+        {
+            // Looked at and shown under one lock: a stop comes before all of this or after it.
+            let mut st = shared.lock().await;
+            if !still_on(&st, turn, epoch, &cancel_rx) {
                 stopped = true;
                 break;
             }
@@ -2242,25 +2319,17 @@ async fn run_claude_skydive_loop(
                 final_say = why;
                 break;
             }
-        } else if !plan.guide.is_empty() {
+            acted |= mutated_ui;
             // Next to an action the labels are left out: they are the model's words too.
-            let mut st = shared.lock().await;
-            st.push_overlays(plan.guide.clone());
-        }
-
-        if let Some(ref say) = plan.say
-            && !say.trim().is_empty()
-        {
-            final_say = say.trim().to_string();
-            {
-                let st = shared.lock().await;
-                let _ = st
-                    .events_tx
-                    .send(DaemonEvent::AssistantDelta { text: final_say.clone() });
+            if !mutated_ui && !plan.guide.is_empty() {
+                st.push_overlays(plan.guide.clone());
             }
-            if !spoke_early && !plan.continue_loop {
-                spoke_early = true;
-                say_aloud(&shared, final_say.clone()).await;
+            let say = plan.say.as_deref().unwrap_or_default().trim();
+            if !say.is_empty() {
+                // The HUD puts the pieces side by side.
+                let text = if final_say.is_empty() { say.to_string() } else { format!(" {say}") };
+                let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
+                final_say = say.to_string();
             }
         }
 
@@ -2271,29 +2340,25 @@ async fn run_claude_skydive_loop(
         if !plan.continue_loop || mode != DiveMode::Act {
             break;
         }
+        if step_idx + 1 == MAX_LOOKS {
+            overall_ok = false;
+            final_say = if acted { TOO_LONG.into() } else { not_done("ran out of looks", None) };
+            break;
+        }
         // Brief pause for UI to repaint before capturing next visual frame.
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
-    if stopped {
+    let mut st = shared.lock().await;
+    if stopped || !still_on(&st, turn, epoch, &cancel_rx) {
         overall_ok = false;
-        final_say = "Cancelled by user.".into();
+        final_say = not_done(STOPPED, None);
+    } else if final_say.is_empty() {
+        final_say = if acted { NOTHING_SAID } else { ON_SCREEN }.into();
     }
-    if final_say.is_empty() {
-        final_say = if overall_ok {
-            "Done.".into()
-        } else {
-            "Turn failed.".into()
-        };
-    }
-
-    if !end_turn(&mut *shared.lock().await, turn, overall_ok, &final_say) {
-        return;
-    }
-
-    // A refusal is spoken too: silence would sound like it was done.
-    if !stopped && !spoke_early || !overall_ok && !stopped {
-        say_aloud(&shared, final_say).await;
+    // A refusal is only shown. What was done is spoken once it is over, and never after a stop.
+    if end_turn(&mut st, turn, overall_ok, &final_say) && overall_ok {
+        speak(&mut st, &final_say);
     }
 }
 
@@ -4657,8 +4722,12 @@ mod tests {
     }
 
     /// Stands for the voice: no test speaks.
-    pub(super) async fn heard(_: &Arc<Mutex<SharedState>>, words: String) {
-        HEARD.with(|h| h.borrow_mut().push(words));
+    pub(super) fn heard(words: &str) {
+        HEARD.with(|h| h.borrow_mut().push(words.to_string()));
+    }
+
+    pub(super) fn blank() -> CapturedFrame {
+        CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }
     }
 
     const CLAIM: &str = "Pronto, enviei!";
@@ -4674,10 +4743,21 @@ mod tests {
 
     /// A request answered by `plan`, from the prompt to its end.
     async fn told(name: &str, plan: &str, mode: Option<DiveMode>, prepare: impl FnOnce(&mut SharedState)) -> Told {
+        told_for(name, "o que tem nessa tela?", &answering(&[plan]), mode, prepare).await
+    }
+
+    /// The body of a model that gives these answers in order, and the last one from then on.
+    fn answering(plans: &[&str]) -> String {
+        let line = |plan: &&str| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan }));
+        let (last, first) = plans.split_last().unwrap();
+        let first: String = first.iter().enumerate().map(|(i, plan)| format!("{}) {};;\n", i + 1, line(plan))).collect();
+        format!("n=0\nwhile read -r _; do\nn=$((n+1))\ncase $n in\n{first}*) {};;\nesac\ndone", line(last))
+    }
+
+    async fn told_for(name: &str, prompt: &str, model: &str, mode: Option<DiveMode>, prepare: impl FnOnce(&mut SharedState)) -> Told {
         let (sock, seen) = fake_comp(&format!("told-{name}"), "ok");
         let shared = acting(&sock);
-        let answer = format!("cat <<'END'\n{}\nEND", json!({ "type": "result", "result": plan }));
-        let claude = FakeCli::saying(&format!("told-{name}"), &answer);
+        let claude = FakeCli::saying(&format!("told-{name}"), model);
         HEARD.with(|h| h.borrow_mut().clear());
         let (mut events, screen) = {
             let mut st = shared.lock().await;
@@ -4686,9 +4766,8 @@ mod tests {
             prepare(&mut st);
             (st.events_tx.subscribe(), st.screen_cache.clone())
         };
-        let picture = CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
-        screen.store(picture).await;
-        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), mode, None).await.ok);
+        screen.store(blank()).await;
+        assert!(start_prompt_turn(&shared, prompt.into(), mode, None).await.ok);
         let mut shown = Vec::new();
         let (ok, summary) = loop {
             let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
@@ -4725,13 +4804,16 @@ mod tests {
             (json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] }), "clicar num ponto da tela"),
             (json!({ "ops": [{ "type": "key", "key": "Tab" }] }), "apertar \"Tab\""),
             (json!({ "ops": [{ "type": "type_text", "text": "segredo" }] }), "digitar o texto"),
-            (json!({ "window": { "type": "focus_window", "id": "1" } }), "trazer para a frente a janela \"minha sessão\""),
-            (json!({ "open": { "app": "terminal" } }), "abrir \"terminal\""),
+            (json!({ "window": { "type": "focus_window", "id": "1" } }), "trazer a janela para a frente"),
+            (json!({ "open": { "app": "terminal" } }), "abrir o app"),
         ];
         for (i, (action, what)) in refused.into_iter().enumerate() {
             let turn = told(&format!("no{i}"), &plan(action), None, terminal).await;
             let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.summary);
-            assert!(!all.contains("enviei") && !all.contains("Enviado") && !all.contains("segredo"), "{what}: {all}");
+            for word in ["enviei", "Enviado", "segredo"] {
+                assert!(!all.contains(word), "{what}: {all}");
+            }
+            assert!(!turn.summary.contains("sessão"), "{what}: the title of a window is not repeated");
             assert_eq!((turn.ok, turn.inputs), (false, 0), "{what}");
             // typing may be turned down before the window is looked at: no test has an accessibility tree
             if what == "digitar o texto" {
@@ -4739,21 +4821,21 @@ mod tests {
             } else {
                 assert_eq!(turn.summary, format!("O Dive não fez isto: {what}. Motivo: o Dive não abre nem usa terminais. {by_hand}"));
             }
-            assert_eq!(turn.spoken, [turn.summary.clone()], "{what}: the refusal is heard, once");
+            assert!(turn.spoken.is_empty(), "{what}: a refusal is only shown");
         }
         // turned down by the compositor, not understood, or broken on the way
         for (i, (plan, words)) in [
-            (plan(json!({ "ops": [{ "type": "key", "key": "bad" }] })), "apertar \"bad\""),
+            (plan(json!({ "ops": [{ "type": "key", "key": "bad" }] })), "apertar uma tecla"),
             (plan(json!({ "ops": [{ "type": "scroll" }] })), NOT_UNDERSTOOD),
             (plan(json!({ "window": { "type": "close_windw", "id": "1" } })), "Não consegui mexer na janela: "),
             (plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), "O que vinha antes disso já foi feito."),
-            (format!(r#"{{"say":"{CLAIM}","ops":[{{"type":"click","x":5}}"#), "nada foi feito"),
+            (format!(r#"{{"say":"{CLAIM}","ops":[{{"type":"click","x":5}}"#), "nada dela foi feito"),
         ].into_iter().enumerate() {
             let turn = told(&format!("bad{i}"), &plan, None, |_| ()).await;
             let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.summary);
             assert!(!all.contains("enviei") && !all.contains("Enviado"), "{plan}: {all}");
             assert!(!turn.ok && turn.summary.contains(words), "{plan}: {}", turn.summary);
-            assert_eq!(turn.spoken, [turn.summary.clone()], "{plan}");
+            assert!(turn.spoken.is_empty(), "{plan}");
         }
     }
 
@@ -4781,42 +4863,205 @@ mod tests {
         // in Guide an action is not carried out
         let plan = json!({ "say": "Clique em Enviar.", "ops": [{ "type": "click", "x": 5, "y": 5 }] }).to_string();
         let turn = told("guide-acts", &plan, Some(DiveMode::Guide), |_| ()).await;
-        assert_eq!((turn.ok, turn.inputs), (true, 0));
+        assert_eq!((turn.ok, turn.inputs, turn.summary.as_str()), (false, 0, ONLY_LOOKED));
+        assert!(!format!("{:?}", turn.shown).contains("Clique em Enviar."), "what it says goes with what was not done");
+    }
+
+    /// Every way a turn is stopped, and what the user reads then.
+    const STOPS: [(fn(&mut SharedState), &str); 4] = [
+        (|st| st.cancel_turn_and_drop_lease(DivePhase::Aborted, None), "O pedido foi interrompido."),
+        // only what moves is stopped
+        (|st| st.halt_motion(), "O pedido foi interrompido."),
+        (|st| on_lease_aborted(st, 0, DiveAbortReason::DoubleEscape), ESCAPED),
+        (|st| st.allow(DiveMode::Act, false), TURNED_OFF),
+    ];
+
+    /// All the HUD got until the end of the turn, and the answer.
+    async fn until_the_end(events: &mut broadcast::Receiver<DaemonEvent>) -> (String, bool, String) {
+        let mut all = String::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
+            all.push_str(&format!("{event:?}"));
+            if let DaemonEvent::TurnFinished { ok, summary } = event {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                return (all, ok, summary);
+            }
+        }
     }
 
     #[tokio::test]
-    async fn a_stop_while_the_model_answers_shows_and_says_nothing_of_it() {
-        for (i, plan) in [json!({ "say": CLAIM, "guide": [mark()] }), json!({ "say": CLAIM, "ops": [{ "type": "click", "x": 5, "y": 5 }] })].iter().enumerate() {
-            let (sock, seen) = fake_comp(&format!("told-stop{i}"), "ok");
+    async fn a_stop_while_the_model_answers_is_told_as_a_stop() {
+        // R-FREIO B1: the model that was cut off failed too, and that was what the user read and heard
+        let plans = [json!({ "say": CLAIM, "guide": [mark()] }), json!({ "say": CLAIM, "ops": [{ "type": "click", "x": 5, "y": 5 }] })];
+        for (i, plan) in plans.iter().enumerate() {
+            for (j, (stop, words)) in STOPS.into_iter().enumerate() {
+                for (tier, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "compara os dois projetos")] {
+                    let name = format!("told-stop-{tier}{i}{j}");
+                    let (sock, seen) = fake_comp(&name, "ok");
+                    let shared = acting(&sock);
+                    let answer = format!("sleep 1\ncat <<'END'\n{}\nEND", json!({ "type": "result", "result": plan.to_string() }));
+                    let claude = FakeCli::saying(&name, &answer);
+                    HEARD.with(|h| h.borrow_mut().clear());
+                    let (mut events, screen) = {
+                        let mut st = shared.lock().await;
+                        st.config.claude_bin = Some(claude.bin.clone());
+                        st.events_tx = broadcast::channel(4096).0;
+                        (st.events_tx.subscribe(), st.screen_cache.clone())
+                    };
+                    screen.store(blank()).await;
+                    assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    stop(&mut *shared.lock().await);
+                    let (all, ok, summary) = until_the_end(&mut events).await;
+                    assert_eq!((ok, summary.as_str()), (false, words), "{name}");
+                    assert!(!all.contains("enviei") && !all.contains("Enviado"), "{name}: {all}");
+                    assert!(HEARD.with(|h| h.borrow().is_empty()), "{name}");
+                    assert_eq!(inputs(&seen), 0, "{name}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_picture_or_the_last_wait_is_told_as_a_stop() {
+        // the compositor takes a while to show the windows, and the picture is refused after it
+        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-slow", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("lume-comp.sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(_)) = lines.next_line().await {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        let _ = write.write_all(b"{\"ok\":true}\n").await;
+                    }
+                });
+            }
+        });
+        for (i, (stop, words)) in STOPS.into_iter().enumerate() {
             let shared = acting(&sock);
-            let answer = format!("sleep 1\ncat <<'END'\n{}\nEND", json!({ "type": "result", "result": plan.to_string() }));
-            let claude = FakeCli::saying(&format!("told-stop{i}"), &answer);
             HEARD.with(|h| h.borrow_mut().clear());
-            let (mut events, screen) = {
+            let (cancel_tx, cancel) = watch::channel(false);
+            let (mut events, config, epoch) = {
+                let mut st = shared.lock().await;
+                st.config.share_pictures = false;
+                (st.turns, st.turn_open, st.active_cancel) = (1, true, Some(cancel_tx));
+                st.turn_gen = st.halt.load(Ordering::Acquire);
+                (st.events_tx.subscribe(), st.config.clone(), st.turn_gen)
+            };
+            let turn = run_claude_skydive_loop(
+                Arc::clone(&shared), WarmWorkerPool::new(), ScreenCache::new(), config, DiveMode::Act, "oi".into(), 1, cancel,
+            );
+            spawn_turn(&shared, 1, epoch, turn);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop(&mut *shared.lock().await);
+            let (_, ok, summary) = until_the_end(&mut events).await;
+            assert_eq!((ok, summary.as_str()), (false, words), "picture {i}");
+            assert!(HEARD.with(|h| h.borrow().is_empty()), "picture {i}");
+        }
+
+        // all the looks were used, and the stop comes with the last of them
+        let more = json!({ "say": CLAIM, "continue_loop": true }).to_string();
+        for (i, (stop, words)) in STOPS.into_iter().enumerate() {
+            let (sock, _) = fake_comp(&format!("last{i}"), "ok");
+            let shared = acting(&sock);
+            let claude = FakeCli::saying(&format!("last{i}"), &answering(&[&more]));
+            HEARD.with(|h| h.borrow_mut().clear());
+            let mut events = {
                 let mut st = shared.lock().await;
                 st.config.claude_bin = Some(claude.bin.clone());
                 st.events_tx = broadcast::channel(4096).0;
-                (st.events_tx.subscribe(), st.screen_cache.clone())
+                st.events_tx.subscribe()
             };
-            screen.store(CapturedFrame { width: 8, height: 8, logical_width: 8, logical_height: 8, ..Default::default() }).await;
             assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            // nobody cancels the turn: only what moves is stopped, as when the Dive is turned off
-            shared.lock().await.halt_motion();
-            let mut all = String::new();
-            loop {
-                let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("the turn ends").unwrap();
-                all.push_str(&format!("{event:?}"));
-                if let DaemonEvent::TurnFinished { ok, .. } = event {
-                    assert!(!ok);
-                    break;
-                }
+            let mut said = 0;
+            while said < 4 {
+                let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap();
+                said += usize::from(matches!(event, DaemonEvent::AssistantDelta { .. }));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            assert!(!all.contains("enviei") && !all.contains("Enviado"), "{all}");
-            assert!(HEARD.with(|h| h.borrow().is_empty()));
-            assert_eq!(inputs(&seen), 0);
+            stop(&mut *shared.lock().await);
+            let (_, ok, summary) = until_the_end(&mut events).await;
+            assert_eq!((ok, summary.as_str()), (false, words), "last {i}");
+            assert!(HEARD.with(|h| h.borrow().is_empty()), "last {i}");
         }
+    }
+
+    #[tokio::test]
+    async fn what_an_earlier_plan_did_is_told_and_no_look_too_many_is_called_done() {
+        let scroll = json!({ "say": "Rolei.", "ops": [{ "type": "scroll", "dy": 100 }], "continue_loop": true }).to_string();
+        let bad = json!({ "say": CLAIM, "ops": [{ "type": "key", "key": "bad" }] }).to_string();
+        for (i, second) in [bad.as_str(), r#"{"say":"Pronto, enviei!","actions":[{"type":"click"}]}"#].into_iter().enumerate() {
+            let turn = told_for(&format!("second{i}"), "o que tem embaixo?", &answering(&[&scroll, second]), None, |_| ()).await;
+            assert!(!turn.ok && turn.summary.ends_with(DONE_BEFORE), "{second}: {}", turn.summary);
+            assert!(!turn.summary.contains("enviei") && turn.spoken.is_empty(), "{second}");
+        }
+        let turn = told_for("long", "o que tem embaixo?", &answering(&[&scroll, r#"{"say":"Olhando.","continue_loop":true}"#]), None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (false, TOO_LONG));
+        let said: String = turn.shown.iter().filter_map(|e| if let DaemonEvent::AssistantDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+        assert!(said.starts_with("Rolei. Olhando."), "{said}");
+    }
+
+    #[tokio::test]
+    async fn no_address_title_or_name_of_the_page_is_repeated() {
+        // R-FREIO B3 and M4
+        let secret = "https://ana:senha123@interno.local/a?token=abc";
+        let private = |st: &mut SharedState| {
+            // out of the picture, or nothing would be asked of the model
+            let mut hidden = window("2", "foot", (0, 0, 800, 600), false);
+            (hidden.title, hidden.minimized) = ("Conta do banco".into(), true);
+            st.wm_state.windows.push(hidden);
+        };
+        for (i, (action, what)) in [
+            (json!({ "open": { "url": secret } }), "abrir esse endereço"),
+            (json!({ "open": { "url": "file:///home/ana/.ssh/id_rsa" } }), "abrir esse endereço"),
+            (json!({ "open": { "app": "some-tool", "url": secret } }), "abrir o app"),
+            (json!({ "window": { "type": "focus_window", "id": "2" } }), "trazer a janela para a frente"),
+            (json!({ "window": { "type": "restore_window", "id": "2" } }), "restaurar a janela"),
+            (json!({ "ops": [{ "type": "key", "key": "bad senha" }] }), "apertar uma tecla"),
+        ].into_iter().enumerate() {
+            let turn = told(&format!("leak{i}"), &action.to_string(), None, private).await;
+            assert!(!turn.ok && turn.summary.contains(what), "{action}: {}", turn.summary);
+            for word in ["ana", "senha", "token", "interno", "ssh", "home", "some-tool", "banco", "cofre", "http"] {
+                let heard = turn.summary.split(|c: char| !c.is_alphanumeric()).any(|w| w == word);
+                assert!(!heard, "{action}: {}", turn.summary);
+            }
+            assert!(turn.spoken.is_empty());
+        }
+        // a shortcut on a private window: the refusal is read, with no title
+        let turn = told_for("leak-copy", "copia", "true", None, |st| {
+            st.config.blocked_app_ids = vec!["cofre".into()];
+            (st.wm_state.windows[0].app_id, st.wm_state.windows[0].title) = ("cofre".into(), "Conta do banco".into());
+        }).await;
+        assert!(!turn.ok && !turn.summary.contains("banco") && turn.summary.starts_with("O Dive não fez"), "{}", turn.summary);
+
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements.push(Element { id: 7, ..crate::scene::tests::element("Enviar", 0.0, 0.0, false) });
+        let click = parse_step(&json!({ "type": "click", "element": 7 })).unwrap();
+        assert_eq!(step_words(&click, &scene, "clica em enviar"), "clicar em \"Enviar\"");
+        assert_eq!(step_words(&click, &scene, "clica no botão azul"), "clicar num item da tela");
+        assert_eq!(key_words(&["ctrl".into(), "s".into()]).as_deref(), Some("\"ctrl+s\""));
+        for keys in [vec!["s".to_string()], vec!["segredo".into()], vec!["s".into(), "ctrl".into()], vec![]] {
+            assert_eq!(key_words(&keys), None, "{keys:?}");
+        }
+        assert!(was_said("Salvar tudo", "clica em salvar tudo agora") && !was_said("a", "a b") && !was_said("Sal", "salvar"));
+    }
+
+    #[tokio::test]
+    async fn the_deep_answer_is_portuguese_and_only_its_last_message() {
+        let deep = "compara os dois projetos";
+        let failing = "read -r _\necho '/home/ana/.claude: permission denied (os error 13)' >&2\nexit 1";
+        let turn = told_for("deep-err", deep, failing, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (false, "Não consegui: o Claude não conseguiu responder."));
+        assert!(!format!("{:?}", turn.shown).contains("permission denied"));
+        let talks = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": CLAIM }, { "type": "tool_use", "name": "dive_act_batch", "input": {} }] } });
+        let model = format!("read -r _\ncat <<'END'\n{talks}\n{}\nEND\nexit 0", json!({ "type": "result", "result": "Não deu: o envio é seu." }));
+        let turn = told_for("deep-early", deep, &model, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, "Não deu: o envio é seu."));
+        assert!(!format!("{:?}", turn.shown).contains("enviei"), "said before the tool answered");
     }
 
     #[test]
@@ -4824,7 +5069,7 @@ mod tests {
         let unknown = in_plain_words("something nobody thought of");
         for error in [
             TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
-            "refused: no focused window to send this input to",
+            "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE,
             "lume-comp input batch rejected: refused: session locked",
             "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",
             "the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows",
@@ -4856,6 +5101,7 @@ mod tests {
         // the user's own no is not handed back as something to do by hand
         assert_eq!(not_done("refused: the user did not allow it on the HUD. It was not done", None), "Não consegui: você não autorizou.");
         // a name on a page changes nothing
+        assert_eq!(in_plain_words("\"x\" is covered by \"y\" did not receive keyboard focus"), "o campo não ficou pronto para digitar");
         for name in ["Note because the user closed it", "x is on the sensitive-app blocklist", "refused: the Dive is off", "text_not_typeable"] {
             assert_eq!(in_plain_words(&format!("\"Salvar\" is covered by \"{name}\"")), "outra coisa na tela cobre o alvo", "{name}");
         }

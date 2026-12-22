@@ -58,11 +58,24 @@ pub struct FastVisionPlan {
     /// The answer was meant to be a plan and cannot be read. Nothing of it is said or done.
     #[serde(skip)]
     pub broken: bool,
+    /// Fields the plan does not have.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
 
 impl FastVisionPlan {
     pub fn acts(&self) -> bool {
         self.open.is_some() || self.window.is_some() || !self.ops.is_empty()
+    }
+
+    /// Whether it cannot be taken at its word: an action under a name the Dive does not know
+    /// (`actions`, `op`), which would leave only the "done!" next to it, or nothing at all.
+    fn is_broken(&self) -> bool {
+        const NOTES: [&str; 6] = ["reason", "reasoning", "thought", "thoughts", "thinking", "confidence"];
+        let note = |key: &str, value: &Value| value.is_null() || NOTES.contains(&key) && !value.is_object() && !value.is_array();
+        let says = self.say.as_deref().is_some_and(|say| !say.trim().is_empty());
+        let empty = !says && !self.acts() && self.guide.is_empty() && !self.continue_loop;
+        empty || self.extra.iter().any(|(key, value)| !note(key, value))
     }
 }
 
@@ -411,7 +424,7 @@ fn build_claude_fast_vision_prompt(
     }
 
     let mode_rule = match mode {
-        DiveMode::Guide => "MODE=GUIDE: DO NOT populate `ops` or `open`. Only populate `say` and optional `guide` overlays.",
+        DiveMode::Guide => "MODE=GUIDE: DO NOT populate `ops`, `open` or `window`. Only populate `say` and optional `guide` overlays.",
         DiveMode::Act => "MODE=ACT: Populate `ops` (and/or `open`/`window`) to immediately act on the attached screenshot.",
     };
 
@@ -449,21 +462,23 @@ fn build_claude_fast_vision_prompt(
 /// Robustly parses the JSON plan from Claude's Fast Vision response (even if wrapped in ```json).
 pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
     let trimmed = raw.trim();
+    let broken = || FastVisionPlan { broken: true, ..Default::default() };
+    let read = |text: &str| serde_json::from_str::<FastVisionPlan>(text).ok().map(|plan| if plan.is_broken() { broken() } else { plan });
     // 1. Direct parse
-    if let Ok(plan) = serde_json::from_str::<FastVisionPlan>(trimmed) {
+    if let Some(plan) = read(trimmed) {
         return plan;
     }
     // 2. Extract first `{ ... }` JSON block
     if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
         && end > start
-        && let Ok(plan) = serde_json::from_str::<FastVisionPlan>(&trimmed[start..=end])
+        && let Some(plan) = read(&trimmed[start..=end])
     {
         return plan;
     }
     // 3. A plan that cannot be read is not an answer: read out loud, it says that it did something.
-    let field = ["\"say\"", "\"ops\"", "\"open\"", "\"window\"", "\"guide\""].iter().any(|key| trimmed.contains(key));
-    if trimmed.starts_with('{') || trimmed.contains("```json") || trimmed.contains('{') && field {
-        return FastVisionPlan { broken: true, ..Default::default() };
+    let tight: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    if tight.is_empty() || tight.starts_with(['{', '[']) || tight.to_lowercase().contains("```json") || tight.contains('{') && tight.contains("\":") {
+        return broken();
     }
     // 4. Fallback: treat raw text as spoken reply
     FastVisionPlan {
@@ -519,9 +534,22 @@ mod tests {
             r#"Vou abrir: {"window":{"type":"close_window","id":1}"#,
             "```json\n{\"open\":{\"app\":\"firefox\"\n```",
             r#"{"say":"Pronto, enviei!","ops":"click"}"#,
+            // an action under a name the Dive does not know (R-FREIO M2)
+            r#"{"say":"Pronto, enviei!","actions":[{"type":"click","x":5,"y":5}]}"#,
+            r#"{"say":"Pronto, enviei!","op":{"type":"click","x":5,"y":5}}"#,
+            r#"{"say":"Pronto, enviei!","ops":[],"steps":[{"type":"click"}]}"#,
+            r#"{"say":"Pronto, enviei!","action":"click","x":5}"#,
+            "```JSON\nPronto, enviei!\n```",
+            r#"Feito: { "steps" : [ {"#,
+            "[{\"type\":\"click\"}]",
+            // nothing at all
+            "", "  \n", "{}", r#"{"say":" "}"#,
         ] {
             let plan = parse_fast_vision_plan(raw);
             assert!(plan.broken && plan.say.is_none() && !plan.acts(), "{raw}");
+        }
+        for raw in [r#"{"say":"oi","reason":"x"}"#, r#"{"say":"oi","actions":null}"#, r#"{"continue_loop":true}"#] {
+            assert!(!parse_fast_vision_plan(raw).broken, "{raw}");
         }
         assert_eq!(parse_fast_vision_plan("São 10 horas.").say.as_deref(), Some("São 10 horas."));
     }

@@ -330,7 +330,7 @@ pub async fn run_subscription_turn(
             .take(220)
             .collect()
     } else if ok {
-        "Done.".to_string()
+        "O modelo terminou sem dizer o resultado.".to_string()
     } else {
         format!(
             "Claude exited with code {:?}",
