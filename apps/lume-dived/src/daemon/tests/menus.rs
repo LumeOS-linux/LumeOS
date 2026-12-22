@@ -124,7 +124,11 @@ async fn an_entry_is_looked_for_in_the_menu_only() {
     // Chromium: the button of the bar has the exact name, and the entry has its shortcut in it
     let (reply, clicked, question) = print("menu-only-shortcut", listed(vec![page(), entry("Print… Ctrl+P", 24.0, 148.0)]), None).await;
     assert!(reply.ok && clicked == [(60.0, 220.0)] && question.contains("menu that is open"), "{reply:?} {clicked:?} {question}");
-    let two = listed(vec![page(), entry("Print", 24.0, 88.0), entry("Print… Ctrl+P", 24.0, 148.0)]);
+    // the one that is called just so
+    let exact = listed(vec![page(), entry("Print", 24.0, 88.0), entry("Print… Ctrl+P", 24.0, 148.0)]);
+    let (reply, clicked, question) = print("menu-only-exact", exact, None).await;
+    assert!(reply.ok && clicked == [(60.0, 220.0)] && question.contains("menu that is open"), "{reply:?} {clicked:?} {question}");
+    let two = listed(vec![page(), entry("Print Ctrl+P", 24.0, 88.0), entry("Print… Ctrl+Shift+P", 24.0, 148.0)]);
     let (reply, clicked, question) = print("menu-only-two", two, None).await;
     assert!(!reply.ok && clicked.is_empty() && question.is_empty() && reply.error.unwrap_or_default().contains("Qual delas?"), "{clicked:?} {question}");
     // without a menu nothing is said of one, and the button is the button

@@ -463,14 +463,14 @@ impl Scene {
         self.elements.iter().any(|e| e.menu && !e.offscreen)
     }
 
-    /// The entries of the open menu with this name, with or without the shortcut that the app writes in it.
+    /// The entries of the open menu with this name. The one that is called just so comes before the ones that are only
+    /// without the shortcut that the app writes in the name.
     pub fn entries_called(&self, name: &str) -> impl Iterator<Item = &Element> {
         let (wanted, plain) = (normalize(name), entry_name(name));
+        let is_entry = |e: &&Element| e.menu && !e.offscreen;
         // Who says the shortcut too means that one only.
-        let whole = shortcut_at(&wanted).is_some();
-        self.elements.iter().filter(move |e| {
-            e.menu && !e.offscreen && if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain }
-        })
+        let whole = shortcut_at(&wanted).is_some() || self.elements.iter().filter(is_entry).any(|e| normalize(&e.name) == wanted);
+        self.elements.iter().filter(is_entry).filter(move |e| if whole { normalize(&e.name) == wanted } else { entry_name(&e.name) == plain })
     }
 
     /// Whether something other than a menu that came or went tells this screen from `before`.
@@ -1997,7 +1997,7 @@ pub(crate) mod tests {
     fn a_menu_entry_answers_to_its_name_without_the_shortcut() {
         let mut scene = Scene::empty(1, None, "");
         let names = ["Back Alt+Left Arrow", "Reload Ctrl+R", "Save as… Ctrl+S", "Open in reading mode Alt+Shift+R", "Zoom in Ctrl++",
-            "Voltar Alt+Seta para a esquerda", "Close", "Close Ctrl+W", "Paste Ctrl+V as text", "Notes C+R", "Alt+Tab", "Cast…"];
+            "Voltar Alt+Seta para a esquerda", "Close", "Close Ctrl+W", "Print Ctrl+P", "Print… Ctrl+Shift+P", "Paste Ctrl+V as text", "Notes C+R", "Alt+Tab", "Cast…"];
         scene.elements = names.iter().map(|name| entry(name, 0.0, 0.0)).collect();
         scene.elements.push(element("Reload", 10.0, 10.0, false));
         for (said, found) in [
@@ -2012,8 +2012,10 @@ pub(crate) mod tests {
             ("Zoom in", vec!["Zoom in Ctrl++"]),
             ("Cast", vec!["Cast…"]),
             ("Alt+Tab", vec!["Alt+Tab"]),
+            // It is called just so.
+            ("Close", vec!["Close"]),
             // Two of them, so nobody knows which.
-            ("Close", vec!["Close", "Close Ctrl+W"]),
+            ("Print", vec!["Print Ctrl+P", "Print… Ctrl+Shift+P"]),
             ("Close Ctrl+W", vec!["Close Ctrl+W"]),
             // Any other word at the end is part of the name.
             ("Paste", vec![]),
