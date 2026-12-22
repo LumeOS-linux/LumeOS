@@ -1035,7 +1035,7 @@ async fn steps_now(
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
         if shared.lock().await.halt.load(Ordering::Acquire) != halted_before {
-            report.error = Some("stopped before this step: the user spoke or took the controls back".into());
+            report.error = Some("stopped before this step: the user took the controls back".into());
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
