@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::brake::Brake;
+use crate::trace;
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
@@ -1009,10 +1010,58 @@ fn the_one_in_front(found: &[Twin], win: &WmWindow, wm: &WmState, same: impl Fn(
     if left.len() == 1 { Some(left[0]) } else { None }
 }
 
+/// Which of `found` is `win`, the window in front, when no title serves: a page that counts or plays changes its
+/// own faster than it is read twice. It is the one of the same process and size that says it is in use, and the
+/// only one that does. `None` while it may be another one.
+fn the_one_by_process(found: &[Twin], win: &WmWindow, wm: &WmState) -> Option<usize> {
+    let own = |i: &usize| win.pid != 0 && found[*i].pid == Some(win.pid);
+    // With a tree for each window of the process, the one of `win` is among them.
+    let windows = wm.windows.iter().filter(|w| w.pid == win.pid).count();
+    if (0..found.len()).filter(own).count() < windows {
+        return None;
+    }
+    // One with the title of a window behind is that one: the focus may have moved a moment ago.
+    let behind = |name: &str| wm.windows.iter().any(|w| w.id != win.id && w.title.trim() == name);
+    let mut left = (0..found.len()).filter(own).filter(|i| found[*i].fits && found[*i].active && !behind(&found[*i].name));
+    match (left.next(), left.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    }
+}
+
 /// The process behind a name of the accessibility bus.
 async fn process_of(conn: &zbus::Connection, bus: &str) -> Option<u32> {
     let daemon = ObjRef { bus: "org.freedesktop.DBus".into(), path: "/org/freedesktop/DBus".into() };
     call(conn, &daemon, "org.freedesktop.DBus", "GetConnectionUnixProcessID", &bus).await?.body().deserialize().ok()
+}
+
+async fn look_at(conn: &zbus::Connection, win: &WmWindow, frame: &ObjRef, name: &str) -> Twin {
+    const STATE_ACTIVE: u32 = 1;
+    let (outer, states) = tokio::join!(extents(conn, frame), read_states(conn, frame));
+    let fits = outer.and_then(|outer| WindowMapping::derive(win, outer)).is_some();
+    Twin { name: name.into(), pid: None, fits, active: states.is_some_and(|states| states >> STATE_ACTIVE & 1 == 1) }
+}
+
+/// [`the_one_by_process`]. Each app is asked once which process it is, and only the ones of `win` anything more.
+async fn find_by_process(conn: &zbus::Connection, win: &WmWindow, wm: &WmState, frames: &[(ObjRef, String)]) -> Option<ObjRef> {
+    let started = Instant::now();
+    let mut apps: Vec<&str> = frames.iter().map(|(f, _)| f.bus.as_str()).collect();
+    apps.sort_unstable();
+    apps.dedup();
+    let pids = join_all(apps.iter().map(|bus| process_of(conn, bus))).await;
+    let own = |f: &ObjRef| win.pid != 0 && apps.iter().zip(&pids).any(|(bus, pid)| *bus == f.bus && *pid == Some(win.pid));
+    let asked: Vec<&(ObjRef, String)> = frames.iter().filter(|(f, _)| own(f)).collect();
+    let found: Vec<Twin> = join_all(asked.iter().map(|(f, name)| look_at(conn, win, f, name)))
+        .await
+        .into_iter()
+        .map(|twin| Twin { pid: Some(win.pid), ..twin })
+        .collect();
+    let one = the_one_by_process(&found, win, wm);
+    trace::emit(
+        "tree.by_process",
+        json!({ "us": started.elapsed().as_micros() as u64, "apps": apps.len(), "asked": asked.len(), "found": one.is_some() }),
+    );
+    one.map(|i| asked[i].0.clone())
 }
 
 /// Finds the toplevel of `win`, the window in front, by its title. Only when another window or toplevel has the
@@ -1045,18 +1094,16 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, wm: &WmState) -> Re
     if exact.len() == 1 && alone {
         return Ok(Some(exact[0].0.clone()));
     }
-    if wanted.is_empty() {
-        return Ok(None);
-    }
     // Titles update a beat apart on each side (`Loading…`), so without the same one a part of it counts.
-    let close = |title: &str| title.len() > 3 && (wanted.contains(title) || title.contains(&wanted));
+    let close = |title: &str| title.len() > 3 && !wanted.is_empty() && (wanted.contains(title) || title.contains(&wanted));
     let whole = !exact.is_empty();
     let asked = if whole { exact } else { frames.iter().filter(|(_, n)| close(n)).collect() };
-    const STATE_ACTIVE: u32 = 1;
+    if asked.is_empty() {
+        return Ok(find_by_process(conn, win, wm, &frames).await);
+    }
     let looks = asked.iter().map(|(f, name)| async move {
-        let (pid, outer, states) = tokio::join!(process_of(conn, &f.bus), extents(conn, f), read_states(conn, f));
-        let fits = outer.and_then(|outer| WindowMapping::derive(win, outer)).is_some();
-        Twin { name: name.clone(), pid, fits, active: states.is_some_and(|states| states >> STATE_ACTIVE & 1 == 1) }
+        let (pid, twin) = tokio::join!(process_of(conn, &f.bus), look_at(conn, win, f, name));
+        Twin { pid, ..twin }
     });
     let found = join_all(looks).await;
     let same = |title: &str| title == wanted || !whole && (close(title) || found.iter().any(|twin| twin.name == title));
@@ -1565,6 +1612,48 @@ pub(crate) mod tests {
         // the title of its own window that comes a beat later
         let late = Twin { name: "Notas - carregando".into(), ..twin(7, true, false) };
         assert_eq!(picks(&[late], &[(8, "Outra página", 960, 1048)]), Some(0));
+    }
+
+    /// [`the_one_by_process`], for frames with these titles.
+    fn by_process(found: &[(&str, Twin)], others: &[(u32, &str, i32, i32)]) -> Option<usize> {
+        let (win, wm) = behind(others);
+        let found: Vec<Twin> = found.iter().map(|(name, twin)| Twin { name: (*name).into(), ..twin.clone() }).collect();
+        the_one_by_process(&found, &win, &wm)
+    }
+
+    #[test]
+    fn a_title_that_changes_all_the_time_does_not_hide_its_window() {
+        // the counter went on between the two readings
+        assert_eq!(by_process(&[("(13) WhatsApp", twin(7, true, true))], &[]), Some(0));
+        // beside a window of another app that says it is in use as well
+        let other = ("Editor", twin(8, true, true));
+        assert_eq!(by_process(&[other, ("(13) WhatsApp", twin(7, true, true))], &[(8, "Editor", 960, 1048)]), Some(1));
+        // two windows of one process with titles of their own, in any order
+        let (front, back) = (("0:07", twin(7, true, true)), ("Agenda", twin(7, true, false)));
+        let agenda = [(7, "Agenda", 960, 1048)];
+        assert_eq!(by_process(&[front.clone(), back.clone()], &agenda), Some(0));
+        assert_eq!(by_process(&[back, front], &agenda), Some(1));
+    }
+
+    #[test]
+    fn without_a_title_any_doubt_reads_nothing() {
+        let agenda = [(7, "Agenda", 960, 1048)];
+        // the window behind still says that it is in use, and the one in front does not yet
+        assert_eq!(by_process(&[("0:07", twin(7, true, false)), ("Agenda", twin(7, true, true))], &agenda), None);
+        // both say it, and both titles moved on
+        assert_eq!(by_process(&[("0:07", twin(7, true, true)), ("0:31", twin(7, true, true))], &agenda), None);
+        // one of the two has no tree, and it may be the one in front
+        assert_eq!(by_process(&[("0:31", twin(7, true, true))], &agenda), None);
+        // a sandbox answers with another process, or nobody knows with which
+        assert_eq!(by_process(&[("(13) WhatsApp", twin(90, true, true))], &[]), None);
+        assert_eq!(by_process(&[("(13) WhatsApp", Twin { pid: None, ..twin(7, true, true) })], &[]), None);
+        // another size, or not in use
+        assert_eq!(by_process(&[("(13) WhatsApp", twin(7, false, true))], &[]), None);
+        assert_eq!(by_process(&[("(13) WhatsApp", twin(7, true, false))], &[]), None);
+        // the compositor does not know the process
+        let (mut win, wm) = behind(&[]);
+        win.pid = 0;
+        assert_eq!(the_one_by_process(&[twin(0, true, true)], &win, &wm), None);
     }
 
     #[test]
