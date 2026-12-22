@@ -18,6 +18,9 @@ use crate::protocol::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A text is answered once it is typed, which `lume-comp` paces to 1.2 s and may take longer when it
+/// is busy. Giving up closes the lease and leaves the text half typed.
+const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
 /// Returns the `lume-comp` IPC Unix socket path (`$LUME_COMP_SOCK` if set and
@@ -776,13 +779,15 @@ impl DiveLeaseClient {
     /// Like [`Self::send_input`], for one window: `lume-comp` refuses the batch when a pointer op
     /// would land elsewhere or the keyboard focus is on another window.
     pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target: Option<&PinnedWindow>) -> io::Result<()> {
+        let types = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
+        let limit = if types { TYPING_TIMEOUT } else { IO_TIMEOUT };
         let req = WmRequest::DiveInput {
             lease_id: self.lease_id,
             ops,
             target_window_id: target.map(|w| w.0.clone()),
             target_pinned: target.is_some(),
         };
-        let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
+        let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             return Ok(());
         }
@@ -814,10 +819,19 @@ async fn roundtrip_persistent(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
 ) -> io::Result<WmResponse> {
+    roundtrip_within(IO_TIMEOUT, reader, writer, req).await
+}
+
+async fn roundtrip_within(
+    limit: Duration,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    req: &WmRequest,
+) -> io::Result<WmResponse> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
-    tokio::time::timeout(IO_TIMEOUT, async {
+    tokio::time::timeout(limit, async {
         writer.write_all(payload.as_bytes()).await?;
         writer.flush().await?;
 
@@ -1716,5 +1730,31 @@ mod tests {
         assert!(lease_survives(&refused(None, "refused: the button was released")));
         assert!(lease_survives(&refused(None, "unknown keysym 'bad'")));
         assert!(!lease_survives(&refused(None, "refused: no active dive lease")));
+    }
+
+    #[tokio::test]
+    async fn a_text_is_waited_for_longer_than_a_key() {
+        let sock = temp_sock("slow_text");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.contains("dive_input") {
+                        tokio::time::sleep(IO_TIMEOUT + Duration::from_millis(400)).await;
+                    }
+                    let _ = w.write_all(b"{\"ok\":true,\"lease_id\":7}\n").await;
+                }
+            }
+        });
+        let text = DiveInputOp::TypeText { text: "oi".into() };
+        let mut lease = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap();
+        assert!(lease.send_input(vec![text]).await.is_ok());
+        let mut lease = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap();
+        let key = DiveInputOp::KeyCombo { keys: vec!["Tab".into()] };
+        assert_eq!(lease.send_input(vec![key]).await.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let _ = std::fs::remove_file(&sock);
     }
 }
