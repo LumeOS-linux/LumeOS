@@ -37,6 +37,8 @@ const SCROLL_ANYWHERE: u32 = 6;
 
 /// One slow application must never hold a turn hostage.
 const CALL_TIMEOUT: Duration = Duration::from_millis(250);
+/// The same for a whole text: an app that is busy taking it in is slow to give it back.
+const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_MATCHES: i32 = 600;
 const MAX_LISTED: usize = 180;
@@ -887,14 +889,22 @@ impl SceneClient {
     /// What a text field holds right now. `None` when the app does not say, or when the content
     /// is rich (embedded objects) and cannot be compared as plain text.
     pub async fn read_text(&self, element: &Element) -> Option<String> {
+        #[cfg(test)]
+        if let Some(shown) = tests::field_reading() {
+            return shown;
+        }
         let conn = self.connection().await.ok()?;
-        let reply = call(&conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
+        let reply = call_for(TEXT_CALL_TIMEOUT, &conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
         let text: String = reply.body().deserialize().ok()?;
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
     pub async fn wait_focused(&self, element: &Element, timeout: Duration) -> bool {
+        #[cfg(test)]
+        if tests::field_reading().is_some() {
+            return true;
+        }
         let Ok(conn) = self.connection().await else { return false };
         let deadline = Instant::now() + timeout;
         loop {
@@ -912,7 +922,15 @@ impl SceneClient {
     }
 }
 
-async fn call<B>(
+async fn call<B>(conn: &zbus::Connection, obj: &ObjRef, iface: &str, method: &str, body: &B) -> Option<zbus::Message>
+where
+    B: serde::Serialize + zbus::zvariant::DynamicType,
+{
+    call_for(CALL_TIMEOUT, conn, obj, iface, method, body).await
+}
+
+async fn call_for<B>(
+    limit: Duration,
     conn: &zbus::Connection,
     obj: &ObjRef,
     iface: &str,
@@ -923,7 +941,7 @@ where
     B: serde::Serialize + zbus::zvariant::DynamicType,
 {
     tokio::time::timeout(
-        CALL_TIMEOUT,
+        limit,
         conn.call_method(Some(obj.bus.as_str()), obj.path.as_str(), Some(iface), method, body),
     )
     .await
@@ -1439,6 +1457,16 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// What the text field of a test shows when it is read, `None` for a field that does not answer. While
+        /// this is set, the field of the test has the keyboard.
+        pub(crate) static FIELD: std::cell::RefCell<Option<Box<dyn FnMut() -> Option<String>>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn field_reading() -> Option<Option<String>> {
+        FIELD.with_borrow_mut(|field| field.as_mut().map(|read| read()))
+    }
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }

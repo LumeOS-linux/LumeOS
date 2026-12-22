@@ -25,7 +25,7 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, STOPPED, FRONT_CHANGED, SharedState, as_task, dispatch_to, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -362,6 +362,26 @@ struct Hand {
     saw: Saw,
     /// `SharedState::sent` before what is still missing of this step.
     sent: u64,
+    /// The last text of the batch may not be whole: see [`enter_may_follow`].
+    unsure_text: bool,
+    /// The window it went to, for an Enter that comes as a step of its own.
+    typed_in: Option<String>,
+}
+
+/// Sends the Enter of a text when it may go, and keeps for a later one whether it may.
+async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, only: Option<String>) -> Result<(), String> {
+    let may = enter_may_follow(typed, BLIND_ENTER);
+    trace::emit("enter.judged", json!({ "read": typed.read, "no_tree": typed.no_tree, "letters": typed.letters, "may": may, "asked": enter.is_some() }));
+    hand.unsure_text = !may;
+    shared.lock().await.text_is_unsure(!may);
+    match enter {
+        Some(_) if !may => Err(CHECK_BEFORE_ENTER.into()),
+        Some(enter) => send_to(shared, &[enter], only.as_deref()).await.map_err(left_written),
+        None => {
+            hand.typed_in = only;
+            Ok(())
+        }
+    }
 }
 
 impl Hand {
@@ -841,8 +861,13 @@ async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label
 /// Sends input and traces it. Typed text never reaches the trace: a field that does not say it is
 /// a password (web apps, Electron, "show password") may still hold one.
 async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
+    send_to(shared, ops, None).await
+}
+
+/// The same, to the window `only` or to none.
+async fn send_to(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Option<&str>) -> Result<(), String> {
     let started = Instant::now();
-    let outcome = dispatch_ops(shared, ops).await;
+    let outcome = dispatch_to(shared, ops, only).await;
     trace::emit(
         "input.sent",
         json!({
@@ -907,17 +932,51 @@ struct Patience {
     between: Duration,
 }
 
+/// From here on a text is long: it takes its app a while to put it on the screen.
+const LONG: usize = 500;
+
+/// Whether Enter may also go where nothing on the screen can be read. The rule of the 22nd of December:
+/// it stands while no letter is ever missing there. With `false`, only a text that was read is sent.
+const BLIND_ENTER: bool = true;
+
+/// What is known of a text that was typed, before Enter sends it.
+#[derive(Debug, Clone, Copy)]
+struct Typed {
+    /// The field was read, and all of the text is in it.
+    read: bool,
+    /// The window has no accessibility at all. One that was slow to answer has.
+    no_tree: bool,
+    letters: usize,
+}
+
+/// The one place that decides whether Enter may follow a text: when all of it is in sight, or, in a window
+/// that says nothing of itself, when it is short. A key that lume-comp did not confirm is an error before
+/// this, and the Enter goes to the window the text went to, or to none.
+fn enter_may_follow(typed: Typed, blind: bool) -> bool {
+    typed.read || blind && typed.no_tree && typed.letters < LONG
+}
+
+/// The window that has the keyboard now.
+async fn front_id(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
+    focused_window(&fresh_wm(shared).await).map(|w| w.id.clone())
+}
+
+/// Another window took the keyboard, and the text is in the one before.
+fn left_written(err: String) -> String {
+    if err == FRONT_CHANGED { CHECK_BEFORE_ENTER.into() } else { err }
+}
+
 impl Patience {
     /// A long text takes its app seconds to put on the screen: 20 000 characters took five to seven
-    /// (F89). A short one waits no longer than it ever did.
+    /// (F89). A short one waits no longer than it ever did, and none for minutes.
     fn of(text: &str) -> Self {
-        const LONG: usize = 500;
+        const AT_MOST: Duration = Duration::from_secs(30);
         let length = text.chars().count();
         if length < LONG {
             return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15) };
         }
         let still = TEXT_TIMEOUT * 3;
-        Self { still, most: still + Duration::from_micros(600) * u32::try_from(length).unwrap_or(u32::MAX), between: Duration::from_millis(100) }
+        Self { still, most: (still + Duration::from_micros(600) * u32::try_from(length).unwrap_or(u32::MAX)).min(AT_MOST), between: Duration::from_millis(100) }
     }
 }
 
@@ -927,7 +986,7 @@ enum Field {
     Holds(String),
     /// It stopped growing with something else in it.
     Differs(String),
-    /// The time ran out while it still grew.
+    /// The time ran out while it still grew, or while it did not answer.
     Growing,
     /// It does not say.
     Unread,
@@ -939,6 +998,8 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     holds: &impl Fn(&String) -> bool,
     stopped: &impl Fn() -> bool,
     patience: &Patience,
+    // It was read before the text went in: silence is an app that is busy with it.
+    reads: bool,
 ) -> Field {
     let began = Instant::now();
     let mut grew = began;
@@ -947,7 +1008,16 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         if stopped() {
             return Field::Stopped;
         }
-        let Some(shown) = read().await else { return Field::Unread };
+        let Some(shown) = read().await else {
+            if !reads && length.is_none() {
+                return Field::Unread;
+            }
+            if began.elapsed() >= patience.most {
+                return Field::Growing;
+            }
+            tokio::time::sleep(patience.between).await;
+            continue;
+        };
         if holds(&shown) {
             return Field::Holds(shown);
         }
@@ -968,12 +1038,13 @@ async fn watch_field<F: Future<Output = Option<String>>>(
     }
 }
 
-/// Types into a focused field and reads it back, so a wrong text is never submitted. Says whether that
+/// Types into a focused field of the window `only` and reads it back, so a wrong text is never submitted. Says whether that
 /// showed the text: a password is never read, and some fields cannot be.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
     element: &Element,
     text: &str,
+    only: Option<&str>,
 ) -> Result<bool, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
@@ -983,9 +1054,10 @@ async fn type_into(
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
     let typing = || DiveInputOp::TypeText { text: text.to_string() };
 
-    let empty = client.read_text(element).await.is_some_and(|t| t.is_empty());
+    let before = client.read_text(element).await;
+    let empty = before.as_ref().is_some_and(String::is_empty);
     let first = if replace && !empty { vec![select_all(), typing()] } else { vec![typing()] };
-    send(shared, &first).await?;
+    send_to(shared, &first, only).await?;
     if secret {
         return Ok(false);
     }
@@ -1001,7 +1073,7 @@ async fn type_into(
     };
     let holds = |shown: &String| holds_text(shown, text, replace);
     let shown = loop {
-        match watch_field(&read, &holds, &stopped, &patience).await {
+        match watch_field(&read, &holds, &stopped, &patience, before.is_some()).await {
             Field::Stopped => return Err(STOPPED.into()),
             // It is still coming in: nobody can say yet, and typing again would double it.
             Field::Growing => {
@@ -1014,7 +1086,7 @@ async fn type_into(
             Field::Differs(_) => {}
         }
         retried = true;
-        send(shared, &[select_all(), typing()]).await?;
+        send_to(shared, &[select_all(), typing()], only).await.map_err(left_written)?;
     };
     let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| not_shown(&element.name, s));
     trace::emit(
@@ -1208,7 +1280,7 @@ async fn steps_now(
             }
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
-                let typed = err.starts_with(CHECK_BEFORE_ENTER);
+                let typed = err.starts_with(CHECK_BEFORE_ENTER) && matches!(step, Step::Type { .. });
                 hand.saw.typed = typed;
                 report.fates.push(proof::fate_of_failure(&err, !typed && shared.lock().await.sent() != hand.sent));
                 report.saw.push(std::mem::take(&mut hand.saw));
@@ -1355,8 +1427,10 @@ async fn run_step(
             glide::scroll(shared, (x, y), *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
+            let mut began = None;
             if !at.is_empty() {
                 let aimed = resolve(shared, at, space).await?;
+                began = focused_window(&shared.lock().await.wm_state).map(|w| w.id.clone());
                 hand.aims(&aimed);
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
@@ -1368,33 +1442,51 @@ async fn run_step(
                 hand.saw.clicked = !aimed.element.as_ref().is_some_and(Element::is_editable);
                 hand.last_click = Some(aimed);
             }
+            // Where it begins, and it stays there. After a click that is the window with the field, which the
+            // click may have opened.
+            let mut only = if at.is_empty() && hand.last_click.is_none() { front_id(shared).await } else { began };
             let typing = DiveInputOp::TypeText { text: text.clone() };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
             let clicked = hand.last_click.as_ref().and_then(|aimed| aimed.element.clone());
             let field = match clicked.filter(Element::is_editable) {
                 Some(field) => Some(field),
-                None => field_after_click(shared).await,
+                None => {
+                    let field = field_after_click(shared).await;
+                    if hand.last_click.is_some() {
+                        only = front_id(shared).await;
+                    }
+                    field
+                }
             };
             let Some(element) = field else {
                 let latest = { shared.lock().await.scene_client.clone() }.latest().await;
                 #[cfg(test)]
                 let latest = tests::screen().or(latest);
-                hand.saw.nowhere = latest.is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
-                let ops = if *submit { vec![typing, enter] } else { vec![typing] };
-                send(shared, &ops).await?;
+                hand.saw.nowhere = latest.as_ref().is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
+                send_to(shared, &[typing], only.as_deref()).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
+                let typed = Typed {
+                    read: false,
+                    no_tree: latest.is_some_and(|scene| scene.no_tree && Some(&scene.window_id) == only.as_ref()),
+                    letters: text.chars().count(),
+                };
+                enter_after(shared, hand, typed, submit.then_some(enter), only).await?;
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
             ensure_focus(shared, &element).await?;
-            hand.saw.read = type_into(shared, &element, text).await?;
-            if *submit {
-                send(shared, &[enter]).await?;
-            }
+            hand.saw.read = type_into(shared, &element, text, only.as_deref()).await?;
+            let typed = Typed { read: hand.saw.read, no_tree: false, letters: text.chars().count() };
+            enter_after(shared, hand, typed, submit.then_some(enter), only).await?;
             Ok(typed_line(*submit))
         }
         Step::Keys { keys } => {
-            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }]).await?;
+            let enters = keys.last().is_some_and(|key| ["enter", "return", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));
+            if enters && (hand.unsure_text || shared.lock().await.holds_enter()) {
+                return Err(CHECK_BEFORE_ENTER.into());
+            }
+            let only = hand.typed_in.take().filter(|_| enters);
+            send_to(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], only.as_deref()).await.map_err(left_written)?;
             Ok(format!("pressed {}", keys.join("+")))
         }
     }
@@ -1436,7 +1528,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience).await;
+        let field = watch_field(&read, &|s: &String| holds_text(s, text, false), &|| reads.get() >= stops_after, &patience, false).await;
         (field, reads.get(), began.elapsed())
     }
 
@@ -1464,11 +1556,40 @@ pub(crate) mod tests {
             }
         };
         let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5) };
-        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience, false).await, Field::Holds(_)));
         // a stop is not kept waiting
         let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
         assert_eq!((field, reads), (Field::Stopped, 3));
-        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x")).await, Field::Unread);
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &Patience::of("x"), false).await, Field::Unread);
+    }
+
+    #[tokio::test]
+    async fn a_field_that_is_slow_to_answer_is_not_one_that_cannot_be_read() {
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_millis(300), between: Duration::from_millis(5) };
+        let whole = "a palavra ".repeat(100);
+        // it answers, goes silent while it takes the text in, and answers again
+        let reads = std::cell::Cell::new(0);
+        let lags = || {
+            reads.set(reads.get() + 1);
+            let shown = match reads.get() { 1 => Some("a".to_string()), 2..=10 => None, _ => Some(whole.clone()) };
+            async move { shown }
+        };
+        assert!(matches!(watch_field(&lags, &|s: &String| *s == whole, &|| false, &patience, false).await, Field::Holds(_)));
+        // it could be read before the text, and not after it: nobody knows, and that is no "cannot be read"
+        assert_eq!(watch_field(&|| async { None }, &|_: &String| false, &|| false, &patience, true).await, Field::Growing);
+        // and no text is waited for longer than half a minute
+        assert_eq!(Patience::of(&"x".repeat(1_000_000)).most, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn enter_follows_a_text_in_sight_or_a_short_one_where_nothing_can_be_read() {
+        let blind = Typed { read: false, no_tree: true, letters: LONG - 1 };
+        let may = |typed| enter_may_follow(typed, true);
+        assert!(may(blind) && may(Typed { read: true, no_tree: false, letters: 20_000 }));
+        assert!(!may(Typed { letters: LONG, ..blind }), "a long one");
+        assert!(!may(Typed { no_tree: false, ..blind }), "an app that has a tree and did not answer");
+        // the other side of the rule: one line changes it
+        assert!(!enter_may_follow(blind, false) && enter_may_follow(Typed { read: true, ..blind }, false));
     }
 
     #[tokio::test]
@@ -1477,7 +1598,7 @@ pub(crate) mod tests {
         assert_eq!((short.still, short.most), (TEXT_TIMEOUT, TEXT_TIMEOUT));
         // it is there at once
         let began = Instant::now();
-        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short).await, Field::Holds(_)));
+        assert!(matches!(watch_field(&|| async { Some("bom dia".to_string()) }, &|s: &String| s == "bom dia", &|| false, &short, false).await, Field::Holds(_)));
         assert!(began.elapsed() < Duration::from_millis(15));
         // it grows for ever: the limit is the one it had, and what it holds is wrong
         let reads = std::cell::Cell::new(0);
@@ -1487,7 +1608,7 @@ pub(crate) mod tests {
             async move { Some(shown) }
         };
         let began = Instant::now();
-        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short).await, Field::Differs(_)));
+        assert!(matches!(watch_field(&grows, &|_: &String| false, &|| false, &short, false).await, Field::Differs(_)));
         assert!(began.elapsed() < TEXT_TIMEOUT + Duration::from_millis(100), "{:?}", began.elapsed());
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));

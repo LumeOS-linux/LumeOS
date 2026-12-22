@@ -163,6 +163,8 @@ pub(crate) struct SharedState {
     sent: Arc<AtomicU64>,
     /// What ran in this turn and may not run again, for every model of it.
     ran_once: Vec<Once>,
+    /// The last text of the turn may not be whole where it went: no Enter follows it.
+    unsure_text: bool,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -258,6 +260,7 @@ impl SharedState {
             proof: Proof::default(),
             sent: Arc::default(),
             ran_once: Vec::new(),
+            unsure_text: false,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -532,6 +535,15 @@ impl SharedState {
     /// What Dive may do now: what the HUD says, or less when the turn asked for less.
     pub(crate) fn mode(&self) -> DiveMode {
         if self.only_looks.is_some() { DiveMode::Guide } else { self.status.mode }
+    }
+
+    /// Whether the last text of the turn may not be whole where it went.
+    pub(crate) fn text_is_unsure(&mut self, unsure: bool) {
+        self.unsure_text = unsure && self.turn_open;
+    }
+
+    pub(crate) fn holds_enter(&self) -> bool {
+        self.unsure_text
     }
 
     /// Something may have gone out from here on.
@@ -2116,6 +2128,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
+    st.unsure_text = false;
     st.active_cancel = None;
     st.lease = None;
     st.comp_turn = None;
@@ -2208,7 +2221,7 @@ fn needs_the_windows(route: &RouteDecision) -> bool {
 
 /// Why the keys of a shortcut stay in when the window the user had in front is no longer there. It does not
 /// name the new one, which may be private.
-const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
+pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
 const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was done";
 
 async fn start_prompt_turn(
@@ -2240,6 +2253,7 @@ async fn start_prompt_turn(
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
         st.ran_once.clear();
+        st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2589,7 +2603,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("a line break here is an Enter", "o texto tinha uma quebra de linha, que ali já enviaria"),
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
-    ("the text was typed but not read back, so Enter was not pressed", "o texto foi digitado, mas não deu para conferir, então o Enter não foi apertado"),
+    (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
     ("refused: another window came to the front during this step", "outra janela apareceu na frente no meio do passo; parte do texto pode ter ido para ela"),
     ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
     ("refused: the Dive does not press this shortcut", "o Dive não usa esse atalho de teclado"),
@@ -2643,6 +2657,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
+const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
@@ -2735,6 +2750,10 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
+    }
+    if why == LEFT_WRITTEN {
+        // It is the user's now: nothing presses Enter on it later.
+        return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
     match (is_for_the_user(error), what) {
         (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
@@ -2926,6 +2945,8 @@ pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read bac
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
 const NO_WINDOW: &str = ", mas não vi a janela";
 const NO_REACTION: &str = ", mas não vi a janela responder";
+/// After a text that was sent where nothing can be read.
+const BLIND: &str = ", mas não consegui conferir na tela";
 const UNREAD: &str = ", mas não consegui conferir o que ficou no campo";
 
 /// Whether the title of a window shows the text that was searched for.
@@ -2951,8 +2972,12 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     } else if let Some(name) = line.strip_prefix("pointed at ") {
         format!("apontei para {}", target(name))
     } else if line.starts_with("typed the text") {
-        let enter = if line.starts_with("typed the text and pressed Enter") { " e apertei Enter" } else { "" };
-        format!("digitei o texto{enter}{}", if read { "" } else { UNREAD })
+        match (line.starts_with("typed the text and pressed Enter"), read) {
+            (true, true) => "digitei o texto e apertei Enter".into(),
+            (true, false) => format!("digitei o texto e enviei{BLIND}"),
+            (false, true) => "digitei o texto".into(),
+            (false, false) => format!("digitei o texto{UNREAD}"),
+        }
     } else if let Some(key) = line.strip_prefix("pressed ") {
         let keys: Vec<String> = key.split('+').map(|k| k.trim().to_string()).collect();
         key_words(&keys).map_or("apertei uma tecla".into(), |k| format!("apertei {k}"))
@@ -3351,7 +3376,8 @@ impl TurnLog {
 
     fn looks_done(&self) -> String {
         let mut out = first_up(&self.did());
-        out.push_str(". Pela imagem parece feito, mas não consegui confirmar.");
+        // It says already that nobody could look.
+        out.push_str(if out.ends_with(BLIND) { "." } else { ". Pela imagem parece feito, mas não consegui confirmar." });
         out
     }
 
@@ -4738,7 +4764,7 @@ pub(crate) async fn dispatch_ops(
 
 /// [`dispatch_ops`], and when `only` names a window, to that one or to none. `lume-comp` gets its id with the
 /// batch, for a focus that changes after this.
-async fn dispatch_to(
+pub(crate) async fn dispatch_to(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
     only: Option<&str>,
@@ -5382,6 +5408,13 @@ pub(crate) mod tests {
         fake_comp_showing(name, acquire, Vec::new())
     }
 
+    /// The state of a compositor from so many inputs on.
+    static TURNS: std::sync::Mutex<Vec<(std::path::PathBuf, usize, WmState)>> = std::sync::Mutex::new(Vec::new());
+
+    fn after_inputs(socket: &Path, count: usize, state: WmState) {
+        TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
+    }
+
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
     fn fake_comp_showing(
@@ -5397,12 +5430,14 @@ pub(crate) mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let socket = path.clone();
         let (new, cut, refused) = (name.starts_with("turn-"), name == "turn-cut", name == "turn-refused");
         tokio::spawn(async move {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
                 next_id += 1;
                 let (id, log, states) = (next_id, Arc::clone(&log), Arc::clone(&states));
+                let socket = socket.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
@@ -5414,6 +5449,11 @@ pub(crate) mod tests {
                         }
                         log.lock().unwrap().push(note);
                         let shown = || {
+                            let sent = log.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count();
+                            let turned = TURNS.lock().unwrap().iter().rev().find(|(at, count, _)| *at == socket && sent >= *count).map(|t| t.2.clone());
+                            if turned.is_some() {
+                                return turned;
+                            }
                             let mut states = states.lock().unwrap();
                             if states.len() > 1 { states.pop_front().flatten() } else { states.front().cloned().flatten() }
                         };
@@ -10147,6 +10187,94 @@ sys.stdin.read()
         STAGED.with(|s| s.borrow_mut().pop_front())
     }
 
+    mod typing_together;
+
+    /// Enter where nothing on the screen can be read, and what keeps it back.
+    mod blind_enter {
+        use super::*;
+
+        fn front(id: &str) -> WmState {
+            WmState { windows: vec![window(id, "jogo", (0, 0, 800, 600), true)], focused_window: Some(id.into()), ..WmState::default() }
+        }
+
+        /// Sends `steps` to window 1. `described` is what its app says of itself.
+        async fn asks(name: &str, described: Scene, moves: bool, steps: Value) -> (DaemonReply, Vec<Value>) {
+            let (sock, seen) = fake_comp_showing(&format!("blind-{name}"), "ok", vec![Some(front("1"))]);
+            if moves {
+                after_inputs(&sock, 1, front("2"));
+            }
+            crate::actions::tests::describe_screen(Some(described));
+            let ask = ClientRequest::McpSteps { steps: steps.as_array().unwrap().clone(), reason: None, coord_space: None };
+            let reply = dispatch_request(ask, &acting(&sock)).await;
+            crate::actions::tests::describe_screen(None);
+            let ops = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").flat_map(|r| r["ops"].as_array().unwrap().clone()).collect();
+            (reply, ops)
+        }
+
+        fn says_nothing(no_tree: bool) -> Scene {
+            let mut scene = Scene::empty(1, Some(&front("1").windows[0].clone()), "no tree");
+            scene.no_tree = no_tree;
+            scene
+        }
+
+        fn enters(ops: &[Value]) -> usize {
+            ops.iter().filter(|op| op["keys"][0] == "Return").count()
+        }
+
+        fn sends(text: &str) -> Value {
+            json!([{ "type": "type_text", "text": text, "submit": true }])
+        }
+
+        #[tokio::test]
+        async fn a_short_text_is_sent_where_the_window_says_nothing_of_itself() {
+            let (reply, ops) = asks("short", says_nothing(true), false, sends(&"a".repeat(499))).await;
+            assert!(reply.ok && enters(&ops) == 1, "{:?}", reply.error);
+            assert_eq!(ops.last().unwrap()["keys"][0], "Return", "after the text");
+            let line = reply.payload.unwrap()["done"][0].as_str().unwrap().to_string();
+            assert_eq!(super::super::told(&line, false, ""), "digitei o texto e enviei, mas não consegui conferir na tela");
+        }
+
+        async fn stays_written(name: &str, described: Scene, moves: bool, text: &str) {
+            let (reply, ops) = asks(name, described, moves, sends(text)).await;
+            assert_eq!((reply.ok, reply.error.as_deref(), enters(&ops)), (false, Some(CHECK_BEFORE_ENTER), 0));
+            assert_eq!(ops.iter().filter(|op| op["text"] == text).count(), 1, "it is there, once");
+        }
+
+        #[tokio::test]
+        async fn a_long_text_is_not() {
+            stays_written("long", says_nothing(true), false, &"a".repeat(500)).await;
+        }
+
+        #[tokio::test]
+        async fn one_in_an_app_that_did_not_answer_in_time_is_not() {
+            stays_written("silent", says_nothing(false), false, "oi").await;
+        }
+
+        #[tokio::test]
+        async fn one_that_lost_the_keyboard_on_the_way_is_not() {
+            stays_written("moved", says_nothing(true), true, "oi").await;
+        }
+
+        #[tokio::test]
+        async fn one_that_was_turned_down_is_not() {
+            let (reply, ops) = asks("refused", says_nothing(true), false, sends("turned-down")).await;
+            assert!(!reply.ok && enters(&ops) == 0, "{:?}", reply.error);
+        }
+
+        #[tokio::test]
+        async fn an_enter_of_its_own_does_not_send_it_either() {
+            for (i, steps) in [
+                json!([{ "type": "type_text", "text": "oi" }, { "type": "key", "key": "Enter" }]),
+                json!([{ "type": "type_text", "text": "oi" }, { "type": "key_combo", "keys": ["ctrl", "Return"] }]),
+            ].into_iter().enumerate() {
+                let (reply, ops) = asks(&format!("later{i}"), says_nothing(false), false, steps.clone()).await;
+                assert_eq!((reply.error.as_deref(), ops.len()), (Some(CHECK_BEFORE_ENTER), 1), "{steps}");
+                let (reply, ops) = asks(&format!("goes{i}"), says_nothing(true), false, steps).await;
+                assert!(reply.ok && ops.len() == 2, "{:?}", reply.error);
+            }
+        }
+    }
+
     /// The Fast loop from the request to its final answer, with a scripted model and compositor.
     mod fast_loop {
         use super::*;
@@ -10403,19 +10531,17 @@ sys.stdin.read()
                 let turn = run(&format!("moved{i}"), &[types, enter], vec![failed(error)]).await;
                 assert_eq!((turn.asked.len(), turn.inputs, turn.ok), (1, 0, false), "{error}");
             }
-            // the text is there and only Enter is missing: Enter may follow, the text may not
+            // the text is there and only Enter is missing: it stays there, and neither goes out later
             let unread = || {
                 let saw = Saw { typed: true, ..Saw::default() };
                 Report { saw: vec![saw], ..failed(&format!("{CHECK_BEFORE_ENTER}. Look at it")) }
             };
-            let turn = run("only-enter", &[types, enter, GIVES_UP], vec![unread()]).await;
-            assert_eq!(turn.inputs, 1);
-            let turn = run("text-again", &[types, types, GIVES_UP], vec![unread()]).await;
-            assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
-            // R-VISTO M3: written a little otherwise it is the same text
-            let other = types.replace("\"oi\"", "\" Oi \"");
-            let turn = run("text-other", &[types, &other, GIVES_UP], vec![unread()]).await;
-            assert!(turn.inputs == 0 && turn.asked[2].contains(REPEATED), "{}", turn.answer);
+            for (i, next) in [enter, types].into_iter().enumerate() {
+                let turn = run(&format!("only-enter{i}"), &[types, next], vec![unread()]).await;
+                assert_eq!((turn.asked.len(), turn.inputs, turn.ok), (1, 0, false));
+                assert!(turn.answer.starts_with("Escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro. Confira e envie você mesmo."), "{}", turn.answer);
+                assert!(CLIMBED.with(|c| c.borrow().is_empty()), "no other model takes it further");
+            }
         }
 
         #[tokio::test]
@@ -10611,7 +10737,7 @@ sys.stdin.read()
             assert!(turn.asked[1].contains(r#""done":["clicked"#) && turn.asked[1].contains(r#""not_done":[{"element":77"#), "{}", turn.asked[1]);
             assert!(!turn.ok && turn.answer.contains("O que fiz: cliquei em um ponto da tela"), "{}", turn.answer);
             // Enter and typed text neither
-            for (i, step) in [r#"{"type":"key","key":"Return"}"#, r#"{"type":"type_text","text":"oi","submit":true}"#].iter().enumerate() {
+            for (i, step) in [r#"{"type":"key","key":"Return"}"#, r#"{"type":"type_text","text":"oi"}"#].iter().enumerate() {
                 let batch = format!(r#"{{"ops":[{step},{{"type":"click","element":77}}]}}"#);
                 let again = format!(r#"{{"ops":[{step}]}}"#);
                 let turn = run(&format!("half-{i}"), &[&batch, &again, GIVES_UP], vec![]).await;

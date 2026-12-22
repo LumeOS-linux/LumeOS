@@ -300,7 +300,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 37] = [
+    const ABOUT_THE_WAY: [&str; 36] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -340,7 +340,6 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "a step of this plan already ran for this request",
         "NOT done: ",
         "already done: ",
-        "the text was typed but not read back, so Enter was not pressed",
     ];
     // The target by its name, which the page wrote. Only these: anything else that begins with a name
     // may be a rule.
