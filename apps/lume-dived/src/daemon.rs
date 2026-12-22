@@ -1219,10 +1219,11 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
-/// Why the Dive only focuses and scrolls an app, for the user. Its file may be changed without root,
-/// or it runs through another program and only its own word says what it is.
-pub(crate) const SHOWN_ONLY: &str =
-    "Dive cannot be sure of what this app runs, so it only brings it up and scrolls it, without clicking or typing";
+/// Why the Dive only opens, focuses and scrolls an app, and what is left to do: the model gets it and
+/// the user reads it. Its file may be changed without root, or it runs through another program and only
+/// its own word says what it is.
+pub(crate) const SHOWN_ONLY: &str = "Neste app eu ainda não clico nem digito, porque não consigo conferir o que ele roda. \
+     Posso abrir, trazer para a frente e rolar; o clique e o texto ficam com você.";
 
 /// The names a window goes by, its `app_id` or class and the program behind it, and why the Dive
 /// holds back from that program. A name only ever makes it stricter: a program chooses its `app_id`,
@@ -1239,7 +1240,7 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     };
     // One that was updated or removed while it runs is still told by its name, and gets no clicks.
     let name = name.trim_end_matches(" (deleted)").to_string();
-    let mut why = (runs_code(&name) || !is_installed(w.pid, exe)).then_some(SHOWN_ONLY);
+    let mut why = (runs_code(&name) || !(is_installed(w.pid, exe) || is_of_lumeos(w.pid, exe, &home()))).then_some(SHOWN_ONLY);
     if runs_others(&name) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).unwrap_or_default();
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
@@ -1257,9 +1258,44 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
 /// The path alone proves nothing: a sandbox of the user can put a file of theirs at `/usr/bin`. A
 /// file that was replaced or removed while it runs is not there any more.
 fn is_installed(pid: u32, exe: &Path) -> bool {
+    runs_this(pid, exe) && exe.ancestors().all(only_root_changes)
+}
+
+/// Whether `exe` is still the very file the process `pid` runs, and not another one at its path.
+fn runs_this(pid: u32, exe: &Path) -> bool {
     let Ok(running) = fs::metadata(format!("/proc/{pid}/exe")) else { return false };
     let same = fs::symlink_metadata(exe).is_ok_and(|m| m.is_file() && (m.dev(), m.ino()) == (running.dev(), running.ino()));
-    exe.is_absolute() && same && exe.ancestors().all(only_root_changes)
+    exe.is_absolute() && same
+}
+
+/// The apps of LumeOS that `install.sh` puts in `~/.local/bin` and that get clicks and keys there as
+/// if they were installed for everybody. Fixed here: no setting adds a name.
+///
+/// This is trust in a path, not in a program: whoever may write to that folder may put another program
+/// at one of these names. None of them may run a command or a program the Dive names, so the terminal
+/// (`lume-term`), the Dive itself and the monitor, which kills processes, never belong here. An app
+/// that can be led to run something enters only with the refusal of that act.
+const OF_LUMEOS: [&str; 3] = ["lume-calc", "lume-player", "lume-viewer"];
+
+/// Whether the process `pid` runs one of [`OF_LUMEOS`] from exactly `~/.local/bin`, and nobody but
+/// the user and root can change that file or a folder from it up to `home`.
+fn is_of_lumeos(pid: u32, exe: &Path, home: &Path) -> bool {
+    let ours = |path: &Path| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|m| !m.is_symlink() && [0, current_uid()].contains(&m.uid()) && m.mode() & 0o022 == 0)
+    };
+    OF_LUMEOS.iter().any(|name| exe == home.join(".local/bin").join(name))
+        && runs_this(pid, exe)
+        && exe.ancestors().take_while(|path| path.starts_with(home)).all(ours)
+}
+
+/// The home of the user as the kernel names it, with no link in it. Empty when there is none.
+fn home() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(home) = tests::HOME.with_borrow(Clone::clone) {
+        return home;
+    }
+    std::env::var_os("HOME").and_then(|home| fs::canonicalize(home).ok()).unwrap_or_default()
 }
 
 /// Whether only root may write to this file or folder, and it is no link to somewhere else. An
@@ -4072,7 +4108,19 @@ pub(crate) mod tests {
     pub(crate) fn installed_app() -> u32 {
         static APP: std::sync::OnceLock<std::process::Child> = std::sync::OnceLock::new();
         let start = || std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn().unwrap();
-        APP.get_or_init(start).id()
+        APP.get_or_init(|| running(start())).id()
+    }
+
+    /// `app` once `/proc` says what it runs. For some microseconds after `spawn` it can still say that it
+    /// is this test (seen in 2 of 5000).
+    fn running(app: std::process::Child) -> std::process::Child {
+        let own = fs::read_link("/proc/self/exe").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while fs::read_link(format!("/proc/{}/exe", app.id())).is_ok_and(|exe| exe == own) {
+            assert!(Instant::now() < until, "it never started");
+            std::thread::yield_now();
+        }
+        app
     }
 
     fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
@@ -4080,7 +4128,7 @@ pub(crate) mod tests {
             // another test may be starting a program with this file still open for writing
             match std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()).spawn() {
                 Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
-                app => return app.unwrap(),
+                app => return running(app.unwrap()),
             }
         }
     }
@@ -4556,6 +4604,8 @@ sys.stdin.read()
             w.pid = app.id();
             (hands_off(&w), kinds_of_touch(app_id, app.id()))
         };
+        // what is said is what is done: it opens, comes up and scrolls, and gets no click and no text
+        assert!(SHOWN_ONLY.contains("não clico nem digito") && SHOWN_ONLY.contains("abrir, trazer para a frente e rolar"));
         for app_id in ["firefox", "lume-files"] {
             assert_eq!(own_app(app_id), (Some(SHOWN_ONLY), SHOWS), "{app_id}");
         }
@@ -4567,6 +4617,83 @@ sys.stdin.read()
         fs::write(&own, "").unwrap();
         assert_eq!(own_app("lume-files"), (Some(SHOWN_ONLY), SHOWS));
         let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+    }
+
+    thread_local! {
+        /// The home of the user, for one test.
+        pub(super) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn the_apps_of_lumeos_get_clicks_only_from_their_own_place() {
+        let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-home-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(bin.join("sub")).unwrap();
+        let mode = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        for dir in [&home, &home.join(".local"), &bin, &bin.join("sub")] {
+            mode(dir, 0o755);
+        }
+        HOME.set(Some(home.clone()));
+        let put = |path: &Path| {
+            fs::copy(fs::canonicalize("/usr/bin/cat").unwrap(), path).unwrap();
+            mode(path, 0o755);
+        };
+        // what the Dive does to the window of the program at `path`, that says it is the calculator
+        let from = |path: &Path| {
+            let mut app = start(path, &[]);
+            let touched = kinds_of_touch("org.lumeos.calc", app.id());
+            let _ = (app.kill(), app.wait());
+            touched
+        };
+        for name in ["lume-calc", "lume-player", "lume-viewer"] {
+            put(&bin.join(name));
+            assert_eq!(from(&bin.join(name)), ALL, "{name}");
+        }
+        // another program there, one that only looks like it, and the right name somewhere else
+        for path in ["notas", "lume-calc2", "Lume-calc", "sub/lume-calc", "../lume-calc", "../../lume-calc"] {
+            let path = bin.join(path);
+            put(&path);
+            assert_eq!(from(&path), SHOWS, "{}", path.display());
+        }
+        // what runs commands stays as it was, there too
+        for (name, touched) in [("lume-term", NOTHING), ("foot", NOTHING), ("asterly-pyxis", SHOWS), ("lume-dive", SHOWS), ("lume-monitor", SHOWS)] {
+            put(&bin.join(name));
+            assert_eq!(from(&bin.join(name)), touched, "{name}");
+        }
+        let calc = bin.join("lume-calc");
+        // a window that says it is a terminal is one, whoever runs it
+        let mut app = start(&calc, &[]);
+        // a sandbox can show another program at this path: the file that runs has to be this one
+        let mut other = start(&bin.join("notas"), &[]);
+        assert!(is_of_lumeos(app.id(), &calc, &home) && !is_of_lumeos(other.id(), &calc, &home));
+        let _ = (other.kill(), other.wait());
+        assert_eq!(kinds_of_touch("lume-term", app.id()), NOTHING);
+        // updated while it runs: gone, and then another file in its place
+        fs::remove_file(&calc).unwrap();
+        assert_eq!(kinds_of_touch("org.lumeos.calc", app.id()), SHOWS, "gone");
+        put(&calc);
+        assert_eq!(kinds_of_touch("org.lumeos.calc", app.id()), SHOWS, "replaced");
+        let _ = (app.kill(), app.wait());
+        assert_eq!(from(&calc), ALL, "and opened again");
+        // somebody else may change it, or a folder on the way
+        for path in [&calc, &bin, &home.join(".local"), &home] {
+            for open in [0o775, 0o757] {
+                mode(path, open);
+                assert_eq!(from(&calc), SHOWS, "{open:o} {}", path.display());
+            }
+            mode(path, 0o755);
+        }
+        // a link there leads to a file somewhere else
+        fs::remove_file(&calc).unwrap();
+        std::os::unix::fs::symlink(bin.join("notas"), &calc).unwrap();
+        assert_eq!(from(&calc), SHOWS, "a link");
+        fs::remove_file(&calc).unwrap();
+        put(&calc);
+        // the home of somebody else
+        HOME.set(Some(home.join("other")));
+        assert_eq!(from(&calc), SHOWS, "another home");
+        HOME.set(None);
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
