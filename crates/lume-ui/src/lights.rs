@@ -352,6 +352,27 @@ pub fn zoom() {
     });
 }
 
+fn resize_payload(width: f32, height: f32) -> String {
+    let (width, height) = (width.round() as i32, height.round() as i32);
+    format!("{{\"op\":\"action\",\"action\":{{\"type\":\"resize_focused\",\"width\":{width},\"height\":{height}}}}}\n")
+}
+
+/// The app's own window, which has the focus, `width` by `height`: on
+/// `lume-comp`, whose floating windows are told they are tiled and so cannot
+/// size themselves (winit refuses). Waits for its answer (not for the UI
+/// thread): `false` when it is another compositor, or one that cannot, or the
+/// window has its place from the layout.
+pub fn resize(width: f32, height: f32) -> bool {
+    let Some(sock) = lume_comp_socket() else { return false };
+    match send_lume_comp(&sock, &resize_payload(width, height)) {
+        Ok(()) => true,
+        Err(err) => {
+            log::info!("lume-comp left the window as it is: {err}");
+            false
+        }
+    }
+}
+
 /// The window-menu chevron (matching hyprbars' `⌄` button): on `lume-comp` sends
 /// `open_window_menu`; on Hyprland opens `lume-bar`'s WindowMenu under the pointer.
 pub fn window_menu() {
@@ -508,7 +529,10 @@ fn lume_comp_action_payload(action_type: &str) -> String {
 }
 
 fn send_lume_comp_action_at(path: &Path, action_type: &str) -> std::io::Result<()> {
-    let payload = lume_comp_action_payload(action_type);
+    send_lume_comp(path, &lume_comp_action_payload(action_type))
+}
+
+fn send_lume_comp(path: &Path, payload: &str) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
@@ -672,6 +696,10 @@ mod tests {
         assert_eq!(
             lume_comp_action_payload("toggle_maximize_focused"),
             "{\"op\":\"action\",\"action\":{\"type\":\"toggle_maximize_focused\"}}\n"
+        );
+        assert_eq!(
+            resize_payload(620.0, 540.0),
+            "{\"op\":\"action\",\"action\":{\"type\":\"resize_focused\",\"width\":620,\"height\":540}}\n"
         );
 
         // Live Unix socket roundtrip for all three actions + error propagation

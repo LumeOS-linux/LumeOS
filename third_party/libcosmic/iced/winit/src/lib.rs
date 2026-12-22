@@ -2515,13 +2515,25 @@ where
             }
             window::Action::Resize(id, size) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    let _ = window.raw.request_surface_size(
+                    let before = window.raw.surface_size();
+                    // A size given back is in force already, with no event of
+                    // its own to follow (Wayland, a floating window): it is
+                    // told here as one.
+                    if let Some(now) = window.raw.request_surface_size(
                         winit::dpi::LogicalSize {
                             width: size.width,
                             height: size.height,
                         }
                         .into(),
-                    );
+                    ) && now != before
+                    {
+                        control_sender
+                            .start_send(Control::Winit(
+                                window.raw.id(),
+                                WindowEvent::SurfaceResized(now),
+                            ))
+                            .expect("Send resize event");
+                    }
                 }
             }
             window::Action::SetMinSize(id, size) => {

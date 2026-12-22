@@ -49,7 +49,9 @@ const HISTORY_ID: &str = "lume-calc-history";
 const KEY: f32 = 65.0;
 /// Its largest, in a window made larger.
 const KEY_MAX: f32 = 90.0;
-const KEY_MIN: f32 = 40.0;
+const KEY_MIN: f32 = 25.0;
+/// The shortest window: its keys are this large.
+const KEY_LOW: f32 = 40.0;
 const GAP: f32 = 10.0;
 const PAD: f32 = 15.0;
 const ROWS: usize = 5;
@@ -98,7 +100,7 @@ fn main() -> cosmic::iced::Result {
     let expression = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let settings = Settings::default()
         .size(Size::new(width(prefs.advanced, false), HEIGHT))
-        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(HEIGHT - 5.0 * (KEY - KEY_MIN)));
+        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(HEIGHT - ROWS as f32 * (KEY - KEY_LOW)));
     cosmic::app::run::<App>(lume_ui::settings(settings), (prefs, expression))
 }
 
@@ -283,6 +285,10 @@ enum Message {
     ClearHistory,
     /// The history's column, shown or not.
     ToggleHistory,
+    /// Whether the compositor gives the window the size asked for.
+    Resized(Size, bool),
+    /// It had the time to.
+    Settle,
     Advanced(bool),
     /// Esc anywhere.
     Escape,
@@ -371,8 +377,9 @@ struct App {
     epoch: u64,
     busy: bool,
     size: Size,
-    /// A size was asked for and is not here yet: the keys keep theirs.
-    resizing: bool,
+    /// What is drawn: the mode and the history asked for, once the window has
+    /// the size for them.
+    drawn: (bool, bool),
 }
 
 impl App {
@@ -473,28 +480,37 @@ impl App {
 
     /// The history's width, when it is shown and the window has the room.
     fn history_w(&self) -> f32 {
-        let w = if self.history_open { HISTORY_W } else { 0.0 };
-        if self.resizing || self.size.width - w >= width(false, false) - 1.0 { w } else { 0.0 }
+        if self.drawn.1 && self.size.width - HISTORY_W >= width(false, false) - 1.0 { HISTORY_W } else { 0.0 }
     }
 
     fn key_size(&self) -> f32 {
-        if self.resizing {
-            return KEY;
-        }
         let room = Size::new(
             self.size.width - self.history_w() - 2.0 * PAD,
             self.size.height - framed::STRIP_H - DISPLAY_H - PAD,
         );
-        key_size(room, cols(self.advanced))
+        key_size(room, cols(self.drawn.0))
     }
 
-    /// The window at the width its mode and its history take, as tall as it is.
+    /// The window at the width its mode and its history take, as tall as it
+    /// is. They are drawn once it is there, or stays as it was.
     fn fit_window(&mut self) -> Task<Message> {
-        let Some(id) = self.core.main_window_id() else { return Self::focus() };
         let to = Size::new(width(self.advanced, self.history_open), self.size.height);
-        // Maximized or tiled, it keeps its size: nothing to wait for.
-        self.resizing = !self.core.window.is_maximized && (to.width - self.size.width).abs() > 1.0;
-        Task::batch([iced::window::resize(id, to), Self::focus()])
+        if (to.width - self.size.width).abs() < 1.0 || self.core.window.is_maximized {
+            self.settle();
+            return Self::focus();
+        }
+        let asked = cosmic::task::future(async move {
+            let there = tokio::task::spawn_blocking(move || lume_ui::lights::resize(to.width, to.height)).await;
+            Message::Resized(to, there.unwrap_or(false))
+        });
+        Task::batch([asked, Self::focus()])
+    }
+
+    fn settle(&mut self) {
+        if self.drawn != (self.advanced, self.history_open) {
+            self.drawn = (self.advanced, self.history_open);
+            self.follow = true;
+        }
     }
 
     fn capsule(&self, icon: Symbol, on: bool, message: Message) -> Element<'_, Message> {
@@ -663,7 +679,7 @@ impl App {
                     .into(),
             );
         }
-        if self.advanced {
+        if self.drawn.0 {
             let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
             line.push(text::emphasized(unit, text::Style::Subheadline).class(cosmic::theme::Text::Color(colors.subtle)).into());
         }
@@ -703,7 +719,7 @@ impl App {
     fn keypad(&self, d: f32) -> Element<'_, Message> {
         let colors = self.colors();
         let rows = (0..ROWS).map(|row| {
-            let functions = FUNCTIONS.chunks(SCIENTIFIC_COLS - BASIC_COLS).nth(row).filter(|_| self.advanced);
+            let functions = FUNCTIONS.chunks(SCIENTIFIC_COLS - BASIC_COLS).nth(row).filter(|_| self.drawn.0);
             let basic = BASIC.chunks(BASIC_COLS).nth(row);
             let keys = functions.into_iter().chain(basic).flatten().map(|pad| self.key_view(pad, d, &colors));
             widget::row::with_children(keys.collect::<Vec<_>>()).spacing(GAP).into()
@@ -778,7 +794,7 @@ impl cosmic::Application for App {
             lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
             size: Size::new(width(prefs.advanced, false), HEIGHT),
-            resizing: false,
+            drawn: (prefs.advanced, false),
             history_open: false,
             prefs,
             expression: String::new(),
@@ -805,7 +821,7 @@ impl cosmic::Application for App {
 
     fn on_window_resize(&mut self, _: iced::window::Id, width: f32, height: f32) {
         self.size = Size::new(width, height);
-        self.resizing = false;
+        self.settle();
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -892,9 +908,20 @@ impl cosmic::Application for App {
             }
             Message::ToggleHistory => {
                 self.history_open = !self.history_open;
-                self.follow = true;
                 return self.fit_window();
             }
+            Message::Resized(to, given) => {
+                if !given && let Some(id) = self.core.main_window_id() {
+                    // Another compositor: the window asks for itself.
+                    return Task::batch([iced::window::resize(id, to), cosmic::task::message(Message::Settle)]);
+                }
+                // The size comes on its own; it may be the one there was (a limit).
+                return cosmic::task::future(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Message::Settle
+                });
+            }
+            Message::Settle => self.settle(),
             Message::Advanced(advanced) => {
                 if self.advanced != advanced {
                     self.advanced = advanced;
@@ -953,10 +980,10 @@ impl cosmic::Application for App {
     fn view(&self) -> Element<'_, Message> {
         let colors = self.colors();
         let d = self.key_size();
-        let keys_w = keys_across(cols(self.advanced), d);
+        let keys_w = keys_across(cols(self.drawn.0), d);
         // The display is as wide as the keys, both in the middle of a larger window.
         let body = widget::column::with_children(vec![self.display(keys_w - 2.0 * TEXT_IN), self.keypad(d)]).width(keys_w);
-        let body = container(body).center_x(Length::Fill).align_y(Alignment::End).height(Length::Fill);
+        let body = container(body).center(Length::Fill);
         let body = body.padding(Padding { bottom: PAD, ..Default::default() });
         let mut page = vec![widget::column::with_children(vec![self.toolbar(), body.into()]).width(Length::Fill).into()];
         if self.history_w() > 0.0 {

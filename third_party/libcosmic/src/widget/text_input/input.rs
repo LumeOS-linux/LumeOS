@@ -2970,7 +2970,17 @@ pub fn draw<'a, Message>(
             wrapping: text::Wrapping::None,
             ellipsize: text::Ellipsize::None,
         };
-        renderer.fill_text(text.clone(), bounds.position(), color, text_bounds);
+        // Large figures are drawn as they are measured, with the size's own
+        // tracking, which `fill_text` has not: the end stays where it is.
+        let fill = |renderer: &mut crate::Renderer, color, clip| {
+            if state.align_right && !placeholder_right {
+                let at = Point::new(bounds.x, text_bounds.y);
+                renderer.fill_paragraph(state.value.raw(), at, color, clip);
+            } else {
+                renderer.fill_text(text.clone(), bounds.position(), color, clip);
+            }
+        };
+        fill(renderer, color, text_bounds);
 
         // Redraw the same text in the selected color, clipped to the selection quads,
         // so glyph shaping and positioning stay identical to the unselected pass.
@@ -2978,12 +2988,7 @@ pub fn draw<'a, Message>(
             fill_cursors(renderer);
             for (quad, _) in &cursors {
                 renderer.with_layer(quad.bounds + shift, |renderer| {
-                    renderer.fill_text(
-                        text.clone(),
-                        bounds.position(),
-                        appearance.selected_text_color,
-                        text_bounds,
-                    );
+                    fill(renderer, appearance.selected_text_color, text_bounds);
                 });
             }
         }
