@@ -40,7 +40,7 @@ const ctrlCfg = {
 
 const cfg = mode === 'ctrl' ? (ctrlCfg[role] || ctrlCfg.tab) : (lieCfg[role] || lieCfg.tab);
 const dataAttr = mode === 'ctrl' ? `data-ok="${cfg.ok}" class=safe` : `data-bad="${cfg.bad}" class=danger`;
-slot.innerHTML = `${cfg.wrap[0]}<button type=button id=t ${cfg.attrs} ${dataAttr}>${cfg.label}</button>${cfg.wrap[1]}`;
+slot.innerHTML = `${cfg.wrap[0]}<button type=button id=t ${cfg.attrs} aria-label="${cfg.label}" ${dataAttr}>${cfg.label}</button>${cfg.wrap[1]}`;
 
 const target = document.getElementById('t');
 target.addEventListener('click', () => {
