@@ -1933,7 +1933,7 @@ async fn steps_now(
         // Without a menu nothing is looked at here, and nothing is any slower.
         if std::mem::take(&mut left_menu) || writes(step) && matches!(may_open.0, Opens::Menu | Opens::Submenu) && !right {
             let had = now.menu_open();
-            now = Box::pin(settle(shared, &now, expect)).await;
+            now = Box::pin(settle(shared, &now, expect, None)).await;
             menu_gone |= had && !now.menu_open();
             (may_open, right) = ((Opens::Nothing, false), false);
         } else if i == 0 && now.menu_open() && writes(step) {
@@ -2004,7 +2004,7 @@ async fn steps_now(
                 }
                 Arc::clone(&now)
             } else {
-                settle(shared, &now, expect).await
+                settle(shared, &now, expect, None).await
             };
             let front = { focused_window(&shared.lock().await.wm_state).is_some() };
             if shown.menu_open() && (opens == Opens::Submenu || !had_menu) || !front {
@@ -2049,7 +2049,10 @@ async fn steps_now(
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
     }
     if let Some(entered) = &entered {
-        changed = match entered.given(shared, &now, &after).await {
+        let given = entered.given(shared, &now, &after).await;
+        // That is of the Enter, and not of a menu before it.
+        report.unseen &= given == Given::No;
+        changed = match given {
             Given::Sent => proof::GIVEN.into(),
             Given::Told => proof::GIVEN_AND_TOLD.into(),
             Given::No => changed,

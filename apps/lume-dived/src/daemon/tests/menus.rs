@@ -705,3 +705,39 @@ async fn an_element_is_not_touched_while_no_window_has_the_keyboard() {
         assert_eq!(Brake::admit(&shared, &action).await.err().as_deref(), Some(NO_FRONT), "{touch:?}");
     }
 }
+
+/// The user holds the button and goes to another window: the wait for the button and the one for the window add up to no
+/// more than one of each, Esc twice cuts both, and nothing goes to the other window.
+#[tokio::test]
+async fn a_button_held_and_a_window_in_doubt_have_one_end() {
+    for esc in [true, false] {
+        let name = if esc { "holds-doubt-esc" } else { "holds-doubt" };
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let lease = turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        after_inputs(&sock, 3, showing(&["grabbed", "2"], Some("2")));
+        let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 100, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+        let step = async { (in_task(epoch, dispatch_request(click, &shared)).await, Instant::now()) };
+        let stop = async {
+            until_sent(&seen, 3).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut st = shared.lock().await;
+            assert!(st.front.doubt.is_some(), "{name}: it waits for the window");
+            if esc {
+                aborted(&mut st, lease, DiveAbortReason::DoubleEscape);
+            }
+            Instant::now()
+        };
+        let both = async { tokio::join!(step, stop) };
+        let ((reply, over), stopped) = tokio::time::timeout(Duration::from_secs(12), both).await.expect("it has an end");
+        let took = over.duration_since(stopped);
+        println!("{name}: {took:?} {:?}", reply.error);
+        assert!(!reply.ok && took < Duration::from_millis(if esc { 400 } else { 4500 }), "{name}: {took:?} {reply:?}");
+        let (ok, why) = finished(&mut events).await;
+        assert!(!ok && (why == ESCAPED) == esc, "{name}: {why}");
+        assert!(targets(&seen).iter().all(|to| to == "grabbed") && inputs(&seen) == 3, "{name}: {:?}", targets(&seen));
+    }
+}
