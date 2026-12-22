@@ -1144,6 +1144,10 @@ async fn resolve_inner(
             (_, Some(cap)) => remap_point(&cap, space, &mut x, &mut y),
             (_, None) => return Err("coordinates need a dive_see capture first".into()),
         }
+        if space == Some("global") && shared.lock().await.looks_first() {
+            // It was decided on a window that closed since, and nothing else says of which one it is.
+            return Err(LOOK_AGAIN.into());
+        }
         let on = [DiveInputOp::PointerMoveAbs { x, y }];
         // A point of a picture is for the window that was there, wherever that one is now. Who does not say what
         // the point is of got it from the picture.
@@ -1237,10 +1241,23 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
     const HELD_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
     let ops = [op];
     let by = Instant::now() + HELD_WITHIN;
+    // The window beside may be none of the request, and is not asked then: only a menu over it is.
+    let front = aimed.menu_of.clone();
+    let only_a_menu = front.is_some() && !shared.lock().await.may_act_on(&aimed.window.id, false);
     loop {
-        let mut sent = try_send(shared, &ops, &aimed.window).await;
-        if let (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) =
-            (&sent, aimed.menu_of.clone())
+        let mut sent = match &front {
+            Some(front) if only_a_menu => try_send(shared, &ops, front).await,
+            _ => try_send(shared, &ops, &aimed.window).await,
+        };
+        if only_a_menu {
+            match &sent {
+                Ok(()) => aimed.window = Pinned::anywhere(&front.as_ref().expect("asked").id),
+                // No menu is there, so it was for that window: the request ends.
+                Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => sent = try_send(shared, &ops, &aimed.window).await,
+                Err(_) => {}
+            }
+        } else if let (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) =
+            (&sent, front.clone())
         {
             sent = try_send(shared, &ops, &front).await;
             if sent.is_ok() {

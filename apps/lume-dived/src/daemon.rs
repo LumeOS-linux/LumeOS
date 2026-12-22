@@ -569,20 +569,35 @@ impl SharedState {
     /// rest of a request that lost its window may still be told.
     pub(crate) fn keeps_off(&mut self, id: &str, whole: bool) -> bool {
         let front = &self.front;
-        let known = front.known || !front.ours.is_empty();
-        // That the Dive went to it does not say that it is the one to close.
-        let guessed = whole && front.chosen.as_deref() == Some(id) && !front.mentioned.contains(id);
-        let ours = front.ours.contains(id) && !guessed || whole && (front.mentioned.contains(id) || front.all && front.began.contains_key(id));
-        let off = self.turn_open && self.mode() == DiveMode::Act && known && !ours;
-        if off && let Some(alike) = front.alike.iter().find(|alike| whole && alike.contains(id)) {
+        if self.may_act_on(id, whole) {
+            return false;
+        }
+        if let Some(alike) = front.alike.iter().find(|alike| whole && alike.contains(id)) {
             let which = self.wm_state.windows.iter().filter(|w| alike.contains(&w.id)).map(|w| called(w, &self.config)).collect();
             self.front.which = which;
             self.leave(Left::Which);
-        } else if off {
+        } else {
             let gone = front.away.as_ref().is_some_and(|away| !self.wm_state.windows.iter().any(|w| w.id == *away));
             self.leave(if gone { Left::Closed } else { Left::PutAway });
         }
-        off
+        true
+    }
+
+    /// Whether an act may go to the window `id`, or be on the whole of it.
+    pub(crate) fn may_act_on(&self, id: &str, whole: bool) -> bool {
+        let front = &self.front;
+        if !self.turn_open || self.mode() != DiveMode::Act || !front.known && front.ours.is_empty() {
+            return true;
+        }
+        // That the Dive went to it does not say that it is the one to close.
+        let guessed = whole && front.chosen.as_deref() == Some(id) && !front.mentioned.contains(id);
+        front.ours.contains(id) && !guessed || whole && (front.mentioned.contains(id) || front.all && front.began.contains_key(id))
+    }
+
+    /// Whether the window the model decided on is gone, and another one is in front that it did not see yet.
+    pub(crate) fn looks_first(&self) -> bool {
+        let front = in_front(&self.wm_state).map(|w| &w.id);
+        front.is_some_and(|front| self.front.ours.contains(front)) && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
     }
 
     /// Whose the window in front is, as far as the request knows.
@@ -1172,6 +1187,8 @@ struct Front {
     alike: Vec<HashSet<String>>,
     /// The titles of those that the user has to choose from.
     which: Vec<String>,
+    /// What came to the front because the one over it closed.
+    uncovered: Option<String>,
     /// The one of several of a program that the user named: the Dive went there first.
     chosen: Option<String>,
     /// The user said all the windows, or a desktop, and which.
@@ -1429,6 +1446,7 @@ impl Front {
         }
         let from = self.doubt.take().map_or_else(|| before.clone(), |doubt| doubt.from);
         let gone = !before.is_empty() && !there(wm, &before);
+        self.uncovered = Some(now.id.clone()).filter(|_| gone && self.began.contains_key(&before) && self.stood.contains_key(&now.id));
         if !self.stood.contains_key(&now.id) {
             let same = program == self.program || program.1 != 0 && program.1 == now.pid;
             let opened = self.opening.as_ref().is_some_and(|opening| opening.is_its(now) && opening.awaited());
@@ -6773,6 +6791,10 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
                             }
+                            // no menu of it is under the point
+                            Some("dive_input") if req["target_window_id"] == "no-menu" => {
+                                json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
                             // it never answers
                             Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
@@ -11074,6 +11096,11 @@ pub(crate) mod tests {
                 let there = lume_wm::WmAction::FocusWindow { id: "2".into() };
                 assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
             }
+            if goes_on {
+                // the point was worked out on the one that closed, and nothing in it says so
+                let first = in_task(epoch, dispatch_request(click(), &shared)).await;
+                assert_eq!((first.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1), "{first:?}");
+            }
             let reply = in_task(epoch, dispatch_request(click(), &shared)).await;
             assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {reply:?}");
             if !goes_on {
@@ -11529,6 +11556,31 @@ pub(crate) mod tests {
         let config = DiveConfig { blocked_app_ids: vec!["signal".into()], ..DiveConfig::default() };
         for (title, app, name) in [("Ana", "signal", "«signal»"), ("Mapa", "firefox", "«Mapa»"), (" ", "firefox", "«firefox»")] {
             assert_eq!(called(&WmWindow { title: title.into(), app_id: app.into(), ..WmWindow::default() }, &config), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_menu_over_a_window_that_is_not_of_the_request_is_clicked_all_the_same() {
+        // the one beside, the one in front, the program beside, where the click goes, and why the request ends
+        for (name, beside, menu, app, to, ends) in [
+            ("menu", "2", "1", "firefox", vec!["1"], None),
+            ("terminal", "2", "1", "foot", vec![], None),
+            ("no-menu", "2", "no-menu", "firefox", vec!["no-menu"], Some(Left::PutAway)),
+        ] {
+            let mut both = alone(menu, "firefox", (0, 0, 400, 600));
+            both.windows.push(window(beside, app, (400, 0, 400, 600), false));
+            let name = format!("menu-open-turn-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(both.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            describes_nothing(menu);
+            let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 450, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+            let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+            assert_eq!((reply.ok, targets(&seen)), (name.ends_with("turn-menu"), to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
+            assert_eq!(shared.lock().await.left, ends, "{name}");
+            crate::actions::tests::describe_screen(None);
         }
     }
 
