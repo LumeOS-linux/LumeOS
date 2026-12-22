@@ -15,7 +15,7 @@ use winit::event::{Ime, WindowEvent};
 use winit::window::{ImePurpose, WindowId};
 
 use crate::event_loop::state::SctkState;
-use crate::platform_specific::wayland::ime::{Commit, Outcome, Request};
+use crate::platform_specific::wayland::ime::{Commit, Outcome, Request, Target};
 use crate::sctk_event::SctkEvent;
 
 pub struct TextInputManager {
@@ -106,13 +106,23 @@ impl Dispatch<ZwpTextInputV3, (), SctkState> for TextInputManager {
 impl SctkState {
     /// A surface asks for text, changes what it asked for or no longer does.
     pub(crate) fn request_ime(&mut self, surface: ObjectId, request: Request) {
-        let targets = self
-            .ime
-            .entered()
-            .map(|entered| self.ime_targets(entered))
-            .unwrap_or_default();
+        let targets = self.current_ime_targets();
         let outcome = self.ime.request(surface, request, &targets);
         self.apply_ime(outcome);
+    }
+
+    /// A subsurface moved, and the cursor of its text field with it.
+    pub(crate) fn subsurface_moved(&mut self) {
+        let targets = self.current_ime_targets();
+        let outcome = self.ime.sync(&targets);
+        self.apply_ime(outcome);
+    }
+
+    fn current_ime_targets(&self) -> Vec<Target<ObjectId>> {
+        self.ime
+            .entered()
+            .map(|entered| self.ime_targets(entered))
+            .unwrap_or_default()
     }
 
     /// Lets the text input go, with the seat or its last device.
@@ -125,8 +135,9 @@ impl SctkState {
     }
 
     /// The surfaces the keys typed in `surface` go to: its subsurfaces get
-    /// them too, and those that steal the keyboard come first.
-    fn ime_targets(&self, surface: &ObjectId) -> Vec<ObjectId> {
+    /// them too, and those that steal the keyboard come first. A subsurface has
+    /// none of its own (see [`Self::get_subsurface`]).
+    fn ime_targets(&self, surface: &ObjectId) -> Vec<Target<ObjectId>> {
         let subsurfaces = |steals: bool| {
             self.subsurfaces
                 .iter()
@@ -134,11 +145,17 @@ impl SctkState {
                     s.steals_keyboard_focus == steals
                         && s.instance.parent.id() == *surface
                 })
-                .map(|s| s.instance.wl_surface.id())
+                .map(|s| Target {
+                    surface: s.instance.wl_surface.id(),
+                    offset: s.position,
+                })
         };
 
         subsurfaces(true)
-            .chain(std::iter::once(surface.clone()))
+            .chain(std::iter::once(Target {
+                surface: surface.clone(),
+                offset: (0, 0),
+            }))
             .chain(subsurfaces(false))
             .collect()
     }

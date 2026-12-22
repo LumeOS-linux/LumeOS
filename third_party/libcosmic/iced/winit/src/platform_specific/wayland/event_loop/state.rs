@@ -333,6 +333,8 @@ pub struct SctkSubsurface {
     pub(crate) id: core::window::Id,
     pub(crate) instance: SubsurfaceInstance,
     pub(crate) settings: SctkSubsurfaceSettings,
+    /// lume: where it was last put in its parent.
+    pub(crate) position: (i32, i32),
 }
 
 #[derive(Debug)]
@@ -1919,6 +1921,8 @@ impl SctkState {
                             b.x = x as f32;
                             b.y = y as f32;
                         }
+                        subsurface.position = (x, y);
+                        self.subsurface_moved();
                     }
                 },
             },
@@ -2522,6 +2526,7 @@ impl SctkState {
             id: settings.id,
             instance,
             settings,
+            position: (bounds.x as i32, bounds.y as i32),
         });
         // XXX subsurfaces need to be sorted by z in descending order
         self.subsurfaces

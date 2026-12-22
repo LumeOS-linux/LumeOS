@@ -379,7 +379,9 @@ impl SctkEventLoop {
                                         _ => unimplemented!(),
                                     };
                                     subsurface.instance.wl_subsurface.set_position(loc.x as i32, loc.y as i32);
-
+                                    drop(guard);
+                                    subsurface.position = (loc.x as i32, loc.y as i32);
+                                    state.subsurface_moved();
                             }
                                 send_event(&state.events_sender, &state.proxy, SctkEvent::SubsurfaceEvent(crate::sctk_event::SubsurfaceEventVariant::Resized(id, size)))},
                         },

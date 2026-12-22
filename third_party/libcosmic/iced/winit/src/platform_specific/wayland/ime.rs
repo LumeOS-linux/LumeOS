@@ -17,11 +17,30 @@ use winit::window::ImePurpose;
 /// Position and size of the cursor, in logical pixels of the surface.
 pub(crate) type Area = (i32, i32, i32, i32);
 
+/// A surface text may go to, and where it is in the one the text input is in:
+/// the compositor takes the cursor to be in that one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Target<S> {
+    pub surface: S,
+    pub offset: (i32, i32),
+}
+
 /// A text field that wants text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct Field {
     pub purpose: ImePurpose,
     pub area: Option<Area>,
+}
+
+impl Field {
+    fn moved(self, (dx, dy): (i32, i32)) -> Self {
+        Self {
+            area: self.area.map(|(x, y, width, height)| {
+                (x.saturating_add(dx), y.saturating_add(dy), width, height)
+            }),
+            ..self
+        }
+    }
 }
 
 /// What a surface asks for.
@@ -92,7 +111,11 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
     ///
     /// `targets` are the surfaces typing in `surface` reaches, the first one
     /// that asked for text gets it.
-    pub(crate) fn enter(&mut self, surface: S, targets: &[S]) -> Outcome<S> {
+    pub(crate) fn enter(
+        &mut self,
+        surface: S,
+        targets: &[Target<S>],
+    ) -> Outcome<S> {
         let mut events = self.leave();
         self.entered = Some(surface);
 
@@ -124,7 +147,7 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
         &mut self,
         surface: S,
         request: Request,
-        targets: &[S],
+        targets: &[Target<S>],
     ) -> Outcome<S> {
         match request {
             Request::Enable(field) => {
@@ -144,11 +167,12 @@ impl<S: Clone + Eq + Hash> TextInputState<S> {
     }
 
     /// Brings the compositor up to date, with nothing to send when it is.
-    fn sync(&mut self, targets: &[S]) -> Outcome<S> {
+    pub(crate) fn sync(&mut self, targets: &[Target<S>]) -> Outcome<S> {
         let next = self.entered.as_ref().and_then(|_| {
-            targets
-                .iter()
-                .find_map(|s| Some((s.clone(), *self.asked.get(s)?)))
+            targets.iter().find_map(|Target { surface, offset }| {
+                let field = self.asked.get(surface)?.moved(*offset);
+                Some((surface.clone(), field))
+            })
         });
 
         let mut events = Vec::new();
@@ -285,6 +309,14 @@ mod tests {
 
     type State = TextInputState<u8>;
 
+    /// The surface the text input is in.
+    fn at(surface: u8) -> Target<u8> {
+        Target {
+            surface,
+            offset: (0, 0),
+        }
+    }
+
     fn whole(field: Field) -> Option<Commit> {
         Some(Commit {
             enable: Some(true),
@@ -296,7 +328,7 @@ mod tests {
     fn enabled(surface: u8, field: Field) -> State {
         let mut state = State::default();
         _ = state.request(surface, Request::Enable(field), &[]);
-        assert_eq!(state.enter(surface, &[surface]).commit, whole(field));
+        assert_eq!(state.enter(surface, &[at(surface)]).commit, whole(field));
         state
     }
 
@@ -307,7 +339,7 @@ mod tests {
         assert_eq!(early.commit, None);
         assert!(early.events.is_empty());
 
-        let entered = state.enter(LAYER, &[LAYER]);
+        let entered = state.enter(LAYER, &[at(LAYER)]);
         assert_eq!(entered.commit, whole(TEXT));
         assert_eq!(entered.events, [(LAYER, Ime::Enabled)]);
     }
@@ -315,19 +347,19 @@ mod tests {
     #[test]
     fn asked_after_the_enter_goes_out_at_once_in_one_commit() {
         let mut state = State::default();
-        assert_eq!(state.enter(LAYER, &[LAYER]).commit, None);
+        assert_eq!(state.enter(LAYER, &[at(LAYER)]).commit, None);
 
-        let asked = state.request(LAYER, Request::Enable(TEXT), &[LAYER]);
+        let asked = state.request(LAYER, Request::Enable(TEXT), &[at(LAYER)]);
         assert_eq!(asked.commit, whole(TEXT));
     }
 
     #[test]
     fn a_password_is_one_from_the_first_commit() {
         let mut state = State::default();
-        _ = state.enter(LAYER, &[LAYER]);
+        _ = state.enter(LAYER, &[at(LAYER)]);
 
         let commit = state
-            .request(LAYER, Request::Enable(SECRET), &[LAYER])
+            .request(LAYER, Request::Enable(SECRET), &[at(LAYER)])
             .commit
             .unwrap();
         assert_eq!(commit.enable, Some(true));
@@ -352,7 +384,7 @@ mod tests {
         assert_eq!(away.commit, None);
 
         assert_eq!(
-            state.enter(LAYER, &[LAYER]).commit,
+            state.enter(LAYER, &[at(LAYER)]).commit,
             whole(Field { area, ..TEXT })
         );
     }
@@ -363,28 +395,28 @@ mod tests {
         _ = state.leave();
 
         // A popup without a text field.
-        let popup = state.enter(POPUP, &[POPUP]);
+        let popup = state.enter(POPUP, &[at(POPUP)]);
         assert_eq!(popup.commit, None);
         assert!(popup.events.is_empty());
 
         // The layer below still blinks its cursor: not sent for the popup.
-        let below = state.request(LAYER, Request::Enable(TEXT), &[POPUP]);
+        let below = state.request(LAYER, Request::Enable(TEXT), &[at(POPUP)]);
         assert_eq!(below.commit, None);
 
         // The popup's own field.
-        let own = state.request(POPUP, Request::Enable(SECRET), &[POPUP]);
+        let own = state.request(POPUP, Request::Enable(SECRET), &[at(POPUP)]);
         assert_eq!(own.commit, whole(SECRET));
 
         _ = state.leave();
-        assert_eq!(state.enter(LAYER, &[LAYER]).commit, whole(TEXT));
+        assert_eq!(state.enter(LAYER, &[at(LAYER)]).commit, whole(TEXT));
     }
 
     #[test]
     fn an_enter_without_a_leave_starts_over() {
         let mut state = enabled(LAYER, TEXT);
-        _ = state.request(POPUP, Request::Enable(SECRET), &[LAYER]);
+        _ = state.request(POPUP, Request::Enable(SECRET), &[at(LAYER)]);
 
-        let entered = state.enter(POPUP, &[POPUP]);
+        let entered = state.enter(POPUP, &[at(POPUP)]);
         assert_eq!(entered.commit, whole(SECRET));
         assert_eq!(
             entered.events,
@@ -406,7 +438,7 @@ mod tests {
                 area: None,
             },
         ] {
-            let again = state.request(LAYER, request, &[LAYER]);
+            let again = state.request(LAYER, request, &[at(LAYER)]);
             assert_eq!(again.commit, None);
             assert!(again.events.is_empty());
         }
@@ -421,19 +453,19 @@ mod tests {
             area,
         };
         assert_eq!(
-            state.request(LAYER, moved, &[LAYER]).commit,
+            state.request(LAYER, moved, &[at(LAYER)]).commit,
             Some(Commit {
                 area,
                 ..Commit::default()
             })
         );
-        assert_eq!(state.request(LAYER, moved, &[LAYER]).commit, None);
+        assert_eq!(state.request(LAYER, moved, &[at(LAYER)]).commit, None);
     }
 
     #[test]
     fn disabling_is_said_once() {
         let mut state = enabled(LAYER, TEXT);
-        let off = state.request(LAYER, Request::Disable, &[LAYER]);
+        let off = state.request(LAYER, Request::Disable, &[at(LAYER)]);
         assert_eq!(
             off.commit,
             Some(Commit {
@@ -443,21 +475,21 @@ mod tests {
         );
         assert_eq!(off.events, [(LAYER, Ime::Disabled)]);
 
-        let again = state.request(LAYER, Request::Disable, &[LAYER]);
+        let again = state.request(LAYER, Request::Disable, &[at(LAYER)]);
         assert_eq!(again.commit, None);
         _ = state.leave();
-        assert_eq!(state.enter(LAYER, &[LAYER]).commit, None);
+        assert_eq!(state.enter(LAYER, &[at(LAYER)]).commit, None);
     }
 
     #[test]
     fn an_update_of_what_is_not_enabled_is_nothing() {
         let mut state = State::default();
-        _ = state.enter(LAYER, &[LAYER]);
+        _ = state.enter(LAYER, &[at(LAYER)]);
         let update = Request::Update {
             purpose: Some(ImePurpose::Terminal),
             area: TEXT.area,
         };
-        assert_eq!(state.request(LAYER, update, &[LAYER]).commit, None);
+        assert_eq!(state.request(LAYER, update, &[at(LAYER)]).commit, None);
     }
 
     #[test]
@@ -465,7 +497,7 @@ mod tests {
         let mut state = State::default();
         _ = state.request(SUBSURFACE, Request::Enable(TEXT), &[]);
         assert_eq!(
-            state.enter(WINIT, &[SUBSURFACE, WINIT]).commit,
+            state.enter(WINIT, &[at(SUBSURFACE), at(WINIT)]).commit,
             whole(TEXT)
         );
 
@@ -480,11 +512,62 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_of_a_subsurface_is_told_where_the_text_input_is() {
+        let inside = |offset| {
+            [
+                Target {
+                    surface: SUBSURFACE,
+                    offset,
+                },
+                at(LAYER),
+            ]
+        };
+        let mut state = State::default();
+        _ = state.request(SUBSURFACE, Request::Enable(TEXT), &[]);
+        assert_eq!(
+            state.enter(LAYER, &inside((100, -5))).commit,
+            whole(Field {
+                area: Some((110, 15, 1, 16)),
+                ..TEXT
+            })
+        );
+
+        // The subsurface moves, its cursor stays where it is in it.
+        assert_eq!(
+            state.sync(&inside((200, -5))).commit,
+            Some(Commit {
+                area: Some((210, 15, 1, 16)),
+                ..Commit::default()
+            })
+        );
+        assert_eq!(state.sync(&inside((200, -5))).commit, None);
+
+        // The cursor moves in it, from where it was in it.
+        let update = Request::Update {
+            purpose: None,
+            area: Some((11, 20, 1, 16)),
+        };
+        assert_eq!(
+            state
+                .request(SUBSURFACE, update, &inside((200, -5)))
+                .commit
+                .and_then(|commit| commit.area),
+            Some((211, 15, 1, 16))
+        );
+
+        let far = state.sync(&inside((i32::MAX, i32::MIN)));
+        assert_eq!(
+            far.commit.and_then(|commit| commit.area),
+            Some((i32::MAX, i32::MIN + 20, 1, 16))
+        );
+    }
+
+    #[test]
     fn the_text_of_a_winit_window_is_left_to_winit() {
         let mut state = State::default();
         // A layer has a text field too, without the focus.
         _ = state.request(LAYER, Request::Enable(TEXT), &[]);
-        assert_eq!(state.enter(WINIT, &[WINIT]).commit, None);
+        assert_eq!(state.enter(WINIT, &[at(WINIT)]).commit, None);
 
         state.preedit("e".into(), 1, 1);
         state.commit(Some("é".into()));
@@ -492,7 +575,7 @@ mod tests {
 
         // Nor does it come later, in the layer.
         _ = state.leave();
-        _ = state.enter(LAYER, &[LAYER]);
+        _ = state.enter(LAYER, &[at(LAYER)]);
         assert!(state.done().is_empty());
     }
 
@@ -509,7 +592,7 @@ mod tests {
 
         assert_eq!(state.leave(), [(LAYER, Ime::Disabled)]);
         assert!(state.done().is_empty());
-        _ = state.enter(LAYER, &[LAYER]);
+        _ = state.enter(LAYER, &[at(LAYER)]);
         assert!(state.done().is_empty());
     }
 
