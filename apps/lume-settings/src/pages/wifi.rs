@@ -1611,6 +1611,21 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_password_waits_for_the_private_title() {
+        let ctx = test_ctx("waits");
+        let (mut page, _reads) = Page::new(&ctx);
+        page.pending_ssid = Some("Home".into());
+        page.password_input = Secret::new("hunter2".into());
+        page.connect_show_pw = true;
+        // The eye alone does not show it: the field is still a hidden one, with nothing to copy.
+        page.secret_allowed = false;
+        for key in ['c', 'x'] {
+            let (messages, written) = press_in_field(&page, key);
+            assert!(messages.is_empty() && written.is_empty(), "{key}: {messages:?}");
+        }
+    }
+
+    #[test]
     fn the_context_menu_has_no_password_to_write() {
         use cosmic::iced::core::Widget;
         use cosmic::iced::core::widget::{Tree, text::HasSelectableText};

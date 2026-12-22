@@ -3,8 +3,13 @@
 //!
 //! Lume Dive photographs the screen, and leaves out a window called [`PRIVATE`]. So no frame with
 //! the secret may be on the screen under another title: the title goes first and the secret after
-//! it, the secret leaves first and the title after it. Whatever does not come (the title's change,
-//! a frame of a window nobody sees) leaves the secret out, or the title private.
+//! it, the secret leaves first and the title after it.
+//!
+//! What keeps the order is iced's `State::synchronize`: after an update it sets the window's title,
+//! and only then is the view built and drawn, so title and frame go to the compositor in that order
+//! on one connection. [`Event::Titled`] confirms nothing: it is one more turn of that loop. Nor does
+//! [`Event::Frame`] say that a frame was presented, only that one is being drawn; until they come (a
+//! window nobody sees) the secret stays out, or the title private.
 
 /// Lume Dive looks for these words: they change there too, or not at all.
 pub const PRIVATE: &str = "Settings (private)";
@@ -20,7 +25,7 @@ enum Stage {
     Plain,
     /// The private title was asked for.
     Naming,
-    /// It is the window's, and a frame with it is to come.
+    /// It was set, and a frame after it is to come.
     Named,
     /// The secret may be drawn.
     Shown,
@@ -32,9 +37,9 @@ enum Stage {
 pub enum Event {
     /// Something in the window changed.
     Changed,
-    /// The title last asked for was set.
+    /// The loop went round once since the title was asked for: `synchronize` has set it.
     Titled,
-    /// The window was drawn.
+    /// The window is being drawn; told before the frame is presented, and also if that fails.
     Frame,
 }
 

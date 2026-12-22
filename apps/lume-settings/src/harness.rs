@@ -1516,16 +1516,25 @@ fn a_secret_is_only_drawn_under_the_private_title() {
         tell(b, w(wifi::Msg::PasswordLoaded("Home".into(), Some("hunter2-f98".into()))));
         std::thread::sleep(Duration::from_millis(260));
     };
-    // (what shows it, what takes it away, whether the window goes on)
+    // The network asks for its password, and one is typed.
+    let typed = |b: &mut Bench| {
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
+        std::thread::sleep(Duration::from_millis(260));
+    };
+    // (its name, the page, what shows it, what takes it away)
     type Way = (&'static str, Section, Vec<Message>, Message);
     let ways: Vec<Way> = vec![
         ("the button", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], w(wifi::Msg::ToggleRevealPassword)),
         ("another page", Section::Wifi, vec![w(wifi::Msg::ToggleRevealPassword)], Message::Select(Section::About)),
+        ("a typed one", Section::Wifi, vec![w(wifi::Msg::ToggleConnectReveal)], w(wifi::Msg::ToggleConnectReveal)),
         ("the pairing", Section::Devices, vec![d(devices::Msg::OpenPairModal)], Message::Select(Section::About)),
     ];
     for (name, section, show, away) in ways {
         tell(&mut b, Message::Select(section));
-        if section == Section::Wifi {
+        if name == "a typed one" {
+            typed(&mut b);
+        } else if section == Section::Wifi {
             password(&mut b);
         }
         let (_, drawn, _) = seen(&mut b);

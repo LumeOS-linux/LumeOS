@@ -185,9 +185,9 @@ enum Message {
     /// A window went into full screen, or not.
     Fullscreen(window::Id, bool),
     Frame,
-    /// The title last asked for (`private_title`) is the window's.
+    /// The loop went round since a title was asked for (`private_title`).
     Titled(window::Id),
-    /// The window was drawn, told while `private_title` waits for it.
+    /// The window is being drawn, told while `private_title` waits for it.
     Drawn(window::Id),
     Demo(Demo),
     Nop,
