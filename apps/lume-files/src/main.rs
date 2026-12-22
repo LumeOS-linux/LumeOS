@@ -2475,7 +2475,7 @@ impl App {
                     for f in &files {
                         cmd.arg("--attach").arg(f);
                     }
-                    if let Err(err) = cosmic_files::spawn_detached::spawn_detached(&mut cmd) {
+                    if let Err(err) = open::start(&mut cmd) {
                         return self.ops.show_error(format!("Could not open the mail app: {err}"));
                     }
                 }
