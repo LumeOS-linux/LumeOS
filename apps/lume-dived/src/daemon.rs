@@ -2292,7 +2292,8 @@ async fn run_claude_skydive_loop(
 
         // Stop or Esc twice while the model answered: nothing it planned happens.
         let epoch = task_gen(&shared).await;
-        if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {
+        // A turn that only looks was never allowed to act, and that is no stop.
+        if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
             overall_ok = false;
             final_say = "Cancelled by user.".into();
             break;
@@ -4810,7 +4811,8 @@ pub(crate) mod tests {
     async fn in_an_older_session_no_model_is_asked() {
         let (sock, seen) = fake_comp("comp25-model", "comp25");
         let shared = acting(&sock);
-        let cli = FakeCli::new("comp25-model");
+        let plan = json!({ "say": "Um navegador.", "window": { "type": "close_window", "id": "1" } }).to_string();
+        let cli = FakeCli::saying("comp25-model", &format!("echo '{}'", json!({ "type": "result", "result": plan })));
         shared.lock().await.config.claude_bin = Some(cli.bin.clone());
         let mut events = shared.lock().await.events_tx.subscribe();
         for said in ["organiza as minhas fotos por data", "clica no botão enviar"] {
@@ -4820,10 +4822,14 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!((cli.count(), carried_out(&seen)), (0, vec![]));
         assert!(!shared.lock().await.turn_open);
-        // who only looks needs no controls
+        // who only looks needs no controls: the model is asked, and its answer is what the user reads
         shared.lock().await.status.mode = DiveMode::Guide;
-        start_prompt_turn(&shared, "o que aparece aqui".into(), None, None).await;
-        assert_ne!(finished(&mut events).await.1, SIGN_OUT);
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await;
+        assert_eq!(finished(&mut events).await, (true, "Um navegador.".to_string()));
+        assert!(cli.count() > 0);
+        assert_eq!(carried_out(&seen), Vec::<Value>::new(), "whatever the model planned");
         // and in a session that can do it all the same words get to the model: the test would see it
         let (sock, _) = fake_comp("comp26-model", "ok");
         let shared = acting(&sock);
@@ -4837,6 +4843,45 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         panic!("the model is asked");
+    }
+
+    /// A turn that only looks, stopped by `stop` while the model still thinks; it answers after that.
+    async fn looks_and_is_stopped(name: &str, stop: impl FnOnce(&mut SharedState)) -> (bool, String) {
+        let (sock, _) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        let go = sock.with_file_name("go");
+        let _ = fs::remove_file(&go);
+        let plan = json!({ "type": "result", "result": json!({ "say": "Um navegador." }).to_string() });
+        let cli = FakeCli::saying(name, &format!("while [ ! -e '{}' ]; do sleep 0.02; done; echo '{plan}'", go.display()));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.status.mode = DiveMode::Guide;
+            st.config.claude_bin = Some(cli.bin.clone());
+            st.events_tx.subscribe()
+        };
+        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
+        shared.lock().await.screen_cache.clone().store(screen).await;
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        for _ in 0..200 {
+            if cli.count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(cli.count() > 0, "the model thinks");
+        stop(&mut *shared.lock().await);
+        fs::write(&go, "").unwrap();
+        finished(&mut events).await
+    }
+
+    #[tokio::test]
+    async fn a_stop_while_the_model_answers_counts_also_where_the_dive_only_looks() {
+        // not stopped, the user reads the answer
+        assert_eq!(looks_and_is_stopped("looks-on", |_| {}).await, (true, "Um navegador.".into()));
+        let esc = |st: &mut SharedState| on_lease_aborted(st, 0, DiveAbortReason::DoubleEscape);
+        assert_eq!(looks_and_is_stopped("looks-esc", esc).await, (false, ESCAPED.into()));
+        // what only moves the generation on, and tells the model nothing
+        assert!(!looks_and_is_stopped("looks-halt", |st| st.halt_motion()).await.0);
     }
 
     #[tokio::test]
