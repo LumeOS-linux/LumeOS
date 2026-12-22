@@ -69,6 +69,8 @@ const RECENT_SCENES: usize = 40;
 /// New or gone elements named after an action. More than that is another page, not a menu.
 const MAX_NEWS: usize = 16;
 
+const NO_TREE: &str = "exposes no accessibility tree";
+
 /// `(AtspiRole, short label shown to the model)`.
 const INTERACTIVE_ROLES: &[(u32, &str)] = &[
     (7, "checkbox"),
@@ -248,6 +250,9 @@ pub struct Scene {
     pub elements: Vec<Element>,
     /// Why `elements` is empty, when it is.
     pub note: Option<String>,
+    /// The app was asked and has no tree at all. Empty for any other reason, such as a reading that took too
+    /// long, says nothing of the app.
+    pub no_tree: bool,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
     pub build_ms: u64,
@@ -295,6 +300,7 @@ impl Scene {
             mapping: None,
             elements: Vec::new(),
             note: Some(note.into()),
+            no_tree: false,
             loading: false,
             build_ms: 0,
             frame: None,
@@ -622,7 +628,10 @@ impl SceneClient {
             None => Scene::empty(rev, None, "no focused window"),
             Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win))).await {
                 Ok(Ok(scene)) => scene,
-                Ok(Err(note)) => Scene::empty(rev, Some(win), note),
+                Ok(Err(note)) => {
+                    let no_tree = note.ends_with(NO_TREE);
+                    Scene { no_tree, ..Scene::empty(rev, Some(win), note) }
+                }
                 Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
             },
         };
@@ -657,7 +666,7 @@ impl SceneClient {
         let conn = self.connection().await?;
         let frame = find_frame(&conn, win)
             .await?
-            .ok_or_else(|| format!("'{}' exposes no accessibility tree", win.app_id))?;
+            .ok_or_else(|| format!("'{}' {NO_TREE}", win.app_id))?;
         let outer = extents(&conn, &frame)
             .await
             .ok_or_else(|| "frame has no extents".to_string())?;
@@ -692,6 +701,7 @@ impl SceneClient {
             mapping: Some(mapping),
             elements,
             note,
+            no_tree: false,
             loading,
             build_ms: 0,
             frame: Some(frame),
