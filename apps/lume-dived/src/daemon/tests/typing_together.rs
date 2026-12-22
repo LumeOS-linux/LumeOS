@@ -173,7 +173,7 @@ async fn whatever_was_to_come_next_never_goes_to_another_window() {
 
 #[tokio::test]
 async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
-    let click = || json!({ "type": "click", "element": 8 });
+    let click = || json!({ "type": "click", "target": "Mensagem" });
     let text = || json!({ "type": "type_text", "text": "bom dia", "submit": true });
     for (moves, texts, enters) in [(None, 1, 1), (Some(Moves::AfterTheClick), 0, 0), (Some(Moves::BeforeTheText), 0, 0), (Some(Moves::BeforeTheEnter), 1, 0)] {
         let typing = Typing::into_an(App { moves, ..SLOW }, &format!("clicked-{moves:?}"));
