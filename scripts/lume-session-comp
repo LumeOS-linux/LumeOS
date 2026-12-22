@@ -368,8 +368,9 @@ _watch_ui_slice_fallbacks() {
 
 # Runs `<setpriv or ""> <once|always> <program>` and brings it back when it goes away: after
 # 1 s, at most 5 times a minute and only while the Wayland socket is there; TERM/HUP/INT stop
-# it with the session. `once`: an exit 0 is the end (a second copy). `always`: any exit brings
-# it back, but not beside another copy in this session (one restarted by hand): it waits for
+# it with the session. `once`: an exit 0 is the end (a second copy), and so is one more fall in
+# that minute. `always`: any exit brings it back, after 5 in a minute every 30 s until it lasts
+# a minute; but not beside another copy in this session (one restarted by hand): it waits for
 # that one to end. No brace expansions in it: systemd-run replaces every one in its arguments
 # with the environment's value (or nothing) before bash sees it.
 _KEEP_UP='
@@ -402,22 +403,30 @@ _KEEP_UP='
         return 1
     }
     rest() { "$@" & child=$!; wait "$child"; child=; }
-    since=$SECONDS falls=0
+    since=$SECONDS falls=0 slow=
     while :; do
+        ran=$SECONDS
         if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$name" & else "$name" & fi
         child=$!
         wait "$child"; rc=$?
         child=
         [[ $rc == 0 && $how == once ]] && exit 0
         [[ -S $sock ]] || exit "$rc"
-        (( SECONDS - since < 60 )) || { since=$SECONDS; falls=0; }
+        if (( SECONDS - since >= 60 )) && [[ -z $slow || $(( SECONDS - ran )) -ge 60 ]]; then
+            since=$SECONDS falls=0 slow=
+        fi
         falls=$(( falls + 1 ))
-        if (( falls > 5 )); then
+        if (( falls <= 5 )); then
+            echo "lume-session: $name exited with $rc; restarting" >&2
+            rest sleep 1
+        elif [[ $how == once ]]; then
             echo "lume-session: $name exited with $rc, 5 restarts in a minute; giving up" >&2
             exit "$rc"
+        else
+            [[ -n $slow ]] || echo "lume-session: $name exited with $rc, 5 restarts in a minute; now one every 30 s" >&2
+            slow=1
+            rest sleep 30
         fi
-        echo "lume-session: $name exited with $rc; restarting" >&2
-        rest sleep 1
         while [[ $how == always ]] && another; do
             echo "lume-session: another $name is running ($other); waiting for it to end" >&2
             rest tail --pid="$other" -s 5 -f /dev/null
