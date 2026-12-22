@@ -1080,7 +1080,7 @@ fn scope_of(bin: &str) -> tokio::process::Command {
 
 /// What is told of an app that opened: of the address, only whose it is.
 fn opened(bin: &str, url: Option<&str>) -> String {
-    format!("Opened {bin} {}", url.map(privacy::site).unwrap_or_default()).trim().to_string()
+    format!("Opened {bin} {}", url.and_then(privacy::site).unwrap_or_default()).trim().to_string()
 }
 
 async fn execute_mcp_open(
