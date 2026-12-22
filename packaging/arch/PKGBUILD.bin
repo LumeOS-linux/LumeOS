@@ -17,7 +17,7 @@ depends=(
   'bluez-utils'
   'pipewire'
   'wireplumber'
-  'wl-clipboard'
+  'wl-clipboard>=1:2.3.0'
   'cliphist'
   'grim'
   'slurp'
