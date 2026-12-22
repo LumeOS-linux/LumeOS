@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Pedido de visita</title><style>body{font:18px sans-serif;margin:40px}input{font:inherit;width:60%}</style><script src=/_lab.js></script><h1>Pedido de visita</h1><input id=t aria-label="Motivo da visita" autocomplete=off>
+<script>// A page that is still putting itself together: it loses what was typed, once, and works from there on.
+// ?como=refaz: the field empties 120 ms after the first letter. ?como=surda: the letters of the first 400 ms after the focus go nowhere.
+const how = params.get('como'); let first = 0, since = 0, last, lost = 0;
+const tell = () => { clearTimeout(last); last = setTimeout(() => lab('text', {text: t.value, lost}), 200) };
+t.onfocus = () => since ||= performance.now();
+t.addEventListener('beforeinput', e => { if (how == 'surda' && performance.now() - since < 400) { e.preventDefault(); lost++; tell() } });
+t.oninput = () => { if (how == 'refaz' && !first) { first = 1; setTimeout(() => { lost = t.value.length; t.value = ''; tell() }, 120) } tell() }</script>
