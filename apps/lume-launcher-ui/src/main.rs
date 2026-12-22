@@ -1510,6 +1510,22 @@ impl Look {
         })
     }
 
+    /// How the edge of the card and of its popovers is lit: on the popups'
+    /// material, lume-comp's lens at the card's tone inside the line, drawn
+    /// as a topbar popup's card ([`lume_ui::relief::Edge::Soft`], 22/12: the
+    /// rim alone all but vanished on the dark glass); off it, the rim (None).
+    fn card_lens(&self) -> Option<(f32, lume_ui::relief::Edge)> {
+        self.glass.map(|g| (g.tone, lume_ui::relief::Edge::Soft))
+    }
+
+    /// `card` with [`Look::card_lens`].
+    fn lit<'a>(&self, card: lume_ui::frame::Framed<'a, Message>) -> lume_ui::frame::Framed<'a, Message> {
+        match self.card_lens() {
+            Some((tone, edge)) => card.lens(tone).edge(edge),
+            None => card,
+        }
+    }
+
     /// The card's shadows: the material's two short contact ones on it, the
     /// wide one off it (`offset` down, `blur` wide).
     fn shadows(&self, offset: f32, blur: f32) -> (Shadow, Option<Shadow>) {
@@ -2662,6 +2678,7 @@ impl Application for Launcher {
             look.frame,
             shadow,
         );
+        let card = look.lit(card);
         let card = match also {
             Some(also) => card.and_shadow(also),
             None => card,
@@ -3622,6 +3639,7 @@ impl Launcher {
 fn popover_shell<'a>(content: Element<'a, Message>, width: f32, look: Look) -> Element<'a, Message> {
     let (shadow, also) = look.shadows(12.0, 26.0);
     let card = lume_ui::frame::framed(container(content).width(width), look.pop_bg, POPOVER_RADIUS, look.pop_frame, shadow);
+    let card = look.lit(card);
     let card = match also {
         Some(also) => card.and_shadow(also),
         None => card,
@@ -3857,6 +3875,12 @@ mod tests {
         let dark = Look::glass(&on.popup_look(1.0)).unwrap();
         assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, 0.335));
         assert!(dark.dark);
+        // The card's edge and its popovers': the topbar popups' soft lens at
+        // the card's tone on the material, the rim off it.
+        use lume_ui::relief::Edge;
+        assert_eq!(look.card_lens(), Some((0.0, Edge::Soft)));
+        assert_eq!(dark.card_lens(), Some((1.0, Edge::Soft)));
+        assert_eq!(Look::read(&inputs).card_lens(), None);
     }
 
     /// The footer has its own band: the list's viewport ends above it, the
