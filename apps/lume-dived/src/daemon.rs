@@ -2748,8 +2748,12 @@ async fn carry_out(
     // Everything is checked before anything runs.
     let action = match check_plan(plan, scene, prompt) {
         Ok(action) => action,
-        Err((error, _)) if error == BROKEN_PLAN || proof::fate_of_failure(&error, false) == Fate::Nothing => return Err(Halted::before_anything(error, plan)),
+        Err((error, what)) if error == BROKEN_PLAN || proof::fate_of_failure(&error, false) == Fate::Nothing => {
+            turned_down(shared, Kind::Steps, what, &error).await;
+            return Err(Halted::before_anything(error, plan));
+        }
         Err((error, what)) => {
+            turned_down(shared, Kind::Steps, what.clone(), &error).await;
             log.left = vec![what];
             return Err(Halted::End(error));
         }
@@ -2766,12 +2770,13 @@ async fn carry_out(
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
-        let mut before = spent.iter().filter(|old| old.is_again(&click)).peekable();
-        if before.peek().is_none() {
+        let before: Vec<&Once> = spent.iter().filter(|old| old.is_again(&click)).collect();
+        if before.is_empty() {
             continue;
         }
         let enters = *submit || text.contains(['\n', '\r']);
-        if enters || !scene.elements.is_empty() || before.any(|old| matches!(old, Once::Click { to_type: true, .. })) {
+        if enters || !scene.elements.is_empty() || before.iter().any(|old| matches!(old, Once::Click { to_type: true, .. })) {
+            turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
             return Err(Halted::before_anything(REPEATED, plan));
         }
         for key in ["element", "name", "target", "x", "y", "row", "col"] {
@@ -2784,6 +2789,7 @@ async fn carry_out(
     let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
     let again = |key: &Once| spent.iter().any(|old| old.is_again(key));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
+        turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
         return Err(Halted::before_anything(REPEATED, plan));
     }
 
@@ -2823,6 +2829,7 @@ async fn carry_out(
                 // They were meant for that app, not for the window in front now.
                 spend(shared, turn, ran, true).await;
                 log.left = rest().collect();
+                turned_down(shared, kind_of(&steps[0]), log.left[0].clone(), NOT_IN_FRONT).await;
                 return Err(Halted::before_anything(NOT_IN_FRONT, plan));
             }
         }
@@ -2833,6 +2840,7 @@ async fn carry_out(
         if let Some(id) = window_of(&action).filter(|id| !before.windows.iter().any(|w| w.id == **id)) {
             spend(shared, turn, ran, true).await;
             log.left = [window_words(&action).to_string()].into_iter().chain(steps.iter().map(|s| step_words(s, scene, prompt))).collect();
+            turned_down(shared, Kind::Window, window_words(&action).into(), NO_SUCH_WINDOW).await;
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
         let (act, sent) = begin_act(shared, Kind::Window, window_words(&action).into()).await;
@@ -2859,6 +2867,7 @@ async fn carry_out(
                 // The steps were meant for that window, not for the one in front now.
                 spend(shared, turn, ran, true).await;
                 log.left = steps.iter().map(|s| step_words(s, scene, prompt)).collect();
+                turned_down(shared, kind_of(&steps[0]), log.left[0].clone(), NOT_IN_FRONT).await;
                 return Err(Halted::before_anything(NOT_IN_FRONT, plan));
             }
         }
@@ -3042,6 +3051,14 @@ fn kind_of(step: &Step) -> Kind {
 async fn begin_act(shared: &Arc<Mutex<SharedState>>, kind: Kind, what: String) -> (ActId, u64) {
     let mut st = shared.lock().await;
     (st.proof.begin(kind, what), st.sent())
+}
+
+/// Writes down an action that was turned down before it began, where that happens: the ones before it in
+/// the plan may have run, and a model with no memory of its own reads only this.
+async fn turned_down(shared: &Arc<Mutex<SharedState>>, kind: Kind, what: String, error: &str) {
+    let mut act = Act::new(kind, what, Some(proof::fate_of_failure(error, false)));
+    act.why = Some(in_plain_words(error));
+    shared.lock().await.proof.add(act);
 }
 
 async fn aim_act(shared: &Arc<Mutex<SharedState>>, act: ActId, target: String) {
@@ -3381,7 +3398,6 @@ async fn run_claude_skydive_loop(
         }
 
         let ran_before = log.done_raw.len();
-        let acts_before = shared.lock().await.proof.acts().len();
         let result = carry_out(&shared, &plan, &scene, prompt, turn, &mut log).await;
         screen_cache.invalidate().await;
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -3397,16 +3413,6 @@ async fn run_claude_skydive_loop(
             Ok(_) => RAN.into(),
         };
         worker_pool.remember(outcome).await;
-        // Turned down before anything began: that was tried too.
-        if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
-            let mut st = shared.lock().await;
-            if st.proof.acts().len() == acts_before {
-                let what = log.left.first().cloned().unwrap_or_else(|| "seguir com o passo".into());
-                let mut act = Act::new(Kind::Steps, what, Some(proof::fate_of_failure(error, false)));
-                act.why = Some(in_plain_words(error));
-                st.proof.add(act);
-            }
-        }
         match result {
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
@@ -7357,6 +7363,36 @@ mod tests {
             assert_eq!(st.spent.len(), 1);
             assert!(!end_turn(&mut st, 1, true, "") && st.spent.len() == 1);
             assert!(end_turn(&mut st, 2, true, "") && st.spent.is_empty());
+        }
+
+        /// A Dive that may open "notas", a program that ends at once and shows nothing.
+        async fn with_an_app(name: &str) -> Arc<Mutex<SharedState>> {
+            let (sock, _) = fake_comp(name, "ok");
+            let shared = acting(&sock);
+            let dir = std::env::temp_dir().join(format!("lume-dived-app-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("notas");
+            fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            shared.lock().await.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: bin.to_string_lossy().into_owned() }];
+            shared
+        }
+
+        #[tokio::test]
+        async fn a_refusal_in_the_middle_of_a_plan_is_written_down() {
+            // R-GEMINI M11: something ran before it in the same plan, and a model with no memory reads only this
+            let no_window = r#"{"open":{"app":"notas"},"window":{"type":"focus_window","id":"404"}}"#;
+            let no_front = r#"{"open":{"app":"notas"},"ops":[{"type":"click","x":5,"y":5}]}"#;
+            for (i, (plan, kind, fate)) in [(no_window, Kind::Window, Fate::Ran), (no_front, Kind::Click, Fate::Ran)].into_iter().enumerate() {
+                let shared = with_an_app(&format!("middle{i}")).await;
+                let script = Script::new(&format!("middle{i}"), &[plan, GIVES_UP]);
+                let (_keep, cancel) = watch::channel(false);
+                turn_on(&shared, &script, vec![], cancel).await;
+                let st = shared.lock().await;
+                let acts: Vec<(Kind, Option<Fate>)> = st.proof.acts().iter().map(|act| (act.kind, act.fate)).collect();
+                assert_eq!(acts, [(Kind::Open, Some(fate)), (kind, Some(Fate::Nothing))], "{plan}");
+                assert!(st.proof.story().lines().last().unwrap().contains("NOT done: nothing was sent. Why: "), "{}", st.proof.story());
+            }
         }
 
         #[tokio::test]
