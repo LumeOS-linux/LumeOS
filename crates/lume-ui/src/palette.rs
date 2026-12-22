@@ -226,7 +226,13 @@ pub struct ControlColors {
     pub line: Color,
     /// What is written on the accent.
     pub on_accent: Color,
-    /// The soft plates: chosen, danger, good news.
+    /// The button of what cannot be undone: at rest, under the pointer,
+    /// pressed, and what is written on it.
+    pub danger_solid: Color,
+    pub danger_hover: Color,
+    pub danger_pressed: Color,
+    pub on_danger_solid: Color,
+    /// The soft plates: chosen, what stops or warns, good news.
     pub chosen: Color,
     pub danger_soft: Color,
     pub success_soft: Color,
@@ -390,6 +396,10 @@ impl Palette {
                 line: paint(values.control.line),
                 on_accent: written_on(accent, paint(values.control.on_accent)),
                 chosen: paint(values.control.chosen),
+                danger_solid: paint(values.control.danger_solid),
+                danger_hover: paint(values.control.danger_hover),
+                danger_pressed: paint(values.control.danger_pressed),
+                on_danger_solid: paint(values.control.on_danger_solid),
                 danger_soft: paint(values.control.danger_soft),
                 success_soft: paint(values.control.success_soft),
             },
@@ -1129,6 +1139,9 @@ impl Palette {
             fill: g.hover,
             fill_2: g.pressed,
             ink_3: g.fg_subtle,
+            danger_solid: p.button,
+            danger_hover: p.button_hover,
+            danger_pressed: p.button_pressed,
             danger_soft: p.button,
             success_soft: p.button,
             ..p.control

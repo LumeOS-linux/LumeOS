@@ -25,7 +25,12 @@ pub enum Kind {
     Primary,
     /// Of several, the one in use.
     Chosen,
+    /// What it does cannot be undone: Quit, Discard, Delete, Clear All, Shut
+    /// Down. Never over `danger_soft`: its edge would not be seen in the dark.
     Danger,
+    /// Stops what is going on, or says something is wrong, and destroys
+    /// nothing: a recording, a muted microphone, Try again.
+    Stop,
     Good,
 }
 
@@ -97,7 +102,14 @@ impl Look {
                 raised: true,
             },
             Kind::Chosen => soft(c.chosen, p.accent),
-            Kind::Danger => soft(c.danger_soft, p.danger),
+            Kind::Danger => Look {
+                rest: [c.danger_solid; 2],
+                hover: [c.danger_hover; 2],
+                pressed: [c.danger_pressed; 2],
+                ink: c.on_danger_solid,
+                raised: true,
+            },
+            Kind::Stop => soft(c.danger_soft, p.danger),
             Kind::Good => soft(c.success_soft, p.success),
         }
     }
@@ -259,7 +271,7 @@ mod tests {
     use crate::palette::{contrast, over};
     use lume_tokens::live::tried;
 
-    const KINDS: [Kind; 5] = [Kind::Neutral, Kind::Primary, Kind::Chosen, Kind::Danger, Kind::Good];
+    const KINDS: [Kind; 6] = [Kind::Neutral, Kind::Primary, Kind::Chosen, Kind::Danger, Kind::Stop, Kind::Good];
 
     fn set(visual: &str) -> Set {
         tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set
@@ -280,7 +292,7 @@ mod tests {
             let l = Look::new(Kind::Neutral, &p);
             assert_eq!((l.rest, l.hover, l.pressed), ([p.button; 2], [p.button_hover; 2], [p.button_pressed; 2]));
             assert!(matches!(plate(l.rest), Background::Color(_)));
-            assert_eq!(Look::new(Kind::Danger, &p).rest, [p.button; 2]);
+            assert_eq!(Look::new(Kind::Danger, &p), Look { ink: p.danger, ..l });
             assert!(shadows(&set, &p).iter().all(|s| s.color.a == 0.0));
         }
     }

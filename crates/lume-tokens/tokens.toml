@@ -678,7 +678,14 @@ knob_base = { dark = "white", light = "white" }
 line = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.10 } }
 # What is written on the accent, if it reads there; else white or the dark ink.
 on_accent = { dark = "white", light = "white" }
-# The soft plates, whose label has the colour itself: chosen, danger, good.
+# The button of what cannot be undone, whole in its red (the owner's, 22/12):
+# at rest, under the pointer and pressed, and what is written on it.
+danger_solid = { dark = "button", light = "button" }
+danger_hover = { dark = "button_hover", light = "button_hover" }
+danger_pressed = { dark = "button_pressed", light = "button_pressed" }
+on_danger_solid = { dark = "danger", light = "danger" }
+# The soft plates, whose label has the colour itself: chosen, what stops or
+# warns without destroying anything, good.
 chosen = { dark = { accent = 1.0, alpha = 0.22 }, light = { accent = 1.0, alpha = 0.10 } }
 danger_soft = { dark = "button", light = "button" }
 success_soft = { dark = "button", light = "button" }
@@ -819,6 +826,10 @@ knob_base = { dark = "#ECEDF0", light = "#ECEDF0" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 on_accent = { dark = "#14163A", light = "white" }
 chosen = { dark = { accent = 1.0, alpha = 0.17 }, light = { accent = 1.0, alpha = 0.13 } }
+danger_solid = { dark = "#A8201A", light = "#A8201A" }
+danger_hover = { dark = "#B92C25", light = "#B92C25" }
+danger_pressed = { dark = "#A8201A", light = "#A8201A" }
+on_danger_solid = { dark = "white", light = "white" }
 danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#A8201A", alpha = 0.12 } }
 success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
 

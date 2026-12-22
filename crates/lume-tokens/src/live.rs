@@ -28,6 +28,7 @@ const EXCEPT: [(&str, &[&str]); 4] = [
             "palette.card.row_hover", "palette.card.row_pressed", "palette.frame.line", "palette.frame.rim",
             "palette.control.top", "palette.control.base", "palette.control.hover", "palette.control.pressed",
             "palette.control.fill", "palette.control.fill_2", "palette.control.ink_3",
+            "palette.control.danger_solid", "palette.control.danger_hover", "palette.control.danger_pressed",
             "palette.control.danger_soft", "palette.control.success_soft",
         ],
     ),
