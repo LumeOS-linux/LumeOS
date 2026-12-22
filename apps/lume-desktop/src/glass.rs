@@ -1394,6 +1394,52 @@ mod tests {
         resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap_or_else(|e| panic!("{e}: {svg}"))
     }
 
+    /// `svg` drawn at 1:1, as alpha by (x, y).
+    fn alpha(svg: &str) -> impl Fn(u32, u32) -> u8 + use<> {
+        let tree = parse(svg);
+        let size = tree.size().to_int_size();
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size.width(), size.height()).unwrap();
+        resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+        move |x, y| pixmap.pixel(x, y).map_or(0, |p| p.alpha())
+    }
+
+    #[test]
+    fn the_lift_shadow_is_all_outside_the_card_and_deepest_below_it() {
+        for (w, h) in [(170.0, 170.0), (360.0, 170.0), (360.0, 360.0)] {
+            for (p, dark) in [(&A, false), (&A, true), (&M, false), (&M, true)] {
+                let a = alpha(&lift_shadow(w, h, p, dark));
+                let (m, cx) = (MARGIN as u32, (MARGIN + w / 2.0) as u32);
+                // Never on the glass: its inside, and just inside its edges.
+                for (x, y) in [(cx, m + (h / 2.0) as u32), (cx, m + 2), (cx, m + h as u32 - 3), (m + 2, m + (h / 2.0) as u32)] {
+                    assert_eq!(a(x, y), 0, "{w}x{h} dark {dark}: shadow on the card at ({x}, {y})");
+                }
+                // Below the card more than above it (it is cast down), and
+                // fading out to nothing at the document's edge.
+                let (below, above) = (a(cx, m + h as u32 + 6), a(cx, m - 6));
+                assert!(below > above && below > 8, "{w}x{h}: below {below}, above {above}");
+                assert!(a(cx, (2.0 * MARGIN + h) as u32 - 1) <= 3, "{w}x{h}: cut at the bottom");
+                assert!(a(0, m + (h / 2.0) as u32) <= 3, "{w}x{h}: cut at the left");
+            }
+        }
+    }
+
+    #[test]
+    fn the_outline_is_a_thin_light_line_around_an_empty_place() {
+        for (w, h) in [(170.0, 170.0), (360.0, 170.0)] {
+            let svg = outline(w, h, &A);
+            let tree = parse(&svg);
+            assert_eq!((tree.size().width(), tree.size().height()), ((w + 2.0 * OUTLINE_PAD) as f32, (h + 2.0 * OUTLINE_PAD) as f32));
+            let a = alpha(&svg);
+            let (pad, cy) = (OUTLINE_PAD as u32, (OUTLINE_PAD + h / 2.0) as u32);
+            // On the card's edge, the line; inside it and outside it, nothing.
+            assert!(a(pad, cy) > 100, "no line on the left edge");
+            assert!(a(pad + (w / 2.0) as u32, pad) > 100, "no line on the top edge");
+            assert_eq!(a(pad + (w / 2.0) as u32, cy), 0, "filled");
+            assert_eq!(a(pad + 4, cy), 0, "a thick line");
+            assert_eq!(a(0, cy), 0, "outside the card");
+        }
+    }
+
     #[test]
     fn every_widget_parses_as_xml_with_events_of_any_text() {
         let mut d = shown();
