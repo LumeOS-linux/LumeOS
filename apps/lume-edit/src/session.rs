@@ -347,6 +347,10 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
 /// Replaces the buffer with `text` in a single undoable change and ensures the
 /// document is marked modified.
 fn apply_draft(doc: &mut Doc, text: &str) {
+    // Its own endings: the file may have others now, or not be read at all.
+    if !text.is_empty() {
+        doc.tab.set_endings(text);
+    }
     let mut editor = doc.tab.editor.lock().unwrap();
     editor.start_change();
     editor.set_cursor(Cursor::new(0, 0));
@@ -725,6 +729,18 @@ mod tests {
         assert!(doc.dirty && doc.asks_to_save());
         assert!(doc.reload().is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"ol\xe1\n");
+
+        // Its lines go on ending as they did.
+        std::fs::write(&path, "one\r\n").unwrap();
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        apply_draft(&mut doc, "typed\r\n");
+        doc.refresh();
+        keep(doc);
+        std::fs::write(&path, b"ol\xe1\n").unwrap();
+        let doc = back();
+        assert_eq!((doc.text().as_str(), doc.line_ending), ("typed\r\n", "CRLF"));
+        doc.tab.editor.lock().unwrap().insert_string("a\nb", None);
+        assert_eq!(doc.text().matches('\n').count(), doc.text().matches("\r\n").count());
 
         // Taken away, there is nothing to write over.
         std::fs::remove_file(&path).unwrap();

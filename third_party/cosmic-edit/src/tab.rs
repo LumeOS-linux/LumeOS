@@ -306,6 +306,13 @@ impl EditorTab {
         done
     }
 
+    /// Takes how the lines of `text` end for the ones to be written, and for
+    /// the last one.
+    pub fn set_endings(&mut self, text: &str) {
+        self.editor.lock().unwrap().set_new_line(new_line(text));
+        self.last_ending = last_ending(text);
+    }
+
     pub fn changed(&self) -> bool {
         let editor = self.editor.lock().unwrap();
         editor.changed()
