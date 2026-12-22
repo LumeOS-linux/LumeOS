@@ -265,6 +265,10 @@ struct Config {
 
 impl Config {
     fn read() -> Config {
+        #[cfg(test)]
+        if let Some(config) = tests::SETTINGS.get() {
+            return config;
+        }
         let s = lume_shell_core::shell::settings();
         let flag = |k: &str, d: bool| s.as_ref().and_then(|v| v.get(k)?.as_bool()).unwrap_or(d);
         let forced = std::env::var("LUME_DESKTOP").is_ok_and(|v| v == "1");
@@ -928,7 +932,11 @@ impl Application for Desktop {
         }
         self.track();
         let prefs = self.sync_prefs();
-        let tasks = Task::batch([task, prefs, self.sync_drag(), self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
+        let (drag, surfaces) = (self.sync_drag(), self.sync_surfaces());
+        // A widget the settings turned off, its card gone with it: what held
+        // it lets go, before the overlays and `bare` are told.
+        self.track();
+        let tasks = Task::batch([task, prefs, drag, surfaces, self.sync_overlays(), self.sync_glass()]);
         self.sync_bare();
         if let Some(seen) = only
             && self.surfaces_seen() == seen
@@ -1023,7 +1031,7 @@ impl Desktop {
         }
         if let Some(w) = self.menu.as_ref().and_then(Menu::widget)
             && let Some(i) = self.menu.as_ref().and_then(|m| self.screen_of(m.surface))
-            && (!self.config.widgets || self.placed(i, w).is_none())
+            && (!self.config.widgets || self.placed(i, w).is_none_or(|p| p.hidden))
         {
             self.menu = None;
         }
@@ -2308,7 +2316,17 @@ impl Desktop {
                 };
                 self.on_key(base, key, modifiers, event::Status::Ignored)
             }
-            bare::Event::Gone => Task::none(),
+            // `bare` is gone: a press on its cover is over, without a release
+            // (and a menu held there goes, its nets gone too).
+            bare::Event::Gone => {
+                if self.menu.as_ref().is_some_and(|m| matches!(m.held, Some(Hold::Bare(_)))) {
+                    self.menu = None;
+                }
+                if std::mem::take(&mut self.bare_press) {
+                    return self.cancel_press();
+                }
+                Task::none()
+            }
         }
     }
 
@@ -4552,6 +4570,8 @@ mod tests {
         /// shell's animations.
         pub static MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
         pub static ANIMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        /// What `Config::read` gives here, when set (settings.json's, else).
+        pub static SETTINGS: std::cell::Cell<Option<Config>> = const { std::cell::Cell::new(None) };
     }
 
     /// The pointer (`CURSOR`, `TRACKING`) and the state file are the process's.
@@ -4580,6 +4600,7 @@ mod tests {
     fn desk(moves: bool, animated: bool, screens: &[&str], widgets: &[(usize, Kind, Span, i32, i32)]) -> Desktop {
         MOVES.set(moves);
         ANIMATED.set(animated);
+        SETTINGS.set(None);
         // SAFETY: every test that reads it holds `DESK`.
         unsafe { std::env::set_var("XDG_STATE_HOME", std::env::temp_dir().join(format!("lume-desktop-drag-{}", std::process::id()))) };
         TRACKING.store(false, Ordering::Relaxed);
@@ -5244,6 +5265,49 @@ mod tests {
         d.config.widgets = false;
         d.track();
         assert!(d.menu.is_none(), "the widget's menu goes with the widgets");
+    }
+
+    /// The widget turned off in Settings while its menu is held: the card
+    /// goes, and the menu with it, the pointer no longer tracked.
+    #[test]
+    fn a_widget_turned_off_in_the_settings_takes_its_held_menu_with_it() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[(0, Kind::System, Span::S, 0, 0)]);
+        d.outputs_settled = true;
+        let card = d.screens[0].cards[0].id;
+        let at = d.widget_rects(0)[0].1.center() - d.screens[0].cards[0].area.position();
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((card, Point::new(at.x, at.y)));
+        mouse(&mut d, card, mouse::Event::ButtonPressed(mouse::Button::Right));
+        assert_eq!(d.menu.as_ref().and_then(|m| m.held.clone()), Some(Hold::Surface(card)));
+        assert!(TRACKING.load(Ordering::Relaxed));
+        let mut off = d.config;
+        let n = WidgetKind::ALL.iter().position(|k| prefs::kind(*k) == Kind::System).unwrap();
+        off.prefs[n] = Some(WidgetPref { shown: false, ..WidgetPref::absent(WidgetKind::ALL[n]) });
+        SETTINGS.set(Some(off));
+        let _ = d.update(Message::SettingsChanged);
+        assert!(d.screens[0].cards.iter().all(|c| c.id != card), "its card gone");
+        assert!(d.menu.is_none(), "its menu gone with it");
+        assert!(!TRACKING.load(Ordering::Relaxed));
+    }
+
+    /// `bare` gone with the right button held on its cover (a menu open
+    /// there), or the left one (a selection): neither stays held.
+    #[test]
+    fn bare_gone_lets_go_of_what_was_held_on_it() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        d.config.files = true;
+        let press = |button| Message::Bare(bare::Event::Press { screen: "A".into(), button, x: 600.0, y: 432.0, shift: false, ctrl: false });
+        let _ = d.update(press(bare::Button::Right));
+        assert_eq!(d.menu.as_ref().and_then(|m| m.held.clone()), Some(Hold::Bare("A".into())));
+        let _ = d.update(Message::Bare(bare::Event::Gone));
+        assert!(d.menu.is_none());
+        assert!(!TRACKING.load(Ordering::Relaxed));
+        let _ = d.update(press(bare::Button::Left));
+        assert!(d.bare_press && d.press.is_some());
+        let _ = d.update(Message::Bare(bare::Event::Gone));
+        assert!(!d.bare_press && d.press.is_none());
+        assert!(!TRACKING.load(Ordering::Relaxed));
     }
 
     /// Held on the bare desk, along «Sort By» into its submenu and down to
