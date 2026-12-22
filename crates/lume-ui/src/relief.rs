@@ -58,9 +58,9 @@ pub struct Relief {
 /// one physical pixel wide just inside it, white, lit from −45° as
 /// lume-comp's lens on a widget is, with no bezel: full facing the light,
 /// 0.25 + 0.75 · 0.6 of it on the far side, at 0.40 in the light tone and
-/// 0.20 in the dark one. A sunken one (a well: a segmented control's track,
+/// 0.29 in the dark one. A sunken one (a well: a segmented control's track,
 /// a text field) takes its light from 135° on the bottom and the right
-/// (0.25 light, 0.10 dark) and a black shade on the top and the left (0.10
+/// (0.25 light, 0.145 dark) and a black shade on the top and the left (0.10
 /// light, 0.25 dark), gone where the edge runs along the light. Rasterized
 /// once at full strength: the tone, turning or not
 /// ([`crate::palette::TONE_TURN`]), is only the images' opacity.
@@ -427,9 +427,10 @@ mod lens {
 
     /// The line's strength in the light tone and in the dark one: raised,
     /// and sunken its light and its shade (approved 21/12, `aro_fino`'s
-    /// `FINO_A`, `FUNDO_LUZ` and `FUNDO_SOMBRA`).
-    pub(super) const RAISED: [f32; 2] = [0.40, 0.20];
-    pub(super) const SUNKEN_LIGHT: [f32; 2] = [0.25, 0.10];
+    /// `FINO_A`, `FUNDO_LUZ` and `FUNDO_SOMBRA`; the dark tone's raised line
+    /// and sunken light raised from 0.20 and 0.10 after Gabriel saw it).
+    pub(super) const RAISED: [f32; 2] = [0.40, 0.29];
+    pub(super) const SUNKEN_LIGHT: [f32; 2] = [0.25, 0.145];
     pub(super) const SUNKEN_SHADE: [f32; 2] = [0.10, 0.25];
 
     /// The bezel of a card's lens with corners of `radius`: three quarters
@@ -1551,23 +1552,24 @@ mod tests {
     #[test]
     fn the_line_is_the_previews_aro_fino() {
         // (row, column, alpha, white) from `aro_fino(100, 55, 20, tom,
-        // fundo)` of the bancada's f70/previa/fim/fino.py.
+        // fundo)` of the bancada's f70/previa/fim/fino.py; the dark tone's
+        // with `FINO_A` 0.29 and `FUNDO_LUZ` 0.145.
         let raised_light: &[(usize, usize, u8)] = &[
             (0, 80, 80), (1, 80, 0), (87, 80, 58), (86, 80, 0), (44, 0, 80), (44, 1, 0), (44, 159, 58),
             (44, 158, 0), (0, 20, 0), (87, 140, 0), (9, 9, 69), (10, 9, 63), (78, 150, 49), (77, 149, 0),
             (9, 150, 17), (78, 9, 17), (5, 5, 0), (30, 80, 0),
         ];
         let raised_dark: &[(usize, usize, u8)] = &[
-            (0, 80, 40), (1, 80, 0), (87, 80, 29), (44, 0, 40), (44, 159, 29), (9, 9, 35), (10, 9, 32),
-            (78, 150, 24), (77, 149, 0), (9, 150, 9), (78, 9, 9), (5, 5, 0),
+            (0, 80, 58), (1, 80, 0), (87, 80, 42), (44, 0, 58), (44, 159, 42), (9, 9, 50), (10, 9, 46),
+            (78, 150, 35), (77, 149, 0), (9, 150, 13), (78, 9, 13), (5, 5, 0),
         ];
         let sunken_light: &[(usize, usize, u8, u8)] = &[
             (0, 80, 25, 0), (1, 80, 0, 0), (87, 80, 64, 255), (86, 80, 0, 0), (44, 0, 26, 0), (44, 159, 64, 255),
             (9, 9, 17, 0), (10, 9, 16, 0), (78, 150, 43, 255), (77, 149, 0, 0), (9, 150, 0, 0), (78, 9, 0, 0),
         ];
         let sunken_dark: &[(usize, usize, u8, u8)] = &[
-            (0, 80, 64, 0), (87, 80, 25, 255), (44, 0, 64, 0), (44, 159, 26, 255), (9, 9, 43, 0), (10, 9, 40, 0),
-            (78, 150, 17, 255), (9, 150, 0, 0), (78, 9, 0, 0),
+            (0, 80, 64, 0), (87, 80, 37, 255), (44, 0, 64, 0), (44, 159, 37, 255), (9, 9, 43, 0), (10, 9, 40, 0),
+            (78, 150, 25, 255), (9, 150, 0, 0), (78, 9, 0, 0),
         ];
         let strength = |a: u8, of: f32| (f32::from(a) * of).round() as u8;
         for (i, want) in [raised_light, raised_dark].into_iter().enumerate() {
@@ -1720,10 +1722,10 @@ mod tests {
         }
         // Where the edge runs along the light, neither.
         assert_eq!((l(150, 9)[3], k(150, 9)[3], l(9, 78)[3], k(9, 78)[3]), (0, 0, 0, 0));
-        // At their tone's strength: raised 0.40 light, 0.20 dark; sunken the
-        // light 0.25 / 0.10 and the shade 0.10 / 0.25.
+        // At their tone's strength: raised 0.40 light, 0.29 dark; sunken the
+        // light 0.25 / 0.145 and the shade 0.10 / 0.25.
         let b = Rectangle { x: 16.0, y: 17.0, width: 196.0, height: 54.0 };
-        for (tone, raised, lit, dim) in [(0.0f32, 0.40, 0.25, 0.10), (1.0, 0.20, 0.10, 0.25)] {
+        for (tone, raised, lit, dim) in [(0.0f32, 0.40, 0.25, 0.10), (1.0, 0.29, 0.145, 0.25)] {
             let mut r = Recorder::default();
             draw(&mut r, b, 27.0, &Relief { lens: Some(Lens::raised(tone)), ..lit_plate() }, 1.6);
             assert!(r.images.iter().all(|(i, _)| close(i.opacity, raised, 1e-6)), "{tone}");
