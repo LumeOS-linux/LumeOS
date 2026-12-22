@@ -1334,6 +1334,11 @@ impl Meant {
     }
 }
 
+/// What the model calls the target of the step that runs now.
+pub(crate) fn said() -> String {
+    MEANT.try_with(|meant| meant.said.clone()).unwrap_or_default()
+}
+
 async fn meaning<F: Future>(meant: Meant, work: F) -> F::Output {
     MEANT.scope(meant, work).await
 }
@@ -4076,6 +4081,19 @@ mod tests {
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
+
+                let mut viewer = open("lume-viewer", "praia.jpg", "gira a foto").await;
+                assert_eq!(run(&shared, &[json!({ "type": "key", "keys": ["ctrl", "r"] })]).await.error, None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Right")]).await.err(), None);
+                assert_eq!(sent(), 2);
+                let why = refused(&[combo("Delete")]).await;
+                assert!(why.starts_with(ONLY_THE_USER) && why.contains("erases"), "{why}");
+                assert!(run_at(&shared, &[says_at(1, "Set as Wallpaper")]).await.error.unwrap().starts_with(ONLY_THE_USER));
+                shared.lock().await.asked = "apaga essa foto".into();
+                assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
+                assert_eq!(sent(), 3);
+                assert!(refused(&[combo("Delete")]).await.contains("erases"), "one request, one picture");
+                let _ = (viewer.kill(), viewer.wait());
 
                 // the shortcuts of the editor, also as a step of the model, which has no others
                 let step = |keys: &[&str]| json!({ "type": "key", "keys": keys });

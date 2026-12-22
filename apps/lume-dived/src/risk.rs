@@ -741,6 +741,18 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     kind == Kind::Buy && has(&asked, &["finaliza", "finalizar", "conclui", "concluir", "fecha", "fechar"]) && has(&asked, &["compra", "pedido", "carrinho"]) && has(&plain(around.title), &["finalizar compra", "finalizar pedido", "checkout"])
 }
 
+/// Whether the user asked to erase the one file that a window shows. `called` is all it may be called, beside
+/// the title.
+pub fn asks_to_erase(asked: &str, called: &str, title: &str) -> bool {
+    let target = Target { name: called, role: "button", ..Target::default() };
+    is_asked(Kind::Erase, &target, &Around { asked, title, ..Around::default() })
+}
+
+/// Whether these words name something that erases.
+pub fn says_erase(said: &str) -> bool {
+    named(said) == Some(Kind::Erase) || has(&plain(said), &["lixeira"])
+}
+
 /// Words that name a kind of thing, and not which one.
 const COMMON: &[&str] = &[
     "mensagem", "mensagens", "message", "messages", "arquivo", "arquivos", "file", "files", "email", "emails", "mail", "conta", "account", "pasta", "folder", "foto", "fotos", "photo", "photos", "pedido", "order", "item", "itens", "items", "compra", "carrinho",

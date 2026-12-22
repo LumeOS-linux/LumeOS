@@ -112,13 +112,15 @@ impl Subject {
 
     /// For what an app of LumeOS would do with `ops`, see `lumeos_apps.rs`.
     pub fn of_app(kind: Kind, window: &WmWindow, asks: crate::lumeos_apps::Asks, ops: &[DiveInputOp]) -> Self {
+        // What the question names counts too: the yes to one file is for no other.
+        let input = serde_json::to_string(&(&asks.what, ops)).unwrap_or_default();
         Self {
             does: Some(asks.does),
             name: asks.what,
             keys: asks.keys,
             text: asks.text.map_or(Text::None, Text::Words),
             place: Some((window.x, window.y, window.width, window.height)),
-            input: Some(fingerprint(&serde_json::to_string(ops).unwrap_or_default())),
+            input: Some(fingerprint(&input)),
             ..Self::of_window(kind, window)
         }
     }
@@ -840,6 +842,7 @@ pub(crate) mod tests {
             alike: false,
             does: None,
             place: None,
+            input: None,
         }
     }
 

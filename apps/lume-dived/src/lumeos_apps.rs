@@ -23,8 +23,8 @@ pub(crate) enum App {
     Editor,
     Settings,
     Calculator,
-    /// The viewer and the player: what they show is chosen elsewhere.
-    Shows,
+    Player,
+    Viewer,
 }
 
 impl App {
@@ -36,7 +36,8 @@ impl App {
             "lume-edit" => Self::Editor,
             "lume-settings" => Self::Settings,
             "lume-calc" => Self::Calculator,
-            _ => Self::Shows,
+            "lume-player" => Self::Player,
+            _ => Self::Viewer,
         })
     }
 }
@@ -47,8 +48,9 @@ impl App {
 /// It comes after what holds for every window (the Dive is on, no stop, no terminal, not a blocked one)
 /// and before accessibility is asked for anything.
 pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Verdict> {
-    match judge(App::of(front)?, &front.title, asked, said, before.of(front), ops) {
+    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
         Say::Go => Some(Verdict::Free),
+        Say::Ask(asks) if asks.does == Does::Trash => Some(Verdict::Ask(Kind::Erase)),
         Say::Ask(_) => Some(Verdict::Ask(Kind::Other)),
         Say::Never(why) => Some(Verdict::Never(why)),
         Say::Other => None,
@@ -95,6 +97,7 @@ pub(crate) enum Say {
     Other,
 }
 
+const TRASH_ALONE: &str = "refused: what erases the picture goes alone, so that it is the picture whose name is known. Nothing of this batch was sent; send this step by itself";
 const OWN_LOCK: &str = "refused: the Dive does not change its own settings or what keeps it off. The user does that";
 
 /// A yes to "the selected item" could open another one: the selection may change and nobody sees it.
@@ -124,7 +127,7 @@ const DOCUMENTS: [&str; 24] = [
 
 /// What the user is asked when [`verdict`] says so.
 pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Asks> {
-    match judge(App::of(front)?, &front.title, asked, said, before.of(front), ops) {
+    match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
         Say::Ask(asks) => Some(asks),
         _ => None,
     }
@@ -137,6 +140,7 @@ pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
     match App::of(front) {
         Some(App::Editor) => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s"),
         Some(App::Files) => combo.makes_a_folder(),
+        Some(App::Viewer) => combo.looks_at_a_picture(),
         _ => false,
     }
 }
@@ -160,6 +164,8 @@ pub(crate) struct Typed {
     moved: bool,
     /// A new folder is being made in Files, by the task of this number: whether it has its name already.
     folder: Option<(u64, bool)>,
+    /// The task that sent a picture to the trash already. The viewer shows the next one then.
+    trashed: Option<u64>,
 }
 
 /// The words are the user's.
@@ -170,9 +176,16 @@ impl std::fmt::Debug for Typed {
 }
 
 impl Typed {
-    fn of(&self, front: &WmWindow) -> &Self {
-        const NOTHING: &Typed = &Typed { window: String::new(), text: String::new(), moved: false, folder: None };
-        if self.window == front.id { self } else { NOTHING }
+    fn of(&self, front: &WmWindow) -> Self {
+        if self.window == front.id { self.clone() } else { Self { trashed: self.trashed, ..Self::default() } }
+    }
+
+    /// With the picture that `ops` sends to the trash, `said` being what the model calls their target.
+    pub(crate) fn trashes(mut self, front: &WmWindow, ops: &[DiveInputOp], said: &str, task: u64) -> Self {
+        if ops.iter().any(|op| trashes(op, said)) && App::of(front) == Some(App::Viewer) {
+            self.trashed = Some(task);
+        }
+        self
     }
 
     /// Another window is in front: what a key does there is about something else.
@@ -193,6 +206,7 @@ impl Typed {
     /// What it still says for `task`: a stop, the user's hand on the mouse and a new request all make another.
     pub(crate) fn during(mut self, task: u64) -> Self {
         self.folder = self.folder.filter(|(of, _)| *of == task);
+        self.trashed = self.trashed.filter(|of| *of == task);
         self
     }
 
@@ -200,7 +214,7 @@ impl Typed {
     pub(crate) fn and(&self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
         // More than any name, and it holds nothing else for long.
         const MOST: usize = 4096;
-        let mut now = Self { window: front.id.clone(), ..self.of(front).clone() };
+        let mut now = Self { window: front.id.clone(), ..self.of(front) };
         // Ctrl+Shift+N, a text, and nothing else: whatever comes after that, or in between, ends it.
         now.folder = match (ops, now.folder) {
             ([DiveInputOp::KeyCombo { .. }], _) if Combo::of(&ops[0]).is_some_and(|c| c.makes_a_folder()) => Some((task, false)),
@@ -260,6 +274,9 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     if matches!(app, App::Files | App::Chooser) && !typed.is_empty() && !before.text.is_empty() && (before.moved || starts_by_itself(&whole)) {
         return ask_to_write(&shown(&whole), if app == App::Files { "Files" } else { name });
     }
+    if app == App::Viewer && ops.iter().any(|op| trashes(op, said)) && ops.iter().filter(|op| !does_nothing(op)).count() != 1 {
+        return Say::Never(TRASH_ALONE);
+    }
     let enter = matches!(ops, [DiveInputOp::KeyCombo { .. }]) && Combo::of(&ops[0]).is_some_and(|c| c.plain() && !c.shift && c.key == "Return");
     let folder = enter && before.folder.is_some_and(|(_, has_name)| has_name) && is_common_name(&before.text, asked);
     if app == App::Files && (folder || gives_a_name(ops, asked)) {
@@ -269,7 +286,8 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
         App::Settings => settings(op, &typed),
         App::Editor => editor(op, name, asked),
         App::Calculator => calculator(op),
-        App::Shows => shows(op),
+        App::Player => player(op),
+        App::Viewer => viewer(op, name, asked, said, before.trashed.is_none()),
         App::Files => files(op, name, asked, said),
         App::Chooser => chooser(op, name, &typed),
     });
@@ -335,6 +353,16 @@ impl Combo {
         self.ctrl && self.shift && !self.alt && !self.superkey && self.key == "n"
     }
 
+    /// In the viewer: another picture, zoom, turning, full screen, the properties, and the copy of a picture.
+    fn looks_at_a_picture(&self) -> bool {
+        match (self.ctrl, self.alt, self.superkey) {
+            (false, false, false) => self.moves() || matches!(self.key, "plus" | "minus" | "equal" | "0" | "1" | "2" | "f" | "F9" | "F11" | "space"),
+            (true, false, false) => matches!(self.key, "plus" | "minus" | "equal" | "0" | "r") || self.ctrl("c"),
+            (false, true, false) => self.key == "Return",
+            _ => false,
+        }
+    }
+
     /// Moves in a window, and writes and starts nothing. With shift it selects.
     fn moves(&self) -> bool {
         const MOVES: [&str; 10] = ["Tab", "Up", "Down", "Left", "Right", "Home", "End", "Page_Up", "Page_Down", "Escape"];
@@ -345,6 +373,11 @@ impl Combo {
 /// A key goes up. It does nothing by itself, but only one known by name is taken.
 fn goes_up(op: &DiveInputOp) -> bool {
     matches!(op, DiveInputOp::KeySym { pressed: false, .. })
+}
+
+/// By itself: it moves the pointer or scrolls, or a key goes up.
+fn does_nothing(op: &DiveInputOp) -> bool {
+    goes_up(op) || matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })
 }
 
 /// All that a batch writes, in one piece: a name cut in two ops, or given key by key, is that name.
@@ -401,8 +434,7 @@ fn writes_elsewhere(ops: &[DiveInputOp]) -> bool {
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !c.goes_in_text() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
         _ => false,
     };
-    let still = |op: &DiveInputOp| goes_up(op) || matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. });
-    ops.iter().position(leaves).is_some_and(|at| ops[at + 1..].iter().any(|op| !still(op)))
+    ops.iter().position(leaves).is_some_and(|at| ops[at + 1..].iter().any(|op| !does_nothing(op)))
 }
 
 /// It only counts, whatever is typed.
@@ -414,11 +446,65 @@ fn calculator(op: &DiveInputOp) -> Say {
     }
 }
 
-/// The keys that only show something else. Others erase the picture, and those are for every app's rules.
-fn shows(op: &DiveInputOp) -> Say {
-    let looks = |c: Combo| c.moves() || c.plain() && matches!(c.key, "space" | "plus" | "minus" | "equal" | "F11");
+/// No key of the player writes or erases anything. "q" closes it, which the rules for every app weigh.
+fn player(op: &DiveInputOp) -> Say {
     match op {
-        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if goes_up(op) || Combo::of(op).is_some_and(looks) => Say::Go,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if goes_up(op) || Combo::of(op).is_some_and(|c| c.plain() && c.key != "q") => Say::Go,
+        _ => Say::Other,
+    }
+}
+
+/// Whether this sends the picture of the viewer to the trash: the key does, and the item of its menu, by
+/// what the model calls it.
+fn trashes(op: &DiveInputOp, said: &str) -> bool {
+    match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { pressed: true, .. } => crate::risk::says_erase(said),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_some_and(|c| c.plain() && matches!(c.key, "Delete" | "KP_Delete")),
+        DiveInputOp::TypeText { text } => text.contains('\u{7f}'),
+        _ => false,
+    }
+}
+
+/// Nobody sees whether the menu of the viewer is open, over the picture, with "Set as Wallpaper" right above
+/// "Move to Trash". So a click is asked, except on the way to what the user asked for. `first` is false once
+/// this request sent a picture to the trash: "apaga essa foto" is for one.
+fn viewer(op: &DiveInputOp, picture: &str, asked: &str, said: &str, first: bool) -> Say {
+    const PICTURE: &str = "foto fotos imagem imagens photo picture image";
+    const WALLPAPER: [&str; 4] = ["wallpaper", "papel de parede", "fundo de tela", "plano de fundo"];
+    const SETS: [&str; 25] = [
+        "poe", "ponha", "coloca", "coloque", "colocar", "bota", "bote", "botar", "define", "defina", "definir", "deixa", "deixe", "deixar", "usa", "use",
+        "usar", "troca", "troque", "trocar", "muda", "mude", "mudar", "set", "make",
+    ];
+    const MENU: [&str; 8] = ["menu", "mais", "more", "opcoes", "options", "tres pontos", "\u{22ef}", "..."];
+    let erase = crate::risk::asks_to_erase(asked, PICTURE, picture);
+    let has = |text: &str, words: &[&str]| words.iter().any(|word| text.contains(word));
+    let (called, wanted) = (low(said), low(asked));
+    let wallpaper = has(&wanted, &WALLPAPER) && orders(asked, &SETS);
+    let guess = || ask(Does::PressInViewer, if said.chars().count() > MOST_SHOWN { "" } else { said.trim() });
+    match op {
+        _ if goes_up(op) => Say::Go,
+        _ if trashes(op, said) => {
+            // A name that says both is no answer to which of the two it is.
+            if has(&called, &WALLPAPER) {
+                guess()
+            } else if erase && first {
+                Say::Go
+            } else {
+                ask(Does::Trash, picture)
+            }
+        }
+        DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => {
+            let on_the_way = has(&called, &WALLPAPER) && wallpaper || has(&called, &MENU) && (wallpaper || erase && first);
+            if on_the_way { Say::Go } else { guess() }
+        }
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => guess(),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match Combo::of(op) {
+            Some(combo) if combo.looks_at_a_picture() => Say::Go,
+            // It presses the button that Tab went to.
+            Some(combo) if combo.plain() && matches!(combo.key, "Return" | "KP_Enter") => ask_to_press(spoken(&combo), picture),
+            _ => Say::Other,
+        },
+        DiveInputOp::TypeText { text } if text.contains(char::is_control) => ask_to_write(&shown(text), picture),
         _ => Say::Other,
     }
 }
@@ -612,15 +698,20 @@ fn chooser(op: &DiveInputOp, title: &str, typed: &str) -> Say {
     }
 }
 
+/// Whether one of these verbs is in the request, and none of them after a "não".
+fn orders(asked: &str, verbs: &[&str]) -> bool {
+    let asked = low(asked);
+    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
+    let said: Vec<usize> = (0..words.len()).filter(|at| verbs.contains(&words[*at])).collect();
+    !said.is_empty() && !said.into_iter().any(leaves)
+}
+
 /// Whether the user asked for the file to be saved, and did not ask to leave it.
 fn asks_to_save(asked: &str) -> bool {
     const SAVES: [&str; 12] =
         ["salva", "salve", "salvar", "salvo", "salvando", "save", "saves", "grava", "grave", "gravar", "guarda", "guardar"];
-    let asked = low(asked);
-    let words: Vec<&str> = asked.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let leaves = |at: usize| words[at.saturating_sub(3)..at].iter().any(|w| ["nao", "sem", "not", "don", "dont", "without", "never", "nunca"].contains(w));
-    let said: Vec<usize> = (0..words.len()).filter(|at| SAVES.contains(&words[*at])).collect();
-    !said.is_empty() && !said.into_iter().any(leaves)
+    orders(asked, &SAVES)
 }
 
 /// A name that shows it is a document. Hidden ones, and those without an ending, are not.
@@ -856,21 +947,69 @@ mod tests {
     }
 
     #[test]
-    fn the_calculator_counts_and_the_viewer_only_shows() {
+    fn the_calculator_counts_and_the_player_plays() {
         for op in [text("12*3"), keys("Return"), keys("BackSpace"), keys("7"), keys("ctrl+v")] {
             assert_eq!(judge(App::Calculator, "Calculator", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
-        for op in [keys("Right"), keys("space"), keys("F11")] {
-            assert_eq!(judge(App::Shows, "a.png", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
+        for op in [keys("Right"), keys("space"), keys("F11"), keys("m"), keys("Return")] {
+            assert_eq!(judge(App::Player, "a.mp4", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
-        for op in [keys("Delete"), keys("d"), text("x"), keys("ctrl+s")] {
-            assert_eq!(judge(App::Shows, "a.png", "", std::slice::from_ref(&op)), Say::Other, "{op:?}");
+        for op in [keys("q"), keys("ctrl+o"), press(LEFT, 1)] {
+            assert_eq!(judge(App::Player, "a.mp4", "", std::slice::from_ref(&op)), Say::Other, "{op:?}");
+        }
+    }
+
+    #[test]
+    fn the_viewer_erases_and_sets_the_wallpaper_when_asked_and_asks_otherwise() {
+        let on = |op: DiveInputOp, asked: &str, said: &str| super::judge(App::Viewer, "praia.jpg", asked, said, &Typed::default(), &[op]);
+        let trash = ask(Does::Trash, "praia.jpg");
+        for key in ["Right", "Page_Up", "Home", "plus", "minus", "0", "1", "f", "F11", "F9", "Escape", "ctrl+r", "ctrl+shift+r", "ctrl+0", "ctrl+c", "alt+Return"] {
+            assert_eq!(on(keys(key), "", ""), Say::Go, "{key}");
+        }
+        for asked in ["apaga essa foto", "exclui a imagem", "apaga a praia.jpg", "abre a foto praia.jpg e apaga ela", "delete this photo"] {
+            assert_eq!(on(keys("Delete"), asked, ""), Say::Go, "{asked}");
+            assert_eq!(on(press(LEFT, 1), asked, "Move to Trash"), Say::Go, "{asked}");
+            assert_eq!(on(press(LEFT, 1), asked, "Mais opções"), Say::Go, "{asked}");
+        }
+        for asked in ["", "gira a foto", "não apaga essa foto", "apaga a foto gato.jpg", "mostra a próxima foto", "como apagar a foto?", "limpa a mesa"] {
+            for op in [keys("Delete"), keys("shift+Delete")] {
+                assert_eq!(on(op, asked, ""), trash, "{asked}");
+            }
+            assert_eq!(on(press(LEFT, 1), asked, "Move to Trash"), trash, "{asked}");
+            assert_eq!(on(press(LEFT, 1), asked, "lixeira"), trash, "{asked}");
+        }
+        assert_eq!(asks(&trash), "Mando «praia.jpg» para a lixeira?");
+        for asked in ["põe essa foto de papel de parede", "coloca como fundo de tela", "set this as my wallpaper"] {
+            assert_eq!(on(press(LEFT, 1), asked, "Set as Wallpaper"), Say::Go, "{asked}");
+            assert_eq!(on(press(LEFT, 1), asked, "menu ⋯"), Say::Go, "{asked}");
+            assert_eq!(on(press(LEFT, 1), asked, "Move to Trash"), trash, "{asked}");
+            assert_eq!(on(keys("Delete"), asked, ""), trash, "{asked}");
+        }
+        for asked in ["", "qual é o meu papel de parede?", "não põe de papel de parede", "apaga essa foto"] {
+            assert!(asks(&on(press(LEFT, 1), asked, "Set as Wallpaper")).starts_with("Clico no que parece ser «Set as Wallpaper» no Viewer?"), "{asked}");
+        }
+        // whatever else a click may be on
+        assert_eq!(asks(&on(press(LEFT, 1), "aumenta", "")), "Clico neste ponto do Viewer? Não consigo ver o que ele faz.");
+        for (op, said) in [(press(LEFT, 1), "a foto"), (press(LEFT, 1), "⋯"), (press(LEFT, 2), "Mais"), (press(DiveMouseButton::Right, 1), "menu"), (press(LEFT, 1), "Set as Wallpaper, Move to Trash")] {
+            asks(&on(op, "gira a foto", said));
+        }
+        for op in [keys("Return"), text("\n"), text("\t\t\n")] {
+            asks(&on(op, "gira a foto", ""));
+        }
+        // one request, one picture; and never with another step, which could bring another one
+        let at_viewer = Typed { trashed: Some(7), ..Typed::default() };
+        for (task, says) in [(7, &trash), (8, &Say::Go)] {
+            assert_eq!(&super::judge(App::Viewer, "gato.jpg", "apaga essa foto", "", &at_viewer.clone().during(task), &[keys("Delete")]), &if task == 7 { ask(Does::Trash, "gato.jpg") } else { says.clone() });
+        }
+        assert_eq!(at_viewer.of(&at("9")).trashed, Some(7), "another window in between forgets nothing");
+        for ops in [[keys("Right"), keys("Delete")], [keys("Delete"), keys("Delete")]] {
+            assert_eq!(judge(App::Viewer, "praia.jpg", "apaga essa foto", &ops), Say::Never(TRASH_ALONE));
         }
     }
 
     #[test]
     fn no_click_is_free_by_itself() {
-        for (app, title) in [(App::Calculator, "Calculator"), (App::Shows, "a.png"), (App::Files, "Downloads"), (App::Chooser, "Save As"), (App::Editor, "notas.txt"), (App::Settings, "Settings")] {
+        for (app, title) in [(App::Calculator, "Calculator"), (App::Player, "a.mp4"), (App::Viewer, "a.png"), (App::Files, "Downloads"), (App::Chooser, "Save As"), (App::Editor, "notas.txt"), (App::Settings, "Settings")] {
             for button in [LEFT, DiveMouseButton::Right, DiveMouseButton::Middle] {
                 for count in [1, 2] {
                     for said in ["", "a pasta Fotos", "Voltar"] {

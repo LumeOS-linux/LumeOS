@@ -46,7 +46,7 @@ PASSOS de \"act\", até 6, feitos em ordem; param no primeiro erro:
 {\"type\":\"click\",\"element\":id_da_grade,\"row\":1,\"col\":2} para uma casa de uma grade que o look devolveu
 {\"type\":\"click\",\"target\":\"descrição visual curta\"} só quando o alvo não está na lista
 {\"type\":\"type_text\",\"element\":id,\"text\":\"...\",\"submit\":true}: clica no campo, confere o foco, digita e, com submit, dá Enter
-{\"type\":\"key\",\"key\":\"Enter\"}: UMA tecla, por exemplo \"7\", \"Enter\", \"Escape\", \"Tab\", \"Backspace\", \"ArrowDown\"
+{\"type\":\"key\",\"key\":\"Enter\"}: UMA tecla, por exemplo \"7\", \"Enter\", \"Escape\", \"Tab\", \"Backspace\", \"ArrowDown\". No visualizador de imagens e no player use as teclas, e não cliques: setas, \"+\", \"-\", \"0\", \"f\", \"Delete\", \"space\"
 {\"type\":\"scroll\",\"dy\":600} ou {\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}
 {\"type\":\"hover\",\"element\":id}
 PARE: se o usuário mandar parar, esperar ou cancelar, responda {\"say\":\"Parei.\"} e não aja mais até ele pedir.

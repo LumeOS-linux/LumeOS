@@ -31,6 +31,10 @@ pub enum Does {
     PressInFiles,
     /// A press while the editor has a file open that is no document.
     PressInEditor,
+    /// As `PressUnseen`, in the image viewer.
+    PressInViewer,
+    /// The picture that the viewer shows goes to the trash.
+    Trash,
     /// The editor writes its file.
     Save,
     Paste,
@@ -120,6 +124,9 @@ pub mod pt {
             (Does::PressInFiles, _) if what.is_empty() => return "Clico num botão do Files? Não consigo ver o que ele faz.".into(),
             (Does::PressInFiles, _) => return format!("Clico no que parece ser «{what}» no Files? Não consigo conferir o que é."),
             (Does::PressInEditor, _) => return format!("Clico no editor com «{what}» aberto? O clique pode salvar o arquivo."),
+            (Does::PressInViewer, _) if what.is_empty() => return "Clico neste ponto do Viewer? Não consigo ver o que ele faz.".into(),
+            (Does::PressInViewer, _) => return format!("Clico no que parece ser «{what}» no Viewer? Não consigo conferir o que é."),
+            (Does::Trash, _) => return format!("Mando «{what}» para a lixeira?"),
             (Does::Paste, _) => return format!("Colo os arquivos em «{what}»? Não consigo ver o caminho."),
             (Does::Confirm, _) => return format!("Confirmo a janela «{what}»? Não consigo ver o arquivo nem a pasta."),
             (Does::OpenProgram, _) => {
@@ -205,6 +212,9 @@ mod tests {
         assert_eq!(of(Does::PressInFiles, ""), "Clico num botão do Files? Não consigo ver o que ele faz.");
         assert_eq!(of(Does::PressInFiles, "Opções"), "Clico no que parece ser «Opções» no Files? Não consigo conferir o que é.");
         assert_eq!(of(Does::PressInEditor, ".zshrc"), "Clico no editor com «.zshrc» aberto? O clique pode salvar o arquivo.");
+        assert_eq!(of(Does::PressInViewer, ""), "Clico neste ponto do Viewer? Não consigo ver o que ele faz.");
+        assert_eq!(of(Does::PressInViewer, "Mais"), "Clico no que parece ser «Mais» no Viewer? Não consigo conferir o que é.");
+        assert_eq!(of(Does::Trash, "praia.jpg"), "Mando «praia.jpg» para a lixeira?");
         assert_eq!(of(Does::Save, ".zshrc"), "Salvo o arquivo «.zshrc»?");
         assert_eq!(of(Does::Paste, "bin"), "Colo os arquivos em «bin»? Não consigo ver o caminho.");
         assert_eq!(of(Does::Confirm, "Save As"), "Confirmo a janela «Save As»? Não consigo ver o arquivo nem a pasta.");

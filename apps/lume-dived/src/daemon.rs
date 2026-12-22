@@ -1185,20 +1185,20 @@ async fn execute_mcp_open(
     }
 
     // B1: an installed app chosen by the user or the system, never a command from the model.
-    let launch = match crate::open::plan(
+    let chosen = match crate::open::plan(
         app.as_deref(),
         url.as_deref(),
         &args,
         &config_snapshot,
         &command_exists,
     ) {
-        Ok(launch) => launch,
+        Ok(chosen) => chosen,
         Err(err) => {
             trace::emit("open.refused", json!({ "app": app, "error": err }));
             return DaemonReply::err(err);
         }
     };
-    let (bin, final_args) = (launch.bin, launch.args);
+    let (bin, final_args) = (chosen.bin, chosen.args);
 
     match launch(shared, epoch, &bin, &final_args, || Ok(())).await {
         Ok(()) => {
@@ -1320,11 +1320,15 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
-/// Why the Dive only opens, focuses and scrolls an app, and what is left to do: the model gets it and
+/// Why the Dive only focuses and scrolls an app, and what is left to do: the model gets it and
 /// the user reads it. Its file may be changed without root, or it runs through another program and only
 /// its own word says what it is.
 pub(crate) const SHOWN_ONLY: &str = "Neste app eu ainda não clico nem digito, porque não consigo conferir o que ele roda. \
-     Posso abrir, trazer para a frente e rolar; o clique e o texto ficam com você.";
+     Posso trazer para a frente e rolar; o clique e o texto ficam com você.";
+
+/// The same for a program that gets clicks, and that was updated while its window is open.
+const UPDATED: &str = "Este app foi atualizado com a janela aberta, e assim eu não clico nem digito nele. \
+     Feche e abra de novo; por enquanto posso trazer para a frente e rolar.";
 
 /// The names a window goes by, its `app_id` or class and the program behind it, and why the Dive
 /// holds back from that program. A name only ever makes it stricter: a program chooses its `app_id`,
@@ -1341,7 +1345,16 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     };
     // One that was updated or removed while it runs is still told by its name, and gets no clicks.
     let name = name.trim_end_matches(" (deleted)").to_string();
-    let mut why = (runs_code(&name) || !(is_installed(w.pid, exe) || is_of_lumeos(w.pid, exe, &home()))).then_some(SHOWN_ONLY);
+    let mut why = if runs_code(&name) {
+        Some(SHOWN_ONLY)
+    } else if is_trusted(w.pid, exe) {
+        None
+    } else if exe.to_string_lossy().ends_with(" (deleted)") && is_kept(&exe.with_file_name(&name)) {
+        // The new file is where the one that runs was.
+        Some(UPDATED)
+    } else {
+        Some(SHOWN_ONLY)
+    };
     if runs_others(&name) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).unwrap_or_default();
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
@@ -1355,11 +1368,20 @@ fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     (names, why)
 }
 
-/// Whether the process `pid` runs the file `exe`, as we see it, and only root can change that file.
+/// Whether the process `pid` runs the file `exe`, as we see it, and nobody else can change that file.
 /// The path alone proves nothing: a sandbox of the user can put a file of theirs at `/usr/bin`. A
 /// file that was replaced or removed while it runs is not there any more.
-fn is_installed(pid: u32, exe: &Path) -> bool {
-    runs_this(pid, exe) && exe.ancestors().all(only_root_changes)
+fn is_trusted(pid: u32, exe: &Path) -> bool {
+    runs_this(pid, exe) && is_kept(exe)
+}
+
+/// Whether only root can change this file, or it is an app of LumeOS where `install.sh` puts it.
+fn is_kept(exe: &Path) -> bool {
+    exe.ancestors().all(only_root_changes) || lumeos_name(exe).is_some_and(|name| is_of_lumeos(name, exe, &home()))
+}
+
+fn lumeos_name(exe: &Path) -> Option<&'static str> {
+    OF_LUMEOS.into_iter().find(|name| exe.file_name().is_some_and(|exe| exe == *name))
 }
 
 /// Whether `exe` is still the very file the process `pid` runs, and not another one at its path.
@@ -1382,20 +1404,44 @@ const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-play
 /// of a package count too: they run the same code.
 pub(crate) fn app_of_lumeos(w: &lume_wm::WmWindow) -> Option<&'static str> {
     let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten()?;
-    let name = OF_LUMEOS.into_iter().find(|name| exe.file_name().is_some_and(|exe| exe == *name))?;
-    (is_of_lumeos(w.pid, &exe, &home()) || is_installed(w.pid, &exe)).then_some(name)
+    let name = lumeos_name(&exe)?;
+    is_trusted(w.pid, &exe).then_some(name)
 }
 
-/// Whether the process `pid` runs one of [`OF_LUMEOS`] from exactly `~/.local/bin`, and nobody but
-/// the user and root can change that file or a folder from it up to `home`.
-fn is_of_lumeos(pid: u32, exe: &Path, home: &Path) -> bool {
-    let ours = |path: &Path| {
-        fs::symlink_metadata(path)
-            .is_ok_and(|m| !m.is_symlink() && [0, current_uid()].contains(&m.uid()) && m.mode() & 0o022 == 0)
-    };
-    OF_LUMEOS.iter().any(|name| exe == home.join(".local/bin").join(name))
-        && runs_this(pid, exe)
-        && exe.ancestors().take_while(|path| path.starts_with(home)).all(ours)
+/// Whether `exe` is `name` in exactly `~/.local/bin`, and nobody but the user and root can change that
+/// file or a folder from it up to `home`.
+fn is_of_lumeos(name: &'static str, exe: &Path, home: &Path) -> bool {
+    /// The last one that was told, so that a window in front tells it once.
+    static TOLD: std::sync::Mutex<Option<(&str, &str, &str)>> = std::sync::Mutex::new(None);
+    if exe != home.join(".local/bin").join(name) {
+        return false;
+    }
+    let Some((place, why)) = open_to_others(exe) else { return true };
+    let told = TOLD.lock().ok().and_then(|mut told| told.replace((name, place, why)));
+    if told != Some((name, place, why)) {
+        trace::emit("app.not_kept", json!({ "app": name, "place": place, "why": why }));
+    }
+    false
+}
+
+/// What lets somebody else change an app in `~/.local/bin`, and why. Without the path, which has the name
+/// of the user.
+fn open_to_others(exe: &Path) -> Option<(&'static str, &'static str)> {
+    let me = current_uid();
+    ["the file", "bin", ".local", "home"].into_iter().zip(exe.ancestors()).find_map(|(place, path)| match fs::symlink_metadata(path) {
+        Err(_) => Some((place, "not there")),
+        Ok(m) if m.is_symlink() => Some((place, "a link")),
+        Ok(m) => not_ours(m.uid(), me, m.mode()).map(|why| (place, why)),
+    })
+}
+
+/// The owner 65534 stands for whoever a sandbox does not know.
+fn not_ours(uid: u32, me: u32, mode: u32) -> Option<&'static str> {
+    if ![0, me].contains(&uid) || uid == 65534 {
+        Some("another owner")
+    } else {
+        (mode & 0o022 != 0).then_some("others may write")
+    }
 }
 
 /// The folder that Files shows, by the title of its window: the name and not the path. Empty without one.
@@ -1590,7 +1636,7 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
 
 /// Whether a window that [`hands_off`] keeps from clicks and keys may still be focused and scrolled.
 pub(crate) fn may_be_shown(why: &str) -> bool {
-    why == AGENTS_OFF || why == SHOWN_ONLY
+    [AGENTS_OFF, SHOWN_ONLY, UPDATED].contains(&why)
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -2730,7 +2776,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = in_front(&st.wm_state).cloned() {
-            st.typed = st.typed.and(&front, ops, task);
+            st.typed = st.typed.and(&front, ops, task).trashes(&front, ops, &crate::actions::said(), task);
         }
     }
     let before = looked.elapsed();
@@ -4952,8 +4998,12 @@ sys.stdin.read()
             w.pid = app.id();
             (hands_off(&w), kinds_of_touch(app_id, app.id()))
         };
-        // what is said is what is done: it opens, comes up and scrolls, and gets no click and no text
-        assert!(SHOWN_ONLY.contains("não clico nem digito") && SHOWN_ONLY.contains("abrir, trazer para a frente e rolar"));
+        // what is said is what is done: it comes up and scrolls, gets no click and no text, and nobody says
+        // that the Dive opens it
+        for why in [SHOWN_ONLY, UPDATED] {
+            assert!(why.contains("não clico nem digito") && why.contains("osso trazer para a frente e rolar"), "{why}");
+            assert!(!why.contains("osso abrir") && may_be_shown(why), "{why}");
+        }
         for app_id in ["firefox", "lume-files"] {
             assert_eq!(own_app(app_id), (Some(SHOWN_ONLY), SHOWS), "{app_id}");
         }
@@ -5013,20 +5063,25 @@ sys.stdin.read()
         let mut app = start(&calc, &[]);
         // a sandbox can show another program at this path: the file that runs has to be this one
         let mut other = start(&bin.join("notas"), &[]);
-        assert!(is_of_lumeos(app.id(), &calc, &home) && !is_of_lumeos(other.id(), &calc, &home));
+        assert!(is_trusted(app.id(), &calc) && !is_trusted(other.id(), &calc));
         let _ = (other.kill(), other.wait());
         assert_eq!(kinds_of_touch("lume-term", app.id()), NOTHING);
         // updated while it runs: gone, and then another file in its place
         fs::remove_file(&calc).unwrap();
-        assert_eq!(kinds_of_touch("org.lumeos.calc", app.id()), SHOWS, "gone");
+        let why = |app: &std::process::Child| hands_off(&WmWindow { pid: app.id(), ..window("10", "org.lumeos.calc", (0, 0, 800, 600), true) });
+        assert_eq!((kinds_of_touch("org.lumeos.calc", app.id()), why(&app)), (SHOWS, Some(SHOWN_ONLY)), "gone");
         put(&calc);
-        assert_eq!(kinds_of_touch("org.lumeos.calc", app.id()), SHOWS, "replaced");
+        assert_eq!((kinds_of_touch("org.lumeos.calc", app.id()), why(&app)), (SHOWS, Some(UPDATED)), "replaced");
+        mode(&calc, 0o777);
+        assert_eq!(why(&app), Some(SHOWN_ONLY), "opened again it would get no clicks either");
+        mode(&calc, 0o755);
         let _ = (app.kill(), app.wait());
         assert_eq!(from(&calc), ALL, "and opened again");
         // somebody else may change it, or a folder on the way
-        for path in [&calc, &bin, &home.join(".local"), &home] {
+        for (path, place) in [(&calc, "the file"), (&bin, "bin"), (&home.join(".local"), ".local"), (&home, "home")] {
             for open in [0o775, 0o757] {
                 mode(path, open);
+                assert_eq!(open_to_others(&calc), Some((place, "others may write")));
                 assert_eq!(from(&calc), SHOWS, "{open:o} {}", path.display());
             }
             mode(path, 0o755);
@@ -5034,25 +5089,41 @@ sys.stdin.read()
         // a link there leads to a file somewhere else
         fs::remove_file(&calc).unwrap();
         std::os::unix::fs::symlink(bin.join("notas"), &calc).unwrap();
-        assert_eq!(from(&calc), SHOWS, "a link");
+        assert_eq!((from(&calc), open_to_others(&calc)), (SHOWS, Some(("the file", "a link"))));
         fs::remove_file(&calc).unwrap();
         put(&calc);
         // the home of somebody else
         HOME.set(Some(home.join("other")));
         assert_eq!(from(&calc), SHOWS, "another home");
+        // none at all, also with the path that would then be asked for
+        HOME.set(Some(std::path::PathBuf::new()));
+        assert_eq!(from(&calc), SHOWS, "no home");
+        assert!(!is_kept(Path::new(".local/bin/lume-calc")));
+        for (uid, me, bits, why) in [
+            (1000, 1000, 0o100755, None),
+            (0, 1000, 0o100755, None),
+            (0, 1000, 0o40555, None),
+            (1001, 1000, 0o100755, Some("another owner")),
+            (65534, 1000, 0o100755, Some("another owner")),
+            (65534, 65534, 0o100755, Some("another owner")),
+            (1000, 1000, 0o100775, Some("others may write")),
+            (0, 1000, 0o41777, Some("others may write")),
+        ] {
+            assert_eq!(not_ours(uid, me, bits), why, "{uid} {me} {bits:o}");
+        }
         HOME.set(None);
         let _ = fs::remove_dir_all(&home);
     }
 
     #[test]
-    fn only_a_file_that_root_alone_can_change_is_installed() {
+    fn only_a_file_that_root_alone_can_change_is_trusted() {
         let pid = installed_app();
         let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
-        assert!(is_installed(pid, &exe), "{}", exe.display());
+        assert!(is_trusted(pid, &exe), "{}", exe.display());
         let other = fs::canonicalize("/usr/bin/env").unwrap();
-        assert!(other == exe || !is_installed(pid, &other), "another file than the one that runs");
-        assert!(!is_installed(pid, std::path::Path::new("/usr/bin/cat (deleted)")));
-        assert!(!is_installed(0, &exe) && !is_installed(pid, exe.strip_prefix("/").unwrap()));
+        assert!(other == exe || !is_trusted(pid, &other), "another file than the one that runs");
+        assert!(!is_trusted(pid, std::path::Path::new("/usr/bin/cat (deleted)")));
+        assert!(!is_trusted(0, &exe) && !is_trusted(pid, exe.strip_prefix("/").unwrap()));
 
         let dir = std::env::temp_dir().join(format!("lume-dived-owner-{pid}"));
         fs::create_dir_all(&dir).unwrap();
