@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the last click of a payment takes, and what an app that is let in gets, as the screen tells it.
 //!
-//! Pure, like `risk.rs`, which says when this is asked. Nothing is guessed: what cannot be read is empty, and
-//! what the screen says in two ways comes in both. The question tells either.
+//! Pure, like `risk.rs`, which says when this is asked. Nothing is guessed: what cannot be read is empty, a price
+//! that nothing tells as the one to pay is none, and what the screen says in two ways comes in both. The question
+//! tells either.
 
 use lume_dive_core::question::{Deal, quoted};
 
@@ -13,10 +14,21 @@ const PAYEE_MAX: usize = 120;
 
 /// Stands before the amount that is taken, among other prices.
 const TOTALS: &[&str] = &[
-    "total", "valor", "a pagar", "voce paga", "voce pagara", "sera cobrado", "sera debitado", "cobranca de", "you pay", "you will pay", "amount", "amount due", "will be charged", "charged today",
+    "total", "valor", "quantia", "a pagar", "pagar", "pague", "voce paga", "voce pagara", "pagamento", "pagamento de", "transferir", "transferindo", "transferencia", "sera cobrado", "sera debitado",
+    "cobranca de", "you pay", "you will pay", "pay", "payment", "transfer", "amount", "amount due", "will be charged", "charged today",
 ];
 /// And before one that is not all of it, or not of now.
-const PARTS: &[&str] = &["subtotal", "sub total", "desconto", "discount", "economia", "economize", "you save", "frete", "shipping", "saldo", "balance", "limite", "taxa", "fee", "de por"];
+const PARTS: &[&str] = &[
+    "subtotal", "sub total", "desconto", "descontos", "discount", "discounts", "off", "economia", "economize", "economizou", "you save", "cashback", "de volta", "cupom", "coupon", "frete", "entrega",
+    "shipping", "delivery", "saldo", "balance", "disponivel", "available", "limite", "limit", "taxa", "taxas", "tarifa", "fee", "fees", "juros", "interest", "imposto", "impostos", "tax", "taxes", "entrada",
+    "troco", "a partir de", "starting at", "produto", "produtos", "item", "itens", "items", "unitario", "unidade", "unit",
+];
+/// Before what is paid many times. Without how many it does not say what the click takes.
+const SHARES: &[&str] = &["parcela", "parcelas", "prestacao", "prestacoes", "mensal", "mensais", "mensalidade", "mensalidades", "anual", "installment", "installments", "monthly", "yearly"];
+/// Between two prices that are of the same thing.
+const LINKS: &[&str] = &["", "e", "ou", "a", "ate", "em", "ou em", "and", "or", "in"];
+/// Between the price that was and the one that is.
+const NOW: &[&str] = &["por", "por apenas", "por so", "agora", "now", "to"];
 /// Stands alone, or with a colon, before who gets it.
 const PAYEES: &[&str] = &[
     "para", "to", "pagar a", "pagar para", "pay to", "favorecido", "nome do favorecido", "beneficiario", "nome do beneficiario", "destinatario", "nome do destinatario", "recebedor",
@@ -36,11 +48,17 @@ fn has(text: &str, words: &[&str]) -> bool {
     })
 }
 
-/// The prices in a text, as they are written there, and where each one ends.
-fn prices(text: &str) -> Vec<(String, usize)> {
+/// A price in a text, as it is written there, and what stands before and after it, up to the next one.
+struct Price<'a> {
+    text: String,
+    head: &'a str,
+    tail: &'a str,
+}
+
+fn prices(text: &str) -> Vec<Price<'_>> {
     const SIGNS: &[&str] = &["US$", "R$", "$", "€", "£"];
-    let mut found: Vec<(String, usize)> = Vec::new();
-    let mut from = 0;
+    let mut found: Vec<Price> = Vec::new();
+    let (mut from, mut last) = (0, 0);
     while let Some((at, sign)) = SIGNS.iter().filter_map(|sign| text[from..].find(sign).map(|at| (from + at, *sign))).min_by_key(|(at, sign)| (*at, std::cmp::Reverse(sign.len()))) {
         let rest = &text[at + sign.len()..];
         let gap = rest.len() - rest.trim_start().len();
@@ -48,10 +66,107 @@ fn prices(text: &str) -> Vec<(String, usize)> {
         let number = rest[gap..gap + digits].trim_end_matches(['.', ',']);
         from = at + sign.len() + gap + number.len();
         if number.starts_with(|c: char| c.is_ascii_digit()) {
-            found.push((format!("{sign} {number}"), from));
+            let head = &text[last..at];
+            if let Some(before) = found.last_mut() {
+                before.tail = head;
+            }
+            found.push(Price { text: format!("{sign} {number}"), head, tail: &text[from..] });
+            last = from;
         }
     }
     found
+}
+
+/// How many times a price is paid, by the words before it: "12x de", "em 12 parcelas de".
+fn times(head: &str) -> Option<u32> {
+    const TIMES: &[&str] = &["x", "vezes", "parcelas", "prestacoes", "mensalidades", "payments", "installments"];
+    let head = plain(head);
+    let mut words = head.split_whitespace().rev().skip_while(|word| matches!(*word, "de" | "of")).peekable();
+    let word = words.next()?;
+    let glued = word.strip_suffix('x').and_then(|count| count.parse().ok());
+    glued.or_else(|| TIMES.contains(&word).then(|| words.next()?.parse().ok()).flatten()).filter(|count| *count > 1)
+}
+
+/// How often it is paid, by the words after it.
+fn often(tail: &str) -> Option<&'static str> {
+    const OFTEN: &[(&str, &[&str])] = &[
+        (" por mês", &["/mês", "/mes", "/month", "/mo", "por mês", "ao mês", "mensais", "a month", "per month"]),
+        (" por ano", &["/ano", "/year", "/yr", "por ano", "ao ano", "anuais", "a year", "per year"]),
+    ];
+    let tail = tail.trim_start().to_lowercase().replace("/ ", "/");
+    let says = |word: &&str| tail.strip_prefix(*word).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+    OFTEN.iter().find(|(_, words)| words.iter().any(|word| says(&word))).map(|(said, _)| *said)
+}
+
+/// Whether `label` tells the price beside it as the one that is taken, or as another one.
+fn is_total(label: &str, counted: bool) -> Option<bool> {
+    // "Total com desconto" is one.
+    let whole = [" com ", " incluindo ", " with ", " including "].iter().filter_map(|with| plain(label).split_once(with).map(|(total, _)| format!("{total} "))).find(|total| has(total, &["total", "valor", "amount"]));
+    let label = whole.as_deref().unwrap_or(label);
+    if has(label, PARTS) || !counted && has(label, SHARES) {
+        return Some(false);
+    }
+    has(label, TOTALS).then_some(true)
+}
+
+/// Whether what follows a price takes it for another one: "R$ 10,00 de desconto". The next price of the same
+/// text may have that word for itself.
+fn is_part(tail: &str, last: bool) -> bool {
+    let tail = plain(tail);
+    let starts = |tail: &str| PARTS.iter().any(|part| format!("{tail} ").starts_with(&format!("{part} ")));
+    let tail = tail.trim();
+    starts(tail) && (last || tail == "off") || ["de ", "of "].iter().filter_map(|of| tail.strip_prefix(of)).any(starts)
+}
+
+/// The amounts around a target that the screen tells as what is taken, and those that are paid many times and
+/// that nothing tells as something else. Of any other price nobody knows what it is, and none is shown.
+fn amounts(near: &[&str]) -> (Vec<String>, Vec<String>) {
+    let mut found: Vec<(String, Option<bool>, bool)> = Vec::new();
+    // Whether the price before this one is the "R$ 200,00" of "De R$ 200,00 por R$ 100,00".
+    let mut was = false;
+    for (at, text) in near.iter().enumerate() {
+        let before = at.checked_sub(1).map(|at| near[at]).filter(|before| prices(before).is_empty()).unwrap_or_default();
+        let after = near.get(at + 1).copied().unwrap_or_default();
+        let all = prices(text);
+        let count = all.len();
+        for (nth, price) in all.into_iter().enumerate() {
+            let head = if nth == 0 && plain(price.head).trim().is_empty() { before } else { price.head };
+            let alone = plain(price.tail).trim().is_empty() && !price.tail.contains('/');
+            let tail = if alone && nth + 1 == count { after } else { price.tail };
+            let times = times(head);
+            let link = plain(head);
+            let now = was && NOW.contains(&link.trim());
+            let same = nth > 0 && (LINKS.contains(&link.trim()) || NOW.contains(&link.trim()) || times.is_some() && is_total(head, true).is_none());
+            let mut said = is_total(head, times.is_some());
+            if said.is_none() && nth == 0 {
+                said = is_total(before, times.is_some());
+            }
+            if said.is_none() && (now || same) {
+                said = found.last().and_then(|(_, said, _)| *said);
+            }
+            if now && let Some(old) = found.last_mut() {
+                old.1 = Some(false);
+            }
+            // Of the next text only what cannot stand for itself: "de desconto", and not "Desconto".
+            if is_part(tail, !alone && nth + 1 == count && said.is_none()) {
+                said = Some(false);
+            }
+            let piece = head.trim().trim_end_matches(':').rsplit(':').next().unwrap_or_default();
+            was = ["de", "from", "era", "was"].contains(&plain(piece).trim());
+            let often = often(tail).unwrap_or_default();
+            let text = times.map_or_else(|| format!("{}{often}", price.text), |times| format!("{times}x de {}", price.text));
+            found.push((text, said, times.is_some()));
+        }
+    }
+    let (mut told, mut many) = (Vec::new(), Vec::new());
+    for (text, said, counted) in found {
+        match said {
+            Some(true) => add(&mut told, text),
+            None if counted => add(&mut many, text),
+            _ => {}
+        }
+    }
+    (told, many)
 }
 
 fn add(to: &mut Vec<String>, what: String) {
@@ -66,6 +181,12 @@ fn labelled<'a>(text: &'a str, labels: &[&str]) -> Option<&'a str> {
     labels.contains(&plain(label).trim()).then_some(value.trim())
 }
 
+/// Whether what follows "R$ 10,00 para" is somebody, and not what it is paid for: "liberar acesso".
+fn is_name(text: &str) -> bool {
+    let text = ["o ", "a ", "os ", "as ", "the "].iter().find_map(|the| text.strip_prefix(the)).unwrap_or(text);
+    text.starts_with(char::is_uppercase) || text.starts_with(|c: char| c.is_ascii_digit()) || text.split(' ').next().is_some_and(|word| word.contains('@'))
+}
+
 /// What a click takes and for whom. `own` is what stands on the button, `near` the text around it in its order,
 /// and `fields` the names and texts of the form.
 pub fn read(own: &[&str], near: &[String], fields: &[(&str, &str)]) -> Deal {
@@ -73,25 +194,18 @@ pub fn read(own: &[&str], near: &[String], fields: &[(&str, &str)]) -> Deal {
     // Of an object that says its name and its text, one is enough.
     let near: Vec<&str> = near.iter().enumerate().filter(|(at, text)| *at == 0 || near[at - 1] != **text).map(|(_, text)| *text).collect();
 
-    // The amount that is told as the one to pay. Without it, any price around.
-    let (mut told, mut any) = (Vec::new(), Vec::new());
+    let mut told = Vec::new();
     for text in own {
-        prices(text).into_iter().for_each(|(price, _)| add(&mut told, price));
+        // What stands on the button is what it takes, unless it says that it is something else.
+        let whole = format!("Pagar: {text}");
+        amounts(&[whole.as_str()]).0.into_iter().for_each(|price| add(&mut told, price));
     }
-    for (at, text) in near.iter().enumerate() {
-        let before = at.checked_sub(1).map(|at| near[at]).filter(|before| prices(before).is_empty()).unwrap_or_default();
-        let about = |words| has(text, words) || has(before, words);
-        for (price, _) in prices(text) {
-            if about(TOTALS) && !about(PARTS) {
-                add(&mut told, price.clone());
-            }
-            add(&mut any, price);
-        }
-    }
+    let (total, many) = amounts(&near);
+    total.into_iter().for_each(|price| add(&mut told, price));
     for (name, text) in fields {
         let is_number = text.chars().any(|c| c.is_ascii_digit()) && text.trim().chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '$' | '€' | '£' | 'R' | 'U' | 'S'));
-        if is_number && has(name, &["valor", "quantia", "amount", "total"]) {
-            add(&mut told, prices(text).pop().map_or_else(|| text.trim().to_string(), |(price, _)| price));
+        if is_number && is_total(name, false) == Some(true) {
+            add(&mut told, prices(text).pop().map_or_else(|| text.trim().to_string(), |price| price.text));
         }
     }
 
@@ -112,9 +226,9 @@ pub fn read(own: &[&str], near: &[String], fields: &[(&str, &str)]) -> Deal {
             Some(name) => payee(name),
             // "Você vai pagar R$ 50,00 para Ana Souza."
             None => {
-                let after = prices(text).pop().map(|(_, end)| text[end..].trim_start());
+                let after = prices(text).pop().map(|price| price.tail.trim_start());
                 let name = after.and_then(|after| ["para ", "a ", "to "].iter().find_map(|word| after.strip_prefix(word)));
-                name.and_then(|name| sentences(name).next()).into_iter().for_each(|name| payee(name));
+                name.and_then(|name| sentences(name).next()).filter(|name| is_name(name)).into_iter().for_each(|name| payee(name));
             }
         }
     }
@@ -123,7 +237,7 @@ pub fn read(own: &[&str], near: &[String], fields: &[(&str, &str)]) -> Deal {
             payee(text);
         }
     }
-    Deal { amounts: if told.is_empty() { any } else { told }, to }
+    Deal { amounts: if told.is_empty() { many } else { told }, to }
 }
 
 /// What an app gets that is let in, each thing once, as the page lists it.
@@ -166,12 +280,67 @@ mod tests {
         // two that are told alike both come, and so does a button that says another one than the page
         assert_eq!(deal(&["Pagar"], &["Total: R$ 10,00", "Valor: R$ 99,00"], &[]).0, ["R$ 10,00", "R$ 99,00"]);
         assert_eq!(deal(&["Pagar R$ 10,00"], &["Total: R$ 99,00"], &[]).0, ["R$ 10,00", "R$ 99,00"]);
-        assert_eq!(deal(&["Pagar"], &["Camisa R$ 90,00", "Boné R$ 30,00"], &[]).0, ["R$ 90,00", "R$ 30,00"]);
+    }
+
+    #[test]
+    fn a_price_that_is_not_the_total_never_passes_for_it() {
+        let amounts = |near: &[&str]| deal(&["Pagar"], near, &[]).0;
+        let none = [""; 0];
+        for near in [
+            &["Frete: R$ 15,00"][..], &["Frete", "R$ 15,00"], &["Desconto: R$ 10,00", "Saldo: R$ 50,00"], &["R$ 10,00 de desconto"], &["R$ 10,00", "de desconto"], &["R$ 10,00 off"],
+            &["Frete", "Sedex", "R$ 15,00"], &["Camisa R$ 90,00", "Boné R$ 30,00"], &["Valor do frete: R$ 15,00"], &["Frete de R$ 20,00 por R$ 10,00"], &["Frete R$ 10,00 ou R$ 20,00"],
+            &["Frete: de R$ 20,00 por R$ 10,00"], &["Total de descontos: R$ 10,00"], &["Pague com o saldo: R$ 50,00"], &["Frete:", "R$ 15,00"],
+        ] {
+            assert_eq!(amounts(near), none, "{near:?}");
+        }
+        // the button may tell one too, and a field
+        assert_eq!(deal(&["Pagar", "Pagar com R$ 10,00 de desconto"], &[], &[("Valor do frete", "15,00"), ("Desconto", "10,00")]).0, none);
+        assert_eq!(amounts(&["Total: R$ 110,00 (frete R$ 20,00)"]), ["R$ 110,00"]);
+        assert_eq!(amounts(&["Total com desconto", "R$ 90,00", "Desconto", "R$ 10,00"]), ["R$ 90,00"]);
+    }
+
+    #[test]
+    fn what_is_paid_many_times_says_how_many() {
+        let amounts = |near: &[&str]| deal(&["Pagar"], near, &[]).0;
+        for near in [&["Total: 12x de R$ 100,00"][..], &["12x de R$ 100,00"], &["12 x R$ 100,00"], &["Pague em 12 parcelas de R$ 100,00"], &["Total", "12x de", "R$ 100,00"], &["Valor da parcela: 12x de R$ 100,00"]] {
+            assert_eq!(amounts(near), ["12x de R$ 100,00"], "{near:?}");
+        }
+        assert_eq!(amounts(&["Total: R$ 1.200,00 em 12x de R$ 100,00"]), ["R$ 1.200,00", "12x de R$ 100,00"]);
+        assert_eq!(deal(&["Pagar 12x de R$ 100,00"], &["Total: R$ 1.200,00"], &[]).0, ["12x de R$ 100,00", "R$ 1.200,00"]);
+        assert_eq!(deal(&["Assinar por R$ 29,90/mês"], &[], &[]).0, ["R$ 29,90 por mês"]);
+        assert_eq!(amounts(&["Total", "R$ 29,90", "/mês"]), ["R$ 29,90 por mês"]);
+        // nobody says how many
+        for near in ["Valor da parcela: R$ 100,00", "Parcela: R$ 100,00", "Valor mensal: R$ 29,90"] {
+            assert_eq!(amounts(&[near]), [""; 0], "{near}");
+        }
+    }
+
+    #[test]
+    fn of_two_prices_the_one_that_is_counts() {
+        let amounts = |near: &[&str]| deal(&["Pagar"], near, &[]).0;
+        assert_eq!(amounts(&["Total: de R$ 200,00 por R$ 100,00"]), ["R$ 100,00"]);
+        assert_eq!(amounts(&["Total", "De R$ 200,00 por R$ 100,00"]), ["R$ 100,00"]);
+        assert_eq!(amounts(&["Total", "De R$ 200,00", "por R$ 100,00"]), ["R$ 100,00"]);
+        // "de" is of the button here, or it may be
+        assert_eq!(deal(&["Pagar de R$ 200,00 por R$ 100,00"], &[], &[]).0, ["R$ 200,00", "R$ 100,00"]);
+        // of the product, and not of all that is paid
+        assert_eq!(amounts(&["De R$ 200,00 por R$ 100,00"]), [""; 0]);
+    }
+
+    #[test]
+    fn what_it_is_paid_for_is_nobody() {
+        for near in ["Pague R$ 10,00 para liberar acesso", "Total: R$ 10,00 a vista", "Pay $ 5.00 to unlock"] {
+            assert_eq!(deal(&["Pagar"], &[near], &[]).1, [""; 0], "{near}");
+        }
+        assert_eq!(deal(&["Pagar"], &["Pague R$ 10,00 para liberar acesso", "Favorecido: Energia Sul"], &[]).1, ["Energia Sul"]);
+        for (near, who) in [("Pague R$ 10,00 para a Energia Sul", "a Energia Sul"), ("Envie R$ 10,00 para ana@exemplo.com", "ana@exemplo.com"), ("Pague R$ 10,00 a 99Pop", "99Pop")] {
+            assert_eq!(deal(&["Pagar"], &[near], &[]).1, [who]);
+        }
     }
 
     #[test]
     fn nothing_is_made_up() {
-        assert_eq!(deal(&["Pagar"], &["Para continuar, aceite os termos", "Preço em R$", "Para", "R$ 5,00"], &[]), is(&["R$ 5,00"], &[]));
+        assert_eq!(deal(&["Pagar"], &["Para continuar, aceite os termos", "Preço em R$", "Para", "R$ 5,00"], &[]), is(&[], &[]));
         assert_eq!(deal(&["Pagar"], &["Confira"], &[("Valor", "a combinar"), ("Assunto", "Ana")]), is(&[], &[]));
         assert_eq!(deal(&["Pagar"], &[&format!("Favorecido: {}", "Energia ".repeat(30))], &[]).1, [""; 0], "it would have to be cut");
     }
