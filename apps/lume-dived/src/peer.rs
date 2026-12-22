@@ -59,7 +59,8 @@ impl Peer {
                 | R::SetMode { .. }
                 | R::SetEngine { .. }
                 | R::SetVoiceReply { .. }
-                | R::SetGeminiKey { .. },
+                | R::SetGeminiKey { .. }
+                | R::RestartGeminiCount,
             ) => Some(ONLY_THE_HUD),
             _ => None,
         }
@@ -223,6 +224,7 @@ mod tests {
             R::SetEngine { engine: DiveEngine::Claude },
             R::SetVoiceReply { enabled: false },
             R::SetGeminiKey { key: None },
+            R::RestartGeminiCount,
         ] {
             assert_eq!(Peer::Other.refusal(&req), Some(ONLY_THE_HUD), "{req:?}");
         }
@@ -236,6 +238,7 @@ mod tests {
             R::SetEngine { engine: DiveEngine::Gemini },
             R::Prompt { text: "x".into(), mode: Some(DiveMode::Act), engine: None },
             R::SetGeminiKey { key: None },
+            R::RestartGeminiCount,
             R::VoiceStart,
             R::VoiceToggle,
             R::SetVoiceReply { enabled: true },

@@ -150,6 +150,8 @@ pub enum Fault {
     Key(NoKey),
     /// The limit the user set for the month, by Dive's own count.
     MonthSpent,
+    /// Nobody knows what the month cost so far.
+    CountLost,
     KeyRefused,
     NoCredit,
     Limit,
@@ -170,11 +172,12 @@ pub enum Fault {
 
 impl Fault {
     /// Every one, to find a fault again from its words.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Key(NoKey::Missing),
         Self::Key(NoKey::Unsafe),
         Self::Key(NoKey::Unreadable),
         Self::MonthSpent,
+        Self::CountLost,
         Self::KeyRefused,
         Self::NoCredit,
         Self::Limit,
@@ -195,6 +198,7 @@ impl Fault {
             Self::Key(NoKey::Unsafe) => ("a chave do Gemini está num arquivo aberto a outros", "Cole-a de novo nos ajustes do Dive."),
             Self::Key(NoKey::Unreadable) => ("não deu para ler a chave do Gemini", "Cole-a de novo nos ajustes do Dive."),
             Self::MonthSpent => ("o Gemini chegou ao teto de gasto do mês", "Mude o teto nos ajustes do Dive."),
+            Self::CountLost => ("a conta de quanto o Gemini já gastou se perdeu", "Veja o gasto no Google AI Studio e recomece a conta nos ajustes do Dive."),
             Self::KeyRefused => ("o Google recusou a chave do Gemini", "Confira a chave nos ajustes do Dive."),
             Self::NoCredit => ("o Gemini está sem saldo ou sem cobrança ativa", "Veja a conta no Google AI Studio."),
             Self::Limit => ("o Gemini chegou ao limite de uso", "Espere um pouco e peça de novo."),

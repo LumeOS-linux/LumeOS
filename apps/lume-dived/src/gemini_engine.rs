@@ -9,7 +9,7 @@ use std::time::Duration;
 use lume_dive_core::Secret;
 
 use crate::gemini::{Fault, Gemini, Question, Took};
-use crate::spend::{Month, Room, Spend, this_month};
+use crate::spend::{Lost, Month, Room, Spend, this_month};
 use crate::{gemini_key, session};
 
 /// Clones share the connection and the count.
@@ -50,6 +50,15 @@ impl Engine {
         self.spend().month(this_month())
     }
 
+    pub fn count_is_lost(&self) -> bool {
+        self.spend().trusted(this_month()).is_err()
+    }
+
+    /// Counts the month from nothing, when the user says so.
+    pub fn start_over(&self) -> Result<(), String> {
+        self.spend().start_over(this_month()).map_err(|Lost| "The count could not be saved.".into())
+    }
+
     /// Opens the connection, when there is a key to use it with.
     pub async fn warm(&self) {
         if let Ok(gemini) = &self.gemini
@@ -68,7 +77,8 @@ impl Engine {
         time: Duration,
     ) -> Result<(String, Took), (Fault, Took)> {
         let none = |fault| (fault, Took::default());
-        if self.month().room(month_limit) == Room::Full {
+        let month = self.spend().trusted(this_month()).map_err(|Lost| none(Fault::CountLost))?;
+        if month.room(month_limit) == Room::Full {
             return Err(none(Fault::MonthSpent));
         }
         let gemini = self.gemini.as_ref().map_err(|fault| none(*fault))?;
@@ -128,6 +138,21 @@ pub(crate) mod tests {
         // 2,000 sent + 1,000 cached + 335 written
         assert_eq!((engine.month().cents(), engine.month().uncounted()), (1, 0));
         assert_eq!(Spend::load(dir.join("spend.json"), this_month()).month(this_month()), engine.month(), "and kept");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn with_the_count_lost_nothing_goes_out_even_without_a_limit() {
+        let fake = FakeGemini::that(vec![answer("{}")]).await;
+        let (_, dir) = engine("lost", &fake);
+        std::fs::write(dir.join("spend.json"), "{").unwrap();
+        let engine = Engine::with(Ok(fake.client()), dir.join("key"), Spend::load(dir.join("spend.json"), this_month()));
+        for limit in [Some(20), None] {
+            assert_eq!(ask(&engine, limit).await.unwrap_err(), (Fault::CountLost, Took::default()));
+        }
+        assert_eq!((engine.count_is_lost(), fake.questions()), (true, 0));
+        engine.start_over().unwrap();
+        ask(&engine, Some(20)).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

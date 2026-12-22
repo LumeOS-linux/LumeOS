@@ -46,7 +46,7 @@ fn cost(model: &str, tokens: Tokens) -> u64 {
 
 /// A month so far. In the file, `month` is a number like 202612.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct Month {
     month: u32,
     nanodollars: u64,
@@ -100,32 +100,60 @@ impl Month {
     }
 }
 
+/// The count is lost: the file cannot be read, makes no sense, is of a month that has not come, or
+/// cannot be written. Zero would be a guess, and the limit would let twice as much through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lost;
+
 pub struct Spend {
     path: PathBuf,
     now: Month,
+    lost: bool,
 }
 
 impl Spend {
     pub fn load(path: PathBuf, month: u32) -> Self {
-        let now = match fs::read(&path) {
-            Ok(text) => serde_json::from_slice(&text).unwrap_or_else(|_| {
-                log::warn!("lume-dived: the Gemini spend file cannot be read; counting from zero");
-                Month::default()
-            }),
-            Err(_) => Month::default(),
+        let read = match fs::read(&path) {
+            Ok(text) => serde_json::from_slice(&text).ok().filter(|m: &Month| (1..=12).contains(&(m.month % 100))),
+            // Only a file that was never there means that nothing was spent.
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(Month { month, ..Month::default() }),
+            Err(_) => None,
         };
-        let mut spend = Self { path, now };
-        spend.month(month);
-        spend
+        let lost = read.is_none();
+        if lost {
+            log::warn!("lume-dived: the Gemini spend file cannot be read, so Gemini is not asked");
+        }
+        Self { path, now: read.unwrap_or_default(), lost }
     }
 
-    /// This month so far; a new month starts from nothing.
+    /// This month so far, as far as it is known; a new month starts from nothing.
     pub fn month(&mut self, month: u32) -> Month {
-        // A clock set back does not wipe what was spent.
-        if month > self.now.month {
+        if !self.lost && month > self.now.month {
             self.now = Month { month, ..Month::default() };
         }
         self.now
+    }
+
+    /// The month to hold against the limit, when the count can be trusted.
+    pub fn trusted(&mut self, month: u32) -> Result<Month, Lost> {
+        let now = self.month(month);
+        // A month ahead of the clock: one of the two is wrong.
+        if self.lost || now.month > month { Err(Lost) } else { Ok(now) }
+    }
+
+    /// The user says to count from nothing. Nobody else does.
+    pub fn start_over(&mut self, month: u32) -> Result<(), Lost> {
+        (self.now, self.lost) = (Month { month, ..Month::default() }, false);
+        self.keep();
+        if self.lost { Err(Lost) } else { Ok(()) }
+    }
+
+    /// What is not written down would be forgotten by the next start.
+    fn keep(&mut self) {
+        if let Err(e) = write(&self.path, &self.now) {
+            log::warn!("lume-dived: cannot keep the Gemini spend, so Gemini is not asked: {}", e.kind());
+            self.lost = true;
+        }
     }
 
     pub fn add(&mut self, month: u32, model: &str, took: &Took) -> Month {
@@ -134,8 +162,9 @@ impl Spend {
         self.now.uncounted += u64::from(took.untold);
         self.now.nanodollars = self.now.nanodollars.saturating_add(cost(model, took.tokens));
         self.now.uncounted_nanodollars = self.now.uncounted_nanodollars.saturating_add(cost(model, took.untold_most));
-        if let Err(e) = write(&self.path, &self.now) {
-            log::warn!("lume-dived: cannot keep the Gemini spend: {}", e.kind());
+        // A file that made no sense stays as it was found.
+        if !self.lost {
+            self.keep();
         }
         self.now
     }
@@ -152,6 +181,8 @@ fn write(path: &Path, month: &Month) -> std::io::Result<()> {
     }
     let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new)?;
     file.write_all(&serde_json::to_vec(month)?)?;
+    // Without it, a power cut can leave the new name on an empty file.
+    file.sync_all()?;
     fs::rename(&new, path)
 }
 
@@ -196,6 +227,8 @@ mod tests {
         assert!((202_600..210_000).contains(&this_month()));
         assert_eq!(kept.cents(), 3, "rounded up");
         assert_eq!(spend.month(202_611), kept, "a clock set back wipes nothing");
+        assert_eq!(spend.trusted(202_611), Err(Lost), "and is not believed");
+        assert_eq!(spend.trusted(202_612), Ok(kept));
         assert_eq!(spend.month(202_701), Month { month: 202_701, ..Month::default() });
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
@@ -208,8 +241,45 @@ mod tests {
         let kept: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(kept.as_object().unwrap().values().all(serde_json::Value::is_u64), "{kept}");
         assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_count_that_is_lost_is_never_taken_for_zero() {
+        let path = file("lost");
+        assert_eq!(Spend::load(path.clone(), 202_612).trusted(202_612).unwrap().cents(), 0, "never there is zero");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let month = |month: u32| serde_json::to_string(&Month { month, nanodollars: 19 * DOLLAR, ..Month::default() }).unwrap();
+        let cut = month(202_612)[..20].to_string();
+        for bad in ["", "{}", "{ not json", "null", "[]", "{\"month\":202612}", &cut, &month(202_613), &month(0), &month(202_701)] {
+            fs::write(&path, bad).unwrap();
+            let mut spend = Spend::load(path.clone(), 202_612);
+            assert_eq!(spend.trusted(202_612), Err(Lost), "{bad}");
+            spend.add(202_612, "gemini-helium", &Took { sends: 1, tokens: SIMPLE, ..Took::default() });
+            assert_eq!(spend.trusted(202_612), Err(Lost), "{bad}");
+        }
         fs::write(&path, "{ not json").unwrap();
-        assert_eq!(Spend::load(path.clone(), 202_612).now.nanodollars, 0);
+        let mut spend = Spend::load(path.clone(), 202_612);
+        spend.add(202_612, "gemini-helium", &Took { sends: 1, tokens: SIMPLE, ..Took::default() });
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json", "it stays for whoever looks into it");
+        spend.start_over(202_612).unwrap();
+        assert_eq!(Spend::load(path.clone(), 202_612).trusted(202_612).unwrap().cents(), 0, "the user said so");
+        // a file that is there and cannot be read
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut spend = Spend::load(path.clone(), 202_612);
+        assert_eq!((spend.trusted(202_612), spend.start_over(202_612)), (Err(Lost), Err(Lost)));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_written_stops_the_next_question() {
+        let path = file("unwritable");
+        let mut spend = Spend::load(path.clone(), 202_612);
+        fs::create_dir_all(path.with_extension("json.new")).unwrap();
+        spend.add(202_612, "gemini-helium", &Took { sends: 1, tokens: SIMPLE, ..Took::default() });
+        assert_eq!(spend.trusted(202_612), Err(Lost));
+        assert_eq!(spend.month(202_612).cents(), 1, "what is known is still shown");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

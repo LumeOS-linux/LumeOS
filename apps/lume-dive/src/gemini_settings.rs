@@ -75,6 +75,9 @@ fn dollars(cents: u64) -> String {
 }
 
 fn spent_line(status: &DiveStatus) -> String {
+    if status.gemini_count_lost {
+        return "The count of this month was lost, so Gemini is stopped. See the cost at Google, then start over.".into();
+    }
     let least = if status.gemini_uncounted > 0 { "at least " } else { "" };
     format!("Spent this month: {least}{} (estimate, prices of {})", dollars(status.gemini_spent_cents), gemini::PRICES_OF)
 }
@@ -115,7 +118,10 @@ pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str) -> Ele
     for &(label, limit) in LIMITS {
         limits = limits.push(chip(label, config.gemini_month_limit == limit, Msg::SelectGeminiLimit(limit)));
     }
-    column![small(models_line(config)), key, limits, small(spent_line(status)), small(limit_line(config))]
+    let start_over = status.gemini_count_lost.then(|| chip("Start over", false, Msg::RestartGeminiCount));
+    column![small(models_line(config)), key, limits, small(spent_line(status))]
+        .push_maybe(start_over)
+        .push(small(limit_line(config)))
         .spacing(6)
         .into()
 }
@@ -163,6 +169,8 @@ mod tests {
     fn what_was_spent_is_an_estimate_and_never_says_more_than_it_knows() {
         let status = |gemini_spent_cents, gemini_uncounted| DiveStatus { gemini_spent_cents, gemini_uncounted, ..DiveStatus::default() };
         assert_eq!(spent_line(&status(305, 0)), "Spent this month: $3.05 (estimate, prices of 2026-12-22)");
+        let lost = DiveStatus { gemini_count_lost: true, ..status(0, 0) };
+        assert!(spent_line(&lost).contains("lost") && !spent_line(&lost).contains('$'), "no zero is shown");
         assert_eq!(spent_line(&status(320, 2)), "Spent this month: at least $3.20 (estimate, prices of 2026-12-22)");
         for config in [DiveConfig::default(), DiveConfig { gemini_month_limit: None, ..DiveConfig::default() }] {
             assert!(limit_line(&config).contains("Only a limit set at Google is certain."));

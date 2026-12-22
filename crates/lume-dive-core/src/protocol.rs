@@ -59,6 +59,9 @@ pub struct DiveStatus {
     /// Questions Google never told the cost of: with one, the estimate is the least it can be.
     #[serde(default)]
     pub gemini_uncounted: u64,
+    /// The count was lost, and Gemini is not asked until the user starts it over.
+    #[serde(default)]
+    pub gemini_count_lost: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -98,6 +101,8 @@ pub enum ClientRequest {
     SetEngine { engine: DiveEngine },
     /// Keep this key for the Gemini API, or forget the one there is. Nothing gives it back.
     SetGeminiKey { key: Option<Secret> },
+    /// Count what Gemini costs this month from nothing, after the count was lost.
+    RestartGeminiCount,
     /// Start live PipeWire microphone streaming to ElevenLabs Scribe v2 Realtime.
     VoiceStart,
     /// Stop live microphone streaming.

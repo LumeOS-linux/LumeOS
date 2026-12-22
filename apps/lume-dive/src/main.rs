@@ -185,6 +185,7 @@ enum Msg {
     GeminiKeyTyped(Secret),
     SaveGeminiKey,
     RemoveGeminiKey,
+    RestartGeminiCount,
     SelectGeminiLimit(Option<u32>),
     SelectLanguage(String),
     SelectVoiceProvider(VoiceProvider),
@@ -1018,6 +1019,10 @@ impl Application for DiveApp {
             }
             Msg::RemoveGeminiKey => {
                 let req = ClientRequest::SetGeminiKey { key: None };
+                return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+            }
+            Msg::RestartGeminiCount => {
+                let req = ClientRequest::RestartGeminiCount;
                 return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
             }
             Msg::SelectGeminiLimit(limit) => {

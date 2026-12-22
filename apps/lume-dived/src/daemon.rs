@@ -188,6 +188,7 @@ impl SharedState {
             gemini_ready: gemini.has_key(),
             gemini_spent_cents: spent.cents(),
             gemini_uncounted: spent.uncounted(),
+            gemini_count_lost: gemini.count_is_lost(),
             active_window_title: None,
             last_message: None,
         };
@@ -241,6 +242,7 @@ impl SharedState {
     pub(crate) fn broadcast_status(&mut self) {
         let spent = self.gemini.month();
         (self.status.gemini_spent_cents, self.status.gemini_uncounted) = (spent.cents(), spent.uncounted());
+        self.status.gemini_count_lost = self.gemini.count_is_lost();
         let _ = self.events_tx.send(DaemonEvent::Status {
             status: self.status.clone(),
         });
@@ -821,6 +823,15 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             let mut st = shared.lock().await;
             let done = st.gemini.set_key(key.as_ref());
             st.status.gemini_ready = st.gemini.has_key();
+            st.broadcast_status();
+            match done {
+                Ok(()) => DaemonReply::ok_status(st.status.clone()),
+                Err(why) => DaemonReply::err(why),
+            }
+        }
+        ClientRequest::RestartGeminiCount => {
+            let mut st = shared.lock().await;
+            let done = st.gemini.start_over();
             st.broadcast_status();
             match done {
                 Ok(()) => DaemonReply::ok_status(st.status.clone()),
