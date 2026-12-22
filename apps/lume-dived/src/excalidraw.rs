@@ -943,7 +943,9 @@ pub(crate) mod tests {
 
     /// The hands of the Dive on one window, one key at a time through a lease of lume-comp.
     struct Real {
-        lease: lume_wm::lume_comp::DiveLeaseClient,
+        /// Its own words, for the client of `lume-wm` does not say yet that the window is pinned.
+        line: tokio::io::BufReader<tokio::net::UnixStream>,
+        lease: u64,
         comp: std::path::PathBuf,
         window: String,
         sent: usize,
@@ -953,13 +955,32 @@ pub(crate) mod tests {
         async fn send(&mut self, op: DiveInputOp) -> Result<(), String> {
             assert!(may_send(&op), "{op:?}");
             self.sent += 1;
-            self.lease.send_input_to(vec![op], Some(self.window.clone())).await.map_err(|e| e.to_string())
+            let request = json!({ "op": "dive_input", "lease_id": self.lease, "ops": [op], "target_window_id": self.window, "target_pinned": true });
+            ask(&mut self.line, request).await.map(drop)
         }
 
         /// Only the window: what has the focus in the page is not known here.
         async fn focus(&mut self) -> Result<Focus, String> {
             let state = lume_wm::lume_comp::snapshot_at(&self.comp).await.map_err(|e| e.to_string())?;
             Ok(if state.windows.iter().any(|w| w.focused && w.id == self.window) { Focus::Canvas } else { Focus::Elsewhere })
+        }
+    }
+
+    async fn ask(line: &mut tokio::io::BufReader<tokio::net::UnixStream>, request: Value) -> Result<Value, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        line.get_mut().write_all(format!("{request}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+        loop {
+            let mut answer = String::new();
+            if line.read_line(&mut answer).await.map_err(|e| e.to_string())? == 0 {
+                return Err("lume-comp closed the line".into());
+            }
+            let answer: Value = serde_json::from_str(&answer).map_err(|e| e.to_string())?;
+            match answer["ok"].as_bool() {
+                Some(true) => return Ok(answer),
+                Some(false) => return Err(answer["error"].as_str().unwrap_or("refused").to_string()),
+                // news, and no answer
+                None => {}
+            }
         }
     }
 
@@ -983,10 +1004,11 @@ pub(crate) mod tests {
         let state = lume_wm::lume_comp::snapshot_at(&comp).await.unwrap();
         let w = state.windows.iter().find(|w| w.focused).expect("a window has the focus");
         let to = Program::of(w.pid).expect("the window has a program");
-        let lease = lume_wm::lume_comp::DiveLeaseClient::acquire_at(&comp, lume_wm::DiveMode::Act, "d15b").await.unwrap();
+        let mut line = tokio::io::BufReader::new(tokio::net::UnixStream::connect(&comp).await.unwrap());
+        let lease = ask(&mut line, json!({ "op": "dive_acquire", "mode": "act", "holder": "d15b" })).await.unwrap()["lease_id"].as_u64().unwrap();
         let borrowed = crate::clipboard::borrow_at(var("DIVE_AREA_SOCKET").into(), var("DIVE_AREA_PHONE").into()).await.unwrap();
         let middle = (f64::from(w.x) + f64::from(w.width) / 2.0, f64::from(w.y) + f64::from(w.height) / 2.0);
-        (Real { lease, comp, window: w.id.clone(), sent: 0 }, Lent { borrowed, to }, middle)
+        (Real { line, lease, comp, window: w.id.clone(), sent: 0 }, Lent { borrowed, to }, middle)
     }
 
     fn wanted(placed: &Placed) -> Value {
@@ -1014,7 +1036,7 @@ pub(crate) mod tests {
                 let took = start.elapsed().as_millis();
                 let back = board.borrowed.give_back().await;
                 let gave = start.elapsed().as_millis();
-                hands.lease.release().await.unwrap();
+                drop(hands.line);
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 println!("RODADA {}", json!({
                     "case": name, "round": round, "old": old, "ms": took, "ms_back": gave, "sent": hands.sent, "back": format!("{back:?}"),
@@ -1056,7 +1078,7 @@ pub(crate) mod tests {
                         format!("{:?}", take_back(&mut hands, &board, &before, &after).await)
                     };
                     let back = board.borrowed.give_back().await;
-                    hands.lease.release().await.unwrap();
+                    drop(hands.line);
                     tokio::time::sleep(Duration::from_millis(700)).await;
                     let scene = page("scene").await;
                     let ids: Vec<&str> = scene["elements"].as_array().unwrap().iter().filter(|e| e["isDeleted"] != json!(true)).filter_map(|e| e["id"].as_str()).collect();
