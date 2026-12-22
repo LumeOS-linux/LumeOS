@@ -149,6 +149,10 @@ pub(crate) struct SharedState {
     /// Counts the times the user stopped the Dive (a stop word, Stop, Esc twice, the lock): what
     /// they said before a stop is not carried out after it.
     pub(crate) stops: u64,
+    /// The newest lease so far, and the newest of before the turn: what is still said of that one
+    /// comes late and stops nothing.
+    newest_lease: u64,
+    lease_before_turn: u64,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
     overlay_wake: Arc<tokio::sync::Notify>,
 }
@@ -203,6 +207,8 @@ impl SharedState {
             halt: Halt::default(),
             lease_gate: Arc::new(Mutex::new(())),
             stops: 0,
+            newest_lease: 0,
+            lease_before_turn: 0,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -276,6 +282,14 @@ impl SharedState {
             self.lease = None;
             self.status.lease_active = false;
         }
+    }
+
+    /// Remembers a lease lume-comp just gave. Its numbers only go up, until it starts again.
+    fn note_lease(&mut self, lease: &DiveLeaseClient) {
+        if lease.lease_id() <= self.newest_lease {
+            self.lease_before_turn = 0;
+        }
+        self.newest_lease = lease.lease_id();
     }
 
     fn halt_motion(&self) {
@@ -452,7 +466,9 @@ fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason
         st.lease = None;
         st.set_lease_active(false);
     }
-    if !reason.is_user_stop() {
+    // Esc twice on a turn that ended may be heard only after the next one began.
+    let late = st.turn_open && lease_id <= st.lease_before_turn;
+    if !reason.is_user_stop() || late {
         return;
     }
     let reason_str = format!("{reason:?}");
@@ -1421,6 +1437,9 @@ async fn start_prompt_turn(
         }
         st.turns += 1;
         st.turn_open = true;
+        // It begins with no lease of before.
+        st.lease = None;
+        st.lease_before_turn = st.newest_lease;
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.turn_guard = TurnGuard::default();
@@ -2145,6 +2164,7 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) {
     };
     if let Ok(client) = DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await {
         let mut st = shared.lock().await;
+        st.note_lease(&client);
         if st.may_act(epoch) {
             st.lease = Some(client);
             st.set_lease_active(true);
@@ -2169,11 +2189,15 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
         let mut st = shared.lock().await;
         (st.lease.take(), st.comp.socket_path().to_path_buf())
     };
+    let new = held.is_none();
     let client = match held {
         Some(client) => client,
         None => DiveLeaseClient::acquire_at(&socket, DiveMode::Act, "lume-dived").await?,
     };
     let mut st = shared.lock().await;
+    if new {
+        st.note_lease(&client);
+    }
     if !st.may_act(epoch) {
         // Stopped while asking: dropping it closes the socket and lume-comp lets go of everything.
         st.status.lease_active = false;
@@ -3490,6 +3514,51 @@ mod tests {
         write.write_all(ask.as_bytes()).await.unwrap();
         lines.next_line().await.unwrap().unwrap();
         assert!(shared.lock().await.lease.is_some());
+    }
+
+    /// Starts a turn whose model never answers, and gives the number of its lease.
+    async fn turn_that_waits(shared: &Arc<Mutex<SharedState>>) -> u64 {
+        assert!(start_prompt_turn(shared, "compara os dois projetos".into(), None, None).await.ok);
+        loop {
+            if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
+                return id;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn esc_twice_of_an_ended_turn_does_not_stop_the_next_one() {
+        let (sock, _seen) = fake_comp("late-esc", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("late-esc").bin);
+        let first = turn_that_waits(&shared).await;
+        let second = turn_that_waits(&shared).await;
+        assert!(second > first, "a turn has a lease of its own");
+        let mut st = shared.lock().await;
+        let halt = st.halt.load(Ordering::Acquire);
+        on_lease_aborted(&mut st, first, DiveAbortReason::DoubleEscape);
+        assert!(st.active_cancel.is_some() && st.lease.is_some() && st.halt.load(Ordering::Acquire) == halt);
+        // one of its own does stop it, even if it is not the newest
+        st.newest_lease = second + 1;
+        on_lease_aborted(&mut st, second, DiveAbortReason::DoubleEscape);
+        assert!(st.active_cancel.is_none() && st.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_compositor_that_started_again_is_still_obeyed() {
+        let (sock, _seen) = fake_comp("again", "ok");
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            st.newest_lease = 900;
+            st.config.claude_bin = Some(FakeCli::mute("again").bin);
+        }
+        let id = turn_that_waits(&shared).await;
+        assert!(id < 900, "it counts from one again");
+        let mut st = shared.lock().await;
+        on_lease_aborted(&mut st, id, DiveAbortReason::DoubleEscape);
+        assert!(st.active_cancel.is_none(), "stopped");
     }
 
     #[tokio::test]
