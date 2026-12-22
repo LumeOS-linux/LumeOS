@@ -248,7 +248,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                         config[f"{cli}_bin"] = str(shim)
             here.settings = json.dumps(config)
             (root / "config/lumeos/dive.json").write_text(here.settings)
-            page = lambda p: p if ":" in p else f"http://app.test/{p}"
+            page = lambda p: p if re.match(r"[a-z]+:", p) else f"http://app.test/{p}"
             urls = [case.start] if case.start else [page(p) for p in case.pages]
             opened = 0
 

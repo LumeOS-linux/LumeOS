@@ -16,7 +16,7 @@ module = bench.importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 runs = collections.OrderedDict()
 for r in map(json.loads, open(lines)):
-    if r["note"] == note and r["case"] in module.FACTS:
+    if r.get("note") == note and r["case"] in module.FACTS:
         runs.setdefault(r["case"], []).append(r)
 total, places, routes = collections.Counter(), collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 for name, rs in runs.items():
