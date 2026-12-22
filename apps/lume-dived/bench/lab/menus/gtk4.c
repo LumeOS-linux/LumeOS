@@ -11,6 +11,13 @@ static void note(const char *what) {
 }
 static void chosen(GSimpleAction *a, GVariant *v, gpointer d) { (void)a; (void)d; note(g_variant_get_string(v, NULL)); }
 static void plain(GtkButton *b, gpointer d) { (void)b; (void)d; note("Simples"); }
+// The popover of the bar says when it opens, and when it slides to the menu in it.
+static void mapped(GtkWidget *w, gpointer d) { (void)w; (void)d; note("(aberto)"); }
+static void slid(GObject *o, GParamSpec *p, gpointer d) { (void)p; (void)d; char *name = NULL; g_object_get(o, "visible-submenu", &name, NULL); if (name && g_strcmp0(name, "main")) note("(submenu aberto)"); g_free(name); }
+static void listen(GtkWidget *w) {
+  if (GTK_IS_POPOVER_MENU(w)) { g_signal_connect(w, "map", G_CALLBACK(mapped), NULL); g_signal_connect(w, "notify::visible-submenu", G_CALLBACK(slid), NULL); }
+  for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) listen(c);
+}
 static void start(GtkApplication *app, gpointer d) {
   (void)d;
   GSimpleAction *act = g_simple_action_new("pick", G_VARIANT_TYPE_STRING); g_signal_connect(act, "activate", G_CALLBACK(chosen), NULL); g_action_map_add_action(G_ACTION_MAP(app), G_ACTION(act));
@@ -20,7 +27,7 @@ static void start(GtkApplication *app, gpointer d) {
   g_menu_append_submenu(bar, "Lista", G_MENU_MODEL(menu));
   GtkWidget *win = gtk_application_window_new(app), *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *b = gtk_button_new_with_label("Simples"), *room = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *top = gtk_popover_menu_bar_new_from_model(G_MENU_MODEL(bar));
   gtk_window_set_title(GTK_WINDOW(win), "Menu de prova"); gtk_window_set_default_size(GTK_WINDOW(win), 420, low ? 860 : 200); gtk_widget_set_vexpand(room, TRUE); g_signal_connect(b, "clicked", G_CALLBACK(plain), NULL);
-  gtk_box_append(GTK_BOX(box), low ? b : top); gtk_box_append(GTK_BOX(box), room); gtk_box_append(GTK_BOX(box), low ? top : b); gtk_window_set_child(GTK_WINDOW(win), box); gtk_window_present(GTK_WINDOW(win));
+  gtk_box_append(GTK_BOX(box), low ? b : top); gtk_box_append(GTK_BOX(box), room); gtk_box_append(GTK_BOX(box), low ? top : b); gtk_window_set_child(GTK_WINDOW(win), box); gtk_window_present(GTK_WINDOW(win)); listen(top);
 }
 int main(int argc, char **argv) {
   low = argc > 1; g_set_prgname("bench-menu-gtk4"); GtkApplication *app = gtk_application_new("bench.menu.gtk4", G_APPLICATION_NON_UNIQUE);

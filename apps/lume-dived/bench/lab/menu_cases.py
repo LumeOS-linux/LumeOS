@@ -7,6 +7,8 @@ window behind it and over the bare desktop. Each says in ~/menu.log what was cho
 import re, subprocess, time
 
 import arena as lab
+from dataclasses import replace
+
 from cases import Case, click, wants
 
 key = lambda k: {"type": "key_combo", "keys": k.split("+")}
@@ -91,6 +93,38 @@ def timed(run):
     return ""
 
 
+def nested(run):
+    """Did the menu in the menu open? The program says so. What was done to open it goes with the result."""
+    log = lab.HOME / "menu.log"
+    run.grade = [l.split(" ", 1)[1] for l in log.read_text().splitlines()] if log.exists() else []
+    return "" if "(submenu aberto)" in run.grade else "LAB: the menu itself never opened" if "(aberto)" not in run.grade else "the menu in the menu did not open"
+
+
+def by_user(how, y, downs=0):
+    """The Dive opened the menu; the mouse or the keyboard of the user goes on."""
+    def hand(here, run):
+        mouse = here.mouse = here.plug_mouse()
+        log = lab.HOME / "menu.log"
+        lab.until(lambda: log.exists() and "(aberto)" in log.read_text(), 15, 0.02)
+        lab.until(lambda: run.ears.ended, 15)
+        time.sleep(1)
+        w = next(w for w in here.state()["windows"] if "Menu de prova" in w["title"])
+        point = lambda px, py: ((w["x"] + px * .8 - 937) * here.scale, (w["y"] + py * .8 - 173) * here.scale)
+        if how == "keys":
+            for _ in range(downs):
+                here.keyboard.tap(108)
+                time.sleep(.25)
+            here.keyboard.tap(106)
+        elif how == "jump":
+            mouse.move(*point(1230, y))
+        else:
+            for n in range(41):
+                mouse.move(*point(1200 + n, 300 + (y - 300) * min(n, 30) / 30))
+                time.sleep(.015)
+        lab.until(lambda: "(submenu aberto)" in log.read_text(), 3, 0.05)
+    return hand
+
+
 def chose(name):
     def check(run):
         log = lab.HOME / "menu.log"
@@ -164,7 +198,7 @@ CASES |= {
     "menu-page-list-keys": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [key("Down"), key("Return")]}], scale=1.5, seconds=30, about="and with the keys"),
 }
 # Where the tree says that an entry is, against where the picture shows it. The numbers are what matters: they never "pass".
-MORE = {"gtk": 398, "qt": 392, "gtk4": 330}
+MORE = {"gtk": 398, "qt": 392, "gtk4": 355}  # «Mais», in the picture
 for kind in ("gtk", "qt", "gtk4"):
     top = click("Lista")
     if kind == "gtk4":
@@ -172,6 +206,17 @@ for kind in ("gtk", "qt", "gtk4"):
     CASES |= {
         **menu(kind, "low", "-", [[top]], "a menu that the edge of the screen pushes away", hand=entries, windows=[(f"menu-{kind}", "low")]),
         **menu(kind, "sub-look", "Dentro", [[top], [small(1230, MORE[kind], "hover")]], "the menu in the menu, opened by resting on it, and who gets the keys of the user", hand=entries_and_keys),
+    }
+for kind, y, downs in (("gtk", MORE["gtk"], (3,)), ("qt", MORE["qt"], (2, 3)), ("gtk4", MORE["gtk4"], (1,))):
+    top = click("Lista")
+    why = lambda name, turns, about, **more: {f"why-{kind}-{name}": replace(menu(kind, "x", "-", turns, about, **more)[f"menu-{kind}-x"], check=nested, settled=True)}
+    CASES |= {
+        **why("glide", [[top]], "1: the mouse of the user goes down to the entry, moving all the way", hand=by_user("glide", y)),
+        **why("jump", [[top]], "2: the mouse of the user in one jump, as the Dive does", hand=by_user("jump", y)),
+        **why("hover", [[top], [small(1230, y, "hover")]], "the Dive rests on it, once"),
+        **why("hover-twice", [[top], [small(1230, y, "hover")], [small(1245, y + 3, "hover")]], "the Dive rests on it, and then moves inside of it"),
+        **why("click", [[top], [small(1230, y)]], "3: the Dive clicks on it"),
+        **{k: c for n in downs for k, c in why(f"keys-{n}", [[top]], f"4: the user presses the arrow down {n} times, and then the one to the right", hand=by_user("keys", y, n)).items()},
     }
 for kind, more in (("gtk", 398), ("qt", 392), ("gtk4", 0)):
     CASES |= {f"menu-{kind}-times": Case(timed, ["page.html?p=receita"], [{"say": "Pronto."}], scale=1.5, seconds=120, windows=[(f"menu-{kind}", "")], writes=("menu.log",), hand=opening(25, more, bool(more)), about="how long a menu takes to open: only on a machine that is good for times")}
