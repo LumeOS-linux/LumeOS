@@ -333,10 +333,10 @@ pub enum Message {
     TabActivate(segmented_button::Entity),
     TabClose(Option<segmented_button::Entity>),
     TabDragStart(pane_grid::Pane, segmented_button::Entity),
-    TabDragCancel,
-    TabDragFinish(pane_grid::Pane, segmented_button::Entity),
-    TabDrop(tab_dnd::DropTarget, Option<tab_dnd::TabTransfer>, iced::clipboard::dnd::DndAction),
-    TabDropHover(Option<tab_dnd::DropTarget>),
+    TabDragEnd,
+    /// Dropped on the tab at this place.
+    TabDrop(usize, Option<tab_dnd::TabTransfer>),
+    TabDropHover(bool),
     PaneSplit(pane_grid::Axis),
     PaneSplitTarget(pane_grid::Pane, pane_grid::Axis),
     PaneFind(pane_grid::Pane),
@@ -450,10 +450,8 @@ pub struct App {
     applied_blur: Option<Vec<(i32, i32, i32, i32)>>,
     /// Active outgoing tab drag `(pane, entity)` started from this window.
     tab_dragging: Option<(pane_grid::Pane, segmented_button::Entity)>,
-    /// True when the current drag landed inside this same process (so `TabDragFinish` must not close it).
-    tab_dnd_local_drop: bool,
-    /// Current DND drop target hovered by an incoming tab drag.
-    tab_drop_hover: Option<tab_dnd::DropTarget>,
+    /// A tab dragged is over another one, whose place it can take.
+    tab_drop_hover: bool,
 }
 
 /// Counting stops here ("1000+"): the scrollback holds up to 100 000 lines.
@@ -683,30 +681,6 @@ impl App {
         Task::batch([self.update_title(), self.focus_terminal()])
     }
 
-    fn open_tab_at(
-        &mut self,
-        pane: pane_grid::Pane,
-        cwd: Option<PathBuf>,
-        title: String,
-        insert_pos: Option<usize>,
-    ) -> Task<Message> {
-        self.pane_model.set_focus(pane);
-        let task = self.new_tab_in(pane, cwd);
-        if let Some(tabs) = self.pane_model.panes.get_mut(pane) {
-            let entity = tabs.active();
-            if !title.is_empty() && title != NEW_TAB_TITLE {
-                tabs.text_set(entity, title);
-            }
-            if let Some(pos) = insert_pos {
-                let len = tabs.iter().count();
-                let clamped = pos.min(len.saturating_sub(1));
-                let _ = tabs.position_set(entity, clamped as u16);
-                tabs.activate(entity);
-            }
-        }
-        Task::batch([task, self.update_title(), self.focus_terminal()])
-    }
-
     fn close_tab_in(&mut self, pane: pane_grid::Pane, entity: Option<segmented_button::Entity>) -> Task<Message> {
         let empty = {
             let Some(tabs) = self.pane_model.panes.get_mut(pane) else { return Task::none() };
@@ -883,12 +857,11 @@ impl App {
             .align_y(Alignment::Center);
 
         let focused_pane = self.pane_model.focused();
-        let tab_entities: Vec<(segmented_button::Entity, String, Option<PathBuf>)> = tabs
+        let tab_entities: Vec<(segmented_button::Entity, String)> = tabs
             .iter()
             .map(|entity| {
                 let lbl = tabs.text(entity).unwrap_or(NEW_TAB_TITLE).to_string();
-                let cwd = self.tab_cwds.get(&entity).cloned();
-                (entity, lbl, cwd)
+                (entity, lbl)
             })
             .collect();
 
@@ -921,11 +894,11 @@ impl App {
                 MAX_TAB_W,
                 chrome.is_dark,
                 move |i, tab_el| {
-                    let Some((entity, title, cwd)) = tab_meta.get(i).cloned() else {
+                    let Some((entity, title)) = tab_meta.get(i).cloned() else {
                         return tab_el;
                     };
-                    let src = tab_dnd::drag_source(tab_el, focused_pane, entity, i, title, cwd, chrome.is_dark);
-                    tab_dnd::drop_zone(src, 1000 + i as u64, tab_dnd::DropTarget::TabSlot(i))
+                    let src = tab_dnd::drag_source(tab_el, focused_pane, entity, i, title, chrome.is_dark);
+                    tab_dnd::drop_zone(src, 1000 + i as u64, i)
                 },
             )
         } else {
@@ -975,10 +948,7 @@ impl App {
         .width(Length::Fill)
         .height(lume::HEADER_UNIFIED_H - 1.0);
 
-        let header_drop_lit = matches!(
-            self.tab_drop_hover,
-            Some(tab_dnd::DropTarget::Header | tab_dnd::DropTarget::TabSlot(_))
-        );
+        let header_drop_lit = self.tab_drop_hover;
         let div_color = if header_drop_lit { chrome.accent } else { chrome.div };
         let bar = widget::column::with_children(vec![
             widget::mouse_area(bar_row).on_press(Message::Drag).into(),
@@ -1000,7 +970,7 @@ impl App {
                 ..Default::default()
             })))
             .into();
-        tab_dnd::drop_zone(header_box, 2000, tab_dnd::DropTarget::Header)
+        header_box
     }
 
     /// Floating LumeOS vertical sessions sidebar (`220 px`, `radius 12 px`,
@@ -1035,11 +1005,8 @@ impl App {
             .map(|(i, entity)| {
                 let is_active = entity == active;
                 let title = tabs.text(entity).unwrap_or(NEW_TAB_TITLE);
-                let cwd_opt = self.tab_cwds.get(&entity).cloned();
-                let cwd = cwd_opt
-                    .as_deref()
-                    .map(lume::shorten_home)
-                    .unwrap_or_else(|| "~".to_string());
+                let cwd =
+                    self.tab_cwds.get(&entity).map_or_else(|| "~".to_string(), |cwd| lume::shorten_home(cwd));
                 let dot_color = if is_active { chrome.status_green } else { chrome.status_blue };
 
                 let labels = widget::column::with_children(vec![
@@ -1095,10 +1062,9 @@ impl App {
                     entity,
                     i,
                     title.to_string(),
-                    cwd_opt,
                     chrome.is_dark,
                 );
-                tab_dnd::drop_zone(src, 1500 + i as u64, tab_dnd::DropTarget::TabSlot(i))
+                tab_dnd::drop_zone(src, 1500 + i as u64, i)
             })
             .collect();
 
@@ -1320,24 +1286,9 @@ impl App {
                 widget::Space::new().width(Length::Fill).height(Length::Fill).into()
             };
             let pane_body = layered(body, self.find.then(|| self.find_bar(chrome)));
-            let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(focused_pane));
-            let wrapped: Element<'_, Message> = if drop_lit {
-                widget::container(pane_body)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
-                        border: Border { width: 2.0, color: chrome.accent, radius: 0.0.into() },
-                        ..Default::default()
-                    })))
-                    .into()
-            } else {
-                pane_body
-            };
-            tab_dnd::drop_zone(wrapped, 3000, tab_dnd::DropTarget::Pane(focused_pane))
+            pane_body
         } else {
-            let pane_order: Vec<pane_grid::Pane> = self.pane_model.panes.panes.keys().copied().collect();
             let grid = PaneGrid::new(&self.pane_model.panes, |pane, tab_model, is_maximized| {
-                let pane_slot = pane_order.iter().position(|p| *p == pane).unwrap_or(0);
                 let entity = tab_model.active();
                 let terminal_id = self.terminal_ids.get(&pane).cloned().unwrap_or_else(widget::Id::unique);
                 let is_focused = pane == focused_pane;
@@ -1407,12 +1358,9 @@ impl App {
                 })));
 
                 let raw_term: Element<'_, Message> = if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
-                    let drop_lit = self.tab_drop_hover == Some(tab_dnd::DropTarget::Pane(pane));
                     let pane_border = Border {
-                        width: if drop_lit { 2.0 } else { 1.0 },
-                        color: if drop_lit {
-                            chrome.accent
-                        } else if is_focused {
+                        width: 1.0,
+                        color: if is_focused {
                             Color { a: 0.42, ..chrome.accent }
                         } else {
                             chrome.div
@@ -1438,7 +1386,6 @@ impl App {
                 };
 
                 let content = layered(raw_term, find_active.then(|| self.find_bar(chrome)));
-                let content = tab_dnd::drop_zone(content, 3000 + pane_slot as u64, tab_dnd::DropTarget::Pane(pane));
 
                 pane_grid::Content::new(content).title_bar(title_bar)
             })
@@ -1595,8 +1542,7 @@ impl Application for App {
             win_size: iced::Size::new(960.0, 640.0),
             applied_blur: None,
             tab_dragging: None,
-            tab_dnd_local_drop: false,
-            tab_drop_hover: None,
+            tab_drop_hover: false,
         };
         app.adopt_lume_palettes();
         let blur_task = app.sync_blur_region();
@@ -1898,62 +1844,31 @@ impl App {
             }
             Message::TabClose(entity) => return self.close_tab(entity),
             Message::TabDragStart(pane, entity) => {
-                self.refresh_cwd(pane, entity);
                 self.tab_dragging = Some((pane, entity));
-                self.tab_dnd_local_drop = false;
             }
-            Message::TabDragCancel => {
+            // Wherever it was let go, and whoever took it: what runs in the
+            // tab is of this window, so the tab stays.
+            Message::TabDragEnd => {
                 self.tab_dragging = None;
-                self.tab_dnd_local_drop = false;
-                self.tab_drop_hover = None;
+                self.tab_drop_hover = false;
             }
-            Message::TabDragFinish(pane, entity) => {
-                self.tab_dragging = None;
-                self.tab_drop_hover = None;
-                if !std::mem::take(&mut self.tab_dnd_local_drop) {
-                    // Accepted by another lume-term window: close the moved tab here.
-                    return self.close_tab_in(pane, Some(entity));
+            Message::TabDropHover(over) => self.tab_drop_hover = over,
+            Message::TabDrop(place, data) => {
+                self.tab_drop_hover = false;
+                let Some(transfer) = data else { return Task::none() };
+                let focused = self.pane_model.focused();
+                // The end of the drag may be told before the drop.
+                let src = self.tab_dragging.or_else(|| {
+                    let entity = self.pane_model.panes.get(focused)?.iter().nth(transfer.tab_idx)?;
+                    Some((focused, entity))
+                });
+                if let Some((pane, entity)) = src
+                    && pane == focused
+                    && let Some(tabs) = self.pane_model.panes.get_mut(pane)
+                    && tab_dnd::take_place(tabs, entity, place)
+                {
+                    return Task::batch([self.update_title(), self.focus_terminal()]);
                 }
-            }
-            Message::TabDropHover(target) => {
-                self.tab_drop_hover = target;
-            }
-            Message::TabDrop(target, data, _action) => {
-                self.tab_drop_hover = None;
-                let Some(transfer) = data else {
-                    return Task::none();
-                };
-                let (dst_pane, dst_slot) = match target {
-                    tab_dnd::DropTarget::TabSlot(slot) => (self.pane_model.focused(), Some(slot)),
-                    tab_dnd::DropTarget::Header => (self.pane_model.focused(), None),
-                    tab_dnd::DropTarget::Pane(p) => (p, None),
-                };
-                if transfer.source_pid == std::process::id() {
-                    self.tab_dnd_local_drop = true;
-                    let src = self.tab_dragging.or_else(|| {
-                        let p = self.pane_model.focused();
-                        let e = self.pane_model.panes.get(p)?.iter().nth(transfer.tab_idx)?;
-                        Some((p, e))
-                    });
-                    let Some((src_pane, src_entity)) = src else {
-                        return Task::none();
-                    };
-                    if dst_pane == src_pane {
-                        if let Some(slot) = dst_slot
-                            && let Some(tabs) = self.pane_model.panes.get_mut(src_pane)
-                        {
-                            let len = tabs.iter().count();
-                            let clamped = slot.min(len.saturating_sub(1));
-                            let _ = tabs.position_set(src_entity, clamped as u16);
-                            tabs.activate(src_entity);
-                        }
-                        return Task::batch([self.update_title(), self.focus_terminal()]);
-                    }
-                    let open_task = self.open_tab_at(dst_pane, transfer.cwd, transfer.title, dst_slot);
-                    let close_task = self.close_tab_in(src_pane, Some(src_entity));
-                    return Task::batch([open_task, close_task]);
-                }
-                return self.open_tab_at(dst_pane, transfer.cwd, transfer.title, dst_slot);
             }
             Message::PaneSplit(axis) => return self.split_pane(axis),
             Message::PaneSplitTarget(pane, axis) => return self.split_pane_target(pane, axis),

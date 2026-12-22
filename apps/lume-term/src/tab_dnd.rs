@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Cross-window & intra-window tab drag-and-drop for `lume-term` using native
-//! Wayland DND (`libcosmic`'s `DndSource` + `DndDestination`).
+//! The tabs of a window put in another order by dragging them, over Wayland
+//! DND (`libcosmic`'s `DndSource` + `DndDestination`).
+//!
+//! What runs in a tab is of the process of its window, and can't go to
+//! another: only this window takes its tabs. Let go anywhere else (another
+//! window, another pane, the desktop) a tab stays where it was.
 
 use std::borrow::Cow;
 use std::error::Error;
-use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use cosmic::Element;
 use cosmic::iced::clipboard::dnd::DndAction;
@@ -17,23 +21,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::Message;
 
-pub const TAB_MIME: &str = "application/x-lume-term-tab";
+/// A tab of this process. Another lume-term is not offered it, nor an older
+/// one, which closes a tab as soon as another window takes it.
+static TAB_MIME: LazyLock<String> = LazyLock::new(|| format!("application/x-lume-term-tab-{}", std::process::id()));
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabTransfer {
-    pub source_pid: u32,
     pub tab_idx: usize,
-    pub title: String,
-    pub cwd: Option<PathBuf>,
 }
 
 impl AsMimeTypes for TabTransfer {
     fn available(&self) -> Cow<'static, [String]> {
-        Cow::Owned(vec![TAB_MIME.to_string()])
+        Cow::Owned(vec![TAB_MIME.clone()])
     }
 
     fn as_bytes(&self, mime_type: &str) -> Option<Cow<'static, [u8]>> {
-        if mime_type == TAB_MIME {
+        if mime_type == *TAB_MIME {
             serde_json::to_vec(self).ok().map(Cow::Owned)
         } else {
             None
@@ -43,7 +46,7 @@ impl AsMimeTypes for TabTransfer {
 
 impl AllowedMimeTypes for TabTransfer {
     fn allowed() -> Cow<'static, [String]> {
-        Cow::Owned(vec![TAB_MIME.to_string()])
+        Cow::Owned(vec![TAB_MIME.clone()])
     }
 }
 
@@ -51,21 +54,26 @@ impl TryFrom<(Vec<u8>, String)> for TabTransfer {
     type Error = Box<dyn Error>;
 
     fn try_from((data, mime): (Vec<u8>, String)) -> Result<Self, Self::Error> {
-        if mime != TAB_MIME {
+        if mime != *TAB_MIME {
             return Err(format!("unexpected mime type: {mime}").into());
         }
         Ok(serde_json::from_slice(&data)?)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropTarget {
-    /// Specific tab slot in the active pane (for reordering or inserting at index).
-    TabSlot(usize),
-    /// Anywhere on the header bar (append to active pane).
-    Header,
-    /// Specific terminal pane canvas (append to that pane).
-    Pane(pane_grid::Pane),
+/// The tab dragged takes the place of the one it was let go on. Whether it is
+/// one of `tabs`.
+pub fn take_place(
+    tabs: &mut segmented_button::Model<segmented_button::SingleSelect>,
+    entity: segmented_button::Entity,
+    place: usize,
+) -> bool {
+    let last = tabs.iter().count().saturating_sub(1);
+    let moved = tabs.position_set(entity, place.min(last) as u16).is_some();
+    if moved {
+        tabs.activate(entity);
+    }
+    moved
 }
 
 /// Wraps a tab pill or sidebar row in a Wayland `DndSource` with a floating
@@ -76,16 +84,10 @@ pub fn drag_source<'a>(
     entity: segmented_button::Entity,
     tab_idx: usize,
     title: String,
-    cwd: Option<PathBuf>,
     is_dark: bool,
 ) -> Element<'a, Message> {
     let source_id = widget::Id::from(format!("lume-term-tab-src-{pane:?}-{entity:?}"));
-    let transfer = TabTransfer {
-        source_pid: std::process::id(),
-        tab_idx,
-        title: title.clone(),
-        cwd,
-    };
+    let transfer = TabTransfer { tab_idx };
     let icon_title = if title.is_empty() { "Terminal".to_string() } else { title };
     DndSource::with_id(child, source_id)
         .action(DndAction::Move)
@@ -96,28 +98,21 @@ pub fn drag_source<'a>(
             (pill, cosmic::iced::advanced::widget::tree::State::None, -offset)
         })
         .on_start(Some(Message::TabDragStart(pane, entity)))
-        .on_cancel(Some(Message::TabDragCancel))
-        .on_finish(Some(Message::TabDragFinish(pane, entity)))
+        .on_cancel(Some(Message::TabDragEnd))
+        .on_finish(Some(Message::TabDragEnd))
         .into()
 }
 
-/// Wraps a drop region (tab slot, header bar, or terminal pane) in a Wayland
-/// `DndDestination` accepting `TabTransfer`.
-pub fn drop_zone<'a>(
-    child: Element<'a, Message>,
-    drag_id: u64,
-    target: DropTarget,
-) -> Element<'a, Message> {
+/// A tab at `place` that another one can be dropped on.
+pub fn drop_zone<'a>(child: Element<'a, Message>, drag_id: u64, place: usize) -> Element<'a, Message> {
     let id = widget::Id::from(format!("lume-term-tab-dst-{drag_id}"));
-    DndDestination::for_data::<TabTransfer>(child, move |data, action| {
-        Message::TabDrop(target, data, action)
-    })
-    .id(id)
-    .drag_id(drag_id)
-    .action(DndAction::Move)
-    .on_enter(move |_, _, _| Message::TabDropHover(Some(target)))
-    .on_leave(move || Message::TabDropHover(None))
-    .into()
+    DndDestination::for_data::<TabTransfer>(child, move |data, _| Message::TabDrop(place, data))
+        .id(id)
+        .drag_id(drag_id)
+        .action(DndAction::Move)
+        .on_enter(|_, _, _| Message::TabDropHover(true))
+        .on_leave(|| Message::TabDropHover(false))
+        .into()
 }
 
 fn drag_ghost_pill(title: String, is_dark: bool) -> Element<'static, ()> {
@@ -195,6 +190,37 @@ mod tests {
         }
     }
 
+    /// Another window's tab, of this version or an older one, is not ours, nor
+    /// ours theirs: whoever takes one, it closes in the window it came from.
+    #[test]
+    fn a_tab_is_only_of_its_window() {
+        let ours = TabTransfer { tab_idx: 2 };
+        let mime = ours.available()[0].clone();
+        assert_eq!(TabTransfer::allowed(), ours.available());
+        let data = ours.as_bytes(&mime).unwrap().into_owned();
+        assert_eq!(TabTransfer::try_from((data.clone(), mime.clone())).unwrap(), ours);
+        for theirs in ["application/x-lume-term-tab".to_string(), format!("{mime}0")] {
+            assert!(!TabTransfer::allowed().contains(&theirs));
+            assert!(ours.as_bytes(&theirs).is_none());
+            assert!(TabTransfer::try_from((data.clone(), theirs)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_tab_takes_the_place_it_is_dropped_on() {
+        let mut tabs = segmented_button::Model::<segmented_button::SingleSelect>::default();
+        let [a, b, c] = [(); 3].map(|()| tabs.insert().id());
+        let order = |tabs: &segmented_button::Model<segmented_button::SingleSelect>| tabs.iter().collect::<Vec<_>>();
+        assert!(take_place(&mut tabs, c, 0));
+        assert_eq!((order(&tabs), tabs.active()), (vec![c, a, b], c));
+        assert!(take_place(&mut tabs, c, 9));
+        assert_eq!((order(&tabs), tabs.active()), (vec![a, b, c], c));
+        // Closed meanwhile: the others stay as they are.
+        tabs.remove(a);
+        assert!(!take_place(&mut tabs, a, 0));
+        assert_eq!(order(&tabs), [b, c]);
+    }
+
     /// A tab dragged has its ghost: the app went down as it was laid out.
     #[test]
     fn a_tab_is_dragged_with_its_ghost() {
@@ -204,7 +230,7 @@ mod tests {
         let entity = segmented_button::Model::<segmented_button::SingleSelect>::default().insert().id();
         for title in ["Terminal", "", "gabriel@lumeos: a title that is much longer than the pill is wide"] {
             let tab = widget::Space::new().width(180.0).height(28.0).into();
-            let tab = drag_source(tab, pane, entity, 1, title.to_string(), None, true);
+            let tab = drag_source(tab, pane, entity, 1, title.to_string(), true);
             let size = Size::new(400.0, 100.0);
             let mut ui = UserInterface::build(tab, size, Cache::default(), &mut renderer);
             let mut board = Board::default();
@@ -226,9 +252,9 @@ mod tests {
                 state: icon.state,
                 children: icon.element.as_widget().children(),
             };
-            icon.element.as_widget_mut().diff(&mut tree);
-            let limits = Limits::new(Size::ZERO, Size::new(800.0, 600.0));
+            let limits = Limits::new(Size::new(1.0, 1.0), Size::new(800.0, 600.0));
             let laid = icon.element.as_widget_mut().layout(&mut tree, &renderer, &limits).size();
+            icon.element.as_widget_mut().diff(&mut tree);
             assert!(laid.width > 0.0 && laid.height > 0.0, "{title:?}: {laid:?}");
         }
     }
