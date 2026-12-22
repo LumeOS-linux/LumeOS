@@ -165,6 +165,8 @@ pub(crate) struct SharedState {
     /// Some of what lume-comp said was missed, so `wm_state` may be of before: the door reads the windows
     /// again before it lets anything out.
     pub(crate) stale: bool,
+    /// How many times that happened: an answer asked for before the last one says nothing of it.
+    pub(crate) misses: u64,
     /// Why the turn that runs was stopped, as the user reads it.
     stopped_by: Option<&'static str>,
     /// The newest lease so far, and the newest that was over for good when the turn began: what is
@@ -232,6 +234,7 @@ impl SharedState {
             lent_to: None,
             deaf: true,
             stale: false,
+            misses: 0,
             leased_turn: None,
             stopped_by: None,
             newest_lease: 0,
@@ -368,13 +371,17 @@ impl SharedState {
         }
     }
 
-    /// lume-comp gives no lease to the turn, and will not: the user stopped it, the screen is locked,
-    /// or it is over there. The turn ends here too. Returns whether it was one of these.
+    /// lume-comp gives no lease to the turn, and will not: the user stopped it or turned the Dive off, the
+    /// screen is locked, or it is over there. The turn ends here too. Returns whether it was one of these.
     fn turned_away(&mut self, err: &io::Error) -> bool {
         match err.to_string().as_str() {
             STOPPED => self.user_stopped(DiveAbortReason::DoubleEscape),
             "refused: session locked" => self.user_stopped(DiveAbortReason::SessionLocked),
             "refused: the turn is over" => self.lose_control(),
+            "refused: dive is off in dive.json" => {
+                self.stopped_by.get_or_insert(TURNED_OFF);
+                self.lose_control();
+            }
             _ => return false,
         }
         true
@@ -383,11 +390,13 @@ impl SharedState {
     /// The lease is gone and nobody gave it back. Without one Esc twice stops nothing, so what runs
     /// ends here and gets no other.
     fn lose_control(&mut self) {
-        if self.turn_open {
-            self.stopped_by = Some(LOST);
+        // The user may have stopped it already, and reads that.
+        let why = *self.stopped_by.get_or_insert(LOST);
+        if !self.turn_open {
+            self.stopped_by = None;
         }
         if self.active_cancel.is_some() {
-            self.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(LOST.into()));
+            self.cancel_turn_and_drop_lease(DivePhase::Aborted, Some(why.into()));
         } else {
             self.halt_motion();
             self.lease = None;
@@ -600,6 +609,7 @@ fn missed(st: &mut SharedState) {
     trace::emit("events.missed", json!({ "stops": st.acts_now() }));
     st.end_what_acts();
     st.stale = true;
+    st.misses += 1;
 }
 
 /// lume-comp went away. Whoever has the controls, or is about to, ends here, and nobody begins until it
@@ -4491,8 +4501,8 @@ pub(crate) mod tests {
         stream
     }
 
-    /// lume-comp says `first`, and then so much more that the daemon, busy, misses it.
-    async fn too_much_after(shared: &Arc<Mutex<SharedState>>, stream: &mut tokio::net::UnixStream, first: Value) {
+    /// lume-comp says `first`, then so much more that the daemon, busy, misses it, and then `last`.
+    async fn too_much_after(shared: &Arc<Mutex<SharedState>>, stream: &mut tokio::net::UnixStream, first: Value, last: Option<Value>) {
         let busy = shared.lock().await;
         let more = json!({ "event": "dive_lease", "lease": { "active": false } });
         // the one it has in hands is not missed
@@ -4502,6 +4512,9 @@ pub(crate) mod tests {
         for _ in 0..400 {
             stream.write_all(format!("{more}\n").as_bytes()).await.unwrap();
             tokio::task::yield_now().await;
+        }
+        if let Some(last) = last {
+            stream.write_all(format!("{last}\n").as_bytes()).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(busy);
@@ -4520,7 +4533,7 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         let mut stream = watched(&shared, &sock).await;
         let state = json!({ "event": "state", "state": shows_one() });
-        too_much_after(&shared, &mut stream, state).await;
+        too_much_after(&shared, &mut stream, state, None).await;
         let step = vec![json!({ "type": "key_combo", "keys": ["Tab"] })];
         let ask = ClientRequest::McpSteps { steps: step, reason: None, coord_space: None };
         let reply = dispatch_request(ask, &shared).await;
@@ -4540,7 +4553,7 @@ pub(crate) mod tests {
         let id = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
         let esc = json!({ "event": "dive_aborted", "lease_id": id, "reason": "double_escape" });
-        too_much_after(&shared, &mut stream, esc).await;
+        too_much_after(&shared, &mut stream, esc, None).await;
         assert_eq!(finished(&mut events).await, (false, LOST.to_string()));
         assert_eq!(in_task(epoch, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()));
         assert_eq!(inputs(&seen), 0);
@@ -4557,13 +4570,86 @@ pub(crate) mod tests {
             let shared = acting(&sock);
             let mut stream = watched(&shared, &sock).await;
             let closed = json!({ "event": "state", "state": WmState::default() });
-            too_much_after(&shared, &mut stream, closed).await;
+            too_much_after(&shared, &mut stream, closed, None).await;
             assert_eq!(shared.lock().await.wm_state.windows.len(), 1, "it was missed");
             let said = dispatch_ops(&shared, &key()).await;
             assert!(said.is_err(), "{name}");
             assert_eq!((acquired(&seen), inputs(&seen)), (0, 0), "{name}");
             assert_eq!(said == Err(DEAF.into()), now.is_none(), "{name}: {said:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn esc_twice_heard_after_what_was_missed_is_what_the_user_reads() {
+        let (sock, _seen) = fake_comp_showing("missed-then-esc", "ok", vec![Some(shows_one())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("missed-then-esc").bin);
+        let mut stream = watched(&shared, &sock).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        let id = turn_that_waits(&shared).await;
+        let state = json!({ "event": "state", "state": shows_one() });
+        let esc = json!({ "event": "dive_aborted", "lease_id": id, "reason": "double_escape" });
+        too_much_after(&shared, &mut stream, state, Some(esc)).await;
+        assert_eq!(finished(&mut events).await, (false, ESCAPED.to_string()));
+    }
+
+    #[tokio::test]
+    async fn what_may_not_act_does_not_wait_for_the_windows() {
+        for off in [true, false] {
+            let (sock, seen) = fake_comp_showing("missed-refused", "ok", vec![Some(shows_one())]);
+            let shared = acting(&sock);
+            let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+            missed(&mut *shared.lock().await);
+            if off {
+                shared.lock().await.config.enabled = false;
+            } else {
+                shared.lock().await.halt_motion();
+            }
+            let action = Action::Input(&[]);
+            let said = in_task(epoch, Brake::admit(&shared, &action)).await.map(|_| ());
+            assert_eq!(said, Err(if off { DIVE_OFF } else { STOPPED }.into()));
+            assert!(seen.lock().unwrap().is_empty(), "off: {off}: lume-comp is not asked");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_of_before_the_last_miss_does_not_open_the_door() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-missed-twice", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let sock = dir.join("lume-comp.sock");
+        let _ = fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let shared = acting(&sock);
+        missed(&mut *shared.lock().await);
+        let owned = Arc::clone(&shared);
+        let act = tokio::spawn(async move { dispatch_ops(&owned, &key()).await });
+        for (round, state) in [(1, shows_one()), (2, WmState::default())] {
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.expect("it asks").unwrap();
+            let (read, mut write) = stream.into_split();
+            let asked = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+            assert!(asked.contains("snapshot"), "{round}: {asked}");
+            if round == 1 {
+                // the window closes here, and that is missed too
+                missed(&mut *shared.lock().await);
+            }
+            write.write_all(format!("{}\n", json!({ "ok": true, "state": state })).as_bytes()).await.unwrap();
+        }
+        let said = tokio::time::timeout(Duration::from_secs(5), act).await.expect("it is answered").unwrap();
+        assert!(said.is_err_and(|err| err != DEAF), "there is no window, and it knows");
+        assert!(shared.lock().await.wm_state.windows.is_empty());
+        let more = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(more.is_err(), "nothing went out, and no lease was asked for");
+    }
+
+    #[tokio::test]
+    async fn a_dive_turned_off_in_its_file_says_so() {
+        let (sock, seen) = fake_comp("turn-file-off", "refused: dive is off in dive.json");
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("turn-file-off").bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        assert_eq!(finished(&mut events).await, (false, TURNED_OFF.to_string()));
+        assert_eq!(inputs(&seen), 0);
     }
 
     #[tokio::test]

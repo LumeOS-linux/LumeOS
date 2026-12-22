@@ -71,7 +71,7 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
-        read_windows_again(shared).await;
+        read_windows_again(shared, epoch).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
         if !st.config.enabled {
@@ -123,21 +123,27 @@ impl Brake {
 }
 
 /// Reads the windows again when something of what lume-comp said was missed. If it does not answer, the
-/// door stays shut.
-async fn read_windows_again(shared: &Arc<Mutex<SharedState>>) {
-    let comp = {
-        let st = shared.lock().await;
-        if !st.stale || st.deaf {
-            return;
+/// door stays shut. A task that may not act anyway does not wait for it: others wait for the controls.
+async fn read_windows_again(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
+    let read = async {
+        loop {
+            let (comp, misses) = {
+                let st = shared.lock().await;
+                if !st.stale || st.deaf || !st.config.enabled || !st.may_act(epoch) {
+                    return;
+                }
+                (st.comp.clone(), st.misses)
+            };
+            let Ok(now) = comp.snapshot().await else { return };
+            let mut st = shared.lock().await;
+            // An event may have said it meanwhile, and it is the newer one. If more was missed, this
+            // answer may be of before that.
+            if st.stale && st.misses == misses {
+                update_wm_state(&mut st, now);
+            }
         }
-        st.comp.clone()
     };
-    let read = tokio::time::timeout(Duration::from_secs(1), comp.snapshot()).await;
-    let mut st = shared.lock().await;
-    // An event may have said it meanwhile, and it is the newer one.
-    if let (Ok(Ok(now)), true) = (read, st.stale) {
-        update_wm_state(&mut st, now);
-    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), read).await;
 }
 
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
