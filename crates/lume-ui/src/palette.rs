@@ -373,16 +373,13 @@ pub const POPUP_OPACITY_MIN: f32 = 0.2;
 pub const POPUP_BLUR_DEFAULT: u8 = 6;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
-/// How opaque a popup's card is, from settings.json, as lume-comp reads it
-/// (`parse_shell_settings`): the token's without the key, None (the popups
-/// without the material) with something in it that is no number.
-pub fn popup_opacity_of(settings: Option<&serde_json::Value>) -> Option<f32> {
-    popup_opacity(settings.and_then(|s| s.get(POPUP_TRANSPARENCY_KEY)))
-}
-
-/// The same, from the key's value.
-pub fn popup_opacity(value: Option<&serde_json::Value>) -> Option<f32> {
-    let Some(value) = value else { return Some(POPUP_OPACITY_DEFAULT) };
+/// How opaque a popup's card is, from the value of settings.json
+/// `popup_transparency`, as lume-comp reads it (`parse_shell_settings`):
+/// `default` without the key, None (the popups without the material) with
+/// something in it that is no number. For what is drawn,
+/// [`crate::tone::popup_opacity`].
+pub fn popup_opacity(value: Option<&serde_json::Value>, default: impl FnOnce() -> Option<f32>) -> Option<f32> {
+    let Some(value) = value else { return default().map(|o| o.clamp(POPUP_OPACITY_MIN, 1.0)) };
     value.as_f64().filter(|v| v.is_finite()).map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
 }
 
@@ -1083,8 +1080,10 @@ mod popup_material {
     #[test]
     fn the_key_is_read_as_lume_comp_reads_it() {
         let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
-        assert_eq!(popup_opacity_of(None), Some(POPUP_OPACITY_DEFAULT));
-        assert_eq!(popup_opacity_of(Some(&v("{}"))), Some(POPUP_OPACITY_DEFAULT));
+        let popup_opacity_of = |s: Option<&serde_json::Value>| popup_opacity(s.and_then(|s| s.get(POPUP_TRANSPARENCY_KEY)), || Some(0.4));
+        assert_eq!(popup_opacity_of(None), Some(0.4));
+        assert_eq!(popup_opacity_of(Some(&v("{}"))), Some(0.4));
+        assert_eq!(popup_opacity(None, || None), None, "an older lume-comp");
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0}"#))), Some(0.2), "zero is a value, not a missing key");
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.335}"#))), Some(0.335));
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.05}"#))), Some(0.2));

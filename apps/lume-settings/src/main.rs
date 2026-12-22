@@ -1300,8 +1300,8 @@ impl Application for App {
             let shell_opacity = self.ctx.store.f64("shell_opacity", f64::from(lume_ui::tokens::shell::OPACITY)).clamp(0.5, 1.0) as f32;
             let blur_enabled = self.ctx.store.bool("blur_enabled", false);
             // The popups' material, only where lume-comp has it (B3 of R-F70).
-            let popup_opacity = lume_ui::palette::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY))
-                .filter(|_| blur_enabled && lume_ui::tone::material_confirmed());
+            let popup_opacity =
+                lume_ui::tone::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY), blur_enabled);
             return select::popup_view(
                 pop,
                 &self.ctx.look,

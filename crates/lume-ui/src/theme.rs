@@ -106,8 +106,8 @@ pub fn read() -> Inputs {
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);
     // Only where lume-comp says it has the material (B3 of R-F70): an older
     // one would take the clear card for a shadow and leave it without glass.
-    let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref())
-        .filter(|_| blur_enabled && crate::tone::material_confirmed());
+    let popup_opacity =
+        crate::tone::popup_opacity(settings.as_ref().and_then(|s| s.get(crate::palette::POPUP_TRANSPARENCY_KEY)), blur_enabled);
     Inputs { dark, accent, shell_opacity, blur_enabled, popup_opacity }
 }
 
