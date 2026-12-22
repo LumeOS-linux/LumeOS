@@ -124,5 +124,17 @@ CASES = {
     "look-dialog-gtk4": program("menu-opens4", "dialog0", "a modal transient window of GTK 4"),
     "look-alert-gtk4": program("menu-opens4", "alert", "GtkAlertDialog"),
 }
-for name, do, pages, script, first in (("dive-popup", None, ["popup.html"], CHOOSE, "abriu"), ("user-ctrl-n", chord("ctrl", "n"), ["stop.html"], STAMP, "primeiro")):
-    CASES[f"look-firefox-{name}"] = Case(told, [], script, "Clique no botão.", 1.5, empty=True, before=firefox(pages[0]), settled=True, seconds=75, may=any_, hand=after(do, first), about=f"the same in Firefox: {name}")
+def in_firefox(do):
+    """By the mouse and the keyboard of the bench: the Dive finds no button there."""
+    def hand(here, run):
+        lab.until(lambda: run.ears.ended, 20)
+        old = {w["id"] for w in here.state()["windows"]}
+        do(here)
+        look(here, run, old)
+        kids, role, name, state = reader(here)
+        run.grade.append("programs in the tree: " + str([name(w, p) for w, p in kids("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")]))
+    return hand
+
+
+for name, do in (("popup", by_mouse), ("ctrl-n", chord("ctrl", "n"))):
+    CASES[f"look-firefox-{name}"] = Case(told, [], [{"say": "Pronto."}], "Diga pronto.", 1.5, empty=True, before=firefox("popup.html"), settled=True, seconds=75, may=any_, hand=in_firefox(do), about=f"in Firefox, by the user: {name}")

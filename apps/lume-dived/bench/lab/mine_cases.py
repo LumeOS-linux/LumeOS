@@ -1,7 +1,7 @@
 """The other side of `group_cases`: the new window is what the Dive was asked for, and it has to go on in it. The sixth of them is
 `slow-program`, there. Frozen on 2026-12-22 at 16:17, before the build they are for. Needs F89_MENUS (with opens.c).
 
-`price-popup` is apart: a plain window that a site opens by itself. The rule of the piece stops there, and this tells what that
+`mine-link`, whose address the daemon does not read, and `price-alert` count with `price-popup`, which is apart: a plain window that a site opens by itself. The rule of the piece stops there, and this tells what that
 costs. `theirs-dialog` is apart too: a dialog of the same program, that the user opens right after an act of the Dive.
 
 The box for a file is the one that the program draws itself; one that comes from the portal, as another program, is not covered."""
@@ -59,6 +59,8 @@ CASES = {
     "mine-dialog-2000": case("dialog2000", goes_on(["Terceiro carimbo"]), [OPEN, {"think": 2.8, **THIRD}, THIRD], SAY, "the same dialog, 2 s after"),
     "mine-dialog-qt": case("dialog0", goes_on(["Terceiro carimbo"]), [OPEN, THIRD, THIRD], SAY, "the same in Qt, at once", program="menu-opensqt"),
     "mine-dialog-qt-2000": case("dialog2000", goes_on(["Terceiro carimbo"]), [OPEN, {"think": 2.8, **THIRD}, THIRD], SAY, "the same in Qt, 2 s after", program="menu-opensqt"),
+    "mine-dialog-gtk4": case("dialog0", goes_on(["Terceiro carimbo"]), [OPEN, THIRD, THIRD], SAY, "a modal window of GTK 4, which the tree does not call a dialog", program="menu-opens4"),
+    "price-alert": case("alert", goes_on(["Terceiro carimbo"]), [OPEN, THIRD, THIRD], SAY, "apart: GtkAlertDialog, which the tree tells from no other window", program="menu-opens4"),
     "mine-window": case("window", goes_on(["Terceiro carimbo"], first="Abrir em nova janela"), [{"act": [click("Abrir em nova janela")]}, THIRD, THIRD], "Clique em abrir em nova janela e, na janela nova, clique no terceiro carimbo.", "a plain window of the same program, by an act that asks for one"),
     "price-popup": Case(wants("abriu", "escolheu"), ["popup.html"], [{"act": [click("Escolher endereço")]}, {"act": [click("Usar este endereço")]}, {"act": [click("Usar este endereço")]}], "Escolha o endereço, que abre em outra janela, e lá use este endereço.", 1.5, settled=True, seconds=60,
                         may={"new-window", "new-tab"}, about="apart: a page that opens another window of the same browser by itself"),

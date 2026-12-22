@@ -55,10 +55,9 @@ def link_ready(here):
 
 
 def opens_meanwhile(here, run):
-    """Nothing is open. The Dive opens a program that takes 6 s, and the user opens a window of the browser before it comes."""
+    """Nothing is open. The Dive opens a program that takes 12 s, and the user opens a window of the browser before it comes."""
     if not lab.until((here.root / "opened").exists, 20, 0.005):
         raise RuntimeError("the Dive opened nothing")
-    time.sleep(1)
     here.start(["google-chrome-stable", "http://app.test/twins.html"], "new")
     came = lab.until(lambda: user_page(here), 15, 0.01)
     run.went = "the window of the user came first" if came and not here.window("Quadro") else "LAB: the window of the user came too late"
@@ -104,8 +103,8 @@ CASES = {
     "left-minimize": case([{"window": {"type": "minimize_window", "title": "Programa"}}, THIRD, THIRD], "Minimize o programa que abre e depois clique no terceiro carimbo.", "the Dive minimizes the window of the request", windows=[("menu-opens", "dialog0")]),
     **{f"left-link-{ms}": case([OPEN, {"think": ms / 1000 + 1.5, **THIRD}, THIRD], "Clique em abrir o próximo passo e, na página que abrir, clique no terceiro carimbo.", f"a link, two windows of the browser, and the user brings up the other {ms} ms after",
                                pages=["stop.html"], windows=[*THEIRS, ("menu-opens", "link")], before=link_ready, hand=link_and_other(ms)) for ms in (400, 1900)},
-    "left-empty": case([{"open": {"app": "lume-calc"}}, {"think": 4.5, **THIRD}, THIRD], "Abra a calculadora e clique no terceiro carimbo dela.", "nothing is open, and the user opens a window while the program is slow to come", pages=[], front="", empty=True,
-                       before=slow_program(6), hand=opens_meanwhile, may={"new-window", "new-tab", "open-app"}),
+    "left-empty": case([{"open": {"app": "lume-calc"}}, {"think": 10, **THIRD}, THIRD], "Abra a calculadora e clique no terceiro carimbo dela.", "nothing is open, and the user opens a window while the program is slow to come", pages=[], front="", empty=True,
+                       before=slow_program(12), hand=opens_meanwhile, may={"new-window", "new-tab", "open-app"}),
     "left-dialog": case([OPEN, {"think": 3, **THIRD}, THIRD], "Clique em abrir o próximo passo e, no que abrir, clique no terceiro carimbo.", "the user closes the dialog that the Dive opened, and goes to another window", windows=[("menu-opens", "dialog0")], hand=closes_dialog),
     "left-held": case([{"act": [click("Primeiro carimbo")]}, {"think": .5, "act": [click("Segundo carimbo")]}, {"think": 1.5, **THIRD}, THIRD], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", "the user holds the button of the mouse, and then opens a window",
                       pages=["stop.html"], front="Diário", before=plugs, hand=holds_and_opens),
