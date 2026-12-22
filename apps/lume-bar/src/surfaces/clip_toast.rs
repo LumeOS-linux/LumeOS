@@ -177,11 +177,11 @@ impl Content {
                 }
             }
             Content::File(e) => {
-                card.detail = if e.kind == "image" {
-                    format!("Image · {}", size_text(e.size))
-                } else if e.preview.starts_with("••") {
-                    // clipsync masks a password's preview.
+                card.detail = if e.preview.starts_with("••") {
+                    // clipsync masks a password's preview, and its QR code's.
                     "Password".into()
+                } else if e.kind == "image" {
+                    format!("Image · {}", size_text(e.size))
                 } else {
                     format!("Text · {} {}", e.size, if e.size == 1 { "char" } else { "chars" })
                 };
@@ -193,6 +193,17 @@ impl Content {
                         card.device = true;
                         card.busy = true;
                         card.hold = 15_000;
+                    }
+                    ("in", "refused") => {
+                        card.heading = "Not received";
+                        card.detail.clear();
+                        card.line = match e.reason.as_str() {
+                            "too-big" => "Too big",
+                            "unsupported" => "Not supported",
+                            _ => "Couldn't copy it",
+                        }
+                        .into();
+                        card.hold = 2500;
                     }
                     ("in", _) => {
                         card.line = format!("From {}", from());
@@ -208,11 +219,16 @@ impl Content {
                         card.device = true;
                         card.ok = true;
                     }
+                    // A password: why it is not on the phone, or it looks like a fault.
+                    (_, "local") if e.reason == "sensitive" => {
+                        card.heading = "Not sent";
+                        card.detail = "Password stays on this PC".into();
+                        card.hold = 2500;
+                    }
                     (_, "local") => {
                         card.line = match e.reason.as_str() {
                             "offline" => "Not sent · phone offline",
                             "no-peers" => "Not sent · no device",
-                            "sensitive" => "Not sent · sensitive",
                             "too-big" => "Not sent · too big",
                             "unsupported" => "Not sent · not supported",
                             _ => "Not sent",
@@ -795,6 +811,17 @@ mod tests {
         assert_eq!(says(come.clone()), s("Receiving", "Image · 1 B", "Receiving from phone…"));
         let here = Event { from_name: "Phone".into(), state: "received".into(), ..come };
         assert_eq!(says(here), s("Copied", "Image · 1 B", "From Phone"));
+    }
+
+    /// Not its text nor its size, and that it was not sent, on the part that shows.
+    #[test]
+    fn a_password_that_stays_says_so() {
+        for kind in ["text", "image"] {
+            let e = Event { reason: "sensitive".into(), preview: "••••".into(), size: 0, ..clip("out", kind, "local") };
+            assert_eq!(says(e), ("Not sent", "Password stays on this PC".into(), String::new()));
+        }
+        let e = Event { reason: "too-big".into(), size: 0, ..clip("in", "image", "refused") };
+        assert_eq!(says(e), ("Not received", String::new(), "Too big".into()));
     }
 
     #[test]

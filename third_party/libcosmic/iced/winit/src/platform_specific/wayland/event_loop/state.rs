@@ -1822,32 +1822,7 @@ impl SctkState {
                         })
                     {
                         let surface = self.lock_surfaces.remove(i);
-                        if let Some(blurred) = self.blur_surfaces.remove(&surface.id) {
-                            blurred.destroy();
-                        }
-                        _ = self.corner_radii.remove(&id);
-
-                        let (removed, remaining): (Vec<_>, Vec<_>) =  self
-                            .subsurfaces
-                            .drain(..)
-                            .partition(|s| {
-                                s.instance.parent == *surface.session_lock_surface.wl_surface()
-                            });
-
-                        self.subsurfaces = remaining;
-                        for s in removed
-                        {
-                            crate::subsurface_widget::remove_iced_subsurface(
-                                &s.instance.wl_surface,
-                            );
-                            send_event(&self.events_sender, &self.proxy,
-                                SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
-                            );
-                        }
-                        let surface_id = surface.session_lock_surface.wl_surface().id();
-                        if self.id_map.remove(&surface_id).is_some() {
-                            _ = self.destroyed.insert(surface_id);
-                        }
+                        self.forget_surface(id, surface.session_lock_surface.wl_surface());
 
                         send_event(&self.events_sender, &self.proxy, SctkEvent::SessionLockSurfaceDone { surface: surface.session_lock_surface.wl_surface().clone() });
                     }

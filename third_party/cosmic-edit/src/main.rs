@@ -74,6 +74,8 @@ mod tab;
 use self::text_box::text_box;
 mod text_box;
 
+mod write;
+
 static ICON_CACHE: OnceLock<Mutex<IconCache>> = OnceLock::new();
 static LINE_NUMBER_CACHE: OnceLock<Mutex<LineNumberCache>> = OnceLock::new();
 static SWASH_CACHE: OnceLock<Mutex<SwashCache>> = OnceLock::new();
@@ -702,7 +704,8 @@ impl App {
                 self.add_to_recents(&canonical);
 
                 let mut tab = EditorTab::new(&self.config);
-                tab.open(canonical);
+                // Logged; there is nothing in the window to say it.
+                let _ = tab.open(canonical);
                 Some(NewTab::Tab(tab))
             }
             None => Some(NewTab::Tab(EditorTab::new(&self.config))),
@@ -2201,7 +2204,7 @@ impl Application for App {
                 for entity in tab_reload {
                     match self.tab_model.data_mut::<Tab>(entity) {
                         Some(Tab::Editor(tab)) => {
-                            tab.reload();
+                            let _ = tab.reload();
                         }
                         _ => {
                             log::warn!("failed to find tab {:?} that needs reload", entity);
@@ -2597,7 +2600,7 @@ impl Application for App {
             }
             Message::RevertAllChanges => {
                 if let Some(Tab::Editor(tab)) = self.active_tab_mut() {
-                    tab.reload();
+                    let _ = tab.reload();
 
                     return self.update(Message::TabChanged(self.tab_model.active()));
                 }
@@ -2610,7 +2613,7 @@ impl Application for App {
                     match tab.path_opt.clone() {
                         Some(path) => {
                             title_opt = Some(tab.title());
-                            tab.save();
+                            let _ = tab.save();
                             if let Ok(canonical) = fs::canonicalize(&path) {
                                 self.add_to_recents(&canonical);
                             }
@@ -2631,7 +2634,7 @@ impl Application for App {
                     if let Some(Tab::Editor(tab)) = self.tab_model.data_mut::<Tab>(entity) {
                         match tab.path_opt.clone() {
                             Some(path) => {
-                                tab.save();
+                                let _ = tab.save();
                                 if let Ok(canonical) = fs::canonicalize(&path) {
                                     self.add_to_recents(&canonical);
                                 }
@@ -2682,7 +2685,7 @@ impl Application for App {
                             if let Some(Tab::Editor(tab)) = self.tab_model.data_mut::<Tab>(entity) {
                                 tab.path_opt = Some(paths.remove(0));
                                 title_opt = Some(tab.title());
-                                tab.save();
+                                let _ = tab.save();
                                 if let Some(path) = tab.path_opt.clone()
                                     && let Ok(canonical) = fs::canonicalize(&path)
                                 {

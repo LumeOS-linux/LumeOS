@@ -222,11 +222,11 @@ impl State {
 
         widget::mouse_area(
             widget::container(card)
-                // Under the open button, the first control after the lights.
-                .padding([lume_ui::framed::STRIP_H - 2.0, 0.0, 0.0, lume_ui::framed::START_X + 1.0])
+                // Under the open button.
+                .padding([lume_ui::framed::STRIP_H - 2.0, crate::chrome::OPEN_X, 0.0, 0.0])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .align_x(Alignment::Start),
+                .align_x(Alignment::End),
         )
         .on_press(crate::Message::Recent(Message::Close))
         .into()
@@ -275,7 +275,7 @@ fn record_blocking(path: &PathBuf) {
     }
 }
 
-fn load_entries() -> Vec<Entry> {
+pub fn load_entries() -> Vec<Entry> {
     if !shared_with_glib() {
         return Vec::new();
     }

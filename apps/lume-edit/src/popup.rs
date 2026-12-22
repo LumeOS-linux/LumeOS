@@ -88,7 +88,7 @@ impl Row {
 
 fn main_rows(app: &App) -> Vec<Row> {
     let item = |label, accel, message: Message| Row::Item { label, accel, on_press: Some(Message::FromMenu(Box::new(message))) };
-    let config = &app.config;
+    let (numbers, line) = app.shows();
     vec![
         Row::Zoom(app.zoom_percent()),
         Row::Sep,
@@ -96,9 +96,9 @@ fn main_rows(app: &App) -> Vec<Row> {
         item("Open…", "Ctrl+O", Message::OpenDialog),
         item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
         Row::Sep,
-        Row::Check { label: "Wrap Text", on: config.word_wrap, toggle: Toggle::WordWrap },
-        Row::Check { label: "Show Line Numbers", on: config.line_numbers, toggle: Toggle::LineNumbers },
-        Row::Check { label: "Highlight Current Line", on: config.highlight_current_line, toggle: Toggle::HighlightLine },
+        Row::Check { label: "Wrap Text", on: app.config.word_wrap, toggle: Toggle::WordWrap },
+        Row::Check { label: "Show Line Numbers", on: numbers, toggle: Toggle::LineNumbers },
+        Row::Check { label: "Highlight Current Line", on: line, toggle: Toggle::HighlightLine },
     ]
 }
 
@@ -223,7 +223,7 @@ impl App {
             // Under the ⋯ (the last control before the `⌄`), its right edge
             // where the menu drawn in the window has it.
             Kind::Main => {
-                let right = (self.window_width - lume_ui::framed::END_X - 1.0).max(card.width);
+                let right = (self.window_width - crate::chrome::MORE_X).max(card.width);
                 (Point::new(right, lume_ui::framed::STRIP_H - 2.0), Gravity::BottomLeft)
             }
             Kind::Context { .. } => (at, Gravity::BottomRight),

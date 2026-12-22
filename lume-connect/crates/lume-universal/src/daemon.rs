@@ -69,7 +69,7 @@ pub struct Options {
     /// Executables accepted as the compositor besides `lume-comp`
     /// (`LUME_UNIVERSAL_COMP_EXE`, `:`-separated; for test benches).
     pub comp_exes: Vec<PathBuf>,
-    /// The way without the cable. Without a pairing token there is none.
+    /// The way without the cable. Without a key of the pair there is none.
     pub net: net::Options,
 }
 
@@ -787,7 +787,9 @@ impl Daemon {
                         None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
                             ("idle", "not allowed in the app".to_string())
                         }
-                        None if via.is_empty() && peer.is_some() => ("idle", "not reachable".to_string()),
+                        None if via.is_empty() && peer.is_some() && self.opts.net.pair_key.is_some() => {
+                            ("idle", "not reachable".to_string())
+                        }
                         None if via.is_empty() => ("idle", "not on the cable".to_string()),
                         None => ("idle", "no link that crosses".to_string()),
                     }
@@ -1016,7 +1018,7 @@ impl Daemon {
     fn look_for_peers(&mut self) {
         self.ask_wait = ASK_PEERS;
         self.ask_left = ASK_TIMES;
-        self.ask_peers = (self.opts.net.token.is_some() && !self.nameless().is_empty()).then(Instant::now);
+        self.ask_peers = (self.opts.net.pair_key.is_some() && !self.nameless().is_empty()).then(Instant::now);
     }
 
     fn nameless(&self) -> Vec<String> {
@@ -2862,6 +2864,9 @@ mod tests {
     async fn the_way_follows_the_cable_and_the_sealed_channel_but_not_under_a_visit() {
         let (mut d, _path, mut rx) = unit_daemon("vias", PHONE);
         d.devices_changed(Vec::new()).await;
+        // No key shared with it: the cable is the only way there is.
+        assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not on the cable".into()));
+        d.opts.net.pair_key = Some("k".into());
         assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not reachable".into()));
         let mut phone = phone_up(&mut d, 1, Inject::None).await;
         assert_eq!(state_of(&mut d), ("idle".into(), "wifi".into(), "not allowed in the app".into()));
@@ -2963,7 +2968,7 @@ mod tests {
     async fn who_a_device_is_is_not_asked_forever() {
         let cfg = r#"{"devices":[{"serial":"RXCT","output":"DP-1","edge":"right"}]}"#;
         let (mut d, _path, _rx) = unit_daemon("asking", cfg);
-        d.opts.net.token = Some("t".into());
+        d.opts.net.pair_key = Some("k".into());
         d.look_for_peers();
         let mut n = 0;
         while d.ask_peers.is_some() {

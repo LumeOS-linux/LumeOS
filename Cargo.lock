@@ -1485,6 +1485,7 @@ dependencies = [
  "patch",
  "regex",
  "rust-embed",
+ "rustix 1.1.6",
  "serde",
  "syntect",
  "tokio",

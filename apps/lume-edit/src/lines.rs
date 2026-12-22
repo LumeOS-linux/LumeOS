@@ -29,12 +29,28 @@ fn lines_text(editor: &ViEditor<'static, 'static>, first: usize, last: usize) ->
     editor.with_buffer(|buffer| buffer.lines[first..=last].iter().map(|l| l.text().to_string()).collect())
 }
 
-/// Replaces lines `first..=last` (their text, not the newline after the
-/// last) with `lines`.
+/// The lines in one, each but the last with the ending that is now in its
+/// place.
+fn joined(editor: &ViEditor<'static, 'static>, first: usize, lines: &[String]) -> String {
+    editor.with_buffer(|buffer| {
+        let mut text = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            text.push_str(line);
+            if i + 1 < lines.len() {
+                text.push_str(buffer.lines[first + i].ending().as_str());
+            }
+        }
+        text
+    })
+}
+
+/// Replaces lines `first..=last` (their text, not the newlines) with `lines`,
+/// as many.
 fn replace_lines(editor: &mut ViEditor<'static, 'static>, first: usize, last: usize, lines: &[String]) {
     let end = Cursor::new(last, line_len(editor, last));
+    let text = joined(editor, first, lines);
     editor.delete_range(Cursor::new(first, 0), end);
-    editor.insert_at(Cursor::new(first, 0), &lines.join("\n"), None);
+    editor.insert_at(Cursor::new(first, 0), &text, None);
 }
 
 /// Selects lines `first..=last` with their newline: from the first one's
@@ -75,12 +91,13 @@ pub fn duplicate(tab: &EditorTab) -> bool {
     let mut editor = tab.editor.lock().unwrap();
     let (first, last) = span(&editor);
     let count = last - first + 1;
-    let text = lines_text(&editor, first, last).join("\n");
+    let text = joined(&editor, first, &lines_text(&editor, first, last));
     let cursor = editor.cursor();
     let selection = editor.selection();
     editor.start_change();
     let end = Cursor::new(last, line_len(&editor, last));
-    editor.insert_at(end, &format!("\n{text}"), None);
+    let text = format!("{}{text}", editor.new_line().as_str());
+    editor.insert_at(end, &text, None);
     let down = |c: Cursor| Cursor::new(c.line + count, c.index);
     editor.set_cursor(down(cursor));
     editor.set_selection(match selection {

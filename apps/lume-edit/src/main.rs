@@ -4,11 +4,13 @@
 //! The backend is the COSMIC Text Editor's, used as a library (fork
 //! third_party/cosmic-edit, branch lume-lib): the buffer and its editor
 //! (cosmic-text), syntax highlighting (syntect), load and save, the text box
-//! widget. Everything around it is ours, in the lume look: a header bar with
-//! the file's name and folder, tabs, an opaque text pane.
+//! widget. Everything around it is ours, after macOS Tahoe's TextEdit and
+//! Safari (chrome.rs, find.rs, view.rs): a unified toolbar, tabs in a
+//! capsule, a find bar that comes down over the text, a footer, all of them
+//! and the text one opaque surface.
 //!
 //! Defaults and keys follow the GNOME Text Editor it replaces: word wrap on,
-//! no line numbers, tabs 8 wide, the system monospace font; Ctrl+T new tab,
+//! line numbers in code and not in plain text, tabs 8 wide, the system monospace font; Ctrl+T new tab,
 //! Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab,
 //! Ctrl+Q quit, Ctrl+Tab / Ctrl+Shift+Tab and Alt+1…9 switch tabs,
 //! Ctrl+plus / Ctrl+minus / Ctrl+0 zoom; Ctrl+Shift+T reopens the last
@@ -21,6 +23,7 @@
 //!
 //!   lume-edit [FILE...]
 
+mod chrome;
 mod context;
 mod dbus;
 mod close;
@@ -32,26 +35,30 @@ mod recent;
 mod find;
 mod lines;
 mod session;
+mod sidebar;
 mod view;
 mod watch;
 
 use std::any::TypeId;
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::cosmic_config;
 use cosmic::iced::advanced::graphics::text::font_system;
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
-use cosmic::iced::{self, Alignment, Event, Length, Limits, Subscription, clipboard, event, window};
+use cosmic::iced::{self, Event, Length, Limits, Subscription, clipboard, event, window};
 use cosmic::widget;
 use cosmic::{Application, ApplicationExt, Element, action, executor};
+use cosmic_edit::tab::Save;
 use cosmic_edit::text_box::text_box;
+use cosmic_edit::write::{Refusal, refusal};
 use cosmic_edit::{AppTheme, Config};
 use cosmic_text::{Cursor, Edit, Selection};
 
-use crate::doc::Doc;
+use crate::doc::{Doc, Saving};
 
 /// Zoom steps, each one font_size_zoom_step (1 px) on the configured size.
 const ZOOM_MIN: i8 = -8;
@@ -101,13 +108,17 @@ fn system_monospace() -> Option<String> {
     (out.status.success() && !family.is_empty()).then(|| family.to_string())
 }
 
+/// The chip slides to the tab; the text changes at once, as in Safari.
+const TAB_SWITCH: lume_ui::tab_motion::Timing =
+    lume_ui::tab_motion::Timing { pill_ms: 160.0, name_ms: 160.0, content_ms: 0.0 };
+
 /// The COSMIC editor's config with the GNOME Text Editor's defaults.
 fn editor_config(dark: bool) -> Config {
     let mut config = Config::default();
     config.app_theme = if dark { AppTheme::Dark } else { AppTheme::Light };
     config.word_wrap = true;
-    config.line_numbers = false;
-    config.highlight_current_line = false;
+    config.syntax_theme_dark = "Lume Dark".into();
+    config.syntax_theme_light = "Lume Light".into();
     config.tab_width = 8;
     // "Monospace 11": 11 pt is 14.67 px.
     config.font_size = 15;
@@ -151,6 +162,8 @@ pub enum Message {
     AutoScroll(Option<f32>),
     Scroll(f32),
     Find(find::Message),
+    /// The toolbar's magnifier: the find bar, or away with it.
+    FindToggle,
     /// The text box's right-click menu opened or closed.
     ContextMenu(bool),
     /// Where the right button was pressed on the text (the right-click menu
@@ -168,6 +181,15 @@ pub enum Message {
     Quit,
     Close(close::Msg),
     Watch(watch::Msg),
+    /// The notice of the files that could not be read was read itself.
+    UnreadSeen,
+    /// And the one of a file that could not be saved.
+    UnsavedSeen,
+    /// The text of the tab of this id was written, or not.
+    Saved(String, Arc<Save>, doc::Written),
+    /// The copy a cut save left: shown in a tab of its own, or taken away.
+    OpenKept,
+    DiscardKept,
     Drag,
     /// The window's traffic lights (`lume_ui::lights`): the pointer over
     /// them, the window's focus, a light pressed.
@@ -189,12 +211,14 @@ pub enum Message {
     Nop,
     Dbus(dbus::Event),
     Recent(recent::Message),
+    Sidebar(sidebar::Message),
     Session(session::Msg),
 }
 
 pub struct App {
     core: Core,
     config: Config,
+    options: menu::Options,
     /// Where the menu's view options are kept.
     config_handler: Option<cosmic_config::Config>,
     menu: bool,
@@ -224,6 +248,17 @@ pub struct App {
     /// asked again when the window first takes focus.
     focus_pending: bool,
     recent: recent::State,
+    sidebar: sidebar::Sidebar,
+    /// The files last asked for that could not be read, and why, until OK is
+    /// pressed or others are asked for.
+    unread: Vec<(PathBuf, std::io::ErrorKind)>,
+    /// What could not be saved, until the notice of it is closed.
+    unsaved: Option<(PathBuf, Arc<std::io::Error>)>,
+    /// The app goes once what is being saved is.
+    leaving: bool,
+    /// Something is on its way, as of the last message: the frame that shows
+    /// it where it stops is asked for by the one before.
+    moving: bool,
     /// The auto-scroll speed and a counter that restarts its timer.
     auto_scroll: Option<(f32, u32)>,
     find: find::Find,
@@ -249,15 +284,30 @@ impl App {
         doc
     }
 
+    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
+        self.open_paths(vec![path])
+    }
+
+    /// Those that cannot be read open no tab: a notice over the text says so.
+    fn open_paths(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        self.unread.clear();
+        Task::batch(paths.into_iter().map(|path| self.open_one(path)).collect::<Vec<_>>())
+    }
+
     /// Opens `path` in a tab: the one that has it already, else the current
     /// tab if it is untitled and untouched, else a new tab.
-    fn open_path(&mut self, path: PathBuf) -> Task<Message> {
+    fn open_one(&mut self, path: PathBuf) -> Task<Message> {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let record = recent::record(canonical.clone());
         if let Some(i) = self.docs.iter().position(|d| d.path() == Some(canonical.as_path())) {
-            return Task::batch([self.activate(i), record]);
+            return Task::batch([self.activate(i), recent::record(canonical)]);
         }
-        let mut doc = Doc::open(&self.config, path);
+        let mut doc = match Doc::open(&self.config, path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                self.unread.push((canonical, e.kind()));
+                return Task::none();
+            }
+        };
         doc.tab.set_zoom_adj(self.zoom);
         if self.docs.get(self.active).is_some_and(Doc::pristine) {
             self.docs[self.active] = doc;
@@ -266,7 +316,7 @@ impl App {
             self.active = self.docs.len() - 1;
         }
         self.watcher.sync(&self.docs);
-        Task::batch([self.after_switch(), record, self.save_session()])
+        Task::batch([self.after_switch(), recent::record(canonical), self.save_session()])
     }
 
     fn save_session(&mut self) -> Task<Message> {
@@ -284,12 +334,19 @@ impl App {
     }
 
     /// After the current tab changed: redraw it, retitle, give it the keyboard.
+    fn note_motion(&mut self) {
+        let now = Instant::now();
+        self.moving = self.tab_motion.running(now) || self.find.moving(now) || self.sidebar.moving(now);
+    }
+
     fn after_switch(&mut self) -> Task<Message> {
         self.context_open = false;
         self.recent.close();
         self.doc().tab.editor.lock().unwrap().set_redraw(true);
         self.find.on_buffer_changed(&self.docs[self.active].tab, &self.config);
-        Task::batch([self.update_title(), widget::text_input::focus(self.text_box_id.clone())])
+        let path = self.doc().path().map(PathBuf::from);
+        let sidebar = self.sidebar.follow(path.as_deref());
+        Task::batch([self.update_title(), sidebar, widget::text_input::focus(self.text_box_id.clone())])
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -332,6 +389,10 @@ impl App {
     }
 
     fn close_tab(&mut self, index: usize) -> Task<Message> {
+        if let Some(saving) = self.docs.get_mut(index).and_then(|doc| doc.saving.as_mut()) {
+            saving.close = true;
+            return Task::none();
+        }
         if self.close.request_tab(&self.docs, index) {
             return self.activate(index);
         }
@@ -363,14 +424,92 @@ impl App {
     }
 
     fn save(&mut self) -> Task<Message> {
-        let Some(path) = self.doc().path().map(PathBuf::from) else {
+        if self.doc().path().is_none() {
             return self.update(Message::SaveAsDialog);
+        }
+        if self.doc().saving.is_none() && self.doc_mut().asks_to_save() {
+            return Task::none();
+        }
+        self.start_save(self.active, None, false)
+    }
+
+    /// Writes the text of tab `index` on a thread, to `to` or to its file:
+    /// the window goes on meanwhile. `close` closes the tab once it is saved.
+    fn start_save(&mut self, index: usize, to: Option<PathBuf>, close: bool) -> Task<Message> {
+        let Some(doc) = self.docs.get_mut(index) else {
+            return Task::none();
         };
-        let was = self.doc().dirty;
-        let ok = self.doc_mut().save();
-        let mut tasks = vec![self.changed(), recent::record(path)];
-        if ok && !was {
-            tasks.push(self.save_session());
+        let save = doc.begin_save(to);
+        if let Some(saving) = &mut doc.saving {
+            saving.close |= close;
+        }
+        save.map_or_else(Task::none, |save| self.write(index, save))
+    }
+
+    fn write(&self, index: usize, save: Save) -> Task<Message> {
+        let (doc, save) = (&self.docs[index], Arc::new(save));
+        let id = doc.draft_id.clone();
+        cosmic::task::future(async move {
+            let writing = save.clone();
+            let done = tokio::task::spawn_blocking(move || doc::write(&writing)).await;
+            let done = done.unwrap_or_else(|e| Err(Arc::new(std::io::Error::other(e))));
+            Message::Saved(id, save, done)
+        })
+    }
+
+    fn saved(&mut self, id: &str, save: &Save, done: doc::Written) -> Task<Message> {
+        // The tab may have moved, or be gone.
+        let Some(index) = self.docs.iter().position(|doc| doc.draft_id == id) else {
+            self.unsaved = done.err().map(|e| (save.path.clone(), e));
+            return Task::none();
+        };
+        let doc = &mut self.docs[index];
+        let saving = doc.saving.take().unwrap_or_default();
+        let before = doc.path().map(Path::to_path_buf);
+        let done = doc.end_save(save, done);
+        doc.refresh();
+        let (path, dirty) = (doc.path().map(Path::to_path_buf), doc.dirty);
+        // What another program did to it meanwhile was not looked at.
+        let waits = watch::handle_changed(std::slice::from_mut(doc), path.as_slice(), Instant::now());
+        let mut tasks: Vec<_> = waits.into_iter().map(settle_later).collect();
+        if path != before {
+            self.watcher.sync(&self.docs);
+        }
+        let ok = done.is_ok();
+        self.unsaved = None;
+        match done {
+            Ok(()) => {
+                tasks.extend(path.clone().map(recent::record));
+                tasks.push(self.save_session());
+            }
+            // The tab asks what to do.
+            Err(e) if matches!(refusal(&e), Some(Refusal::Changed)) => tasks.push(self.activate(index)),
+            Err(e) => {
+                self.unsaved = Some((save.path.clone(), e));
+                if dirty {
+                    tasks.push(self.session.schedule_draft());
+                }
+            }
+        }
+        if index == self.active {
+            tasks.push(self.update_title());
+            tasks.push(self.sidebar.follow(path.as_deref()));
+        }
+        match saving.next {
+            // Another file, or the text as it was later.
+            Some(next) if next.path != save.path || ok && !next.is(save) => {
+                let doc = &mut self.docs[index];
+                if doc.path() != Some(next.path.as_path()) || !doc.asks_to_save() {
+                    doc.saving = Some(Saving { path: next.path.clone(), next: None, close: saving.close });
+                    tasks.push(self.write(index, next));
+                }
+            }
+            // Typed in since: that is asked about.
+            _ if ok && saving.close && !self.leaving => tasks.push(self.close_tab(index)),
+            _ => {}
+        }
+        if self.leaving && !self.docs.iter().any(|doc| doc.saving.is_some()) {
+            tasks.push(self.finish_close(close::Outcome::Exit));
         }
         Task::batch(tasks)
     }
@@ -402,6 +541,13 @@ impl App {
                 }
             }
             close::Outcome::UpdateTitle => self.update_title(),
+            close::Outcome::Save(index) => self.start_save(index, None, true),
+            // What is being saved is, first; asked twice, not even that.
+            close::Outcome::Exit if !self.leaving && self.docs.iter().any(|doc| doc.saving.is_some()) => {
+                self.leaving = true;
+                self.session.save_now(&self.docs, self.active, self.zoom);
+                Task::none()
+            }
             close::Outcome::Exit => {
                 self.session.save_sync(&self.docs, self.active, self.zoom);
                 iced::exit()
@@ -501,54 +647,57 @@ impl App {
             _ => Task::none(),
         }
     }
+}
 
-    fn header(&self) -> Element<'_, Message> {
-        let doc = self.doc();
-        let start = widget::row::with_capacity(2)
-            .push(lume_ui::header_button(
-                widget::icon::from_name("document-open-symbolic").handle(),
-                self.recent.is_open(),
-                Message::Recent(recent::Message::Toggle),
-            ))
-            .push(lume_ui::header_button(widget::icon::from_name("tab-new-symbolic").handle(), false, Message::NewTab))
-            .spacing(2)
-            .align_y(Alignment::Center);
-        let mut title = widget::column::with_capacity(2)
-            .push(widget::text::heading(doc.label.as_str()).wrapping(iced::widget::text::Wrapping::None))
-            .align_x(Alignment::Center);
-        if !doc.folder.is_empty() {
-            title = title.push(
-                widget::text::caption(doc.folder.as_str())
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
-            );
+/// One timer, only for a file that has just changed.
+fn settle_later(wait: watch::Wait) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(wait.delay()).await;
+        Message::Watch(watch::Msg::Settle(wait))
+    })
+}
+
+fn quoted(path: &Path) -> String {
+    let name = path.file_name().map_or(path.to_string_lossy(), |n| n.to_string_lossy());
+    format!("“{name}”")
+}
+
+/// What to say of a file that could not be saved.
+fn unsaved_notice(path: &Path, e: &std::io::Error) -> String {
+    use std::io::ErrorKind;
+    let why = match e.kind() {
+        ErrorKind::PermissionDenied => "you don’t have permission to write it".to_string(),
+        ErrorKind::ReadOnlyFilesystem => "the disk is read-only".to_string(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
+        ErrorKind::NotFound => "its folder isn’t there".to_string(),
+        ErrorKind::IsADirectory => "a folder has that name".to_string(),
+        // Those of our own, and of who wrote it as root, say it themselves.
+        ErrorKind::Other => e.to_string().trim_end_matches('.').to_string(),
+        kind => kind.to_string(),
+    };
+    format!("{} wasn’t saved: {why}.", quoted(path))
+}
+
+/// What to say of files that could not be read.
+fn unread_notice(files: &[(PathBuf, std::io::ErrorKind)]) -> String {
+    use std::io::ErrorKind;
+    let name = |path: &PathBuf| quoted(path);
+    match files {
+        [(path, kind)] => {
+            let name = name(path);
+            match kind {
+                ErrorKind::InvalidData => format!("{name} can’t be opened: it isn’t UTF-8 text."),
+                ErrorKind::PermissionDenied => format!("{name} can’t be opened: you don’t have permission to read it."),
+                ErrorKind::IsADirectory => format!("{name} can’t be opened: it’s a folder."),
+                kind => format!("{name} can’t be opened: {kind}."),
+            }
         }
-        let center = widget::container(title).center(Length::Fill).clip(true).into();
-        let end = widget::row::with_capacity(2)
-            .push(lume_ui::header_button(
-                widget::icon::from_name("document-save-symbolic").handle(),
-                false,
-                Message::Save,
-            ))
-            .push(lume_ui::header_button(
-                lume_ui::icons::more(),
-                self.menu || self.popup_is(|k| *k == popup::Kind::Main),
-                Message::MenuToggle,
-            ))
-            .spacing(2)
-            .align_y(Alignment::Center);
-        // The window's frame (the compositor leaves `org.lumeos.*` windows to
-        // the app): the lights at the left end, the window menu's `⌄` at the right.
-        let dark = cosmic::theme::active().cosmic().is_dark;
-        lume_ui::header_bar_framed(
-            lume_ui::lights::view(self.lights, dark, Message::Lights),
-            start.into(),
-            center,
-            end.into(),
-            lume_ui::lights::window_menu_button(dark, Message::WindowMenu),
-            Message::Drag,
-            Message::ToggleMaximize,
-        )
+        _ => {
+            let names: Vec<_> = files.iter().take(3).map(|(path, _)| name(path)).collect();
+            let more = files.len() - names.len();
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            format!("{} files can’t be opened: {}{more}.", files.len(), names.join(", "))
+        }
     }
 }
 
@@ -572,17 +721,19 @@ impl Application for App {
         core.window.show_headerbar = false;
         let mut config = editor_config(core.system_is_dark());
         let config_handler = menu::config_handler();
-        menu::load(config_handler.as_ref(), &mut config);
+        let options = menu::load(config_handler.as_ref(), &mut config);
+        let sidebar = sidebar::Sidebar::new(config_handler.as_ref());
         let mut app = App {
             core,
             config,
+            options,
             config_handler,
             menu: false,
             popup: None,
             material: None,
             context_at: None,
             window_width: 0.0,
-            tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
+            tab_motion: lume_ui::TabMotion::with_timing(0, 1, lume_ui::anim::shell_animations(), TAB_SWITCH),
             menu_anim: None,
             docs: Vec::new(),
             active: 0,
@@ -594,6 +745,11 @@ impl Application for App {
             closed: Vec::new(),
             focus_pending: true,
             recent: recent::State::default(),
+            sidebar,
+            unread: Vec::new(),
+            unsaved: None,
+            leaving: false,
+            moving: false,
             auto_scroll: None,
             find: find::Find::new(),
             close: close::State::default(),
@@ -610,10 +766,9 @@ impl Application for App {
             app.docs.push(app.new_doc());
         }
         let mut tasks = Vec::new();
-        for path in flags.paths {
-            tasks.push(app.open_path(path));
-        }
+        tasks.push(app.open_paths(flags.paths));
         tasks.push(app.after_switch());
+        app.tab_motion.snap(app.active, app.docs.len(), Instant::now());
         (app, Task::batch(tasks))
     }
 
@@ -651,6 +806,7 @@ impl Application for App {
             return widget::text_input::focus(self.text_box_id.clone());
         }
         if self.recent.close() || self.find.close() {
+            self.note_motion();
             return widget::text_input::focus(self.text_box_id.clone());
         }
         Task::none()
@@ -659,64 +815,68 @@ impl Application for App {
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.tab_motion.sync(self.active, self.docs.len(), Instant::now());
+        self.note_motion();
         task
     }
 
     fn view(&self) -> Element<'_, Message> {
         let doc = self.doc();
+        let look = view::Look::current();
         let now = Instant::now();
-        let mut column = widget::column::with_capacity(4).push(self.header());
-        if self.docs.len() > 1 {
-            let tabs = self
-                .docs
-                .iter()
-                .enumerate()
-                .map(|(i, d)| lume_ui::HeaderTab {
-                    label: d.label.as_str(),
-                    active: i == self.active,
-                    glow: self.tab_motion.name(i, now),
-                    on_select: Message::TabActivate(i),
-                    on_close: Message::TabClose(i),
-                })
-                .collect();
-            column = column.push(
-                widget::container(lume_ui::header_tabs(tabs, self.tab_motion.edges(now)))
-                    .padding([0, 6, 4, 6])
-                    .height(lume_ui::tokens::TAB_H + 4.0),
-            );
-        }
+        let tabs: Element<'_, Message> =
+            if self.docs.len() > 1 { self.tabs(&look, now) } else { widget::Space::new().into() };
+        let (numbers, line) = self.shows();
+        // Prose has the wider margins of a page; code starts at the numbers.
+        let (left, right) = match (doc.is_text(), numbers) {
+            (true, false) => (36.0, 28.0),
+            (false, false) => (18.0, 4.0),
+            (_, true) => (0.0, 4.0),
+        };
         let mut text = text_box(&doc.tab.editor, self.config.metrics(doc.tab.zoom_adj()))
             .id(self.text_box_id.clone())
-            .padding([8, 12])
+            .padding(iced::Padding { top: 6.0, right: 0.0, bottom: 0.0, left })
+            .look(look.text_box(right))
             .on_changed(Message::Changed)
             .on_auto_scroll(Message::AutoScroll)
             .has_context_menu(self.context_open)
             .on_context_menu(Message::ContextMenu)
             .hard_tabs();
         if let Some((matches, current)) = self.find.painted() {
-            let (others, now) = find::match_colors(cosmic::theme::active().cosmic().is_dark);
+            let (others, now) = find::match_colors(look.dark);
             text = text.find_matches(matches, current, others, now);
         }
-        if self.config.highlight_current_line {
+        if line {
             text = text.highlight_current_line();
         }
-        if self.config.line_numbers {
+        if numbers {
             text = text.line_numbers();
         }
-        // The text pane paints its own opaque fill, as the root does under
-        // everything: the syntax themes leave the background to the app.
-        // The disk banner (or an empty slot) always comes first, so the text
-        // box stays the column's second child and keeps its state; the find
-        // capsule floats over the text in a layer of its own (or an empty
-        // one), never pushing it down.
-        let bar: Element<'_, Message> = if doc.disk_changed {
-            watch::banner(Message::Watch(watch::Msg::Reload), Message::Watch(watch::Msg::Ignore))
+        let banner: Element<'_, Message> = if doc.save_over {
+            let buttons = vec![
+                ("Cancel", Message::Watch(watch::Msg::Later)),
+                ("Reload", Message::Watch(watch::Msg::Reload)),
+                ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
+            ];
+            chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
+        } else if let Some((path, e)) = &self.unsaved {
+            let mut buttons = vec![("OK", Message::UnsavedSeen)];
+            if doc.path().is_none_or(|own| own == path) {
+                buttons.insert(0, ("Save As…", Message::SaveAsDialog));
+            }
+            chrome::notice(unsaved_notice(path, e), buttons, &look)
+        } else if !self.unread.is_empty() {
+            chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
+        } else if doc.kept.is_some() {
+            let buttons = vec![("Discard Copy", Message::DiscardKept), ("Open Copy", Message::OpenKept)];
+            chrome::notice("Saving this file was cut short once. A copy of what it had was kept.", buttons, &look)
+        } else if doc.disk_changed {
+            let buttons = vec![
+                ("Reload", Message::Watch(watch::Msg::Reload)),
+                ("Ignore", Message::Watch(watch::Msg::Ignore)),
+            ];
+            chrome::notice("The file has changed on disk.", buttons, &look)
         } else {
             widget::Space::new().into()
-        };
-        let find: Element<'_, Message> = match self.find.view(&self.config) {
-            Some(bar) => bar.map(Message::Find),
-            None => widget::Space::new().into(),
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
         // On the popups' material the right-click menu is the app's own
@@ -729,18 +889,21 @@ impl Application for App {
         if let Some(id) = self.core.main_window_id() {
             text = text.window_id(id);
         }
-        // A tab switch brings the new text in from the side it was reached
-        // by (only the drawing moves; the text box keeps its state).
-        let text = lume_ui::tab_entrance(text, self.tab_motion.content(now), view::content_bg);
-        let pane_column = widget::column::with_capacity(2).push(bar).push(text).width(Length::Fill).height(Length::Fill);
-        let content = iced::widget::Stack::with_children(vec![pane_column.into(), find])
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let pane = widget::container(content).width(Length::Fill).height(Length::Fill).class(view::fill(view::content_bg));
-        let window = widget::container(column.push(pane))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .class(view::fill(view::window_bg));
+        // Each part always has its place in the column, empty or not, so the
+        // text box keeps its own, and its state with it.
+        let beside = self.sidebar.width(now);
+        let column = widget::column::with_children(vec![
+            self.toolbar(&look, beside),
+            tabs,
+            self.find.view(&self.config, &look).map(Message::Find),
+            banner,
+            widget::container(text).width(Length::Fill).height(Length::Fill).into(),
+            self.footer(&look),
+        ]);
+        let column = widget::container(column).width(Length::Fill).height(Length::Fill);
+        let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
+        let window =
+            widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
         // Always a stack, a popover on top when open: the root never changes
         // kind, so the text box keeps its state (focus) when a popover goes.
         let overlay = if self.menu {
@@ -750,7 +913,7 @@ impl Application for App {
         } else {
             widget::Space::new().into()
         };
-        iced::widget::Stack::with_children(vec![window.into(), overlay])
+        iced::widget::Stack::with_children(vec![window.into(), self.lights(&look), overlay])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -805,7 +968,7 @@ impl Application for App {
             );
         }
         // Frames only while something animates.
-        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) {
+        if self.menu_anim.is_some() || self.moving {
             subscriptions.push(iced::window::frames().map(|_| Message::Frame));
         }
         // One frame, only while the current tab waits for its restored cursor.
@@ -881,40 +1044,43 @@ impl App {
             Message::OpenResult(paths) => {
                 self.dialog_open = false;
                 if !paths.is_empty() {
-                    let tasks: Vec<_> = paths.into_iter().map(|p| self.open_path(p)).collect();
-                    return Task::batch(tasks);
+                    return self.open_paths(paths);
                 }
             }
             Message::Save => return self.save(),
             Message::SaveAsDialog => return self.open_save_as(self.active).unwrap_or_else(Task::none),
             Message::SaveAsResult(index, path) => {
                 self.dialog_open = false;
-                let mut recorded = None;
-                let saved = if let Some(path) = path
-                    && let Some(doc) = self.docs.get_mut(index)
-                {
-                    let prev = doc.tab.path_opt.replace(path.clone());
-                    let ok = doc.save();
-                    if ok {
-                        recorded = Some(path);
-                    } else {
-                        doc.tab.path_opt = prev;
-                    }
-                    doc.refresh();
-                    self.watcher.sync(&self.docs);
-                    ok
-                } else {
-                    false
+                let close = self.close.take_pending();
+                return match path {
+                    Some(path) => self.start_save(index, Some(path), close),
+                    None => widget::text_input::focus(self.text_box_id.clone()),
                 };
-                let record = recorded.map(recent::record).unwrap_or_else(Task::none);
-                if self.close.has_pending() {
-                    let outcome = self.close.after_save_as(saved);
-                    return Task::batch([record, self.finish_close(outcome)]);
+            }
+            Message::Saved(id, save, done) => return self.saved(&id, &save, done),
+            Message::OpenKept => {
+                let Some(copy) = self.doc().kept.clone() else { return Task::none() };
+                return match std::fs::read_to_string(&copy) {
+                    Ok(text) => {
+                        let mut doc = self.new_doc();
+                        doc.tab.show(&text);
+                        doc.tab.editor.lock().unwrap().set_changed(true);
+                        doc.refresh();
+                        self.docs.push(doc);
+                        self.active = self.docs.len() - 1;
+                        Task::batch([self.after_switch(), self.save_session()])
+                    }
+                    Err(e) => {
+                        self.unread = vec![(copy, e.kind())];
+                        Task::none()
+                    }
+                };
+            }
+            Message::DiscardKept => {
+                if let Some(copy) = self.doc_mut().kept.take() {
+                    cosmic_edit::write::discard(&copy);
                 }
-                if saved {
-                    let title = if index == self.active { self.update_title() } else { Task::none() };
-                    return Task::batch([record, title, self.save_session()]);
-                }
+                return widget::text_input::focus(self.text_box_id.clone());
             }
             Message::Copy => {
                 if let Some(text) = self.doc().tab.editor.lock().unwrap().copy_selection() {
@@ -984,6 +1150,10 @@ impl App {
                     self.find.update(msg, &self.docs[self.active].tab, &mut self.config, &self.text_box_id);
                 return if edited { Task::batch([task, self.changed()]) } else { task };
             }
+            Message::FindToggle => {
+                let message = if self.find.is_open() { find::Message::Close } else { find::Message::OpenFind };
+                return self.update(Message::Find(message));
+            }
             Message::Quit => {
                 let outcome = self.close.request_quit();
                 return self.finish_close(outcome);
@@ -998,30 +1168,41 @@ impl App {
                     self.watcher.sync(&self.docs);
                 }
                 watch::Msg::Changed(paths) => {
+                    let waits = watch::handle_changed(&mut self.docs, &paths, Instant::now());
+                    return Task::batch(waits.into_iter().map(settle_later));
+                }
+                watch::Msg::Settle(wait) => {
                     let before: Vec<_> = self.docs.iter().map(|d| (d.dirty, d.disk_stamp)).collect();
-                    let title = watch::handle_changed(&mut self.docs, self.active, &paths);
+                    if let Some(again) = watch::settle(&mut self.docs, &wait, Instant::now()) {
+                        return settle_later(again);
+                    }
                     let reloaded = self
                         .docs
                         .iter()
                         .zip(before)
                         .any(|(d, (was_dirty, stamp))| d.dirty != was_dirty || (!d.dirty && d.disk_stamp != stamp));
-                    let mut tasks = Vec::new();
-                    if title {
-                        tasks.push(self.update_title());
-                    }
                     if reloaded {
-                        tasks.push(self.save_session());
-                    }
-                    if !tasks.is_empty() {
-                        return Task::batch(tasks);
+                        return Task::batch([self.update_title(), self.save_session()]);
                     }
                 }
+                watch::Msg::Reload if self.doc().saving.is_some() => {}
                 watch::Msg::Reload => {
-                    self.doc_mut().reload();
+                    if let Err(e) = self.doc_mut().reload() {
+                        self.unread = self.doc().path().map(|path| (path.to_path_buf(), e.kind())).into_iter().collect();
+                        return Task::none();
+                    }
                     return Task::batch([self.changed(), widget::text_input::focus(self.text_box_id.clone())]);
                 }
+                watch::Msg::Later => {
+                    self.doc_mut().save_over = false;
+                    return widget::text_input::focus(self.text_box_id.clone());
+                }
+                watch::Msg::SaveOver => {
+                    self.doc_mut().ignore_disk();
+                    return Task::batch([self.save(), widget::text_input::focus(self.text_box_id.clone())]);
+                }
                 watch::Msg::Ignore => {
-                    self.doc_mut().disk_changed = false;
+                    self.doc_mut().ignore_disk();
                     return widget::text_input::focus(self.text_box_id.clone());
                 }
             },
@@ -1115,14 +1296,20 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::UnsavedSeen => {
+                self.unsaved = None;
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
+            Message::UnreadSeen => {
+                self.unread.clear();
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
             Message::Dbus(dbus::Event::Open(paths)) => {
                 let mut tasks = Vec::new();
                 if paths.is_empty() {
                     tasks.push(self.update(Message::NewTab));
                 } else {
-                    for path in paths {
-                        tasks.push(self.open_path(path));
-                    }
+                    tasks.push(self.open_paths(paths));
                 }
                 if let Some(id) = self.core.main_window_id() {
                     tasks.push(window::minimize(id, false).chain(window::gain_focus(id)));
@@ -1141,8 +1328,34 @@ impl App {
                 recent::Action::Open(path) => return self.open_path(path),
                 recent::Action::Browse => return self.update(Message::OpenDialog),
             },
+            Message::Sidebar(sidebar::Message::Toggle) => {
+                self.sidebar.toggle(self.config_handler.as_ref());
+                self.sidebar.again();
+                let path = self.doc().path().map(PathBuf::from);
+                return self.sidebar.follow(path.as_deref());
+            }
+            Message::Sidebar(sidebar::Message::Open(path)) => return self.open_path(path),
+            Message::Sidebar(msg) => return self.sidebar.update(msg),
             Message::Session(msg) => return self.session.update(msg, &self.docs, self.active, self.zoom),
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    #[test]
+    fn the_notice_names_the_files_and_says_why() {
+        let file = |name: &str, kind| (PathBuf::from("/tmp").join(name), kind);
+        let one = [file("a.png", ErrorKind::InvalidData)];
+        assert_eq!(unread_notice(&one), "“a.png” can’t be opened: it isn’t UTF-8 text.");
+        let five: Vec<_> = ["a", "b", "c", "d", "e"].map(|n| file(n, ErrorKind::InvalidData)).into();
+        assert_eq!(unread_notice(&five), "5 files can’t be opened: “a”, “b”, “c” and 2 more.");
+        let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from(kind));
+        assert_eq!(unsaved(ErrorKind::PermissionDenied), "“hosts” wasn’t saved: you don’t have permission to write it.");
+        assert_eq!(unsaved(ErrorKind::StorageFull), "“hosts” wasn’t saved: there’s no space left on the disk.");
     }
 }

@@ -2824,9 +2824,10 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> (&'static str, Task<Message>, bool) {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 match msg {
                     $(OverlayMsg::$name(m) => {
+                        cx.windows = self.$name.windows.iter().map(|w| w.id).collect();
                         let task = overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name);
                         let absorbed = self.$name.overlay.take_absorbed();
                         (stringify!($name), task, absorbed)
@@ -2838,7 +2839,7 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn services(&mut self, changed: &'static str, shared: &Shared, open: Vec<&'static str>) -> Task<Message> {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 Task::batch([
                     $(overlay::lift(self.$name.overlay.on_services(changed, &mut cx), OverlayMsg::$name),)*
                 ])
@@ -2860,7 +2861,7 @@ macro_rules! overlays {
                 open: Vec<&'static str>,
             ) -> (Task<Message>, Vec<&'static str>) {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 let mut affected = Vec::new();
                 let tasks = [$( {
                     let before = self.$name.overlay.view_affected_by(changed);

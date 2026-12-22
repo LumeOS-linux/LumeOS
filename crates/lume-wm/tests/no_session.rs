@@ -31,6 +31,7 @@ fn a_test_does_not_get_the_session() {
 }
 
 /// A test that Ctrl+C or a time limit ends leaves no folder behind, and the runner says it was ended.
+/// It does not wait for one that heeds no signal.
 #[test]
 fn an_ended_test_leaves_no_folder() {
     use std::os::unix::process::CommandExt;
@@ -42,7 +43,7 @@ fn an_ended_test_leaves_no_folder() {
         let count = || std::fs::read_dir(&tmp).unwrap().count();
         // What starts the tests may have them ignore SIGINT, as a shell does with what it leaves behind.
         let mut run = Command::new("env")
-            .args(["--default-signal=INT,TERM", runner, "sh", "-c", ": > \"$TMPDIR/started\"; exec sleep 20"])
+            .args(["--default-signal=INT,TERM", runner, "sh", "-c", "trap '' TERM INT; : > \"$TMPDIR/started\"; exec sleep 20"])
             .env("TMPDIR", &tmp)
             .env_remove("LUME_TEST_SESSION")
             .process_group(0)
@@ -58,7 +59,9 @@ fn an_ended_test_leaves_no_folder() {
         let started = count();
         let group = format!("-{}", run.id());
         assert!(Command::new("kill").args(["-s", signal, "--", &group]).status().unwrap().success());
+        let asked = std::time::Instant::now();
         let ended = run.wait().unwrap();
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5), "{signal}: {:?}", asked.elapsed());
         let left = count();
         std::fs::remove_dir_all(&tmp).unwrap();
         assert_eq!((started, left, ended.code()), (2, 1, Some(code)), "{signal}");

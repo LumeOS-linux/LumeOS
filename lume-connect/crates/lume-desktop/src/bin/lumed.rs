@@ -88,8 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // signal: no adb server is started behind the user's back, and the signal
     // never kills lumed.
     let mut universal = lume_universal::Options::default();
-    // The same pairing opens its sealed channel (devices without the cable).
-    universal.net.token = Some(cfg.token.clone());
+    // Without the cable it needs a key the relay does not have (`net.pair_key`). The pairing
+    // token is not one: the relay checks it, and could be this desktop to the phone.
     universal.net.lumed = cfg.socket_path.clone();
     universal.net.online = cfg.came_online.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {
