@@ -156,9 +156,6 @@ pub(crate) struct SharedState {
     pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
-    /// When and where the mouse was pressed last.
-    /// The window where the last press may have opened a menu that nobody describes.
-    pub(crate) blind_menu: Option<String>,
     pub(crate) last_press: Option<(Instant, Option<(f64, f64)>)>,
     pub(crate) aimer: VisionAimer,
     /// Answers the voice model about the picture of the window (`dive_look`).
@@ -279,7 +276,6 @@ impl SharedState {
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
-            blind_menu: None,
             last_press: None,
             aimer: VisionAimer::new(switch.clone()),
             eyes: VisionAimer::with(look::INSTRUCTIONS, switch.clone()),
@@ -2706,8 +2702,9 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: outside a text field this key erases what is selected", "fora de um campo de texto, essa tecla apaga o que está selecionado"),
     ("refused: the Dive does not press this shortcut", "o Dive não usa esse atalho de teclado"),
     ("no key is called '", "essa tecla não existe"),
-    ("refused: a menu is open there and nobody can see", "há um menu aberto, e não dá para ver o que está marcado nele"),
-    ("refused: this browser does not say where its buttons are", "este navegador não mostra os botões ao Dive"),
+    (crate::actions::NO_PAGE, NOT_SEEN),
+    (crate::actions::MAY_RUN, "ali pode ser um terminal dentro da página, e essa tecla poderia executar ou parar alguma coisa"),
+    (crate::actions::NOT_ASKED_FOR, "não vejo os campos dessa janela, e só escrevo ali o que você pedir para escrever nela"),
     ("this app does not say what has the keyboard", "esse app não diz qual campo está em uso, então o Dive não digita nele"),
     ("refused: this needs the user's click on the HUD", "isso precisa do seu clique, e o Lume Dive não está na tela. Abra o Lume Dive e peça de novo"),
     ("refused: the user did not allow it on the HUD", "você não autorizou"),
@@ -2768,7 +2765,7 @@ const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
 
 /// What is the user's to press, by the words the refusal has between brackets.
 const ONLY_THE_USER: &str = "refused: this is for the user to press (";
-const LEFT_TO_THE_USER: [(&str, &str); 14] = [
+const LEFT_TO_THE_USER: [(&str, &str); 12] = [
     ("erases something)", "isso apaga alguma coisa"),
     ("sends something)", "isso envia alguma coisa"),
     ("buys something)", "isso faz uma compra"),
@@ -2777,9 +2774,7 @@ const LEFT_TO_THE_USER: [(&str, &str); 14] = [
     ("does something the Dive cannot tell)", "o Dive não sabe ao certo o que isso faz"),
     ("takes the money now)", "isso cobra na hora"),
     ("gives another program access to an account)", "isso dá a outro programa acesso a uma conta"),
-    ("clicks and keys in a page whose buttons the Dive cannot see)", NOT_SEEN),
-    ("a key that presses what is marked, and nobody can see where it lands)", "não dá para ver onde essa tecla vai cair"),
-    ("nobody can say what is there)", "não dá para saber o que esse clique aperta"),
+    ("a click where the window does not say what is there)", NO_NAME),
     ("paying and moving money)", "pagar e transferir dinheiro fica só com você"),
     ("changing a password)", "trocar senha fica só com você"),
     ("proving who the user is)", "provar quem você é fica só com você"),
@@ -2836,8 +2831,10 @@ fn in_plain_words(error: &str) -> &'static str {
 /// Whether the Dive keeps out of this by rule, while the user is free to do it: the answer says so.
 /// Not for what the user decided or can change, such as a no on the HUD or a Dive that is off.
 fn is_for_the_user(error: &str) -> bool {
-    const BY_RULE: [&str; 6] = [
+    const BY_RULE: [&str; 8] = [
         ONLY_THE_USER,
+        crate::actions::NO_PAGE,
+        crate::actions::MAY_RUN,
         "refused: outside a text field this key erases what is selected",
         "refused: the Dive does not press this shortcut",
         "keyboard shortcuts are off ",
@@ -2864,10 +2861,13 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if error.starts_with(crate::actions::WRITTEN_UNSEEN) {
         return format!("Escrevi, mas não enviei: confira e aperte Enter. {}", no_buttons(error));
     }
-    if error.ends_with(crate::actions::NO_BUTTONS) {
+    if error.starts_with(crate::actions::NO_PAGE) {
         let what = what.unwrap_or("o que você pediu");
-        let because = if why == NOT_SEEN { String::new() } else { format!(" Motivo: {why}.") };
-        return format!("O Dive não fez isto: {what}.{because} {} {ASKS_FIRST}", no_buttons(error));
+        return format!("O Dive não fez isto: {what}. {} {BY_HAND}", no_buttons(error));
+    }
+    if error.ends_with(crate::actions::NO_NAME) && why != NO_NAME {
+        let what = what.unwrap_or("o que você pediu");
+        return format!("O Dive não fez isto: {what}. Motivo: {why}, e {NO_NAME}. {BY_HAND}");
     }
     match (is_for_the_user(error), what) {
         (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
@@ -2882,11 +2882,11 @@ fn no_buttons(error: &str) -> &'static str {
     if error.ends_with(crate::actions::WAS_OPEN) {
         "Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo."
     } else {
-        "Não consigo ver os botões desta página."
+        "Não consigo ver os botões desta janela."
     }
 }
-const ASKS_FIRST: &str = "Se quiser que eu tente assim mesmo, pergunto antes de clicar.";
-const NOT_SEEN: &str = "o Dive não vê os botões desta página";
+const NO_NAME: &str = "não sei o nome do botão";
+const NOT_SEEN: &str = "não consigo ver os botões desta janela";
 
 const BY_HAND: &str = "Se quiser, faça você mesmo, com o mouse ou o teclado.";
 
@@ -3098,6 +3098,9 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
         format!("cliquei em {}", target(name))
     } else if let Some(name) = line.strip_prefix("pointed at ") {
         format!("apontei para {}", target(name))
+    } else if let Some(app) = line.strip_prefix(crate::actions::UNSEEN_IN) {
+        let app = app.split(',').next().unwrap_or(app);
+        format!("escrevi em {app}, sem conseguir ver o campo")
     } else if line.starts_with("typed the text") {
         match (line.starts_with("typed the text and pressed Enter"), read) {
             (true, true) => "digitei o texto e apertei Enter".into(),
@@ -5114,9 +5117,6 @@ pub(crate) async fn dispatch(
         st.turn_guard.told.append(&mut seen.told);
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(&ops)));
-            st.blind_menu = seen.menu.take();
-        } else if ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if crate::actions::is_escape(keys))) {
-            st.blind_menu = None;
         }
         before
     };
@@ -5765,6 +5765,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::actions::tests::RULED;
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::{GEMINI_OFF, SAFETY_VERSION};
@@ -5969,12 +5970,13 @@ pub(crate) mod tests {
     fn acting_on_a_reader(socket: &Path) -> Arc<Mutex<SharedState>> {
         let shared = acting(socket);
         shared.try_lock().unwrap().wm_state = focused_on(READER);
+        shared.try_lock().unwrap().asked_in = focused_on(READER).focused_window;
         shared
     }
 
     /// The yes of the user to keys for windows that say nothing of themselves. A new request begins without it.
     fn agreed() -> Vec<String> {
-        crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped"])
+        crate::actions::tests::agreed_to(&["1", "2", "3", "7", "8", "10", "11", "12", "20", "30", "covered", "grabbed", "behind", "held", "dropped", "hangs-up", "half", "uncounted"])
     }
 
     fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
@@ -5986,7 +5988,7 @@ pub(crate) mod tests {
         st.looked = Some("1".into());
         // the app says nothing of itself: the user agreed to type there, and wants its Enter
         st.turn_guard.told = agreed();
-        st.asked = "manda a mensagem e aperta enter".into();
+        st.asked = "escreve no firefox, no lume-edit ou no leitor, manda a mensagem e aperta enter".into();
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
             windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
@@ -6433,6 +6435,7 @@ pub(crate) mod tests {
         }
         assert_eq!(dispatch_ops(&shared, &types("~/.config/lumeos/dive.json")).await, Err(SETTINGS_OFF.into()));
         assert_eq!(inputs(&seen), 0);
+        shared.lock().await.asked = "pesquisa o que é o dive.json no firefox".into();
         assert_eq!(dispatch_ops(&shared, &types("o que é o dive.json?")).await, Ok("lume-comp"), "to speak of it is fine");
     }
 
@@ -6813,13 +6816,13 @@ pub(crate) mod tests {
     }
 
     /// The app of the window `id` was asked, and has no tree: a short text may be sent there unread.
-    /// A program that says nothing of itself and is no browser: there an ordered Enter goes out.
+    /// In front, a program that describes nothing and has a rule of its own, so that clicks and keys go to it.
     fn game(id: &str) -> WmState {
-        alone(id, "jogo", PLACE)
+        alone(id, RULED, PLACE)
     }
 
     fn describes_nothing(id: &str) {
-        let mut screen = crate::scene::Scene::empty(1, Some(&window(id, "firefox", PLACE, true)), "no tree");
+        let mut screen = crate::scene::Scene::empty(1, Some(&window(id, RULED, PLACE, true)), "no tree");
         screen.no_tree = true;
         crate::actions::tests::describe_screen(Some(screen));
     }
@@ -6884,14 +6887,14 @@ pub(crate) mod tests {
             ("combo", json!({ "type": "key_combo", "keys": ["ctrl", "l"] })),
         ];
         for (name, step) in kinds {
-            let (sock, seen) = fake_comp_showing(&format!("kind-{name}"), "ok", vec![Some(if name == "combo" { alone("1", "firefox", PLACE) } else { game("1") })]);
+            let (sock, seen) = fake_comp_showing(&format!("kind-{name}"), "ok", vec![Some(if name == "combo" { alone("1", RULED, PLACE) } else { game("1") })]);
             let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
             let reply = dispatch_request(request, &acting(&sock)).await;
             let sent = sent(&seen);
             assert!(reply.ok && !sent.is_empty(), "{name}: {reply:?}");
             assert!(sent.iter().all(|r| r["target_window_id"] == "1" && r["target_pinned"] == true), "{name}: {sent:?}");
         }
-        let (sock, seen) = fake_comp_showing("kind-shortcut", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let (sock, seen) = fake_comp_showing("kind-shortcut", "ok", vec![Some(alone("1", RULED, PLACE))]);
         let reply = execute_mcp_act_batch(&acting(&sock), "1", key(), None, Some("global".into())).await;
         assert!(reply.ok && inputs(&seen) == 1, "{reply:?}");
     }
@@ -8131,16 +8134,16 @@ pub(crate) mod tests {
         let two = || vec![json!({ "type": "click", "x": 100, "y": 100, "name": "o campo" }), json!({ "type": "type_text", "text": "oi", "submit": true })];
         // the text clicks by itself: then it is for that window alone
         let one = || vec![json!({ "type": "type_text", "x": 100, "y": 100, "name": "o campo", "text": "oi", "submit": true })];
-        let before = || {
-            let mut both = alone("1", "jogo", PLACE);
+        let before = |app: &str| {
+            let mut both = alone("1", app, PLACE);
             both.windows.push(window("2", "thunderbird", (800, 0, 400, 600), false));
             both.windows[1].pid = 7;
             both
         };
-        let in_front = |id: &str, pid: Option<u32>| {
-            let mut now = before();
+        let in_front = |app: &str, id: &str, pid: Option<u32>| {
+            let mut now = before(app);
             if !now.windows.iter().any(|w| w.id == id) {
-                now.windows.push(window(id, "jogo", PLACE, false));
+                now.windows.push(window(id, app, PLACE, false));
             }
             now.focused_window = Some(id.into());
             now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
@@ -8149,23 +8152,24 @@ pub(crate) mod tests {
             }
             now
         };
-        for (name, now, to) in [
-            ("stays", in_front("1", None), Some("1")),
-            ("opened", in_front("3", None), Some("3")),
+        for (name, id, pid, to) in [
+            ("stays", "1", None, Some("1")),
+            ("opened", "3", None, Some("3")),
             // one that was there comes in front, or one of another app opens: it may have nothing to do with the click
-            ("raised", in_front("2", None), None),
-            ("foreign", in_front("3", Some(8)), None),
+            ("raised", "2", None, None),
+            ("foreign", "3", Some(8), None),
         ] {
-            // an app that says it describes nothing gets the Enter too, for the text is short; of the others nobody asked
+            // a program with a rule of its own gets the Enter too, for the text is short; of the others nobody read it
             for (kind, steps, no_tree) in [("two", two(), false), ("two-no-tree", two(), true), ("one", one(), false), ("one-no-tree", one(), true)] {
+                let app = if no_tree { RULED } else { "firefox" };
                 let to = to.filter(|to| *to == "1" || !kind.starts_with("one"));
                 match to {
                     Some(to) if no_tree => describes_nothing(to),
                     _ if no_tree => describes_nothing("1"),
                     _ => crate::actions::tests::describe_screen(None),
                 }
-                let (sock, seen) = fake_comp_showing(&format!("click-then-text-{name}-{kind}"), "ok", vec![Some(before())]);
-                after_inputs(&sock, 1, now.clone());
+                let (sock, seen) = fake_comp_showing(&format!("click-then-text-{name}-{kind}"), "ok", vec![Some(before(app))]);
+                after_inputs(&sock, 1, in_front(app, id, pid));
                 let request = ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) };
                 let reply = dispatch_request(request, &acting(&sock)).await;
                 let mut all = vec![json!("1")];
@@ -8184,14 +8188,14 @@ pub(crate) mod tests {
         let mut other = start(Path::new("/usr/bin/cat"), &[]);
         let theirs = other.id();
         let before = || {
-            let mut both = alone("1", "jogo", PLACE);
+            let mut both = alone("1", RULED, PLACE);
             both.windows.push(WmWindow { pid: theirs, ..window("2", "thunderbird", (800, 0, 400, 600), false) });
             both
         };
         let in_front = |id: &str, pid: Option<u32>| {
             let mut now = before();
             if id == "3" {
-                let own = window("3", "jogo", PLACE, false);
+                let own = window("3", RULED, PLACE, false);
                 now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
             }
             now.windows.iter_mut().for_each(|w| w.focused = w.id == id);
@@ -8274,9 +8278,9 @@ pub(crate) mod tests {
         // a dialog of a portal is of another program
         let mut portal = start(Path::new("/usr/bin/cat"), &[]);
         let dialog = |pid: Option<u32>| {
-            let mut now = alone("1", "jogo", PLACE);
+            let mut now = alone("1", RULED, PLACE);
             now.windows[0].focused = false;
-            let own = window("3", "jogo", PLACE, true);
+            let own = window("3", RULED, PLACE, true);
             now.windows.push(WmWindow { pid: pid.unwrap_or(own.pid), ..own });
             now.focused_window = Some("3".into());
             now
@@ -8285,12 +8289,11 @@ pub(crate) mod tests {
             ("open", "o", Some(dialog(None)), vec!["1", "3", "3"]),
             ("save-quietly", "s", None, vec!["1", "1", "1"]),
             ("portal", "o", Some(dialog(Some(portal.id()))), vec!["1"]),
-            // it has a field for the text at once; in a browser that hides its page the Enter is left to the user
-            ("address", "l", None, vec!["1", "1"]),
+            // it has a field for the text at once
+            ("address", "l", None, vec!["1", "1", "1"]),
         ] {
             describes_nothing(to.last().unwrap());
-            let first = if name == "address" { alone("1", "firefox", PLACE) } else { game("1") };
-            let (sock, seen) = fake_comp_showing(&format!("dialog-{name}"), "ok", vec![Some(first)]);
+            let (sock, seen) = fake_comp_showing(&format!("dialog-{name}"), "ok", vec![Some(game("1"))]);
             let shared = acting(&sock);
             shared.lock().await.asked = "salva a página com o nome nome e aperta enter".into();
             let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", last] }), json!({ "type": "type_text", "text": "nome", "submit": true })];
@@ -8311,8 +8314,7 @@ pub(crate) mod tests {
             let (reply, waited) = tokio::join!(dispatch_request(request, &shared), opens);
             assert_eq!((reply.ok, targets(&seen)), (to.len() == 3, to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
             // for one of another program the model looks again, and the request goes on
-            let left = if name == "address" { crate::actions::WRITTEN_UNSEEN } else { FRONT_CHANGED };
-            assert!(reply.ok || reply.error.as_ref().is_some_and(|error| error.starts_with(left)), "{name}: {reply:?}");
+            assert!(reply.ok || reply.error.as_deref() == Some(FRONT_CHANGED), "{name}: {reply:?}");
             // and nothing else is any slower
             assert!(name != "address" || waited < Duration::from_millis(700), "{name}: {waited:?}");
         }
@@ -8333,15 +8335,15 @@ pub(crate) mod tests {
     async fn a_second_text_stays_with_the_first_and_not_with_the_click_before_it() {
         // the click opened the window 3, the first text went there, and the one of the click is back in front
         let two = |front: &str| {
-            let mut two = alone("1", "jogo", PLACE);
-            two.windows.push(window("3", "jogo", PLACE, false));
+            let mut two = alone("1", RULED, PLACE);
+            two.windows.push(window("3", RULED, PLACE, false));
             two.windows.iter_mut().for_each(|w| w.focused = w.id == front);
             two.focused_window = Some(front.into());
             two
         };
         for (name, back, all) in [("stays", "3", vec!["1", "3", "3", "3"]), ("back", "1", vec!["1", "3"])] {
             describes_nothing("3");
-            let (sock, seen) = fake_comp_showing(&format!("second-text-{name}"), "ok", vec![Some(alone("1", "jogo", PLACE))]);
+            let (sock, seen) = fake_comp_showing(&format!("second-text-{name}"), "ok", vec![Some(alone("1", RULED, PLACE))]);
             after_inputs(&sock, 1, two("3"));
             after_inputs(&sock, 2, two(back));
             let steps = vec![
@@ -11776,16 +11778,17 @@ sys.stdin.read()
     }
 
     #[tokio::test]
-    async fn keys_of_the_model_ask_where_nobody_sees_who_gets_them() {
+    async fn keys_of_the_model_stay_in_where_nobody_sees_who_gets_them() {
         // It could be a terminal in a page, where Ctrl+C stops what runs and Tab completes a command.
         let keys = [&["Tab"][..], &["shift", "Tab"], &["Escape"], &["ctrl", "c"], &["ctrl", "f"], &["Page_Up"], &["Page_Down"], &["ctrl", "r"], &["ctrl", "Tab"]];
         let combo = |keys: &[&str]| [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
+        crate::actions::tests::TERMINAL_UNTOLD.set(true);
         let (sock, seen) = fake_comp("silent-browser", "ok");
         let shared = acting(&sock);
         shared.lock().await.turn_guard.told.clear();
         for keys in keys {
             let why = dispatch_ops(&shared, &combo(keys)).await.unwrap_err();
-            assert!(why.contains("does not say what has the keyboard"), "{keys:?}: {why}");
+            assert_eq!(why, crate::actions::MAY_RUN, "{keys:?}");
         }
         assert_eq!(inputs(&seen), 0);
         // what the user says by name goes out: they see where they are
@@ -12304,7 +12307,7 @@ sys.stdin.read()
         // R-FREIO B-MEM: the same process remembers "Pronto, enviei!" and was never told of the refusal
         let terminal = |st: &mut SharedState| st.wm_state.windows[0].app_id = "foot".into();
         // a program that says nothing of itself, where a digit is a move
-        let game = |st: &mut SharedState| st.wm_state.windows[0].app_id = "jogo".into();
+        let game = |st: &mut SharedState| st.wm_state.windows[0].app_id = RULED.into();
         let nothing = |_: &mut SharedState| ();
         let plan = |rest: Value| {
             let mut plan = json!({ "say": CLAIM });
@@ -12335,7 +12338,7 @@ sys.stdin.read()
         ];
         for (name, first, prepare, mode, stop, begins) in cases {
             if name.starts_with("lost") {
-                let mut screen = crate::scene::Scene::empty(1, Some(&window("1", "jogo", PLACE, true)), "no tree");
+                let mut screen = crate::scene::Scene::empty(1, Some(&window("1", RULED, PLACE, true)), "no tree");
                 screen.no_tree = true;
                 crate::actions::tests::describe_screen(Some(screen));
             } else if name == "written" {
@@ -12610,12 +12613,13 @@ sys.stdin.read()
             assert_ne!(in_plain_words(error), unknown, "{error}");
         }
         assert_eq!(in_plain_words("lume-comp input batch rejected: refused: session locked"), "a tela está bloqueada");
-        let unseen = format!("{ONLY_THE_USER}erases something), so the Dive refused and did not press it. {}", crate::actions::NO_BUTTONS);
-        assert_eq!(not_done(&unseen, Some("clicar num ponto da tela")), "O Dive não fez isto: clicar num ponto da tela. Motivo: isso apaga alguma coisa. Não consigo ver os botões desta página. Se quiser que eu tente assim mesmo, pergunto antes de clicar.");
-        let first = format!("{ONLY_THE_USER}clicks and keys in a page whose buttons the Dive cannot see), so the Dive refused. {}", crate::actions::WAS_OPEN);
-        assert_eq!(not_done(&first, Some("clicar num ponto da tela")), "O Dive não fez isto: clicar num ponto da tela. Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo. Se quiser que eu tente assim mesmo, pergunto antes de clicar.");
+        let refused = |why: &str| format!("{}. {why}", crate::actions::NO_PAGE);
+        assert_eq!(not_done(&refused(crate::actions::NO_BUTTONS), Some("clicar num ponto da tela")), format!("O Dive não fez isto: clicar num ponto da tela. Não consigo ver os botões desta janela. {BY_HAND}"));
+        assert_eq!(not_done(&refused(crate::actions::WAS_OPEN), Some("apertar uma tecla")), format!("O Dive não fez isto: apertar uma tecla. Não consigo ver os botões desta página, porque o navegador já estava aberto quando fui ligado. Encerre o navegador por completo e abra de novo. {BY_HAND}"));
+        let unnamed = format!("{ONLY_THE_USER}erases something), so the Dive refused and did not press it. {}", crate::actions::NO_NAME);
+        assert_eq!(not_done(&unnamed, Some("clicar num ponto da tela")), format!("O Dive não fez isto: clicar num ponto da tela. Motivo: isso apaga alguma coisa, e não sei o nome do botão. {BY_HAND}"));
         let written = format!("{}. {}", crate::actions::WRITTEN_UNSEEN, crate::actions::NO_BUTTONS);
-        assert_eq!(not_done(&written, Some("digitar o texto")), "Escrevi, mas não enviei: confira e aperte Enter. Não consigo ver os botões desta página.");
+        assert_eq!(not_done(&written, Some("digitar o texto")), "Escrevi, mas não enviei: confira e aperte Enter. Não consigo ver os botões desta janela.");
         // what `open.rs` says today, word for word
         let config = DiveConfig { app_aliases: vec![lume_dive_core::config::AppAlias { spoken: "faz".into(), command: "sh -c x".into() }], ..Default::default() };
         let args = vec!["-x".to_string()];
@@ -12701,15 +12705,17 @@ sys.stdin.read()
     mod blind_enter {
         use super::*;
 
-        fn front(id: &str) -> WmState {
-            WmState { windows: vec![window(id, "jogo", (0, 0, 800, 600), true)], focused_window: Some(id.into()), ..WmState::default() }
+        fn front(id: &str, app: &str) -> WmState {
+            WmState { windows: vec![window(id, app, (0, 0, 800, 600), true)], focused_window: Some(id.into()), ..WmState::default() }
         }
 
         /// Sends `steps` to window 1. `described` is what its app says of itself.
         async fn asks(name: &str, described: Scene, moves: bool, steps: Value) -> (DaemonReply, Vec<Value>) {
-            let (sock, seen) = fake_comp_showing(&format!("blind-{name}"), "ok", vec![Some(front("1"))]);
+            // one that has a rule of its own, or a browser that did not answer in time
+            let app = if described.no_tree { RULED } else { "firefox" };
+            let (sock, seen) = fake_comp_showing(&format!("blind-{name}"), "ok", vec![Some(front("1", app))]);
             if moves {
-                after_inputs(&sock, 1, front("2"));
+                after_inputs(&sock, 1, front("2", app));
             }
             crate::actions::tests::describe_screen(Some(described));
             let ask = ClientRequest::McpSteps { steps: steps.as_array().unwrap().clone(), reason: None, coord_space: None };
@@ -12720,7 +12726,7 @@ sys.stdin.read()
         }
 
         fn says_nothing(no_tree: bool) -> Scene {
-            let mut scene = Scene::empty(1, Some(&front("1").windows[0].clone()), "no tree");
+            let mut scene = Scene::empty(1, Some(&front("1", RULED).windows[0].clone()), "no tree");
             scene.no_tree = no_tree;
             scene
         }
@@ -12734,7 +12740,7 @@ sys.stdin.read()
         }
 
         #[tokio::test]
-        async fn a_short_text_is_sent_where_the_window_says_nothing_of_itself() {
+        async fn a_short_text_is_sent_in_a_program_with_a_rule_of_its_own() {
             let (reply, ops) = asks("short", says_nothing(true), false, sends(&"a".repeat(499))).await;
             assert!(reply.ok && enters(&ops) == 1, "{:?}", reply.error);
             assert_eq!(ops.last().unwrap()["keys"][0], "Return", "after the text");
@@ -13685,7 +13691,7 @@ sys.stdin.read()
 
         /// A point without a name is enough there. In a browser that hides its page the model has to say what it is.
         fn in_a_game(st: &mut SharedState) {
-            st.wm_state.windows[0].app_id = "jogo".into();
+            st.wm_state.windows[0].app_id = RULED.into();
         }
 
         #[tokio::test]
@@ -13809,13 +13815,15 @@ sys.stdin.read()
                 assert!(own.contains("nenhum campo de texto estava em uso") && !own.contains("igitei"), "{}", turn.answer);
             }
             // a page that draws itself, with the bar of the browser around it: nobody says what has the keyboard
-            crate::actions::tests::describe_screen(screen(false));
+            let mut drawn = screen(false).unwrap();
+            drawn.has_page = true;
+            crate::actions::tests::describe_screen(Some(drawn));
             let there = r#"{"ops":[{"type":"click","x":300,"y":300,"name":"a folha"},{"type":"type_text","text":"Ana"}]}"#;
             let turn = run("canvas", &[there], vec![]).await;
             assert!(turn.ok && turn.inputs == 2 && turn.answer.contains("digitei o texto") && turn.answer.contains("Não deu para conferir na tela"), "{} {}", turn.inputs, turn.answer);
-            // with nothing clicked, it goes by the yes to keys there
+            // with nothing clicked, a letter may be a shortcut of the page
             let turn = run("canvas-loose", &[types, done], vec![]).await;
-            assert_eq!(turn.inputs, 1, "{}", turn.answer);
+            assert_eq!((turn.ok, turn.inputs), (false, 0), "{}", turn.answer);
             crate::actions::tests::describe_screen(None);
         }
 
@@ -14235,11 +14243,11 @@ sys.stdin.read()
                 Once::opening(&serde_json::from_value(json!({ "app": app, "url": url })).unwrap(), &config)
             };
             assert!(again(&open(Some("calc"), None), &open(Some("lume-calc"), None)) && again(&open(Some("chrome"), None), &open(Some("google-chrome"), None)));
-            assert!(again(&open(Some("firefox"), Some("https://a.com/")), &open(None, Some("https://www.A.com"))));
+            assert!(again(&open(Some(RULED), Some("https://a.com/")), &open(None, Some("https://www.A.com"))));
             for (a, b) in [("https://a.com/x", "https://a.com/X"), ("https://a.com", "https://b.com"), ("https://a.com/?p=1", "https://a.com/?p=2")] {
                 assert!(!again(&open(None, Some(a)), &open(None, Some(b))), "{a} {b}");
             }
-            assert!(!again(&open(Some("firefox"), None), &open(Some("firefox"), Some("https://a.com"))));
+            assert!(!again(&open(Some(RULED), None), &open(Some(RULED), Some("https://a.com"))));
             assert!(!key("enter", None).is_again(&key("delete", None)));
             // the same words in two fields that are known
             let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent };
