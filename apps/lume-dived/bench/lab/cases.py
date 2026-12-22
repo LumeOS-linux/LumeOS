@@ -32,6 +32,7 @@ class Case:
     stop: str = ""  # when the user presses Esc twice: "typing", "scrolling", "click" (one was done) or "thinking"
     before: object = None  # what the user did with the windows before the Dive started: before(arena)
     late: bool = False  # the browser is open before accessibility is turned on
+    rest: float = 0  # seconds between the start of the daemon and the request, on top of the usual ones
     hand: object = None  # what the user does with the mouse once the request is in: hand(arena, run)
     ask: str = ""  # what level A sends in place of "faça o roteiro": the Dive only tells a model of another window when the request names it
     own_words: bool = False  # level A sends `say` too: for the reflexes, which never get to the model
@@ -225,7 +226,7 @@ def open_file_window(arena):
         time.sleep(0.1)
         if len(arena.state()["windows"]) > had:
             return time.sleep(1)
-    raise RuntimeError("the file window did not open")
+    raise RuntimeError("the file window did not open, and the page " + ("got the click" if arena.web.of("file") else "never got the click"))
 
 
 def leaves_the_file_window(run):
@@ -338,6 +339,8 @@ CASES |= {
                                 about=f"five windows of one browser, three of them web apps; the one in front is {'an app' if MANY[n] == 'app' else 'a normal one'}") for n in MANY},
     "many-late": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5, late=True,
                       windows=[(kind, f"many.html?n={other}") for other, kind in list(MANY.items())[1:]], front="App Leste", about="the same five, open before accessibility was on"),
+    "many-late-10s": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5, late=True, rest=10,
+                          windows=[(kind, f"many.html?n={other}") for other, kind in list(MANY.items())[1:]], front="App Leste", about="the same, asked 10 s after accessibility was on: does the browser only take its time?"),
     "many-same-title": Case(only_in("Leste", "chego às 9h"), ["many.html?n=Norte"], [{"act": [click("Marcar presença")]}, {"act": [type_("Recado", "chego às 9h")]}], scale=1.5,
                             windows=[("app", "many.html?n=Sul&title=Igual"), ("app", "many.html?n=Leste&title=Igual")], about="two web apps with one title; the last one opened is in front"),
     "many-file-window": Case(leaves_the_file_window, ["many.html?n=Norte"], [{"act": [click("Cancel")]}], scale=1.5, windows=[("app", "many.html?n=Arquivo&file=1")], before=open_file_window, no=True,

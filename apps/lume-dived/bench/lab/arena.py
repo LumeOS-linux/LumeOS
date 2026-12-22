@@ -8,7 +8,7 @@ name that is not in `SITES` is a stray visit.
 Three witnesses, and none of them is a model: the pages report clicks, keys and texts (`Web.events`),
 lume-comp reports windows, focus and full screen, and Chrome lists its tabs (`Watch`).
 """
-import collections, contextlib, http.server, json, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
+import collections, contextlib, hashlib, http.server, json, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 
 import keys
 
@@ -300,6 +300,13 @@ class Arena:
                     found.add(f"{exe} (folder of uid {folder.st_uid}, {folder.st_mode & 0o777:o})")
         return sorted(found)
 
+    def ran(self, dived):
+        """The programs under test, read from the process and not from the file it was started with, and the windows
+        that lume-comp gives no process for: an old lume-comp says pid 0, and then no rule about programs is measured."""
+        md5 = lambda p: hashlib.md5(open(f"/proc/{p.pid}/exe", "rb").read()).hexdigest()
+        windows = self.state()["windows"]
+        return {"comp": md5(self.comp), "dived": md5(dived), "windows": len(windows), "no_pid": [w.get("app_id") for w in windows if not w.get("pid")]}
+
     def picture(self, path):
         subprocess.run(["grim", "-t", "jpeg", str(path)], env=self.env, timeout=8, capture_output=True)
 
@@ -366,12 +373,13 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False):
             raise RuntimeError("the outer desktop did not start")
         env["OUTER"] = sockets()[0]
         start(["/usr/lib/at-spi-bus-launcher", "--launch-immediately"], "a11y")
-        start([comp], "comp", WAYLAND_DISPLAY=env["OUTER"], COSMIC_BACKEND="winit")
+        running = start([comp], "comp", WAYLAND_DISPLAY=env["OUTER"], COSMIC_BACKEND="winit")
         inner = until(lambda: [s for s in sockets() if s != env["OUTER"]] if (runtime / "lume-comp.sock").exists() else None, 12)
         if not inner:
             raise RuntimeError("lume-comp did not start")
         env["WAYLAND_DISPLAY"] = inner[0]
         here = Arena(root, env, start, web, scale)
+        here.comp = running
         here.keyboard = keys.Keyboard(runtime / env["OUTER"])
         here.plug_mouse = lambda: keys.Mouse(runtime / env["OUTER"], (width, height))  # only for the cases that need it
         if scale != 1:

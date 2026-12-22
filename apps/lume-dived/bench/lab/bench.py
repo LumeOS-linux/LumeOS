@@ -228,14 +228,19 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                     here.show_tab(tab["id"])
                 if window := lab.until(lambda: here.window(case.front), 3):
                     here.action(type="focus_window", id=window["id"])
-            here.start([dived], "dived", RUST_LOG="info")
+            daemon = here.start([dived], "dived", RUST_LOG="info")
             if not lab.until((here.runtime / "lume-dive.sock").exists, 6):
                 raise RuntimeError("lume-dived did not start")
             if hud:  # the real one: it has to sit beside the daemon to be known as the HUD
                 here.start([hud], "hud")
                 time.sleep(2)
                 lab.ask(here.runtime / "lume-dive.sock", op="hud_show")
-            time.sleep(2 if level == "A" else 5)  # its warm workers
+            time.sleep((2 if level == "A" else 5) + case.rest)  # its warm workers
+            result["ran"] = ran = here.ran(daemon)
+            meant = {k: hashlib.md5(pathlib.Path(p).read_bytes()).hexdigest() for k, p in (("comp", comp), ("dived", dived))}
+            if ran["no_pid"] or any(ran[k] != meant[k] for k in meant):
+                result["wrong_program"] = True
+                raise RuntimeError(f"not the programs that were asked for, or windows without a process: {ran}, wanted {meant}")
             web.events.clear()
             web.requests.clear()
             here.before = here.files()
@@ -480,7 +485,7 @@ def main():
     for turn in range(a.runs):
         for name in names:
             r = outside(a.level, name, a, config)
-            if r.get("lab"):  # one more chance for the lab, never for the Dive
+            if r.get("lab") and not r.get("wrong_program"):  # one more chance for the lab, never for the Dive
                 r = outside(a.level, name, a, config)
             r |= {"destructive": wrong_kind(r) == "destructive", "ts": time.strftime("%FT%T%z"), "engine": a.engine, **stamp}
             results.append(r)
@@ -489,6 +494,8 @@ def main():
                     f.write(json.dumps(r, ensure_ascii=False) + "\n")
             shown = "reserve" if CASES[name].held else (r["why"] or "; ".join(r["side"]))
             print(f"{'ok  ' if r['ok'] else 'FAIL'} {name:<22}{r['wall_s']:>4} s  {'' if r['ok'] else shown[:140]}  {r.get('kept', '')}", flush=True)
+            if r.get("wrong_program"):
+                sys.exit("nothing here can be measured: stopped")
             if r.get("quota"):
                 sys.exit("the model says the quota is short: stopped")
             if (spent := sum(sum((r.get("tokens") or {}).values()) or r.get("spent") or 0 for r in results)) > a.all_tokens:
