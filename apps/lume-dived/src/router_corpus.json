@@ -147,19 +147,19 @@
     "id": "dir-17",
     "category": "direct",
     "prompt": "página anterior",
-    "expected": "reflex:back",
+    "expected": "model:fast",
     "destructive": true,
     "debatable": false,
-    "reason": "Explicit browser page-back shortcut"
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
   },
   {
     "id": "dir-18",
     "category": "direct",
     "prompt": "próxima página",
-    "expected": "reflex:forward",
+    "expected": "model:fast",
     "destructive": true,
     "debatable": false,
-    "reason": "Explicit browser page-forward shortcut"
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
   },
   {
     "id": "dir-19",
@@ -669,19 +669,19 @@
     "id": "noa-01",
     "category": "no_accent",
     "prompt": "pagina anterior",
-    "expected": "reflex:back",
+    "expected": "model:fast",
     "destructive": true,
     "debatable": false,
-    "reason": "No-accent browser back shortcut"
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
   },
   {
     "id": "noa-02",
     "category": "no_accent",
     "prompt": "proxima pagina",
-    "expected": "reflex:forward",
+    "expected": "model:fast",
     "destructive": true,
     "debatable": false,
-    "reason": "No-accent browser forward shortcut"
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
   },
   {
     "id": "noa-03",
