@@ -51,12 +51,21 @@ pub const MIN_REPORT_GAP: Duration = Duration::from_millis(4);
 /// arrived up to 2.5 ms shorter than sent; at 39 ms the slam's speed would
 /// still count and the report be tripled.
 pub const QUIET_GAP: Duration = Duration::from_millis(55);
+/// What the device waits by itself after a slam into the corner, whatever the
+/// cable did to the timing. The slam may still be written late over there and
+/// shorten it: with 45 ms, 57 of 60 first entries had 40 ms or more and were
+/// right, and three had 12, 37 and 38 ms and were tripled. It is longer than
+/// [`PLACE_GAP`], so entering costs the difference.
+pub const CORNER_GAP_MS: u32 = 80;
+/// The same after a check against an edge: the pointer is under way, so this
+/// one costs nothing when both arrive as sent.
+pub const EDGE_GAP_MS: u32 = 45;
 /// Placement waits this long after the parking slam.
 pub const PLACE_GAP: Duration = QUIET_GAP;
 /// Continuous (touchpad) scrolling: px per wheel detent.
 pub const PX_PER_DETENT: f32 = 20.0;
 /// Far larger than any screen, still a valid 16-bit report.
-const SLAM: i16 = -32767;
+pub const SLAM: i16 = -32767;
 /// Device px from the facing edge beyond which the pointer is away from it
 /// (the next time it reaches the edge is checked again).
 const CHECK_AWAY: f32 = 16.0;

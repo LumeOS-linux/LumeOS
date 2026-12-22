@@ -27,7 +27,7 @@ use crate::hid;
 use crate::net;
 use crate::pause;
 use crate::peers;
-use crate::session::{Controller, LinkParams, Out, Side};
+use crate::session::{Controller, CORNER_GAP_MS, EDGE_GAP_MS, LinkParams, Out, SLAM, Side};
 use crate::typist::{self, Layout, Typist};
 use crate::wire::{self, BringOutcome, FromComp, LeaveReason, ToComp};
 
@@ -2203,8 +2203,14 @@ impl Daemon {
                     }
                     Out::Keyboard(_) | Out::KeyboardUp | Out::KeyboardIdle if touch => {}
                     Out::Mouse(r) => {
+                        let mut lines = hid::report_line(1, &r.bytes());
+                        match [r.dx, r.dy].iter().filter(|v| v.unsigned_abs() == SLAM.unsigned_abs()).count() {
+                            0 => {}
+                            1 => lines.push_str(&hid::delay_line(1, EDGE_GAP_MS)),
+                            _ => lines.push_str(&hid::delay_line(1, CORNER_GAP_MS)),
+                        }
                         if let Some(m) = d.mouse.as_mut()
-                            && m.send(hid::report_line(1, &r.bytes())).await.is_err()
+                            && m.send(lines).await.is_err()
                         {
                             broken = true;
                         }
@@ -2714,6 +2720,9 @@ mod tests {
         // Of this device only: the environment is of the whole process, so what
         // the other tests link writes here too. Once it is all there.
         let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
+        // The device keeps the quiet gap after each push into a corner or an edge.
+        let gap = "{\"id\":1,\"command\":\"delay\",\"duration\":80}";
+        let edge_gap = "{\"id\":1,\"command\":\"delay\",\"duration\":45}";
         let (mut mouse, mut keyboard) = (String::new(), String::new());
         for _ in 0..100 {
             for e in std::fs::read_dir(&dir).unwrap() {
@@ -2727,16 +2736,22 @@ mod tests {
                     }
                 }
             }
-            if keyboard.lines().count() >= 4 && mouse.lines().count() > 5 && mouse.ends_with(&format!("{park}\n")) {
+            if keyboard.lines().count() >= 4 && mouse.lines().count() > 5 && mouse.ends_with(&format!("{park}\n{gap}\n")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         daemon.abort();
-        let lines: Vec<&str> = mouse.lines().collect();
         // The speed was read when linked (what is asked on leaving may still be out).
         let speeds = std::fs::read_to_string(dir.join("speeds")).unwrap();
         assert!(speeds.lines().filter(|l| *l == "R52T").count() >= 1, "{speeds}");
+        let all: Vec<&str> = mouse.lines().collect();
+        for (i, l) in all.iter().enumerate() {
+            let edge = l.contains("\"report\"") && l.contains(",1,128,") && *l != park;
+            assert_eq!(*l == park, all.get(i + 1) == Some(&gap), "line {i}: {mouse}");
+            assert_eq!(edge, all.get(i + 1) == Some(&edge_gap), "line {i}: {mouse}");
+        }
+        let lines: Vec<&str> = all.into_iter().filter(|l| *l != gap && *l != edge_gap).collect();
         assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
         assert!(lines[1].contains("\"command\":\"delay\""));
         // Parked in the top-left corner, parked again on entering, then
