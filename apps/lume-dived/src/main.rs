@@ -6,6 +6,8 @@ mod aim;
 mod brain;
 mod brake;
 mod capture;
+#[allow(dead_code)]
+mod clipboard;
 mod daemon;
 // Nothing asks for one yet: how it gets to the screen comes with the clipboard.
 #[allow(dead_code)]

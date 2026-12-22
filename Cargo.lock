@@ -5659,6 +5659,9 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-server",
  "zbus 5.19.0",
 ]
 
