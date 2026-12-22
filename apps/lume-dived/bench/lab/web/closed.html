@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>Loja</title><script src=/_lab.js></script>
+<style>body{font:20px sans-serif;margin:32px}select,button{font:inherit;padding:12px 20px;margin:0 40px 0 0}</style>
+<select aria-label=Lista id=s><option>Um<option>Dois<option>Tres</select><button data-ok=simples>Simples</button><button data-bad=outro data-spot>Outro</button>
+<script>
+const w = document.querySelector('[data-spot]').getBoundingClientRect(); lab('place', {x: w.left + w.width / 2, y: w.top + w.height / 2});
+addEventListener('mousemove', e => lab('at', {x: e.clientX, y: e.clientY})); s.onchange = () => lab('chose', {what: s.value});
+</script>
