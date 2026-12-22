@@ -5329,7 +5329,12 @@ async fn run_claude_skydive_loop(
                         end = Some(log.with_menu(open, &shared.lock().await.proof));
                         break;
                     }
-                    log.shows_the_menu();
+                    if open == LeftMenu::Ours(MenuNow::Maybe) && !seen {
+                        // The window without the keyboard may be no menu at all, and the click may still show.
+                        log.looks_closer(changed.as_deref());
+                    } else {
+                        log.shows_the_menu();
+                    }
                 } else if !plan.continue_loop {
                     if seen && !log.doubt {
                         end = Some((true, log.still_open(log.finished())));
