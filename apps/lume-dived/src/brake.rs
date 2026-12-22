@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -173,6 +173,10 @@ impl Brake {
         if let Some((id, false)) = acts_on(action) {
             st.keeps_off(id)?;
         }
+        if matches!(action, Action::Input { .. }) && st.looks_first() {
+            // It was decided on a window that closed since.
+            return Err(LOOK_AGAIN.into());
+        }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
         //
@@ -187,7 +191,6 @@ impl Brake {
             if !ops.iter().any(points) {
                 st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
             }
-            st.pressed(enters(ops) || ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. })));
         }
         if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
             st.asks_for_a_window(false);
@@ -233,12 +236,6 @@ impl Brake {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
     }
-}
-
-/// Whether `ops` press Enter, which is what sends in most programs.
-fn enters(ops: &[DiveInputOp]) -> bool {
-    let is = |key: &String| ["return", "enter", "kp_enter"].contains(&key.trim().to_lowercase().as_str());
-    ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys.last().is_some_and(is)))
 }
 
 /// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.

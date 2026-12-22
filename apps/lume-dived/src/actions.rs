@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{GO_FIRST, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -1076,7 +1076,10 @@ async fn resolve_inner(
         return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window: on, menu_of: None, in_menu: false });
     }
     if let Some(id) = target.element {
-        match client.lookup(id).await {
+        let known = client.lookup(id).await;
+        #[cfg(test)]
+        let known = known.or_else(|| tests::screen().and_then(|scene| scene.find(id).cloned().map(|element| (scene, element))));
+        match known {
             Some((_, element)) if target.name.as_ref().is_some_and(|name| !element.is_called(name)) => {
                 let name = target.name.as_deref().unwrap_or_default();
                 let scene = scene_for_lookup(shared, wm).await;
@@ -1091,7 +1094,7 @@ async fn resolve_inner(
             Some((scene, element)) => {
                 match aim_at_element(shared, &scene, &element, wm, "element").await {
                     Ok(aimed) => return Ok(aimed),
-                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || err == FRONT_CHANGED => return Err(err),
+                    Err(err) if element.menu || err.contains("covered") || err.contains("closed") || [FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => return Err(err),
                     Err(err) => {
                         // The page re-rendered: the same label usually exists as a new object.
                         let scene = refresh_scene(shared, "relocate").await;
@@ -1119,7 +1122,7 @@ async fn resolve_inner(
         let scene = scene_for_lookup(shared, wm).await;
         if let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
-                Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
+                Err(err) if !err.contains("covered") && ![FRONT_CHANGED, GO_FIRST].contains(&err.as_str()) => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
                 }
                 other => return other,
@@ -1143,10 +1146,6 @@ async fn resolve_inner(
             (Some("global"), _) => {}
             (_, Some(cap)) => remap_point(&cap, space, &mut x, &mut y),
             (_, None) => return Err("coordinates need a dive_see capture first".into()),
-        }
-        if space == Some("global") && shared.lock().await.looks_first() {
-            // It was decided on a window that closed since, and nothing else says of which one it is.
-            return Err(LOOK_AGAIN.into());
         }
         let on = [DiveInputOp::PointerMoveAbs { x, y }];
         // A point of a picture is for the window that was there, wherever that one is now. Who does not say what
@@ -1259,7 +1258,7 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
         if only_a_menu {
             match &sent {
                 Ok(()) => aimed.window = Pinned::anywhere(&front.as_ref().expect("asked").id),
-                // No menu is there, so it was for that window: the request ends.
+                // No menu is there, so it was for that window.
                 Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => sent = try_send(shared, &ops, &aimed.window).await,
                 Err(_) => {}
             }
@@ -1840,6 +1839,7 @@ pub async fn run_steps(
     let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
     drop(time);
     let mut st = shared.lock().await;
+    st.was_told(report.error.as_deref());
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         // A refused or finished batch leaves nothing acting.
         st.status.phase = DivePhase::Idle;
