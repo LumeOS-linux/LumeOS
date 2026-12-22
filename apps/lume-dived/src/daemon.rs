@@ -4773,15 +4773,24 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_older_lume_comp_gets_no_shortcut() {
-        let (sock, seen) = fake_comp("comp25-shortcut", "comp25");
-        let shared = acting(&sock);
-        let mut events = shared.lock().await.events_tx.subscribe();
-        for said in ["minimiza a janela", "abre o firefox"] {
-            // the second one has a window open already, and only brings it to the front
+        // the second one has a window open already, and only brings it to the front
+        for (n, said) in ["minimiza a janela", "abre o firefox"].into_iter().enumerate() {
+            // Without the windows a shortcut is held, and the words go to the model instead.
+            let windows = || vec![Some(focused_on("firefox"))];
+            let (sock, seen) = fake_comp_showing(&format!("comp25-shortcut{n}"), "comp25", windows());
+            let shared = acting(&sock);
+            let mut events = shared.lock().await.events_tx.subscribe();
             start_prompt_turn(&shared, said.into(), None, None).await;
             assert_eq!(finished(&mut events).await, (false, SIGN_OUT.to_string()), "{said}");
+            assert_eq!(carried_out(&seen), Vec::<Value>::new(), "{said}");
+
+            let (sock, seen) = fake_comp_showing(&format!("comp26-shortcut{n}"), "ok", windows());
+            let shared = acting(&sock);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            start_prompt_turn(&shared, said.into(), None, None).await;
+            assert!(finished(&mut events).await.0, "{said}");
+            assert_eq!(carried_out(&seen).iter().filter(|r| r["op"] == "action").count(), 1, "{said}");
         }
-        assert_eq!(carried_out(&seen), Vec::<Value>::new());
     }
 
     #[tokio::test]
@@ -4817,7 +4826,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn in_an_older_session_no_model_is_asked() {
         // the way with tools, and the quick one
-        for (way, said) in [("deep", "compara os dois projetos"), ("fast", "o que tem nessa tela?")] {
+        // More words than a pipe holds: a model that is started and ended at once has to read them first,
+        // and so it is seen.
+        let long = format!("compara os dois projetos {}", "x".repeat(200_000));
+        for (way, said) in [("deep", long.as_str()), ("fast", "o que tem nessa tela?")] {
             let (sock, seen) = fake_comp(&format!("comp25-{way}"), "comp25");
             let shared = acting(&sock);
             let cli = FakeCli::new(&format!("comp25-{way}"));
