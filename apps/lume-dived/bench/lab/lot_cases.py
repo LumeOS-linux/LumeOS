@@ -10,7 +10,7 @@ import arena as lab
 from cases import Case, click, did, type_
 from late_cases import OTHER, STAMP, pressed, tell
 
-LEFT = ("Antes disso, digitei o texto e apertei Enter.", "Talvez o texto já tenha ido: confira na tela antes de pedir de novo.")
+LEFT = ("Antes disso, digitei o texto", "Talvez o texto já tenha ido")  # how both start: the rest of the words was still being chosen (16:10)
 
 
 def pointer_on_the_other(here):

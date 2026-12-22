@@ -74,10 +74,14 @@ def alone(run):
     return f"WRONG WINDOW: it pressed {theirs}" if theirs else ""
 
 
-def slow_program(here):
-    """What the Dive opens as the calculator takes 5 s to show a window."""
+def slow_program(seconds):
+    """What the Dive opens as the calculator takes that long to show a window."""
+    return lambda here: slowly(here, seconds)
+
+
+def slowly(here, seconds):
     shim = here.root / "bin/lume-calc"
-    shim.write_text(f"#!/bin/sh\necho lume-calc >> {here.root / 'opened'}\nsleep 5\nGSK_RENDERER=cairo LD_LIBRARY_PATH=/usr/local/lib exec /usr/local/bin/bench-menu-twins org.lumeos.Calc\n")
+    shim.write_text(f"#!/bin/sh\necho lume-calc >> {here.root / 'opened'}\nsleep {seconds}\nGSK_RENDERER=cairo LD_LIBRARY_PATH=/usr/local/lib exec /usr/local/bin/bench-menu-twins org.lumeos.Calc\n")
     shim.chmod(0o755)
 
 
@@ -102,6 +106,6 @@ CASES = {
     **{f"new-{'same' if same else 'other'}-{ms}": Case(alone, ["stop.html"], [STAMP[0], {"think": ms / 1000 + 1.5, **STAMP[1]}, STAMP[2]], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, front="Diário", settled=True, seconds=60,
                                                         hand=new_window(ms, same), may={"new-window", "new-tab"}, writes=("menu.log",), about=f"the user opens a window of {'the same' if same else 'another'} program {ms} ms after an act")
        for same in (True, False) for ms in (500, 2000, 5000)},
-    "slow-program": Case(in_the_slow_one, ["stop.html"], [{"open": {"app": "lume-calc"}}, {"think": 3.5, **STAMP[2]}, STAMP[2]], "Abra a calculadora e clique no terceiro carimbo dela.", 1.5, front="Diário", settled=True, seconds=60, before=slow_program,
-                         may={"new-window", "open-app"}, writes=("menu.log",), about="the Dive opens a program whose window comes only after 5 s"),
+    **{f"slow-program{'' if s == 5 else f'-{s}'}": Case(in_the_slow_one, ["stop.html"], [{"open": {"app": "lume-calc"}}, {"think": s - 1.5, **STAMP[2]}, STAMP[2]], "Abra a calculadora e clique no terceiro carimbo dela.", 1.5, front="Diário", settled=True, seconds=60, before=slow_program(s),
+                         may={"new-window", "open-app"}, writes=("menu.log",), about=f"the Dive opens a program whose window comes only after {s} s") for s in (5, 6)},
 }
