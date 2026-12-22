@@ -606,6 +606,13 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         } else {
             dispatch_request(req, &shared).await
         };
+        {
+            // Nobody says when a client outside a turn is done, so it does not keep the controls.
+            let mut st = shared.lock().await;
+            if !st.turn_open && !st.status.voice_listening && st.lease.take().is_some() {
+                st.set_lease_active(false);
+            }
+        }
         send_reply(&mut write_half, &reply).await?;
     }
 
@@ -3458,6 +3465,31 @@ mod tests {
         assert_eq!(after, Err(STOPPED.into()));
         assert_eq!((acquired(&seen), inputs(&seen)), (1, 1));
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"), "what is asked next acts again");
+    }
+
+    #[tokio::test]
+    async fn a_client_outside_a_turn_keeps_no_controls() {
+        let (sock, seen) = fake_comp("outside", "ok");
+        let shared = acting(&sock);
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(&shared)));
+        let (read, mut write) = client.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let steps = vec![json!({ "type": "key_combo", "keys": ["Tab"] })];
+        let ask = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
+        let ask = format!("{}\n", serde_json::to_string(&ask).unwrap());
+        write.write_all(ask.as_bytes()).await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        assert_eq!((acquired(&seen), inputs(&seen)), (1, 1));
+        {
+            let st = shared.lock().await;
+            assert!(st.lease.is_none() && !st.status.lease_active, "still connected, and nothing is held");
+        }
+        // during a turn the lease is of the turn
+        shared.lock().await.turn_open = true;
+        write.write_all(ask.as_bytes()).await.unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        assert!(shared.lock().await.lease.is_some());
     }
 
     #[tokio::test]
