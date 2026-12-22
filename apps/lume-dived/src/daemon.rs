@@ -50,7 +50,7 @@ use crate::eleven_realtime::{
 };
 use crate::glide::Halt;
 use crate::look::{self, Marks};
-use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, route_prompt};
+use crate::router::{FocusedWindowKind, ReflexAction, RouteDecision, normalize_pt, route_prompt};
 use crate::scene::{Scene, SceneClient};
 use crate::session;
 use crate::trace;
@@ -1032,7 +1032,10 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     }
     refresh_windows(shared).await;
     match window_action(shared, epoch, &comp, Action::Window(&action)).await {
-        Ok(()) => DaemonReply::ok(),
+        Ok(()) => match &action {
+            lume_wm::WmAction::FocusWindow { id } if !came_to_the_front(shared, epoch, id).await => DaemonReply::err(NOT_IN_FRONT),
+            _ => DaemonReply::ok(),
+        },
         Err(err) => DaemonReply::err(err),
     }
 }
@@ -1451,6 +1454,80 @@ fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmW
     })
 }
 
+/// What came of looking for the window the user named.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    One(String),
+    /// What the user reads: which one, or why none.
+    Ask(String),
+    None(String),
+}
+
+/// Whether `w` has all of `words` in its title and app, or, when `alike` will do, words that begin the same.
+fn is_called(w: &lume_wm::WmWindow, words: &[String], alike: bool) -> bool {
+    const ENOUGH: usize = 4;
+    let text = normalize_pt(&format!("{} {}", w.title, w.app_id));
+    let same = |part: &str, word: &str| {
+        part == word || alike && part.len().min(word.len()) >= ENOUGH && (part.starts_with(word) || word.starts_with(part))
+    };
+    words.iter().all(|word| text.split(' ').any(|part| same(part, word)))
+}
+
+/// The window with all of `words` in its title and app. Whole words first, and only when no window has
+/// them the ones that begin alike, as "orçamento" and "orçamentos". What may be a terminal is never one.
+fn window_named(wm: &WmState, words: &[String]) -> Found {
+    let may_come = |w: &&lume_wm::WmWindow| hands_off(w).is_none_or(may_be_shown);
+    let mut named: Vec<_> = wm.windows.iter().filter(|w| is_called(w, words, false)).collect();
+    if !named.iter().any(may_come) {
+        named = wm.windows.iter().filter(|w| is_called(w, words, true)).collect();
+    }
+    let shown: Vec<_> = named.iter().copied().filter(may_come).collect();
+    match shown[..] {
+        [w] => Found::One(w.id.clone()),
+        [] => Found::None(match named.iter().find_map(|w| hands_off(w)) {
+            Some(TERMINALS_OFF) => "Essa janela é um terminal, e o Dive não mexe em terminais.".into(),
+            Some(_) => "O Dive não reconheceu o programa dessa janela, então não mexe nela.".into(),
+            None => format!("Não achei a janela «{}».", words.join(" ")),
+        }),
+        _ => {
+            const MOST: usize = 3;
+            let name = |w: &lume_wm::WmWindow| {
+                let title = if w.title.trim().is_empty() { &w.app_id } else { &w.title };
+                let short: String = title.chars().take(40).collect();
+                format!("«{short}{}»", if short.len() < title.len() { "…" } else { "" })
+            };
+            if shown.iter().all(|w| w.title == shown[0].title) {
+                return Found::Ask(format!("São {} janelas com o nome {}. Qual delas? Clique na certa.", shown.len(), name(shown[0])));
+            }
+            let names: Vec<String> = shown.iter().take(MOST).map(|w| name(w)).collect();
+            let more = if shown.len() > MOST { format!(" ou mais {}", shown.len() - MOST) } else { String::new() };
+            Found::Ask(format!("Qual janela: {}{more}?", names.join(", ")))
+        }
+    }
+}
+
+const NOT_IN_FRONT: &str = "A janela não veio para a frente.";
+const RENAMED: &str = "A janela mudou de nome enquanto vinha para a frente. Confira se é a certa.";
+
+/// Whether the window `id` has the focus, for up to half a second: lume-comp taking an order is no proof.
+async fn came_to_the_front(shared: &Arc<Mutex<SharedState>>, epoch: u64, id: &str) -> bool {
+    let until = Instant::now() + Duration::from_millis(500);
+    let comp = { shared.lock().await.comp.clone() };
+    loop {
+        if let Ok(now) = comp.snapshot().await {
+            let there = in_front(&now).is_some_and(|w| w.id == id);
+            update_wm_state(&mut *shared.lock().await, now);
+            if there {
+                return true;
+            }
+        }
+        if Instant::now() >= until || !shared.lock().await.may_act(epoch) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Why a window action is refused when it would bring up a terminal, or what may be one. Putting
 /// one away is fine.
 pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
@@ -1601,7 +1678,10 @@ fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig
         (RouteDecision::Reflex(ReflexAction::Input { ops, .. }), Some(wm)) => input_target(wm, config, ops).err(),
         (
             RouteDecision::Reflex(
-                ReflexAction::Input { .. } | ReflexAction::FocusedWindow { .. } | ReflexAction::OpenOrFocusApp { .. },
+                ReflexAction::Input { .. }
+                | ReflexAction::FocusedWindow { .. }
+                | ReflexAction::OpenOrFocusApp { .. }
+                | ReflexAction::GoToWindow { .. },
             ),
             None,
         ) => Some(FRONT_UNREAD.into()),
@@ -1747,8 +1827,11 @@ async fn start_prompt_turn(
                 drop(st);
 
                 let (ok, err_msg) = if let Some(id) = existing_id {
-                    let focus = lume_wm::WmAction::FocusWindow { id };
-                    let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    let focus = lume_wm::WmAction::FocusWindow { id: id.clone() };
+                    let mut done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    if done.is_ok() && !came_to_the_front(shared, epoch, &id).await {
+                        done = Err(NOT_IN_FRONT.into());
+                    }
                     if done.is_ok() {
                         show_done(shared, epoch, vec![cursor]).await;
                     }
@@ -1761,6 +1844,28 @@ async fn start_prompt_turn(
                     reply
                 } else {
                     err_msg.unwrap_or_else(|| format!("Failed to open {display_name}"))
+                };
+                return finish_reflex_turn(shared, turn, ok, summary).await;
+            }
+            RouteDecision::Reflex(ReflexAction::GoToWindow { words }) => {
+                let (comp, found) = (st.comp.clone(), window_named(&st.wm_state, &words));
+                drop(st);
+                let (ok, summary) = match found {
+                    Found::One(id) => {
+                        let focus = lume_wm::WmAction::FocusWindow { id: id.clone() };
+                        match window_action(shared, epoch, &comp, Action::Window(&focus)).await {
+                            Ok(()) if came_to_the_front(shared, epoch, &id).await => {
+                                // Its title may have changed since it was looked for, as when a page loads.
+                                let st = shared.lock().await;
+                                let named = in_front(&st.wm_state).is_some_and(|w| w.id == id && is_called(w, &words, true));
+                                if named { (true, "Pronto.".into()) } else { (false, RENAMED.into()) }
+                            }
+                            Ok(()) => (false, NOT_IN_FRONT.into()),
+                            Err(err) => (false, err),
+                        }
+                    }
+                    Found::Ask(which) => (true, which),
+                    Found::None(why) => (false, why),
                 };
                 return finish_reflex_turn(shared, turn, ok, summary).await;
             }
@@ -4971,6 +5076,88 @@ sys.stdin.read()
         nothing.windows[0].focused = false;
         nothing.focused_window = None;
         assert!(!asks("shown-nowhere", "minimiza", vec![Some(nothing)]).await.2);
+    }
+
+    /// Windows with a title, the first of them in front.
+    fn with_titles(windows: &[(&str, &str, &str)], front: &str) -> WmState {
+        let windows = windows.iter().map(|(id, app, title)| WmWindow { title: (*title).into(), ..window(id, app, (0, 0, 800, 600), *id == front) });
+        WmState { windows: windows.collect(), focused_window: Some(front.into()), ..WmState::default() }
+    }
+
+    const SCREEN: [(&str, &str, &str); 6] = [
+        ("1", "firefox", "Receita de bolo — Mozilla Firefox"),
+        ("2", "firefox", "Mapa da serra — Mozilla Firefox"),
+        ("3", "google-chrome", "Orçamentos 2026 - Google Chrome"),
+        ("4", "foot", "servidor"),
+        ("5", "google-chrome", "Agenda de Ana - Google Chrome"),
+        ("6", "google-chrome", "Agenda de Bia - Google Chrome"),
+    ];
+
+    #[test]
+    fn a_window_is_found_by_the_words_the_user_says() {
+        let wm = with_titles(&SCREEN, "1");
+        let found = |words: &str| window_named(&wm, &words.split(' ').map(str::to_string).collect::<Vec<_>>());
+        for (words, id) in [("mapa", "2"), ("orcamento", "3"), ("mapa firefox", "2"), ("agenda bia", "6"), ("receita bolo", "1")] {
+            assert_eq!(found(words), Found::One(id.into()), "{words}");
+        }
+        assert_eq!(found("agenda"), Found::Ask("Qual janela: «Agenda de Ana - Google Chrome», «Agenda de Bia - Google Chrome»?".into()));
+        assert_eq!(found("chrome"), Found::Ask("Qual janela: «Orçamentos 2026 - Google Chrome», «Agenda de Ana - Google Chrome», «Agenda de Bia - Google Chrome»?".into()));
+        assert_eq!(found("banco"), Found::None("Não achei a janela «banco».".into()));
+        assert_eq!(found("mapa chrome"), Found::None("Não achei a janela «mapa chrome».".into()));
+        assert!(matches!(found("servidor"), Found::None(why) if why.contains("é um terminal")));
+        let twins = with_titles(&[("1", "firefox", "Mapa"), ("2", "google-chrome", "Mapa")], "1");
+        assert_eq!(window_named(&twins, &["mapa".into()]), Found::Ask("São 2 janelas com o nome «Mapa». Qual delas? Clique na certa.".into()));
+        assert_eq!(window_named(&twins, &["mapa".into(), "chrome".into()]), Found::One("2".into()));
+        // a terminal is no candidate beside another window
+        let two = with_titles(&[("1", "firefox", "Mapa"), ("2", "foot", "mapa")], "2");
+        assert_eq!(window_named(&two, &["mapa".into()]), Found::One("1".into()));
+    }
+
+    #[tokio::test]
+    async fn the_window_the_user_names_comes_up_without_the_model() {
+        let (before, after) = (with_titles(&SCREEN, "1"), with_titles(&SCREEN, "2"));
+        let focus = json!({ "op": "action", "action": { "type": "focus_window", "id": "2" } });
+        // it takes a moment to come up, and only then it is done
+        let states = vec![Some(before.clone()), Some(before.clone()), Some(before.clone()), Some(after)];
+        let (acts, end, _) = asks("go-window", "Vá para a janela do mapa.", states).await;
+        assert_eq!((acts, end.as_deref()), (vec![focus.clone()], Some("Pronto.")));
+        // lume-comp took the order and another window stays in front
+        let (acts, end, _) = asks("go-stuck", "vai pra janela do mapa", vec![Some(before.clone())]).await;
+        assert_eq!((acts, end.as_deref()), (vec![focus], Some(NOT_IN_FRONT)));
+        for (at, (prompt, says)) in [("vai para a janela da agenda", "Qual janela"), ("vai para a janela do banco", "Não achei"), ("vai para a janela do servidor", "terminal")].into_iter().enumerate() {
+            let (acts, end, _) = asks(&format!("go-none-{at}"), prompt, vec![Some(before.clone())]).await;
+            assert!(acts.is_empty() && end.as_deref().is_some_and(|end| end.contains(says)), "{prompt}: {acts:?} {end:?}");
+        }
+        // its page went on to another one meanwhile
+        let mut other = with_titles(&SCREEN, "2");
+        other.windows[1].title = "Banco — Mozilla Firefox".into();
+        let (acts, end, _) = asks("go-renamed", "vai para a janela do mapa", vec![Some(before.clone()), Some(other)]).await;
+        assert_eq!((acts.len(), end.as_deref()), (1, Some(RENAMED)));
+        // the shortcut to an app is no surer that it worked
+        for (name, front, end_is) in [("go-app", "1", "Abrindo Firefox."), ("go-app-stuck", "3", NOT_IN_FRONT)] {
+            let states = vec![Some(with_titles(&SCREEN, "3")), Some(with_titles(&SCREEN, front))];
+            let (acts, end, showed) = asks(name, "foca no firefox", states).await;
+            assert_eq!((acts.len(), end.as_deref(), showed), (1, Some(end_is), front == "1"), "{name}");
+        }
+        // to close, minimize or enlarge a window by its name is not to go there
+        for (at, prompt) in ["fecha a janela do mapa", "minimiza a janela do mapa", "maximiza a janela do mapa"].into_iter().enumerate() {
+            let (acts, end, _) = asks(&format!("go-other-{at}"), prompt, vec![Some(before.clone())]).await;
+            assert!(acts.is_empty() && end.is_none(), "{prompt}: {acts:?} {end:?}");
+            assert!(says(&format!("go-other-model-{at}"), prompt, vec![Some(before.clone())]).await.0, "{prompt}: it is for the model");
+        }
+        // windows that cannot be read are not looked through: the model is asked
+        assert!(says("go-unread", "vai para a janela do mapa", vec![None]).await.0);
+    }
+
+    #[tokio::test]
+    async fn a_model_reads_that_the_window_it_asked_for_did_not_come_up() {
+        let focus = lume_wm::WmAction::FocusWindow { id: "2".into() };
+        for (name, front) in [("model-front", "2"), ("model-stuck", "1")] {
+            let (sock, _) = fake_comp_showing(name, "ok", vec![Some(with_titles(&SCREEN, "1")), Some(with_titles(&SCREEN, front))]);
+            let shared = acting(&sock);
+            let reply = execute_window_action(&shared, focus.clone()).await;
+            assert_eq!(reply.error.as_deref(), (front == "1").then_some(NOT_IN_FRONT), "{name}");
+        }
     }
 
     #[test]

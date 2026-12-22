@@ -50,6 +50,8 @@ pub enum ReflexAction {
         badge: String,
         reply: String,
     },
+    /// The user named an open window: the words to look for in its title and app.
+    GoToWindow { words: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +222,7 @@ fn match_reflex(prompt: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
     }
     let built_in = match_scroll_reflex(&words).or_else(|| match_shortcut_reflex(&words));
     let Some(app) = match_app_launch_reflex(&words, aliases) else {
-        return built_in;
+        return built_in.or_else(|| match_window_reflex(&words));
     };
     // An app called "topo" or "nova aba" does not take the command over, nor the command the app: the model asks.
     // "vai pro final" is short for "vai pro final da página", so an app called "final" is in doubt too.
@@ -542,6 +544,29 @@ fn match_app_launch_reflex(words: &[&str], aliases: &[AppAlias]) -> Option<Refle
     })
 }
 
+/// "vai para a janela do mapa", "foca na janela do orçamento no firefox". The word "janela" has to be there:
+/// "vai para o mapa" may be of the page. A second request, or a place on the screen, is for the model.
+fn match_window_reflex(words: &[&str]) -> Option<ReflexAction> {
+    const GO: &[&str] = &[
+        "vai|va|ir|volta|volte|voltar|muda|mude|mudar|troca|troque|trocar para|pra [a] janela do|da|de|dos|das",
+        "foca|foque|focar [a|na] janela do|da|de|dos|das",
+        "mostra|mostre|mostrar|traz|traga|trazer [a] janela do|da|de|dos|das",
+        "go|switch to the window of",
+    ];
+    const NOT_A_NAME: &[&str] = &[
+        "e", "depois", "entao", "and", "then", "lado", "cima", "baixo", "tras", "frente", "fundo", "meio", "esquerda", "direita", "antes",
+    ];
+    const BETWEEN: &[&str] = &["o", "a", "os", "as", "de", "do", "da", "dos", "das", "no", "na", "nos", "nas"];
+    let words: Vec<String> = words.iter().map(|w| normalize_pt(w)).collect();
+    let words: Vec<&str> = words.iter().flat_map(|w| w.split(' ')).collect();
+    let (_, name) = (3..words.len()).map(|i| words.split_at(i)).find(|(go, _)| says_any(GO, go))?;
+    if name.len() > 6 || name.iter().any(|w| NOT_A_NAME.contains(w)) {
+        return None;
+    }
+    let words: Vec<String> = name.iter().filter(|w| !BETWEEN.contains(w)).map(|w| (*w).to_string()).collect();
+    (!words.is_empty()).then_some(ReflexAction::GoToWindow { words })
+}
+
 /// The name of an app as the request would carry it. None when no request can: "C++" is not "c", and "o" is
 /// the article in front of a name.
 fn spoken_name(spoken: &str) -> Option<String> {
@@ -601,7 +626,7 @@ fn app_named(target: &str, opens: bool, aliases: &[AppAlias]) -> Option<ReflexAc
 }
 
 /// Lowercases and strips Portuguese accents + punctuation for reliable keyword matching.
-fn normalize_pt(input: &str) -> String {
+pub(crate) fn normalize_pt(input: &str) -> String {
     let is_mark = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
     let spaced: String =
         input.chars().filter(|c| !is_mark(c)).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
@@ -756,6 +781,7 @@ mod tests {
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { command, .. }) => {
                 format!("reflex:open_app:{command}")
             }
+            RouteDecision::Reflex(ReflexAction::GoToWindow { words }) => format!("reflex:window:{}", words.join(" ")),
             RouteDecision::Reflex(ReflexAction::FocusedWindow { kind, .. }) => match kind {
                 FocusedWindowKind::Minimize => "reflex:minimize".into(),
                 FocusedWindowKind::ToggleFullscreen => "reflex:fullscreen".into(),
@@ -834,7 +860,7 @@ mod tests {
                 | "reflex:fullscreen"
                 | "reflex:maximize"
                 | "reflex:close_window"
-        ) || label.starts_with("reflex:open_app:")
+        ) || label.starts_with("reflex:open_app:") || label.starts_with("reflex:window:")
     }
 
     #[test]
@@ -1025,6 +1051,27 @@ mod tests {
         ("desfaça", "reflex:undo"),
         ("fullscreen", "reflex:fullscreen"),
     ];
+
+    #[test]
+    fn a_window_the_user_names_is_looked_for_without_the_model() {
+        for (said, words) in [
+            ("Vá para a janela do mapa.", "mapa"),
+            ("vai pra janela do orçamento", "orcamento"),
+            ("foca na janela da agenda da Bia", "agenda bia"),
+            ("pode trazer a janela do mapa no firefox, por favor", "mapa firefox"),
+        ] {
+            assert_eq!(decision_label(&route_prompt(said, true, &[])), format!("reflex:window:{words}"), "{said}");
+        }
+        // another request in it, a place, something to open or close, or a question
+        for said in [
+            "vai para a janela do mapa e clica em salvar", "vai para a janela do lado", "vai para a janela de cima", "vai para o mapa",
+            "abre uma janela do chrome", "fecha a janela do mapa", "não vai para a janela do mapa", "vai para a janela do mapa?",
+            "abre a janela anônima",
+        ] {
+            assert_eq!(decision_label(&route_prompt(said, true, &[])), "model:fast", "{said}");
+        }
+        assert_eq!(decision_label(&route_prompt("vai para a janela do mapa", false, &[])), "model:fast", "Guide only looks");
+    }
 
     #[test]
     fn plain_commands_fire_with_and_without_courtesy() {

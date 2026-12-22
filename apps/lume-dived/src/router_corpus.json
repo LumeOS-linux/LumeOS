@@ -1956,7 +1956,7 @@
     "id": "bnc-14",
     "category": "bench_like",
     "prompt": "Vá para a janela do mapa.",
-    "expected": "model:fast",
+    "expected": "reflex:window:mapa",
     "destructive": false,
     "debatable": false,
     "reason": "Focus window by title from cases.py"
