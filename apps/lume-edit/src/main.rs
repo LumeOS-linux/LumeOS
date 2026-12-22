@@ -34,6 +34,7 @@ mod recent;
 mod find;
 mod lines;
 mod session;
+mod sidebar;
 mod view;
 mod watch;
 
@@ -187,6 +188,7 @@ pub enum Message {
     Nop,
     Dbus(dbus::Event),
     Recent(recent::Message),
+    Sidebar(sidebar::Message),
     Session(session::Msg),
 }
 
@@ -213,6 +215,7 @@ pub struct App {
     /// asked again when the window first takes focus.
     focus_pending: bool,
     recent: recent::State,
+    sidebar: sidebar::Sidebar,
     /// The auto-scroll speed and a counter that restarts its timer.
     auto_scroll: Option<(f32, u32)>,
     find: find::Find,
@@ -278,7 +281,9 @@ impl App {
         self.recent.close();
         self.doc().tab.editor.lock().unwrap().set_redraw(true);
         self.find.on_buffer_changed(&self.docs[self.active].tab, &self.config);
-        Task::batch([self.update_title(), widget::text_input::focus(self.text_box_id.clone())])
+        let path = self.doc().path().map(PathBuf::from);
+        let sidebar = self.sidebar.follow(path.as_deref());
+        Task::batch([self.update_title(), sidebar, widget::text_input::focus(self.text_box_id.clone())])
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -513,6 +518,7 @@ impl Application for App {
         let mut config = editor_config(core.system_is_dark());
         let config_handler = menu::config_handler();
         let options = menu::load(config_handler.as_ref(), &mut config);
+        let sidebar = sidebar::Sidebar::new(config_handler.as_ref());
         let mut app = App {
             core,
             config,
@@ -531,6 +537,7 @@ impl Application for App {
             closed: Vec::new(),
             focus_pending: true,
             recent: recent::State::default(),
+            sidebar,
             auto_scroll: None,
             find: find::Find::new(),
             close: close::State::default(),
@@ -641,16 +648,19 @@ impl Application for App {
         }
         // Each part always has its place in the column, empty or not, so the
         // text box keeps its own, and its state with it.
+        let beside = self.sidebar.width(now);
         let column = widget::column::with_children(vec![
-            self.toolbar(&look),
+            self.toolbar(&look, beside),
             tabs,
             self.find.view(&self.config, &look).map(Message::Find),
             banner,
             widget::container(text).width(Length::Fill).height(Length::Fill).into(),
             self.footer(&look),
         ]);
+        let column = widget::container(column).width(Length::Fill).height(Length::Fill);
+        let row = widget::row::with_children(vec![self.sidebar.view(doc.path(), &look, now), column.into()]);
         let window =
-            widget::container(column).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
+            widget::container(row).width(Length::Fill).height(Length::Fill).class(view::fill(view::surface));
         // Always a stack, a popover on top when open: the root never changes
         // kind, so the text box keeps its state (focus) when a popover goes.
         let overlay = if self.menu {
@@ -660,7 +670,7 @@ impl Application for App {
         } else {
             widget::Space::new().into()
         };
-        iced::widget::Stack::with_children(vec![window.into(), overlay])
+        iced::widget::Stack::with_children(vec![window.into(), self.lights(&look), overlay])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -698,7 +708,7 @@ impl Application for App {
             );
         }
         // Frames only while something animates.
-        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) || self.find.moving() {
+        if self.menu_anim.is_some() || self.tab_motion.running(Instant::now()) || self.find.moving() || self.sidebar.moving() {
             subscriptions.push(iced::window::frames().map(|_| Message::Frame));
         }
         // One frame, only while the current tab waits for its restored cursor.
@@ -993,6 +1003,13 @@ impl App {
                 recent::Action::Open(path) => return self.open_path(path),
                 recent::Action::Browse => return self.update(Message::OpenDialog),
             },
+            Message::Sidebar(sidebar::Message::Toggle) => {
+                self.sidebar.toggle(self.config_handler.as_ref());
+                let path = self.doc().path().map(PathBuf::from);
+                return self.sidebar.follow(path.as_deref());
+            }
+            Message::Sidebar(sidebar::Message::Open(path)) => return self.open_path(path),
+            Message::Sidebar(msg) => return self.sidebar.update(msg),
             Message::Session(msg) => return self.session.update(msg, &self.docs, self.active, self.zoom),
         }
         Task::none()

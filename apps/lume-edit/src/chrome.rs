@@ -192,7 +192,8 @@ fn one_line<'a>(content: &'a str, style: Style, bold: bool, color: Color) -> tex
 }
 
 impl App {
-    pub(crate) fn toolbar(&self, look: &Look) -> Element<'_, Message> {
+    /// `beside`: how much of the lights' room the sidebar takes.
+    pub(crate) fn toolbar(&self, look: &Look, beside: f32) -> Element<'_, Message> {
         let doc = self.doc();
         let cap = capsule_look(look);
         let mut name = widget::row::with_capacity(2)
@@ -206,9 +207,16 @@ impl App {
             heading = heading.push(one_line(&doc.folder, Style::Subheadline, false, look.subtle));
         }
         let row = widget::row::with_children(vec![
-            lume_ui::lights::view(self.lights, look.dark, Message::Lights),
-            // The title starts at TITLE_X; the row's spacing is on both sides.
-            widget::Space::new().width(unified::TITLE_X - lume_ui::unified::LIGHTS_END - 2.0 * unified::SPACING).into(),
+            glass::capsule(
+                icon_button(
+                    sym::SIDEBAR_LEFT,
+                    false,
+                    Some(Message::Sidebar(crate::sidebar::Message::Toggle)),
+                    &cap,
+                ),
+                cap,
+            )
+            .into(),
             heading.into(),
             glass::group(
                 vec![
@@ -238,8 +246,18 @@ impl App {
         let strip = widget::container(row)
             .width(Length::Fill)
             .height(unified::STRIP_H)
-            .padding(Padding { left: lume_ui::lights::LEFT, right: SIDE, ..Padding::ZERO });
+            .padding(Padding { left: (unified::LIGHTS_W + 4.0 - beside).max(SIDE), right: SIDE, ..Padding::ZERO });
         lume_ui::unified::strip(strip, Message::Drag, Message::ToggleMaximize)
+    }
+
+    /// The window's lights, over its corner whatever is under them.
+    pub(crate) fn lights(&self, look: &Look) -> Element<'_, Message> {
+        let lights = lume_ui::lights::view(self.lights, look.dark, Message::Lights);
+        widget::container(lights)
+            .height(unified::STRIP_H)
+            .align_y(Alignment::Center)
+            .padding(Padding { left: lume_ui::lights::LEFT, ..Padding::ZERO })
+            .into()
     }
 
     /// The tabs, when there is more than one.
