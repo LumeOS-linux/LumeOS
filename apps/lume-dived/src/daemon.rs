@@ -3167,6 +3167,13 @@ pub(crate) mod tests {
                             Some("dive_input") if !req["target_window_id"].is_string() || req["target_pinned"] != true => {
                                 json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
                             }
+                            // it never answers
+                            Some("dive_input") if req["ops"].to_string().contains("mute") => std::future::pending().await,
+                            // the user held a key all along
+                            Some("dive_input") if req["ops"].to_string().contains("late") => {
+                                tokio::time::sleep(Duration::from_millis(2200)).await;
+                                json!({ "ok": false, "error": "refused: a key is held", "reason": "key_held", "ops_done": 0, "typed": 3 })
+                            }
                             // it goes away in the middle of a text
                             Some("dive_input") if req["ops"].to_string().contains("dies") => return,
                             // the user holds Enter: the text stops there
@@ -3742,6 +3749,48 @@ pub(crate) mod tests {
         let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
         assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{reply:?}");
         assert!(reply.error.as_deref().is_some_and(|err| err.starts_with(NOT_KNOWN)), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_text_is_waited_for_but_not_for_ever() {
+        let steps = |text: &str| vec![json!({ "type": "type_text", "text": text }), json!({ "type": "key", "key": "Return" })];
+        let ask = |text: &str| ClientRequest::McpSteps { steps: steps(text), reason: None, coord_space: None };
+        for (text, said) in [("late", "3 characters"), ("mute", NOT_KNOWN)] {
+            let (sock, seen) = fake_comp_showing(&format!("answer-{text}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reply = tokio::time::timeout(Duration::from_secs(15), dispatch_request(ask(text), &shared)).await.expect("it ends");
+            assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{text}: {reply:?}");
+            assert!(reply.error.as_deref().is_some_and(|err| err.contains(said)), "{text}: {reply:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn esc_twice_does_not_wait_for_the_text() {
+        let (sock, seen) = fake_comp_showing("esc-text", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        // the wait for all of it would be 13 s, and a second part comes after
+        let step = json!({ "type": "type_text", "text": format!("mute{}", "a".repeat(9000)), "submit": true });
+        let ask = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: None };
+        let typing = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { dispatch_request(ask, &shared).await }
+        });
+        let sent = async {
+            while inputs(&seen) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), sent).await.expect("the first part goes out");
+        let lease = seen.lock().unwrap().iter().find_map(|r| (r["op"] == "dive_input").then(|| r["lease_id"].as_u64())).flatten().unwrap();
+        let pressed = Instant::now();
+        on_lease_aborted(&mut *shared.lock().await, lease, DiveAbortReason::DoubleEscape);
+        while !typing.is_finished() && pressed.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let took = pressed.elapsed();
+        let reply = tokio::time::timeout(Duration::from_secs(15), typing).await.expect("it ends").unwrap();
+        assert!(!reply.ok && took < Duration::from_secs(1), "{took:?} {reply:?}");
+        assert_eq!(inputs(&seen), 1, "no other part and no Enter");
     }
 
     #[tokio::test]

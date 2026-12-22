@@ -17,8 +17,16 @@ use crate::protocol::{
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
-/// A text is answered once it is typed: up to 1.2 s, and 1 s more for a key that the user holds.
+/// A text is answered once it is typed: `lume-comp` means to take 1.2 s for any, and waits 1 s more for a key
+/// that the user holds.
 const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for the answer to `ops`. A busy `lume-comp` may type slower than it means to (some
+/// 2500 letters had come when 2 s were over), so each byte of text gives it 1 ms more. A stop does not wait for any of this.
+fn answer_within(ops: &[DiveInputOp]) -> Duration {
+    let texts = ops.iter().filter_map(|op| if let DiveInputOp::TypeText { text } = op { Some(text.len() as u64) } else { None });
+    texts.map(Duration::from_millis).reduce(|all, more| all + more).map_or(IO_TIMEOUT, |typing| TYPING_TIMEOUT + typing)
+}
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 
 /// Returns the `lume-comp` IPC Unix socket path (`$LUME_COMP_SOCK` if set and
@@ -706,8 +714,7 @@ impl DiveLeaseClient {
     /// when it began: `lume-comp` refuses the batch when a pointer op would land elsewhere or the keyboard
     /// focus is on another window. There is no way to send one without a window.
     pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
-        let types = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
-        let limit = if types { TYPING_TIMEOUT } else { IO_TIMEOUT };
+        let limit = answer_within(&ops);
         let target_window_id = Some(target_window_id.to_string());
         let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
         let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
@@ -1019,6 +1026,16 @@ mod tests {
         }
         let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
         assert!(half.to_string().contains("7 characters"), "{half}");
+    }
+
+    #[test]
+    fn the_wait_for_a_text_grows_with_it() {
+        let text = |len: usize| DiveInputOp::TypeText { text: "a".repeat(len) };
+        let key = || DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
+        assert_eq!(answer_within(&[key()]), IO_TIMEOUT);
+        assert_eq!(answer_within(&[key(), text(0), key()]), TYPING_TIMEOUT);
+        // the most in one batch, at 2500 letters in 2 s
+        assert!(answer_within(&[key(), text(8192)]) > Duration::from_millis(8192 * 1000 / 1250));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
@@ -856,15 +857,23 @@ async fn ensure_focus(
     error.map_or(Ok(()), Err)
 }
 
+/// `err` with what was done before it. A stop of the user says nothing more.
+fn after_text(done: &str, err: String) -> String {
+    if err == STOPPED { err } else { format!("{done}: {err}") }
+}
+
 /// The most that lume-comp takes in one batch, in bytes.
 const TEXT_BATCH: usize = 8192;
 
-/// `text` in pieces of up to [`TEXT_BATCH`], and at least one.
+/// `text` in pieces of up to [`TEXT_BATCH`], and at least one. What is read as one character (an emoji made of
+/// several, a letter and its accent, CR LF) stays in one piece.
 fn in_parts(text: &str) -> Vec<&str> {
     let (mut parts, mut rest) = (Vec::new(), text);
     while rest.len() > TEXT_BATCH {
-        let at = (0..=TEXT_BATCH).rev().find(|at| rest.is_char_boundary(*at)).unwrap_or(rest.len());
-        let (part, more) = rest.split_at(at);
+        let whole = rest.grapheme_indices(true).map(|(at, _)| at).take_while(|at| *at <= TEXT_BATCH).last();
+        // One character longer than a batch is no text; it still goes.
+        let at = whole.filter(|at| *at > 0).or_else(|| (1..=TEXT_BATCH).rev().find(|at| rest.is_char_boundary(*at)));
+        let (part, more) = rest.split_at(at.unwrap_or(rest.len()));
         parts.push(part);
         rest = more;
     }
@@ -890,6 +899,7 @@ async fn type_all(
         let ops: Vec<DiveInputOp> = before.take().into_iter().chain([typing]).chain(last).collect();
         send(shared, &ops, window).await.map_err(|err| match gone {
             0 => err,
+            _ if err == STOPPED => err,
             _ => format!("the first {gone} characters of the text are typed and the rest is not, so do not type it all again: {err}"),
         })?;
         gone += part.chars().count();
@@ -932,7 +942,7 @@ async fn type_into(
             break shown;
         }
         retried = true;
-        type_all(shared, Some(select_all()), text, None, window).await.map_err(|err| format!("the text was typed but not as asked, and then: {err}"))?;
+        type_all(shared, Some(select_all()), text, None, window).await.map_err(|err| after_text("the text was typed but not as asked, and then", err))?;
     };
     let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| not_shown(&element.name, s));
     trace::emit(
@@ -1283,7 +1293,7 @@ async fn run_step(
             ensure_focus(shared, &window, &element).await.map_err(said)?;
             type_into(shared, &window, &element, text).await.map_err(said)?;
             if *submit {
-                send(shared, &[enter], &window).await.map_err(|err| format!("the text was typed, but Enter was not pressed: {err}"))?;
+                send(shared, &[enter], &window).await.map_err(|err| after_text("the text was typed, but Enter did not follow", err))?;
             }
             Ok(typed_line(*submit))
         }
@@ -1308,6 +1318,23 @@ mod tests {
             let Step::Click { at, count, .. } = parse_step(&raw).unwrap() else { panic!() };
             assert_eq!((at.element, count), (Some(3042), 1));
         }
+    }
+
+    #[test]
+    fn a_long_text_is_cut_between_characters() {
+        // a family, a flag, a letter with an accent of its own and a line break, across every offset of the cut
+        for whole in ["👨\u{200d}👩\u{200d}👧", "🇧🇷", "e\u{301}", "\r\n", "é"] {
+            for before in TEXT_BATCH - whole.len()..=TEXT_BATCH {
+                let text = format!("{}{whole}{}", "a".repeat(before), "b".repeat(TEXT_BATCH));
+                let parts = in_parts(&text);
+                assert_eq!(parts.concat(), text);
+                assert!(parts.iter().all(|part| part.len() <= TEXT_BATCH), "{whole:?}");
+                assert_eq!(parts.iter().filter(|part| part.contains(whole)).count(), 1, "{whole:?} after {before}");
+            }
+        }
+        assert_eq!((in_parts(""), in_parts("oi")), (vec![""], vec!["oi"]));
+        let endless = format!("e{}", "\u{301}".repeat(TEXT_BATCH));
+        assert_eq!(in_parts(&endless).concat(), endless);
     }
 
     #[test]
