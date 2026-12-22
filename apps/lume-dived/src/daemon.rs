@@ -2133,7 +2133,8 @@ async fn run_claude_skydive_loop(
             }
             if !plan.ops.is_empty() {
                 // What it saw in front, unless it has just opened or brought up something else itself.
-                let began = in_front(&wm_state).filter(|_| !mutated_ui).map(Pinned::at);
+                // A scroll that says no place was decided by the picture as well.
+                let began = in_front(&wm_state).filter(|_| !mutated_ui).map(|w| Pinned { seen: frame.sight.clone(), ..Pinned::at(w) });
                 let res =
                     run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice, began).await;
                 mutated_ui = true;
@@ -4789,6 +4790,16 @@ pub(crate) mod tests {
     /// A window that is somewhere else at each answer.
     fn restless() -> Vec<Option<WmState>> {
         (0..400).map(|at| Some(alone("1", "firefox", (at % 2, 0, 800, 600)))).collect()
+    }
+
+    #[tokio::test]
+    async fn a_scroll_that_says_no_place_is_by_the_picture_too() {
+        let [out, dropped] = behind_in_front();
+        let scrolls = r#"{"say":"Pronto.","ops":[{"type":"scroll","dy":300}],"continue_loop":false}"#;
+        // let go while the model thinks: it looks again, and then scrolls what is in front
+        let ended = interrupted_by("scroll-seal", &[scrolls], vec![Some(out)], vec![dropped]).await;
+        assert_eq!((ended.0, ended.2), (true, 2), "{}", ended.1);
+        assert!(!ended.3.is_empty() && ended.3.iter().all(|to| to == "behind"), "{:?}", ended.3);
     }
 
     #[tokio::test]
