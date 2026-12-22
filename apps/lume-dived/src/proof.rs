@@ -10,6 +10,9 @@ use lume_dive_core::protocol::ClientRequest;
 pub const UNTOUCHED: &str = "Não mexi na tela.";
 pub const ONLY_MARKED: &str = "Só marquei na tela.";
 
+/// Of an action whose end nobody knows: every model that hears of it hears this.
+pub const MAY_HAVE_HAPPENED: &str = "UNKNOWN: it may have happened. Do NOT do it again, by any way";
+
 /// What became of one action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fate {
@@ -34,7 +37,7 @@ impl Fate {
             Self::Ran => "sent, and no effect of it was seen: do NOT do it again",
             Self::Nothing => "NOT done: nothing was sent",
             Self::Refused => "REFUSED: do not try it some other way",
-            Self::Unknown => "UNKNOWN: it may have happened. Do NOT do it again, by any way",
+            Self::Unknown => MAY_HAVE_HAPPENED,
         }
     }
 }
@@ -265,6 +268,11 @@ impl Proof {
         let act = self.acts.iter().find(|act| matches!(act.fate, None | Some(Fate::Unknown)))?;
         let why = act.why.map(|why| format!(" Motivo: {why}.")).unwrap_or_default();
         Some(format!("Não consegui confirmar isto: {}.{why} Confira na tela.", act.what))
+    }
+
+    /// Whether something may have happened and nobody knows.
+    pub fn is_in_doubt(&self) -> bool {
+        self.acts.iter().any(|act| matches!(act.fate, None | Some(Fate::Unknown)))
     }
 
     /// Everything so far for a model that was not there, in order. All in the words of the Dive but the

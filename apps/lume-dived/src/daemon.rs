@@ -2880,8 +2880,12 @@ fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str) -> Result<Opti
 const RAN: &str = "all the actions of your last reply ran";
 
 /// The same for the model, in fixed words: no name, address or title goes back into its conversation.
-fn outcome_of(error: &str, ran: bool) -> String {
-    let how = if ran { "only the first actions of your last reply ran, and the rest did NOT" } else { "the actions of your last reply did NOT run" };
+/// `in_doubt` when one of them may have happened: then nothing here says that it did not.
+fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
+    let how = if in_doubt {
+        let before = if ran { "the first actions of your last reply ran, and one after them is" } else { "an action of your last reply is" };
+        return format!("{before} {}. Nothing after it was tried. Why: {}", proof::MAY_HAVE_HAPPENED, in_plain_words(error));
+    } else if ran { "only the first actions of your last reply ran, and the rest did NOT" } else { "the actions of your last reply did NOT run" };
     format!("{how}. Why: {}", in_plain_words(error))
 }
 
@@ -4179,8 +4183,9 @@ async fn run_claude_skydive_loop(
         }
         // The next question to this process begins with it, in this request or in another.
         let some = log.done_raw.len() > ran_before;
+        let in_doubt = shared.lock().await.proof.is_in_doubt();
         let outcome = match &result {
-            Err(Halted::End(error) | Halted::Retry { error, .. }) => outcome_of(error, some),
+            Err(Halted::End(error) | Halted::Retry { error, .. }) => outcome_of(error, some, in_doubt),
             Ok(Outcome { effect: Effect::Unseen, .. }) => format!("{RAN}, and nothing shows that they worked"),
             Ok(_) => RAN.into(),
         };
@@ -9812,12 +9817,15 @@ sys.stdin.read()
         let secret = json!({ "open": { "url": "https://ana:senha123@interno.local/a?token=abc" } });
         type Prepare = fn(&mut SharedState);
         // the plan, the state, the mode, a stop while it answers, and what the next question begins with
-        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 11] = [
+        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 13] = [
             ("refused", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), terminal, None, None, Some("did NOT run. Why: o Dive não abre nem usa terminais")),
             ("address", plan(secret), nothing, None, None, Some("did NOT run. Why: o Dive só abre endereços comuns")),
             ("whole", plan(json!({ "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] })), nothing, None, None, Some("did NOT run. Why: o Dive não usa atalhos")),
             ("done", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }] })), nothing, None, None, Some(RAN)),
             ("partly", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), nothing, None, None, Some("only the first actions")),
+            // it went out, and nobody knows what came of it
+            ("lost", plan(json!({ "ops": [{ "type": "key", "key": "fails: timed out" }] })), nothing, None, None, Some(proof::MAY_HAVE_HAPPENED)),
+            ("lost-last", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "fails: timed out" }] })), nothing, None, None, Some("the first actions of your last reply ran, and one after them is UNKNOWN")),
             ("looks", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, Some(DiveMode::Guide), None, Some("did NOT run. Why: the Dive only looks")),
             ("answer", json!({ "say": "São 10 horas." }).to_string(), nothing, None, None, Some("NO action")),
             ("claim", plan(json!({})), nothing, None, None, Some("NO action")),
@@ -9868,6 +9876,10 @@ sys.stdin.read()
             match begins {
                 Some(words) => assert!(lines[1].contains("BEFORE THIS") && lines[1].contains(words), "{name}: {}", lines[1]),
                 None => assert!(!lines[1].contains("BEFORE THIS"), "{name}: {}", lines[1]),
+            }
+            if name.starts_with("lost") {
+                // the request ended there, and nothing calls it undone
+                assert!(!lines[1].contains("did NOT") && !lines[1].contains("not_done"), "{name}: {}", lines[1]);
             }
             assert!(!lines[0].contains("BEFORE THIS") && !lines[1].contains("senha123") && !lines[1].contains("interno"), "{name}");
         }
