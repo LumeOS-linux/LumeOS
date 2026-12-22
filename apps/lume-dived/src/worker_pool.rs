@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::overlay::OverlayItem;
 use lume_wm::{DiveMode, WmState};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -49,14 +49,34 @@ pub struct FastVisionPlan {
     pub open: Option<FastOpenSpec>,
     #[serde(default)]
     pub window: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub ops: Vec<Value>,
     #[serde(default)]
     pub reason: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub guide: Vec<OverlayItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub continue_loop: bool,
+    /// Words that show up on the screen when this batch works.
+    #[serde(default)]
+    pub expect: Option<String>,
+    /// In a plan without actions: whether the picture shows the request carried out.
+    #[serde(default)]
+    pub done: Option<bool>,
+    /// Why the answer could not be read, when it was meant to be a plan. Nothing of it runs.
+    #[serde(skip)]
+    pub malformed: Option<String>,
+}
+
+impl FastVisionPlan {
+    pub fn acts(&self) -> bool {
+        self.open.is_some() || self.window.is_some() || !self.ops.is_empty()
+    }
+}
+
+/// `null` where a list or a flag belongs is how a model says "none".
+fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<T, D::Error> {
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,10 +203,11 @@ impl WarmWorkerPool {
         scene: &Scene,
         frame: &CapturedFrame,
         user_prompt: &str,
+        so_far: &str,
         step_index: usize,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<FastVisionPlan, String> {
-        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, step_index, cancel_rx);
+        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx);
         match tokio::time::timeout(STEP_LIMIT, step).await {
             Ok(plan) => plan,
             Err(_) => {
@@ -206,6 +227,7 @@ impl WarmWorkerPool {
         scene: &Scene,
         frame: &CapturedFrame,
         user_prompt: &str,
+        so_far: &str,
         step_index: usize,
         mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<FastVisionPlan, String> {
@@ -214,6 +236,7 @@ impl WarmWorkerPool {
 
         let text_prompt = build_claude_fast_vision_prompt(
             user_prompt,
+            so_far,
             mode,
             config,
             wm_state,
@@ -372,6 +395,7 @@ fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
 #[allow(clippy::too_many_arguments)]
 fn build_claude_fast_vision_prompt(
     user_prompt: &str,
+    so_far: &str,
     mode: DiveMode,
     config: &DiveConfig,
     wm: &WmState,
@@ -413,7 +437,7 @@ fn build_claude_fast_vision_prompt(
          {mode_rule}\n\
          Output ONLY ONE valid JSON object (NO markdown code fences, NO extra prose):\n\
          {{\n\
-           \"say\": \"short 1-sentence spoken confirmation in user's language\",\n\
+           \"say\": \"1 short sentence in the user's language: what you are about to do (never that it is done), or the answer when there is nothing to do\",\n\
            \"reason\": \"2-4 word cursor tag like 'Click search bar'\",\n\
            \"open\": null or {{\"app\":\"chrome\"|\"asterly-graphee\"|...,\"url\":\"https://...\",\"args\":[]}},\n\
            \"window\": null or {{\"type\":\"focus_window\",\"id\":\"win-1\"}},\n\
@@ -421,9 +445,11 @@ fn build_claude_fast_vision_prompt(
              {{\"type\":\"click\",\"element\":1042}},\n\
              {{\"type\":\"type_text\",\"element\":1007,\"text\":\"hello\",\"submit\":true}},\n\
              {{\"type\":\"click\",\"x\":820,\"y\":431}},\n\
-             {{\"type\":\"key_combo\",\"keys\":[\"ctrl\",\"t\"]}},\n\
+             {{\"type\":\"key\",\"key\":\"Enter\"}} (one key, never a shortcut),\n\
              {{\"type\":\"scroll\",\"dy\":500}} (pixels, positive is down) or {{\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}} (to: start|end, speed: slow|normal|fast)\n\
            ],\n\
+           \"expect\": null or \"a word or two that will newly show on a button, a link or the window title if this works\" (null when unsure),\n\
+           \"done\": null, or true|false in a reply without actions after earlier steps: does the attached image show the request done?,\n\
            \"continue_loop\": false\n\
          }}\n\
          AIMING RULE: when the target is in the element list below, use its `element` id (exact). \
@@ -433,6 +459,7 @@ fn build_claude_fast_vision_prompt(
          App aliases: {}\n\
          WINDOWS:\n{windows}\
          {elements}\
+         {so_far}\
          STEP={step_index} USER: {user_prompt}",
         frame.width,
         frame.height,
@@ -454,7 +481,16 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
     {
         return plan;
     }
-    // 3. Fallback: treat raw text as spoken reply
+    // 3. A broken plan is not an answer: nothing of it is said or done.
+    if trimmed.starts_with('{') || trimmed.contains("\"ops\"") || trimmed.contains("\"say\"") {
+        let start = trimmed.find('{').unwrap_or(0);
+        let why = serde_json::from_str::<FastVisionPlan>(&trimmed[start..]).err();
+        return FastVisionPlan {
+            malformed: Some(why.map_or_else(|| "not one JSON object".into(), |e| e.to_string())),
+            ..Default::default()
+        };
+    }
+    // 4. Fallback: treat raw text as spoken reply
     FastVisionPlan {
         say: Some(trimmed.chars().take(240).collect()),
         ..Default::default()
@@ -486,7 +522,7 @@ mod tests {
             target: String::new(),
         };
         let step = pool
-            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel)
+            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", "", 0, cancel)
             .await;
         assert_eq!(step.unwrap_err(), NO_ANSWER);
         assert!(cli.all_gone().await);
@@ -499,5 +535,30 @@ mod tests {
         assert_eq!(plan.say.as_deref(), Some("Pesquisando agora."));
         assert_eq!(plan.ops.len(), 3);
         assert!(!plan.continue_loop);
+    }
+
+    #[test]
+    fn a_broken_plan_is_not_an_answer() {
+        for raw in [
+            r#"{"say":"Salvei.","ops":[{"type":"click","element":7}"#,
+            r#"Vou clicar: {"say":"Salvei.","ops":"click"}"#,
+            "```json\n{\"ops\":[}\n```",
+        ] {
+            let plan = parse_fast_vision_plan(raw);
+            assert!(plan.malformed.is_some() && plan.say.is_none() && !plan.acts(), "{raw}");
+        }
+        let plan = parse_fast_vision_plan(r#"{"say":"Oi.","ops":null,"guide":null,"continue_loop":null,"window":null}"#);
+        assert!(plan.malformed.is_none() && !plan.acts());
+        assert_eq!(parse_fast_vision_plan("São 10 horas.").say.as_deref(), Some("São 10 horas."));
+    }
+
+    #[test]
+    fn what_was_done_reaches_the_model() {
+        let ask = |so_far: &str| {
+            build_claude_fast_vision_prompt("salva", so_far, DiveMode::Act, &DiveConfig::default(), &WmState::default(),
+                &Scene::empty(1, None, ""), &CapturedFrame::default(), 1, true)
+        };
+        assert!(ask("SO FAR: x\n").contains("SO FAR: x\nSTEP=1 USER: salva"));
+        assert!(!ask("").contains("\"ctrl\""), "no example of a step that is always refused");
     }
 }
