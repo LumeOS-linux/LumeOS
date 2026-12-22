@@ -16,6 +16,7 @@ M = [
  ("sessão antiga não encerra o pedido", dae, "self.end_what_runs(SIGN_OUT);", "", [D]),
  ("sessão antiga chama o modelo", dae, "if arm_kill_switch(&shared_clone).await.is_err() {", "let _ = arm_kill_switch(&shared_clone).await; if false {", [D]),
  ("só olhar conta como parado", dae, "if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {", "if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {", [D]),
+ ("a parada em só olhar não conta", dae, "if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {", "if *cancel_rx.borrow() || (epoch == 0 && false) {", [D]),
  ("pedido não espera as janelas", dae, "if awake(shared, WAKES_IN).await {", "if true {", [D]),
 ]
 def test(args, limit):
