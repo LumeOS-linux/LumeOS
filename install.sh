@@ -46,6 +46,7 @@ BINARIES=(
   lume-files
   lume-term
   lume-edit
+  lume-mirror
   lume-player
   lume-viewer
   lume-calc
@@ -264,6 +265,7 @@ PREFIX="${PREFIX%/}"
 BIN_DIR="${PREFIX}/bin"
 SHARE_DIR="${PREFIX}/share"
 APPS_DIR="${SHARE_DIR}/applications"
+ICONS_DIR="${SHARE_DIR}/icons/hicolor/scalable/apps"
 DBUS_DIR="${SHARE_DIR}/dbus-1/services"
 PORTALS_DIR="${SHARE_DIR}/xdg-desktop-portal/portals"
 LUME_SCRIPTS_DIR="${SHARE_DIR}/lumeos/scripts"
@@ -366,9 +368,9 @@ uninstall_lumeos() {
     fi
   done
 
-  # Remove desktop files
+  # Remove desktop files and their icons
   shopt -s nullglob
-  for f in "${APPS_DIR}"/org.lumeos.*.desktop; do
+  for f in "${APPS_DIR}"/org.lumeos.*.desktop "${ICONS_DIR}"/org.lumeos.*.svg; do
     rm -f "$f"
     ok "removed $f"
   done
@@ -590,6 +592,8 @@ check_dependencies() {
     "slurp" "slurp" "slurp" "slurp"
   check_dep "has_cmd gst-inspect-1.0 || (has_cmd pkg-config && pkg-config --exists gstreamer-1.0)" \
     "gstreamer" "gstreamer gst-plugins-base gst-plugins-good" "gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good" "gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good"
+  check_dep "gst-inspect-1.0 h264parse && { gst-inspect-1.0 vah264dec || gst-inspect-1.0 nvh264dec || gst-inspect-1.0 openh264dec || gst-inspect-1.0 avdec_h264; }" \
+    "H.264 decoder (Phone Mirroring)" "gst-plugins-bad gst-plugin-va gst-libav" "gstreamer1-plugins-bad-free gstreamer1-plugin-openh264" "gstreamer1.0-plugins-bad gstreamer1.0-libav"
   check_dep "has_cmd qalc || (has_cmd pkg-config && pkg-config --exists libqalculate) || ldconfig -p 2>/dev/null | grep -q 'libqalculate\.so'" \
     "libqalculate" "libqalculate" "libqalculate" "qalc libqalculate-dev"
   check_dep "has_cmd heif-info || (has_cmd pkg-config && pkg-config --exists libheif) || ldconfig -p 2>/dev/null | grep -q 'libheif\.so'" \
@@ -868,6 +872,12 @@ install_desktop_dbus_portal() {
     rewrite_exec_prefix "$f" "${APPS_DIR}/${base}"
     chmod 644 "${APPS_DIR}/${base}"
     ok "desktop: ${base}"
+  done
+
+  # The icons of our own that they name
+  for f in "${ASSETS_ROOT}"/apps/lume-*/data/org.lumeos.*.svg "${ASSETS_ROOT}"/share/icons/hicolor/scalable/apps/org.lumeos.*.svg; do
+    install -Dm644 "$f" "${ICONS_DIR}/$(basename "$f")"
+    ok "icon: $(basename "$f")"
   done
 
   # D-Bus & portal systemd service files

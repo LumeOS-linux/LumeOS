@@ -136,8 +136,18 @@ pub fn focus() -> Subscription<bool> {
 /// The three lights, sized to their row (place them `LEFT` from the
 /// window's edge, their centre `CENTRE` from its top).
 pub fn view<'a, M: Clone + 'a>(state: State, dark: bool, on: impl Fn(Event) -> M + 'a) -> Element<'a, M> {
+    only(&Light::ALL, state, dark, on)
+}
+
+/// Just these of them, for a window that has no use for the others.
+pub fn only<'a, M: Clone + 'a>(
+    lights: &[Light],
+    state: State,
+    dark: bool,
+    on: impl Fn(Event) -> M + 'a,
+) -> Element<'a, M> {
     let edge = Color { a: t::EDGE, ..Color::BLACK };
-    let lights: Vec<Element<'a, M>> = Light::ALL
+    let lights: Vec<Element<'a, M>> = lights
         .iter()
         .map(|&light| {
             let fill = state.fill(light, dark);

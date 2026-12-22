@@ -26,6 +26,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Event, Leng
 use cosmic::widget::text_editor::{self, Binding};
 use cosmic::widget::{self, container, image, mouse_area, svg};
 use lume_shell_core::{audio, caffeine, detached, hypr, media, notifications};
+use lume_ui::palette;
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 use serde::{Deserialize, Serialize};
 
@@ -436,6 +437,9 @@ struct Tokens {
     play_bg: Color,
     play_fg: Color,
     accent: Color,
+    /// The accent written with (a label, an icon, a mark): the accent, and on
+    /// the glass its variant for text on the glass's tone (the popups', F70).
+    ink: Color,
     accent_soft: Color,
     accent_edge: Color,
     good: Color,
@@ -487,6 +491,7 @@ impl Tokens {
                 play_bg: Color::WHITE,
                 play_fg: Color::from_rgb8(0x07, 0x08, 0x0C),
                 accent: Color::from_rgb8(0xFF, 0x6B, 0x63),
+                ink: Color::from_rgb8(0xFF, 0x6B, 0x63),
                 accent_soft: rgba(1.0, 0.42, 0.39, 0.18),
                 accent_edge: rgba(1.0, 0.42, 0.39, 0.34),
                 good: Color::from_rgb8(0x30, 0xD1, 0x58),
@@ -525,6 +530,7 @@ impl Tokens {
                 play_bg: Color::from_rgb8(0xF5, 0xF7, 0xFC),
                 play_fg: Color::from_rgb8(0x14, 0x17, 0x1F),
                 accent: look.accent,
+                ink: look.accent,
                 accent_soft: Color { a: 0.18, ..look.accent },
                 accent_edge: Color { a: 0.32, ..look.accent },
                 good: Color::from_rgb8(0x30, 0xD1, 0x58),
@@ -562,6 +568,7 @@ impl Tokens {
                 play_bg: Color::from_rgb8(0x14, 0x17, 0x1F),
                 play_fg: Color::WHITE,
                 accent: look.accent,
+                ink: look.accent,
                 accent_soft: Color { a: 0.12, ..look.accent },
                 accent_edge: Color { a: 0.32, ..look.accent },
                 good: Color::from_rgb8(0x22, 0xA7, 0x48),
@@ -597,6 +604,13 @@ impl Tokens {
             t.divider = rgba(1.0, 1.0, 1.0, 0.10);
             t.track = rgba(1.0, 1.0, 1.0, 0.22);
             t.shell_shadow = rgba(0.0, 0.0, 0.0, 0.30);
+            // The user's accent, as on the light glass: the obsidian skin's coral is
+            // that skin's, and the glass is no skin (the same island would change
+            // its accent with its tone).
+            t.accent = look.accent;
+            t.fill = look.accent;
+            t.accent_soft = Color { a: 0.18, ..look.accent };
+            t.accent_edge = Color { a: 0.34, ..look.accent };
             t
         } else {
             let mut t = Self::new(&Look { dark: false, ..*look }, IslandSkin::Frosted);
@@ -621,6 +635,7 @@ impl Tokens {
         t.fg = g.fg();
         t.sec = g.fg_muted();
         t.ter = g.fg_faint();
+        t.ink = g.accent_text(look.accent);
         t
     }
 }
@@ -632,6 +647,20 @@ enum BtnKind {
     Primary,
     Good,
     Danger,
+}
+
+/// The ink of the island's media and activity marks: the equalizer, the media
+/// orb and the activity's logo, on the pill, its orbs and the island morphing
+/// between them. The glass is no skin: on it, in either tone, they are the
+/// user's accent as written on the glass (`Tokens::ink`), as everything the
+/// island accents. Opaque, the obsidian skin and the dark frosted one keep the
+/// skin's coral; the light frosted one has the accent.
+pub(crate) fn media_ink(look: &Look, skin: IslandSkin, glass: Option<glass::IslandGlass>) -> Color {
+    match glass {
+        Some(g) => g.accent_text(look.accent),
+        None if skin == IslandSkin::Obsidian || look.dark => Color::from_rgb8(0xFF, 0x6B, 0x63),
+        None => look.accent,
+    }
 }
 
 fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
@@ -673,8 +702,8 @@ fn lume_btn<'a>(
 ) -> Element<'a, Msg> {
     let (bg, hover, edge, fg) = match kind {
         BtnKind::Normal => (t.ctl_bg, t.ctl_hover, t.edge, t.fg),
-        BtnKind::Active => (t.accent_soft, t.accent_soft, t.accent_edge, t.accent),
-        BtnKind::Primary => (t.accent, t.accent, Color::from_rgba(0.0, 0.0, 0.0, 0.08), Color::WHITE),
+        BtnKind::Active => (t.accent_soft, t.accent_soft, t.accent_edge, t.ink),
+        BtnKind::Primary => (t.accent, t.accent, Color::from_rgba(0.0, 0.0, 0.0, 0.08), palette::on_accent(t.accent)),
         BtnKind::Good => (t.good_soft, t.good_soft, t.good_edge, t.good),
         BtnKind::Danger => (t.red_soft, t.red_soft, t.red_edge, t.red),
     };
@@ -1365,7 +1394,6 @@ impl Island {
             Some(g) => (g.dark(), g.fg(), g.fg_muted()),
             None => (dark, fg, fg_muted),
         };
-        let obsidian = obsidian && glass.is_none();
         let red = if glass.is_some() {
             if dark { Color::from_rgb(1.0, 0.271, 0.227) } else { Color::from_rgb(0.898, 0.224, 0.208) }
         } else {
@@ -1389,7 +1417,9 @@ impl Island {
             .into()
         } else if shared.sys.transcribing {
             row![
-                dot(7.0, shared.look.accent),
+                // The accent written with: on the glass, its variant for the glass's tone
+                // (a black accent would be lost on the dark glass).
+                dot(7.0, glass.map_or(shared.look.accent, |g| g.accent_text(shared.look.accent))),
                 ui_text::emphasized("Transcrevendo…", TextStyle::Subheadline)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(fg)),
@@ -1429,11 +1459,7 @@ impl Island {
                         .into(),
                 );
             }
-            let eq_color = if obsidian || dark {
-                Color::from_rgb(1.0, 0.420, 0.388)
-            } else {
-                shared.look.accent
-            };
+            let eq_color = media_ink(&shared.look, shared.config.island_skin, glass);
             // Same phase-locked 60fps GPU Equalizer widget as `topbar.rs` — zero cut/jump!
             let eq = crate::topbar::equalizer_bars(p.playing, shared.animations, eq_color, 11.0);
             row![art, row(parts).spacing(5).align_y(Alignment::Center), eq]
@@ -1518,7 +1544,7 @@ impl Island {
                 );
                 if let Some(b) = badge {
                     let b_bg = t.accent_soft;
-                    let b_fg = t.accent;
+                    let b_fg = t.ink;
                     parts.push(
                         container(
                             ui_text::emphasized(b, TextStyle::Footnote)
@@ -1791,10 +1817,10 @@ impl Island {
                 if self.out_menu_open { BtnKind::Active } else { BtnKind::Normal },
                 false,
                 row![
-                    kit::icon("headphones", 13.0, if self.out_menu_open { t.accent } else { t.fg }),
+                    kit::icon("headphones", 13.0, if self.out_menu_open { t.ink } else { t.fg }),
                     ui_text::subheadline(truncate_chars(&cur_sink_label, 14))
                         .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Color(if self.out_menu_open { t.accent } else { t.fg })),
+                        .class(cosmic::style::Text::Color(if self.out_menu_open { t.ink } else { t.fg })),
                     inline_svg(CHEV_UD_SVG, 10.0, t.sec),
                 ]
                 .spacing(6)
@@ -1847,7 +1873,7 @@ impl Island {
                     let label = friendly_sink_name(&sink.description);
                     let row_el = row![
                         container(if selected {
-                            kit::icon("checkmark_alt", 11.5, t.accent)
+                            kit::icon("checkmark_alt", 11.5, t.ink)
                         } else {
                             widget::Space::new().width(11.5).height(11.5).into()
                         })
@@ -1855,7 +1881,7 @@ impl Island {
                         .align_x(Alignment::Center),
                         ui_text::styled(truncate_chars(&label, 38), TextStyle::Callout, selected)
                             .wrapping(Wrapping::None)
-                            .class(cosmic::style::Text::Color(if selected { t.accent } else { t.fg })),
+                            .class(cosmic::style::Text::Color(if selected { t.ink } else { t.fg })),
                         widget::Space::new().width(Length::Fill),
                         ui_text::footnote(if selected { "Active" } else { "" })
                             .class(cosmic::style::Text::Color(t.sec)),
@@ -2006,7 +2032,7 @@ impl Island {
 
         // External Live Activity strip via IPC (`lume-bar msg island activity ...`).
         if let Some(act) = &self.activity {
-            let ico_well = container(svg(glyphs::lume_logo(t.accent)).width(14).height(14))
+            let ico_well = container(svg(glyphs::lume_logo(t.ink)).width(14).height(14))
                 .width(30)
                 .height(30)
                 .align_x(Alignment::Center)
@@ -2022,7 +2048,7 @@ impl Island {
                 right_acts.push(
                     container(
                         ui_text::emphasized(truncate_chars(&act.badge, 12), TextStyle::Footnote)
-                            .class(cosmic::style::Text::Color(t.accent)),
+                            .class(cosmic::style::Text::Color(t.ink)),
                     )
                     .padding([3, 7])
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -2251,14 +2277,14 @@ impl Island {
                             s.border_width = 1.0;
                             s.border_color = if is_hover { Color::TRANSPARENT } else { t.divider };
                             s.background = Some(Background::Color(if is_hover { t.accent } else { t.card_bg }));
-                            s.text_color = Some(if is_hover { Color::WHITE } else { t.fg });
+                            s.text_color = Some(if is_hover { palette::on_accent(t.accent) } else { t.fg });
                             s
                         };
                         widget::button::custom(
                             container(
-                                ui_text::footnote(label)
-                                    .wrapping(Wrapping::None)
-                                    .class(cosmic::style::Text::Color(t.fg)),
+                                // No color of its own: it is the button's, on_accent on
+                                // the accent under the pointer.
+                                ui_text::footnote(label).wrapping(Wrapping::None),
                             )
                             .height(22)
                             .width(Length::Fill)
@@ -2392,7 +2418,7 @@ impl Island {
                         .class(cosmic::style::Text::Color(t.ter)),
                     widget::Space::new().width(Length::Fill),
                     ui_text::footnote(if dnd { "DND On" } else { "Alerts On" })
-                        .class(cosmic::style::Text::Color(if dnd { t.accent } else { t.ter })),
+                        .class(cosmic::style::Text::Color(if dnd { t.ink } else { t.ter })),
                 ]
                 .align_y(Alignment::Center),
                 container(
@@ -2437,8 +2463,8 @@ impl Island {
                         if dnd { BtnKind::Active } else { BtnKind::Normal },
                         true,
                         row![
-                            kit::icon("moon_fill", 11.0, if dnd { t.accent } else { t.fg }),
-                            ui_text::footnote("DND").class(cosmic::style::Text::Color(if dnd { t.accent } else { t.fg })),
+                            kit::icon("moon_fill", 11.0, if dnd { t.ink } else { t.fg }),
+                            ui_text::footnote("DND").class(cosmic::style::Text::Color(if dnd { t.ink } else { t.fg })),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center)
@@ -2450,8 +2476,8 @@ impl Island {
                         if awake { BtnKind::Active } else { BtnKind::Normal },
                         true,
                         row![
-                            kit::icon("coffee", 11.0, if awake { t.accent } else { t.fg }),
-                            ui_text::footnote("Caffeine").class(cosmic::style::Text::Color(if awake { t.accent } else { t.fg })),
+                            kit::icon("coffee", 11.0, if awake { t.ink } else { t.fg }),
+                            ui_text::footnote("Caffeine").class(cosmic::style::Text::Color(if awake { t.ink } else { t.fg })),
                         ]
                         .spacing(5)
                         .align_y(Alignment::Center)
@@ -2477,7 +2503,7 @@ impl Island {
                         .class(cosmic::style::Text::Color(t.ter)),
                     widget::Space::new().width(Length::Fill),
                     ui_text::emphasized(pomo_status, TextStyle::Footnote)
-                        .class(cosmic::style::Text::Color(if self.pomo_running { t.accent } else { t.ter })),
+                        .class(cosmic::style::Text::Color(if self.pomo_running { t.ink } else { t.ter })),
                 ]
                 .align_y(Alignment::Center),
                 container(
@@ -2491,21 +2517,21 @@ impl Island {
                         t,
                         if self.pomo_preset == 5 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("5m").class(cosmic::style::Text::Color(if self.pomo_preset == 5 * 60 { t.accent } else { t.fg })).into(),
+                        ui_text::footnote("5m").class(cosmic::style::Text::Color(if self.pomo_preset == 5 * 60 { t.ink } else { t.fg })).into(),
                         Msg::PomoPreset(5 * 60),
                     ),
                     lume_btn(
                         t,
                         if self.pomo_preset == 15 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("15m").class(cosmic::style::Text::Color(if self.pomo_preset == 15 * 60 { t.accent } else { t.fg })).into(),
+                        ui_text::footnote("15m").class(cosmic::style::Text::Color(if self.pomo_preset == 15 * 60 { t.ink } else { t.fg })).into(),
                         Msg::PomoPreset(15 * 60),
                     ),
                     lume_btn(
                         t,
                         if self.pomo_preset == 25 * 60 { BtnKind::Active } else { BtnKind::Normal },
                         true,
-                        ui_text::footnote("25m").class(cosmic::style::Text::Color(if self.pomo_preset == 25 * 60 { t.accent } else { t.fg })).into(),
+                        ui_text::footnote("25m").class(cosmic::style::Text::Color(if self.pomo_preset == 25 * 60 { t.ink } else { t.fg })).into(),
                         Msg::PomoPreset(25 * 60),
                     ),
                 ]
@@ -2516,9 +2542,8 @@ impl Island {
                         t,
                         BtnKind::Primary,
                         true,
-                        ui_text::emphasized(if self.pomo_running { "Pause" } else { "Start" }, TextStyle::Subheadline)
-                            .class(cosmic::style::Text::Color(Color::WHITE))
-                            .into(),
+                        // No color of its own: the Primary button's, on the accent.
+                        ui_text::emphasized(if self.pomo_running { "Pause" } else { "Start" }, TextStyle::Subheadline).into(),
                         Msg::PomoToggle,
                     ),
                     lume_btn(
@@ -2693,9 +2718,9 @@ impl Island {
                 if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
                 false,
                 row![
-                    kit::icon("sun_max_fill", 12.5, if self.ring_light { t.accent } else { t.fg }),
+                    kit::icon("sun_max_fill", 12.5, if self.ring_light { t.ink } else { t.fg }),
                     ui_text::subheadline("Ring Light")
-                        .class(cosmic::style::Text::Color(if self.ring_light { t.accent } else { t.fg })),
+                        .class(cosmic::style::Text::Color(if self.ring_light { t.ink } else { t.fg })),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center)
@@ -2799,6 +2824,11 @@ impl Surface for Island {
             tasks.push(read_mic_muted_task());
         }
         Task::batch(tasks)
+    }
+
+    /// Folding back into its pill: it closes only once there (`HandedOver`).
+    fn leaving(&self) -> bool {
+        !self.morph.get().is_open()
     }
 
     fn on_close(&mut self) {
@@ -3714,6 +3744,86 @@ mod tests {
         assert!(island.art_cache.len() <= ART_CACHE_CAP + 1);
         let latest = format!("https://example.com/art/{}.jpg", ART_CACHE_CAP + 2);
         assert!(island.art_cache.contains_key(&latest));
+    }
+
+    /// The glass island's accent is the user's on either glass, in either theme;
+    /// the obsidian skin keeps its coral only opaque.
+    #[test]
+    fn the_glass_island_has_the_user_s_accent_on_either_tone() {
+        let accent = Color::from_rgb8(0x35, 0x84, 0xE4);
+        for theme_dark in [false, true] {
+            let look = Look::new(theme_dark, accent, 0.84);
+            for tone in [0.0, 1.0] {
+                let t = Tokens::glass(&look, glass::IslandGlass { opacity: 0.71, tone });
+                let user = look.accent;
+                assert_eq!((t.accent, t.fill), (user, user), "theme dark {theme_dark}, tone {tone}");
+                assert_eq!(Color { a: user.a, ..t.accent_soft }, user);
+                assert_eq!(Color { a: user.a, ..t.accent_edge }, user);
+            }
+        }
+        let look = Look::new(false, accent, 0.84);
+        let opaque = Tokens::new(&look, IslandSkin::Obsidian);
+        assert_ne!(opaque.accent, look.accent, "the obsidian skin's own, opaque");
+    }
+
+    /// The island's media and activity ink (equalizer, media orb, activity logo)
+    /// is the accent as written on the glass, the same as the island's labels
+    /// (`Tokens::ink`), in either skin and theme; opaque, the obsidian skin and
+    /// the dark frosted one keep the coral. The glass island's danger red and
+    /// good green are the opaque skin's under its tone, and no accent's.
+    #[test]
+    fn the_glass_island_s_media_ink_is_the_accent_and_its_red_and_green_its_own() {
+        let coral = Color::from_rgb8(0xFF, 0x6B, 0x63);
+        let signals = |t: &Tokens| (t.red, t.red_soft, t.red_edge, t.good, t.good_soft, t.good_edge);
+        for theme_dark in [false, true] {
+            let mut by_accent = Vec::new();
+            for accent in [Color::from_rgb8(0x07, 0x7E, 0xE4), Color::from_rgb8(0xFF, 0xD6, 0x0A)] {
+                let look = Look::new(theme_dark, accent, 0.84);
+                for tone in [0.0, 1.0] {
+                    let g = glass::IslandGlass { opacity: 0.71, tone };
+                    let t = Tokens::glass(&look, g);
+                    for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                        assert_eq!(media_ink(&look, skin, Some(g)), t.ink, "{skin:?}, tone {tone}, theme dark {theme_dark}");
+                    }
+                    assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    let skin = if g.dark() {
+                        Tokens::new(&look, IslandSkin::Obsidian)
+                    } else {
+                        Tokens::new(&Look { dark: false, ..look }, IslandSkin::Frosted)
+                    };
+                    assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
+                    by_accent.push(signals(&t));
+                }
+                for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                    let opaque = if skin == IslandSkin::Obsidian || theme_dark { coral } else { look.accent };
+                    assert_eq!(media_ink(&look, skin, None), opaque, "{skin:?} opaque, theme dark {theme_dark}");
+                }
+            }
+            assert_eq!(by_accent[..2], by_accent[2..], "the accent is not the red nor the green");
+        }
+    }
+
+    /// On the glass, whatever the accent (the owner's blue, a light yellow, a
+    /// deep violet), what is written in it reads on the glass's gray, and what
+    /// is written on it reads on it (the Active button's label, the equalizer;
+    /// Start/Pause and the shelf's hover); the blue keeps its white.
+    #[test]
+    fn on_the_glass_the_accent_reads_whatever_it_is() {
+        let gray = |tone: f32| {
+            let c = glass::IslandGlass { opacity: 1.0, tone }.card(0.0);
+            Color { a: 1.0, ..c }
+        };
+        for (accent, white) in [(0x077EE4, true), (0xFFD60A, false), (0x4A2C82, true), (0x0088FF, true), (0x7E57C2, true)] {
+            let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+            for tone in [0.0, 1.0] {
+                let look = Look::new(tone >= 0.5, accent, 0.84);
+                let t = Tokens::glass(&look, glass::IslandGlass { opacity: 0.71, tone });
+                assert!(palette::contrast(t.ink, gray(tone)) >= 3.0, "{accent:?} written at tone {tone}: {}", palette::contrast(t.ink, gray(tone)));
+                let on = palette::on_accent(t.accent);
+                assert!(palette::contrast(on, t.accent) >= palette::ON_ACCENT_CONTRAST, "{accent:?}");
+                assert_eq!(on == Color::WHITE, white, "{accent:?}");
+            }
+        }
     }
 
     fn glass_coat(live: bool) -> Coat {

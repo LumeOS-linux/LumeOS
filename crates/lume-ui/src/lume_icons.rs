@@ -20,6 +20,7 @@ enum BespokeIcon {
     Calc,
     Calendar,
     Launchpad,
+    Mirror,
 }
 
 fn classify(class: &str) -> Option<BespokeIcon> {
@@ -84,6 +85,8 @@ fn classify(class: &str) -> Option<BespokeIcon> {
         | "lume_launchpad"
         | "launchpad" => Some(BespokeIcon::Launchpad),
 
+        "org.lumeos.mirror" | "lume-mirror" => Some(BespokeIcon::Mirror),
+
         _ => None,
     }
 }
@@ -102,6 +105,7 @@ pub fn svg_for_class(class: &str) -> Option<&'static [u8]> {
         BespokeIcon::Calc => ICON_CALC,
         BespokeIcon::Calendar => ICON_CALENDAR,
         BespokeIcon::Launchpad => ICON_LAUNCHPAD,
+        BespokeIcon::Mirror => ICON_MIRROR,
     })
 }
 
@@ -113,6 +117,10 @@ static HANDLE_MONITOR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::fro
 static HANDLE_CALC: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALC));
 static HANDLE_CALENDAR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_CALENDAR));
 static HANDLE_LAUNCHPAD: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_LAUNCHPAD));
+static HANDLE_MIRROR: LazyLock<svg::Handle> = LazyLock::new(|| svg::Handle::from_memory(ICON_MIRROR));
+
+/// The one its package installs too.
+const ICON_MIRROR: &[u8] = include_bytes!("../../../apps/lume-mirror/data/org.lumeos.Mirror.svg");
 
 /// Returns a process-wide cached [`svg::Handle`] for bespoke LumeOS Squircle
 /// icons so callers never re-hash SVG bytes or allocate fresh `Arc` handles in
@@ -127,6 +135,7 @@ pub fn svg_handle_for_class(class: &str) -> Option<svg::Handle> {
         BespokeIcon::Calc => HANDLE_CALC.clone(),
         BespokeIcon::Calendar => HANDLE_CALENDAR.clone(),
         BespokeIcon::Launchpad => HANDLE_LAUNCHPAD.clone(),
+        BespokeIcon::Mirror => HANDLE_MIRROR.clone(),
     })
 }
 
@@ -484,6 +493,7 @@ mod tests {
         assert!(svg_for_class("lume-calc").is_some());
         assert!(svg_for_class("lume-launchpad").is_some());
         assert!(svg_for_class("org.lumeos.Launchpad").is_some());
+        assert!(svg_for_class("org.lumeos.Mirror").is_some());
         assert!(svg_for_class("google-chrome").is_none());
     }
 

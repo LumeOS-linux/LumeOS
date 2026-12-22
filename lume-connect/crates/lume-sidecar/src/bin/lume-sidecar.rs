@@ -6,7 +6,6 @@ use lume_protocol::{LocalRequest, SidecarCodec, SidecarMode};
 use lume_sidecar::DEFAULT_SIDECAR_PORT;
 use lume_sidecar::control;
 use lume_sidecar::door::{self, Door};
-use lume_sidecar::mirror::{MirrorConfig, run_android_mirror};
 use lume_sidecar::nets;
 use lume_sidecar::server::{ServerAuth, run_server};
 use lume_sidecar::usb::{
@@ -86,38 +85,23 @@ enum Cmd {
         #[arg(long, default_value_t = 20_000)]
         bitrate_kbps: u32,
     },
-    /// Mirror an Android screen onto this desktop (100% native zero-copy VA-API DMA-BUF -> Wayland).
+    /// Show an Android screen in a window here: starts `lume-mirror`.
     Mirror {
-        /// Remote device_id managed by lumed (e.g. "s22" or "tab") — zero ADB, works over LAN & 4G!
+        /// Remote device_id managed by lumed (e.g. "s22" or "tab").
         #[arg(long)]
         device: Option<String>,
-        /// Specific ADB serial (defaults to first USB or wireless ADB device when --device is omitted).
-        #[arg(long)]
+        /// Specific ADB serial.
+        #[arg(long, conflicts_with = "device")]
         serial: Option<String>,
-        /// Force streaming through lume-relay WSS binary bridge (auto-selected on 4G/off-LAN).
-        #[arg(long, default_value_t = false)]
-        relay: bool,
-        /// Override lume-relay WSS URL (defaults to LUME_RELAY_URL / ~/.config/lume-connect/env).
-        #[arg(long, env = "LUME_RELAY_URL")]
-        relay_url: Option<String>,
-        /// Video codec (`h265` or `h264`).
-        #[arg(long, default_value = "h265")]
-        codec: String,
-        /// Maximum long-edge resolution in pixels.
-        #[arg(long, default_value_t = 1600)]
-        max_size: u32,
-        /// Maximum FPS (0 = auto-detect device native refresh rate, capped at 60 on relay/4G).
-        #[arg(long, default_value_t = 0)]
-        max_fps: u32,
-        /// Target video bitrate in Mbps (0 = auto: 24 USB, 16 LAN, 8 relay/4G).
-        #[arg(long, default_value_t = 0)]
-        bitrate_mbps: u32,
-        /// Turn the physical Android screen off while mirroring.
-        #[arg(long, default_value_t = false)]
-        screen_off: bool,
-        /// Optional virtual secondary Android display (e.g. "1600x1000/240").
+        /// Video codec (`h265` or `h264`; defaults to what decodes in hardware).
         #[arg(long)]
-        new_display: Option<String>,
+        codec: Option<String>,
+        /// Maximum FPS.
+        #[arg(long)]
+        max_fps: Option<u32>,
+        /// Target video bitrate in Mbps.
+        #[arg(long)]
+        bitrate_mbps: Option<u32>,
     },
     /// The devices let in, and the networks listened on or left out, as JSON.
     Status,
@@ -174,39 +158,30 @@ async fn main() {
         return;
     }
 
-    let relay_token = load_master_token(&cli);
     if let Some(Cmd::Mirror {
         device,
         serial,
-        relay,
-        relay_url,
         codec,
-        max_size,
         max_fps,
         bitrate_mbps,
-        screen_off,
-        new_display,
     }) = cli.cmd
     {
-        let cfg = MirrorConfig {
-            device,
-            serial,
-            force_relay: relay,
-            relay_url,
-            relay_token,
-            codec,
-            max_size,
-            max_fps,
-            bitrate_mbps,
-            screen_off,
-            stay_awake: true,
-            new_display,
-        };
-        if let Err(e) = run_android_mirror(cfg) {
-            eprintln!("lume-sidecar mirror failed: {e}");
-            std::process::exit(1);
+        let mut mirror = std::process::Command::new("lume-mirror");
+        mirror.args(device);
+        for (option, value) in [
+            ("--serial", serial),
+            ("--codec", codec),
+            ("--fps", max_fps.map(|v| v.to_string())),
+            ("--mbps", bitrate_mbps.map(|v| v.to_string())),
+        ] {
+            if let Some(value) = value {
+                mirror.args([option, &value]);
+            }
         }
-        return;
+        use std::os::unix::process::CommandExt;
+        // Returns only when it could not start.
+        eprintln!("lume-sidecar: lume-mirror: {}", mirror.exec());
+        std::process::exit(1);
     }
 
     let listening = match &cli.bind {
