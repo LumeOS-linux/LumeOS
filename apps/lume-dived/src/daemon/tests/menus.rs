@@ -725,6 +725,8 @@ async fn a_button_held_and_a_window_in_doubt_have_one_end() {
         let lease = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
         after_inputs(&sock, 3, showing(&["grabbed", "2"], Some("2")));
+        // it did something a moment ago; with only tries that were turned down there is no doubt, and it ends at once
+        shared.lock().await.front.acted = Some((Instant::now(), Brings::This("grabbed".into())));
         let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 100, "y": 100 })], reason: None, coord_space: Some("global".into()) };
         let step = async { (in_task(epoch, dispatch_request(click, &shared)).await, Instant::now()) };
         let stop = async {
@@ -792,4 +794,24 @@ async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_cho
         WHILE_READING.set(None);
         describe_screen(None);
     }
+}
+
+/// R-PILHA2, n2: a try that lume-comp turned down is nothing that the Dive did.
+#[tokio::test]
+async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives() {
+    let (sock, seen) = fake_comp_showing("holds-no-act", "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("holds-no-act").bin);
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    for (before, now) in [(None, None), (Some(Duration::from_secs(20)), Some(20))] {
+        {
+            let mut st = shared.lock().await;
+            st.front.acted = before.map(|ago| (Instant::now() - ago, Brings::This("grabbed".into())));
+        }
+        assert!(in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("grabbed"))).await.is_err());
+        let st = shared.lock().await;
+        assert_eq!(st.front.acted.as_ref().map(|(at, _)| at.elapsed().as_secs()), now, "{before:?}");
+    }
+    assert_eq!(inputs(&seen), 2);
 }

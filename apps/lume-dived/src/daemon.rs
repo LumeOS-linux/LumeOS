@@ -470,6 +470,26 @@ impl SharedState {
         self.lent_to.filter(|(_, epoch)| *epoch == self.halt.load(Ordering::Acquire)).map(|(id, _)| id)
     }
 
+    /// What the Dive did last, to put back with [`SharedState::did_not_act`].
+    fn last_act(&self) -> LastAct {
+        LastAct { acted: self.front.acted.clone(), stood: self.front.stood.clone(), front: self.front.last.clone(), sent: self.sent() }
+    }
+
+    /// Nothing of the input went out, so what the Dive did last is what it was before it: a try while the user holds
+    /// the button is no reason for the window that they go to.
+    fn did_not_act(&mut self, before: LastAct) {
+        if self.sent() != before.sent {
+            // Something else did, as an app that opened meanwhile.
+            return;
+        }
+        self.front.acted = match (before.acted, self.front.acted.take()) {
+            // What that act was to bring may have come meanwhile, and it brings no other.
+            (Some((at, _)), Some((_, now))) if self.front.last != before.front => Some((at, now)),
+            (acted, _) => acted,
+        };
+        self.front.stood = before.stood;
+    }
+
     /// The Dive is about to do something that brings `what` to the front.
     pub(crate) fn acts(&mut self, what: Brings) {
         let front = &mut self.front;
@@ -1287,6 +1307,14 @@ fn is_the_same(held: &lume_wm::WmWindow, now: &lume_wm::WmWindow) -> bool {
 
 fn names(wm: &WmState) -> HashMap<String, String> {
     wm.windows.iter().map(|w| (w.id.clone(), w.title.clone())).collect()
+}
+
+/// See [`SharedState::last_act`].
+struct LastAct {
+    acted: Option<(Instant, Brings)>,
+    stood: HashMap<String, String>,
+    front: Option<String>,
+    sent: u64,
 }
 
 /// The window that something the Dive does brings to the front.
@@ -5445,6 +5473,8 @@ async fn act_batch_now(
         }
     }
 
+    // Nobody says what it clicks.
+    shared.lock().await.asks_for_a_window(false);
     let result = dispatch_to(shared, &ops, &Pinned::anywhere(window)).await;
 
     // 2. The animated GhostCursor and the live action badge, of what was done.
@@ -5948,6 +5978,7 @@ pub(crate) async fn dispatch(
 ) -> Result<&'static str, NotSent> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
+    let before = shared.lock().await.last_act();
     let Admitted { brake, ops } = Brake::admit(shared, &Action::Input { ops, only }).await?;
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
@@ -5979,11 +6010,15 @@ pub(crate) async fn dispatch(
     if refused.is_some_and(|r| r.counted && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
         on_its_way.never_left();
     }
+    let nothing = on_its_way.0.is_none();
     drop(on_its_way);
     if result.is_ok() {
         marks.acted(sent_at);
     }
     settle_lease(shared, lease, &result).await;
+    if nothing {
+        shared.lock().await.did_not_act(before);
+    }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
@@ -11514,6 +11549,59 @@ pub(crate) mod tests {
             end_turn(&mut st, turn, ok, "Resgatei.");
             let said = st.status.last_message.clone().unwrap();
             assert_eq!(said.contains("Foi na janela «Loja»."), told, "{name}: {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_on_new_window_brings_one_and_a_raw_click_after_it_does_not() {
+        let button = |id: &str| {
+            let mut screen = crate::scene::Scene::empty(1, Some(&window(id, "firefox", PLACE, true)), "");
+            screen.elements = vec![crate::scene::tests::element("Nova janela", 100.0, 100.0, false)];
+            screen
+        };
+        for (name, raw, goes_on) in [("asks-click", false, true), ("asks-raw", true, false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            crate::actions::tests::describe_screen(Some(button("1")));
+            crate::scene::tests::ROLE.set(Some((23, false)));
+            let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "target": "Nova janela" })], reason: None, coord_space: None };
+            let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+            assert!(reply.ok && shared.lock().await.front.asks, "{name}: {reply:?}");
+            if raw {
+                let ops = vec![DiveInputOp::PointerClick { x: Some(300.0), y: Some(300.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+                in_task(epoch, execute_mcp_act_batch(&shared, "1", ops, None, None)).await;
+            }
+            assert_eq!(shared.lock().await.front.asks, goes_on, "{name}");
+            crate::scene::tests::ROLE.set(None);
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_act_in_the_app_that_opened_ends_the_wait_for_its_window() {
+        for (name, to, ends) in [("came-by-act", "1", true), ("still-awaited", "2", false)] {
+            let all = |new: bool| {
+                let mut wm = those(&[("1", "Loja", "firefox"), ("2", "Notas", "notas"), ("3", "", "firefox")], if new { "3" } else { to });
+                if !new {
+                    wm.windows.pop();
+                }
+                wm
+            };
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(all(false))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, all(false));
+            st.acts(Brings::Opened { bin: "firefox".into(), site: None });
+            // it was in front all along, and nothing but the next act says that this is the one
+            st.acts(Brings::This(to.into()));
+            later(&mut st, Duration::from_secs(5));
+            update_wm_state(&mut st, all(true));
+            assert_eq!(st.active_cancel.is_none(), ends, "{name}");
         }
     }
 
