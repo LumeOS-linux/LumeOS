@@ -4548,6 +4548,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// Looks, and gets a mark at (200, 200).
+    async fn marked(name: &str, shared: &Arc<Mutex<SharedState>>) -> ClientRequest {
+        let cli = sees(name, &json!({ "answer": "um botão", "marks": [{ "label": "Salvar", "x": 200, "y": 200 }] }));
+        shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+        a_picture();
+        let found = crate::look::look(shared, "onde salvo?", false).await;
+        let mark = found["marks"][0]["element"].clone();
+        assert!(mark.is_u64(), "{name}: {found}");
+        // a while went by, and the tree of the look is not used again
+        shared.lock().await.scene_built_at = None;
+        ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "element": mark })], reason: None, coord_space: None }
+    }
+
+    #[tokio::test]
+    async fn a_window_let_go_while_the_tree_is_read_leaves_the_button_behind_alone() {
+        use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
+        let [out, dropped] = behind_in_front();
+        let (sock, seen) = fake_comp_showing("snap-tree", "ok", vec![Some(out.clone())]);
+        let shared = acting(&sock);
+        let click = marked("snap-tree", &shared).await;
+        describe_screen(Some(buttons(&out, &[("Salvar", 180.0, 190.0)])));
+        let lets_go = { let sock = sock.clone(); move || after_inputs(&sock, 0, dropped) };
+        // the first time it is read for the step itself, and then for the mark
+        WHILE_READING.set(Some(Box::new(move || WHILE_READING.set(Some(Box::new(lets_go))))));
+        let reply = dispatch_request(click, &shared).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(PICTURE_OLD), 0));
+        assert!(TOUCHED.take().is_empty(), "nothing is asked to show itself either");
+        describe_screen(None);
+    }
+
+    #[tokio::test]
+    async fn the_button_of_a_mark_is_looked_for_where_the_window_went() {
+        use crate::actions::tests::{TOUCHED, describe_screen};
+        let at = |x: i32, width: i32| alone("1", "firefox", (x, 0, width, 600));
+        // what is at the old place of the mark once the window went 200 px to the right
+        let both = [("Excluir", 180.0, 190.0), ("Salvar", 380.0, 190.0)];
+        for (name, now, screen, said, on) in [
+            ("still", at(0, 800), &[("Salvar", 180.0, 190.0)][..], None, vec!["Salvar".to_string()]),
+            ("moved", at(200, 800), &both[..], None, vec!["Salvar".to_string()]),
+            ("resized", at(0, 700), &both[..], Some(RESIZED), vec![]),
+        ] {
+            let name = format!("snap-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(at(0, 800))]);
+            let shared = acting(&sock);
+            let click = marked(&name, &shared).await;
+            after_inputs(&sock, 0, now.clone());
+            describe_screen(Some(buttons(&now, screen)));
+            let reply = dispatch_request(click, &shared).await;
+            assert_eq!((reply.error.as_deref(), TOUCHED.take()), (said, on), "{name}");
+            assert_eq!(inputs(&seen), usize::from(said.is_none()), "{name}");
+            describe_screen(None);
+        }
+    }
+
     #[tokio::test]
     async fn a_kept_picture_of_a_drag_is_not_used_after_it() {
         let [_, out, dropped] = dragged("behind");

@@ -665,10 +665,11 @@ async fn aim_visually(
     Ok(aimed.by_picture(&sight))
 }
 
-/// Before anything is done by a picture that some time was spent on. What goes out by it is checked again.
-async fn still_good(shared: &Arc<Mutex<SharedState>>, sight: &Sight) -> Result<(), String> {
+/// Before anything is done by a picture that some time was spent on. What goes out by it is checked again. Gives
+/// back the windows of now.
+async fn still_good(shared: &Arc<Mutex<SharedState>>, sight: &Sight) -> Result<WmState, String> {
     let wm = fresh_wm(shared).await;
-    if sight.outdated(&wm, &shared.lock().await.arrivals) { Err(PICTURE_OLD.into()) } else { Ok(()) }
+    if sight.outdated(&wm, &shared.lock().await.arrivals) { Err(PICTURE_OLD.into()) } else { Ok(wm) }
 }
 
 async fn resolve(
@@ -726,11 +727,14 @@ async fn resolve_inner(
             (point, label, st.marks.window())
         };
         let sight = on.seen.clone().ok_or(PICTURE_OLD)?;
-        still_good(shared, &sight).await?;
         if target.cell.is_none() {
             // A mark on a known button clicks the button itself. A cell is never a button.
             let scene = scene_for_lookup(shared, wm).await;
-            if let Some(element) = client.element_under(&scene, wm, point).await
+            // Reading it takes a while, and an element is asked to show itself before the input is checked.
+            let wm = &still_good(shared, &sight).await?;
+            // The button is looked for where the mark is by now, for the window may have moved.
+            let (dx, dy) = on.moved(wm)?;
+            if let Some(element) = client.element_under(&scene, wm, (point.0 + dx, point.1 + dy)).await
                 && element.rect.w * element.rect.h < 60_000.0
                 && let Ok(aimed) = aim_at_element(shared, &scene, &element, wm, "look+snap").await
             {
