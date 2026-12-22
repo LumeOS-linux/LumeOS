@@ -472,7 +472,7 @@ impl App {
                 return Task::none();
             }
             return cosmic::task::future(async {
-                hypr::dispatch(RAISE).await;
+                raise().await;
                 Message::Noop
             });
         }
@@ -589,6 +589,22 @@ fn content_bg(look: &Palette) -> Color {
 
 fn lift(task: Task<resources::Msg>) -> Task<Message> {
     task.map(|action| action.map(Message::View))
+}
+
+/// Brings the window that is up to the desktop looked at, in front and focused.
+async fn raise() {
+    if !hypr::is_lume_comp() {
+        return hypr::dispatch(RAISE).await;
+    }
+    let steps = match lume_wm::lume_comp::snapshot().await {
+        Ok(wm) => wm.bring_here(APP_ID),
+        Err(err) => return log::warn!("lume-monitor: windows not read: {err}"),
+    };
+    for step in steps {
+        if let Err(err) = lume_wm::lume_comp::send_action(step).await {
+            log::warn!("lume-monitor: not brought to the front: {err}");
+        }
+    }
 }
 
 fn fetch_windows(epoch: u64) -> Task<Message> {

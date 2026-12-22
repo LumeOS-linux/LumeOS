@@ -228,6 +228,28 @@ impl WmState {
         self.windows.iter().find(|w| w.app_id == app_id)
     }
 
+    /// What brings the window of `app_id` to the person: to the desktop looked at
+    /// when it is on another of the same screen, back if minimized, focused and on
+    /// top. On another screen it stays there. Empty: it has no window.
+    pub fn bring_here(&self, app_id: &str) -> Vec<WmAction> {
+        let Some(win) = self.window_of_app(app_id) else { return Vec::new() };
+        let mut steps = Vec::with_capacity(2);
+        if let Some(out) = self.focused_output_ref()
+            && out.name == win.output
+            && out.active_workspace > 0
+            && out.active_workspace != win.workspace_id
+        {
+            steps.push(WmAction::MoveWindowToWorkspace { id: win.id.clone(), workspace: out.active_workspace });
+        }
+        // Both focus it and raise it.
+        steps.push(if win.minimized {
+            WmAction::RestoreWindow { id: win.id.clone() }
+        } else {
+            WmAction::FocusWindow { id: win.id.clone() }
+        });
+        steps
+    }
+
     /// Whether `win` can be on a screen: not minimized, and its workspace is the
     /// one its output shows. One covered by others counts as shown. A workspace
     /// the state does not tell of counts too.
@@ -805,5 +827,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!((geo.output.as_str(), geo.x, geo.output_x, geo.output_width), ("Virtual-2", 100, 2560, 1920));
+    }
+
+    #[test]
+    fn an_app_is_brought_to_the_desktop_looked_at() {
+        let out = |name: &str, focused, active_workspace| WmOutput { name: name.into(), focused, active_workspace, ..Default::default() };
+        let mut wm = WmState {
+            outputs: vec![out("A", true, 2), out("B", false, 1)],
+            windows: vec![WmWindow { id: "win-3".into(), app_id: "x".into(), workspace_id: 2, output: "A".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let id = || "win-3".to_string();
+        let (focus, restore) = (WmAction::FocusWindow { id: id() }, WmAction::RestoreWindow { id: id() });
+        let here = WmAction::MoveWindowToWorkspace { id: id(), workspace: 2 };
+        assert!(wm.bring_here("y").is_empty());
+        assert_eq!(wm.bring_here("x"), [focus.clone()]);
+        wm.windows[0].minimized = true;
+        assert_eq!(wm.bring_here("x"), [restore.clone()]);
+        wm.windows[0].workspace_id = 1;
+        assert_eq!(wm.bring_here("x"), [here.clone(), restore]);
+        wm.windows[0].minimized = false;
+        assert_eq!(wm.bring_here("x"), [here, focus.clone()]);
+        wm.windows[0].output = "B".into();
+        assert_eq!(wm.bring_here("x"), [focus]);
     }
 }
