@@ -8718,16 +8718,29 @@ pub(crate) mod tests {
                 ("raised", in_front("2", None), None),
                 ("foreign", in_front("3", Some(theirs)), None),
             ] {
-                let (sock, seen) = fake_comp_showing(&format!("inherits-{name}-{how}"), "ok", vec![Some(before())]);
-                describes_nothing("1");
-                if how != "stays" {
-                    // once all of the steps before the last one went out
-                    after_inputs(&sock, first, now);
-                    let (seen, to) = (Arc::clone(&seen), to.unwrap_or("1").to_string());
-                    crate::actions::tests::WHILE_READING.set(Some(Box::new(move || describes_once(seen, first, to))));
-                }
-                let request = ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: Some("global".into()) };
-                let reply = dispatch_request(request, &acting(&sock)).await;
+                // A scroll moves by the clock: on a busy machine it takes more or fewer steps than the one that was
+                // counted, and then the other window comes in the middle of it or not at all.
+                let scrolls = steps[..steps.len() - 1].iter().any(|step| step["type"] == "scroll");
+                let mut tries = 0;
+                let (reply, seen) = loop {
+                    tries += 1;
+                    let (sock, seen) = fake_comp_showing(&format!("inherits-{name}-{how}"), "ok", vec![Some(before())]);
+                    describes_nothing("1");
+                    if how != "stays" {
+                        // once all of the steps before the last one went out
+                        after_inputs(&sock, first, now.clone());
+                        let (seen, to) = (Arc::clone(&seen), to.unwrap_or("1").to_string());
+                        crate::actions::tests::WHILE_READING.set(Some(Box::new(move || describes_once(seen, first, to))));
+                    }
+                    let request = ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: Some("global".into()) };
+                    let reply = dispatch_request(request, &acting(&sock)).await;
+                    let moved = inputs(&seen) - if reply.ok { last } else { 0 };
+                    let in_the_middle = reply.error.as_deref().is_some_and(|err| err.starts_with("scrolled "));
+                    if how == "stays" || !scrolls || moved == first && !in_the_middle {
+                        break (reply, seen);
+                    }
+                    assert!(tries < 10, "{name} {how}: no scroll took as many steps as the first");
+                };
                 let kept = does.len() - last;
                 let mut all: Vec<String> = does[..kept].iter().map(|what| format!("{what} 1")).collect();
                 all.extend(to.iter().flat_map(|to| does[kept..].iter().map(move |what| format!("{what} {to}"))));
