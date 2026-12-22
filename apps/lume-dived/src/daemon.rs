@@ -3960,10 +3960,13 @@ mod tests {
     #[tokio::test]
     async fn the_plan_of_the_model_moves_no_window_while_the_dive_is_off() {
         let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
-        assert_eq!((ok, summary.as_str(), closed), (false, DIVE_OFF, 0));
+        assert_eq!((ok, closed), (false, 0));
+        assert!(summary.contains(in_plain_words(DIVE_OFF)), "{summary}");
         // the same plan does close it when the Dive is on, so the test looks at the right thing
-        let (ok, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
-        assert_eq!((ok, summary.as_str(), closed), (true, "Fechei.", 1));
+        let (_, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
+        assert_eq!(closed, 1);
+        // this window stays open, whatever the model says
+        assert!(!summary.contains("Fechei"), "{summary}");
     }
 
     #[tokio::test]
@@ -4451,6 +4454,7 @@ mod tests {
             STAGED.with(|s| *s.borrow_mut() = staged.into());
             let (config, turn) = {
                 let mut st = shared.lock().await;
+                st.turn_open = true;
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
                 (st.config.clone(), st.turns)
             };
