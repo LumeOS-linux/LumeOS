@@ -167,6 +167,9 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     cmd += ["--clearenv"] + [x for k, v in env.items() for x in ("--setenv", k, v)]
     if OWNERS:
+        # The home and the folders on the way are of the user and closed to others, as in a real one: the Dive looks at that.
+        homes = [str(HOME), *(str(p) for p in sorted({p for path in inside for p in path.parents if HOME in p.parents} | {HOME / ".cache", CACHE}))]
+        cmd += ["sh", "-c", 'n=$1 own=$2; shift 2; while [ $n -gt 0 ]; do chown "$own" "$1" && chmod 755 "$1" || exit 1; shift; n=$((n-1)); done; exec "$@"', "homes", str(len(homes)), f"{os.getuid()}:{os.getgid()}", *homes]
         cmd += ["setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}", "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--no-new-privs"]
     return cmd
 
