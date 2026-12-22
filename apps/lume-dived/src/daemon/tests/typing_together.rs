@@ -58,9 +58,17 @@ enum AfterEnter {
     SignIn,
     /// This comes up, as a notice or in the page.
     Says(&'static str, bool),
+    /// The status bar, which was there, said the first and now says the second.
+    Status(&'static str, &'static str),
+    /// A button of this name comes up.
+    Button(&'static str),
 }
 
 const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false, after: AfterEnter::Stays };
+
+fn status(said: &str) -> crate::scene::Words {
+    crate::scene::Words { said: said.into(), ..says("status", true) }
+}
 
 struct Typing {
     shared: Arc<Mutex<SharedState>>,
@@ -84,7 +92,10 @@ impl Typing {
         }
         let (sent, mut began, socket) = (Arc::clone(&seen), None, sock.clone());
         let moves_at = move |when| if app.moves == Some(when) { after_inputs(&socket, 0, in_front_is("2")) };
-        WORDS.set(Some(Box::new(|| vec![says("Bom dia!", false)])));
+        WORDS.set(Some(Box::new(move || match app.after {
+            AfterEnter::Status(before, _) => vec![says("Bom dia!", false), status(before)],
+            _ => vec![says("Bom dia!", false)],
+        })));
         FIELD.set(Some(Box::new(move || {
             let all = typed(&sent).concat();
             if app.after != AfterEnter::Stays && enters(&sent) > 0 {
@@ -97,6 +108,8 @@ impl Typing {
                     AfterEnter::FieldLeaves => now.elements.clear(),
                     AfterEnter::OtherWindow => now.window_id = "2".into(),
                     AfterEnter::SignIn => now.elements.push(Element { id: 9, role: "password", ..element("Senha", 80.0, 300.0, false) }),
+                    AfterEnter::Status(_, now) if first => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), status(now)]))),
+                    AfterEnter::Button(name) => now.elements.push(Element { id: 9, ..element(name, 80.0, 300.0, false) }),
                     AfterEnter::Says(said, notice) if first => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), says(said, notice)]))),
                     _ => {}
                 }
@@ -294,6 +307,18 @@ async fn a_field_that_gave_the_text_away_says_that_it_was_sent() {
         assert_eq!(after_enter(AfterEnter::Says(said, false), "bom dia").await.0, GIVEN, "{said}");
     }
     assert_eq!(after_enter(AfterEnter::Says("deu erro aqui", false), "deu erro aqui").await.0, GIVEN);
+    // a piece of it, words that only look like a refusal, a notice that says that it went, and the status of always
+    let fine = [
+        (AfterEnter::Says("deu erro aqui", false), "olha, deu erro aqui de novo"),
+        (AfterEnter::Says("A loja encerrou às 18h, vou entrar agora", false), "bom dia"),
+        (AfterEnter::Says("Mensagem enviada", true), "bom dia"),
+        (AfterEnter::Status("Pronto", "Pronto"), "bom dia"),
+        (AfterEnter::Status("Pronto", "Mensagem enviada"), "bom dia"),
+        (AfterEnter::Button("Reagir"), "bom dia"),
+    ];
+    for (after, text) in fine {
+        assert_eq!(after_enter(after, text).await.0, GIVEN, "{after:?}");
+    }
 }
 
 #[tokio::test]
@@ -305,6 +330,16 @@ async fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent() {
     }
     assert_eq!(after_enter(AfterEnter::Says("Erro ao enviar: deu erro aqui", false), "deu erro aqui").await.0, GIVEN_AND_TOLD);
     assert_eq!(after_enter(AfterEnter::SignIn, "bom dia").await.0, GIVEN_AND_TOLD);
+    // in the status bar that was there, or there since before the Enter, and a button for another try
+    for after in [
+        AfterEnter::Status("Pronto", "Falha ao enviar"),
+        AfterEnter::Status("Pronto", "Somente leitura"),
+        AfterEnter::Status("Sem conexão", "Sem conexão"),
+        AfterEnter::Says("Mensagem não enviada", true),
+        AfterEnter::Button("Reenviar"),
+    ] {
+        assert_eq!(after_enter(after, "bom dia").await.0, GIVEN_AND_TOLD, "{after:?}");
+    }
     assert_eq!(crate::proof::fate_of_change(GIVEN_AND_TOLD), Fate::Ran, "nobody saw it work");
 }
 

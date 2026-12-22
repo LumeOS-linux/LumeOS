@@ -61,10 +61,11 @@ const ROLE_PASSWORD: u32 = 40;
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
 const POPUP_ROLES: &[u32] = &[2, 16, 33, 41, 69, 98];
-/// Alert, dialog, notification: what an app puts up to be read at once.
-const NOTICE_ROLES: &[u32] = &[2, 16, 101];
-/// Label, status bar, paragraph, heading, section, info bar, static: what a page says and nobody can click.
-const WORD_ROLES: &[u32] = &[29, 54, 73, 83, 85, 102, 116];
+/// Alert, dialog, status bar, notification, info bar: what an app puts up to be read at once.
+const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
+/// Icon, image, label, table cell, tooltip, paragraph, heading, section, static: what a page says and nobody
+/// can click.
+const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
 /// Filler, layered pane, panel, root pane: views that only hold other views.
@@ -277,7 +278,17 @@ pub struct Words {
     pub obj: ObjRef,
     /// It is a notice or a dialog, or in one.
     pub notice: bool,
+    /// A notice that said the same before.
+    pub old: bool,
     pub said: String,
+}
+
+/// What a window says besides its controls: see [`SceneClient::words_shown`].
+#[derive(Debug, Clone, Default)]
+pub struct WordsShown {
+    all: HashSet<ObjRef>,
+    /// `None` for one that cannot be read.
+    notices: HashMap<ObjRef, Option<String>>,
 }
 
 /// An element whose position shows how far a page went.
@@ -919,30 +930,35 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
-    /// Which texts and notices the window of `scene` shows, without reading them. `None` when the app does not
-    /// tell, or shows more than it lists.
-    pub async fn words_shown(&self, scene: &Scene) -> Option<HashSet<ObjRef>> {
+    /// Which texts and notices the window of `scene` shows, and what its notices say: the others are not read. `None`
+    /// when the app does not tell, or shows more than it lists.
+    pub async fn words_shown(&self, scene: &Scene) -> Option<WordsShown> {
         #[cfg(test)]
         if let Some(words) = tests::words() {
-            return Some(words.into_iter().map(|words| words.obj).collect());
+            let notices = words.iter().filter(|words| words.notice).map(|words| (words.obj.clone(), Some(words.said.clone()))).collect();
+            return Some(WordsShown { all: words.into_iter().map(|words| words.obj).collect(), notices });
         }
         let conn = self.connection().await.ok()?;
         let frame = scene.frame.clone()?;
         let find = async {
             let (mut seen, mut level) = (HashSet::from([frame.clone()]), vec![frame]);
-            let mut out = HashSet::new();
+            let (mut all, mut notices) = (HashSet::new(), Vec::new());
             // Searches stop at document borders, as in `find_interactive`.
             for _ in 0..4 {
-                let words = level.iter().map(|page| matches(&conn, page, NOTICE_ROLES.iter().chain(WORD_ROLES).copied(), STATE_SHOWING));
-                let pages = level.iter().map(|page| matches(&conn, page, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING));
-                let (words, pages) = tokio::join!(join_all(words), join_all(pages));
+                let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(&conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
+                let (words, told, pages) = tokio::join!(of(WORD_ROLES), of(NOTICE_ROLES), of(DOCUMENT_ROLES));
                 for words in words {
-                    let words = words.filter(|words| words.len() < MAX_MATCHES as usize)?;
-                    out.extend(words);
+                    all.extend(words.filter(|words| words.len() < MAX_MATCHES as usize)?);
+                }
+                for told in told {
+                    notices.extend(told?);
                 }
                 level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
                 if level.is_empty() {
-                    return Some(out);
+                    notices.truncate(MAX_NEW_WORDS);
+                    let said = join_all(notices.iter().map(|obj| said_by(&conn, obj))).await;
+                    all.extend(notices.iter().cloned());
+                    return Some(WordsShown { all, notices: notices.into_iter().zip(said).collect() });
                 }
             }
             None
@@ -950,19 +966,32 @@ impl SceneClient {
         tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten()
     }
 
-    /// The texts and notices that are there now and were not in `before`. `None` when nobody can tell.
-    pub async fn words_since(&self, scene: &Scene, before: &HashSet<ObjRef>) -> Option<Vec<Words>> {
+    /// What the window says that was not in `before`, and every notice and status that is there. `None` when nobody
+    /// can tell.
+    pub async fn words_since(&self, scene: &Scene, before: &WordsShown) -> Option<Vec<Words>> {
         #[cfg(test)]
         if let Some(words) = tests::words() {
-            return Some(words.into_iter().filter(|words| !before.contains(&words.obj)).collect());
+            let stood = |words: &Words| before.all.contains(&words.obj) && !words.notice;
+            let new = words.into_iter().filter(|words| !stood(words));
+            return Some(new.map(|words| Words { old: before.notices.get(&words.obj) == Some(&Some(words.said.clone())), ..words }).collect());
         }
-        let new: Vec<ObjRef> = self.words_shown(scene).await?.into_iter().filter(|obj| !before.contains(obj)).collect();
+        let now = self.words_shown(scene).await?;
+        let new: Vec<ObjRef> = now.all.into_iter().filter(|obj| !before.all.contains(obj) && !now.notices.contains_key(obj)).collect();
         if new.len() > MAX_NEW_WORDS {
             return None;
         }
         let conn = self.connection().await.ok()?;
         let read = join_all(new.into_iter().map(|obj| words_of(&conn, obj)));
-        tokio::time::timeout(WORDS_TIMEOUT, read).await.ok()?.into_iter().collect()
+        let mut out: Vec<Words> = tokio::time::timeout(WORDS_TIMEOUT, read).await.ok()?.into_iter().collect::<Option<_>>()?;
+        for (obj, said) in now.notices {
+            let old = before.notices.get(&obj) == Some(&said);
+            // One that never says anything, such as a dialog that only holds others, is in the way of nothing.
+            if let (None, false) = (&said, old || !before.all.contains(&obj)) {
+                return None;
+            }
+            out.push(Words { obj, notice: true, old, said: said.unwrap_or_default() });
+        }
+        Some(out)
     }
 
     /// Waits until the element owns keyboard focus, so text never lands in the wrong field.
@@ -1024,13 +1053,7 @@ async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<S
 /// One text, and whether it is in a notice. `None` when it cannot be read, which says nothing of what it is.
 async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
     let mut role = read_role(conn, &obj).await?;
-    let name = property(conn, &obj, "Name").await.unwrap_or_default();
-    let said = if name.trim().is_empty() {
-        let reply = call(conn, &obj, TEXT, "GetText", &(0i32, -1i32)).await;
-        reply.and_then(|reply| reply.body().deserialize::<String>().ok()).unwrap_or_default()
-    } else {
-        name
-    };
+    let said = said_by(conn, &obj).await?;
     let mut at = obj.clone();
     for _ in 0..4 {
         if NOTICE_ROLES.contains(&role) || DOCUMENT_ROLES.contains(&role) {
@@ -1040,7 +1063,19 @@ async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
         role = read_role(conn, &above).await?;
         at = above;
     }
-    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), said })
+    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), old: false, said })
+}
+
+/// The words of one object: its text and its name, which is all that some have.
+async fn said_by(conn: &zbus::Connection, obj: &ObjRef) -> Option<String> {
+    let (name, reply) = tokio::join!(property(conn, obj, "Name"), call(conn, obj, TEXT, "GetText", &(0i32, -1i32)));
+    let text = reply.and_then(|reply| reply.body().deserialize::<String>().ok());
+    let name = name.filter(|name| !name.trim().is_empty());
+    match (name, text) {
+        (Some(name), Some(text)) if text.trim() != name.trim() => Some(format!("{name}\n{text}")),
+        (Some(name), _) => Some(name),
+        (None, text) => text,
+    }
 }
 
 async fn children(conn: &zbus::Connection, obj: &ObjRef) -> Vec<ObjRef> {
@@ -1624,7 +1659,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn says(said: &str, notice: bool) -> Words {
-        Words { obj: element(said, 0.0, 0.0, false).obj, notice, said: said.into() }
+        Words { obj: element(said, 0.0, 0.0, false).obj, notice, old: false, said: said.into() }
     }
 
     pub(super) fn field_reading() -> Option<Option<String>> {

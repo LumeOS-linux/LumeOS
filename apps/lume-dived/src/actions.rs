@@ -11,7 +11,6 @@
 //! The voice model acts like a person: a few steps at a time, single keys and no shortcuts, the
 //! address bar only for addresses, and it stops between two steps when the user speaks.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -32,7 +31,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, ObjRef, Rect, Scene, scene_event};
+use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -612,7 +611,7 @@ struct Entered {
     /// `SharedState::sent` with this Enter as the last thing that went out.
     sent: u64,
     /// The texts and notices from before the Enter. `None` when the app does not tell.
-    words: Option<HashSet<ObjRef>>,
+    words: Option<WordsShown>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -653,7 +652,8 @@ impl Entered {
         let asks_to_sign_in = |scene: &Scene| scene.elements.iter().any(|e| e.is_password() && !e.offscreen);
         let given = match new {
             _ if asks_to_sign_in(now) && !asks_to_sign_in(before) => Given::Told,
-            Some(new) if new.iter().any(|words| words.notice || may_refuse(&words.said, &self.text)) => Given::Told,
+            _ if now.appeared_since(before).iter().any(|e| e.obj != self.field.obj && may_refuse(&e.name, &self.text)) => Given::Told,
+            Some(new) if new.iter().any(|words| stands_in_the_way(words, &self.text)) => Given::Told,
             Some(_) => Given::Sent,
             None => Given::No,
         };
@@ -662,19 +662,51 @@ impl Entered {
     }
 }
 
+/// What an app says of a text that it does not take, in whole words without accents. With `*` it is only the beginning
+/// of a word. One that is common in a conversation stands with the words around it.
+const REFUSALS: &[&str] = &[
+    "erro", "erros", "errad*", "falh*", "problema*", "invalid*", "recus*", "rejeit*", "negad*", "bloquead*", "expirou", "expirad*", "excedeu", "excedid*",
+    "obrigatori*", "preencha", "indisponivel", "desconectad*", "offline", "captcha", "robo", "reenviar", "reenvie", "aguarde", "espere", "permissao", "autorizad*",
+    "administrador*", "nao envi*", "nao foi envi*", "nao foi entreg*", "nao entreg*", "nao foi possivel", "nao e possivel", "nao pode ser", "nao pode envi*",
+    "nao conseguimos", "nao encontrad*", "muito long*", "muito grande", "rapido demais", "muitas mensagens", "limite de", "atingiu o limite", "sem internet",
+    "sem conexao", "sem sinal", "tente novamente", "tente de novo", "tentar novamente", "tentar de novo", "tente mais tarde", "faca login", "fazer login",
+    "entre na sua conta", "entrar na conta", "entrar com", "iniciar sessao", "sessao terminou",
+    "error", "errors", "fail*", "invalid", "wrong", "problem", "unable", "couldn t", "could not", "can t", "cannot", "not sent", "not deliver*", "not allowed",
+    "not found", "not authorized", "no permission", "too many", "too long", "too fast", "slow down", "try again", "try later", "retry", "resend", "required",
+    "denied", "rejected", "blocked", "expired", "exceeded", "unavailable", "disconnected", "no connection", "no internet", "please wait", "sign in", "log in", "robot",
+];
+
+/// What a notice says when all went well.
+const TAKEN: &[&str] = &["enviad*", "entregue", "recebid*", "recebemos", "sent", "delivered", "received"];
+
+/// Whether `said` has one of `signs`. Both are normalized, and what counts is a whole word, or its beginning.
+fn has_sign(said: &str, signs: &[&str]) -> bool {
+    let said = format!(" {said} ");
+    signs.iter().any(|sign| match sign.strip_suffix('*') {
+        Some(begins) => said.contains(&format!(" {begins}")),
+        None => said.contains(&format!(" {sign} ")),
+    })
+}
+
 /// Whether a page that says this after an Enter may be refusing the text. In doubt it does: that costs a look,
 /// and the other mistake is telling the user that something went out. The text itself, now in the
-/// conversation, says nothing.
+/// conversation, says nothing, and neither does a piece of it.
 fn may_refuse(said: &str, text: &str) -> bool {
-    const SIGNS: &[&str] = &[
-        "erro", "falh", "invalid", "nao foi", "nao pode", "nao envi", "nao entreg", "nao consegui", "nao e possivel", "tente", "tentar", "de novo", "novamente",
-        "obrigatori", "preencha", "recus", "negad", "bloque", "limite", "expir", "sem conexao", "offline", "entrar", "entre na", "entre com", "faca login",
-        "iniciar sessao", "robo", "captcha", "fail", "not sent", "not deliver", "not be", "couldn", "could not", "cannot", "can t", "unable", "try again", "retry",
-        "required", "denied", "blocked", "limit", "sign in", "log in", "login", "session", "robot", "wrong",
-    ];
     let (said, text) = (normalize_pt(said), normalize_pt(text));
-    let refuses = |said: &str| SIGNS.iter().any(|sign| said.contains(sign));
-    refuses(&said) && !(refuses(&text) && !refuses(&said.replace(&text, " ")))
+    let refuses = |said: &str| has_sign(said, REFUSALS);
+    if !refuses(&said) {
+        return false;
+    }
+    let (padded, whole) = (format!(" {said} "), format!(" {text} "));
+    let piece = said == text || said.contains(' ') && whole.contains(&padded);
+    !piece && !(refuses(&text) && !refuses(&padded.replace(&whole, " ")))
+}
+
+/// Whether something that is there after the Enter has to be read before anybody says that the text was sent.
+fn stands_in_the_way(words: &Words, text: &str) -> bool {
+    let told = normalize_pt(&words.said);
+    // A notice that was there and has not changed may still say why: "Sem conexão".
+    may_refuse(&words.said, text) || words.notice && !words.old && told != normalize_pt(text) && !has_sign(&told, TAKEN)
 }
 
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
@@ -2183,6 +2215,23 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[test]
+    fn what_a_page_says_when_it_takes_no_text_is_known() {
+        for said in [
+            "Algo deu errado.", "Ocorreu um problema", "Aguarde 30 segundos", "Você está enviando mensagens rápido demais", "Você não tem permissão", "Não autorizado",
+            "Somente administradores podem enviar mensagens", "Usuário não encontrado", "Mensagem muito longa", "Sem internet", "Too many messages", "Slow down!", "Not allowed",
+            "Message is too long", "Something went wrong", "Couldn't send", "Não foi possível enviar", "Sua mensagem não foi enviada: faltou o número do pedido.", "Faça login para continuar",
+        ] {
+            assert!(may_refuse(said, "bom dia"), "{said}");
+        }
+        for said in ["encerrou", "vou entrar agora", "tente chegar cedo", "de novo não", "no limite", "Lida às 10:32", "Digitando…", "Hoje", "bom dia"] {
+            assert!(!may_refuse(said, "bom dia"), "{said}");
+        }
+        // the text itself, a piece of it, and a refusal that repeats it
+        assert!(!may_refuse("deu erro", "olha, deu erro aí") && !may_refuse("Ana: deu erro, 10:32", "deu erro"));
+        assert!(may_refuse("Erro ao enviar: deu erro", "deu erro") && may_refuse("Erro", "deu erro"));
     }
 
     #[test]
