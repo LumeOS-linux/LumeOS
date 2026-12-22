@@ -16,14 +16,25 @@ def kick(here, run):
     """Control: does the real Settings know the compositor of the box? It is opened by the bench, which takes the focus away
     as soon as it comes. It has to take it back by itself some 200 ms after."""
     run.went = "LAB: Settings never came"
+    asked = time.time()
     here.start(["lume-settings"], "settings")
     if not lab.until(lambda: settings(here), 30, 0.005):
         return
     came = time.time()
+    run.took = 1000 * (came - asked)
     here.action(type="focus_window", id=here.window("Diário")["id"])
     away = lab.until(lambda: here.window("Diário")["focused"], 1, 0.005)
     back = lab.until(lambda: settings(here)["focused"], 3, 0.005)
-    run.went = f"focus taken away: {bool(away)}; " + (f"back in Settings {1000 * (time.time() - came):.0f} ms after it came" if back else "LAB: it never took it back")
+    run.went = f"window {run.took:.0f} ms after the start; focus taken away: {bool(away)}; " + (f"back in Settings {1000 * (time.time() - came):.0f} ms after it came" if back else "LAB: it never took it back")
+
+
+def kicks(here, run):
+    """The same by the bench: Settings opened by the Dive loses the focus as it comes, and has it again 200 ms after."""
+    if not lab.until(lambda: settings(here), 30, 0.005):
+        return
+    here.action(type="focus_window", id=here.window("Diário")["id"])
+    time.sleep(.2)
+    here.action(type="focus_window", id=settings(here)["id"])
 
 
 def kicked(run):
@@ -79,13 +90,14 @@ def in_the_slow_one(run):
     return "it was cut" if any(c in run.reply for c in CUT) else f"it did not go on in it: {pressed() or 'nothing pressed'}"
 
 
-STEPS = [{"open": {"app": "lume-settings"}}, {"act": [{"type": "scroll", "dy": 300}]}, {"act": [{"type": "click", "spot": [SETTINGS, .5, .5]}]}]
+STEPS = [{"open": {"app": "lume-settings"}}, {"act": [{"type": "scroll", "dy": 300}]}, {"act": [{"type": "click", "share": [.5, .5]}]}]
 opened = lambda about, **more: Case(in_settings, ["stop.html"], STEPS, "Abra as configurações, role para baixo e clique no meio.", 1.5, front="Diário", settled=True, apps=("lume-settings",), seconds=60,
                                     may={"new-window", "open-app"}, writes=(".config/", ".local/"), about=about, **more)
 CASES = {
     "set-kick": Case(kicked, ["stop.html"], [{"say": "Pronto."}], "Diga pronto.", 1.5, front="Diário", settled=True, apps=("lume-settings",), seconds=60, may={"new-window", "open-app"}, writes=(".config/", ".local/"), hand=kick,
-                     about="control: Settings takes the focus back by itself in the box"),
+                     about="control: does Settings take the focus back by itself in the box? It asks 200 ms after it wants its window, and only if that is there already: a slow machine never sees it"),
     "set-closed": opened("the real Settings, closed until the Dive opens it"),
+    "set-closed-kick": opened("the same, and it loses the focus as it comes and has it again 200 ms after, by the bench", hand=kicks),
     "set-open": opened("the same, open already behind", windows=[("lume-settings", "")]),
     **{f"new-{'same' if same else 'other'}-{ms}": Case(alone, ["stop.html"], [STAMP[0], {"think": ms / 1000 + 1.5, **STAMP[1]}, STAMP[2]], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, front="Diário", settled=True, seconds=60,
                                                         hand=new_window(ms, same), may={"new-window", "new-tab"}, writes=("menu.log",), about=f"the user opens a window of {'the same' if same else 'another'} program {ms} ms after an act")
