@@ -125,7 +125,7 @@ pub(crate) fn roots(home: &Path, user_dirs: Option<&str>) -> Vec<PathBuf> {
 fn is_closed(name: &str) -> bool {
     const FOLDERS: [&str; 9] = ["keyrings", "keys", "chaves", "senhas", "passwords", "secrets", "segredos", "credentials", "credenciais"];
     const ENDS: [&str; 12] = ["kdbx", "kdb", "key", "pem", "p12", "pfx", "gpg", "asc", "pgp", "jks", "keystore", "ovpn"];
-    name.starts_with('.') || FOLDERS.contains(&name) || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
+    name.starts_with('.') || name.starts_with(crate::lumeos_apps::OWN_KEY) || FOLDERS.contains(&name) || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
 }
 
 /// Looks for `name` on a thread of its own, one search at a time: one that hangs on a disk does not
@@ -542,11 +542,11 @@ mod tests {
         let home = Home::new("closed");
         for path in [
             ".config/lumeos/dive.json", ".local/bin/nota.txt", "Documents/.oculto/nota.txt", "Documents/.nota.txt", "Documents/Chaves/nota.txt",
-            "Documents/keyrings/nota.txt", "Documents/cofre.kdbx", "Documents/id.pem",
+            "Documents/keyrings/nota.txt", "Documents/cofre.kdbx", "Documents/dive-gemini.key.new", "Documents/id.pem",
         ] {
             home.put(path, b"x", 1);
         }
-        for name in ["dive.json", "nota.txt", "nota", ".nota.txt", "cofre", "cofre.kdbx", "id.pem", "id", "chaves", "lumeos", "../nota.txt", ""] {
+        for name in ["dive.json", "nota.txt", "nota", ".nota.txt", "cofre", "cofre.kdbx", "gemini", "dive-gemini.key.new", "id.pem", "id", "chaves", "lumeos", "../nota.txt", ""] {
             assert_eq!(home.paths(name), Vec::<PathBuf>::new(), "{name}");
         }
         // a folder of the user turned off, or put where the settings are

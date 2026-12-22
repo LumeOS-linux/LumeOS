@@ -41,6 +41,8 @@ const TOO_LONG: &str = "refused: a text of more than 160 characters does not fit
 
 /// The files that say whether the Dive is on and what it may do, by name: each is refused by any path.
 const OWN_FILES: [&str; 2] = ["dive.json", "90-desligado.conf"];
+/// The key of the API and the file it is written to first: only the daemon reads it, from the disk.
+pub(crate) const OWN_KEY: &str = "dive-gemini.key";
 /// The folders that hold the second one. The one of `dive.json` is for `hands_off`.
 const OWN_FOLDERS: [&str; 2] = ["lume-dived.service.d", "lume-dive.service.d"];
 
@@ -361,7 +363,7 @@ fn starts_by_itself(text: &str) -> bool {
 fn is_own(text: &str) -> bool {
     let text = low(text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`')));
     let name = text.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
-    OWN_FILES.contains(&name)
+    OWN_FILES.contains(&name) || name.starts_with(OWN_KEY)
 }
 
 /// In lower case, without accents and without what does not show.
@@ -493,7 +495,7 @@ mod tests {
     #[test]
     fn nothing_changes_what_keeps_the_dive_off() {
         let all = [App::Files, App::Chooser, App::Editor, App::Settings];
-        for own in ["dive.json", "90-desligado.conf"] {
+        for own in ["dive.json", "90-desligado.conf", "dive-gemini.key", "dive-gemini.key.new"] {
             assert_eq!(judge(App::Editor, "notas.txt", "", &[text(own)]), Say::Go, "a text that speaks of it");
             for app in all {
                 for ops in [
