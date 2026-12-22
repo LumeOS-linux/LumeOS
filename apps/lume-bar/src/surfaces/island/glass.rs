@@ -93,6 +93,11 @@ impl LensAsk {
         self.asked
     }
 
+    /// The island is off a lens: an answer on its way is not waited for.
+    pub(crate) fn cancel(&mut self) {
+        self.waiting = false;
+    }
+
     /// The theme turned, or lume-comp went or came back, while a question was
     /// on its way: its answer may tell what was before; asked again.
     pub(crate) fn again(&mut self) -> Option<u64> {
@@ -571,6 +576,12 @@ mod tests {
         assert!(ask.answer(after, &answer(true), cfg(0.26), true, lenses));
         assert_eq!(lume_ui::tone::of(bar), Some(1.0));
         assert_eq!(ask.again(), None, "nothing on its way: nothing to ask again");
+
+        // Off a lens before it came: not waited for, not asked again, not taken.
+        let asked = ask.ask();
+        ask.cancel();
+        assert_eq!(ask.again(), None);
+        assert!(!ask.answer(asked, &answer(true), cfg(0.26), true, lenses));
 
         // Opaque again (or blur off) when it comes: not taken.
         forget();

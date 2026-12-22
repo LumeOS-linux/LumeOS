@@ -469,13 +469,13 @@ impl Bar {
         }
     }
 
-    /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
     /// The theme turned, or lume-comp went or came back, while the island's
     /// lenses' tones were asked: asked again (`LensAsk::again`).
     fn ask_lens_tones_again(&mut self) -> Task<Message> {
         self.lens_ask.again().map_or_else(Task::none, ask_lens_tones)
     }
 
+    /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
     fn sync_bar_glyphs(&mut self) -> bool {
         let fg = self.effective_bar_look().fg;
         if fg != self.last_bar_fg {
@@ -1195,6 +1195,12 @@ impl Application for Bar {
                 ) {
                     ask_lens_tones(self.lens_ask.ask())
                 } else {
+                    // Off a lens, nothing is waited for: no theme turning asks again.
+                    if surfaces::island::glass::Lensing::of(self.config.island_glass)
+                        != surfaces::island::glass::Lensing::Lens
+                    {
+                        self.lens_ask.cancel();
+                    }
                     Task::none()
                 };
                 if prev_clock
@@ -1353,6 +1359,9 @@ impl Application for Bar {
                 let island_open = self.surfaces.is_open("island");
                 if self.lens_ask.answer(asked, &tones, self.config.island_glass, island_open, (BAR_LENS, ISLAND_LENS)) {
                     self.sync_bar_glyphs();
+                } else {
+                    // Not taken: nothing to draw again.
+                    window::changed(None);
                 }
             }
             Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
