@@ -8,15 +8,23 @@ use futures_util::{SinkExt, StreamExt};
 use lume_protocol::{Message, PeerInfo};
 use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc, oneshot};
 use tokio::time::interval;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info, warn};
 
 const PING_INTERVAL_SECS: u64 = 25;
 const HELLO_TIMEOUT_SECS: u64 = 10;
 const STREAM_JOIN_TIMEOUT_SECS: u64 = 15;
+/// How many may be connected, and how many of them may not have said yet who they are.
+const MAX_CONNECTIONS: usize = 512;
+const MAX_STRANGERS: usize = 64;
+/// The longest frame, and the longest message: lume-mirror's records are no longer.
+const MAX_FRAME: usize = (16 << 20) + 64;
+/// A key of a session has 64 digits.
+const MIN_PEER_KEY: usize = 32;
 
 #[derive(Deserialize)]
 struct StreamJoinFrame {
@@ -41,7 +49,7 @@ impl StreamWaiter {
     fn admits(&self, key: Option<&str>) -> bool {
         match (&self.peer_key, key) {
             (Some(ours), Some(key)) => {
-                key.len() >= 32 && constant_time_eq(ours.as_bytes(), key.as_bytes())
+                key.len() >= MIN_PEER_KEY && constant_time_eq(ours.as_bytes(), key.as_bytes())
             }
             _ => false,
         }
@@ -123,13 +131,33 @@ impl RelayState {
 }
 
 pub async fn run_server(listener: TcpListener, token: String) -> std::io::Result<()> {
+    serve(listener, token, MAX_CONNECTIONS, MAX_STRANGERS).await
+}
+
+async fn serve(
+    listener: TcpListener,
+    token: String,
+    connections: usize,
+    strangers: usize,
+) -> std::io::Result<()> {
     let state = RelayState::new(token);
+    let connections = Arc::new(Semaphore::new(connections));
+    let strangers = Arc::new(Semaphore::new(strangers));
     loop {
         let (stream, addr) = listener.accept().await?;
+        // Closed at once: who belongs here tries again.
+        let (Ok(connection), Ok(stranger)) = (
+            connections.clone().try_acquire_owned(),
+            strangers.clone().try_acquire_owned(),
+        ) else {
+            warn!(%addr, "too many connections");
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let state = state.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(stream, addr, state).await {
+            let _connection = connection;
+            if let Err(e) = handle_connection(stream, addr, state, stranger).await {
                 debug!(%addr, error = %e, "connection closed");
             }
         });
@@ -140,14 +168,20 @@ async fn handle_connection(
     stream: TcpStream,
     addr: SocketAddr,
     state: RelayState,
+    stranger: OwnedSemaphorePermit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut ws = tokio_tungstenite::accept_async(stream).await?;
-
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME))
+        .max_frame_size(Some(MAX_FRAME));
     // First frame MUST be Hello or stream_join with valid token within timeout.
-    let first = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), ws.next())
+    let hello = async {
+        let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(config)).await?;
+        let first = ws.next().await.ok_or("closed before hello")??;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ws, first))
+    };
+    let (ws, first) = tokio::time::timeout(Duration::from_secs(HELLO_TIMEOUT_SECS), hello)
         .await
-        .map_err(|_| "hello timeout")?
-        .ok_or("closed before hello")??;
+        .map_err(|_| "hello timeout")??;
 
     let first_text = match first {
         WsMessage::Text(t) => t.to_string(),
@@ -158,7 +192,7 @@ async fn handle_connection(
     if let Ok(join) = serde_json::from_str::<StreamJoinFrame>(&first_text)
         && join.kind == "stream_join"
     {
-        return handle_stream_join(ws, addr, state, join).await;
+        return handle_stream_join(ws, addr, state, join, stranger).await;
     }
 
     let (mut ws_tx, mut ws_rx) = ws.split();
@@ -195,6 +229,7 @@ async fn handle_connection(
         _ => return Err("first frame must be hello".into()),
     };
 
+    drop(stranger);
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<WsMessage>();
 
@@ -307,11 +342,16 @@ async fn handle_stream_join(
     addr: SocketAddr,
     state: RelayState,
     join: StreamJoinFrame,
+    stranger: OwnedSemaphorePermit,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let session = join.session.trim().to_string();
     let trusted = constant_time_eq(join.token.as_bytes(), state.token.as_bytes());
-    // Whoever waits is taken with the same look that admits the one who comes.
-    let peer_waiter = {
+    let has_key = join.peer_key.as_deref().is_some_and(|key| key.len() >= MIN_PEER_KEY);
+    // Whoever waits is taken with the same look that admits the one who comes. Who has nothing
+    // to show does not hold up the others for it.
+    let peer_waiter = if !trusted && !has_key {
+        None
+    } else {
         let mut map = state.streams.write().await;
         let admits = |waiter: &StreamWaiter| waiter.admits(join.peer_key.as_deref());
         if trusted || map.get(&session).is_some_and(admits) {
@@ -328,7 +368,9 @@ async fn handle_stream_join(
             .await;
         return Err("invalid stream_join token".into());
     }
-    if session.len() < 12 || session.len() > 128 {
+    drop(stranger);
+    // ASCII: it is cut for the log.
+    if session.len() < 12 || session.len() > 128 || !session.is_ascii() {
         let _ = ws
             .send(WsMessage::Text(
                 r#"{"type":"error","code":"invalid_session","msg":"session id length invalid"}"#
@@ -601,6 +643,38 @@ mod tests {
         let got_a = ws_a.next().await.unwrap().unwrap();
         assert_eq!(got_a.into_data().as_ref(), &[2, 0, 1, 2, 3]);
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn strangers_do_not_take_all_the_places() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let srv = tokio::spawn(serve(listener, "secret123".into(), 8, 2));
+        // Two that say nothing.
+        let silent = [TcpStream::connect(addr).await.unwrap(), TcpStream::connect(addr).await.unwrap()];
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(tokio_tungstenite::connect_async(&url).await.is_err());
+        drop(silent);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Who has said who they are is none, however long they wait.
+        let mut waiting = Vec::new();
+        for i in 0..4 {
+            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            let join = serde_json::json!({
+                "type": "stream_join", "token": "secret123", "session": format!("sess-0123456789-{i}"),
+            });
+            ws.send(WsMessage::Text(join.to_string().into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            waiting.push(ws);
+        }
+        // A name that cannot be cut for the log.
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let join = serde_json::json!({"type": "stream_join", "token": "secret123", "session": "ééééééééé"});
+        ws.send(WsMessage::Text(join.to_string().into())).await.unwrap();
+        let said = ws.next().await.unwrap().unwrap().into_text().unwrap().to_string();
+        assert!(said.contains("invalid_session"), "{said}");
         srv.abort();
     }
 
