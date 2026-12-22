@@ -158,6 +158,7 @@ mod tests {
                 floating: true,
                 fullscreen: false,
                 minimized: false,
+                pid: 0,
             }],
             focused_output: "DP-1".into(),
             focused_window: Some("0xdeadbeef".into()),

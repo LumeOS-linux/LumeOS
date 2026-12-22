@@ -955,6 +955,7 @@ mod tests {
                 floating: false,
                 fullscreen: false,
                 minimized: false,
+                pid: 0,
             }],
             focused_output: "eDP-1".into(),
             focused_window: focused_win.map(str::to_string),
