@@ -1143,7 +1143,7 @@ impl Application for Bar {
                 Subscription::none()
             },
             // The mark of a secret (secret_mark.rs): only while the island is open or the mark there.
-            if self.surfaces.is_open("island") || self.secret.made() {
+            if self.surfaces.is_shown("island") || self.secret.made() {
                 event::listen_raw(|event, _, id| match event {
                     Event::Window(window::Event::RedrawRequested(_)) => Some(Message::SecretFrame(id)),
                     _ => None,
@@ -1361,7 +1361,8 @@ impl Application for Bar {
                 let step = if self.secret_surface == Some(id) {
                     self.secret.mark_drawn()
                 } else if self.surfaces.window_ids_of("island").contains(&id) {
-                    let wanted = secret_mark::island_wanted() && self.surfaces.is_open("island");
+                    // Leaving it still shows them: until it is parked.
+                    let wanted = secret_mark::island_wanted() && self.surfaces.is_shown("island");
                     self.secret.holder_drawn(wanted, std::time::Instant::now())
                 } else {
                     secret_mark::Step::Nothing
@@ -1371,7 +1372,7 @@ impl Application for Bar {
             Message::SecretTick => {
                 window::changed(None);
                 let step = self.secret.tick(
-                    self.surfaces.is_open("island"),
+                    self.surfaces.is_shown("island"),
                     secret_mark::island_wanted(),
                     std::time::Instant::now(),
                 );

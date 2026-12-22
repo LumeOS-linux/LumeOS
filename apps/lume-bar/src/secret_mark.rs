@@ -10,8 +10,10 @@
 //! surfaces share one Wayland connection, so lume-comp maps the mark before
 //! it gets that frame), and the mark goes only after the window that showed
 //! it drew two frames without it, or [`GRACE`] after the first one or after
-//! that window closed (a closed one draws nothing more). One mark for the
-//! whole bar: it goes after the last secret.
+//! that window was parked, its exit over (a parked one draws nothing more,
+//! or once, invisible). A window leaving still shows it: its exit counts as
+//! shown however long it takes. One mark for the whole bar: it goes after the
+//! last secret.
 //!
 //! Nothing of it while nothing shows a secret: no layer, no frame.
 //!
@@ -110,7 +112,8 @@ impl Mark {
     }
 
     /// Now and then while it is made: `open` whether the window that may
-    /// show the secret is still there, `wanted` whether it wants to.
+    /// show the secret is still on the screen (its exit too), `wanted`
+    /// whether it wants to.
     pub fn tick(&mut self, open: bool, wanted: bool, now: Instant) -> Step {
         if !self.made {
             return Step::Nothing;

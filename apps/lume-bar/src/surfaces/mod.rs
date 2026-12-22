@@ -1267,6 +1267,12 @@ impl Registry {
         self.slot(name).is_some_and(|s| s.host().is_open())
     }
 
+    /// Whether the surface `name` is on the screen: opening, open or leaving
+    /// (not parked).
+    pub fn is_shown(&self, name: &str) -> bool {
+        self.slot(name).is_some_and(|s| s.host().reveal.is_some())
+    }
+
     /// The windows of the surface `name`, open or parked.
     pub fn window_ids_of(&self, name: &str) -> Vec<window::Id> {
         self.slot(name).map(|s| s.host().window_ids()).unwrap_or_default()
