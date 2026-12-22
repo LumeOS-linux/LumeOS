@@ -68,7 +68,7 @@ enum Message {
     /// A key on a surface of ours (only the dialog's count).
     Key(window::Id, dialog::Key),
     /// The clipboard's text for the field.
-    Pasted(Option<Secret>),
+    Pasted(u64, Option<Secret>),
     Escape,
     Theme(Box<Palette>),
     Tone(lume_wm::ToneNews),
@@ -436,12 +436,18 @@ impl Application for App {
                 match key {
                     dialog::Key::Submit => self.on_dialog(Msg::Submit),
                     dialog::Key::Paste => {
-                        if self.dialog.as_ref().is_some_and(|d| !d.busy) {
-                            cosmic::iced::clipboard::read().map(|text| {
-                                cosmic::Action::App(Message::Pasted(text.map(Secret::new)))
-                            })
-                        } else {
-                            Task::none()
+                        match self.dialog.as_ref().filter(|d| !d.busy) {
+                            // For this request only: the clipboard answers later.
+                            Some(d) => {
+                                let serial = d.serial;
+                                cosmic::iced::clipboard::read().map(move |text| {
+                                    cosmic::Action::App(Message::Pasted(
+                                        serial,
+                                        text.map(Secret::new),
+                                    ))
+                                })
+                            }
+                            None => Task::none(),
                         }
                     }
                     key => {
@@ -452,8 +458,10 @@ impl Application for App {
                     }
                 }
             }
-            Message::Pasted(text) => {
-                if let (Some(d), Some(t)) = (self.dialog.as_mut(), text) {
+            Message::Pasted(serial, text) => {
+                if let (Some(d), Some(t)) = (self.dialog.as_mut(), text)
+                    && d.serial == serial
+                {
                     d.edit(&dialog::Key::Text(t));
                 }
                 Task::none()
@@ -651,8 +659,8 @@ fn write_ready(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn main() -> cosmic::iced::Result {
-    harden();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    harden();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-polkit-agent {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -694,10 +702,12 @@ fn main() -> cosmic::iced::Result {
         let session = agent::session_id(&system)
             .await
             .ok_or_else(|| zbus::Error::Failure("no login session".into()))?;
+        // Watching polkitd first: a restart right after registering is seen.
+        let watch = agent::watch_polkitd(&system).await?;
         agent::register(&system, &session).await?;
-        Ok::<_, zbus::Error>((system, session))
+        Ok::<_, zbus::Error>((system, session, watch))
     });
-    let (system, session) = match setup {
+    let (system, session, watch) = match setup {
         Ok(s) => s,
         Err(e) => {
             eprintln!("lume-polkit-agent: cannot register with polkit: {e}");
@@ -722,7 +732,7 @@ fn main() -> cosmic::iced::Result {
         let system = system.clone();
         let session = session.clone();
         rt.spawn(async move {
-            let why = agent::keep_registered(&system, &session, &gate, &bus_tx).await;
+            let why = agent::keep_registered(watch, &system, &session, &gate, &bus_tx).await;
             log::error!("no longer polkit's agent ({why}); exiting");
             if let Some(p) = ready_path() {
                 let _ = std::fs::remove_file(p);

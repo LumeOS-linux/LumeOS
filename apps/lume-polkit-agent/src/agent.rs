@@ -360,6 +360,21 @@ pub async fn register(system: &Connection, session: &str) -> zbus::Result<()> {
     Ok(())
 }
 
+/// polkitd's comings and goings, watched from before the agent first
+/// registers (a restart in between is not missed).
+pub struct PolkitWatch {
+    dbus: fdo::DBusProxy<'static>,
+    changes: fdo::NameOwnerChangedStream,
+}
+
+pub async fn watch_polkitd(system: &Connection) -> zbus::Result<PolkitWatch> {
+    let dbus = fdo::DBusProxy::new(system).await?;
+    let changes = dbus
+        .receive_name_owner_changed_with_args(&[(0, POLKIT_NAME)])
+        .await?;
+    Ok(PolkitWatch { dbus, changes })
+}
+
 /// Keeps the agent registered while polkitd comes and goes: a new polkitd
 /// (a package update, `systemctl restart polkit`) knows no agents, so on each
 /// new owner of its name the agent registers again; what the old one asked
@@ -368,22 +383,13 @@ pub async fn register(system: &Connection, session: &str) -> zbus::Result<()> {
 /// on (the system bus closed, a registration failed): the process then exits
 /// with status 1 and the session starts another agent.
 pub async fn keep_registered(
+    watch: PolkitWatch,
     system: &Connection,
     session: &str,
     gate: &Gate,
     to_manager: &mpsc::UnboundedSender<FromBus>,
 ) -> String {
-    let dbus = match fdo::DBusProxy::new(system).await {
-        Ok(p) => p,
-        Err(e) => return format!("no bus proxy: {e}"),
-    };
-    let mut changes = match dbus
-        .receive_name_owner_changed_with_args(&[(0, POLKIT_NAME)])
-        .await
-    {
-        Ok(s) => s,
-        Err(e) => return format!("cannot watch polkitd: {e}"),
-    };
+    let PolkitWatch { dbus, mut changes } = watch;
     loop {
         let Some(change) = changes.next().await else {
             return "the system bus connection closed".into();
