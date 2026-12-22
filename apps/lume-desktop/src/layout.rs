@@ -102,12 +102,6 @@ pub fn fit(rect: Rectangle, screen: Size) -> Rectangle {
     Rectangle::new(Point::new(rect.x.clamp(MARGIN, max_x), rect.y.clamp(MARGIN, max_y)), rect.size())
 }
 
-/// `rect`'s position snapped to the grid, counted from the margin.
-pub fn snap(rect: Rectangle) -> Rectangle {
-    let s = |v: f32| MARGIN + ((v - MARGIN) / GRID).round() * GRID;
-    Rectangle::new(Point::new(s(rect.x), s(rect.y)), rect.size())
-}
-
 /// Whether two rectangles share some area (touching edges do not).
 pub fn overlaps(a: Rectangle, b: Rectangle) -> bool {
     a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
@@ -235,6 +229,110 @@ pub fn nearest_free(want: Rectangle, screen: Size, taken: &[Rectangle]) -> Optio
     best.map(|(_, r)| r)
 }
 
+/// `rect` as its spot keeps it: what is saved is in [`GRID`] units from the
+/// nearest corner, so a place counted from the other side may move by up to
+/// half a unit once saved. Fitted in, as it is shown.
+///
+/// Only a place that comes back the same when saved again is given (its
+/// spot is [`Spot::of`] it): across the middle of the screen, rounding to
+/// the grid can carry a centre over to the other half, whose corner rounds
+/// it back, so that one would move again each time it is saved. The kept
+/// place nearest to `rect` is the one a unit either way, from either
+/// corner, that does not.
+pub fn as_kept(rect: Rectangle, screen: Size) -> Rectangle {
+    let shown = |s: Spot| fit(s.rect(rect.size(), screen), screen);
+    let first = Spot::of(rect, screen);
+    let corners = [Corner::TopLeft, Corner::TopRight, Corner::BottomLeft, Corner::BottomRight];
+    let mut best: Option<(f32, Rectangle)> = None;
+    for corner in std::iter::once(first.corner).chain(corners.into_iter().filter(|c| *c != first.corner)) {
+        let from = Spot::from(corner, rect, screen);
+        for (ddx, ddy) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)] {
+            let spot = Spot { corner, dx: (from.dx + ddx).max(0), dy: (from.dy + ddy).max(0) };
+            let r = shown(spot);
+            if shown(Spot::of(r, screen)) != r {
+                continue;
+            }
+            let d = (r.x - rect.x).hypot(r.y - rect.y);
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, r));
+            }
+        }
+    }
+    best.map_or_else(|| shown(first), |(_, r)| r)
+}
+
+/// Where a widget dragged to `want` lands (macOS's): on the widgets' own
+/// grid, one small widget and its gap a step (`pitch`), counted from the
+/// side of the screen its half is on (as its spot is), or in line with
+/// another widget (`others`: the same edge, or `gap` from it), whichever is
+/// nearest, each way on its own.
+pub fn landing(want: Rectangle, screen: Size, others: &[Rectangle], pitch: f32, gap: f32) -> Rectangle {
+    let axis = |at: f32, len: f32, screen_len: f32, other: &dyn Fn(&Rectangle) -> (f32, f32)| {
+        let max = (screen_len - MARGIN - len).max(MARGIN);
+        let mut best = (f32::INFINITY, MARGIN);
+        let mut try_at = |v: f32| {
+            if (MARGIN - 0.5..=max + 0.5).contains(&v) && (v - at).abs() < best.0 {
+                best = ((v - at).abs(), v.clamp(MARGIN, max));
+            }
+        };
+        let steps = ((max - MARGIN) / pitch).floor().max(0.0) as i32;
+        let half = screen_len / 2.0;
+        for k in 0..=steps {
+            let (near, far) = (MARGIN + k as f32 * pitch, max - k as f32 * pitch);
+            if near + len / 2.0 <= half {
+                try_at(near);
+            }
+            if far + len / 2.0 > half {
+                try_at(far);
+            }
+        }
+        for o in others {
+            let (o_at, o_len) = other(o);
+            for v in [o_at, o_at + o_len - len, o_at + o_len + gap, o_at - len - gap] {
+                try_at(v);
+            }
+        }
+        best.1
+    };
+    let x = axis(want.x, want.width, screen.width, &|o| (o.x, o.width));
+    let y = axis(want.y, want.height, screen.height, &|o| (o.y, o.height));
+    as_kept(Rectangle::new(Point::new(x, y), want.size()), screen)
+}
+
+/// `r` with `by` more on every side.
+fn grown(r: Rectangle, by: f32) -> Rectangle {
+    Rectangle::new(Point::new(r.x - by, r.y - by), Size::new(r.width + 2.0 * by, r.height + 2.0 * by))
+}
+
+/// Where the other widgets go for one to land at `landing`: those it would
+/// cover, or come within half of `gap` of, each to the free place nearest
+/// to where it is (the nearest to the landing first), `gap` away from
+/// everything; the rest stay. In `others`' order; none when one of them
+/// finds no place.
+pub fn make_room(landing: Rectangle, others: &[(u64, Rectangle)], screen: Size, gap: f32) -> Option<Vec<(u64, Rectangle)>> {
+    // Half a pixel less than the gap: places in line with another are exactly it.
+    let room = gap - 0.5;
+    // Closer than this is in the way. Saved, a place may move by half a
+    // grid unit (`as_kept`): that is not reason enough to push another.
+    let near = gap / 2.0;
+    let in_the_way = |r: &Rectangle| overlaps(grown(landing, near), *r);
+    let mut placed: Vec<Rectangle> = std::iter::once(landing).chain(others.iter().map(|(_, r)| *r).filter(|r| !in_the_way(r))).collect();
+    let mut moving: Vec<usize> = (0..others.len()).filter(|n| in_the_way(&others[*n].1)).collect();
+    let far = |r: &Rectangle| (r.center().x - landing.center().x).hypot(r.center().y - landing.center().y);
+    moving.sort_by(|a, b| far(&others[*a].1).total_cmp(&far(&others[*b].1)));
+    let mut out: Vec<(u64, Rectangle)> = others.to_vec();
+    for n in moving {
+        let taken: Vec<Rectangle> = placed.iter().map(|p| grown(*p, room)).collect();
+        let to = as_kept(nearest_free(others[n].1, screen, &taken)?, screen);
+        if placed.iter().any(|p| overlaps(grown(*p, near), to)) {
+            return None;
+        }
+        placed.push(to);
+        out[n].1 = to;
+    }
+    Some(out)
+}
+
 /// The rectangle between two points.
 pub fn band(a: Point, b: Point) -> Rectangle {
     Rectangle::new(Point::new(a.x.min(b.x), a.y.min(b.y)), Size::new((a.x - b.x).abs(), (a.y - b.y).abs()))
@@ -250,6 +348,27 @@ mod tests {
     use super::*;
 
     const FHD: Size = Size::new(1920.0, 1162.0);
+
+    #[test]
+    fn a_place_kept_comes_back_the_same_across_the_middle() {
+        // 1920 wide, a 170 wide item at 875: its centre (960) is on the left,
+        // rounded from there it goes to 876 (centre 961, the right half),
+        // whose corner rounds it to 874, and so on. Kept: never moved again.
+        for screen in [Size::new(1920.0, 1040.0), Size::new(1280.0, 760.0), Size::new(1280.0, 762.0), FHD] {
+            for w in [170.0, 360.0, 190.0] {
+                for x in 0..400 {
+                    let x = screen.width / 2.0 - w / 2.0 - 200.0 + x as f32;
+                    for y in [16.0, screen.height / 2.0 - 85.0, screen.height / 2.0 - 84.5, 300.0] {
+                        let r = Rectangle::new(Point::new(x, y), Size::new(w, 170.0));
+                        let kept = as_kept(r, screen);
+                        assert_eq!(fit(Spot::of(kept, screen).rect(kept.size(), screen), screen), kept, "{r:?} on {screen:?}");
+                        assert_eq!(as_kept(kept, screen), kept, "{r:?} on {screen:?}");
+                        assert!((kept.x - r.x).abs() <= 1.5 * GRID && (kept.y - r.y).abs() <= 1.5 * GRID || fit(r, screen) != r, "{r:?} -> {kept:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_spot_survives_its_own_rectangle() {
@@ -369,10 +488,63 @@ mod tests {
         assert_eq!(a.icons[1].1, (0, 0));
     }
 
+    const PITCH: f32 = 190.0;
+    const GAP: f32 = 20.0;
+
     #[test]
-    fn snapping_and_drags_count_from_the_margin() {
-        let r = snap(Rectangle::new(Point::new(MARGIN + 14.0, MARGIN + 16.0), Size::new(10.0, 10.0)));
-        assert_eq!((r.x, r.y), (MARGIN + 10.0, MARGIN + 20.0));
+    fn a_dragged_widget_lands_on_the_grid_from_either_side_or_in_line() {
+        let s = Size::new(170.0, 170.0);
+        // Near the top left: the first step from the margin.
+        let r = landing(Rectangle::new(Point::new(MARGIN + 80.0, MARGIN + 30.0), s), FHD, &[], PITCH, GAP);
+        assert_eq!((r.x, r.y), (MARGIN, MARGIN));
+        let r = landing(Rectangle::new(Point::new(MARGIN + 110.0, MARGIN + 100.0), s), FHD, &[], PITCH, GAP);
+        assert_eq!((r.x, r.y), (MARGIN + PITCH, MARGIN + PITCH));
+        // Near the right edge: counted from it.
+        let r = landing(Rectangle::new(Point::new(FHD.width - MARGIN - 170.0 - 30.0, MARGIN), s), FHD, &[], PITCH, GAP);
+        assert_eq!(r.x + r.width, FHD.width - MARGIN);
+        // Next to another one, the gap from it wins over the grid.
+        let other = Rectangle::new(Point::new(MARGIN + 333.0, MARGIN + 7.0), s);
+        let r = landing(Rectangle::new(Point::new(other.x + 170.0 + GAP + 6.0, MARGIN + 60.0), s), FHD, &[other], PITCH, GAP);
+        assert!((r.x - (other.x + 170.0 + GAP)).abs() <= GRID / 2.0, "{r:?}");
+        // Dragged beyond the screen: inside it.
+        let r = landing(Rectangle::new(Point::new(-400.0, 5000.0), s), FHD, &[], PITCH, GAP);
+        assert_eq!((r.x, r.y + r.height), (MARGIN, FHD.height - MARGIN));
+        // What lands is what is kept.
+        for x in [0.0, 57.0, 999.0, 1700.0] {
+            let r = landing(Rectangle::new(Point::new(x, 300.0), s), FHD, &[other], PITCH, GAP);
+            assert_eq!(as_kept(r, FHD), r);
+        }
+    }
+
+    #[test]
+    fn the_others_make_room_and_the_rest_stay() {
+        let s = Size::new(170.0, 170.0);
+        let a = Rectangle::new(Point::new(MARGIN, MARGIN), s);
+        let b = Rectangle::new(Point::new(MARGIN + PITCH, MARGIN), s);
+        let far = Rectangle::new(Point::new(MARGIN + 5.0 * PITCH, MARGIN + 3.0 * PITCH), s);
+        let others = [(1, a), (2, b), (3, far)];
+        // Landing on b: b goes to the nearest free place, a and the far one stay.
+        let out = make_room(b, &others, FHD, GAP).unwrap();
+        assert_eq!(out[0], (1, a));
+        assert_eq!(out[2], (3, far));
+        let moved = out[1].1;
+        assert_ne!(moved, b);
+        for r in [a, b, far] {
+            assert!(!overlaps(grown(r, GAP / 2.0), moved), "{moved:?} near {r:?}");
+        }
+        assert!((moved.x - b.x).hypot(moved.y - b.y) <= 170.0 + GAP + GRID, "{moved:?} far from {b:?}");
+        assert_eq!(as_kept(moved, FHD), moved);
+        // Landing clear of all of them: nothing moves.
+        let clear = Rectangle::new(Point::new(MARGIN + 2.0 * PITCH, MARGIN + 2.0 * PITCH), s);
+        assert_eq!(make_room(clear, &others, FHD, GAP).unwrap(), others.to_vec());
+        // No room left on a tiny screen.
+        let tiny = Size::new(2.0 * MARGIN + 180.0, 2.0 * MARGIN + 180.0);
+        let only = Rectangle::new(Point::new(MARGIN, MARGIN), s);
+        assert_eq!(make_room(only, &[(1, only)], tiny, GAP), None);
+    }
+
+    #[test]
+    fn drags_count_whole_cells() {
         assert_eq!(cell_delta(Vector::new(-CELL.width * 1.4, CELL.height * 2.6)), (1, 3));
         assert_eq!(band(Point::new(5.0, 9.0), Point::new(1.0, 2.0)), Rectangle::new(Point::new(1.0, 2.0), Size::new(4.0, 7.0)));
     }

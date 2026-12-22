@@ -34,7 +34,11 @@ pub enum Kind {
 
 /// The side of a small widget, and the room between two, logical px.
 const S: f32 = glass::A.s as f32;
-const GAP: f32 = glass::A.gap as f32;
+/// Between two widgets side by side.
+pub const GAP: f32 = glass::A.gap as f32;
+/// The step of the widgets' grid a dragged one lands on: a small widget and
+/// the gap after it.
+pub const PITCH: f32 = S + GAP;
 
 /// A widget's size: small, medium, large (macOS's three).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -213,6 +217,10 @@ thread_local! {
     /// nothing new. (Equal bytes are the same image to iced: a document
     /// that did not change is not rasterized again.)
     static CONTENT: RefCell<HashMap<(Kind, Span), Drawn>> = RefCell::new(HashMap::new());
+    /// The shadow a widget picked up adds, and the outline of where it
+    /// lands: one a size (and look), never let go.
+    static LIFTS: RefCell<HashMap<(u32, u32, bool, bool), svg::Handle>> = RefCell::new(HashMap::new());
+    static OUTLINES: RefCell<HashMap<(u32, u32, bool), svg::Handle>> = RefCell::new(HashMap::new());
 }
 
 fn card(w: f64, h: f64, dark: bool, material: Option<glass::Material>) -> svg::Handle {
@@ -271,18 +279,56 @@ fn content(kind: Kind, span: Span, d: &Data, material: Option<glass::Material>) 
 pub const MARGIN: f32 = glass::MARGIN as f32;
 
 /// The widget: its card and its content, `MARGIN` larger than the card on
-/// every side.
+/// every side. (The desktop draws its cards with [`lifted`].)
+#[allow(dead_code)]
 pub fn view<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data) -> Element<'a, M> {
+    lifted(kind, span, d, None)
+}
+
+/// [`view`], picked up `lift` of the way (0 at rest, 1 up): the deeper
+/// shadow of [`glass::lift_shadow`] that much opaque under it. A card that
+/// can be picked up has it even at 0, unseen: so it is drawn already when
+/// the card rises, not in that first frame.
+pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: Option<f32>) -> Element<'a, M> {
     let size = span.size();
     let material = d.material();
     let card = card(f64::from(size.width), f64::from(size.height), d.palette.dark, material);
     let (base, pieces) = content(kind, span, d, material);
     let (vw, vh) = (size.width + 2.0 * MARGIN, size.height + 2.0 * MARGIN);
-    let mut layers: Vec<Element<'a, M>> = vec![widget::svg(card).width(vw).height(vh).into(), widget::svg(base).width(vw).height(vh).into()];
+    let mut layers: Vec<Element<'a, M>> = Vec::with_capacity(3 + pieces.len());
+    if let Some(lift) = lift {
+        let dark = material.map_or(d.palette.dark, |m| m.dark());
+        let look = if material.is_some() { &glass::M } else { &glass::A };
+        let key = (size.width as u32, size.height as u32, dark, look.material);
+        let shadow = LIFTS.with_borrow_mut(|m| {
+            m.entry(key)
+                .or_insert_with(|| {
+                    svg::Handle::from_memory(glass::lift_shadow(f64::from(size.width), f64::from(size.height), look, dark).into_bytes())
+                })
+                .clone()
+        });
+        layers.push(widget::svg(shadow).width(vw).height(vh).opacity(lift.clamp(0.0, 1.0)).into());
+    }
+    layers.push(widget::svg(card).width(vw).height(vh).into());
+    layers.push(widget::svg(base).width(vw).height(vh).into());
     for (r, handle) in pieces {
         layers.push(pin(widget::svg(handle).width(r.width).height(r.height)).position(Point::new(MARGIN + r.x, MARGIN + r.y)).into());
     }
     stack(layers).width(vw).height(vh).into()
+}
+
+/// The outline of where a widget of `span` dragged lands, [`glass::OUTLINE_PAD`]
+/// larger than its card on every side.
+pub fn outline<'a, M: Clone + 'static>(span: Span, material: bool) -> Element<'a, M> {
+    let size = span.size();
+    let look = if material { &glass::M } else { &glass::A };
+    let handle = OUTLINES.with_borrow_mut(|m| {
+        m.entry((size.width as u32, size.height as u32, material))
+            .or_insert_with(|| svg::Handle::from_memory(glass::outline(f64::from(size.width), f64::from(size.height), look).into_bytes()))
+            .clone()
+    });
+    let pad = glass::OUTLINE_PAD as f32;
+    widget::svg(handle).width(size.width + 2.0 * pad).height(size.height + 2.0 * pad).into()
 }
 
 #[cfg(test)]

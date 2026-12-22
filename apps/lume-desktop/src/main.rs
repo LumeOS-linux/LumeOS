@@ -11,9 +11,13 @@
 //!   files' columns and one free column to their left (a click on it, a
 //!   right click and a selection rectangle are its own), or, without files,
 //!   1 px wide, only to learn the height the bar leaves;
-//! - one per widget, the card and its shadow;
-//! - while something is dragged, a lift over the whole screen that shows
-//!   it on its way, gone with the drop;
+//! - one per widget, the card and its shadow (room for the whole of it,
+//!   also past the screen's edge). A widget dragged stays on its own
+//!   surface, which lume-comp moves after the pointer
+//!   (`lume_surface_motion_v1`), and an outline on a surface of its own,
+//!   on `Layer::Background`, shows where it lands;
+//! - while icons are dragged, a lift over the whole screen that shows them
+//!   on their way, gone with the drop;
 //! - the menu, the gallery and a notice, each on its own; while the menu
 //!   or the gallery is open, a catcher over the whole screen on
 //!   `Layer::Background` (above the wallpaper, below everything else), so
@@ -64,8 +68,9 @@ use cosmic::iced::platform_specific::runtime::wayland::CornerRadius;
 use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::corner_radius::corner_radius;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone, set_margin, set_size,
+    Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone, set_layer, set_margin, set_size,
 };
+use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look, Motion};
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
     Alignment, Background, Border, Color, ContentFit, Event, Length, Limits, Padding, Point, Rectangle, Shadow, Size,
@@ -106,6 +111,47 @@ const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How far the pointer goes, pressed, before it is a drag.
 const DRAG_START: f32 = 4.0;
+/// A widget picked up (macOS's): this much larger and its shadow deeper, in
+/// this long. Let go, it settles into its place in this long, on the
+/// compositor's critically damped spring (no overshoot). The outline of
+/// where it lands glides from place to place, and the others make room for
+/// it, on the same spring; the outline comes in this long, and goes as the
+/// widget settles.
+const LIFT_SCALE: f32 = 1.03;
+const LIFT_MS: u64 = 140;
+const SETTLE_MS: u64 = 280;
+const SLOT_MS: u64 = 200;
+const ROOM_MS: u64 = 280;
+const OUTLINE_IN_MS: u64 = 120;
+
+/// lume-comp moves surfaces by itself (`lume_surface_motion_v1`). Without it
+/// a widget dragged stays where it is until let go, and all of them are
+/// then put where they go at once.
+#[cfg(not(test))]
+fn moves() -> bool {
+    motion::is_supported()
+}
+
+/// And the shell's animations are on: else every motion is done at once.
+#[cfg(not(test))]
+fn animated() -> bool {
+    moves() && lume_ui::anim::shell_animations()
+}
+
+#[cfg(test)]
+fn moves() -> bool {
+    tests::MOVES.get()
+}
+
+#[cfg(test)]
+fn animated() -> bool {
+    moves() && tests::ANIMATED.get()
+}
+
+/// `ms` long if motions are drawn over time, else none.
+fn over(ms: u64) -> Duration {
+    if animated() { Duration::from_millis(ms) } else { Duration::ZERO }
+}
 const MENU_W: f32 = 230.0;
 const GALLERY_W: f32 = 440.0;
 const NOTICE: Size = Size::new(440.0, 64.0);
@@ -251,6 +297,10 @@ enum Message {
     Restored(window::Id, Vec<(Undo, Result<(), shortcut::Failure>)>),
     /// Edit mode's «OK».
     EndEdit,
+    /// A motion of a surface (a widget's, the outline) is over: its number.
+    Arrived(window::Id, u64),
+    /// A frame of the shadow of a widget picked up or let go.
+    LiftFrame(window::Id),
     Noop,
 }
 
@@ -363,13 +413,95 @@ struct CardSurface {
     id: window::Id,
     /// The surface, in the screen's coordinates (the card and its shadow).
     area: Rectangle,
+    /// The card on it, in the screen's coordinates: where its widget was
+    /// when the surface was put there. It is moved to where the widget is
+    /// now once no motion is under way (`sync_surfaces`).
+    rect: Rectangle,
+    /// How far from `rect` the compositor shows it, as last asked.
+    offset: Vector,
+    /// The motion it waits for the end of, by its number.
+    pending: Option<u64>,
+    /// Above the other widgets (`Layer::Top`) while dragged and settling.
+    raised: bool,
+    /// The deeper shadow of a widget picked up, rising or fading.
+    lift: Option<LiftShadow>,
     /// The glass region last asked for.
     glass: Option<Vec<Rectangle>>,
     /// Where it takes the pointer: the card, and in edit mode its «−».
     input: Vec<Rectangle>,
 }
 
-/// The surface over the whole screen that shows what is dragged.
+/// The deeper shadow of a widget picked up: since when it rises (or
+/// fades), and from how much of it.
+#[derive(Debug, Clone, Copy)]
+struct LiftShadow {
+    since: Instant,
+    from: f32,
+    up: bool,
+}
+
+impl LiftShadow {
+    fn duration(&self) -> Duration {
+        over(if self.up { LIFT_MS } else { SETTLE_MS })
+    }
+
+    /// How much of it shows at `now`: 0 none, 1 all.
+    fn amount(&self, now: Instant) -> f32 {
+        let d = self.duration().as_secs_f32();
+        let u = if d > 0.0 { (now.saturating_duration_since(self.since).as_secs_f32() / d).min(1.0) } else { 1.0 };
+        if self.up {
+            self.from + (1.0 - self.from) * lume_ui::anim::ease::out_cubic(u)
+        } else {
+            self.from * (1.0 - lume_ui::anim::ease::spring(u))
+        }
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) < self.duration()
+    }
+}
+
+/// A widget being dragged. It follows the pointer on its own surface, which
+/// the compositor moves (`lume_surface_motion_v1`): a move draws nothing
+/// again, and asks for no glass again.
+struct WidgetDrag {
+    id: u64,
+    /// Its surface, and its screen's base: which screen it is on, whatever
+    /// comes or goes before it in `screens`.
+    card: window::Id,
+    base: window::Id,
+    /// The screen's size, and every widget on it where it was, when it was
+    /// picked up: what it lands among. Should either change, it goes back.
+    size: Size,
+    all: Vec<(u64, Rectangle)>,
+    /// Its place when it was picked up.
+    start: Rectangle,
+    /// Where it lands if let go now, and where the others go for that.
+    landing: Rectangle,
+    /// The place on the grid under it at the last move.
+    want: Option<Rectangle>,
+    /// The others, where they were when it was picked up.
+    rest: Vec<(u64, Rectangle)>,
+    rest_rects: Vec<Rectangle>,
+    room: Vec<(u64, Rectangle)>,
+}
+
+/// The outline of where a dragged widget lands: a surface of its own on
+/// `Layer::Background`, under every widget, made around the place the
+/// widget was picked up from and moved by the compositor.
+struct Outline {
+    id: window::Id,
+    /// Its screen's base.
+    base: window::Id,
+    /// The card it was made around, in the screen's coordinates.
+    at: Rectangle,
+    area: Rectangle,
+    span: Span,
+    /// It fades: the number of that motion.
+    leaving: Option<u64>,
+}
+
+/// The surface over the whole screen that shows the icons dragged.
 struct Lift {
     id: window::Id,
     /// The screen's base: which screen it is on.
@@ -378,8 +510,6 @@ struct Lift {
     /// longer drawn where it was.
     ready: bool,
     glass: Option<Vec<Rectangle>>,
-    /// It carries a widget: it is made a widget's surface, with the lens.
-    widget: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +591,15 @@ struct Desktop {
     editing: Option<window::Id>,
     /// The shortcuts the notice numbered so can bring back.
     undo: Option<(u64, Vec<Undo>)>,
+    /// The widget being dragged, and the outline of where it lands.
+    moving: Option<WidgetDrag>,
+    outline: Option<Outline>,
+    /// Numbers the motions asked of the compositor.
+    motions: u64,
+    /// The message handled only moved surfaces of a widget's drag.
+    only_motion: bool,
+    /// Until when a widget let go may still be settling (and a click waits).
+    settling: Option<Instant>,
 }
 
 impl Application for Desktop {
@@ -511,6 +650,11 @@ impl Application for Desktop {
             published: [None; WidgetKind::ALL.len()],
             editing: None,
             undo: None,
+            moving: None,
+            outline: None,
+            motions: 0,
+            only_motion: false,
+            settling: None,
         };
         (app, Task::none())
     }
@@ -535,6 +679,7 @@ impl Application for Desktop {
                 Event::Mouse(e @ (mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))) => {
                     Some(Message::Mouse(id, e, status))
                 }
+                Event::Mouse(e @ mouse::Event::CursorLeft) => TRACKING.load(Ordering::Relaxed).then_some(Message::Mouse(id, e, status)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(id, key, modifiers, status))
                 }
@@ -593,8 +738,13 @@ impl Application for Desktop {
         };
         let before = ticks.map(|_| self.surfaces_seen());
         let task = self.on_message(message);
+        // A move of a widget dragged changes nothing but where lume-comp
+        // shows surfaces: what follows has nothing to do.
+        if std::mem::take(&mut self.only_motion) {
+            return task;
+        }
         let prefs = self.sync_prefs();
-        let tasks = Task::batch([task, prefs, self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
+        let tasks = Task::batch([task, prefs, self.sync_drag(), self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
         if let (Some(kinds), Some(before)) = (ticks, before) {
             if self.surfaces_seen() == before {
                 window::changed(self.surfaces_showing(kinds));
@@ -615,6 +765,9 @@ impl Application for Desktop {
         }
         if self.lift.as_ref().is_some_and(|l| l.id == id) {
             return self.lift_view();
+        }
+        if let Some(o) = self.outline.as_ref().filter(|o| o.id == id) {
+            return self.outline_view(o);
         }
         for (i, s) in self.screens.iter().enumerate() {
             if s.base.as_ref().is_some_and(|b| b.id == id) {
@@ -657,6 +810,9 @@ impl Desktop {
                 }
                 if self.lift.as_ref().is_some_and(|l| l.id == id) {
                     self.lift = None;
+                }
+                if self.outline.as_ref().is_some_and(|o| o.id == id) {
+                    self.outline = None;
                 }
                 if self.catcher.is_some_and(|(c, _)| c == id) {
                     self.catcher = None;
@@ -729,6 +885,7 @@ impl Desktop {
                     self.gallery = None;
                     self.editing = None;
                     self.press = None;
+                    self.moving = None;
                     TRACKING.store(false, Ordering::Relaxed);
                 }
                 if config.enabled && config.files && !(was.enabled && was.files) { self.rescan() } else { Task::none() }
@@ -741,8 +898,7 @@ impl Desktop {
                 if !turned {
                     return Task::none();
                 }
-                let mut ids: Vec<window::Id> = self.screens.iter().flat_map(|s| s.cards.iter().map(|c| c.id)).collect();
-                ids.extend(self.lift.as_ref().filter(|l| l.widget).map(|l| l.id));
+                let ids: Vec<window::Id> = self.screens.iter().flat_map(|s| s.cards.iter().map(|c| c.id)).collect();
                 Task::batch(ids.into_iter().map(|id| lens(id, material)))
             }
             // Every widget shares the namespace, so one tone for them all (the
@@ -790,6 +946,19 @@ impl Desktop {
             Message::Restored(on, done) => self.on_restored(on, done),
             Message::EndEdit => {
                 self.editing = None;
+                Task::none()
+            }
+            Message::Arrived(id, n) => self.arrived(id, n),
+            Message::LiftFrame(id) => {
+                // Only the surface of the shadow changes, and nothing else.
+                window::changed([id]);
+                self.only_motion = true;
+                let now = Instant::now();
+                if let Some(c) = self.card_mut(id)
+                    && c.lift.is_some_and(|l| !l.up && !l.running(now))
+                {
+                    c.lift = None;
+                }
                 Task::none()
             }
             Message::Noop => Task::none(),
@@ -895,21 +1064,24 @@ impl Desktop {
     /// The widget surfaces screen `i` wants: each widget shown at rest, as
     /// (id, the card, the surface).
     fn wanted_cards(&self, i: usize) -> Vec<(u64, Rectangle, Rectangle)> {
-        let Some(size) = self.size(i) else { return Vec::new() };
-        self.widget_rects(i).into_iter().map(|(w, rect)| (w.id, rect, card_area(rect, size))).collect()
+        self.widget_rects(i).into_iter().map(|(w, rect)| (w.id, rect, card_area(rect))).collect()
     }
 
     /// While the desktop is on, every named screen has its base, a surface
-    /// for each widget shown and, while something is dragged, the lift;
+    /// for each widget shown and, while icons are dragged, the lift;
     /// while it is off, none. Asked again after every message: what is
     /// already right is left alone.
     fn sync_surfaces(&mut self) -> Task<Message> {
         // No widget surface left: the next ones open in the shell's tone, as
         // lume-comp's glass, until it measures them.
-        if self.screens.iter().all(|s| s.cards.is_empty()) && !self.lift.as_ref().is_some_and(|l| l.widget) {
+        if self.screens.iter().all(|s| s.cards.is_empty()) {
             lume_ui::tone::forget(WIDGET_NAMESPACE);
         }
         let mut tasks = Vec::new();
+        let dragged = self.moving.as_ref().map(|m| m.id);
+        let moves = moves();
+        // A surface put elsewhere with nothing to commit it: all are drawn.
+        let mut redraw = false;
         for i in 0..self.screens.len() {
             let want = self.config.enabled && self.screens[i].connector.is_some() && self.screens[i].logical.is_some();
             if !want {
@@ -958,7 +1130,8 @@ impl Desktop {
                 }
             }
             // A widget surface for each widget shown; one whose widget is
-            // gone goes, one whose widget moved follows it.
+            // gone goes, one whose widget moved follows it, once it is not
+            // dragged nor on its way there.
             s.cards.retain(|c| {
                 let keep = cards.iter().any(|(id, ..)| *id == c.widget);
                 if !keep {
@@ -970,19 +1143,40 @@ impl Desktop {
                 let inner = Rectangle::new(Point::new(rect.x - area.x, rect.y - area.y), rect.size());
                 let input = card_input(inner, editing);
                 match s.cards.iter_mut().find(|c| c.widget == widget) {
-                    Some(c) if c.area == area => {
+                    // Where it is seen is the compositor's until then.
+                    Some(c) if dragged == Some(widget) || c.pending.is_some() => {}
+                    Some(c) if c.area == area && c.rect == rect && !c.raised => {
                         if c.input != input {
                             tasks.push(set_input_zone(c.id, Some(input.clone())));
                             c.input = input;
                         }
                     }
                     Some(c) => {
-                        if c.area.size() != area.size() {
+                        // The surface goes where the widget is. All of it goes
+                        // with the frame drawn for it there, the motion too: it
+                        // shows the card where it was seen, and from there it
+                        // glides home (`arrived`). A new size is drawn anew.
+                        let same = c.area.size() == area.size() && c.rect.size() == rect.size();
+                        if !same {
                             tasks.push(set_size(c.id, Some(area.width as u32), Some(area.height as u32)));
                         }
                         tasks.push(set_margin(c.id, area.y as i32, 0, 0, area.x as i32));
                         tasks.push(set_input_zone(c.id, Some(input.clone())));
+                        if std::mem::take(&mut c.raised) {
+                            tasks.push(set_layer(c.id, Layer::Bottom));
+                        }
+                        let seen = if same { c.rect.position() + c.offset - rect.position() } else { Vector::ZERO };
+                        if moves && (seen != Vector::ZERO || c.offset != Vector::ZERO) {
+                            self.motions += 1;
+                            let (n, id) = (self.motions, c.id);
+                            c.pending = (seen != Vector::ZERO).then_some(n);
+                            tasks.push(motion::surface_motion(id, Motion::to(Look::new().offset(seen)).with_frame()).map(move |()| cosmic::Action::App(Message::Arrived(id, n))));
+                        }
+                        // Without motions, nothing else commits where it goes.
+                        redraw |= !moves;
+                        c.offset = if moves { seen } else { Vector::ZERO };
                         c.area = area;
+                        c.rect = rect;
                         c.input = input;
                     }
                     None => {
@@ -1005,10 +1199,24 @@ impl Desktop {
                         tasks.push(lens(id, self.palette.popup_opacity.is_some()));
                         // The glass, asked by `sync_glass` right after this, in the
                         // same update: set when it is made.
-                        s.cards.push(CardSurface { widget, id, area, glass: None, input });
+                        s.cards.push(CardSurface {
+                            widget,
+                            id,
+                            area,
+                            rect,
+                            offset: Vector::ZERO,
+                            pending: None,
+                            raised: false,
+                            lift: None,
+                            glass: None,
+                            input,
+                        });
                     }
                 }
             }
+        }
+        if redraw {
+            window::all_changed();
         }
         tasks.push(self.sync_lift());
         tasks.push(self.sync_catcher());
@@ -1047,21 +1255,21 @@ impl Desktop {
         }
     }
 
-    /// The lift: over the whole screen while an icon or a widget is
-    /// dragged on it, and gone with the drop.
+    /// The lift: over the whole screen while icons are dragged on it, and
+    /// gone with the drop. A widget moves on its own surface.
     fn sync_lift(&mut self) -> Task<Message> {
         let dragging = self
             .press
             .as_ref()
-            .filter(|p| p.moved && matches!(p.grab, Grab::Icon(_) | Grab::Widget { .. }))
-            .and_then(|p| Some((self.screen_of(p.surface)?, matches!(p.grab, Grab::Widget { .. }))))
-            .and_then(|(i, widget)| Some((self.screens[i].base.as_ref()?.id, self.screens[i].output.clone(), widget)));
+            .filter(|p| p.moved && matches!(p.grab, Grab::Icon(_)))
+            .and_then(|p| self.screen_of(p.surface))
+            .and_then(|i| Some((self.screens[i].base.as_ref()?.id, self.screens[i].output.clone())));
         match (&self.lift, dragging) {
-            (Some(l), Some((owner, _, widget))) if l.owner == owner && l.widget == widget => Task::none(),
+            (Some(l), Some((owner, _))) if l.owner == owner => Task::none(),
             (lift, dragging) => {
                 let mut tasks: Vec<Task<Message>> = lift.iter().map(|l| destroy_layer_surface(l.id)).collect();
                 self.lift = None;
-                if let Some((owner, output, widget)) = dragging {
+                if let Some((owner, output)) = dragging {
                     let id = window::Id::unique();
                     tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                         id,
@@ -1069,9 +1277,8 @@ impl Desktop {
                         keyboard_interactivity: KeyboardInteractivity::None,
                         anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
                         output: IcedOutput::Output(output),
-                        // A widget dragged keeps its lens; the icons' lift shows the
-                        // target, whose glass follows its alpha.
-                        namespace: if widget { WIDGET_NAMESPACE } else { NAMESPACE }.to_string(),
+                        // It shows the target, whose glass follows its alpha.
+                        namespace: NAMESPACE.to_string(),
                         size: Some((None, None)),
                         exclusive_zone: 0,
                         // The pointer stays with the surface pressed on.
@@ -1080,10 +1287,7 @@ impl Desktop {
                         ..Default::default()
                     }));
                     tasks.push(set_blur_region(id, Some(Vec::new())).discard());
-                    if widget {
-                        tasks.push(lens(id, self.palette.popup_opacity.is_some()));
-                    }
-                    self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()), widget });
+                    self.lift = Some(Lift { id, owner, ready: false, glass: Some(Vec::new()) });
                 }
                 Task::batch(tasks)
             }
@@ -1613,15 +1817,24 @@ impl Desktop {
     fn on_mouse(&mut self, id: window::Id, event: mouse::Event, status: event::Status) -> Task<Message> {
         let Some((i, origin)) = self.origin(id) else { return Task::none() };
         match event {
-            mouse::Event::CursorMoved { position } => {
-                self.drag_to(id, position + origin);
-                Task::none()
-            }
+            mouse::Event::CursorMoved { position } => self.drag_to(id, position + origin),
             mouse::Event::ButtonPressed(button) if status == event::Status::Ignored => {
+                // One press at a time: another button while one is held does nothing.
+                if self.press.is_some() {
+                    return Task::none();
+                }
                 let Some(at) = cursor_on(id).map(|p| p + origin) else { return Task::none() };
                 // The menu and the gallery are layers of their own: a click on
                 // the desktop is outside them, and only closes them.
                 if self.menu.take().is_some() | self.gallery.take().is_some() {
+                    return Task::none();
+                }
+                // A widget settling is not yet where it is seen, nor where it
+                // takes the pointer: a click waits for it to be there (for as
+                // long as that takes at most, whatever comes or not).
+                if self.settling.is_some_and(|until| Instant::now() < until)
+                    && self.screens[i].cards.iter().any(|c| c.pending.is_some() || c.raised)
+                {
                     return Task::none();
                 }
                 match button {
@@ -1634,8 +1847,19 @@ impl Desktop {
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => self.release(),
+            // The surface pressed on keeps the pointer until the button is
+            // let go: it leaving says the compositor took it away (the screen
+            // locked, the overview), and the release will not come.
+            mouse::Event::CursorLeft if self.press.as_ref().is_some_and(|p| p.surface == id) => self.cancel_press(),
             _ => Task::none(),
         }
+    }
+
+    /// The press ends without a drop: what was dragged goes back.
+    fn cancel_press(&mut self) -> Task<Message> {
+        TRACKING.store(false, Ordering::Relaxed);
+        self.press = None;
+        self.let_go(false)
     }
 
     fn left_press(&mut self, i: usize, id: window::Id, at: Point) -> Task<Message> {
@@ -1687,20 +1911,26 @@ impl Desktop {
         Task::none()
     }
 
-    fn drag_to(&mut self, id: window::Id, p: Point) {
-        let Some(press) = self.press.as_mut().filter(|press| press.surface == id) else { return };
+    fn drag_to(&mut self, id: window::Id, p: Point) -> Task<Message> {
+        let Some(press) = self.press.as_mut().filter(|press| press.surface == id) else { return Task::none() };
         press.now = p;
         if !press.moved && press.by().x.hypot(press.by().y) >= DRAG_START {
             press.moved = true;
         }
         if !press.moved {
-            return;
+            // Nothing shown changes yet.
+            window::changed([]);
+            self.only_motion = true;
+            return Task::none();
+        }
+        if let Grab::Widget { id: widget, start } = press.grab {
+            return self.drag_widget(widget, start);
         }
         if let Grab::Band { base } = &press.grab {
             let band = layout::band(press.at, press.now);
             let base = base.clone();
-            let Some(i) = self.screen_of(id) else { return };
-            let Some((_, arr, _)) = self.arrangement(i) else { return };
+            let Some(i) = self.screen_of(id) else { return Task::none() };
+            let Some((_, arr, _)) = self.arrangement(i) else { return Task::none() };
             let mut selected = base;
             for (idx, _, rect) in &arr.icons {
                 if layout::overlaps(icon_area(*rect), band) {
@@ -1709,6 +1939,352 @@ impl Desktop {
             }
             self.selected = selected;
         }
+        Task::none()
+    }
+
+    /// The card of widget `id` on screen `i`.
+    fn card(&self, i: usize, id: u64) -> Option<&CardSurface> {
+        self.screens.get(i)?.cards.iter().find(|c| c.widget == id)
+    }
+
+    fn card_of(&mut self, i: usize, id: u64) -> Option<&mut CardSurface> {
+        self.screens.get_mut(i)?.cards.iter_mut().find(|c| c.widget == id)
+    }
+
+    /// The card whose surface is `id`.
+    fn card_mut(&mut self, id: window::Id) -> Option<&mut CardSurface> {
+        self.screens.iter_mut().flat_map(|s| s.cards.iter_mut()).find(|c| c.id == id)
+    }
+
+    /// Sends a surface on its way; `Arrived` tells of its end, with the
+    /// number this returns.
+    fn send(&mut self, id: window::Id, m: Motion) -> (u64, Task<Message>) {
+        self.motions += 1;
+        let n = self.motions;
+        (n, motion::surface_motion(id, m).map(move |()| cosmic::Action::App(Message::Arrived(id, n))))
+    }
+
+    /// Widget `id`, picked up at `start`, follows the pointer (`press.by`):
+    /// the compositor moves its surface, at once, with nothing drawn again.
+    /// The outline glides to where it would land and the others make room.
+    fn drag_widget(&mut self, id: u64, start: Rectangle) -> Task<Message> {
+        let Some(press) = self.press.as_ref() else { return Task::none() };
+        let by = press.by();
+        let Some(i) = self.screen_of(press.surface) else { return Task::none() };
+        let picked = if self.moving.as_ref().is_none_or(|m| m.id != id) {
+            Some(self.pick_up(i, id, start))
+        } else {
+            // A move changes no view: only where the compositor shows things.
+            window::changed([]);
+            self.only_motion = true;
+            None
+        };
+        let Some(m) = self.moving.as_ref() else { return picked.unwrap_or_else(Task::none) };
+        let (start, size) = (m.start, m.size);
+        // On the screen, all of it.
+        let x = (start.x + by.x).clamp(0.0, (size.width - start.width).max(0.0));
+        let y = (start.y + by.y).clamp(0.0, (size.height - start.height).max(0.0));
+        let seen = Rectangle::new(Point::new(x, y), start.size());
+        let mut follow = Task::none();
+        if moves()
+            && let Some(c) = self.card_of(i, id)
+        {
+            let offset = seen.position() - c.rect.position();
+            if offset != c.offset {
+                c.offset = offset;
+                c.pending = None;
+                follow = motion::surface_motion(c.id, Motion::to(Look::new().offset(offset))).discard();
+            }
+        }
+        let Some(m) = self.moving.as_mut() else { return follow };
+        let want = layout::landing(seen, size, &m.rest_rects, widgets::PITCH, widgets::GAP);
+        // The same place as at the last move: nothing else changes.
+        if m.want == Some(want) {
+            return match picked {
+                Some(picked) => Task::batch([picked, follow]),
+                None => follow,
+            };
+        }
+        m.want = Some(want);
+        let (landing, room) = match layout::make_room(want, &m.rest, size, widgets::GAP) {
+            Some(room) => (want, room),
+            // No room there: it would go back.
+            None => (start, m.rest.clone()),
+        };
+        let (was_landing, was_room) = (m.landing, std::mem::replace(&mut m.room, room.clone()));
+        m.landing = landing;
+        let mut tasks: Vec<Task<Message>> = picked.into_iter().chain([follow]).collect();
+        if landing != was_landing
+            && let Some(o) = self.outline.as_ref().filter(|o| o.leaving.is_none())
+        {
+            let to = Look::new().offset(landing.position() - o.at.position());
+            tasks.push(motion::surface_motion(o.id, Motion::to(to).over(over(SLOT_MS), Curve::Spring)).discard());
+        }
+        for (w, r) in room {
+            if was_room.iter().any(|(v, q)| *v == w && *q == r) {
+                continue;
+            }
+            tasks.push(self.glide(i, w, r, ROOM_MS));
+        }
+        Task::batch(tasks)
+    }
+
+    /// The card of widget `w` on its way to `to`, on the spring (at once
+    /// without animations; not at all without motions, see [`moves`]).
+    fn glide(&mut self, i: usize, w: u64, to: Rectangle, ms: u64) -> Task<Message> {
+        if !moves() {
+            return Task::none();
+        }
+        let Some(c) = self.card(i, w) else { return Task::none() };
+        let (id, offset) = (c.id, to.position() - c.rect.position());
+        if !animated() {
+            // There at once: nothing to wait for.
+            if let Some(c) = self.card_of(i, w) {
+                c.offset = offset;
+                c.pending = None;
+            }
+            return motion::surface_motion(id, Motion::to(Look::new().offset(offset))).discard();
+        }
+        let (n, task) = self.send(id, Motion::to(Look::new().offset(offset)).over(Duration::from_millis(ms), Curve::Spring));
+        if let Some(c) = self.card_of(i, w) {
+            c.offset = offset;
+            c.pending = Some(n);
+        }
+        task
+    }
+
+    /// The drag of widget `id` starts: it rises above the others, a little
+    /// larger and with a deeper shadow, and the outline comes where it was.
+    fn pick_up(&mut self, i: usize, id: u64, start: Rectangle) -> Task<Message> {
+        let all: Vec<(u64, Rectangle)> = self.widget_rects(i).into_iter().map(|(w, r)| (w.id, r)).collect();
+        let start = all.iter().find(|(w, _)| *w == id).map_or(start, |(_, r)| *r);
+        let (Some(size), Some(base), Some(card)) = (self.size(i), self.base_id(i), self.card(i, id).map(|c| c.id)) else {
+            return Task::none();
+        };
+        let rest: Vec<(u64, Rectangle)> = all.iter().filter(|(w, _)| *w != id).copied().collect();
+        let rest_rects = rest.iter().map(|(_, r)| *r).collect();
+        self.moving =
+            Some(WidgetDrag { id, card, base, size, all, start, landing: start, want: None, rest: rest.clone(), rest_rects, room: rest });
+        let now = Instant::now();
+        let Some(c) = self.card_of(i, id) else { return Task::none() };
+        let from = c.lift.map_or(0.0, |l| l.amount(now));
+        c.lift = Some(LiftShadow { since: now, from, up: true });
+        c.pending = None;
+        let layer = (!std::mem::replace(&mut c.raised, true)).then(|| set_layer(c.id, Layer::Top));
+        let rise = if moves() {
+            let centre = c.rect.center() - c.area.position();
+            let rise = motion::surface_motion(
+                c.id,
+                Motion::to(Look::new().scale(LIFT_SCALE, Point::new(centre.x, centre.y))).over(over(LIFT_MS), Curve::Settle),
+            )
+            .discard();
+            // The layer goes with the motion's commit.
+            match layer {
+                Some(layer) => layer.chain(rise),
+                None => rise,
+            }
+        } else {
+            // With the frame drawn for its shadow.
+            layer.unwrap_or_else(Task::none)
+        };
+        // Its shadow is drawn anew while it rises: only its surface.
+        window::changed([c.id]);
+        Task::batch([rise, self.open_outline(i, start, id)])
+    }
+
+    /// The outline of where a widget lands, made around `at` (where it was
+    /// picked up), fading in. One at a time: one still fading out goes.
+    fn open_outline(&mut self, i: usize, at: Rectangle, widget: u64) -> Task<Message> {
+        let mut tasks: Vec<Task<Message>> = self.outline.take().map(|o| destroy_layer_surface(o.id)).into_iter().collect();
+        let (Some(size), Some(span), Some(base)) = (self.size(i), self.placed(i, widget).map(|w| w.span), self.base_id(i)) else {
+            return Task::batch(tasks);
+        };
+        if !moves() {
+            return Task::batch(tasks);
+        }
+        let area = around(at, glass::OUTLINE_PAD as f32, size);
+        let id = window::Id::unique();
+        tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
+            id,
+            // Under every widget, over the wallpaper.
+            layer: Layer::Background,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            anchor: Anchor::TOP | Anchor::LEFT,
+            output: IcedOutput::Output(self.screens[i].output.clone()),
+            namespace: NAMESPACE.to_string(),
+            margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
+            size: Some((Some(area.width as u32), Some(area.height as u32))),
+            exclusive_zone: 0,
+            input_zone: Some(Vec::new()),
+            size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
+            ..Default::default()
+        }));
+        tasks.push(set_blur_region(id, Some(Vec::new())).discard());
+        let come = Motion::to(Look::new().opacity(1.0)).from(Look::new().opacity(0.0)).over(over(OUTLINE_IN_MS), Curve::Settle);
+        tasks.push(motion::surface_motion(id, come.with_frame()).discard());
+        self.outline = Some(Outline { id, base, at, area, span, leaving: None });
+        Task::batch(tasks)
+    }
+
+    /// The outline fades, and goes once it has (at once without animations).
+    fn fade_outline(&mut self) -> Task<Message> {
+        let Some(id) = self.outline.as_ref().filter(|o| o.leaving.is_none()).map(|o| o.id) else { return Task::none() };
+        if !animated() {
+            self.outline = None;
+            return destroy_layer_surface(id);
+        }
+        let (n, task) = self.send(id, Motion::to(Look::new().opacity(0.0)).over(Duration::from_millis(SETTLE_MS), Curve::Settle));
+        if let Some(o) = self.outline.as_mut() {
+            o.leaving = Some(n);
+        }
+        task
+    }
+
+    /// The dragged widget let go: kept where it lands and the others where
+    /// they made room for it (`keep`), or all back where they are kept. It
+    /// settles there on the spring, its shadow fading, the outline too.
+    /// Without motions nothing was moved: `sync_surfaces` puts each surface
+    /// where its widget is now.
+    fn let_go(&mut self, keep: bool) -> Task<Message> {
+        let Some(m) = self.moving.take() else { return Task::none() };
+        let mut tasks = vec![self.fade_outline()];
+        // Its screen gone, its surfaces went with it.
+        let Some(i) = self.screen_of(m.card).or_else(|| self.screen_of(m.base)) else { return Task::batch(tasks) };
+        let kept: Vec<(u64, Rectangle)> = self.widget_rects(i).into_iter().map(|(w, r)| (w.id, r)).collect();
+        let home = kept.iter().find(|(w, _)| *w == m.id).map_or(m.start, |(_, r)| *r);
+        let (landing, room) = if keep { (m.landing, m.room) } else { (home, Vec::new()) };
+        if keep && let Some(size) = self.size(i) {
+            let moved = |w: u64, r: Rectangle| kept.iter().any(|(v, q)| *v == w && *q != r);
+            let mut changed = false;
+            for w in self.mon(i).widgets.iter_mut() {
+                let to = if w.id == m.id { Some(landing) } else { room.iter().find(|(v, _)| *v == w.id).map(|(_, r)| *r) };
+                if let Some(r) = to.filter(|r| moved(w.id, *r)) {
+                    w.spot = Spot::of(r, size);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.keep_cells();
+                self.store.save();
+            }
+        }
+        let now = Instant::now();
+        if !moves() {
+            if let Some(c) = self.card_of(i, m.id) {
+                c.lift = None;
+            }
+            // Its layer and every place, with frames drawn for them.
+            window::all_changed();
+            return Task::batch(tasks);
+        }
+        self.settling = Some(now + Duration::from_millis(SETTLE_MS + ROOM_MS + 120));
+        // The others: where they stay, or back.
+        if !keep {
+            for (w, r) in kept.into_iter().filter(|(w, _)| *w != m.id) {
+                if self.card(i, w).is_some_and(|c| c.rect.position() + c.offset != r.position()) {
+                    tasks.push(self.glide(i, w, r, ROOM_MS));
+                }
+            }
+        }
+        if let Some(c) = self.card(i, m.id) {
+            let (id, offset) = (c.id, landing.position() - c.rect.position());
+            let centre = c.rect.center() - c.area.position();
+            let to = Look::new().offset(offset).scale(1.0, Point::new(centre.x, centre.y));
+            let (pending, task) = if animated() {
+                let (n, task) = self.send(id, Motion::to(to).over(Duration::from_millis(SETTLE_MS), Curve::Spring));
+                (Some(n), task)
+            } else {
+                (None, motion::surface_motion(id, Motion::to(to)).discard())
+            };
+            tasks.push(task);
+            if let Some(c) = self.card_of(i, m.id) {
+                let from = c.lift.map_or(0.0, |l| l.amount(now));
+                c.lift = pending.map(|_| LiftShadow { since: now, from, up: false });
+                c.offset = offset;
+                c.pending = pending;
+                window::changed([c.id]);
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    /// A motion is over: the outline that faded goes; a card that settled
+    /// glides home from where it is seen (`sync_surfaces` put its surface
+    /// at its widget's place), or goes back below the others. One that made
+    /// room for a widget still dragged stays where it is.
+    fn arrived(&mut self, id: window::Id, n: u64) -> Task<Message> {
+        if self.outline.as_ref().is_some_and(|o| o.id == id && o.leaving == Some(n)) {
+            self.outline = None;
+            window::changed([]);
+            return destroy_layer_surface(id);
+        }
+        let dragged = self.moving.as_ref().map(|m| m.id);
+        let Some(i) = self.screens.iter().position(|s| s.cards.iter().any(|c| c.id == id)) else {
+            window::changed([]);
+            return Task::none();
+        };
+        let Some(c) = self.screens[i].cards.iter().find(|c| c.id == id) else { return Task::none() };
+        if c.pending != Some(n) || dragged == Some(c.widget) {
+            window::changed([]);
+            return Task::none();
+        }
+        let widget = c.widget;
+        let at_home = self.widget_rects(i).iter().any(|(w, r)| w.id == widget && *r == c.rect);
+        let in_room = self.moving.as_ref().is_some_and(|m| m.room.iter().any(|(w, _)| *w == widget));
+        let Some(c) = self.card_mut(id) else { return Task::none() };
+        c.pending = None;
+        if !at_home {
+            // `sync_surfaces` moves it now.
+            return Task::none();
+        }
+        window::changed([]);
+        if in_room {
+            return Task::none();
+        }
+        if c.offset != Vector::ZERO {
+            let rect = c.rect;
+            return self.glide(i, widget, rect, SETTLE_MS);
+        }
+        if std::mem::take(&mut c.raised) {
+            // An instant motion commits the layer.
+            return set_layer(id, Layer::Bottom).chain(motion::surface_motion(id, Motion::to(Look::new().offset(Vector::ZERO))).discard());
+        }
+        Task::none()
+    }
+
+    /// A drag of a widget that ended without a drop (the press forgotten,
+    /// the screen gone, or it or the widgets on it changed meanwhile, by
+    /// Settings or a new size): all back. An outline left without a drag
+    /// fades.
+    fn sync_drag(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if let Some(m) = self.moving.as_ref() {
+            let held = self.press.as_ref().is_some_and(|p| p.moved && matches!(p.grab, Grab::Widget { id, .. } if id == m.id));
+            let same = self.screen_of(m.card).is_some_and(|i| {
+                self.size(i) == Some(m.size) && self.widget_rects(i).iter().map(|(w, r)| (w.id, *r)).eq(m.all.iter().copied())
+            });
+            if !held || !same {
+                tasks.push(self.cancel_press());
+            }
+        }
+        if let Some(o) = self.outline.as_ref()
+            && (self.screen_of(o.base).is_none() || !self.config.enabled)
+        {
+            tasks.push(destroy_layer_surface(o.id));
+            self.outline = None;
+        }
+        Task::batch(tasks)
+    }
+
+    /// The outline of where a widget dragged lands.
+    fn outline_view(&self, o: &Outline) -> Element<'_, Message> {
+        let pad = glass::OUTLINE_PAD as f32;
+        let at = Point::new(o.at.x - o.area.x - pad, o.at.y - o.area.y - pad);
+        let material = self.palette.popup_opacity.is_some();
+        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(widgets::outline(o.span, material)).position(at)]
+            .width(o.area.width)
+            .height(o.area.height)
+            .into()
     }
 
     fn release(&mut self) -> Task<Message> {
@@ -1733,7 +2309,7 @@ impl Desktop {
                 }
             }
             Grab::Icon(_) => self.drop_icons(i, press.by()),
-            Grab::Widget { id, start } if press.moved => self.drop_widget(i, *id, *start, press.by()),
+            Grab::Widget { .. } if press.moved => return self.let_go(true),
             _ => {}
         }
         Task::none()
@@ -1784,20 +2360,6 @@ impl Desktop {
         monitor.icons.retain(|n, c| selected.contains(n) || !targets.contains(c));
         for (name, cell) in moved {
             monitor.icons.insert(name, cell);
-        }
-        self.keep_cells();
-        self.store.save();
-    }
-
-    fn drop_widget(&mut self, i: usize, id: u64, start: Rectangle, by: Vector) {
-        let Some((size, arr, placed)) = self.arrangement(i) else { return };
-        let rect = layout::fit(layout::snap(start + by), size);
-        let others = arr.widgets.iter().filter(|(idx, _)| placed[*idx].id != id);
-        if others.clone().any(|(_, r)| layout::overlaps(*r, rect)) {
-            return;
-        }
-        if let Some(w) = self.mon(i).widgets.iter_mut().find(|w| w.id == id) {
-            w.spot = Spot::of(rect, size);
         }
         self.keep_cells();
         self.store.save();
@@ -1979,6 +2541,10 @@ impl Desktop {
         }
         match key {
             keyboard::Key::Named(Named::Escape) => {
+                // A drag first: all of it goes back.
+                if self.press.is_some() {
+                    return self.cancel_press();
+                }
                 if self.menu.take().is_none() && self.gallery.take().is_none() && self.editing.take().is_none() {
                     self.selected.clear();
                 }
@@ -2010,7 +2576,6 @@ impl Desktop {
         shown.into_iter().zip(layout::place_widgets(size, &spans)).collect()
     }
 
-    /// The widget being dragged, if one is.
     /// Every surface, with what decides how it is laid out.
     fn surfaces_seen(&self) -> Vec<(window::Id, Option<Rectangle>)> {
         let mut seen = Vec::new();
@@ -2023,8 +2588,7 @@ impl Desktop {
         seen
     }
 
-    /// The surfaces that show a widget of one of `kinds`: its card, or the
-    /// lift while it is dragged.
+    /// The surfaces that show a widget of one of `kinds`: its card.
     fn surfaces_showing(&self, kinds: &[Kind]) -> Vec<window::Id> {
         let mut ids = Vec::new();
         for (i, s) in self.screens.iter().enumerate() {
@@ -2034,21 +2598,7 @@ impl Desktop {
                 }
             }
         }
-        if let Some(lift) = &self.lift
-            && let Some(id) = self.dragged_widget()
-            && let Some(i) = self.screen_of(lift.owner)
-            && self.placed(i, id).is_some_and(|w| kinds.contains(&w.kind))
-        {
-            ids.push(lift.id);
-        }
         ids
-    }
-
-    fn dragged_widget(&self) -> Option<u64> {
-        match &self.press {
-            Some(Press { grab: Grab::Widget { id, .. }, moved: true, .. }) => Some(*id),
-            _ => None,
-        }
     }
 
     // --- Menu, gallery and notice: layers of their own --------------------
@@ -2168,32 +2718,20 @@ impl Desktop {
             .into()
     }
 
-    /// The glass of each widget's surface, under its card (none while the
-    /// lift shows it elsewhere), and the lift's, under the widget dragged.
+    /// The glass of each widget's surface, under its card (the compositor
+    /// moves it with the surface), and the icons' lift's, under the target.
     fn sync_glass(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
-        let away = self.dragged_widget().filter(|_| self.lifted());
-        for i in 0..self.screens.len() {
-            let rects = self.widget_rects(i);
-            for c in &mut self.screens[i].cards {
-                let Some((_, rect)) = rects.iter().find(|(w, _)| w.id == c.widget) else { continue };
-                let glass = if away == Some(c.widget) {
-                    Vec::new()
-                } else {
-                    vec![Rectangle::new(Point::new(rect.x - c.area.x, rect.y - c.area.y), rect.size())]
-                };
+        for s in &mut self.screens {
+            for c in &mut s.cards {
+                let glass = vec![Rectangle::new(Point::new(c.rect.x - c.area.x, c.rect.y - c.area.y), c.rect.size())];
                 if c.glass.as_ref() != Some(&glass) {
                     c.glass = Some(glass.clone());
                     tasks.push(set_blur_region(c.id, Some(glass)).discard());
                 }
             }
         }
-        let mut lift_glass = match (self.dragged_widget(), self.press.as_ref().and_then(|p| self.screen_of(p.surface))) {
-            (Some(id), Some(i)) => self.widget_rects(i).iter().find(|(w, _)| w.id == id).map(|(_, r)| vec![self.widget_rect(id, *r)]),
-            _ => None,
-        }
-        .unwrap_or_default();
-        lift_glass.extend(self.target().map(|(_, r)| r));
+        let lift_glass: Vec<Rectangle> = self.target().map(|(_, r)| r).into_iter().collect();
         if let Some(l) = self.lift.as_mut()
             && l.glass.as_ref() != Some(&lift_glass)
         {
@@ -2201,18 +2739,6 @@ impl Desktop {
             tasks.push(set_blur_region(l.id, Some(lift_glass)).discard());
         }
         Task::batch(tasks)
-    }
-
-    /// Where a widget is drawn: where it is being dragged to, or its place.
-    fn widget_rect(&self, id: u64, rect: Rectangle) -> Rectangle {
-        match &self.press {
-            Some(Press { grab: Grab::Widget { id: w, start }, moved: true, .. }) if *w == id => {
-                let press = self.press.as_ref().expect("matched");
-                let size = self.screen_of(press.surface).and_then(|i| self.size(i)).unwrap_or(rect.size());
-                layout::fit(layout::snap(*start + press.by()), size)
-            }
-            _ => rect,
-        }
     }
 
     // --- Views ----------------------------------------------------------
@@ -2296,29 +2822,34 @@ impl Desktop {
         }
     }
 
-    /// A widget's own surface: its card, at rest (nothing while the lift
-    /// shows it elsewhere).
+    /// A widget's own surface: its card, where the surface stands (the
+    /// compositor shows it elsewhere while it is dragged or on its way), and
+    /// while it rises or settles, its deeper shadow, a frame at a time.
     fn card_view<'a>(&'a self, i: usize, c: &CardSurface) -> Element<'a, Message> {
-        let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == c.widget) else {
+        let Some(w) = self.placed(i, c.widget) else {
             return widget::Space::new().into();
         };
-        if self.lifted() && self.dragged_widget() == Some(w.id) {
-            return widget::Space::new().into();
-        }
         let history = self.history_for(w.kind, w.span);
         let data = self.widget_data(&history);
+        let rect = c.rect;
         let at = Point::new(rect.x - c.area.x, rect.y - c.area.y);
         let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
-        let mut layers: Vec<Element<'a, Message>> =
-            vec![widget::Space::new().width(c.area.width).height(c.area.height).into(), pin(widgets::view(w.kind, w.span, &data)).position(at - shadow).into()];
+        let now = Instant::now();
+        let lift = c.lift.map_or(0.0, |l| l.amount(now));
+        let mut layers: Vec<Element<'a, Message>> = vec![
+            widget::Space::new().width(c.area.width).height(c.area.height).into(),
+            pin(widgets::lifted(w.kind, w.span, &data, Some(lift))).position(at - shadow).into(),
+        ];
         if self.editing.is_some() {
             let badge = square(badge_center(Rectangle::new(at, rect.size())), BADGE);
             layers.push(pin(self.badge()).position(badge.position()).into());
         }
-        stack(layers).width(c.area.width).height(c.area.height).into()
+        let view = stack(layers).width(c.area.width).height(c.area.height);
+        let id = c.id;
+        lume_ui::pace::paced(view, c.lift.is_some_and(|l| l.running(now)), move |_| Message::LiftFrame(id))
     }
 
-    /// The lift: what is dragged, where it is going, over the whole screen.
+    /// The lift: the icons dragged, where they are going, over the whole screen.
     fn lift_view(&self) -> Element<'_, Message> {
         let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
         let Some(i) = self.press.as_ref().and_then(|p| self.screen_of(p.surface)) else {
@@ -2327,14 +2858,6 @@ impl Desktop {
         // Under what is dragged, so that it shows over it.
         if let Some((_, r)) = self.target() {
             layers.push(pin(self.target_view(self.on_target())).position(r.position()).into());
-        }
-        if let Some(id) = self.dragged_widget()
-            && let Some((w, rect)) = self.widget_rects(i).into_iter().find(|(w, _)| w.id == id)
-        {
-            let history = self.history_for(w.kind, w.span);
-            let data = self.widget_data(&history);
-            let shadow = Vector::new(widgets::MARGIN, widgets::MARGIN);
-            layers.push(pin(widgets::view(w.kind, w.span, &data)).position(self.widget_rect(id, rect).position() - shadow).into());
         }
         if let Some(by) = self.icons_dragged()
             && let Some((_, arr, _)) = self.arrangement(i)
@@ -2707,11 +3230,15 @@ fn row_class(p: Palette) -> cosmic::style::Button {
     }
 }
 
-/// The layer a card is shown on: the card with room for its shadow
-/// (`tokens::card`), kept on the screen.
-/// A widget's surface: its card and the room for its shadow, kept on the screen.
-fn card_area(card: Rectangle, screen: Size) -> Rectangle {
-    around(card, widgets::MARGIN, screen)
+/// A widget's surface: its card and the room for its shadow, all of it, also
+/// past the screen's edge (a layer's margin may be less than 0): lifted from
+/// there and dragged away, it shows the whole of its deeper shadow, not one
+/// cut along where the edge was.
+fn card_area(card: Rectangle) -> Rectangle {
+    let pad = widgets::MARGIN;
+    let (x0, y0) = ((card.x - pad).floor(), (card.y - pad).floor());
+    let (x1, y1) = ((card.x + card.width + pad).ceil(), (card.y + card.height + pad).ceil());
+    Rectangle::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0))
 }
 
 fn around(card: Rectangle, pad: f32, screen: Size) -> Rectangle {
@@ -2964,6 +3491,335 @@ fn battery_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 mod tests {
     use super::*;
     use cosmic::iced::futures::StreamExt;
+
+    // --- A widget's drag, as a state machine ---------------------------------
+
+    thread_local! {
+        /// What `moves` and `animated` say here: lume-comp's motions, and the
+        /// shell's animations.
+        pub static MOVES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        pub static ANIMATED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    }
+
+    /// The pointer (`CURSOR`, `TRACKING`) and the state file are the process's.
+    static DESK: Mutex<()> = Mutex::new(());
+
+    const SCREEN: Size = Size::new(1280.0, 762.0);
+    const CLOCK: u64 = 1;
+    const SYSTEM: u64 = 2;
+    const CALENDAR: u64 = 3;
+
+    /// An output that no compositor is behind: only compared, never asked.
+    fn inert_output() -> WlOutput {
+        use cosmic::cctk::wayland_client::Proxy;
+        use cosmic::cctk::wayland_client::backend::Backend;
+        static BACKEND: LazyLock<Backend> = LazyLock::new(|| {
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            std::mem::forget(theirs);
+            Backend::connect(ours).unwrap()
+        });
+        WlOutput::inert(BACKEND.downgrade())
+    }
+
+    /// A desktop on `screens` (1280 by 762 below the bar), with `widgets` as
+    /// (screen, kind, span, dx, dy) from the top left, numbered from 1, and
+    /// the surfaces for them.
+    fn desk(moves: bool, animated: bool, screens: &[&str], widgets: &[(usize, Kind, Span, i32, i32)]) -> Desktop {
+        MOVES.set(moves);
+        ANIMATED.set(animated);
+        // SAFETY: every test that reads it holds `DESK`.
+        unsafe { std::env::set_var("XDG_STATE_HOME", std::env::temp_dir().join(format!("lume-desktop-drag-{}", std::process::id()))) };
+        TRACKING.store(false, Ordering::Relaxed);
+        let mut d = Desktop::init(Core::default(), ()).0;
+        d.config = Config { enabled: true, files: false, widgets: true, prefs: [None; WidgetKind::ALL.len()] };
+        d.store = Store::default();
+        for name in screens {
+            d.screens.push(Screen {
+                output: inert_output(),
+                connector: Some((*name).to_string()),
+                make: "Lume".into(),
+                model: (*name).to_string(),
+                logical: Some(Size::new(SCREEN.width, SCREEN.height + 38.0)),
+                usable_h: Some(SCREEN.height),
+                base: Some(Base { id: window::Id::unique(), width: PROBE_W, files: false }),
+                cards: Vec::new(),
+            });
+        }
+        for (n, (i, kind, span, dx, dy)) in widgets.iter().enumerate() {
+            let spot = Spot { corner: layout::Corner::TopLeft, dx: *dx, dy: *dy };
+            d.mon(*i).widgets.push(Placed { id: n as u64 + 1, kind: *kind, span: *span, spot, hidden: false });
+        }
+        let _ = d.sync_surfaces();
+        d
+    }
+
+    /// The clock M at the top left, the system S to its right with room
+    /// between, the calendar M below the clock (`f72/arrasto.sh`'s).
+    fn three(moves: bool, animated: bool) -> Desktop {
+        desk(moves, animated, &["Virtual-1"], &[(0, Kind::Clock, Span::M, 0, 0), (0, Kind::System, Span::S, 46, 0), (0, Kind::Calendar, Span::M, 0, 40)])
+    }
+
+    fn rects(d: &Desktop, i: usize) -> Vec<(u64, Rectangle)> {
+        d.widget_rects(i).into_iter().map(|(w, r)| (w.id, r)).collect()
+    }
+
+    fn rect_of(d: &Desktop, i: usize, w: u64) -> Rectangle {
+        rects(d, i).into_iter().find(|(v, _)| *v == w).unwrap().1
+    }
+
+    fn mouse(d: &mut Desktop, id: window::Id, e: mouse::Event) {
+        let _ = d.update(Message::Mouse(id, e, event::Status::Ignored));
+    }
+
+    /// The left button pressed on widget `w`'s middle; its card's surface.
+    fn press(d: &mut Desktop, i: usize, w: u64) -> window::Id {
+        let c = d.card(i, w).unwrap();
+        let (id, at) = (c.id, rect_of(d, i, w).center() - c.area.position());
+        *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, Point::new(at.x, at.y)));
+        mouse(d, id, mouse::Event::ButtonPressed(mouse::Button::Left));
+        id
+    }
+
+    /// The pointer pressed on `id` taken `by` from where it was pressed, in
+    /// steps of 10 px.
+    fn drag(d: &mut Desktop, id: window::Id, by: Vector) {
+        let at = d.press.as_ref().unwrap().at;
+        let (_, origin) = d.origin(id).unwrap();
+        let steps = (by.x.abs().max(by.y.abs()) / 10.0).ceil().max(1.0) as i32;
+        for k in 1..=steps {
+            let p = at + by * (k as f32 / steps as f32) - origin;
+            mouse(d, id, mouse::Event::CursorMoved { position: Point::new(p.x, p.y) });
+        }
+    }
+
+    fn release(d: &mut Desktop, id: window::Id) {
+        mouse(d, id, mouse::Event::ButtonReleased(mouse::Button::Left));
+    }
+
+    /// What is waited for (`pending`, an outline fading) arrives, as
+    /// lume-comp tells it, until nothing is.
+    fn arrive_all(d: &mut Desktop) {
+        for _ in 0..8 {
+            let mut waits: Vec<(window::Id, u64)> =
+                d.screens.iter().flat_map(|s| s.cards.iter()).filter_map(|c| Some((c.id, c.pending?))).collect();
+            waits.extend(d.outline.as_ref().and_then(|o| Some((o.id, o.leaving?))));
+            if waits.is_empty() {
+                return;
+            }
+            for (id, n) in waits {
+                let _ = d.update(Message::Arrived(id, n));
+            }
+        }
+        panic!("still moving after 8 rounds");
+    }
+
+    /// Every card on screen `i` where its widget is, still, below the others,
+    /// and no two widgets on one another; nothing dragged.
+    fn at_rest(d: &Desktop, i: usize) {
+        assert!(d.moving.is_none() && d.press.is_none() && !TRACKING.load(Ordering::Relaxed));
+        let all = rects(d, i);
+        for (w, r) in &all {
+            let c = d.card(i, *w).unwrap();
+            assert_eq!((c.rect, c.offset, c.pending, c.raised), (*r, Vector::ZERO, None, false), "widget {w}");
+            assert_eq!(c.area, card_area(*r));
+            for (v, q) in &all {
+                assert!(v == w || !layout::overlaps(*r, *q), "{w} on {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_widget_dragged_onto_another_lands_there_and_the_other_makes_room() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(true, true);
+        let (clock, system) = (rect_of(&d, 0, CLOCK), rect_of(&d, 0, SYSTEM));
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        let c = d.card(0, CLOCK).unwrap();
+        assert!(c.raised && c.lift.is_some_and(|l| l.up), "picked up");
+        assert_eq!(c.offset, Vector::new(470.0, 0.0), "the pointer, 1:1");
+        assert!(d.outline.is_some(), "the outline shows where it lands");
+        assert!(d.card(0, SYSTEM).unwrap().offset != Vector::ZERO, "the system makes room");
+        release(&mut d, id);
+        let (now_clock, now_system) = (rect_of(&d, 0, CLOCK), rect_of(&d, 0, SYSTEM));
+        assert!(now_clock.x > clock.x + 400.0 && now_clock.y == clock.y, "{now_clock:?}");
+        assert!(now_system != system && !layout::overlaps(now_clock, now_system));
+        assert_eq!(rect_of(&d, 0, CALENDAR), Rectangle::new(Point::new(MARGIN, MARGIN + 400.0), Span::M.size()));
+        // It settles: on its arrival its surface is put there, with nothing
+        // left to glide (a place kept as it lands: no second move).
+        let n = d.card(0, CLOCK).unwrap().pending.unwrap();
+        let _ = d.update(Message::Arrived(id, n));
+        let c = d.card(0, CLOCK).unwrap();
+        assert_eq!((c.rect, c.offset, c.raised), (now_clock, Vector::ZERO, false));
+        arrive_all(&mut d);
+        at_rest(&d, 0);
+        assert!(d.outline.is_none());
+    }
+
+    #[test]
+    fn without_motions_a_drop_puts_every_surface_in_place_at_once() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(false, false);
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        let c = d.card(0, CLOCK).unwrap();
+        assert!(c.raised && c.pending.is_none() && c.offset == Vector::ZERO, "nothing asked of the compositor");
+        assert!(d.outline.is_none() && d.card(0, SYSTEM).unwrap().pending.is_none());
+        release(&mut d, id);
+        assert!(rect_of(&d, 0, CLOCK).x > 400.0);
+        // Nothing to wait for: no motion will tell of its end.
+        at_rest(&d, 0);
+    }
+
+    #[test]
+    fn without_animations_nothing_is_waited_for_but_a_frame() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(true, false);
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        assert!(d.card(0, SYSTEM).unwrap().pending.is_none(), "made room at once");
+        release(&mut d, id);
+        let c = d.card(0, CLOCK).unwrap();
+        assert!(c.pending.is_none() && c.lift.is_none() && d.outline.is_none());
+        arrive_all(&mut d);
+        at_rest(&d, 0);
+    }
+
+    #[test]
+    fn escape_or_the_pointer_taken_away_puts_everything_back() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        for escape in [true, false] {
+            for (moves, animated) in [(true, true), (true, false), (false, false)] {
+                let mut d = three(moves, animated);
+                let before = rects(&d, 0);
+                let id = press(&mut d, 0, CLOCK);
+                drag(&mut d, id, Vector::new(470.0, 0.0));
+                if escape {
+                    let key = keyboard::Key::Named(keyboard::key::Named::Escape);
+                    let _ = d.update(Message::Key(id, key, keyboard::Modifiers::empty(), event::Status::Ignored));
+                } else {
+                    mouse(&mut d, id, mouse::Event::CursorLeft);
+                }
+                assert!(d.press.is_none() && d.moving.is_none(), "escape {escape}");
+                // The release that comes after is nothing.
+                release(&mut d, id);
+                assert_eq!(rects(&d, 0), before, "escape {escape}, moves {moves}");
+                arrive_all(&mut d);
+                at_rest(&d, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_widget_that_made_room_stays_there_while_the_drag_goes_on() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(true, true);
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        let s = d.card(0, SYSTEM).unwrap();
+        let (sid, n, pushed) = (s.id, s.pending.unwrap(), s.offset);
+        let _ = d.update(Message::Arrived(sid, n));
+        let s = d.card(0, SYSTEM).unwrap();
+        assert_eq!((s.offset, s.pending), (pushed, None), "went back under the widget dragged");
+        release(&mut d, id);
+        arrive_all(&mut d);
+        at_rest(&d, 0);
+    }
+
+    #[test]
+    fn a_screen_going_away_before_the_one_dragged_on_leaves_the_drag_alone() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A", "B"], &[(0, Kind::Clock, Span::M, 0, 0), (1, Kind::Clock, Span::M, 0, 0), (1, Kind::System, Span::S, 46, 0)]);
+        let a_key = d.key(0);
+        let a = d.store.monitors[&a_key].clone();
+        let id = press(&mut d, 1, 2);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        d.screens.remove(0);
+        d.forget_gone();
+        let _ = d.update(Message::Noop);
+        assert!(d.moving.is_some(), "B's drag goes on");
+        release(&mut d, id);
+        assert!(rect_of(&d, 0, 2).x > 400.0, "kept on B");
+        assert_eq!(d.store.monitors[&a_key], a, "A untouched");
+        arrive_all(&mut d);
+        at_rest(&d, 0);
+    }
+
+    #[test]
+    fn the_screen_dragged_on_going_away_ends_the_drag() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(true, true);
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        d.screens.clear();
+        d.forget_gone();
+        let _ = d.update(Message::Noop);
+        assert!(d.press.is_none() && d.moving.is_none() && d.outline.is_none());
+    }
+
+    #[test]
+    fn a_change_by_settings_or_of_the_screen_mid_drag_puts_it_back() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        for change in 0..3 {
+            let mut d = three(true, true);
+            let id = press(&mut d, 0, CLOCK);
+            drag(&mut d, id, Vector::new(470.0, 0.0));
+            match change {
+                // Settings makes the system larger, or hides it.
+                0 => d.mon(0).widgets[1].span = Span::M,
+                1 => d.mon(0).widgets[1].hidden = true,
+                // The bar takes more room.
+                _ => d.screens[0].usable_h = Some(SCREEN.height - 40.0),
+            }
+            let before = rects(&d, 0);
+            let _ = d.update(Message::Noop);
+            assert!(d.press.is_none() && d.moving.is_none(), "change {change}");
+            release(&mut d, id);
+            assert_eq!(rects(&d, 0), before, "change {change}: nothing kept from the drag");
+            arrive_all(&mut d);
+            at_rest(&d, 0);
+        }
+    }
+
+    #[test]
+    fn another_button_mid_drag_and_a_click_while_settling_do_nothing() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = three(true, true);
+        let id = press(&mut d, 0, CLOCK);
+        drag(&mut d, id, Vector::new(470.0, 0.0));
+        mouse(&mut d, id, mouse::Event::ButtonPressed(mouse::Button::Right));
+        assert!(d.menu.is_none() && d.moving.is_some());
+        release(&mut d, id);
+        press(&mut d, 0, CALENDAR);
+        assert!(d.press.is_none(), "a click while the clock settles");
+        arrive_all(&mut d);
+        press(&mut d, 0, CALENDAR);
+        assert!(d.press.is_some(), "and once it is there");
+    }
+
+    #[test]
+    fn the_lift_shadow_rises_and_fades_without_going_past() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = Instant::now();
+        MOVES.set(true);
+        ANIMATED.set(true);
+        for (up, from, to, ms) in [(true, 0.0, 1.0, LIFT_MS), (false, 1.0, 0.0, SETTLE_MS), (true, 0.4, 1.0, LIFT_MS), (false, 0.6, 0.0, SETTLE_MS)] {
+            let l = LiftShadow { since: t, from, up };
+            assert!((l.amount(t) - from).abs() < 1e-4 && (l.amount(t + Duration::from_millis(ms)) - to).abs() < 1e-3);
+            let mut last = from;
+            for k in 0..=2 * ms {
+                let a = l.amount(t + Duration::from_millis(k));
+                assert!((0.0..=1.0).contains(&a) && if up { a >= last - 1e-6 } else { a <= last + 1e-6 }, "{up} {from} at {k} ms: {a}");
+                last = a;
+            }
+            assert!(l.running(t + Duration::from_millis(ms - 1)) && !l.running(t + Duration::from_millis(ms)));
+        }
+        // Without animations: there at once.
+        ANIMATED.set(false);
+        assert_eq!(LiftShadow { since: t, from: 0.0, up: true }.amount(t), 1.0);
+        assert_eq!(LiftShadow { since: t, from: 1.0, up: false }.amount(t), 0.0);
+        assert!(!LiftShadow { since: t, from: 0.0, up: true }.running(t));
+    }
 
     #[test]
     fn the_words_follow_messages_and_the_dates_time() {
