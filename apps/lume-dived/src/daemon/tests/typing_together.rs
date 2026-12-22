@@ -663,6 +663,25 @@ async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
     assert_eq!((ok, clicks), (false, 1), "{said}");
 }
 
+/// The model decided while another window was in front, so nothing before the button is found could tell that it was pressed.
+#[tokio::test]
+async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
+    for (name, there, clicks) in [("found-again", "Enviar", 0), ("found-other", "Ver detalhes", 1)] {
+        let typing = Typing::into_an(SLOW, name);
+        FIELD.set(None);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        scene.elements = vec![Element { id: 8, ..element("Enviar", 80.0, 200.0, false) }, Element { id: 9, ..element("Ver detalhes", 80.0, 400.0, false) }];
+        describe_screen(Some(scene.clone()));
+        let button = &scene.elements[0];
+        typing.shared.lock().await.ran_once.push(Once::clicked(&Aim {
+            point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: in_front_is("1").windows[0].title.clone(),
+        }));
+        let reply = typing.does(vec![json!({ "type": "click", "target": there })]).await;
+        let pressed = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
+        assert_eq!((pressed, reply.error.is_some_and(|error| error.contains(REPEATED))), (clicks, clicks == 0), "{there}");
+    }
+}
+
 /// Pointing at something is for what it shows: a tip, which is no control, or a menu.
 #[tokio::test]
 async fn pointing_at_something_says_whether_anything_came_up() {
