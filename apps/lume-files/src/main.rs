@@ -1085,7 +1085,8 @@ pub struct App {
     zoom_from: Option<(Layout, Instant)>,
     /// What the zoom keeps in place, and the offset that does it.
     zoom_hold: Option<ZoomHold>,
-    zoom_pin: lume_ui::shell::fast_wheel::Pin,
+    /// Where the app puts the listing, in the frame that has its new rows.
+    scroll_pin: lume_ui::shell::fast_wheel::Pin,
     /// When the last message came: the sizes a zoom draws and the scroll that
     /// goes with them are of the same instant.
     clock: Instant,
@@ -1929,11 +1930,10 @@ impl App {
                     return Task::none();
                 };
                 if tab.start_search(query, sizes) {
-                    let scroll = view::scroll_task(tab, 0.0);
                     if self.tab().id == tab_id {
-                        return Task::batch([self.update_title(), scroll]);
+                        self.scroll_to(0.0);
+                        return self.update_title();
                     }
-                    return scroll;
                 }
             }
             Message::SearchSubmit => {
@@ -1947,8 +1947,8 @@ impl App {
                 if let Some(query) = pending_query {
                     let sizes = self.sizes;
                     if self.tab_mut().start_search(query, sizes) {
-                        let scroll = view::scroll_task(self.tab(), 0.0);
-                        return Task::batch([self.update_title(), scroll]);
+                        self.scroll_to(0.0);
+                        return self.update_title();
                     }
                     return Task::none();
                 }
@@ -2200,7 +2200,6 @@ impl App {
                             tab.search_query().map(|q| q.trim().to_string()).filter(|q| !q.is_empty())
                     {
                         tab.start_search(query, sizes);
-                        tasks.push(view::scroll_task(tab, 0.0));
                         if tab.id == active_id {
                             active_search_restarted = true;
                         }
@@ -2211,6 +2210,7 @@ impl App {
                 }
                 self.sync_watcher();
                 if active_search_restarted {
+                    self.scroll_to(0.0);
                     tasks.push(self.update_title());
                 }
                 if !all_restore.is_empty() {
@@ -2702,12 +2702,10 @@ impl App {
                 let max_y = (total_h - tab.viewport_h).max(0.0);
                 let new_y = (tab.scroll_y + delta).clamp(0.0, max_y);
                 let moved = (new_y - tab.scroll_y).abs() >= 0.25;
-                tab.scroll_y = new_y;
-                self.zoom_hold = None;
-                self.apply_marquee_rect(rect);
                 if moved {
-                    return view::scroll_task(self.tab(), new_y);
+                    self.scroll_to(new_y);
                 }
+                self.apply_marquee_rect(rect);
             }
             Message::MarqueeEnd => {
                 self.tab_mut().end_marquee();
@@ -3475,7 +3473,7 @@ impl App {
         self.bookmark_rename = None;
         self.pending_rename = None;
         self.sync_watcher();
-        let top = view::scroll_task(self.tab(), 0.0);
+        self.scroll_to(0.0);
         let scan_task = self.scan_task(scan);
         let tab = self.tab_mut();
         tab.folder_columns = None;
@@ -3490,7 +3488,7 @@ impl App {
         if tab.sort != default_sort {
             tab.set_sort(default_sort);
         }
-        Task::batch([scan_task, self.update_title(), top, self.folder_meta_task()])
+        Task::batch([scan_task, self.update_title(), self.folder_meta_task()])
     }
 
     fn start_rename_selected(&mut self) -> Task<Message> {
@@ -4025,7 +4023,7 @@ impl App {
         });
         self.zoom_hold = hold.map(|h| ZoomHold { live: true, ..h });
         self.zoom_from = Some((from, self.clock));
-        self.zoom_pin.run = self.zoom_pin.run.wrapping_add(1);
+        self.scroll_pin.run = self.scroll_pin.run.wrapping_add(1);
         let target = self.layout.with_zoom(self.prefs.zoom_list, self.prefs.zoom_grid);
         self.sizes = icon_sizes(&target, self.scale);
         self.hold_zoom();
@@ -4044,8 +4042,8 @@ impl App {
         let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { (self.window_h - lume_ui::tokens::HEADER_H).max(300.0) };
         let y = view::held_scroll(tab, &self.effective_layout(), self.content_w(), self.header_h(), vh, &h.hold);
         self.tab_mut().scroll_y = y;
-        self.zoom_pin.step = self.zoom_pin.step.wrapping_add(1);
-        self.zoom_pin.y = y;
+        self.scroll_pin.step = self.scroll_pin.step.wrapping_add(1);
+        self.scroll_pin.y = y;
         self.zoom_hold = Some(ZoomHold { y, live: self.zoom_from.is_some(), ..h });
     }
 
@@ -4199,14 +4197,20 @@ impl App {
             View::List => cursor,
             View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
-            Some(y) => {
-                tab.scroll_y = y;
-                self.zoom_hold = None;
-                view::scroll_task(self.tab(), y)
-            }
-            None => Task::none(),
+        if let Some(y) = tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
+            self.scroll_to(y);
         }
+        Task::none()
+    }
+
+    /// Puts the listing at `y`, in the very frame that has the rows there: a
+    /// `scroll_to` task may come a frame later, and that one would be empty.
+    fn scroll_to(&mut self, y: f32) {
+        self.tab_mut().scroll_y = y;
+        self.zoom_hold = None;
+        self.scroll_pin.run = self.scroll_pin.run.wrapping_add(1);
+        self.scroll_pin.step = self.scroll_pin.step.wrapping_add(1);
+        self.scroll_pin.y = y;
     }
 
     /// Opens what is selected: one folder → go there; several → one tab
@@ -4864,7 +4868,7 @@ impl Application for App {
             pinch: Pinch::default(),
             zoom_from: None,
             zoom_hold: None,
-            zoom_pin: Default::default(),
+            scroll_pin: Default::default(),
             clock: Instant::now(),
             columns_dialog: None,
             columns_pop: None,
@@ -4984,7 +4988,12 @@ impl Application for App {
         self.prune(self.clock);
         let menu_before = self.menu;
         let bookmark_menu_before = self.bookmark_menu.clone();
+        let tab_before = self.tab().id;
         let task = self.handle(message);
+        if self.tab().id != tab_before {
+            // One scrolled widget shows every tab.
+            self.scroll_to(self.tab().scroll_y);
+        }
         self.hold_zoom();
         let task = Task::batch([task, self.quick_look_follow()]);
         if self.tab().group == groups::GroupBy::Application {
@@ -5094,7 +5103,7 @@ impl Application for App {
                 popup_open,
                 allow_multi,
                 if self.chooser.is_none() { self.core.main_window_id() } else { None },
-                self.zoom_pin,
+                self.scroll_pin,
             ),
             self.tab_motion.content(now),
             view::content_bg,
@@ -5715,12 +5724,12 @@ mod args_tests {
                 let from = app.effective_layout();
                 app.prefs.set_zoom(view, step);
                 let _ = app.start_zoom(from, at);
-                let run = app.zoom_pin.run;
+                let run = app.scroll_pin.run;
                 // The last frame.
                 app.clock += Duration::from_secs(1);
                 app.prune(app.clock);
                 app.hold_zoom();
-                assert_eq!((app.zoom_pin.run, app.zoom_pin.y), (run, app.tab().scroll_y));
+                assert_eq!((app.scroll_pin.run, app.scroll_pin.y), (run, app.tab().scroll_y));
                 assert!(app.zoom_hold.is_none_or(|h| !h.live));
                 app.tab().scroll_y
             };

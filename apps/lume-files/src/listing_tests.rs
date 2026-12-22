@@ -73,6 +73,9 @@ struct Sim {
     /// Frames looked at, and the most rows any had.
     frames: usize,
     most: usize,
+    /// The widget operations asked for: iced's loop may draw a frame before
+    /// them (`frame`).
+    late: Vec<Box<dyn Operation>>,
     _tokio: tokio::runtime::Runtime,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
@@ -87,6 +90,20 @@ fn items(n: usize) -> Vec<cosmic_files::item::Item> {
         .collect()
 }
 
+/// The folder is read, with `items` in it.
+fn scan(app: &mut App, items: Vec<cosmic_files::item::Item>) {
+    let (tab, scan_gen, n) = (app.tab().id, app.tab().scan_gen, items.len());
+    let scan = tab::Scan {
+        tab,
+        scan_gen,
+        items,
+        modified: vec!["Today at 03:00".into(); n],
+        modified_full: vec![String::new(); n],
+        free: None,
+    };
+    app.tab_mut().scanned(scan, viewprefs::Columns::default());
+}
+
 impl Sim {
     fn new(view: View, n: usize) -> Self {
         Self::with(view, items(n))
@@ -94,22 +111,12 @@ impl Sim {
 
     fn with(view: View, items: Vec<cosmic_files::item::Item>) -> Self {
         let turn = icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
-        let n = items.len();
         let mut app = args_tests::make_test_app();
         let size = Size::new(1000.0, 700.0);
         (app.window_w, app.window_h) = (size.width, size.height);
         app.core.set_main_window_id(Some(window::Id::unique()));
-        let (tab, scan_gen) = (app.tab().id, app.tab().scan_gen);
-        let scan = tab::Scan {
-            tab,
-            scan_gen,
-            items,
-            modified: vec!["Today at 03:00".into(); n],
-            modified_full: vec![String::new(); n],
-            free: None,
-        };
         app.tab_mut().view = view;
-        app.tab_mut().scanned(scan, viewprefs::Columns::default());
+        scan(&mut app, items);
         app.tab_mut().motion = motion::TabMotion::default();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
@@ -122,6 +129,7 @@ impl Sim {
             now: Instant::now(),
             frames: 0,
             most: 0,
+            late: Vec::new(),
             _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             _turn: turn,
         };
@@ -156,15 +164,8 @@ impl Sim {
         let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else { return };
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         while let std::task::Poll::Ready(Some(action)) = stream.poll_next_unpin(&mut cx) {
-            if let Action::Widget(mut operation) = action {
-                let mut ui = UserInterface::build(
-                    Application::view(&self.app),
-                    self.size,
-                    std::mem::take(&mut self.cache),
-                    &mut self.renderer,
-                );
-                ui.operate(&self.renderer, operation.as_mut());
-                self.cache = ui.into_cache();
+            if let Action::Widget(operation) = action {
+                self.late.push(operation);
             }
         }
     }
@@ -179,6 +180,16 @@ impl Sim {
             }
         }
         self.check();
+        for mut operation in std::mem::take(&mut self.late) {
+            let mut ui = UserInterface::build(
+                Application::view(&self.app),
+                self.size,
+                std::mem::take(&mut self.cache),
+                &mut self.renderer,
+            );
+            ui.operate(&self.renderer, operation.as_mut());
+            self.cache = ui.into_cache();
+        }
     }
 
     fn look(&mut self) -> Look {
@@ -615,6 +626,29 @@ fn a_search_starts_without_the_last_listing() {
             let rows = view::rows(tab, &eff, w);
             assert_eq!(rows.count() > 0, true, "{view:?}");
             view::sized_columns(tab, sim.app.prefs.columns, sim.app.prefs.sort);
+        }
+    }
+}
+
+/// Each tab shows its own rows from its first frame, where it was left.
+#[test]
+fn a_tab_shows_its_rows_where_it_was_left() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 5000);
+        sim.key(cosmic::iced::keyboard::key::Named::End);
+        sim.frame();
+        let end = sim.offset();
+        assert!(end > 5000.0);
+        let _ = sim.app.open_tab(Location::Path("/tmp".into()));
+        sim.app.tab_mut().view = view;
+        scan(&mut sim.app, items(3000));
+        sim.send(Message::Frame);
+        sim.frame();
+        assert_eq!(sim.offset(), 0.0, "{view:?}");
+        for (tab, at) in [(0, end), (1, 0.0), (0, end)] {
+            sim.send(Message::TabActivate(tab));
+            sim.frame();
+            assert_eq!(sim.offset(), at, "{view:?}: tab {tab}");
         }
     }
 }
