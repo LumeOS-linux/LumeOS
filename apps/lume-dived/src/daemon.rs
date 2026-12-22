@@ -1874,6 +1874,20 @@ fn untold(step: &Step, scene: &Scene) -> String {
     }
 }
 
+/// What a plan is going to do, for the HUD while it runs.
+fn about_to(plan: &FastVisionPlan, scene: &Scene) -> String {
+    let mut parts = Vec::new();
+    if let Some(what) = plan.open.as_ref().and_then(|o| o.app.as_deref().or(o.url.as_deref())) {
+        parts.push(format!("abrir {}", quoted(what)));
+    }
+    if plan.window.is_some() {
+        parts.push("mexer na janela".into());
+    }
+    parts.extend(plan.ops.iter().filter_map(|raw| parse_step(raw).ok()).map(|step| untold(&step, scene)));
+    parts.dedup();
+    if parts.is_empty() { String::new() } else { format!("Vou {}… ", parts.join(", ")) }
+}
+
 fn element_of<'a>(at: &Target, scene: &'a Scene) -> Option<&'a Element> {
     at.element.and_then(|id| scene.find(id)).or_else(|| scene.find_by_name(at.text.as_deref()?))
 }
@@ -2223,7 +2237,7 @@ async fn carry_out(
         }
     }
     if !steps.is_empty() {
-        let report = run_plan_steps(shared, &plan.ops, plan.reason.clone()).await;
+        let report = run_plan_steps(shared, &plan.ops).await;
         let count = covered_by(&report.done, &steps);
         let typed = read_back(shared, &steps[..count], scene, &report).await;
         let mut lines = typed.iter();
@@ -2365,12 +2379,20 @@ async fn window_did(shared: &Arc<Mutex<SharedState>>, action: &lume_wm::WmAction
     }
 }
 
-async fn run_plan_steps(shared: &Arc<Mutex<SharedState>>, ops: &[serde_json::Value], reason: Option<String>) -> Report {
+async fn run_plan_steps(shared: &Arc<Mutex<SharedState>>, ops: &[serde_json::Value]) -> Report {
     #[cfg(test)]
     if let Some(report) = tests::staged_report() {
         return report;
     }
-    run_steps(shared, ops, reason, Some("capture"), Actor::Voice).await
+    // The cursor shows the name of each target, not words of the model.
+    run_steps(shared, ops, None, Some("capture"), Actor::Voice).await
+}
+
+async fn say_aloud(shared: &Arc<Mutex<SharedState>>, words: String) {
+    #[cfg(test)]
+    return tests::heard(shared, words).await;
+    #[cfg(not(test))]
+    spawn_tts_if_enabled(shared, words).await;
 }
 
 /// The picture for the next look. Tests get a blank one: they never photograph the screen.
@@ -2383,9 +2405,9 @@ async fn picture_now(wm: &WmState, config: &DiveConfig) -> Result<CapturedFrame,
 
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
 /// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
-/// gets compact JSON plan in ~1.9s, and executes actions + ElevenLabs TTS IN PARALLEL!
+/// gets compact JSON plan in ~1.9s and executes its actions.
 ///
-/// What the model says with a plan is what it means to do. The final answer comes from [`TurnLog`]:
+/// What the model says next to an action is never shown or spoken. The final answer comes from [`TurnLog`]:
 /// what ran and what the screen showed. A step that fails for a reason in [`may_retry`] goes back to
 /// the model with a new picture; every other failure ends the request.
 async fn run_claude_skydive_loop(
@@ -2488,22 +2510,24 @@ async fn run_claude_skydive_loop(
         }
         let acts = mode == DiveMode::Act && plan.acts();
 
-        // Start speaking IMMEDIATELY in parallel while executing desktop ops!
-        // After earlier steps, words without actions are a verdict: they are weighed below first.
+        // An answer goes out at once. With actions, what the model says about them is dropped: it was
+        // written before they ran, and "sent!" must not be read or heard when the click is refused.
+        // After earlier steps, words without actions are a verdict, weighed below first.
         let say = plan.say.as_deref().map(str::trim).unwrap_or_default().to_string();
-        if !say.is_empty() && (acts || log.is_blank()) {
+        let shown = if acts { about_to(&plan, &scene) } else { say.clone() };
+        if !shown.is_empty() && (acts || log.is_blank()) && !*cancel_rx.borrow() {
             {
                 let st = shared.lock().await;
-                let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text: say.clone() });
+                let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text: shown.clone() });
             }
-            if !spoke_early && !plan.continue_loop && !*cancel_rx.borrow() {
+            if !acts && !plan.continue_loop {
                 spoke_early = true;
-                spawn_tts_if_enabled(&shared, say.clone()).await;
+                say_aloud(&shared, shown).await;
             }
         }
 
-        // Apply Guide overlays if any
-        if !plan.guide.is_empty() {
+        // Apply Guide overlays if any. Their labels are the model's words too: none next to an action.
+        if !acts && !plan.guide.is_empty() {
             let mut st = shared.lock().await;
             st.push_overlays(plan.guide.clone());
         }
@@ -2587,10 +2611,8 @@ async fn run_claude_skydive_loop(
         return;
     }
 
-    // Out loud there was only what it meant to do: a failure or a doubt has to be heard too.
-    let doubtful = !overall_ok || log.done.iter().any(|d| d.contains(", mas "));
-    if !stopped && if spoke_early { doubtful } else { overall_ok } {
-        spawn_tts_if_enabled(&shared, final_say).await;
+    if !spoke_early && !stopped {
+        say_aloud(&shared, final_say).await;
     }
 }
 
@@ -4325,6 +4347,17 @@ mod tests {
         STAGED.with(|s| s.borrow_mut().pop_front())
     }
 
+    thread_local! {
+        static HEARD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Stands for the voice: no test speaks.
+    pub(super) async fn heard(shared: &Arc<Mutex<SharedState>>, words: String) {
+        if shared.lock().await.status.voice_reply {
+            HEARD.with(|h| h.borrow_mut().push(words));
+        }
+    }
+
     pub(super) fn blank() -> CapturedFrame {
         CapturedFrame { mime_type: "image/jpeg".into(), base64: "x".into(), width: 800, height: 600, logical_width: 800, logical_height: 600, ..CapturedFrame::default() }
     }
@@ -4374,6 +4407,9 @@ mod tests {
             answer: String,
             asked: Vec<String>,
             inputs: usize,
+            /// What the HUD showed before the end, and what was said out loud.
+            shown: Vec<String>,
+            spoken: Vec<String>,
         }
 
         async fn run_with(name: &str, answers: &[&str], staged: Vec<Report>, prepare: impl FnOnce(&mut SharedState)) -> Turn {
@@ -4382,11 +4418,23 @@ mod tests {
             let script = Script::new(name, answers);
             {
                 let mut st = shared.lock().await;
-                st.status.voice_reply = false;
+                st.status.voice_reply = true;
+                st.events_tx = broadcast::channel(4096).0;
                 prepare(&mut st);
             }
+            HEARD.with(|h| h.borrow_mut().clear());
+            let mut events = shared.lock().await.events_tx.subscribe();
             let (_keep, cancel) = watch::channel(false);
             turn_on(&shared, &script, staged, cancel).await;
+            let mut shown = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    DaemonEvent::AssistantDelta { text } => shown.push(text),
+                    DaemonEvent::StepLog { step } => shown.push(step.detail),
+                    DaemonEvent::OverlayUpdated { items } => shown.push(serde_json::to_string(&items).unwrap()),
+                    _ => {}
+                }
+            }
             let st = shared.lock().await;
             assert!(st.lease.is_none() && !st.status.lease_active, "{name}: the controls are given back");
             Turn {
@@ -4394,6 +4442,8 @@ mod tests {
                 answer: st.status.last_message.clone().unwrap(),
                 asked: script.asked(),
                 inputs: inputs(&seen),
+                shown,
+                spoken: HEARD.with(|h| h.borrow().clone()),
             }
         }
 
@@ -4635,6 +4685,45 @@ mod tests {
             let expects = r#"{"say":"Salvando.","expect":"Rascunho salvo","ops":[{"type":"click","x":5,"y":5}]}"#;
             let turn = run("other", &[expects, GIVES_UP], vec![worked("clicked \"Salvar\"", "went away: \"Aviso\"", "")]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 2), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn nothing_is_called_done_before_it_is() {
+            const CLAIM: &str = "Pronto, enviei!";
+            let mark = OverlayItem::HighlightBox {
+                id: "m".into(), x: 1.0, y: 1.0, width: 9.0, height: 9.0, label: Some("Enviado".into()), color: OverlayColor::Cyan, ttl_ms: 900,
+            };
+            let silent = |turn: &Turn, what: &str| {
+                let all = [turn.shown.join("\n"), turn.spoken.join("\n"), turn.answer.clone()].join("\n");
+                assert!(!all.contains("enviei") && !all.contains("Enviado"), "{what}: {all}");
+                assert_eq!(turn.spoken, [turn.answer.clone()], "{what}: only the outcome is spoken");
+            };
+            // turned down by the compositor, by a lock, before and after another step
+            for (i, plan) in [
+                json!({ "say": CLAIM, "guide": [mark], "reason": "Enviado", "ops": [{ "type": "key", "key": "Tab" }] }),
+                json!({ "say": CLAIM, "reason": "Enviado", "ops": [{ "type": "click", "x": 5, "y": 5 }, { "type": "key", "key": "Tab" }] }),
+                json!({ "say": CLAIM, "window": { "type": "close_window", "id": "1" } }),
+                json!({ "say": CLAIM, "open": { "app": "terminal" } }),
+            ].iter().enumerate() {
+                let turn = run_with(&format!("claim{i}"), &[&plan.to_string(), CLICK], vec![], |st| st.wm_state.windows[0].app_id = "foot".into()).await;
+                silent(&turn, &plan.to_string());
+                if plan["window"].is_null() {
+                    assert_eq!((turn.inputs, turn.ok), (0, false), "{plan}");
+                    assert!(turn.answer.contains("terminais"), "{}", turn.answer);
+                }
+            }
+            let sends = json!({ "say": CLAIM, "ops": [{ "type": "key", "key": "bad" }] }).to_string();
+            let turn = run("claim-comp", &[&sends, GIVES_UP], vec![]).await;
+            assert!(turn.shown.iter().any(|s| s == "Vou apertar \"bad\"… "), "{:?}", turn.shown);
+            silent(&turn, "turned down by the compositor");
+            // when it works it is told from what was seen
+            let click = json!({ "say": CLAIM, "ops": [{ "type": "click", "x": 5, "y": 5 }] }).to_string();
+            let turn = run("claim-ok", &[&click], vec![worked("clicked \"Enviar\"", "the page changed from \"A\" to \"B\"", "B")]).await;
+            assert!(turn.ok);
+            silent(&turn, "done");
+            // an answer without actions goes out at once, and once
+            let turn = run("claim-answer", &[r#"{"say":"São 10 horas."}"#], vec![]).await;
+            assert_eq!((turn.shown.join(""), turn.spoken), ("São 10 horas.".to_string(), vec!["São 10 horas.".to_string()]));
         }
 
         #[tokio::test]

@@ -51,8 +51,6 @@ pub struct FastVisionPlan {
     pub window: Option<Value>,
     #[serde(default, deserialize_with = "or_default")]
     pub ops: Vec<Value>,
-    #[serde(default)]
-    pub reason: Option<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub guide: Vec<OverlayItem>,
     #[serde(default, deserialize_with = "or_default")]
@@ -437,8 +435,7 @@ fn build_claude_fast_vision_prompt(
          {mode_rule}\n\
          Output ONLY ONE valid JSON object (NO markdown code fences, NO extra prose):\n\
          {{\n\
-           \"say\": \"1 short sentence in the user's language: what you are about to do (never that it is done), or the answer when there is nothing to do\",\n\
-           \"reason\": \"2-4 word cursor tag like 'Click search bar'\",\n\
+           \"say\": null or \"1 short sentence in the user's language: the answer, or the outcome you see. null when there is anything in open, window or ops: nobody reads it then\",\n\
            \"open\": null or {{\"app\":\"chrome\"|\"asterly-graphee\"|...,\"url\":\"https://...\",\"args\":[]}},\n\
            \"window\": null or {{\"type\":\"focus_window\",\"id\":\"win-1\"}},\n\
            \"ops\": [\n\
