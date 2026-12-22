@@ -906,7 +906,7 @@ async fn type_into(
     if text.split('\n').any(has_keys) || !takes_many_lines(element) && text.contains('\n') {
         return Err(ONE_FIELD_PER_STEP.into());
     }
-    if text.contains('\n') && client.in_page(element).await {
+    if text.contains('\n') && client.runs_code(element).await {
         return Err(NO_LINE_BREAK.into());
     }
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
@@ -998,6 +998,25 @@ async fn type_into(
         }),
     );
     error.map_or(Ok(outcome), Err)
+}
+
+/// Types where nothing says who has the keyboard: what is there stays, and nobody reads the text back.
+async fn typed_blind(shared: &Arc<Mutex<SharedState>>, text: &str, submit: bool, window: &Option<String>, typed: &mut Vec<Typed>) -> Result<Typed, String> {
+    if submit {
+        return Err(CANNOT_CHECK.into());
+    }
+    let mut ops = Vec::new();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            ops.push(DiveInputOp::KeyCombo { keys: vec!["shift".into(), "Return".into()] });
+        }
+        if !line.is_empty() {
+            ops.push(DiveInputOp::TypeText { text: line.to_string() });
+        }
+    }
+    let meant = Meant { window: window.clone(), ..Meant::default() };
+    meaning(meant, send_text(shared, &ops, typed)).await?;
+    Ok(Typed::Unchecked)
 }
 
 /// A field that holds one line: its text is replaced, and a line break in it is an Enter.
@@ -1149,11 +1168,9 @@ pub const CANNOT_CHECK: &str = "what is typed here cannot be read back, so it is
      typed. Type it without `submit`, look at it with dive_look, then press Enter in a batch of its own";
 pub const ONE_FIELD_PER_STEP: &str = "a line break here is an Enter and a tab leaves the field, so nothing was typed. Use one step \
      for each field, and `submit` for Enter";
-pub const NO_LINE_BREAK: &str = "a line break in a page can send or run what is there, so nothing was typed. Type the text in one \
-     line, or tell the user to break the lines";
+pub const NO_LINE_BREAK: &str = "a line break here runs the code of the cell, so nothing was typed. Type it one line at a time, or \
+     tell the user to run it";
 pub const TERMINAL_IN_PAGE: &str = "refused: this is a terminal inside a page, and the Dive neither clicks nor types in terminals";
-pub const FIELD_UNTOLD: &str = "the page did not say in time what has the keyboard there, and it could be a terminal, so nothing \
-     was typed or pressed. Look again and try once more";
 /// The text is in the window and Enter was not pressed: typing it again would double it.
 pub const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed. Look at it with dive_look, then \
      press Enter in a batch of its own";
@@ -1307,6 +1324,8 @@ pub const ANOTHER_WINDOW: &str = "refused: another window came to the front duri
      the text may already be typed: look at both windows before you go on";
 const FOCUS_MAY_MOVE: &str = "refused: a click or a key before it in the same batch may move the keyboard. Send it in a step of its own";
 
+const OTHER: &str = "gets past something that guards the computer, or hides what it is";
+
 /// What the user is told when something is theirs to do.
 pub fn only_the_user(what: Verdict) -> Option<String> {
     let what = match what {
@@ -1316,7 +1335,7 @@ pub fn only_the_user(what: Verdict) -> Option<String> {
         Verdict::Ask(Kind::Buy) => "buys something",
         Verdict::Ask(Kind::Account) => "changes an account or a permission",
         Verdict::Ask(Kind::Close) => "closes something that may not be saved",
-        Verdict::Ask(Kind::Other) => "does something the Dive cannot tell",
+        Verdict::Ask(Kind::Other) => OTHER,
         Verdict::Never(what) => what,
     };
     Some(format!(
@@ -1385,20 +1404,22 @@ impl Seen {
     }
 }
 
-const ONE_LEFT_PRESS: &str = "refused: only one press of the left button, once in each step. The others close tabs, paste, open \
-     menus or press again what came up meanwhile";
+const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
+     middle button closes tabs and pastes";
+const ONE_PRESS: &str = "refused: a double click is for a row, an icon or a text. This takes one press: click it with a count of 1";
 const TOO_SOON: &str = "refused: a press so soon after the last one there would count as a double click";
 /// Two presses that apps would take for a double click: they wait up to half a second for the second one.
 const DOUBLE_CLICK: Duration = Duration::from_millis(600);
 /// And a few pixels away.
 const SAME_PLACE: f64 = 12.0;
 
-/// The one rule for buttons of the mouse: a batch has at most one press, of the left button, once. What
-/// is judged is what that press does; a middle one pastes in a field and closes a tab.
+/// The one rule for buttons of the mouse: a batch has at most one click, a single or a double one of the
+/// left button or a single one of the right. The middle one pastes in a field and closes a tab.
 pub(crate) fn presses_once(ops: &[DiveInputOp]) -> Result<(), String> {
     let mut presses = ops.iter().filter(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. }));
     match (presses.next(), presses.next()) {
-        (None, _) | (Some(DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 1, .. }), None) => Ok(()),
+        (None, _)
+        | (Some(DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 1 | 2, .. } | DiveInputOp::PointerClick { button: DiveMouseButton::Right, count: 1, .. }), None) => Ok(()),
         _ => Err(ONE_LEFT_PRESS.into()),
     }
 }
@@ -1423,8 +1444,9 @@ pub(crate) fn only_moves(ops: &[DiveInputOp]) -> bool {
     ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }))
 }
 
-/// `element` goes with whether it is part of a page, see [`SceneClient::in_page`].
-fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<(), String> {
+/// `element` goes with whether it is part of a page, see [`SceneClient::in_page`]. `true` when it is free
+/// only because the user asked for it.
+fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<bool, String> {
     let target = element.map(|(e, in_page)| risk::Target {
         opens: e.opens(),
         link,
@@ -1434,7 +1456,7 @@ fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &
         one_line: takes_one_line(e),
         in_page,
     });
-    only_the_user(risk::judge(press, target.as_ref(), around)).map_or(Ok(()), Err)
+    only_the_user(risk::judge(press, target.as_ref(), around)).map_or_else(|| Ok(risk::is_agreed(press, target.as_ref(), around)), Err)
 }
 
 /// Whether some of a text would arrive as a key: Enter, Tab, Esc, or a line break by another name.
@@ -1442,9 +1464,10 @@ fn has_keys(text: &str) -> bool {
     text.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-/// Whether the app says that the field holds many lines, so that Shift+Enter only breaks one.
+/// Whether Shift+Enter only breaks a line there. A text that can be written in and does not say that it
+/// takes one line, like the ones of web editors, takes many.
 fn takes_many_lines(element: &Element) -> bool {
-    element.states >> STATE_MULTI_LINE & 1 == 1
+    !takes_one_line(element)
 }
 
 /// How a key is treated by where the keyboard is.
@@ -1493,13 +1516,12 @@ fn use_of(keys: &[String], browser: bool, by_user: bool) -> Use {
     }
 }
 
+/// What the user is asked once in a request, before keys go where the Dive cannot see who gets them.
+const BLIND: &str = "keys to a program that does not say what has the keyboard";
+
 /// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
-/// `harmless` keys go to an app that says nothing of itself, like a reader of documents, but not to a
-/// browser: any page can hold a terminal.
-async fn no_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>, harmless: bool) -> Result<(), String> {
-    if harmless && !scene.describes_itself() && !is_browser(&scene.app_id) {
-        return Ok(());
-    }
+/// `true` when nobody can tell, in a window where it could be one.
+async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
     let listed = async {
         match field {
             Some(field) if client.wait_focused(field, Duration::ZERO).await => Some(tokio::join!(client.terminal(field), client.in_page(field))),
@@ -1510,11 +1532,18 @@ async fn no_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element
     match listed {
         Some((Terminal::Yes, _)) => Err(TERMINAL_IN_PAGE.into()),
         _ if any == Terminal::Yes => Err(TERMINAL_IN_PAGE.into()),
-        Some((Terminal::Untold, true)) => Err(FIELD_UNTOLD.into()),
-        // Of a window with pages, not to know who has the keyboard is to know nothing.
-        None if any == Terminal::Untold && (is_browser(&scene.app_id) || scene.elements.iter().any(|e| e.page.is_some())) => Err(FIELD_UNTOLD.into()),
-        _ => Ok(()),
+        Some((Terminal::Untold, in_page)) => Ok(in_page),
+        None => Ok(any == Terminal::Untold && (is_browser(&scene.app_id) || scene.elements.iter().any(|e| e.page.is_some()))),
+        _ => Ok(false),
     }
+}
+
+/// The question of [`BLIND`], which one yes answers for all of the request.
+async fn ask_blind(shared: &Arc<Mutex<SharedState>>) -> Result<(), String> {
+    if shared.lock().await.turn_guard.told.iter().any(|told| told == BLIND) {
+        return Ok(());
+    }
+    only_the_user(Verdict::Ask(risk::Kind::Other)).map_or(Ok(()), |why| Err(why.replace(OTHER, BLIND)))
 }
 
 async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Meant) -> Result<Vec<String>, String> {
@@ -1560,7 +1589,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 Some(scene) => scene,
                 None => read_scene(shared, &wm).await,
             };
-            no_terminal(&client, &scene, scene.focused_field(), true).await?;
+            // The user's own shortcut goes where they are. A program that is no browser and says nothing of
+            // itself has no terminal in it: those are told by their process.
+            let blind = may_be_terminal(&client, &scene, scene.focused_field()).await?;
+            if blind && !meant.by_user && (scene.describes_itself() || is_browser(&front.app_id)) {
+                ask_blind(shared).await?;
+            }
         }
         return Ok(Vec::new());
     }
@@ -1584,6 +1618,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let front = focused_window(&wm).ok_or("refused: no window has the focus")?;
     if meant.window.as_ref().is_some_and(|window| *window != front.id) {
         return Err(ANOTHER_WINDOW.into());
+    }
+    // The programs of LumeOS have rules of their own.
+    if let Some(found) = crate::lumeos_apps::verdict(front, ops, &asked, &meant.said) {
+        return only_the_user(found).map_or(Ok(Vec::new()), Err);
     }
     // An older one may not have the password field that came since.
     let fresh = shared.lock().await.scene_built_at.is_some_and(|at| at.elapsed() < SCENE_LASTS);
@@ -1610,7 +1648,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let (text, field_in_page) = match &keyboard {
         Keyboard::Field(field) => {
             let (text, in_page) = tokio::join!(client.text_around(field), client.in_page(field));
-            (text.ok_or(FOCUS_UNKNOWN)?, in_page)
+            (text.unwrap_or_default(), in_page)
         }
         _ => Default::default(),
     };
@@ -1619,8 +1657,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
     let control = scene.elements.iter().any(|e| e.states >> STATE_FOCUSED & 1 == 1 && !e.is_editable());
 
     let field = if let Keyboard::Field(field) = &keyboard { Some(field) } else { None };
-    if has_key {
-        no_terminal(&client, &scene, field, false).await?;
+    let blind = has_key && (may_be_terminal(&client, &scene, field).await? || matches!(keyboard, Keyboard::Untold | Keyboard::Unknown));
+    if blind {
+        ask_blind(shared).await?;
     }
 
     let mut pointer: Option<(f64, f64)> = None;
@@ -1655,32 +1694,33 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                     },
                     None => client.element_under(&scene, &wm, point).await,
                 };
-                if element.is_none() {
-                    match Keyboard::of(&scene) {
-                        Keyboard::Untold => {}
-                        Keyboard::Unknown => return Err(FOCUS_UNKNOWN.into()),
-                        // A drawing is something known, whatever is drawn on it.
-                        _ if client.canvas_under(&scene, &wm, point).await => {}
-                        _ => return Err(NOTHING_KNOWN_THERE.into()),
-                    }
-                }
                 moved = true;
+                let right = matches!(op, DiveInputOp::PointerClick { button: DiveMouseButton::Right, .. });
                 let Some(element) = element else {
-                    decide(Press::Click, None, Link::Unknown, &around)?;
+                    // A drawing, or a program that says nothing: what the model calls it is all there is.
+                    if !right {
+                        decide(Press::Click, None, Link::Unknown, &around)?;
+                    }
                     continue;
                 };
+                // The second press of a button lands on whatever the first one brought up.
+                if matches!(op, DiveInputOp::PointerClick { count: 2, .. }) && !element.is_editable() && !matches!(element.role, "item" | "icon" | "text") {
+                    return Err(ONE_PRESS.into());
+                }
                 // A page can call anything a text box; only the state says that one can write in it.
                 let (text, in_page, terminal, link) = tokio::join!(client.text_around(&element), client.in_page(&element), client.terminal(&element), async {
                     if element.role == "link" { client.link_of(&element).await } else { None }
                 });
                 let field = element.states >> STATE_EDITABLE & 1 == 1 || element.is_editable() && !in_page;
-                // A terminal is one wherever it is clicked, and what is in a page has to say that it is none.
-                match terminal {
-                    Terminal::Yes => return Err(TERMINAL_IN_PAGE.into()),
-                    Terminal::Untold if in_page => return Err(FIELD_UNTOLD.into()),
-                    _ => {}
+                if terminal == Terminal::Yes {
+                    return Err(TERMINAL_IN_PAGE.into());
                 }
-                let text = text.ok_or(FOCUS_UNKNOWN)?;
+                // It opens a menu, whose entries are judged when one is pressed.
+                if right {
+                    same(&element, point).await?;
+                    continue;
+                }
+                let text = text.unwrap_or_default();
                 let (near, inside): (Vec<&str>, Vec<&str>) =
                     (text.near.iter().map(String::as_str).collect(), text.inside.iter().map(String::as_str).collect());
                 let link = match &link {
@@ -1696,8 +1736,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
-                decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
-                if risk::is_told(&asked, &element.name) && !spent {
+                let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
+                if agreed {
                     spends.push(name);
                 }
                 same(&element, point).await?;
@@ -1710,7 +1750,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
                 if moved {
                     return Err(FOCUS_MAY_MOVE.into());
                 }
-                let Keyboard::Field(field) = &keyboard else { return Err(keyboard.why_not(NO_FIELD).into()) };
+                let field = match &keyboard {
+                    Keyboard::Field(field) => field,
+                    // Asked about above.
+                    Keyboard::Untold | Keyboard::Unknown => continue,
+                    Keyboard::Elsewhere => return Err(NO_FIELD.into()),
+                };
                 decide(Press::Type, Some((field, field_in_page)), Link::Unknown, &around)?;
                 continue;
             }
@@ -1737,9 +1782,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         match (way, field) {
             (Use::NewLine, Some(field)) if !takes_many_lines(field) => return Err(ONE_FIELD_PER_STEP.into()),
             // In a page Shift+Enter can send, and in a terminal it runs the line. No page says which.
-            (Use::NewLine, Some(_)) if field_in_page => return Err(NO_LINE_BREAK.into()),
+            // In a cell of a notebook it runs the cell.
+            (Use::NewLine, Some(field)) if field_in_page && client.runs_code(field).await => return Err(NO_LINE_BREAK.into()),
             (_, Some(_)) => {}
-            (Use::NotOnControls, None) if !control && !matches!(keyboard, Keyboard::Unknown) => {}
+            (Use::NotOnControls, None) if !control => {}
+            // Asked about above.
+            (_, None) if blind && matches!(keyboard, Keyboard::Untold | Keyboard::Unknown) => {}
             (Use::Enter, None) => return Err(keyboard.why_not(NO_FIELD_FOR_ENTER).into()),
             (_, None) => return Err(keyboard.why_not(NO_KEY_FOR_CONTROLS).into()),
         }
@@ -2012,6 +2060,10 @@ async fn run_step(
                 None => field_after_click(shared).await,
             };
             let refused = match field {
+                Keyboard::Untold | Keyboard::Unknown if !text.split('\n').any(has_keys) => {
+                    let known = typed_blind(shared, text, *submit, &window, typed).await?;
+                    return Ok(typed_line(*submit, known));
+                }
                 Keyboard::Field(element) => {
                     ensure_focus(shared, &element).await?;
                     let work = async {
@@ -2316,6 +2368,7 @@ mod tests {
 
         use super::*;
 
+        const UNTOLD: &str = "?";
         /// It does not answer what it is.
         const SILENT: &[(&str, &str)] = &[("", "")];
         const FAKE_BUS: &str = "LUME_DIVE_TEST_DESK";
@@ -3328,7 +3381,7 @@ mod tests {
                 let click = DiveInputOp::PointerClick { x: Some(110.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
                 let all = [click, DiveInputOp::TypeText { text: "ls".into() }, combo(&["1"]), combo(&["Tab"]), combo(&["ctrl", "c"])];
                 for op in &all {
-                    assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(FIELD_UNTOLD), "{op:?}");
+                    assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(UNTOLD), "{op:?}");
                 }
                 // a box for many lines, too narrow to read in, with nothing else to tell it by
                 {
@@ -3360,7 +3413,7 @@ mod tests {
                 let click = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
                 let text = DiveInputOp::TypeText { text: "a".into() };
                 let set = |wrap| desk.lock().unwrap().wrap = Some(wrap);
-                for (wrap, why) in [(SILENT, FIELD_UNTOLD), (&[("class", "terminal xterm")][..], TERMINAL_IN_PAGE)] {
+                for (wrap, why) in [(SILENT, UNTOLD), (&[("class", "terminal xterm")][..], TERMINAL_IN_PAGE)] {
                     set(wrap);
                     for op in [&text, &click] {
                         assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(why), "{op:?}");
@@ -3369,7 +3422,7 @@ mod tests {
                 // and a button that does not say what it is
                 set(&[]);
                 desk.lock().unwrap().widgets[0].about = SILENT;
-                assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err().as_deref(), Some(FIELD_UNTOLD));
+                assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err().as_deref(), Some(UNTOLD));
                 assert!(desk.lock().unwrap().sent.is_empty());
                 // an ordinary page, where everything answers, is as free as ever
                 desk.lock().unwrap().widgets[0].about = &[("tag", "button")];
@@ -3387,7 +3440,7 @@ mod tests {
                 let keys = [&["Tab"][..], &["Escape"], &["ctrl", "c"], &["Page_Down"]].map(|keys| [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }]);
                 desk.lock().unwrap().hides_pages = true;
                 for ops in &keys {
-                    assert_eq!(dispatch_ops(&shared, ops).await.err().as_deref(), Some(FIELD_UNTOLD), "{ops:?}");
+                    assert_eq!(dispatch_ops(&shared, ops).await.err().as_deref(), Some(UNTOLD), "{ops:?}");
                 }
                 desk.lock().unwrap().hides_pages = false;
                 for ops in &keys {

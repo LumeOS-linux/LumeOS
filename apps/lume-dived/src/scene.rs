@@ -59,7 +59,6 @@ const STATE_VISIBLE: u32 = 30;
 const STATE_HAS_POPUP: u32 = 42;
 
 const ROLE_PASSWORD: u32 = 40;
-const ROLE_CANVAS: u32 = 6;
 const ROLE_TERMINAL: u32 = 60;
 /// What can take the keys of a terminal: a terminal, a text, an entry.
 const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
@@ -944,21 +943,6 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
-    /// Whether a drawing is at a global point. What is drawn on it is not described by anyone.
-    pub async fn canvas_under(&self, scene: &Scene, wm: &WmState, (x, y): (f64, f64)) -> bool {
-        let look = async {
-            let conn = self.connection().await.ok()?;
-            let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
-            let frame = scene.frame.as_ref()?;
-            let mapping = WindowMapping::derive(win, extents(&conn, frame).await?)?;
-            let hit_scale = self.hit_scale(&conn, scene, output_scale(wm, win)).await;
-            let (sx, sy) = mapping.to_surface((x, y), hit_scale);
-            let found = object_at(&conn, frame, sx, sy).await?;
-            read_role(&conn, &found).await
-        };
-        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten() == Some(ROLE_CANVAS)
-    }
-
     /// An element as it is right now: its name, role and state may have changed since it was listed.
     /// `None` when it is gone or does not answer.
     pub async fn read_again(&self, scene: &Scene, element: &Element) -> Option<Element> {
@@ -1037,6 +1021,26 @@ impl SceneClient {
     pub async fn terminal(&self, element: &Element) -> Terminal {
         let Ok(conn) = self.connection().await else { return Terminal::Untold };
         tokio::time::timeout(AROUND_TIMEOUT, terminal_at(&conn, &element.obj)).await.unwrap_or(Terminal::Untold)
+    }
+
+    /// Whether this is a cell of a notebook, where Shift+Enter runs the code. Editors that are no notebook
+    /// count too: nobody can tell from the outside.
+    pub async fn runs_code(&self, element: &Element) -> bool {
+        const EDITORS: &[&str] = &["jp-", "codemirror", "cm-content", "cm-editor", "monaco", "ace_", "notebook"];
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let mut at = element.obj.clone();
+            for _ in 0..6 {
+                let marks = attributes(&conn, &at).await.unwrap_or_default();
+                let class = marks.get("class").map(|class| class.to_lowercase()).unwrap_or_default();
+                if class.split_whitespace().any(|c| EDITORS.iter().any(|editor| c.starts_with(editor))) {
+                    return Some(true);
+                }
+                at = parent(&conn, &at).await?;
+            }
+            Some(false)
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten().unwrap_or(false)
     }
 
     /// Whether a field with this state is a terminal, in the window of `scene` or in one of its pages.

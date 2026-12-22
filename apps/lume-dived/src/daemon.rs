@@ -4704,25 +4704,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_browser_that_says_nothing_of_itself_gets_no_key() {
+    async fn keys_of_the_model_ask_where_nobody_sees_who_gets_them() {
         // It could be a terminal in a page, where Ctrl+C stops what runs and Tab completes a command.
         let keys = [&["Tab"][..], &["shift", "Tab"], &["Escape"], &["ctrl", "c"], &["ctrl", "f"], &["Page_Up"], &["Page_Down"], &["ctrl", "r"], &["ctrl", "Tab"]];
+        let combo = |keys: &[&str]| [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
         let (sock, seen) = fake_comp("silent-browser", "ok");
         let shared = acting(&sock);
         for keys in keys {
-            let ops = [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
-            assert_eq!(dispatch_ops(&shared, &ops).await, Err(crate::actions::FIELD_UNTOLD.into()), "{keys:?}");
+            let why = dispatch_ops(&shared, &combo(keys)).await.unwrap_err();
+            assert!(why.contains("does not say what has the keyboard"), "{keys:?}: {why}");
         }
         assert_eq!(inputs(&seen), 0);
-        // nor when the user asks for it by name
-        for said in KEY_SHORTCUTS {
-            assert!(asks("silent-shortcut", said, vec![Some(focused_on("firefox"))]).await.0.is_empty(), "{said}");
+        // what the user says by name goes out: they see where they are
+        for (at, said) in ["copia", "fecha a aba", "recarrega", "nova aba"].into_iter().enumerate() {
+            let (acts, end, _) = asks(&format!("silent-shortcut-{at}"), said, vec![Some(focused_on("firefox"))]).await;
+            assert_eq!(acts.len(), 1, "{said}: {end:?}");
         }
         // a program that is no browser may say nothing: a terminal is told by its process there
         let shared = acting_on_a_reader(&sock);
         for keys in keys.iter().take(7) {
-            let ops = [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }];
-            assert_eq!(dispatch_ops(&shared, &ops).await, Ok("lume-comp"), "{keys:?}");
+            assert_eq!(dispatch_ops(&shared, &combo(keys)).await, Ok("lume-comp"), "{keys:?}");
         }
     }
 

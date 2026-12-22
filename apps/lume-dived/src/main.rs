@@ -12,6 +12,7 @@ mod eleven_realtime;
 mod engine;
 mod glide;
 mod look;
+mod lumeos_apps;
 mod mcp_server;
 mod model_cli;
 mod open;
