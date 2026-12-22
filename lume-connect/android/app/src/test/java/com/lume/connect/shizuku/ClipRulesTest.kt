@@ -101,4 +101,35 @@ class ClipRulesTest {
         assertNull(ClipLimits.readCapped(bytes.inputStream(), 199_999))
         assertArrayEquals(ByteArray(0), ClipLimits.readCapped(ByteArray(0).inputStream(), 10))
     }
+
+    /** From the clipboard of the device to what would go out: a marked clip has no message. */
+    @Test
+    fun aSecretClipHasNoWayOut() {
+        val f = ClipFilter()
+        val t = f.decide(text("MARK-hunter2-f92", secret = true), 0) as ClipFilter.Out.Text
+        assertNull(LocalClip.text(t.text, t.hash, t.secret))
+        assertNull(LocalClip.image("image/png", "iVBO", "h", secret = true))
+        // A QR code marked by its app keeps the mark, and its image is not even read.
+        val qr = ClipHelperMain.describeParts("", null, "content://x/qr", "image/png", true)!!
+        assertEquals(ClipFilter.Out.Image("content://x/qr", "image/png", secret = true), f.decide(qr, 0))
+        // What is no secret goes as before.
+        val plain = LocalClip.text("olá", "h", secret = false)!!
+        assertEquals("""{"hash":"h","kind":"text","secret":false,"t":"clip","text":"olá"}""", sorted(plain))
+        val image = LocalClip.image("image/png", "iVBO", "h", secret = false)!!
+        assertEquals("""{"data_b64":"iVBO","hash":"h","kind":"image","mime":"image/png","secret":false,"t":"clip"}""", sorted(image))
+    }
+
+    private fun sorted(o: JSONObject): String =
+        o.keys().asSequence().sorted().joinToString(",", "{", "}") { "\"$it\":" + JSONObject.valueToString(o.get(it)) }
+
+    @Test
+    fun anImageIsMeasuredBeforeItIsDecoded() {
+        assertTrue(RemoteClip.fits(8160, 6120))
+        assertFalse(RemoteClip.fits(60_000, 60_000))
+        assertFalse(RemoteClip.fits(Int.MAX_VALUE, Int.MAX_VALUE))
+        // What BitmapFactory says of something that is no image.
+        assertFalse(RemoteClip.fits(-1, -1))
+        // A secret image would stay as a file of the app's.
+        assertNull(RemoteClip.parse(JSONObject("""{"kind":"image","mime":"image/png","data_b64":"iVBO","secret":true}""")))
+    }
 }

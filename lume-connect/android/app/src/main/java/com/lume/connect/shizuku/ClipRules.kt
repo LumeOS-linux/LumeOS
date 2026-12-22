@@ -16,6 +16,8 @@ internal object ClipLimits {
     /** 100 000 UTF-16 chars: about 200 KB in a parcel. */
     const val MAX_TEXT_CHARS = 100_000
     const val MAX_IMAGE_BYTES = 10 * 1024 * 1024
+    /** The most pixels an image from the computer may claim: a 50 MP photo fits. */
+    const val MAX_IMAGE_PIXELS = 64L * 1024 * 1024
     /** Base64 of [MAX_IMAGE_BYTES], with room for padding and line breaks. */
     const val MAX_IMAGE_B64 = (MAX_IMAGE_BYTES + 2) / 3 * 4 + 1024
 
@@ -52,7 +54,7 @@ internal object ClipLimits {
 internal class ClipFilter(private val repeatMs: Long = 3_000) {
     sealed class Out {
         data class Text(val text: String, val hash: String, val secret: Boolean) : Out()
-        data class Image(val uri: String, val mime: String) : Out()
+        data class Image(val uri: String, val mime: String, val secret: Boolean = false) : Out()
         data class Skip(val why: String) : Out()
     }
 
@@ -73,7 +75,7 @@ internal class ClipFilter(private val repeatMs: Long = 3_000) {
             if (key == lastImage && nowMs - lastImageAt < repeatMs) return Out.Skip("repeat")
             lastImage = key
             lastImageAt = nowMs
-            return Out.Image(uri, mime)
+            return Out.Image(uri, mime, msg.optBoolean("secret"))
         }
         if (!msg.has("text")) return Out.Skip("no text")
         val text = msg.optString("text", "")
@@ -84,6 +86,23 @@ internal class ClipFilter(private val repeatMs: Long = 3_000) {
         lastTextHash = hash
         return Out.Text(text, hash, msg.optBoolean("secret"))
     }
+}
+
+/**
+ * A clip of this device as it goes out. There is no way to make one without saying whether its
+ * app marked it as secret, and a secret one is `null`: it goes nowhere. Neither link proves who
+ * is at the other end: the relay reads what it carries, and a direct one only shows the token,
+ * which the relay has too.
+ */
+internal object LocalClip {
+    fun text(text: String, hash: String, secret: Boolean): JSONObject? =
+        if (secret) null else base("text", hash).put("text", text)
+
+    fun image(mime: String, b64: String, hash: String, secret: Boolean): JSONObject? =
+        if (secret) null else base("image", hash).put("mime", mime).put("data_b64", b64)
+
+    private fun base(kind: String, hash: String) =
+        JSONObject().put("t", "clip").put("kind", kind).put("hash", hash).put("secret", false)
 }
 
 /** A clip from the computer, checked before anything is decoded or written. */
@@ -101,7 +120,8 @@ internal sealed class RemoteClip {
             "image" -> {
                 val b64 = m.optString("data_b64", "")
                 val mime = m.optString("mime", "image/png")
-                if (b64.isEmpty() || b64.length > ClipLimits.MAX_IMAGE_B64 || mime !in IMAGE_MIMES) null
+                // An image is given to other apps as a file of ours: a secret one is not kept.
+                if (b64.isEmpty() || b64.length > ClipLimits.MAX_IMAGE_B64 || mime !in IMAGE_MIMES || m.optBoolean("secret")) null
                 else Image(mime, b64)
             }
             else -> null
@@ -110,6 +130,10 @@ internal sealed class RemoteClip {
         /** Decoded bytes within [ClipLimits.MAX_IMAGE_BYTES], or `null`. */
         fun decoded(bytes: ByteArray?): ByteArray? =
             bytes?.takeIf { it.isNotEmpty() && it.size <= ClipLimits.MAX_IMAGE_BYTES }
+
+        /** Whether an image that says it is [width] x [height] may be handed to a decoder. */
+        fun fits(width: Int, height: Int): Boolean =
+            width > 0 && height > 0 && width.toLong() * height <= ClipLimits.MAX_IMAGE_PIXELS
 
         /**
          * Text through Shizuku first (its monitor knows the clip is ours); without it the app
