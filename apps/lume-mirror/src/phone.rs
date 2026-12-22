@@ -296,7 +296,11 @@ const ANSWERS: Duration = Duration::from_secs(5);
 /// What adb printed. One that hangs is given up after `patience`. The serial is
 /// on no command line, where every program could read it.
 pub fn adb(serial: Option<&str>, args: &[&str], patience: Duration) -> Result<String, Trouble> {
-    let mut command = Command::new("adb");
+    told("adb", serial, args, patience)
+}
+
+fn told(program: &str, serial: Option<&str>, args: &[&str], patience: Duration) -> Result<String, Trouble> {
+    let mut command = Command::new(program);
     command.args(args).envs(serial.map(|serial| ("ANDROID_SERIAL", serial)));
     let out = output(&mut command, patience).map_err(|e| Trouble::Failed(format!("adb: {e}")))?;
     if out.status.success() {
@@ -599,6 +603,20 @@ mod tests {
         for there in ["/system/bin/sh: app_process: not found", "sha256sum: no such file", "adb: error: cannot bind listener"] {
             assert!(!is_gone(there), "{there}");
         }
+    }
+
+    #[test]
+    fn the_serial_goes_by_the_environment_and_on_no_command_line() {
+        // In adb's place, one that says what it was given, and fails if asked to.
+        let adb = |serial, script: &str| told("sh", serial, &["-c", script], Duration::from_secs(20));
+        let given = "echo \"[$ANDROID_SERIAL]\"; tr '\\0' ' ' </proc/$$/cmdline";
+        let said = adb(Some("R5CT10ABCDE"), given).unwrap();
+        let (serial, line) = said.split_once('\n').unwrap();
+        assert_eq!(serial, "[R5CT10ABCDE]");
+        assert!(line.starts_with("sh -c ") && !line.contains("R5CT10ABCDE") && !line.contains(" -s "), "{line}");
+        // Nor in what is read in the log.
+        let failed = adb(Some("R5CT10ABCDE"), "echo \"no way to $ANDROID_SERIAL\" >&2; exit 1");
+        assert_eq!(failed, Err(Trouble::Failed("no way to the phone".into())));
     }
 
     #[test]
