@@ -2367,6 +2367,13 @@ async fn run_claude_skydive_loop(
         }
 
         let mutated_ui = plan.acts();
+        // "Pronto, enviei!" with no action at all: only what the daemon saw is told as done.
+        if !mutated_ui && !acted && plan.guide.is_empty() && plan.say.as_deref().is_some_and(crate::proof::claims) {
+            worker_pool.remember("your last reply asked for NO action, so nothing was done".into()).await;
+            overall_ok = false;
+            final_say = crate::proof::NOTHING_DONE.into();
+            break;
+        }
         let outcome = if mutated_ui { carry_out(&shared, &plan, &scene, &prompt, acted).await } else { Ok(()) };
         // After a stop it is told that they were cut short, and the worker may be of another turn already.
         if mutated_ui && still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -4927,6 +4934,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_claim_without_an_action_is_not_shown() {
+        for (i, mode) in [None, Some(DiveMode::Guide)].into_iter().enumerate() {
+            for (j, plan) in [json!({ "say": CLAIM }).to_string(), CLAIM.to_string()].iter().enumerate() {
+                let turn = told(&format!("claim{i}{j}"), plan, mode, |_| ()).await;
+                assert_eq!((turn.ok, turn.summary.as_str(), turn.inputs), (false, crate::proof::NOTHING_DONE, 0));
+                assert!(turn.spoken.is_empty() && !format!("{:?}", turn.shown).contains("enviei"));
+            }
+        }
+        let quoted = json!({ "say": "Está escrito \"Enviei o relatório\"." }).to_string();
+        assert!(told("quoted", &quoted, None, |_| ()).await.ok);
+    }
+
+    #[tokio::test]
     async fn an_answer_stands_in_guide_and_goes_out_at_once() {
         for (name, mode) in [("guide", Some(DiveMode::Guide)), ("act", None)] {
             let plan = json!({ "say": "São 10 horas.", "guide": [mark()] }).to_string();
@@ -5042,7 +5062,7 @@ mod tests {
         }
 
         // all the looks were used, and the stop comes with the last of them
-        let more = json!({ "say": CLAIM, "continue_loop": true }).to_string();
+        let more = json!({ "say": "Olhando.", "continue_loop": true }).to_string();
         for (i, (stop, words)) in STOPS.into_iter().enumerate() {
             let (sock, _) = fake_comp(&format!("last{i}"), "ok");
             let shared = acting(&sock);
@@ -5141,14 +5161,15 @@ mod tests {
         let secret = json!({ "open": { "url": "https://ana:senha123@interno.local/a?token=abc" } });
         type Prepare = fn(&mut SharedState);
         // the plan, the state, the mode, a stop while it answers, and what the next question begins with
-        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 10] = [
+        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 11] = [
             ("refused", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), terminal, None, None, Some("did NOT run. Why: o Dive não abre nem usa terminais")),
             ("address", plan(secret), nothing, None, None, Some("did NOT run. Why: o Dive só abre endereços comuns")),
             ("whole", plan(json!({ "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] })), nothing, None, None, Some("did NOT run. Why: o Dive não usa atalhos")),
             ("done", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }] })), nothing, None, None, Some(RAN)),
             ("partly", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), nothing, None, None, Some("only the first actions")),
             ("looks", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, Some(DiveMode::Guide), None, Some("did NOT run. Why: the Dive only looks")),
-            ("answer", plan(json!({})), nothing, None, None, None),
+            ("answer", json!({ "say": "São 10 horas." }).to_string(), nothing, None, None, None),
+            ("claim", plan(json!({})), nothing, None, None, Some("NO action")),
             // nothing of these stays in any conversation
             ("broken", plan(json!({ "actions": [{ "type": "click" }] })), nothing, None, None, None),
             ("halted", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, None, Some(|st| st.halt_motion()), None),
