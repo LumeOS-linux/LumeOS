@@ -31,7 +31,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
+use crate::scene::{Element, Rect, Scene, SceneClient, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -1037,6 +1037,17 @@ async fn last_scene(shared: &Arc<Mutex<SharedState>>) -> Option<Arc<Scene>> {
     }
     let client = { shared.lock().await.scene_client.clone() };
     client.latest().await
+}
+
+/// [`SceneClient::shows_menu`], for `brake.rs`. It ends soon: a click waits for it.
+pub(crate) async fn lists_a_menu(client: &SceneClient, win: &WmWindow, wm: &WmState) -> Option<bool> {
+    #[cfg(test)]
+    tests::MENUS_ASKED.with(|asked| asked.set(asked.get() + 1));
+    #[cfg(test)]
+    if let Some(screen) = tests::seen() {
+        return Some(screen.menu_open() && screen.window_id == win.id);
+    }
+    tokio::time::timeout(Duration::from_millis(300), client.shows_menu(win, wm)).await.ok().flatten()
 }
 
 /// A point of a picture with a menu in it is on the window underneath once the menu is gone.
@@ -2502,6 +2513,8 @@ pub(crate) mod tests {
         static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
         /// What happens while the next one is read.
         pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// How often an app was asked for its menus by [`lists_a_menu`].
+        pub(crate) static MENUS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The elements that the app was asked to show.
         pub(crate) static TOUCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }

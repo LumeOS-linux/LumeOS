@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
-use lume_wm::{DiveInputOp, WmAction};
+use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
+use crate::actions::{MENU_OPEN, lists_a_menu};
 use crate::daemon::{
     Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
@@ -33,6 +34,19 @@ use crate::trace;
 
 /// How long `lume-comp` has to say which windows there are. Without an answer nothing goes out.
 const WINDOWS_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether a window whose menu has the keyboard, and whose app lists no menu, gets a click, a key or a text
+/// (`false`: it does, and the trace says that a menu had the keyboard). Off until the menus are measured, and only if a
+/// wrong click goes unnoticed without it: in Qt the list of suggestions under a field has the keyboard too, and the Dive
+/// would stop in the middle of a text. Off, the app is not asked for its menus either, for that takes up to 300 ms at
+/// each click, key or text. No setting and no request turns it on.
+pub(crate) const POPUP_RULE: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    /// What the trace was told of the menus: whether one has the keyboard, and what went to its window.
+    pub(crate) static MENUS_TOLD: std::cell::RefCell<Vec<(Option<bool>, Option<&'static str>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -130,6 +144,8 @@ impl Brake {
                 continue;
             }
             let windows = now.windows.len();
+            // `null`: this lume-comp does not tell.
+            let menu = now.popup_window.as_ref().map(Option::is_some);
             update_wm_state(&mut st, now);
             // Whether the user went to another window is known a moment later, and then this may go on or it is over.
             if may_go(&st, epoch).is_ok() && st.doubts_the_front().is_some() {
@@ -141,14 +157,31 @@ impl Brake {
             let (took, misses) = (asked.elapsed(), st.misses);
             // The programs that would get a click or a key, `None` when nothing goes out anyway.
             let programs = may_go(&st, epoch).ok().and_then(|()| window_of(&st, action).ok()).map(|(_, programs)| programs);
+            let under = programs.as_ref().and_then(|_| under_a_popup(&st, action));
+            let into = under.and_then(|_| kind_of(action));
+            let popup = under.filter(|_| st.popup_rule).map(|w| (w.clone(), st.wm_state.clone(), st.scene_client.clone()));
             let decided = match &programs {
-                Some(programs) if !programs.is_empty() => None,
+                Some(programs) if !programs.is_empty() || popup.is_some() => None,
                 _ => Some(brake.decide(&mut st, action, &[])),
             };
             drop(st);
-            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows }));
+            trace::emit("windows.read", json!({ "us": took.as_micros() as u64, "windows": windows, "popup": menu, "into_popup": into }));
+            #[cfg(test)]
+            MENUS_TOLD.with_borrow_mut(|all| all.push((menu, into)));
             if let Some(decided) = decided {
                 return decided;
+            }
+            if let Some((window, wm, client)) = popup {
+                // Asked with the state free, as the files of the programs are.
+                let lists = tokio::select! {
+                    biased;
+                    () = brake.pulled() => return Err(STOPPED.into()),
+                    lists = lists_a_menu(&client, &window, &wm) => lists,
+                };
+                if lists != Some(true) {
+                    trace::emit("popup.refused", json!({ "told": lists.is_some(), "into_popup": into }));
+                    return Err(MENU_OPEN.into());
+                }
             }
             // Their open files are read with the state free, and 3 refuses any other program. What is heard
             // meanwhile is newer than what was read.
@@ -229,6 +262,34 @@ fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
 
 /// The input of `action`, with its points where its window is now, and the programs that would get a click, a key
 /// or the keyboard of it; or why the Dive leaves that window alone.
+/// The window of `action` when a menu of it has the keyboard, for what the menu would take: a click, a key or a text.
+/// Escape alone only closes it.
+fn under_a_popup<'a>(st: &'a SharedState, action: &Action<'_>) -> Option<&'a WmWindow> {
+    let Action::Input { ops, only } = action else { return None };
+    // As in the snapshot that was asked for right before. A lume-comp that does not tell leaves it to the list of the app.
+    if st.wm_state.popup_window.as_ref().and_then(Option::as_ref) != Some(&only.id) || kind_of(action).is_none() {
+        return None;
+    }
+    if let [DiveInputOp::KeyCombo { keys }] = ops
+        && let [key] = &keys[..]
+        && ["esc", "escape"].contains(&key.trim().to_lowercase().as_str())
+    {
+        return None;
+    }
+    st.wm_state.windows.iter().find(|w| w.id == only.id)
+}
+
+/// The first thing in `action` that a menu would take.
+fn kind_of(action: &Action<'_>) -> Option<&'static str> {
+    let Action::Input { ops, .. } = action else { return None };
+    ops.iter().find_map(|op| match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Some("click"),
+        DiveInputOp::KeySym { .. } | DiveInputOp::KeyCombo { .. } => Some("key"),
+        DiveInputOp::TypeText { .. } => Some("text"),
+        DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => None,
+    })
+}
+
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>, BTreeSet<u32>), String> {
     let nothing = Ok((Vec::new(), BTreeSet::new()));
     match action {

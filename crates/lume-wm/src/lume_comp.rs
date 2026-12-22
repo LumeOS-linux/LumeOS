@@ -1260,6 +1260,7 @@ mod tests {
             }],
             focused_output: "eDP-1".into(),
             focused_window: focused_win.map(str::to_string),
+            popup_window: None,
         }
     }
 
