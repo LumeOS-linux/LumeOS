@@ -597,6 +597,7 @@ mod tests {
             logical_height: 1,
             target: String::new(),
             sight: None,
+            moved: crate::capture::Moved::Unknown,
         };
         let mut spent = Spent::default();
         let step = pool
