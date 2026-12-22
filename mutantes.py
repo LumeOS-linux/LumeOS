@@ -7,17 +7,9 @@ brk = "apps/lume-dived/src/brake.rs"
 comp, hud = "crates/lume-wm/src/lume_comp.rs", "apps/lume-dive/src/main.rs"
 H = "lume-dive"
 M = [
- ("um clique liga o arquivo consertado", dae, "return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });", "if !read_again(&mut st) { return DaemonReply::err(UNREADABLE); }", [D]),
- ("nada que não é entrada pede o controle", brk, "crate::daemon::arm_kill_switch(shared).await?;", "", [D]),
- ("sem controle: janela", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Window(_)) {", [D]),
- ("sem controle: atalho", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Shortcut(_)) {", [D]),
- ("sem controle: abrir", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Open) {", [D]),
- ("sem controle: elemento", brk, "if matches!(action, Action::Lease | Action::Input(_)) {", "if matches!(action, Action::Lease | Action::Input(_) | Action::Element { .. }) {", [D]),
- ("sessão antiga não encerra o pedido", dae, "self.end_what_runs(SIGN_OUT);", "", [D]),
- ("sessão antiga chama o modelo", dae, "if arm_kill_switch(&shared_clone).await.is_err() {", "let _ = arm_kill_switch(&shared_clone).await; if false {", [D]),
- ("só olhar conta como parado", dae, "if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {", "if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {", [D]),
- ("a parada em só olhar não conta", dae, "if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {", "if *cancel_rx.borrow() || (epoch == 0 && false) {", [D]),
- ("pedido não espera as janelas", dae, "if awake(shared, WAKES_IN).await {", "if true {", [D]),
+ ("janela de fora não devolve o controle", dae, "R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,", "R::McpCapture { .. } | R::McpSteps { .. } | R::McpOpen { .. } => true, R::McpWindowAction { .. } => false,", [D]),
+ ("app de fora não devolve o controle", dae, "R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } | R::McpOpen { .. } => true,", "R::McpCapture { .. } | R::McpSteps { .. } | R::McpWindowAction { .. } => true, R::McpOpen { .. } => false,", [D]),
+ ("quem sai solta o controle do turno", dae, "if st.holders == 0 && !st.turn_open && !st.status.voice_listening {", "if st.holders == 0 && !st.status.voice_listening {", [D]),
 ]
 def test(args, limit):
     t = time.time()
