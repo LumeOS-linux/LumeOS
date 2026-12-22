@@ -155,12 +155,19 @@ impl Proof {
         self.sent_before = sent;
     }
 
-    /// After the user went to another window: what went out before that, a text above all, and how to go on. `sent` is
-    /// how much went out so far. It says nothing of what nobody knows.
+    /// After the request broke off for another window: what went out before that, a text above all, and how to go
+    /// on. `sent` is how much went out so far. It says nothing of what nobody knows.
     pub fn how_to_go_on(&self, sent: u64) -> String {
-        const REST: &str = "Para continuar, peça só o que falta, na janela certa.";
+        match self.what_went(sent) {
+            None => "Para continuar, peça de novo na janela certa.".into(),
+            Some((what, true)) => format!("{what} Para continuar, peça só o que falta, na janela certa."),
+            Some((what, false)) => format!("{what} Para continuar, confira na tela e peça só o que falta, na janela certa."),
+        }
+    }
+
+    /// The same without how to go on, and whether it is certain. `None` when nothing went out.
+    pub fn what_went(&self, sent: u64) -> Option<(String, bool)> {
         const SOME: &str = "Talvez parte do pedido já tenha sido feita.";
-        const LOOK: &str = "Para continuar, confira na tela e peça só o que falta, na janela certa.";
         let out = |act: &&Act| match act.fate {
             Some(Fate::Nothing | Fate::Refused) => false,
             // Still on its way, or it never left.
@@ -170,19 +177,19 @@ impl Proof {
         let last = |wanted: fn(Kind) -> bool| self.acts.iter().rfind(|act| wanted(act.kind) && out(act));
         let Some(act) = last(|kind| matches!(kind, Kind::Type | Kind::TypeAndEnter)).or_else(|| last(Kind::presses)) else {
             let looks_only = self.acts.iter().any(|act| out(&act)) && self.acts.iter().filter(out).all(|act| matches!(act.kind, Kind::Hover | Kind::Scroll));
-            return if sent == self.sent_at_first || looks_only { "Para continuar, peça de novo na janela certa.".into() } else { format!("{SOME} {LOOK}") };
+            return if sent == self.sent_at_first || looks_only { None } else { Some((SOME.into(), false)) };
         };
         let known = !matches!(act.fate, None | Some(Fate::Unknown));
-        match (act.kind, act.fate) {
-            (Kind::TypeAndEnter, _) if known => format!("Antes disso, digitei o texto e apertei Enter. {REST}"),
-            (Kind::TypeAndEnter, _) => format!("Talvez o texto já tenha ido. {LOOK}"),
-            (Kind::Type, _) if known => format!("Antes disso, escrevi o texto. {REST}"),
-            (Kind::Type, _) => format!("Antes disso, escrevi o texto, ou só parte dele. {LOOK}"),
-            (Kind::Steps, _) if !known => format!("{SOME} {LOOK}"),
-            (_, Some(Fate::Seen)) => format!("A última coisa que fiz foi {}. {REST}", act.what),
-            (_, Some(Fate::Ran)) => format!("A última coisa que fiz foi {}, mas não vi o efeito. {LOOK}", act.what),
-            _ => format!("{} {LOOK}", perhaps(&act.what)),
-        }
+        Some(match (act.kind, act.fate) {
+            (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
+            (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
+            (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
+            (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
+            (Kind::Steps, _) if !known => (SOME.into(), false),
+            (_, Some(Fate::Seen)) => (format!("A última coisa que fiz foi {}.", act.what), true),
+            (_, Some(Fate::Ran)) => (format!("A última coisa que fiz foi {}, mas não vi o efeito.", act.what), false),
+            _ => (perhaps(&act.what), false),
+        })
     }
 
     /// The result of the action reached whoever asked for it.

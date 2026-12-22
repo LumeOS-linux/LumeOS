@@ -512,7 +512,8 @@ impl SharedState {
         let Some(front) = in_front(&self.wm_state).map(|w| w.id.clone()) else { return false };
         let off = self.turn_open && self.front.uncovered.as_ref() == Some(&front) && !self.front.ours.contains(&front);
         if off {
-            self.leave(Left::Moved);
+            let there = self.front.away.as_ref().is_some_and(|away| self.wm_state.windows.iter().any(|w| w.id == *away));
+            self.leave(if there { Left::PutAway } else { Left::Closed });
         }
         off
     }
@@ -1027,6 +1028,8 @@ struct Front {
     doubt: Option<Doubt>,
     /// The one that came to the front because the Dive closed, or put away, the one over it.
     uncovered: Option<String>,
+    /// That one.
+    away: Option<String>,
     /// The request began, with the windows of `began`, also when none of them was in front.
     known: bool,
     /// The windows of the request: the one it began on, those the Dive opened or was told to go to, and those the
@@ -1104,6 +1107,9 @@ enum Left {
     NewWindow,
     /// The same, and it is of a browser, right after a click or an Enter in another program: it may be its link.
     NewBrowser,
+    /// The window of the request closed, or the Dive put it away, and another one is in front.
+    Closed,
+    PutAway,
 }
 
 impl Left {
@@ -1112,6 +1118,8 @@ impl Left {
             Self::Switched => SWITCHED,
             Self::Moved | Self::NewWindow => FRONT_MOVED,
             Self::NewBrowser => NEW_BROWSER,
+            Self::Closed => CLOSED,
+            Self::PutAway => PUT_AWAY,
         }
     }
 }
@@ -1160,7 +1168,9 @@ impl Front {
     const OPENS: Duration = Duration::from_secs(20);
 
     fn begin(&mut self, wm: &WmState, last: Option<&str>, prompt: &str) {
-        let front = in_front(wm).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last));
+        // One that is put away, or on another desktop, is not what the user looks at.
+        let shown = |w: &lume_wm::WmWindow| !w.minimized && wm.outputs.iter().find(|o| o.name == w.output).is_none_or(|o| o.active_workspace == w.workspace_id);
+        let front = in_front(wm).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last && shown(w)));
         self.program = front.map(|w| (w.app_id.clone(), w.pid)).unwrap_or_default();
         self.last = front.map(|w| w.id.clone());
         (self.began, self.stood, self.known) = (names(wm), names(wm), true);
@@ -1253,7 +1263,7 @@ impl Front {
             return None;
         }
         if gone && !self.began.contains_key(&before) {
-            self.uncovered = Some(now.id.clone());
+            (self.uncovered, self.away) = (Some(now.id.clone()), Some(before));
             return None;
         }
         if !recent {
@@ -1270,7 +1280,7 @@ impl Front {
             None => false,
         };
         if closed || brought && matches!(&self.acted, Some((_, Brings::Any))) {
-            self.uncovered = Some(now.id.clone());
+            (self.uncovered, self.away) = (Some(now.id.clone()), Some(before));
             return None;
         }
         if brought || self.is_another(now) {
@@ -1359,6 +1369,8 @@ const LOST: &str = "Parei: perdi o controle da tela.";
 const SWITCHED: &str = "Parei: você trocou de janela.";
 /// It may have been the Dive itself.
 const FRONT_MOVED: &str = "Parei: a janela da frente mudou.";
+const CLOSED: &str = "Parei: a janela fechou, e na frente ficou outra que você não citou. Diga o nome dela para eu continuar.";
+const PUT_AWAY: &str = "Parei: a janela do pedido saiu da frente, e ficou outra que você não citou. Diga o nome dela para eu continuar.";
 const NEW_BROWSER: &str = "Parei: apareceu uma janela nova do navegador, talvez a do link em que cliquei. Se for ela, é só pedir para eu continuar.";
 /// Asked for something while nobody would hear Esc.
 pub(crate) const DEAF: &str = "Perdi o contato com a tela. Tente de novo em alguns segundos.";
@@ -2690,8 +2702,12 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Instant::now(),
         ));
     }
-    // The user went elsewhere, and may ask again for what was sent already.
-    let went = stopped.filter(|why| [SWITCHED, FRONT_MOVED].contains(why)).map(|why| format!("{why} {}", st.proof.how_to_go_on(st.sent())));
+    // The user went elsewhere, or has to say where to go on, and may ask again for what was sent already.
+    let went = stopped.and_then(|why| match why {
+        SWITCHED | FRONT_MOVED => Some(format!("{why} {}", st.proof.how_to_go_on(st.sent()))),
+        CLOSED | PUT_AWAY => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what}")),
+        _ => None,
+    });
     let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
@@ -10339,8 +10355,8 @@ pub(crate) mod tests {
             let reply = in_task(epoch, dispatch_request(click(), &shared)).await;
             assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {reply:?}");
             if !goes_on {
-                assert!(finished(&mut events).await.1.starts_with(FRONT_MOVED), "{name}");
-                assert_eq!(shared.lock().await.left, Some(Left::Moved));
+                assert!(finished(&mut events).await.1.starts_with(CLOSED), "{name}");
+                assert_eq!(shared.lock().await.left, Some(Left::Closed));
             }
             crate::actions::tests::describe_screen(None);
         }
@@ -10375,6 +10391,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn putting_the_window_of_the_request_away_opens_no_other_one_to_it() {
+        use lume_wm::WmAction as A;
+        let id = || "1".to_string();
+        let gone = showing(&["2"], Some("2"));
+        let behind = showing(&["1", "2"], Some("2"));
+        for (name, action, then) in [
+            ("away-close", A::CloseWindow { id: id() }, gone),
+            ("away-minimize", A::MinimizeWindow { id: id() }, behind.clone()),
+            ("away-move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }, behind),
+        ] {
+            // at once, and once the time in which it explains anything is over
+            for wait in [Duration::ZERO, Duration::from_millis(1500), Duration::from_secs(4)] {
+                let own = format!("{name}-{}", wait.as_millis());
+                let (sock, seen) = fake_comp_showing(&own, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+                let shared = acting(&sock);
+                shared.lock().await.config.claude_bin = Some(FakeCli::mute(&own).bin);
+                let mut events = shared.lock().await.events_tx.subscribe();
+                turn_that_waits(&shared).await;
+                let epoch = shared.lock().await.turn_gen;
+                let request = ClientRequest::McpWindowAction { action: action.clone() };
+                assert!(in_task(epoch, dispatch_request(request, &shared)).await.ok, "{name}");
+                later(&mut *shared.lock().await, wait);
+                after_inputs(&sock, 0, then.clone());
+                update_wm_state(&mut *shared.lock().await, then.clone());
+                describes_nothing("2");
+                // a look first, as a model does
+                in_task(epoch, dispatch_request(ClientRequest::McpContext { include_a11y: false }, &shared)).await;
+                if let Some(doubt) = &mut shared.lock().await.front.doubt {
+                    doubt.since = doubt.since.checked_sub(Front::AT_ONCE).unwrap();
+                }
+                for step in [json!({ "type": "click", "x": 100, "y": 100 }), json!({ "type": "key_combo", "keys": ["Tab"] })] {
+                    let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+                    assert!(!in_task(epoch, dispatch_request(request, &shared)).await.ok, "{name} {wait:?}");
+                }
+                assert_eq!(inputs(&seen), 0, "{name} {wait:?}");
+                let said = finished(&mut events).await.1;
+                assert!([FRONT_MOVED, SWITCHED, if name == "away-close" { CLOSED } else { PUT_AWAY }].iter().any(|why| said.starts_with(why)), "{name} {wait:?}: {said}");
+                crate::actions::tests::describe_screen(None);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn the_window_under_a_dialog_that_the_user_closed_has_to_be_of_the_request() {
         for (name, front, goes_on) in [("under-own", "1", true), ("under-other", "2", false)] {
             let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
@@ -10398,8 +10457,12 @@ pub(crate) mod tests {
             ("none-other", Some("1"), showing(&["1", "2"], Some("2")), false),
             ("none-new", None, showing(&["1", "2", "3"], Some("3")), false),
             ("none-there", None, showing(&["1", "2"], Some("2")), true),
+            // it was put away before the request, so the first one that comes is the one
+            ("none-away", Some("1"), showing(&["1", "2"], Some("2")), true),
         ] {
-            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], None))]);
+            let mut first = showing(&["1", "2"], None);
+            first.windows[0].minimized = name == "none-away";
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(first)]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
             shared.lock().await.last_front = last.map(String::from);
