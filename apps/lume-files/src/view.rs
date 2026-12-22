@@ -89,15 +89,12 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     }
     let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
-    let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (columns, layout.grid_icon_draw.to_bits(), tab.visible.len(), type_key()).hash(&mut h);
+    (tab.rev, columns, layout.grid_icon_draw.to_bits(), type_key()).hash(&mut h);
     // The row of the name being written is as tall as its field asks, past
     // what it takes of the gap under it.
     let written = renamed_pos(tab).map(|pos| (pos, (rename_h() - FIELD_SPARE - GRID_GAP).max(0.0)));
     written.map(|(pos, field)| (pos, field.to_bits())).hash(&mut h);
-    names().for_each(|n| n.hash(&mut h));
-    tab.groups.iter().for_each(|g| g.at.hash(&mut h));
     let key = h.finish();
     if let Some((k, tops)) = &*tab.grid_tops.borrow()
         && *k == key
@@ -105,7 +102,8 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         return Rows::tops(tops.clone(), pads);
     }
     let label_w = layout.grid_cell_w() - 2.0 * GRID_CELL_PAD;
-    let lines: Vec<u8> = names().map(|n| name_lines(n, label_w)).collect();
+    let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
+    let lines: Vec<u8> = tab.name_lines.borrow_mut().at(tab.rev, names, label_w);
     // A header before each group's first row.
     let mut heads = tab.groups.iter().map(|h| h.at).peekable();
     let starts = tab.grid_row_starts(columns);
@@ -131,6 +129,66 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     let tops: std::rc::Rc<[f32]> = tops.into();
     *tab.grid_tops.borrow_mut() = Some((key, tops.clone()));
     Rows::tops(tops, pads)
+}
+
+/// How many lines the grid's names take, by the width they get. A zoom asks
+/// at a new width on every frame: a name takes no more lines in more room, so
+/// one that takes as many in the steps' widths around takes them in between,
+/// and is not set again.
+#[derive(Default)]
+pub struct NameLines {
+    /// The listing (`Tab::rev`) and the type these are of.
+    of: Option<(u64, (u32, cosmic::iced::Font))>,
+    /// Each name's width in one line, and the lines measured, by width.
+    names: Vec<(f32, Vec<(f32, u8)>)>,
+}
+
+impl NameLines {
+    fn at<'n, I: Iterator<Item = &'n str>>(&mut self, rev: u64, names: impl Fn() -> I, w: f32) -> Vec<u8> {
+        let of = Some((rev, type_key()));
+        if self.of != of {
+            self.of = of;
+            self.names = names().map(|n| (advance_w(n), Vec::new())).collect();
+        }
+        names()
+            .zip(&mut self.names)
+            .map(|(name, (advance, known))| if *advance <= w - 1.0 { 1 } else { lines_at(known, w, |w| name_lines(name, w)) })
+            .collect()
+    }
+}
+
+/// The lines at `w` of a name measured at the widths `known`; `measure`d
+/// there only if the zoom steps around `w` do not say.
+fn lines_at(known: &mut Vec<(f32, u8)>, w: f32, measure: impl Fn(f32) -> u8) -> u8 {
+    fn around(known: &[(f32, u8)], w: f32) -> (Option<(f32, u8)>, Option<(f32, u8)>) {
+        let under = known.iter().filter(|k| k.0 <= w).max_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        let over = known.iter().filter(|k| k.0 >= w).min_by(|a, b| a.0.total_cmp(&b.0)).copied();
+        (under, over)
+    }
+    let label = |px: u16| Layout::cell_w(f32::from(px)) - 2.0 * GRID_CELL_PAD;
+    let mut steps = crate::layout::GRID_ICONS.into_iter().map(label);
+    if around(known, w).0.is_none()
+        && let Some(step) = steps.clone().rfind(|&s| s <= w)
+    {
+        known.push((step, measure(step)));
+    }
+    if around(known, w).1.is_none()
+        && let Some(step) = steps.find(|&s| s >= w)
+    {
+        known.push((step, measure(step)));
+    }
+    if let (Some(under), Some(over)) = around(known, w)
+        && under.1 == over.1
+    {
+        return under.1;
+    }
+    let lines = measure(w);
+    // A few tell enough: the steps' and the last frames'.
+    if known.len() > 32 {
+        known.clear();
+    }
+    known.push((w, lines));
+    lines
 }
 
 /// How many lines (1 to 3) a grid name takes in `w`.
@@ -1059,7 +1117,7 @@ mod list_anim {
 fn built_part(tab: &Tab, content_h: f32) -> (f32, f32) {
     // Not measured yet: a tall window's.
     let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { 1400.0 };
-    let pad = 1.5 * crate::marquee::ScrollFilter::band(vh);
+    let pad = 1.2 * crate::marquee::ScrollFilter::band(vh);
     // The scroll may be stale, past the end.
     let y = tab.scroll_y.clamp(0.0, (content_h - vh).max(0.0));
     let (top, end) = (y - pad, y + vh + pad);
@@ -1153,7 +1211,7 @@ fn list<'a>(
                 }
             }
         }
-        content_h = y + LIST_PAD_BOTTOM;
+        content_h = y + list_pad_bottom();
         part = built_part(tab, top_inset + content_h);
         for (y, h, entry) in entries {
             let (top, end) = (top_inset + y, top_inset + y + h);
@@ -1335,6 +1393,9 @@ fn renamed_pos(tab: &Tab) -> Option<usize> {
     tab.visible.iter().position(is)
 }
 
+/// The grid's cells, each on its own, and the part of the content they fill:
+/// only the rows around the viewport are built, and the one with the name
+/// being edited.
 #[allow(clippy::too_many_arguments)]
 fn grid<'a>(
     tab: &'a Tab,
@@ -1344,7 +1405,7 @@ fn grid<'a>(
     scale: f32,
     top_inset: f32,
     locked: bool,
-) -> Element<'a, Message> {
+) -> (Element<'a, Message>, (f32, f32)) {
     let (columns, column_w) = grid_metrics(layout, content_w);
     let cell_w = layout.grid_cell_w();
     // Centered in whole pixels, as GTK allocates.
@@ -1353,21 +1414,30 @@ fn grid<'a>(
     let is_trash = !tab.is_starred() && tab.location.is_trash();
     let clock = std::time::Instant::now();
     let first_row = at.at(tab.scroll_y);
-    let vh = tab.viewport_h.max(1080.0);
-    let pad = crate::marquee::ScrollFilter::band(vh);
-    let on_screen = at.visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
+    let content_h = top_inset + at.height();
+    let part = built_part(tab, content_h);
     let starts = tab.grid_row_starts(columns);
-    let mut heads = tab.groups.iter().peekable();
-    let mut rows = widget::column::with_capacity(starts.len() + tab.groups.len());
-    for (r, pair) in starts.windows(2).enumerate() {
-        let (first, end) = (pair[0], pair[1]);
-        while let Some(head) = heads.next_if(|h| h.at <= first) {
-            rows = rows.push(group_header(&head.label));
+    let range = if at.count() == 0 {
+        0..0
+    } else {
+        // And the next: its group's header may be in the part already.
+        at.at(part.0 - top_inset)..(at.at(part.1 - top_inset) + 2).min(at.count())
+    };
+    let row_of = |pos: usize| starts.partition_point(|&s| s <= pos).saturating_sub(1);
+    let renamed = renamed_pos(tab).map(row_of).filter(|r| !range.contains(r));
+    let mut children = Vec::new();
+    for r in range.chain(renamed) {
+        let (first, end) = (starts[r], starts[r + 1]);
+        let y = top_inset + at.top(r);
+        let heads = &tab.groups[tab.groups.partition_point(|h| h.at < first)..];
+        let heads = &heads[..heads.partition_point(|h| h.at <= first)];
+        for (k, head) in heads.iter().enumerate() {
+            let y = y - (heads.len() - k) as f32 * GROUP_HEADER_H;
+            let (key, element) = (head_key(&head.label), group_header(&head.label));
+            children.push(Placed { key, x: GRID_PAD, y, width: None, element });
         }
-        let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
         let cell_h = grid_row_h(tab, &at, &starts, r);
-        let mut in_gap = 0.0_f32;
-        let mut row = widget::row::with_capacity(columns).spacing(GRID_GAP);
+        let moving = r.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock));
         for (c, &i) in tab.visible[first..end].iter().enumerate() {
             let pos = first + c;
             let item = &tab.items[i];
@@ -1380,7 +1450,7 @@ fn grid<'a>(
                     .into(),
             };
             let is_starred = !is_trash && item.path_opt().is_some_and(|p| starred.contains(p));
-            let icon = grid_icon(item, layout.grid_icon, layout.grid_icon_draw, scale, is_starred, on_screen.contains(&r));
+            let icon = grid_icon(item, layout.grid_icon, layout.grid_icon_draw, scale, is_starred, true);
             let cell = widget::column::with_capacity(2)
                 .push(icon)
                 .push(name)
@@ -1397,7 +1467,6 @@ fn grid<'a>(
                 }
                 None => (GRID_CELL_PAD, 0.0),
             };
-            in_gap = in_gap.max(past);
             // As wide as its icon asks and as tall as its name, at the top
             // middle of its column.
             let button = widget::button::custom(cell)
@@ -1409,16 +1478,20 @@ fn grid<'a>(
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
                 .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
                 .on_right_press_window_position();
-            row = row.push(widget::container(cell).width(column_w).height(cell_h + past).padding([0.0, 0.0, 0.0, beside]));
-        }
-        // The gap under each row is spaced by hand: the headers have none.
-        let row = widget::container(row).padding([0.0, 0.0, (gap - in_gap).max(0.0), 0.0]);
-        match r.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock)) {
-            Some((opacity, rise)) => rows = rows.push(crate::motion::fade_rise(row, opacity, rise)),
-            None => rows = rows.push(row),
+            let mut cell: Element<'a, Message> = widget::container(cell).width(cell_w).height(cell_h + past).into();
+            if let Some((opacity, rise)) = moving {
+                cell = crate::motion::fade_rise(cell, opacity, rise);
+            }
+            children.push(Placed {
+                key: item_key(item, "cell"),
+                x: GRID_PAD + c as f32 * (column_w + GRID_GAP) + beside,
+                y,
+                width: Some(cell_w),
+                element: cell,
+            });
         }
     }
-    widget::container(rows).padding([GRID_PAD + top_inset, GRID_PAD, grid_pad_bottom(), GRID_PAD]).into()
+    (placed(content_h, children), part)
 }
 
 /// Tahoe Suave smooth cubic 8-stop top fade matching `lume-settings`:
@@ -1928,11 +2001,8 @@ pub fn items<'a>(
     }
     let list_inset = top_inset + HEADER_ROW_H;
     let (body, built) = match tab.view {
-        View::List => {
-            let (list, built) = list(tab, starred, layout, content_w, scale, cols, list_inset, locked);
-            (list, Some(built))
-        }
-        View::Grid => (grid(tab, starred, layout, content_w, scale, top_inset, locked), None),
+        View::List => list(tab, starred, layout, content_w, scale, cols, list_inset, locked),
+        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
     };
     let tab_id = tab.id;
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
@@ -1967,7 +2037,7 @@ pub fn items<'a>(
         || Message::MarqueeCancel,
         || Message::EmptyClick,
     )
-    .built(built)
+    .built(Some(built))
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
@@ -2452,6 +2522,51 @@ mod tests {
         assert_eq!([0, 1, 2].map(|n| count_text(n, 0, None)), ["0 items", "1 item", "2 items"]);
         assert_eq!(count_text(1, 1, None), "1 of 1 selected");
         assert_eq!(count_text(1, 0, Some(596)), "1 item, 596 bytes available");
+    }
+
+    #[test]
+    fn names_are_measured_at_the_steps_around_and_where_they_differ() {
+        let mut known = Vec::new();
+        let measured = std::cell::Cell::new(0);
+        // Two lines up to 130 px, one from there on.
+        let measure = |w: f32| {
+            measured.set(measured.get() + 1);
+            if w < 130.0 { 2 } else { 1 }
+        };
+        let label = |px: f32| Layout::cell_w(px) - 2.0 * GRID_CELL_PAD;
+        for px in [48.0, 50.0, 52.0, 54.0, 56.0] {
+            assert_eq!(lines_at(&mut known, label(px), measure), 2);
+        }
+        assert_eq!(measured.get(), 2);
+        for px in 48..=256 {
+            let w = label(px as f32);
+            assert_eq!(lines_at(&mut known, w, measure), if w < 130.0 { 2 } else { 1 }, "{px}");
+        }
+    }
+
+    #[test]
+    fn a_zoom_measures_the_names_as_each_frame_would_and_the_type_starts_over() {
+        let names = ["a", "A longer name of a file.txt", "Relatório de Preparação de Servidores e Configuração (1).pdf"];
+        let mut lines = NameLines::default();
+        let mut agree = |rev: u64| {
+            let mut all = Vec::new();
+            for tenths in (480..=2560).step_by(37) {
+                let w = Layout::cell_w(tenths as f32 / 10.0) - 2.0 * GRID_CELL_PAD;
+                let each: Vec<u8> = names.iter().map(|n| name_lines(n, w)).collect();
+                assert_eq!(lines.at(rev, || names.into_iter(), w), each, "at {w}");
+                all.push(each);
+            }
+            all
+        };
+        let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let normal = agree(1);
+        // The text grows with the window open, the listing the same.
+        let was = cosmic::font::text_scale();
+        cosmic::font::set_text_scale(1.6 * was);
+        let large = agree(1);
+        cosmic::font::set_text_scale(was);
+        assert_ne!(normal, large);
+        assert_eq!(agree(1), normal);
     }
 
     #[test]

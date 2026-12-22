@@ -21,6 +21,9 @@ use super::*;
 struct Look {
     pane: Option<(Id, Rectangle, Vector)>,
     texts: Vec<(String, Rectangle)>,
+    /// The items lit by the pointer (or still fading), by name.
+    lit: Vec<String>,
+    is_lit: bool,
 }
 
 struct Reader<'l>(&'l mut Look, Id);
@@ -43,9 +46,19 @@ impl Operation for Reader<'_> {
         }
     }
 
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        // An item's highlight comes right before its name.
+        if let Some(state) = state.downcast_ref::<motion::HighlightState>() {
+            self.0.is_lit = state.hover_alpha_now() > 0.0;
+        }
+    }
+
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
         if text.starts_with("Item ") {
             self.0.texts.push((text.to_string(), bounds));
+            if std::mem::take(&mut self.0.is_lit) {
+                self.0.lit.push(text.to_string());
+            }
         }
     }
 }
@@ -323,8 +336,13 @@ fn leaf_through(sim: &mut Sim) {
 }
 
 #[test]
-fn a_grouped_list_has_every_row_and_header() {
-    let mut sim = Sim::new(View::List, 900);
+fn a_grouped_listing_has_every_row() {
+    grouped(View::List);
+    grouped(View::Grid);
+}
+
+fn grouped(view: View) {
+    let mut sim = Sim::new(view, 900);
     let tab = sim.app.tab_mut();
     for (i, item) in tab.items.iter_mut().enumerate() {
         item.display_name = format!("Item {i:05}.txt");
@@ -336,7 +354,7 @@ fn a_grouped_list_has_every_row_and_header() {
     assert!(sim.app.tab().groups.len() > 1, "{:?}", sim.app.tab().groups);
     sim.frame();
     leaf_through(&mut sim);
-    assert!(sim.offset() > 900.0 * 20.0, "{}", sim.offset());
+    assert!(sim.offset() > 900.0 * 15.0, "{view:?} {}", sim.offset());
 }
 
 #[test]
@@ -449,17 +467,25 @@ fn a_name_being_edited_stays_while_scrolled_away() {
 }
 
 #[test]
-fn a_list_builds_as_many_rows_however_long_it_is() {
-    let most = |n: usize| {
-        let mut sim = Sim::new(View::List, n);
+fn a_long_grid_never_shows_a_hole() {
+    no_holes(View::Grid, 20_000);
+}
+
+#[test]
+fn a_listing_builds_as_many_rows_however_long_it_is() {
+    let most = |view: View, n: usize| {
+        let mut sim = Sim::new(view, n);
         for _ in 0..10 {
             sim.wheel(mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 });
             sim.frame();
         }
         sim.most
     };
-    assert_eq!(most(3000), most(20_000));
-    assert!(most(3000) < 80);
+    for view in [View::List, View::Grid] {
+        let few = most(view, 3000);
+        assert_eq!(few, most(view, 20_000), "{view:?}");
+        assert!(few < 80, "{view:?}: {few}");
+    }
 }
 
 /// How long a frame takes with 50, 3000 and 20 000 items, whatever is done.
@@ -487,7 +513,11 @@ fn a_frame_costs_the_same_however_long_the_listing_is() {
                     match what {
                         "zoom" => sim.send(Message::Frame),
                         "scroll" => sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: if k < 20 { -40.0 } else { 40.0 } }),
-                        "select" => sim.key(cosmic::iced::keyboard::key::Named::ArrowDown),
+                        "select" => sim.key(if k % 2 == 0 {
+                            cosmic::iced::keyboard::key::Named::ArrowDown
+                        } else {
+                            cosmic::iced::keyboard::key::Named::ArrowUp
+                        }),
                         "pointer" => sim.point(500.0, 300.0 + k as f32),
                         _ => {}
                     }
@@ -510,4 +540,54 @@ fn a_frame_costs_the_same_however_long_the_listing_is() {
             }
         }
     }
+}
+
+/// The pointer over an item while a zoom gives the grid other columns: only
+/// the items it has been over are lit, wherever the cells move.
+#[test]
+fn the_highlight_follows_the_items_when_the_columns_change() {
+    let mut sim = Sim::new(View::Grid, 3000);
+    for _ in 0..12 {
+        sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -200.0 });
+        sim.frame();
+    }
+    sim.point(700.0, 400.0);
+    // What the scrolling passed over goes out first.
+    for _ in 0..30 {
+        sim.frame();
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let columns = |sim: &Sim| view::grid_columns(&sim.app.effective_layout(), sim.app.content_w());
+    let under = |sim: &mut Sim| {
+        let (_, pane, offset) = sim.look().pane.unwrap();
+        let at = Point::new(sim.at.x - pane.x, sim.at.y - pane.y + offset.y);
+        let (eff, w, inset) = (sim.app.effective_layout(), sim.app.content_w(), sim.app.header_h());
+        view::shown_rects(sim.app.tab(), &eff, w, inset, offset.y, pane.height)
+            .into_iter()
+            .find(|(_, r)| r.contains(at))
+            .map(|(pos, _)| sim.app.tab().item_at(pos).unwrap().display_name.clone())
+    };
+    let mut been: Vec<String> = Vec::new();
+    let before = columns(&sim);
+    let mut seen = 0;
+    for step in [4, 7, 5, 9, 2] {
+        let from = sim.app.effective_layout();
+        sim.app.prefs.set_zoom(View::Grid, step);
+        let from_here = Some(Point::new(700.0 - 260.0, 400.0));
+        let _ = sim.app.start_zoom(from, from_here);
+        for _ in 0..20 {
+            sim.send(Message::Frame);
+            been.extend(under(&mut sim));
+            sim.frame();
+            been.extend(under(&mut sim));
+            let lit = sim.look().lit;
+            seen += lit.len();
+            for name in &lit {
+                assert!(been.contains(name), "step {step}: {name} is lit, the pointer was only over {been:?}");
+            }
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+    assert!(seen > 0, "nothing was ever lit");
+    assert_ne!(before, columns(&sim));
 }

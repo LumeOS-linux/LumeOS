@@ -520,7 +520,7 @@ impl HighlightState {
         self.hover_value(now) * HOVER_ALPHA
     }
 
-    fn hover_alpha_now(&self) -> f32 {
+    pub(crate) fn hover_alpha_now(&self) -> f32 {
         match &self.tween {
             Some(tween) => tween.value(Instant::now()) * HOVER_ALPHA,
             None if self.hovered => HOVER_ALPHA,
@@ -592,6 +592,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for ItemHighlight<'_> {
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
+        // The tests look at what is lit.
+        #[cfg(test)]
+        operation.custom(None, layout.bounds(), tree.state.downcast_mut::<HighlightState>());
         if let Some(child_layout) = layout.children().next() {
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
