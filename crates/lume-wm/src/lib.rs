@@ -3,6 +3,7 @@
 //! [`lume_comp::LumeCompBackend`] for LumeOS.
 
 pub mod lume_comp;
+pub mod osk;
 pub mod protocol;
 
 use std::path::Path;

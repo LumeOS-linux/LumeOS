@@ -507,7 +507,7 @@ pub async fn layer_geometry(namespace: &str) -> io::Result<WmLayerGeometry> {
     Connection::open().await?.layer_geometry(namespace).await
 }
 
-fn layer_geometry_from(line: &str) -> io::Result<WmLayerGeometry> {
+pub(crate) fn layer_geometry_from(line: &str) -> io::Result<WmLayerGeometry> {
     let reply: LayerGeometryReply = serde_json::from_str(line.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))?;
     match (reply.ok, reply.layer) {
