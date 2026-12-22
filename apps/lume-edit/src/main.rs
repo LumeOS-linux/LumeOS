@@ -160,8 +160,9 @@ pub enum Message {
     PopupDone(window::Id),
     /// A window's new width (the main one's places the ⋯ menu's popup).
     WindowWidth(window::Id, f32),
-    /// The popups' material (F70): how opaque its card is, None while off.
-    Material(Option<f32>),
+    /// The popups' material (F70): its card at the theme's polarity and
+    /// Popup transparency (`popup::material_of`), None while off.
+    Material(Option<popup::Material>),
     ContextAction(context::Edit),
     Surface(cosmic::surface::Action<Message>),
     Quit,
@@ -200,9 +201,10 @@ pub struct App {
     menu_anim: Option<lume_ui::Anim>,
     /// A menu on a popup of the popups' material (`popup.rs`), while open.
     popup: Option<popup::Popup>,
-    /// The popups' material: its card's opacity while it is on (Settings and
-    /// lume-comp), None otherwise.
-    material: Option<f32>,
+    /// The popups' material: its card while it is on (Settings and
+    /// lume-comp), at the theme's polarity, None otherwise. An open popup
+    /// menu draws with it as it is now (`App::popup_view`).
+    material: Option<lume_ui::palette::PopupGlass>,
     /// Where the right button was last pressed on the text.
     context_at: Option<iced::Point>,
     /// The main window's width.
@@ -785,7 +787,7 @@ impl Application for App {
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
-            lume_ui::theme::subscription().map(|palette| Message::Material(palette.popup_opacity)),
+            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
         if self.close.is_open() {
@@ -1044,15 +1046,23 @@ impl App {
                 }
             }
             Message::ContextMenu(open) => {
-                self.context_open = open;
+                let at = self.context_at.take();
                 if !open {
                     // A press on the text closes a popup menu, as the scrim
                     // of the menu drawn in the window does.
+                    self.context_open = false;
                     return self.popup_close();
                 }
-                if let (Some(opacity), Some(at)) = (self.material, self.context_at.take()) {
-                    let has_selection = self.doc().tab.editor.lock().unwrap().selection() != Selection::None;
-                    return self.popup_open(popup::Kind::Context { has_selection }, at, opacity);
+                // Marked open only where a menu does open (`popup::context_opens`).
+                match popup::context_opens(self.material.is_some(), at) {
+                    popup::ContextOpens::Popup(at) => {
+                        let has_selection = self.doc().tab.editor.lock().unwrap().selection() != Selection::None;
+                        let open = self.popup_open(popup::Kind::Context { has_selection }, at);
+                        self.context_open = true;
+                        return open;
+                    }
+                    popup::ContextOpens::Cosmic => self.context_open = true,
+                    popup::ContextOpens::Nothing => {}
                 }
             }
             Message::ContextAt(at) => self.context_at = Some(at),
@@ -1067,9 +1077,10 @@ impl App {
                     self.window_width = width;
                 }
             }
-            Message::Material(opacity) => {
-                self.material = opacity;
-                if opacity.is_none() {
+            Message::Material(material) => {
+                // An open popup menu draws with it from its next frame.
+                self.material = material.map(popup::Material::glass);
+                if material.is_none() {
                     return self.popup_close();
                 }
             }
@@ -1077,11 +1088,11 @@ impl App {
             Message::MenuToggle => {
                 self.recent.close();
                 // On the material the ⋯ menu is a popup of its own (`popup.rs`).
-                if let Some(opacity) = self.material {
+                if self.material.is_some() {
                     if self.popup_is(|k| *k == popup::Kind::Main) {
                         return self.popup_close();
                     }
-                    return self.popup_open(popup::Kind::Main, iced::Point::ORIGIN, opacity);
+                    return self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
                 }
                 self.menu_set(!self.menu);
             }

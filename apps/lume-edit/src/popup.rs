@@ -28,7 +28,7 @@ use cosmic::iced::platform_specific::runtime::wayland::popup::{SctkPopupSettings
 use cosmic::iced::platform_specific::shell::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::{Alignment, Background, Color, Event, Length, Limits, Point, Rectangle, Size, Vector, mouse, window};
 use cosmic::widget;
-use lume_ui::palette::{FrameColors, PopupGlass};
+use lume_ui::palette::{FrameColors, Palette, PopupGlass};
 
 use crate::context::Edit;
 use crate::menu::Toggle;
@@ -43,12 +43,13 @@ pub enum Kind {
     Context { has_selection: bool },
 }
 
-/// A menu open on a popup surface, and the material it was opened on.
+/// A menu open on a popup surface. Its card is of the material as it is
+/// now (`App::material`), not as it was when it opened: lume-comp turns the
+/// glass under it live with the theme and Popup transparency.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Popup {
     pub id: window::Id,
     pub kind: Kind,
-    pub glass: PopupGlass,
 }
 
 /// Room around the card for its contact shadows (`PopupGlass::contact`,
@@ -144,10 +145,46 @@ fn surface_size(card: Size) -> Size {
     Size::new(card.width + 2.0 * MARGIN, card.height + 2.0 * MARGIN)
 }
 
-/// The material at the shell's polarity, as lume-comp tints an app's popups
-/// (their tone is the theme's), with the card `opacity` opaque.
-pub fn glass(opacity: f32) -> PopupGlass {
-    PopupGlass::new(opacity, if lume_ui::theme::is_dark() { 1.0 } else { 0.0 })
+/// The popups' material as the theme tells it: the card at Popup
+/// transparency (`opacity`), at the shell's polarity (`tone`), as lume-comp
+/// tints an app's popups (their tone is the theme's).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Material {
+    pub opacity: f32,
+    pub tone: f32,
+}
+
+impl Material {
+    /// Its card and the rest, worked out once per new palette (the theme's
+    /// subscription), never on a frame.
+    pub fn glass(self) -> PopupGlass {
+        PopupGlass::new(self.opacity, self.tone)
+    }
+}
+
+/// The material of `palette`; None while it is off.
+pub fn material_of(palette: Palette) -> Option<Material> {
+    palette.popup_opacity.map(|opacity| Material { opacity, tone: palette.popup_tone() })
+}
+
+/// What a right-click menu that opens (`Message::ContextMenu(true)`) is:
+/// the app's popup where the right button was pressed, on the material;
+/// libcosmic's, off it. On the material with no press known there is
+/// nothing to open, and nothing is marked open (the text box would take its
+/// next right-click for a close).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContextOpens {
+    Popup(Point),
+    Cosmic,
+    Nothing,
+}
+
+pub fn context_opens(material: bool, at: Option<Point>) -> ContextOpens {
+    match (material, at) {
+        (true, Some(at)) => ContextOpens::Popup(at),
+        (true, None) => ContextOpens::Nothing,
+        (false, _) => ContextOpens::Cosmic,
+    }
 }
 
 /// Where a popup goes, in its parent's coordinates: the point its card's
@@ -176,10 +213,9 @@ fn positioner(card: Size, at: Point, gravity: Gravity) -> SctkPositioner {
 }
 
 impl App {
-    /// Opens the menu `kind` on a popup of the material (`opacity`): the ⋯
-    /// menu under its button, the right-click menu at `at`. Any other one
-    /// closes first.
-    pub(crate) fn popup_open(&mut self, kind: Kind, at: Point, opacity: f32) -> cosmic::app::Task<Message> {
+    /// Opens the menu `kind` on a popup of the material: the ⋯ menu under
+    /// its button, the right-click menu at `at`. Any other one closes first.
+    pub(crate) fn popup_open(&mut self, kind: Kind, at: Point) -> cosmic::app::Task<Message> {
         let close = self.popup_close();
         let Some(parent) = self.core.main_window_id() else { return close };
         let card = card_size(&rows(self, kind), width(kind));
@@ -193,7 +229,7 @@ impl App {
             Kind::Context { .. } => (at, Gravity::BottomRight),
         };
         let id = window::Id::unique();
-        self.popup = Some(Popup { id, kind, glass: glass(opacity) });
+        self.popup = Some(Popup { id, kind });
         let open = get_popup(SctkPopupSettings {
             parent,
             id,
@@ -219,10 +255,14 @@ impl App {
         }
     }
 
-    /// The compositor closed it (a press elsewhere).
+    /// The compositor closed it (a press elsewhere): its surface is gone
+    /// already (the xdg_popup's `done` forgets it before `PopupEvent::Done`
+    /// is told), so nothing is destroyed here, only forgotten.
     pub(crate) fn popup_done(&mut self, id: window::Id) {
-        if self.popup.is_some_and(|p| p.id == id) {
-            let _ = self.popup_close();
+        if let Some(popup) = self.popup.take_if(|p| p.id == id)
+            && matches!(popup.kind, Kind::Context { .. })
+        {
+            self.context_open = false;
         }
     }
 
@@ -230,9 +270,12 @@ impl App {
         self.popup.as_ref().is_some_and(|p| kind(&p.kind))
     }
 
-    /// The popup's content: its card of the material, the rows on it.
+    /// The popup's content: its card of the material as it is now, the rows
+    /// on it. Nothing while the material is off (the popup closes with it).
     pub(crate) fn popup_view(&self, popup: &Popup) -> Element<'_, Message> {
-        let g = popup.glass;
+        let Some(g) = self.material else {
+            return widget::Space::new().into();
+        };
         let rows = rows(self, popup.kind);
         let card = card_size(&rows, width(popup.kind));
         let column = widget::column::with_children(rows.into_iter().map(|row| row_view(row, &g)).collect::<Vec<_>>())
@@ -519,7 +562,9 @@ mod tests {
     }
 
     /// The card is the material's at the shell's polarity: the gray lume-comp
-    /// works its glass out for, its contact shadows within the margin.
+    /// works its glass out for, its contact shadows within the margin. A new
+    /// palette (the theme turned, Popup transparency moved) gives the card
+    /// an open menu draws next; none with the material off.
     #[test]
     fn the_card_is_the_materials() {
         let g = PopupGlass::new(0.335, 0.0);
@@ -527,5 +572,23 @@ mod tests {
         for s in g.contact {
             assert!(s.offset.y + s.blur_radius <= MARGIN);
         }
+        let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
+        let light = Palette::new_with_blur(false, accent, 1.0, true);
+        assert_eq!(material_of(light), None, "off");
+        assert_eq!(material_of(light.with_popup_material(Some(0.335))).map(Material::glass), Some(g));
+        let dark = Palette::new_with_blur(true, accent, 1.0, true).with_popup_material(Some(0.5));
+        assert_eq!(material_of(dark), Some(Material { opacity: 0.5, tone: 1.0 }), "the theme's polarity, the new opacity");
+    }
+
+    /// A right-click menu opens where the right button was pressed on the
+    /// material, libcosmic's off it; on the material with no press known
+    /// (not a right-click), none, and none is marked open.
+    #[test]
+    fn a_context_menu_opens_only_where_it_can() {
+        let at = Point::new(40.0, 60.0);
+        assert_eq!(context_opens(true, Some(at)), ContextOpens::Popup(at));
+        assert_eq!(context_opens(true, None), ContextOpens::Nothing);
+        assert_eq!(context_opens(false, None), ContextOpens::Cosmic);
+        assert_eq!(context_opens(false, Some(at)), ContextOpens::Cosmic);
     }
 }
