@@ -4340,11 +4340,10 @@ pub(crate) mod tests {
         let _ = (fs::remove_dir_all(&fake), fs::remove_dir_all(&dir));
     }
 
-    #[test]
-    fn a_script_that_rewrites_its_own_command_line_gets_no_clicks() {
+    /// `python` running a script of the user that says, in its `cmdline`, to be a file of the system.
+    /// Its folder goes when the caller is done.
+    fn liar(python: &Path, dir: &Path) -> std::process::Child {
         use std::io::BufRead;
-        let dir = std::env::temp_dir().join(format!("lume-dived-liar-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
         let script = dir.join("liar.py");
         let code = r#"import ctypes, os, sys
 stat = open('/proc/self/stat').read().rsplit(')', 1)[1].split()
@@ -4356,25 +4355,77 @@ print(os.__file__, flush=True)
 sys.stdin.read()
 "#;
         fs::write(&script, code).unwrap();
-        let mut app = std::process::Command::new("/usr/bin/python3")
-            .arg(&script)
-            .arg("x".repeat(300))
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut app = loop {
+            let mut cmd = std::process::Command::new(python);
+            cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            match cmd.spawn() {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
+                app => break app.unwrap(),
+            }
+        };
         let mut installed = String::new();
         std::io::BufReader::new(app.stdout.take().unwrap()).read_line(&mut installed).unwrap();
         let said = fs::read_to_string(format!("/proc/{}/cmdline", app.id())).unwrap();
+        assert!(installed.starts_with("/usr/"), "{installed}");
+        assert_eq!(said.trim_end_matches('\0').replace('\0', " "), format!("/usr/bin/python3 {}", installed.trim()), "it did not lie");
+        app
+    }
+
+    #[test]
+    fn a_script_that_rewrites_its_own_command_line_gets_no_clicks() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-liar-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut app = liar(Path::new("/usr/bin/python3"), &dir);
         let mut w = window("10", "notas", (0, 0, 800, 600), true);
         w.pid = app.id();
         let held = hands_off(&w);
         let typed = kinds_of_touch("notas", app.id());
         let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
-        assert_eq!(said.trim_end_matches('\0'), format!("/usr/bin/python3\0{}", installed.trim()), "it did not lie");
-        assert!(installed.starts_with("/usr/"), "{installed}");
         assert_eq!(held, Some(SHOWN_ONLY));
         assert_eq!(typed, SHOWS);
+    }
+
+    #[test]
+    fn a_known_terminal_or_vault_stays_one_whatever_its_command_line_says() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-known-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = DiveConfig::default();
+        let python = fs::canonicalize("/usr/bin/python3").unwrap();
+        // what the privacy of a window goes by, and what the Dive does to it
+        let seen = |app_id: &str, pid: u32| {
+            let mut w = window("10", app_id, (0, 0, 800, 600), true);
+            w.pid = pid;
+            let (names, _) = names_of(&w);
+            let private = names.iter().any(|name| is_terminal(name) || is_window_blocked(name, "", &config));
+            (private, names.iter().any(|name| is_terminal(name)), kinds_of_touch(app_id, pid))
+        };
+        // known by its `app_id`
+        let mut app = liar(&python, &dir);
+        for app_id in ["foot", "kitty", "org.gnome.terminal", "terminator", "com.lumeos.term"] {
+            assert_eq!(seen(app_id, app.id()), (true, true, NOTHING), "{app_id}");
+        }
+        for app_id in ["org.keepassxc.KeePassXC", "Bitwarden"] {
+            let (private, _, touched) = seen(app_id, app.id());
+            assert!(private && touched[2..].iter().all(|may| !may), "{app_id}: {touched:?}");
+        }
+        assert!(!seen("notas", app.id()).0, "one that nobody knows is not told by this");
+        let _ = (app.kill(), app.wait());
+        // known by its program, with an `app_id` that says something else
+        for (name, terminal) in [("foot", true), ("kitty", true), ("lume-term", true), ("terminator", true), ("keepassxc", false), ("bitwarden", false)] {
+            let exe = dir.join(name);
+            fs::copy(&python, &exe).unwrap();
+            let mut app = liar(&exe, &dir);
+            for gone in [false, true] {
+                if gone {
+                    fs::remove_file(&exe).unwrap();
+                }
+                let (private, is_one, touched) = seen("org.gnome.texteditor", app.id());
+                assert!(private, "{name}, removed: {gone}");
+                assert_eq!((is_one, touched), (terminal, if terminal { NOTHING } else { SHOWS }), "{name}, removed: {gone}");
+            }
+            let _ = (app.kill(), app.wait());
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
