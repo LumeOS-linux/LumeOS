@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Phone Mirroring (`lume-mirror`)**: an Android phone's screen in a window of its own shape, with pointer, touch, keyboard and rotation, over the local network, the tailnet, the Lume Connect relay or adb. Picture and input are encrypted with keys made for each session; the relay introduces the phone to the computer, so use one you trust. The phone stops sending while the window is hidden. It takes the place of `scrcpy` in Settings > Devices and in the top bar's phone page.
+- **Phone Mirroring (`lume-mirror`)**: an Android phone's screen in a window of its own shape, with pointer, touch, keyboard and rotation, over the local network, the tailnet or adb. Picture and input are encrypted with keys made for each session; if Lume Connect's relay introduces the phone to the computer, use one you trust. The phone stops sending while the window is hidden. It takes the place of `scrcpy` in Settings > Devices and in the top bar's phone page.
 
 ### Removed
 

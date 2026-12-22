@@ -1,6 +1,6 @@
 //! The connection to the phone's side (`lume-connect/mirror-server`): puts it
 //! there, starts it, and reaches it directly when it is on this network or
-//! this tailnet, else by Lume Connect's relay. Everything on it is sealed
+//! this tailnet; by Lume Connect's relay not yet. Everything on it is sealed
 //! ([`crate::seal`], which says against whom).
 
 use std::io::{self, Read, Write};
@@ -27,6 +27,10 @@ const FOLDER: &str = "umask 077; U=$(id -u); D=/data/local/tmp; \
     [ ! -L $D ] && [ \"$(stat -c %u:%a $D)\" = 0:700 ] || { echo \"$D is not ours\"; exit 0; }; fi";
 /// How long the phone may take to say it listens. A cold start is half a second.
 const START: Duration = Duration::from_secs(8);
+/// Whether to go by the relay where the phone is on another network. Not until
+/// the keys have in them the one of the two devices, which the relay does not
+/// know ([`crate::seal`]): it could look on.
+const RELAY: bool = false;
 /// How long to try each of its addresses.
 const REACH: Duration = Duration::from_millis(900);
 
@@ -247,7 +251,11 @@ pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
     if matches!(phone.way, Way::Adb(_)) {
         return Err(Trouble::Away);
     }
-    over_relay(phone, quality)
+    if RELAY {
+        return over_relay(phone, quality);
+    }
+    log::info!("{} is not on this network", phone.name);
+    Err(Trouble::Away)
 }
 
 /// One socket for each direction, and which one it is, as only we can say it.
