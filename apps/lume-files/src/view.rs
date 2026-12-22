@@ -89,6 +89,11 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     }
     let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
+    let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
+    tab.recheck("the grid's rows", tab.rev, |h| {
+        names().for_each(|name| name.hash(h));
+        tab.groups.iter().for_each(|group| group.at.hash(h));
+    });
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (tab.rev, columns, layout.grid_icon_draw.to_bits(), type_key()).hash(&mut h);
     // The row of the name being written is as tall as its field asks, past
@@ -102,7 +107,6 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         return Rows::tops(tops.clone(), pads);
     }
     let label_w = layout.grid_cell_w() - 2.0 * GRID_CELL_PAD;
-    let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let lines: Vec<u8> = tab.name_lines.borrow_mut().at(tab.rev, names, label_w);
     // A header before each group's first row.
     let mut heads = tab.groups.iter().map(|h| h.at).peekable();
@@ -559,6 +563,13 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (tab.rev, place as u8, cols.visible_bits(), sort.by as u8, type_key()).hash(&mut h);
     let key = h.finish();
+    tab.recheck("the columns' widths", key, |h| {
+        for &i in &tab.visible {
+            for &col in &shown {
+                tab.items.get(i).and_then(|item| cell_text(tab, item, i, col)).hash(h);
+            }
+        }
+    });
     let cached = tab.natural_widths.borrow().filter(|(k, _)| *k == key).map(|(_, w)| w);
     let widths = cached.unwrap_or_else(|| {
         let mut w = [0.0f32; crate::viewprefs::COLUMN_COUNT];
