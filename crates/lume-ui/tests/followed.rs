@@ -15,11 +15,13 @@ const APPS: &str = "in Settings, the Calculator and the Editor";
 
 #[test]
 fn the_popups_of_the_glass_material_keep_what_the_log_says() {
-    let accent = Color::from_rgb8(0x00, 0x6E, 0xCE);
     let looks = |tuning: &str| {
         let set = tried(tuning).unwrap_or_else(|e| panic!("{tuning}: {e}")).set;
         // Everything a popup draws, on both tones, the card's frame too.
         [true, false].map(|dark| {
+            // Without a choice in Settings.
+            let lume_tokens::Paint::Color { opaque: a, .. } = set.palette.accent.get(dark) else { panic!() };
+            let accent = Color::from_rgb(a.r, a.g, a.b);
             let p = Palette::of(&set, dark, accent, 0.8, true);
             let mut glass = p;
             glass.popup_opacity = Some(0.55);

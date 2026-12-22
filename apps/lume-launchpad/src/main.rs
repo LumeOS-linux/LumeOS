@@ -1559,14 +1559,10 @@ impl Launchpad {
                 Task::none()
             }
             // The material only where lume-comp has it (B3 of R-F70): told, the
-            // palette is read again; lume-comp tells every tone again too. The
-            // approved opacity is written once where settings.json has none.
+            // palette is read again; lume-comp tells every tone again too.
             Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
                 lume_ui::tone::forget_all();
                 lume_ui::tone::confirm(has);
-                if has {
-                    let _ = lume_shell_core::popup_glass::seed(&lume_settings_core::store::default_path());
-                }
                 self.read_palette();
                 Task::none()
             }

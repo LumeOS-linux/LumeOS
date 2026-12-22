@@ -15,7 +15,8 @@ type Result<T> = std::result::Result<T, String>;
 pub const SETS: [&str; 1] = ["nevoa"];
 
 /// Drawn before any accent or opacity is known: never a mix.
-const PLAIN: [&str; 8] = [
+const PLAIN: [&str; 9] = [
+    "palette.accent",
     "palette.panel",
     "palette.pill",
     "palette.fg",
@@ -248,6 +249,7 @@ fn drawable(path: &str, v: &Value) -> Result<()> {
     let alpha = |a: Option<f32>| a.map_or(Ok(()), |a| within("an alpha", a, SHARE));
     match v {
         Value::Number(n) if path.starts_with("palette.") => within("a share", *n, SHARE),
+        Value::Number(n) if path.ends_with(".opacity") => within("an opacity", *n, SHARE),
         Value::Number(n) if path.starts_with("text.") => within("a size", *n, TEXT),
         Value::Number(n) => within("a measure", *n, MEASURE),
         Value::Icon(n) => within("an icon", f32::from(*n), (1.0, 512.0)),

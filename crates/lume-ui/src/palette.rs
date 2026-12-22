@@ -366,21 +366,21 @@ pub const POPUP_TRANSPARENCY_KEY: &str = "popup_transparency";
 pub const POPUP_BLUR_KEY: &str = "popup_blur_strength";
 /// What the owner chose (22/12): a card 0.55 opaque, 45 % transparency. It
 /// was the Dock's 0.335 (21/12). lume-comp's `Tint::BASE`.
-pub const POPUP_OPACITY_DEFAULT: f32 = 0.55;
+pub const POPUP_OPACITY_DEFAULT: f32 = lume_tokens::values::popup_glass::OPACITY;
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const POPUP_OPACITY_MIN: f32 = 0.2;
 /// The owner's 60 % (22/12); it was 3. lume-comp's popups' line of `OWN_STRENGTH`.
 pub const POPUP_BLUR_DEFAULT: u8 = 6;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
-/// How opaque a popup's card is, from settings.json, as lume-comp reads it
-/// (`parse_shell_settings`): None without the key or with no number in it.
-pub fn popup_opacity_of(settings: Option<&serde_json::Value>) -> Option<f32> {
-    settings?
-        .get(POPUP_TRANSPARENCY_KEY)?
-        .as_f64()
-        .filter(|v| v.is_finite())
-        .map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
+/// How opaque a popup's card is, from the value of settings.json
+/// `popup_transparency`, as lume-comp reads it (`parse_shell_settings`):
+/// `default` without the key, None (the popups without the material) with
+/// something in it that is no number. For what is drawn,
+/// [`crate::tone::popup_opacity`].
+pub fn popup_opacity(value: Option<&serde_json::Value>, default: impl FnOnce() -> Option<f32>) -> Option<f32> {
+    let Some(value) = value else { return default().map(|o| o.clamp(POPUP_OPACITY_MIN, 1.0)) };
+    value.as_f64().filter(|v| v.is_finite()).map(|v| (v as f32).clamp(POPUP_OPACITY_MIN, 1.0))
 }
 
 /// The darkest a popup's shadow (or anything drawn outside its card) may be
@@ -1080,8 +1080,11 @@ mod popup_material {
     #[test]
     fn the_key_is_read_as_lume_comp_reads_it() {
         let v = |j: &str| serde_json::from_str::<serde_json::Value>(j).unwrap();
-        assert_eq!(popup_opacity_of(None), None);
-        assert_eq!(popup_opacity_of(Some(&v("{}"))), None);
+        let popup_opacity_of = |s: Option<&serde_json::Value>| popup_opacity(s.and_then(|s| s.get(POPUP_TRANSPARENCY_KEY)), || Some(0.4));
+        assert_eq!(popup_opacity_of(None), Some(0.4));
+        assert_eq!(popup_opacity_of(Some(&v("{}"))), Some(0.4));
+        assert_eq!(popup_opacity(None, || None), None, "an older lume-comp");
+        assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0}"#))), Some(0.2), "zero is a value, not a missing key");
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.335}"#))), Some(0.335));
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":0.05}"#))), Some(0.2));
         assert_eq!(popup_opacity_of(Some(&v(r#"{"popup_transparency":3}"#))), Some(1.0));

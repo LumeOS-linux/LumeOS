@@ -2219,14 +2219,10 @@ impl Application for Launcher {
                 Task::none()
             }
             // lume-comp came or went: whether it has the material, and every
-            // tone told again. Only once it has it is the approved opacity
-            // written where settings.json has none yet (as the bar does).
+            // tone told again.
             Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
                 lume_ui::tone::forget_all();
                 lume_ui::tone::confirm(has);
-                if has && lume_shell_core::popup_glass::seed(&lume_settings_core::store::default_path()) {
-                    eprintln!("[lume-launcher-ui] popup material on");
-                }
                 self.read_look();
                 Task::none()
             }

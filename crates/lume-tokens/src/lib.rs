@@ -50,3 +50,14 @@ pub fn install(set: Set) {
     let set = Box::into_raw(Box::new(set));
     NOW.store(set, Ordering::Release);
 }
+
+/// The accent: `chosen` (settings.json `accent`), or, while the user picked
+/// none (no key, an empty one, or no colour in it), the token's. Everyone who
+/// reads the key asks here, so that all of them show the same.
+pub fn accent(chosen: Option<&str>, dark: bool) -> Color {
+    chosen.and_then(Color::parse).unwrap_or(match now().palette.accent.get(dark) {
+        Paint::Color { opaque, .. } => opaque,
+        // The reader refuses it as a mix.
+        _ => Color::new(0.0, 0.0, 0.0, 1.0),
+    })
+}

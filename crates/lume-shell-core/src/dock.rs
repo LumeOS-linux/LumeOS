@@ -319,7 +319,7 @@ pub struct DockConfig {
 
 /// The plate's opacity unless Settings says otherwise: the owner's macOS
 /// reference, measured (21/12).
-pub const TRANSPARENCY_DEFAULT: f32 = 0.335;
+pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::dock::OPACITY;
 /// The clearest the plate gets: below this the icons float on nothing.
 pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// The glass behind the plate unless Settings says otherwise (sigma 6.8 in

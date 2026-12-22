@@ -116,6 +116,7 @@ mod live {
             refused(&format!("[tokens.palette.accent_soft]\ndark = {{ alpha = {n} }}\n"), "palette.accent_soft: dark: ");
             refused(&format!("[tokens.palette.card.edge]\nlight = {{ blurred = {n} }}\n"), "palette.card.edge: light: ");
             refused(&format!("[tokens.palette.frame.rim]\ndark = {n}\n"), "palette.frame.rim: dark: ");
+            refused(&format!("[tokens.dock]\nopacity = {n}\n"), "dock.opacity: ");
         }
         for n in ["-5.0", "4.1", "nan"] {
             refused(&format!("[tokens.palette.active_edge]\nlight = {{ accent = {n} }}\n"), "palette.active_edge: light: ");
@@ -141,6 +142,7 @@ mod live {
             ("[tokens.palette.danger]\ndark = \"red\"", "palette.danger: dark: no plain colour is called `red`"),
             ("[tokens]\nvisual = \"azul\"", "there is no set called `azul`"),
             ("tokens = 1", "`tokens` is a table"),
+            ("[tokens.popup_glass]\nopacity = 0.3", "popup_glass: agreed with the compositor"),
         ] {
             let e = tried(text).unwrap_err();
             assert!(e.contains(says), "{text} said {e}");
