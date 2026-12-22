@@ -51,6 +51,7 @@ pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: 
     match judge(App::of(front)?, &front.title, asked, said, &before.of(front), ops) {
         Say::Go => Some(Verdict::Free),
         Say::Ask(asks) if asks.does == Does::Trash => Some(Verdict::Ask(Kind::Erase)),
+        Say::Ask(asks) if asks.does == Does::Close => Some(Verdict::Ask(Kind::Close)),
         Say::Ask(_) => Some(Verdict::Ask(Kind::Other)),
         Say::Never(why) => Some(Verdict::Never(why)),
         Say::Other => None,
@@ -138,7 +139,7 @@ pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
     let Some(combo) = Combo::of(&DiveInputOp::KeyCombo { keys: keys.to_vec() }) else { return false };
     match App::of(front) {
         Some(App::Editor) => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s"),
-        Some(App::Files) => combo.makes_a_folder() || combo.looks_in_files() || combo.takes_files(),
+        Some(App::Files) => combo.makes_a_folder() || combo.looks_in_files() || combo.takes_files() || combo.ctrl("w"),
         Some(App::Player) => combo.alt_return() || combo.ctrl("o"),
         Some(App::Calculator) => combo.ctrl("c") || combo.ctrl("v") || combo.undoes(),
         Some(App::Viewer) => combo.looks_at_a_picture(),
@@ -400,7 +401,7 @@ impl Combo {
     /// In Files: up, back and forward, reload, tabs, find, copy, the list and the grid, the size of the icons,
     /// undo, the properties. All of it only looks, or can be taken back.
     fn looks_in_files(&self) -> bool {
-        const WITH_CTRL: [&str; 18] = ["a", "c", "f", "h", "d", "t", "n", "l", "r", "w", "1", "2", "0", "plus", "equal", "minus", "Tab", "Page_Down"];
+        const WITH_CTRL: [&str; 17] = ["a", "c", "f", "h", "d", "t", "n", "l", "r", "1", "2", "0", "plus", "equal", "minus", "Tab", "Page_Down"];
         self.moves()
             || self.plain() && matches!(self.key, "BackSpace" | "F2" | "F5" | "")
             || self.alt && !self.ctrl && !self.superkey && matches!(self.key, "Up" | "Left" | "Right" | "Home")
@@ -661,8 +662,7 @@ fn names_something(ops: &[DiveInputOp]) -> bool {
 
 /// "Renomeia isso para Viagem", "muda o nome para Viagem", "rename it".
 fn asks_to_rename(asked: &str) -> bool {
-    let asked = low(asked);
-    ["nome", "rename"].iter().any(|word| asked.contains(word))
+    orders(asked, &["renomeia", "renomeie", "renomear", "rename", "nome"])
 }
 
 /// A name for a new item, one that the user wrote and that nothing runs by itself.
@@ -690,6 +690,13 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
             let Some(combo) = Combo::of(op) else { return opens() };
             if combo.looks_in_files() || combo.makes_a_folder() || combo.takes_files() && asks_to_move(asked) {
                 Say::Go
+            } else if combo.ctrl("w") {
+                // The last tab takes the window with it, and nobody sees how many there are.
+                if crate::risk::is_window_asked_for(asked, "files", folder, true) {
+                    Say::Go
+                } else {
+                    Say::Ask(Asks { does: Does::Close, what: folder.into(), keys: Some(spoken(&combo)), text: None })
+                }
             } else if combo.takes_files() {
                 if combo.key == "x" { ask_to_press(spoken(&combo), folder) } else { ask(Does::Paste, folder) }
             } else if combo.plain() && combo.key.len() == 1 {
@@ -983,7 +990,7 @@ mod tests {
     fn files_looks_and_moves_but_opens_nothing_unseen() {
         let on = |ops: &[DiveInputOp]| judge(App::Files, "Downloads", "", ops);
         assert_eq!(on(&[press(LEFT, 1)]), Say::Other, "it may be on a button that erases");
-        for op in [keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+1"), keys("ctrl+2"), keys("ctrl+plus"), keys("ctrl+minus"), keys("ctrl+0"), keys("ctrl+z"), keys("ctrl+w"), keys("ctrl+r"), keys("ctrl+Tab"), keys("alt+Return"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
+        for op in [keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+1"), keys("ctrl+2"), keys("ctrl+plus"), keys("ctrl+minus"), keys("ctrl+0"), keys("ctrl+z"), keys("ctrl+r"), keys("ctrl+Tab"), keys("alt+Return"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
             assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
         for op in [press(LEFT, 2), keys("Return"), keys("KP_Enter"), keys("space"), keys("ctrl+Return"), text("nome\n"), press(DiveMouseButton::Right, 1), press(DiveMouseButton::Middle, 1), keys("Menu"), keys("shift+F10")] {
@@ -1004,6 +1011,19 @@ mod tests {
         for asked in ["", "abre a pasta", "não cola nada"] {
             assert_eq!(asks(&judge(App::Files, "Downloads", asked, &[keys("ctrl+v")])), "Colo os arquivos em «Downloads»? Não consigo ver o caminho.", "{asked}");
             assert_eq!(asks(&judge(App::Files, "Downloads", asked, &[keys("ctrl+x")])), "Aperto Ctrl+x em «Downloads»?", "{asked}");
+        }
+        let closes = |asked: &str| judge(App::Files, "Downloads", asked, &[keys("ctrl+w")]);
+        for asked in ["fecha a aba", "fecha a janela", "fecha o Files", "close Files"] {
+            assert_eq!(closes(asked), Say::Go, "{asked}");
+        }
+        for asked in ["", "renomeia para Viagem", "não fecha a janela", "abre a pasta Fotos"] {
+            assert_eq!(asks(&closes(asked)), "Aperto Ctrl+w e fecho o que está na frente?", "{asked}");
+        }
+        for (asked, renames) in [
+            ("muda o nome para Viagem", true), ("renomeia para Viagem", true), ("rename it to Viagem", true),
+            ("não muda o nome", false), ("abre sobrenome.txt", false), ("abre o arquivo sobre o fenômeno Viagem", false),
+        ] {
+            assert_eq!(asks_to_rename(asked), renames, "{asked}");
         }
         for key in ["ctrl+shift+p", "shift+Delete", "ctrl+k"] {
             assert_eq!(on(&[keys(key)]), Say::Other, "{key} opens nothing, so nobody asks for a name");

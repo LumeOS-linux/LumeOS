@@ -4173,11 +4173,20 @@ mod tests {
                 let before = sent();
                 assert_eq!(run(&shared, &[step(&["F2"]), types("Viagem"), key("Return")]).await.error, None);
                 assert_eq!(sent(), before + 3);
-                for keys in [&["ctrl", "2"][..], &["ctrl", "plus"], &["ctrl", "z"], &["ctrl", "w"]] {
+                for keys in [&["ctrl", "2"][..], &["ctrl", "plus"], &["ctrl", "z"]] {
                     shared.lock().await.turn_guard = TurnGuard::default();
                     assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
                 }
                 assert!(shared.lock().await.name_asked.take(Instant::now()).is_none(), "nobody asked for a name to open");
+                // the last tab takes the window with it
+                for (asked, goes) in [("renomeia para Viagem", false), ("fecha a aba", true)] {
+                    shared.lock().await.asked = asked.into();
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    let before = sent();
+                    let error = run(&shared, &[step(&["ctrl", "w"])]).await.error;
+                    assert_eq!((error.is_none(), sent()), (goes, before + usize::from(goes)), "{asked}: {error:?}");
+                    assert!(error.is_none_or(|why| why.starts_with(ONLY_THE_USER) && why.contains("closes")), "{asked}");
+                }
                 desk.lock().unwrap().sent.truncate(1);
                 // and whole, in the three steps of a model: the second Enter opens nothing
                 shared.lock().await.asked = "cria a pasta Viagem".into();

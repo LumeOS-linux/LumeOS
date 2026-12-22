@@ -224,12 +224,14 @@ pub(crate) fn at(path: &str, home: &Path) -> Search {
     };
     let homes = vec![home.to_path_buf()];
     timed(Instant::now() + PATIENCE, move |seen| {
-        let exact = at_now(&whole, &homes).into_iter().map(|found| (COMMON, found)).collect();
+        // Another search hangs there: nothing is known of it.
+        let Some(found) = at_now(&whole, &homes) else { return };
+        let exact = found.into_iter().map(|found| (COMMON, found)).collect();
         *seen.lock().unwrap_or_else(|e| e.into_inner()) = Search { exact, alike: Vec::new(), whole: [true; 2] };
     })
 }
 
-fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
+fn at_now(path: &Path, homes: &[PathBuf]) -> Option<Vec<Found>> {
     let real: Vec<PathBuf> = homes.iter().filter_map(|h| fs::canonicalize(h).ok()).collect();
     // What was written counts too: a path through a closed folder does not come back by a link.
     let open = path.is_absolute() && homes.iter().chain(&real).any(|home| {
@@ -237,7 +239,10 @@ fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
             rest.components().all(|c| matches!(c, std::path::Component::Normal(name) if !is_closed(&low(&name.to_string_lossy()))))
         })
     });
-    open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect()
+    if open && !enter(path) {
+        return None;
+    }
+    Some(open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect())
 }
 
 /// After the Dive said it needs a name, or found more than one, the next thing the user says may be
@@ -638,15 +643,16 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
     }
     let home: Vec<PathBuf> = fs::canonicalize(home).into_iter().collect();
     let all: Vec<PathBuf> = real.iter().chain(&home).cloned().collect();
+    // `false` when it may be the one, and another search hangs on it.
     let hit = |part: usize, path: &Path, called: &str| {
         let exact = is_called(called, &name);
         if !exact && !is_like(called, &name) {
-            return;
+            return true;
         }
         if !enter(path) {
-            return;
+            return false;
         }
-        let Some(found) = inside(path, &all).and_then(|real| look(&real)) else { return };
+        let Some(found) = inside(path, &all).and_then(|real| look(&real)) else { return true };
         let fits = match wanted {
             Wanted::Either => true,
             Wanted::Folder => found.kind == Kind::Folder,
@@ -660,10 +666,11 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
                 seen.alike.push(found.clone());
             }
         });
+        true
     };
     // A root is a folder with a name too: "abre a pasta Downloads".
     for root in &real {
-        hit(COMMON, root, &low(&root.file_name().unwrap_or_default().to_string_lossy()));
+        unread[COMMON] |= !hit(COMMON, root, &low(&root.file_name().unwrap_or_default().to_string_lossy()));
     }
     let mut read = 0;
     for (part, from) in [(COMMON, &real), (REST, &home)] {
@@ -692,7 +699,7 @@ fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until:
                 if part == REST && real.contains(&path) {
                     continue;
                 }
-                hit(part, &path, &called);
+                unread[part] |= !hit(part, &path, &called);
                 enter(&folder);
                 // Never through a link: it may lead anywhere.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !FILLED.contains(&called.as_str()) {
@@ -1349,6 +1356,28 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(look("nota.txt").exact.len(), 1, "it came back");
+    }
+
+    #[test]
+    fn a_file_that_hangs_is_not_said_to_be_missing() {
+        let home = Home::new("hangs-file");
+        let file = home.put("Documents/preso.txt", b"x", 1);
+        let (free, stuck) = mpsc::channel::<()>();
+        let (at_file, began) = (file.clone(), Instant::now());
+        timed(began - PATIENCE * 3, move |_| { enter(&at_file); let _ = stuck.recv(); });
+        while !reading().iter().any(|one| one.path == file) {
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let seen = Mutex::default();
+        find("preso.txt", Wanted::Either, &roots(&home.0, None), &home.0, Instant::now() + Duration::from_secs(60), &seen);
+        let by_name = seen.into_inner().unwrap();
+        let by_path = at("~/Documents/preso.txt", &home.0);
+        for (seen, whole) in [(by_name, [false, true]), (by_path, [false, false])] {
+            assert_eq!((seen.exact.len(), seen.whole), (0, whole));
+            assert!(matches!(next("preso.txt", &seen, &home.0), Next::Say(why) if why.contains("Não terminei")));
+        }
+        drop(free);
     }
 
     #[test]
