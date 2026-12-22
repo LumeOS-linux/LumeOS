@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
-use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, refresh_windows, task_gen};
+use crate::capture::{CapturedFrame, PICTURES_OFF, capture_screen};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, refresh_windows, settled_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::privacy::{self, is_private};
@@ -46,7 +46,6 @@ const MAX_AGENT_STEPS: usize = 240;
 /// Batches for one request of the user. A whole game is one request, one move per batch.
 const MAX_BATCHES_PER_TURN: usize = 80;
 const MAX_AGENT_BATCHES: usize = 120;
-const PICTURE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Time an app gets to react before the first look.
 const FIRST_LOOK: Duration = Duration::from_millis(220);
 const LOOK_EVERY: Duration = Duration::from_millis(90);
@@ -364,71 +363,66 @@ async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene
     scene
 }
 
-/// The picture `dive_look` asks about, and the window it shows. Refused when the user turned
-/// looking off or something private is in it.
+/// A picture of the window in front of `wm`, and that window as it was read after it: the one way for
+/// anything to get to see the screen. What opened or closed inside the window, as the side bar of a
+/// password manager, is only in its tree, so a browser that cannot be read is not shown either.
+/// Without a picture the user reads so, once for each request.
+pub async fn picture(
+    shared: &Arc<Mutex<SharedState>>,
+    wm: &WmState,
+    window_id: Option<&str>,
+    max_dim: Option<u32>,
+) -> Result<(CapturedFrame, Arc<Scene>), String> {
+    let (comp, config, lists) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.config.clone(), st.lists)
+    };
+    let taken = match capture_screen(&comp, wm, &config, window_id, max_dim).await {
+        Ok(frame) => {
+            let now = fresh_wm(shared).await;
+            let scene = read_scene(shared, &now).await;
+            let front = focused_window(&now).filter(|w| w.id == frame.window && privacy::why_unseen(w, &config).is_none());
+            let unread = |w: &WmWindow| privacy::is_browser(w) && scene.mapping.is_none() && !cfg!(test);
+            let shown = front.is_some_and(|w| !unread(w)) && !private_tab(&scene, &config) && shared.lock().await.lists == lists;
+            if shown { Ok((frame, scene)) } else { Err(privacy::NO_PICTURE.to_string()) }
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = &taken {
+        let unseen = focused_window(wm).is_some_and(|w| privacy::why_private(w, &config).is_none() && privacy::runs_commands(w, &config));
+        let why = if err == PICTURES_OFF {
+            PICTURES_OFF
+        } else if unseen {
+            privacy::NOT_LOOKED_AT
+        } else {
+            privacy::NOT_SEEN
+        };
+        shared.lock().await.say_unseen(why);
+    }
+    taken
+}
+
+/// The picture `dive_look` asks about, and the window it shows.
 pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedFrame, String), String> {
     let wm = fresh_wm(shared).await;
-    let config = { shared.lock().await.config.clone() };
-    let win = focused_window(&wm).ok_or("no focused window")?;
-    if !config.share_pictures {
-        return Err("looking at the screen is turned off in the HUD (Picture)".into());
-    }
-    if is_private(win, &config) || covers_private(&wm, win, &config) {
-        return Err(privacy::PRIVATE.into());
-    }
     let started = Instant::now();
-    let capture = capture_screen(&wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
-    let (scene, capture) = tokio::join!(read_scene(shared, &wm), tokio::time::timeout(PICTURE_TIMEOUT, capture));
-    let frame = match capture {
-        Ok(Ok(frame)) => frame,
-        Ok(Err(err)) => {
+    match picture(shared, &wm, None, Some(AIM_CAPTURE_DIM)).await {
+        Ok((frame, _)) => {
+            trace::picture(&frame, "look", shared.lock().await.config.keep_pictures);
+            let window = frame.window.clone();
+            Ok((frame, window))
+        }
+        Err(err) => {
             trace::emit("picture.failed", json!({ "error": err, "ms": started.elapsed().as_millis() as u64 }));
-            return Err(format!("no picture: {err}"));
+            Err(err)
         }
-        Err(_) => {
-            trace::emit("picture.failed", json!({ "error": "timed out", "ms": started.elapsed().as_millis() as u64 }));
-            return Err("no picture: timed out".into());
-        }
-    };
-    let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or(privacy::PRIVATE)?;
-    Ok((frame, win.id.clone()))
+    }
 }
 
-/// Whether a window the user wants kept private is in the picture of `win`. The capture is of a
-/// region of the screen, so anything floating above is in it too.
-fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
-    wm.windows.iter().any(|w| {
-        is_private(w, config)
-            && !w.minimized
-            && w.workspace_id == win.workspace_id
-            && w.x < win.x + win.width
-            && win.x < w.x + w.width
-            && w.y < win.y + win.height
-            && win.y < w.y + w.height
-    })
-}
-
-/// Whether a password manager is open in a tab or side bar of the window `scene` reads: no picture
-/// of it goes to a model.
+/// Whether something private is in the window `scene` reads, such as a password manager in a tab,
+/// the side bar or a button: no picture of it goes to a model.
 pub fn private_tab(scene: &Scene, config: &DiveConfig) -> bool {
     scene.private_tab || scene.shows_tab(|name| privacy::is_private_name(name, config))
-}
-
-/// Drops a picture with a password manager open in a tab or side bar, and files the others.
-async fn keep_public(
-    shared: &Arc<Mutex<SharedState>>,
-    scene: &Scene,
-    picture: Option<CapturedFrame>,
-    trigger: &str,
-) -> Option<CapturedFrame> {
-    let frame = picture?;
-    let config = { shared.lock().await.config.clone() };
-    if private_tab(scene, &config) {
-        trace::emit("picture.failed", json!({ "error": "a private tab is open" }));
-        return None;
-    }
-    trace::picture(&frame, trigger, config.keep_pictures);
-    Some(frame)
 }
 
 /// How much of the page a step may change, which decides how long to wait for it.
@@ -535,7 +529,8 @@ async fn aim_at_element(
     let brake = Brake::admit(shared, &reveal).await?.brake;
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
-        let what = live.covered_by.unwrap_or_default();
+        let config = { shared.lock().await.config.clone() };
+        let what = live.covered_by.filter(|name| !privacy::is_private_name(name, &config)).unwrap_or_else(|| "something else".into());
         return Err(format!("\"{}\" is covered by \"{what}\"", element.name));
     }
     let method = if live.scrolled { format!("{method}+scroll") } else { method.to_string() };
@@ -558,11 +553,7 @@ async fn aim_visually(
         (st.config.clone(), st.aimer.clone())
     };
     let started = Instant::now();
-    let window_id = focused_window(wm).map(|w| w.id.clone());
-    if private_tab(scene, &config) {
-        return Err(privacy::PRIVATE.into());
-    }
-    let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let (frame, _) = picture(shared, wm, None, Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
     let aim = aimer.locate(&config, &frame, description).await;
     trace::emit(
@@ -610,7 +601,14 @@ async fn resolve(
     let wm = fresh_wm(shared).await;
     let config = { shared.lock().await.config.clone() };
     let app = focused_window(&wm).filter(|w| !is_private(w, &config)).map(|w| w.app_id.clone()).unwrap_or_default();
-    let outcome = resolve_inner(shared, target, space, &wm).await;
+    // An element or a mark of before may be of a window that is private by now.
+    let unseen = focused_window(&wm)
+        .filter(|_| target.element.is_some() || target.text.is_some())
+        .and_then(|w| privacy::why_unseen(w, &config));
+    let outcome = match unseen {
+        Some(why) => Err(why.into()),
+        None => resolve_inner(shared, target, space, &wm).await,
+    };
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
         Ok(a) => trace::emit(
@@ -711,7 +709,7 @@ async fn resolve_inner(
         if let Some(element) = scene.find_by_name(text).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") => {
-                    log::debug!("name match for '{text}' failed ({err}); trying vision");
+                    log::debug!("{}", privacy::without_addresses(&format!("name match for '{text}' failed ({err}); trying vision")));
                 }
                 other => return other,
             }
@@ -978,8 +976,9 @@ async fn steps_now(
         return Report::fail(err);
     }
     let halted_before = task_gen(shared).await;
+    let lists = shared.lock().await.lists;
     {
-        let wm = fresh_wm(shared).await;
+        let wm = settled_windows(shared).await.unwrap_or_default();
         let mut st = shared.lock().await;
         if !st.config.enabled {
             return Report::fail(DIVE_OFF);
@@ -1040,8 +1039,6 @@ async fn steps_now(
             now = settle(shared, &now, expect).await;
         }
     }
-    let cache = { shared.lock().await.screen_cache.clone() };
-    cache.invalidate().await;
 
     let after = settle(shared, &now, expect).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
@@ -1051,6 +1048,10 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
+    if st.lists != lists {
+        // What was read is of an app that may be private by now.
+        return Report::fail(privacy::NEUTRAL);
+    }
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
@@ -1306,32 +1307,6 @@ mod tests {
         assert!(matches!(down, Step::Scroll { reach: Reach::By { .. }, pace: Pace::Normal, .. }));
         assert!(parse_step(&json!({"type": "scroll"})).unwrap_err().contains("dy"));
         assert!(parse_step(&json!({"type": "scroll", "to": "moon"})).unwrap_err().contains("moon"));
-    }
-
-    #[test]
-    fn takes_no_picture_under_a_password_manager() {
-        let window = |app: &str, x: i32, workspace: i32, minimized: bool| WmWindow {
-            app_id: app.into(),
-            title: app.into(),
-            pid: std::process::id(),
-            workspace_id: workspace,
-            x,
-            width: 500,
-            height: 500,
-            minimized,
-            ..WmWindow::default()
-        };
-        let config = DiveConfig::default();
-        let page = window("firefox", 0, 1, false);
-        let covered = |other: WmWindow| {
-            let wm = WmState { windows: vec![page.clone(), other], ..WmState::default() };
-            covers_private(&wm, &page, &config)
-        };
-        assert!(covered(window("1password", 400, 1, false)));
-        assert!(!covered(window("1password", 500, 1, false)));
-        assert!(!covered(window("1password", 400, 2, false)));
-        assert!(!covered(window("1password", 400, 1, true)));
-        assert!(!covered(window("kitty", 400, 1, false)));
     }
 
     #[test]

@@ -22,7 +22,7 @@ use tokio::sync::{Mutex, watch};
 use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
-use crate::privacy::{NO_TITLES, screen};
+use crate::privacy::{NO_PICTURE, NO_TITLES, screen};
 use crate::scene::Scene;
 
 /// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
@@ -224,24 +224,16 @@ impl WarmWorkerPool {
             worker.turns_completed > 0,
         );
 
+        let mut content = vec![json!({ "type": "text", "text": text_prompt })];
+        if !frame.base64.is_empty() {
+            let source = json!({ "type": "base64", "media_type": frame.mime_type, "data": frame.base64 });
+            content.insert(0, json!({ "type": "image", "source": source }));
+        }
         let payload = json!({
             "type": "user",
             "message": {
                 "role": "user",
-                "content": [
-                    {
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": frame.mime_type,
-                            "data": frame.base64
-                        }
-                    },
-                    {
-                        "type": "text",
-                        "text": text_prompt
-                    }
-                ]
+                "content": content
             }
         });
 
@@ -394,13 +386,15 @@ fn build_claude_fast_vision_prompt(
         .collect();
 
     let elements = scene.to_prompt();
+    // Said last, for it goes against what the first message told of a picture.
+    let no_picture = if frame.base64.is_empty() { format!("\nNo image is attached. {NO_PICTURE}: give no `x`,`y`.") } else { String::new() };
     if continuing && step_index == 0 {
         return format!(
             "MODE={mode:?} IMAGE={}x{}\n\
              WINDOWS:\n{windows}\
              {elements}\
              USER: {user_prompt}\n\
-             Reply with ONLY valid compact JSON matching the schema (no markdown fences).",
+             Reply with ONLY valid compact JSON matching the schema (no markdown fences).{no_picture}",
             frame.width, frame.height
         );
     }
@@ -435,7 +429,7 @@ fn build_claude_fast_vision_prompt(
          App aliases: {}\n\
          WINDOWS:\n{windows}\
          {elements}\
-         STEP={step_index} USER: {user_prompt}",
+         STEP={step_index} USER: {user_prompt}{no_picture}",
         frame.width,
         frame.height,
         aliases.join("; ")
@@ -486,6 +480,7 @@ mod tests {
             logical_width: 1,
             logical_height: 1,
             target: String::new(),
+            window: String::new(),
         };
         let step = pool
             .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel)

@@ -11,6 +11,11 @@
 3. **Off until the user turns it on:** `lume-comp` lets the Dive act only when `$XDG_CONFIG_HOME/lumeos/dive.json` says `"enabled": true`; a missing, empty or invalid file, or one without the key, means off. Only the user turns it on, with "Control" in the HUD settings; nothing the model can call writes it. The daemon never creates the file.
 4. **The model opens only allowlisted apps:** `dive_open` takes no arguments and starts only a Lume app, a browser from a fixed list, or an alias the user saved; an address goes only to a browser, as `http(s)://host/...`.
    - **Terminals are out of reach**, whatever `dive.json` says (`is_terminal` in `lume-dive-core/safety.rs`): the Dive neither opens one, brings one up, clicks nor types in one, because a terminal runs what it is given. A window counts as one by its `app_id`, its X11 class or the program behind it.
+5. **A private window is not there** (`privacy.rs`): one from the user's list, an incognito one, a file dialog of the portal, or one whose program nobody can tell is in no list, picture, reply, event or trace, and an action on its id gets the answer of an id that does not exist. What cannot be read counts as private.
+   - **Terminals, Pyxis and code editors are told of and never looked at or read**, for what is on them may be a secret. A picture shows only the window in front, and there is none while one of these, or a private window, is in the same place, even below.
+   - Without a picture the request goes on with the list of elements, and the user reads so once.
+   - No title but the one of the window in front goes to a model, and an address only as its domain.
+   - A change of the user's list ends what runs and throws away all that was read, the warm models too.
 3. **3-tier Skydive-speed routing (100% subscription-only AI):**
    - **Tier 0 — Reflex (<20 ms, zero LLM):** unambiguous direct physical commands (`scroll to bottom/top`, `scroll down/up`) execute immediately in Rust with visible Skydive cursor feedback.
    - **Tier 1 — Fast Vision/Action (`haiku`, `effort: low`):** one warm `claude` that gets the screen and answers with a plan, which the daemon carries out. It has no tool of its own.
@@ -99,7 +104,7 @@ Headless Tokio daemon with two modes:
    - Speaks MCP JSON-RPC 2.0 over `stdio` (`initialize`, `tools/list`, `tools/call`).
    - Connects to the running `lume-dived` daemon socket so every tool call updates the live HUD and Guide Canvas:
      - `dive_context`: returns outputs, active workspace, windows (with geometry/focus/app_id), and optional AT-SPI accessibility snapshot of the focused window.
-     - `dive_see`: captures the focused output or a specific window as a compact base64 JPEG (`max_dim <= 1280`, skipping blocklisted windows).
+     - `dive_see`: captures the window in front, and only that, as a compact base64 JPEG (`max_dim <= 1280`). There is no picture when that window, or one in the same place, is private or runs commands (see `privacy.rs`).
      - `dive_guide`: draws GPU click-through annotations (`arrow`, `highlight`, `tooltip`, `ghost_cursor`, `pulse`) on the screen with optional TTL.
      - `dive_clear_overlay`: clears active guide annotations.
      - `dive_act_batch`: acquires/uses an `Act` lease and executes a validated batch of pointer/scroll/key/text operations in `lume-comp` (denied in `Guide` mode or on blocklisted windows).

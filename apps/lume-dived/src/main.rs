@@ -219,7 +219,7 @@ async fn print_scene(check: bool) {
         }
     };
     let client = scene::SceneClient::default();
-    client.learn_browsers(&wm).await;
+    client.learn(&wm).await;
     let scene = client.build(&wm, &session::config()).await;
     print!("{}", scene.to_prompt());
     println!("{}", scene::scene_event(&scene, "cli"));
@@ -231,12 +231,12 @@ async fn print_scene(check: bool) {
         let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
-                    println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, e.name, live.covered_by);
+                    println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, privacy::without_addresses(&e.name), live.covered_by.as_deref().map(privacy::without_addresses));
                 }
                 live.hit_test
             }
             Err(err) => {
-                println!("error    {} {:?}: {err}", e.role, e.name);
+                println!("error    {} {:?}: {err}", e.role, privacy::without_addresses(&e.name));
                 "error"
             }
         };

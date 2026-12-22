@@ -131,6 +131,18 @@ fn marked(pid: u32) -> Option<bool> {
     Some(environ.split(|b| *b == 0).any(|var| var.starts_with(mark.as_bytes())))
 }
 
+/// Whether `pid` is one of `programs`, or was started by one.
+pub(crate) fn comes_from(pid: u32, programs: &[u32]) -> bool {
+    std::iter::successors(Some(pid), |at| parent(*at)).take(64).take_while(|at| *at > 1).any(|at| programs.contains(&at))
+}
+
+/// Whether two processes are of one app: the same one, or both in the sandbox of one Flatpak, where
+/// the bus only sees the proxy of the app.
+pub(crate) fn same_app(a: u32, b: u32) -> bool {
+    let sandbox = |pid| cgroup(pid).filter(|group| group.contains("app-flatpak-"));
+    a != 0 && (a == b || sandbox(a).is_some_and(|group| sandbox(b) == Some(group)))
+}
+
 fn parent(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The name comes in parentheses and may hold anything: the fields start after the last one.
@@ -243,5 +255,17 @@ mod tests {
         for req in [R::McpContext { include_a11y: true }, R::Stop, R::OverlayClear] {
             assert_eq!(Peer::Model.refusal(&req), None, "{req:?}");
         }
+    }
+
+    #[test]
+    fn what_a_program_starts_comes_from_it() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        assert!(comes_from(me, &[me]) && comes_from(child.id(), &[me]));
+        assert!(!comes_from(me, &[child.id()]) && !comes_from(me, &[]));
+        // and it is still another app
+        assert!(same_app(me, me) && !same_app(me, child.id()) && !same_app(0, 0));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

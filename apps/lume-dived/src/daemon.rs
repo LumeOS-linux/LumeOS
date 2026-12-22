@@ -39,11 +39,11 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    AIM_CAPTURE_DIM, Actor, Report, TurnGuard, after_opening, private_tab, refresh_scene, run_steps, scene_for_lookup,
+    AIM_CAPTURE_DIM, Actor, Report, TurnGuard, after_opening, picture, refresh_scene, run_steps,
     scene_now,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
+use crate::capture::CapturedFrame;
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -134,7 +134,6 @@ pub(crate) struct SharedState {
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) comp: LumeCompBackend,
     pub(crate) worker_pool: WarmWorkerPool,
-    pub(crate) screen_cache: ScreenCache,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
     pub(crate) aimer: VisionAimer,
@@ -154,6 +153,10 @@ pub(crate) struct SharedState {
     /// Counts the times the user stopped the Dive (a stop word, Stop, Esc twice, the lock): what
     /// they said before a stop is not carried out after it.
     pub(crate) stops: u64,
+    /// Counts the changes of the user's list of private apps: what was read before one is told to nobody.
+    pub(crate) lists: u64,
+    /// The last request that told the user there was no picture.
+    said_unseen: Option<u64>,
     /// Requests under way that take the controls (`while_connected`).
     holders: usize,
     /// Why the turn that runs was stopped, as the user reads it.
@@ -203,7 +206,6 @@ impl SharedState {
             events_tx,
             comp: session::comp(),
             worker_pool: WarmWorkerPool::new(),
-            screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
             scene_built_at: None,
             aimer: VisionAimer::new(),
@@ -216,6 +218,8 @@ impl SharedState {
             halt: Halt::default(),
             lease_gate: Arc::new(Mutex::new(())),
             stops: 0,
+            lists: 0,
+            said_unseen: None,
             holders: 0,
             stopped_by: None,
             newest_lease: 0,
@@ -325,6 +329,44 @@ impl SharedState {
     fn old_lease(&self) -> u64 {
         let over = !self.turn_open && self.lease.is_none() && self.lease_gate.try_lock().is_ok();
         if over { self.newest_lease } else { 0 }
+    }
+
+    /// Tells the user, once for each request, that it is answered without a picture.
+    pub(crate) fn say_unseen(&mut self, why: &str) {
+        if self.said_unseen.replace(self.turns) != Some(self.turns) {
+            let step = StepEntry { kind: "eyes".into(), detail: why.into() };
+            let _ = self.events_tx.send(DaemonEvent::StepLog { step });
+        }
+    }
+
+    /// The user stops everything that runs, the voice too.
+    fn stop_all(&mut self, why: &'static str) {
+        self.stopped_by = Some(why);
+        self.cancel_turn_and_drop_lease(DivePhase::Idle, Some(why.into()));
+        self.clear_overlays();
+        if let Some(brain) = self.brain_tx.clone() {
+            let _ = brain.try_send(BrainInput::Stop);
+        }
+        if let Some(realtime) = self.realtime_input.as_ref() {
+            let _ = realtime.try_send(SessionInput::Abort);
+        }
+    }
+
+    /// The list of private apps changed: what runs ends, and everything read so far is forgotten, by
+    /// the models too. Each part is a new one, so what is still under way has nowhere to put anything.
+    async fn forget_the_screen(&mut self) {
+        self.lists += 1;
+        self.stop_all(LIST_CHANGED);
+        self.scene_client = self.scene_client.forgetting().await;
+        self.scene_built_at = None;
+        self.worker_pool = WarmWorkerPool::new();
+        self.aimer = VisionAimer::new();
+        self.eyes = VisionAimer::with(look::INSTRUCTIONS);
+        self.marks.forget();
+        self.before_action = None;
+        self.last_capture = None;
+        self.turn_guard = TurnGuard::default();
+        self.agent_guard = TurnGuard::for_agent();
     }
 
     fn halt_motion(&self) {
@@ -490,6 +532,7 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
 const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
+const LIST_CHANGED: &str = "Parei: a lista de apps privados mudou.";
 const LOST: &str = "Parei: perdi o controle da tela.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
@@ -716,6 +759,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
 
         let settings = matches!(req, ClientRequest::GetConfig | ClientRequest::UpdateConfig { .. });
         let takes_controls = matches!(req, ClientRequest::McpCapture { .. } | ClientRequest::McpSteps { .. });
+        let lists = shared.lock().await.lists;
         let owned = Arc::clone(&shared);
         let work = async move {
             match turn {
@@ -735,6 +779,9 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         if settings {
             // They come back from the HUD to be saved, so they go as they are.
             send_line(&mut write_half, &serde_json::to_value(&reply).map_err(io::Error::other)?).await?;
+        } else if shared.lock().await.lists != lists {
+            // It was read under another list of private apps.
+            send_reply(&mut write_half, &DaemonReply::err(privacy::NEUTRAL), hud).await?;
         } else {
             send_reply(&mut write_half, &reply, hud).await?;
         }
@@ -768,13 +815,13 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             {
                 let _ = tts.send(true);
             }
-            if config.share_pictures != st.config.share_pictures {
-                let cache = st.screen_cache.clone();
-                tokio::spawn(async move { cache.invalidate().await });
-            }
+            let lists_changed = config.blocked_app_ids != st.config.blocked_app_ids || config.command_pages != st.config.command_pages;
             st.config = config.clone();
+            if lists_changed {
+                st.forget_the_screen().await;
+            }
             let _ = session::save_config(&st.config);
-            if worker_changed {
+            if worker_changed || lists_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone());
             }
@@ -869,16 +916,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::Stop => {
             let mut st = shared.lock().await;
-            st.stopped_by = Some(ASKED);
-            st.cancel_turn_and_drop_lease(DivePhase::Idle, Some(ASKED.into()));
-            st.clear_overlays();
-            // The voice ends its task too, whichever one runs.
-            if let Some(brain) = st.brain_tx.clone() {
-                let _ = brain.try_send(BrainInput::Stop);
-            }
-            if let Some(realtime) = st.realtime_input.as_ref() {
-                let _ = realtime.try_send(SessionInput::Abort);
-            }
+            st.stop_all(ASKED);
             DaemonReply::ok_status(st.status.clone())
         }
         ClientRequest::OverlayAdd { items } => {
@@ -899,7 +937,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             start_prompt_turn(shared, prompt, mode, engine).await
         }
         ClientRequest::McpContext { include_a11y } => {
-            let wm_state = refresh_windows(shared).await.unwrap_or_default();
+            let wm_state = settled_windows(shared).await.unwrap_or_default();
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
@@ -927,8 +965,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::McpCapture { window_id, max_dim } => {
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
-            let (wm_state, config, screen_cache) = {
-                refresh_windows(shared).await;
+            let wm_state = settled_windows(shared).await.unwrap_or_default();
+            {
                 let mut st = shared.lock().await;
                 let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
                 st.agent_cursor_pos = (cx, cy);
@@ -941,42 +979,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                     color: OverlayColor::Accent,
                     ttl_ms: 4500,
                 }]);
-                (st.wm_state.clone(), st.config.clone(), st.screen_cache.clone())
-            };
-
-            // Fast RAM cache hit (<2 ms!) when speculative capture already ran while user spoke.
-            let cached = if window_id.is_none() {
-                screen_cache.get_fresh(Duration::from_millis(1800)).await
-            } else {
-                None
-            };
-
-            let capture_res = match cached {
-                // A frame from the cache is checked again against now (R2-B6b).
-                Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
-                None => {
-                    let res = capture_screen(&wm_state, &config, window_id.as_deref(), max_dim).await;
-                    if let Ok(ref frame) = res
-                        && window_id.is_none()
-                    {
-                        screen_cache.store(frame.clone()).await;
-                    }
-                    res
-                }
-            };
-
-            // A password manager in a tab is not in the window list: the page tree shows it.
-            let capture_res = match capture_res {
-                Ok(frame) => {
-                    let scene = scene_for_lookup(shared, &wm_state).await;
-                    if private_tab(&scene, &config) {
-                        Err(privacy::PRIVATE.to_string())
-                    } else {
-                        Ok(frame)
-                    }
-                }
-                err => err,
-            };
+            }
+            let capture_res = picture(shared, &wm_state, window_id.as_deref(), max_dim).await.map(|(frame, _)| frame);
             match capture_res {
                 Ok(frame) => {
                     {
@@ -993,7 +997,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                     }
                     DaemonReply::ok_payload(serde_json::to_value(frame).unwrap_or_default())
                 }
-                Err(err) => DaemonReply::err(err),
+                Err(err) => {
+                    // Its points are of no picture any more.
+                    shared.lock().await.last_capture = None;
+                    DaemonReply::err(err)
+                }
             }
         }
         ClientRequest::McpSteps { steps, reason, coord_space } => {
@@ -1136,7 +1144,6 @@ async fn execute_mcp_open(
         Ok(_child) => {
             let desc = opened(&bin, url.as_deref());
             let mut st = shared.lock().await;
-            let cache = st.screen_cache.clone();
             let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
             st.agent_cursor_pos = (cx, cy);
             st.push_overlays(vec![OverlayItem::GhostCursor {
@@ -1155,7 +1162,6 @@ async fn execute_mcp_open(
                 },
             });
             drop(st);
-            cache.invalidate().await;
             DaemonReply::ok_payload(json!({ "launched": desc }))
         }
         Err(err) if err == STOPPED => DaemonReply::err(err),
@@ -1452,12 +1458,13 @@ pub(crate) fn may_be_shown(why: &str) -> bool {
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
-/// a terminal: its title can say "chrome" too, and an unknown program may be one.
-fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmWindow> {
+/// a terminal: its title can say "chrome" too, and an unknown program may be one. Nor a private one.
+fn open_window<'a>(wm: &'a WmState, config: &DiveConfig, names: &[String]) -> Option<&'a lume_wm::WmWindow> {
     wm.windows.iter().find(|w| {
         let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
         names.iter().any(|name| app.contains(name) || title.contains(name))
             && hands_off(w).is_none_or(may_be_shown)
+            && !privacy::is_private(w, config)
     })
 }
 
@@ -1485,7 +1492,7 @@ pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> Option<
     };
     let now = comp.snapshot().await.ok();
     if let Some(now) = &now {
-        scenes.learn_browsers(now).await;
+        scenes.learn(now).await;
     }
     let mut st = shared.lock().await;
     match &now {
@@ -1493,6 +1500,33 @@ pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> Option<
         None => st.wm_state = WmState::default(),
     }
     now
+}
+
+/// [`refresh_windows`] for the start of a request. A browser window that just opened takes a moment until
+/// its tree says whether it is incognito: it is read again, for 2 s at most, and the user reads why.
+pub(crate) async fn settled_windows(shared: &Arc<Mutex<SharedState>>) -> Option<WmState> {
+    let now = refresh_windows(shared).await;
+    settle(shared, now).await
+}
+
+async fn settle(shared: &Arc<Mutex<SharedState>>, now: Option<WmState>) -> Option<WmState> {
+    const PAUSE: Duration = Duration::from_millis(100);
+    let mut now = now?;
+    let config = { shared.lock().await.config.clone() };
+    if !privacy::may_soon_be_told(&now, &config) {
+        return Some(now);
+    }
+    {
+        let step = StepEntry { kind: "eyes".into(), detail: privacy::STILL_READING.into() };
+        let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+    }
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until && privacy::may_soon_be_told(&now, &config) {
+        tokio::time::sleep(PAUSE).await;
+        now = refresh_windows(shared).await?;
+    }
+    privacy::waited_for(&now, &config);
+    Some(now)
 }
 
 fn command_exists(name: &str) -> bool {
@@ -1667,8 +1701,11 @@ async fn start_prompt_turn(
         (st.turns, st.stops)
     };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
-        let focus_read = refresh_windows(shared).await.is_some();
+    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool) = {
+        // What a shortcut is for is in front now, and not after a wait for a new window.
+        let first = refresh_windows(shared).await;
+        let asked = first.as_ref().and_then(in_front).map(|w| w.id.clone());
+        let focus_read = settle(shared, first).await.is_some_and(|now| in_front(&now).map(|w| w.id.clone()) == asked);
         let mut st = shared.lock().await;
         if st.turns != turn {
             // Another prompt took over while the windows were read.
@@ -1746,7 +1783,7 @@ async fn start_prompt_turn(
                 reply,
             }) => {
                 // Check if a window for this app is already open -> focus in ~10 ms!
-                let existing_win = open_window(&st.wm_state, &match_tokens);
+                let existing_win = open_window(&st.wm_state, &st.config, &match_tokens);
                 let existing_id = existing_win.map(|w| w.id.clone());
                 let comp = st.comp.clone();
                 let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
@@ -1845,10 +1882,6 @@ async fn start_prompt_turn(
             ttl_ms: 12_000,
         }]);
 
-        // Speculatively start a fresh screen capture RIGHT NOW in parallel if cache is stale!
-        st.screen_cache
-            .trigger_speculative(st.wm_state.clone(), st.config.clone());
-
         st.broadcast_status();
         let _ = st.events_tx.send(DaemonEvent::StepLog {
             step: StepEntry {
@@ -1871,7 +1904,6 @@ async fn start_prompt_turn(
             route,
             cancel_rx,
             st.worker_pool.clone(),
-            st.screen_cache.clone(),
         )
     };
 
@@ -1889,7 +1921,6 @@ async fn start_prompt_turn(
             run_claude_skydive_loop(
                 Arc::clone(&shared_clone),
                 worker_pool,
-                screen_cache,
                 config,
                 mode,
                 prompt,
@@ -1934,12 +1965,11 @@ async fn start_prompt_turn(
 }
 
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
-/// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
+/// captures the window in front, sends base64 JPEG inline,
 /// gets compact JSON plan in ~1.9s, and executes actions + ElevenLabs TTS IN PARALLEL!
 async fn run_claude_skydive_loop(
     shared: Arc<Mutex<SharedState>>,
     worker_pool: WarmWorkerPool,
-    screen_cache: ScreenCache,
     config: DiveConfig,
     mode: DiveMode,
     prompt: String,
@@ -1957,45 +1987,34 @@ async fn run_claude_skydive_loop(
             break;
         }
 
-        // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
-        let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
-            let cached = if step_idx == 0 {
-                screen_cache.get_fresh(Duration::from_millis(1800)).await
-            } else {
-                None
-            };
-            let wm_now = refresh_windows(&shared).await.unwrap_or_default();
-            let fr = match cached {
-                Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
-                None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
-            };
-            (wm_now, fr)
+        let wm_state = settled_windows(&shared).await.unwrap_or_default();
+        if let Some(why) = in_front(&wm_state).and_then(|w| privacy::why_private(w, &config)) {
+            overall_ok = false;
+            final_say = why.into();
+            break;
+        }
+        // Without a picture there is still the list of elements, and what the model can open.
+        let (frame, scene) = match picture(&shared, &wm_state, None, Some(AIM_CAPTURE_DIM)).await {
+            Ok((frame, scene)) => {
+                trace::emit("scene.built", crate::scene::scene_event(&scene, "claude_fast"));
+                (frame, scene)
+            }
+            Err(_) => (CapturedFrame::default(), refresh_scene(&shared, "claude_fast").await),
         };
-
-        let scene: Arc<Scene> = refresh_scene(&shared, "claude_fast").await;
-        let frame_res = frame_res.and_then(|f| {
-            if private_tab(&scene, &config) { Err(privacy::PRIVATE.to_string()) } else { Ok(f) }
+        shared.lock().await.last_capture = (!frame.base64.is_empty()).then(|| LastCaptureBounds {
+            image_w: f64::from(frame.width),
+            image_h: f64::from(frame.height),
+            logical_x: f64::from(frame.logical_x),
+            logical_y: f64::from(frame.logical_y),
+            logical_w: f64::from(frame.logical_width),
+            logical_h: f64::from(frame.logical_height),
+            captured_at: Instant::now(),
         });
-        let frame = match frame_res {
-            Ok(f) => {
-                let mut st = shared.lock().await;
-                st.last_capture = Some(LastCaptureBounds {
-                    image_w: f64::from(f.width),
-                    image_h: f64::from(f.height),
-                    logical_x: f64::from(f.logical_x),
-                    logical_y: f64::from(f.logical_y),
-                    logical_w: f64::from(f.logical_width),
-                    logical_h: f64::from(f.logical_height),
-                    captured_at: Instant::now(),
-                });
-                f
-            }
-            Err(err) => {
-                overall_ok = false;
-                final_say = err;
-                break;
-            }
-        };
+        if *cancel_rx.borrow() {
+            overall_ok = false;
+            final_say = "Cancelled by user.".into();
+            break;
+        }
 
         let plan = match worker_pool
             .run_claude_inline_vision_step(
@@ -2050,7 +2069,6 @@ async fn run_claude_skydive_loop(
         }
 
         // Execute window action / open app / pointer+keyboard ops in Act mode
-        let mut mutated_ui = false;
         if mode == DiveMode::Act {
             if let Some(ref open) = plan.open {
                 let opened =
@@ -2061,13 +2079,11 @@ async fn run_claude_skydive_loop(
                     final_say = err;
                     break;
                 }
-                mutated_ui = true;
             }
             if let Some(ref win_val) = plan.window
                 && let Ok(act) = serde_json::from_value::<lume_wm::WmAction>(win_val.clone())
             {
                 let done = execute_window_action(&shared, act).await;
-                mutated_ui = true;
                 if let Some(err) = done.error {
                     overall_ok = false;
                     final_say = err;
@@ -2077,17 +2093,12 @@ async fn run_claude_skydive_loop(
             if !plan.ops.is_empty() {
                 let res =
                     run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice).await;
-                mutated_ui = true;
                 if let Some(err) = res.error {
                     overall_ok = false;
                     final_say = err;
                     break;
                 }
             }
-        }
-
-        if mutated_ui {
-            screen_cache.invalidate().await;
         }
 
         if !plan.continue_loop || mode != DiveMode::Act {
@@ -2290,9 +2301,7 @@ async fn act_batch_now(
         st.push_overlays(visual_items);
         st.broadcast_status();
     }
-    let cache = st.screen_cache.clone();
     drop(st);
-    cache.invalidate().await;
     trace::emit(
         "input.sent",
         json!({ "backend": result.as_ref().ok(), "ops": trace::without_typing(&json!(ops)), "error": result.as_ref().err() }),
@@ -2466,8 +2475,14 @@ async fn dispatch_to(
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let admitted = Brake::admit(shared, &Action::Input(ops)).await;
-    if let Some(only) = only
+    // An off or stopped Dive asks lume-comp for nothing.
+    Brake::admit(shared, &Action::Lease).await?;
+    // The tab in front may be another one since the last step. Whoever stops the Dive meanwhile is
+    // heard: the door comes after this.
+    let read = refresh_windows(shared).await.is_some();
+    let asked = if read { Action::Input(ops) } else { Action::Lease };
+    let admitted = Brake::admit(shared, &asked).await;
+    if let Some(only) = only.filter(|_| read)
         && !admitted.as_ref().is_ok_and(|a| a.target.as_deref() == Some(only))
         && in_front(&shared.lock().await.wm_state).is_none_or(|w| w.id != only)
     {
@@ -2490,10 +2505,10 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    let result = lease.send(ops.to_vec(), target).await;
+    let result = if read { lease.send(ops.to_vec(), target).await } else { Err(io::Error::other(FRONT_UNREAD)) };
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
-        own if own == STOPPED => own,
+        own if own == STOPPED || own == FRONT_UNREAD => own,
         err => format!("lume-comp input batch rejected: {err}"),
     })
 }
@@ -2523,7 +2538,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
     let refused =
-        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && may_be_shown(why)));
+        |w: &lume_wm::WmWindow| privacy::why_hands_off(w, config).filter(|why| !(only_scrolls && may_be_shown(why)));
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -2940,6 +2955,7 @@ async fn handle_voice_tool(shared: Arc<Mutex<SharedState>>, call: RealtimeToolCa
 pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str, arguments: &serde_json::Value) -> RealtimeToolResult {
     let started = Instant::now();
     trace::emit("tool.call", json!({ "tool": name, "arguments": trace::without_typing(arguments) }));
+    let lists = shared.lock().await.lists;
     // Esc twice must stop the task during a look as well (R2-B5a).
     arm_kill_switch(shared).await;
     let shared = Arc::clone(shared);
@@ -2985,6 +3001,9 @@ pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str,
         }
         other => RealtimeToolResult::text(json!({ "ok": false, "error": format!("unknown step {other}") })),
     };
+    if shared.lock().await.lists != lists {
+        result = RealtimeToolResult::text(json!({ "ok": false, "error": privacy::NEUTRAL }));
+    }
     // The model hears it.
     let output = serde_json::from_str(&result.output).unwrap_or_default();
     result.output = privacy::outside(output, false).to_string();
@@ -3572,9 +3591,6 @@ pub(crate) mod tests {
             st.config.claude_bin = Some(claude.bin.clone());
             st.events_tx.subscribe()
         };
-        // the picture of the screen, which nobody can take here
-        let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
-        shared.lock().await.screen_cache.clone().store(screen).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
         let (ok, summary) = finished(&mut events).await;
         let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
@@ -4249,11 +4265,13 @@ pub(crate) mod tests {
         // "abre o chrome" goes to the browser, not to what only says so
         let mut both = wm(0);
         both.windows[0].title = "chrome".into();
-        assert!(open_window(&both, &["chrome".into()]).is_none());
-        both.windows.push(window("11", "google-chrome", (0, 0, 800, 600), false));
+        assert!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).is_none());
+        both.windows.push(WmWindow { title: "Loja - Google Chrome".into(), ..window("11", "google-chrome", (0, 0, 800, 600), false) });
+        assert!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).is_none(), "it may be an incognito one");
+        privacy::learn(&both, &[(installed_app(), "Loja - Google Chrome")]);
         both.windows.push(window("12", "asterly-pyxis", (0, 0, 800, 600), false));
-        assert_eq!(open_window(&both, &["chrome".into()]).unwrap().id, "11");
-        assert_eq!(open_window(&both, &["pyxis".into()]).unwrap().id, "12", "Pyxis still comes up");
+        assert_eq!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).unwrap().id, "11");
+        assert_eq!(open_window(&both, &DiveConfig::default(), &["pyxis".into()]).unwrap().id, "12", "Pyxis still comes up");
         let focus = lume_wm::WmAction::FocusWindow { id: "10".into() };
         assert_eq!(shows_a_terminal(&wm(0), &focus), Some(UNKNOWN_PROGRAM));
         assert_eq!(input_target(&wm(0), &DiveConfig::default(), &key()), Err(UNKNOWN_PROGRAM.to_string()));
@@ -4494,7 +4512,7 @@ sys.stdin.read()
             let mut w = window("10", app_id, (0, 0, 800, 600), true);
             w.pid = pid;
             let (names, _) = names_of(&w);
-            let private = names.iter().any(|name| is_terminal(name) || is_window_blocked(name, "", &config));
+            let private = names.iter().any(|name| is_terminal(name) || lume_dive_core::is_window_blocked(name, "", &config));
             (private, names.iter().any(|name| is_terminal(name)), kinds_of_touch(app_id, pid))
         };
         // known by its `app_id`
@@ -4519,7 +4537,7 @@ sys.stdin.read()
                 }
                 let (private, is_one, touched) = seen("org.gnome.texteditor", app.id());
                 assert!(private, "{name}, removed: {gone}");
-                assert_eq!((is_one, touched), (terminal, if terminal { NOTHING } else { SHOWS }), "{name}, removed: {gone}");
+                assert_eq!((is_one, touched), (terminal, if terminal { NOTHING } else { VAULT }), "{name}, removed: {gone}");
             }
             let _ = (app.kill(), app.wait());
         }
@@ -4545,7 +4563,7 @@ sys.stdin.read()
         let input = |op: DiveInputOp| input_target(&wm, &DiveConfig::default(), &[op]).is_ok();
         let keys = |keys: &[&str]| input(DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() });
         [
-            open_window(&wm, &[app_id.into()]).is_some(),
+            open_window(&wm, &DiveConfig::default(), &[app_id.into()]).is_some(),
             shows_a_terminal(&wm, &lume_wm::WmAction::FocusWindow { id: "10".into() }).is_none(),
             input(DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }),
             input(DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }),
@@ -4559,6 +4577,8 @@ sys.stdin.read()
     const ALL: [bool; 9] = [true; 9];
     const SHOWS: [bool; 9] = [true, true, true, false, false, false, false, false, false];
     const NOTHING: [bool; 9] = [false; 9];
+    /// It does not come up by its name, nor scrolls; `brake.rs` refuses the window action.
+    const VAULT: [bool; 9] = [false, true, false, false, false, false, false, false, false];
 
     #[test]
     fn how_sure_the_program_is_decides_what_the_dive_does_to_it() {
@@ -4773,6 +4793,8 @@ sys.stdin.read()
     /// back whether the model got it, how many batches the compositor received, and whether the
     /// Dive spoke.
     async fn says(name: &str, prompt: &str, states: Vec<Option<WmState>>) -> (bool, usize, bool) {
+        // none at all is a compositor that does not say
+        let states = if states.is_empty() { vec![None] } else { states };
         let (sock, seen) = fake_comp_showing(name, "ok", states);
         let shared = acting(&sock);
         let claude = FakeCli::new(name);
@@ -4894,14 +4916,18 @@ sys.stdin.read()
 
     /// Two windows, `front` before the other.
     fn two_windows(front: &str) -> WmState {
-        let at = |id: &str, app: &str| window(id, app, (0, 0, 800, 600), id == front);
+        let at = |id: &str, app: &str| WmWindow { title: format!("Loja - {app}"), ..window(id, app, (0, 0, 800, 600), id == front) };
         let windows = vec![at("1", "firefox"), at("2", "google-chrome"), at("3", "bitwarden")];
+        // no incognito one
+        privacy::learn(&WmState { windows: windows.clone(), ..WmState::default() }, &[(installed_app(), "Loja - google-chrome")]);
         WmState { windows, focused_window: Some(front.into()), ..WmState::default() }
     }
 
     /// What the compositor was asked to do, what the user read at the end, and whether anything on the
     /// screen or in the steps said that the Dive acted, after `prompt` with the windows of `states`.
     async fn asks(name: &str, prompt: &str, states: Vec<Option<WmState>>) -> (Vec<Value>, Option<String>, bool) {
+        // none at all is a compositor that does not say
+        let states = if states.is_empty() { vec![None] } else { states };
         let (sock, seen) = fake_comp_showing(name, "ok", states);
         let shared = acting(&sock);
         let claude = FakeCli::new(name);
@@ -5386,6 +5412,254 @@ sys.stdin.read()
             }
             assert!(seen.lock().unwrap().iter().all(|r| r["op"] != "action"));
         }
+    }
+
+    /// What only a terminal, or Pyxis, has on it.
+    const ORDER: &str = "girafa-no-terminal-4";
+
+    /// Firefox in front, and `app` in the place that `place` says.
+    fn screen_with(app: &str, place: &str) -> WmState {
+        let front = place == "in front";
+        let rect = match place {
+            "beside" => (800, 0, 800, 600),
+            "on top" => (400, 300, 700, 500),
+            _ => (0, 0, 800, 600),
+        };
+        let order = WmWindow { title: format!("{ORDER} ~/cofre"), floating: place == "on top", ..window("7", app, rect, front) };
+        let page = WmWindow { title: "Loja".into(), ..window("1", "firefox", (0, 0, 800, 600), !front) };
+        WmState {
+            windows: if place == "covered" { vec![page, order] } else { vec![order, page] },
+            workspaces: vec![WmWorkspace { id: 1, active: true, ..WmWorkspace::default() }],
+            focused_window: Some(if front { "7" } else { "1" }.into()),
+            ..WmState::default()
+        }
+    }
+
+    /// The tree of the window in front of [`screen_with`]: nobody may read the one of `app`.
+    fn tree_with(place: &str) -> SceneClient {
+        let name = if place == "in front" { format!("{ORDER} rm -rf") } else { "Comprar".to_string() };
+        SceneClient::made_up(vec![crate::scene::tests::element(&name, 10.0, 10.0, false)], &[])
+    }
+
+    /// A whole request to the quick model, which wants to look `looks` times: what it was sent, what
+    /// the user reads on the way, and the end.
+    async fn a_request(name: &str, wm: WmState, scenes: SceneClient, looks: usize) -> (String, Vec<String>, (bool, String)) {
+        let (sock, _) = fake_comp_showing(name, "ok", vec![Some(wm.clone())]);
+        let shared = acting(&sock);
+        let told = std::env::temp_dir().join(format!("lume-dived-asked-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&told);
+        let answer = |more: bool| json!({ "type": "result", "result": json!({ "say": "ok", "continue_loop": more }).to_string() });
+        let script = format!(
+            "n=0; while read -r line; do printf '%s\\n' \"$line\" >> {}; n=$((n+1)); if [ $n -lt {looks} ]; then echo '{}'; else echo '{}'; fi; done",
+            told.display(), answer(true), answer(false)
+        );
+        let claude = FakeCli::saying(name, &script);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.wm_state = wm;
+            st.scene_client = scenes;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        let mut steps = Vec::new();
+        let end = loop {
+            match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.expect("it ends").unwrap() {
+                DaemonEvent::StepLog { step } => steps.push(step.detail),
+                DaemonEvent::TurnFinished { ok, summary } => break (ok, summary),
+                _ => {}
+            }
+        };
+        (fs::read_to_string(&told).unwrap_or_default(), steps, end)
+    }
+
+    #[tokio::test]
+    async fn nothing_on_a_terminal_or_in_pyxis_is_seen_or_read() {
+        use crate::capture::tests::{PICTURE, TAKEN};
+        keep_the_journal();
+        for app in ["foot", "asterly-pyxis"] {
+            for place in ["in front", "on top", "covered", "beside"] {
+                TAKEN.set(Some(Vec::new()));
+                let name = format!("orders-{app}-{}", place.replace(' ', "-"));
+                let mut told = everything_told(&name, screen_with(app, place), |st| st.scene_client = tree_with(place)).await;
+                told.push(("a request".into(), a_request(&format!("{name}-asked"), screen_with(app, place), tree_with(place), 1).await.0));
+                told.extend(written(ORDER));
+                let found: Vec<_> = told.iter().filter(|(_, text)| text.contains(ORDER)).collect();
+                assert!(found.is_empty(), "{app} {place}: {found:#?}");
+                // and no picture has it, not even one that is thrown away
+                let taken = TAKEN.take().unwrap();
+                let seen: Vec<_> = told.iter().filter(|(_, text)| text.contains(PICTURE)).map(|(way, _)| way.as_str()).collect();
+                if place == "beside" {
+                    assert!(taken.iter().all(|place| *place == [0, 0, 800, 600]), "{taken:?}");
+                    assert!(seen.contains(&"a request") && seen.contains(&"McpCapture { window_id: None, max_dim: None }"), "{seen:?}");
+                } else {
+                    assert!(taken.is_empty() && seen.is_empty(), "{app} {place}: {taken:?} {seen:?}");
+                }
+                // it is no secret that it is there, for one may ask to bring it up
+                let context = &told.iter().find(|(way, _)| way == "McpContext { include_a11y: false }").unwrap().1;
+                assert!(context.contains(app), "{context}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_picture_the_request_goes_on_and_the_user_reads_it_once() {
+        use crate::capture::tests::{PICTURE, TAKEN};
+        let said = |steps: &[String], what: &str| steps.iter().filter(|step| *step == what).count();
+        TAKEN.set(Some(Vec::new()));
+        let (told, steps, end) = a_request("once-seen", screen_with("foot", "beside"), tree_with("beside"), 3).await;
+        assert!(told.lines().count() == 3 && told.lines().all(|line| line.contains(PICTURE) && !line.contains(privacy::NO_PICTURE)), "{told}");
+        assert_eq!((end.0, said(&steps, privacy::NOT_SEEN)), (true, 0));
+        // three looks, and it reads so once
+        let (told, steps, end) = a_request("once-over", screen_with("foot", "on top"), tree_with("on top"), 3).await;
+        assert!(told.lines().count() == 3 && told.lines().all(|line| !line.contains("base64") && line.contains(privacy::NO_PICTURE) && line.contains("Comprar")), "{told}");
+        assert_eq!((end.0, said(&steps, privacy::NOT_SEEN)), (true, 1), "{steps:?}");
+        // the window in front is the terminal: why, and no list either
+        let (told, steps, end) = a_request("once-front", screen_with("foot", "in front"), tree_with("in front"), 1).await;
+        assert!(told.contains(privacy::NO_PICTURE) && !told.contains("base64"), "{told}");
+        assert_eq!((end.0, said(&steps, privacy::NOT_LOOKED_AT), said(&steps, privacy::NOT_SEEN)), (true, 1, 0), "{steps:?}");
+        // and with a private one in front nobody is asked
+        let (told, _, end) = a_request("once-private", private_screen("2"), tree_with("beside"), 1).await;
+        assert_eq!((told.as_str(), end), ("", (false, privacy::PRIVATE.to_string())));
+        assert_eq!(TAKEN.take().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_approved_after_it_was_taken_and_never_kept() {
+        use crate::capture::tests::{PICTURE, TAKEN};
+        let (sock, _) = fake_comp("approved", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = private_screen("1");
+        TAKEN.set(Some(Vec::new()));
+        let button = |name: &str| crate::scene::tests::element(name, 10.0, 10.0, false);
+        let look = |id: Option<&str>| ClientRequest::McpCapture { window_id: id.map(String::from), max_dim: None };
+        // R-SAIDAS A2 and A5: the popup or the menu of a password manager in a public window
+        let entry = crate::scene::Element { role: "menuitem", ..button("Bitwarden: preencher") };
+        for (elements, documents) in [(vec![entry], vec![]), (vec![button("Comprar")], vec!["1Password"])] {
+            let documents: Vec<&str> = documents;
+            shared.lock().await.scene_client = SceneClient::made_up(elements, &documents);
+            let replies = on_the_socket(&shared, &[look(None), ClientRequest::McpContext { include_a11y: true }]).await;
+            assert!(!replies[0].contains(PICTURE) && replies[0].contains(privacy::NO_PICTURE), "{replies:?}");
+            assert!(!replies[1].contains("Bitwarden") && !replies[1].contains("1Password"), "{replies:?}");
+        }
+        assert_eq!(TAKEN.with_borrow(|taken| taken.as_ref().unwrap().len()), 2, "each was taken, and thrown away");
+        // it closed: the answer is a new picture, and not one of before. The button that is always in the
+        // bar hides no window, and is not in the list
+        shared.lock().await.scene_client = SceneClient::made_up(vec![button("Bitwarden"), button("Comprar")], &[]);
+        for taken in [3, 4] {
+            let replies = on_the_socket(&shared, &[look(None), ClientRequest::McpContext { include_a11y: true }]).await;
+            assert!(replies[0].contains(PICTURE), "{replies:?}");
+            assert!(replies[1].contains("Comprar") && !replies[1].contains("Bitwarden"), "{replies:?}");
+            assert_eq!(TAKEN.with_borrow(|all| all.as_ref().unwrap().len()), taken);
+        }
+        // A6: by its id a private window is one that is not there, and there is no picture of the monitor
+        let replies = on_the_socket(&shared, &["2", "3", "4", "5", "6", "99"].map(|id| look(Some(id)))).await;
+        assert!(replies.iter().all(|reply| *reply == replies[0] && !reply.contains(PICTURE)), "{replies:?}");
+        assert_eq!(TAKEN.take().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_becomes_pyxis_is_neither_seen_nor_touched() {
+        use crate::capture::tests::{PICTURE, TAKEN};
+        let tab = |title: &str| {
+            let mut wm = screen_with("lume-files", "beside");
+            wm.windows[1].title = format!("{title} — Mozilla Firefox");
+            wm
+        };
+        let pyxis = tab(&format!("{ORDER} - Pyxis"));
+        TAKEN.set(Some(Vec::new()));
+        // between the decision and the picture
+        let (sock, _) = fake_comp_showing("tab-picture", "ok", vec![Some(tab("Loja")), Some(pyxis.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.scene_client = tree_with("in front");
+        let look = [ClientRequest::McpCapture { window_id: None, max_dim: None }, ClientRequest::McpContext { include_a11y: true }];
+        let replies = on_the_socket(&shared, &look).await;
+        assert!(!replies[0].contains(PICTURE) && replies[0].contains(privacy::NO_PICTURE), "{replies:?}");
+        assert!(!replies[1].contains(ORDER) && replies[1].contains(privacy::NOT_LOOKED_AT), "{replies:?}");
+        assert_eq!(TAKEN.take().unwrap().len(), 1, "it was taken, and thrown away");
+        let scene = refresh_scene(&shared, "test").await;
+        assert_eq!((scene.title.as_str(), scene.elements.len()), ("Pyxis", 0), "only what it is");
+        // between two steps
+        let (sock, seen) = fake_comp_showing("tab-steps", "ok", vec![Some(tab("Loja")), Some(pyxis)]);
+        let shared = acting(&sock);
+        assert!(dispatch_ops(&shared, &key()).await.is_ok());
+        assert_eq!(dispatch_ops(&shared, &key()).await.unwrap_err(), AGENTS_OFF);
+        assert_eq!(inputs(&seen), 1);
+        // and by its address alone, which only the tree has
+        let (sock, _) = fake_comp_showing("tab-address", "ok", vec![Some(tab("Conversa por endereço"))]);
+        let shared = acting(&sock);
+        shared.lock().await.scene_client = SceneClient::made_up(vec![crate::scene::tests::element(ORDER, 10.0, 10.0, false)], &["http://127.0.0.1:4751/c/1"]);
+        assert!(!on_the_socket(&shared, &look[1..]).await[0].contains(ORDER));
+        assert_eq!(dispatch_ops(&shared, &key()).await.unwrap_err(), AGENTS_OFF);
+    }
+
+    #[tokio::test]
+    async fn a_new_list_of_private_apps_counts_at_once() {
+        const FRIEND: &str = "girafa-amiga-6";
+        let mut wm = screen_with("lume-files", "beside");
+        wm.windows[1] = WmWindow { title: format!("Ana {FRIEND}"), ..window("1", "org.signal.Signal", (0, 0, 800, 600), true) };
+        let (sock, _) = fake_comp_showing("new-list", "ok", vec![Some(wm.clone())]);
+        let shared = acting(&sock);
+        let told = std::env::temp_dir().join(format!("lume-dived-list-{}", std::process::id()));
+        let _ = fs::remove_file(&told);
+        let answer = json!({ "type": "result", "result": json!({ "say": FRIEND, "continue_loop": true }).to_string() });
+        let claude = FakeCli::saying("new-list", &format!("while read -r line; do printf '%s\\n' \"$line\" >> {}; sleep 1; echo '{answer}'; done", told.display()));
+        let events = {
+            let mut st = shared.lock().await;
+            st.wm_state = wm;
+            st.scene_client = SceneClient::made_up(vec![crate::scene::tests::element(FRIEND, 10.0, 10.0, false)], &[]);
+            st.config.claude_bin = Some(claude.bin.clone());
+            drop(st);
+            listen(&shared).await
+        };
+        let read = || fs::read_to_string(&told).unwrap_or_default();
+        assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
+        for _ in 0..200 {
+            if read().contains(FRIEND) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(read().contains(FRIEND), "it was public until now");
+        let (old, id) = {
+            let st = shared.lock().await;
+            let scene = st.scene_client.latest().await.unwrap();
+            (st.scene_client.clone(), scene.elements[0].id)
+        };
+        assert!(old.lookup(id).await.is_some());
+
+        let mut config = shared.lock().await.config.clone();
+        config.blocked_app_ids.push("signal".into());
+        let sent = events.lock().unwrap().len();
+        assert!(dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await.ok);
+        let asked = read().lines().count();
+        let requests = [ClientRequest::McpContext { include_a11y: true }, ClientRequest::McpCapture { window_id: Some("1".into()), max_dim: None }, ClientRequest::GetStatus];
+        let mut out = on_the_socket(&shared, &requests).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        out.extend(events.lock().unwrap().iter().skip(sent).cloned());
+        assert!(out.iter().all(|text| !text.contains(FRIEND) && !text.to_lowercase().contains("signal")), "{out:#?}");
+        assert!(out.iter().any(|text| text.contains("turn_finished") && text.contains(LIST_CHANGED)), "{out:#?}");
+        assert_eq!(read().lines().count(), asked, "and no model was asked again");
+        let st = shared.lock().await;
+        assert!(st.scene_client.lookup(id).await.is_none() && st.before_action.is_none() && st.last_capture.is_none());
+    }
+
+    #[tokio::test]
+    async fn no_shortcut_brings_up_or_types_in_a_private_window() {
+        // R-SAIDAS A10.1 and A1
+        let config = DiveConfig::default();
+        let vault = WmWindow { title: "Google Chrome - cofre".into(), ..window("9", "org.keepassxc.KeePassXC", (0, 0, 800, 600), false) };
+        let wm = WmState { windows: vec![vault], ..WmState::default() };
+        assert!(open_window(&wm, &config, &["chrome".into()]).is_none());
+        let mut wm = private_screen("1");
+        wm.windows[0].title = "Bitwarden Web Vault".into();
+        let (sock, seen) = fake_comp_showing("copy-vault", "ok", vec![Some(wm.clone())]);
+        let shared = acting(&sock);
+        shared.lock().await.wm_state = wm;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
+        assert!(!finished(&mut events).await.0);
+        assert!(seen.lock().unwrap().iter().all(|r| r["op"] != "dive_input" && r["op"] != "action"), "{seen:?}");
     }
 
     #[tokio::test]

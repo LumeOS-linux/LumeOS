@@ -79,6 +79,10 @@ impl Marks {
         *self = Self { window_id, at: Some(Instant::now()), marks, grids, next: self.next };
     }
 
+    pub(crate) fn forget(&mut self) {
+        self.replace(String::new(), Vec::new(), Vec::new());
+    }
+
     /// A fresh id. Ids never come back, so an old one cannot click a new mark.
     fn id(&mut self) -> u32 {
         self.next += 1;
@@ -227,9 +231,9 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
         Ok(found) => found,
         Err(error) => return json!({ "ok": false, "error": error }),
     };
-    let (config, eyes) = {
+    let (config, eyes, lists) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.eyes.clone())
+        (st.config.clone(), st.eyes.clone(), st.lists)
     };
     let asked = format!("Image {}x{}. Question: {question}", frame.width, frame.height);
     let patience = if careful { CAREFUL_TIMEOUT } else { LOOK_TIMEOUT };
@@ -242,7 +246,10 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
         Err(_) => Err("looking took too long".into()),
     };
     let out = match answer {
-        Ok(answer) => place(answer, &frame, &mut shared.lock().await.marks, window_id),
+        Ok(answer) => {
+            let mut st = shared.lock().await;
+            if st.lists == lists { place(answer, &frame, &mut st.marks, window_id) } else { json!({ "ok": false, "error": crate::privacy::NEUTRAL }) }
+        }
         Err(error) => json!({ "ok": false, "error": error }),
     };
     trace::emit(
@@ -274,6 +281,7 @@ mod tests {
             logical_width: 1600,
             logical_height: 1200,
             target: "window".into(),
+            window: String::new(),
         }
     }
 

@@ -25,13 +25,25 @@ pub fn default_blocked_app_ids() -> Vec<String> {
     .collect()
 }
 
+/// Pyxis, web terminals and editors that run in a browser, for `DiveConfig::command_pages`. `ttyd` also
+/// stands for the titles it makes, `bash (host)`.
+pub fn default_command_pages() -> Vec<String> {
+    [
+        "Pyxis", "PyxisAI", "pyxis.asterly.dev", "*.pyxishub.app", "localhost:4747", "localhost:4751", "code-server", "Visual Studio Code",
+        "vscode.dev", "github.dev", "ttyd", "localhost:7681", "JupyterLab", "Jupyter Notebook", "JupyterHub", "localhost:8888",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 /// Returns `true` if a window's `app_id` or `title` matches a blocked sensitive pattern.
 pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool {
-    let app_lower = app_id.trim().to_ascii_lowercase();
-    let title_lower = title.trim().to_ascii_lowercase();
+    let app_lower = app_id.trim().to_lowercase();
+    let title_lower = title.trim().to_lowercase();
 
     for pattern in &config.blocked_app_ids {
-        let p = pattern.trim().to_ascii_lowercase();
+        let p = pattern.trim().to_lowercase();
         if p.is_empty() {
             continue;
         }
@@ -41,7 +53,7 @@ pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool
     }
 
     // Extra defense-in-depth for authentication dialogs even if app_id is generic.
-    title_lower.contains("authenticate") && app_lower.contains("agent")
+    (title_lower.contains("authenticat") || title_lower.contains("autentic")) && app_lower.contains("agent")
         || title_lower.contains("pinentry")
 }
 
@@ -54,16 +66,16 @@ pub const UNKNOWN_PROGRAM: &str = "Dive cannot tell which program this window be
 /// Whether an `app_id`, an X11 class or a program name is a terminal's. A terminal runs whatever is
 /// typed or pasted into it, so this list is fixed: no setting, old or new, takes a name off it.
 pub fn is_terminal(name: &str) -> bool {
-    const PARTS: [&str; 39] = [
-        "terminal", "terminator", "terminology", "terminix", "termite", "termius", "electerm", "windterm", "xterm",
+    const PARTS: [&str; 42] = [
+        "fingerterm", "gr08-term", "gr08.term", "terminal", "terminator", "terminology", "terminix", "termite", "termius", "electerm", "windterm", "xterm",
         "wezterm", "lxterm", "mlterm", "roxterm", "lilyterm",
         "extraterm", "waveterm", "cool-retro-term", "ddterm", "domterm", "stterm", "stjerm", "evilvte", "zutty", "putty",
         "asbru", "lume-term", "lumeos.term", "cosmic-term", "cosmicterm", "ghostty", "kitty", "alacritty", "konsole",
         "ptyxis", "rxvt", "tilix", "yakuake", "dev.warp", "gnome.console",
     ];
     // Too short, or too common, to look for inside other names.
-    const WORDS: [&str; 21] = [
-        "foot", "footclient", "termit", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
+    const WORDS: [&str; 23] = [
+        "ratty", "herdr", "foot", "footclient", "termit", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
         "sakura", "guake", "tilda",
         "aterm", "eterm", "vte", "xst", "urxvt",
     ];
@@ -80,8 +92,8 @@ pub const AGENTS_OFF: &str = "Dive does not click or type in apps that run comma
 /// terminal inside. An order typed there is a command. Fixed for the same reason as [`is_terminal`];
 /// the Dive may still open and focus these.
 pub fn commands_agents(name: &str) -> bool {
-    const PARTS: [&str; 26] = [
-        "lm-studio", "lmstudio", "pyxis", "vscode", "vscodium", "visualstudio", "visual-studio", "windsurf",
+    const PARTS: [&str; 27] = [
+        "t3code", "lm-studio", "lmstudio", "pyxis", "vscode", "vscodium", "visualstudio", "visual-studio", "windsurf",
         "antigravity", "claude", "codex", "chatgpt", "opencode", "jetbrains", "intellij", "pycharm", "webstorm", "phpstorm", "rubymine", "rustrover",
         "goland", "datagrip", "android-studio", "gnome.builder", "gnome-builder", "neovide",
     ];
@@ -107,6 +119,9 @@ mod tests {
         assert!(is_window_blocked("Bitwarden", "Bitwarden Vault", &cfg));
         assert!(is_window_blocked("org.keepassxc.KeePassXC", "Passwords.kdbx", &cfg));
         assert!(is_window_blocked("polkit-gnome-authentication-agent-1", "Authenticate", &cfg));
+        assert!(is_window_blocked("org.example.agent", "Autenticação necessária", &cfg));
+        let own = DiveConfig { blocked_app_ids: vec!["itaú".into()], ..DiveConfig::default() };
+        assert!(is_window_blocked("ITAÚ", "x", &own));
         assert!(!is_window_blocked("firefox", "Rust docs", &cfg));
         assert!(!is_window_blocked("com.mitchellh.ghostty", "cargo test", &cfg));
     }
@@ -119,13 +134,13 @@ mod tests {
             "org.gnome.Ptyxis", "org.gnome.Console", "kgx", "XTerm", "URxvt", "st-256color", "Tilix", "xfce4-terminal",
             "com.system76.CosmicTerm", "dev.warp.Warp", "warp-terminal", "com.raggesilver.BlackBox",
             "terminator", "st", "zutty", "stjerm", "putty", "asbru-cm", "cool-retro-term", "xdg-terminal-exec", "terminal",
-            "pterm", "wterm", "kterm", "termit", "com.gexperts.Terminix", "termius-app", "electerm", "WindTerm",
+            "fingerterm", "ratty", "herdr", "gr08-term", "com.gr08.Term", "pterm", "wterm", "kterm", "termit", "com.gexperts.Terminix", "termius-app", "electerm", "WindTerm",
         ] {
             assert!(is_terminal(name), "{name}");
         }
         for name in [
             "", "firefox", "google-chrome", "lume-files", "lume-edit", "lume-calc", "asterly-pyxis", "org.gnome.TextEditor", "steam", "footage",
-            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "com.example.console-games", "determined", "intermittent",
+            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "shepherdr", "com.gr08.Files", "gr08-edit", "com.system76.CosmicEdit", "com.example.console-games", "determined", "intermittent",
         ] {
             assert!(!is_terminal(name), "{name}");
         }
@@ -137,11 +152,11 @@ mod tests {
             "asterly-pyxis", "Code", "code-oss", "com.visualstudio.code", "VSCodium", "cursor", "dev.zed.Zed", "zeditor",
             "jetbrains-idea", "jetbrains-pycharm-ce", "com.jetbrains.IntelliJ-IDEA-Community", "Claude", "codex", "windsurf",
             "org.kde.kate", "org.gnome.Builder", "emacs", "gvim", "nvim-qt", "geany", "rstudio", "spyder", "org.qt-project.qtcreator",
-            "sublime_text", "lm-studio",
+            "sublime_text", "lm-studio", "t3code", "T3Code",
         ] {
             assert!(commands_agents(name), "{name}");
         }
-        for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"] {
+        for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "gr08-edit", "com.system76.CosmicEdit", "com.gr08.Files", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"] {
             assert!(!commands_agents(name), "{name}");
         }
     }

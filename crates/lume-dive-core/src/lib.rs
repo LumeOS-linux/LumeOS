@@ -18,4 +18,4 @@ pub use config::{
 };
 pub use overlay::{OverlayColor, OverlayItem};
 pub use protocol::{ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry};
-pub use safety::{AGENTS_OFF, TERMINALS_OFF, commands_agents, default_blocked_app_ids, is_terminal, is_window_blocked};
+pub use safety::{AGENTS_OFF, TERMINALS_OFF, commands_agents, default_blocked_app_ids, default_command_pages, is_terminal, is_window_blocked};

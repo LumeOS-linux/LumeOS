@@ -114,13 +114,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "dive_see",
-            "description": "Capture the focused monitor or a specific window as a compact JPEG image with logical coordinate metadata so you can inspect visual UI state.",
+            "description": "Capture the window in front as a compact JPEG image with logical coordinate metadata so you can inspect visual UI state.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "window_id": {
                         "type": "string",
-                        "description": "Optional window id from dive_context to capture only that window."
+                        "description": "Only the window in front can be seen: focus another one first."
                     },
                     "max_dim": {
                         "type": "integer",

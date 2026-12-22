@@ -18,7 +18,7 @@ use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::privacy;
 use crate::scene::Element;
@@ -137,7 +137,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
                 return Err(why.into());
             }
             // An app that only takes no orders may still scroll.
-            let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
+            let why = front.and_then(|w| privacy::why_hands_off(w, &st.config)).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
         Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),

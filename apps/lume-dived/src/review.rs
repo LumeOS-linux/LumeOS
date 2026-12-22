@@ -125,7 +125,7 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
         .await;
         for (id, verdict) in verdicts {
             let mut verdict = match verdict {
-                Ok(v) => v,
+                Ok(v) => crate::privacy::in_json(v),
                 Err(err) => {
                     eprintln!("{id}: {err}");
                     continue;

@@ -11,16 +11,29 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::{UNKNOWN_PROGRAM, is_window_blocked};
+use lume_dive_core::safety::{AGENTS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
 use lume_wm::{WmAction, WmState, WmWindow};
 use serde_json::Value;
 
-use crate::daemon::names_of;
+use crate::daemon::{hands_off, names_of};
+use crate::peer::{comes_from, same_app};
 
 /// Why there is no looking, clicking or typing, for the user. It does not say which window.
 pub(crate) const PRIVATE: &str = "A private window is on screen";
 /// The same for a window of a browser that nobody could tell from an incognito one.
-pub(crate) const NOT_SURE: &str = "Dive cannot tell yet whether a browser window on screen is private";
+pub(crate) const NOT_SURE: &str = "Dive could not read a window on screen this time, so it left it alone";
+/// The same for a browser with no tree at all: Chromium only looks at its start whether anybody wants
+/// one. It says nothing of an incognito window, for then the common ones have no tree either.
+pub(crate) const OPEN_AGAIN: &str = "Para eu ver este navegador, feche e abra ele de novo";
+/// What the user reads while a new browser window is told apart, which takes a moment.
+pub(crate) const STILL_READING: &str = "Dive is reading a window that just opened, one moment";
+/// Why the user gets an answer without a picture. It does not say which window is the reason.
+pub(crate) const NOT_SEEN: &str = "Dive did not see the screen this time.";
+/// The same when the window in front is itself one of those.
+pub(crate) const NOT_LOOKED_AT: &str = "Dive neither looks at nor reads terminals, Pyxis and code editors: what is on them may be a secret";
+/// The one answer to a model that gets no picture, whatever the reason: the rest it could work out.
+pub(crate) const NO_PICTURE: &str =
+    "no picture of the screen this time: go by the elements of the window in front, and never say that you saw the screen";
 /// What everybody but the user is told in their place: that something private is there is told to no
 /// model and no other program.
 pub(crate) const NEUTRAL: &str = "refused: this cannot be done with the screen as it is";
@@ -43,6 +56,9 @@ pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static 
     if names.iter().any(|name| is_window_blocked(name, &w.title, config)) {
         return Some(PRIVATE);
     }
+    if is_of_the_portal(w.pid, portals().as_deref()) {
+        return Some(PRIVATE);
+    }
     let is_one_of = |list: &[&str]| names.iter().any(|n| list.iter().any(|b| n.to_ascii_lowercase().contains(b)));
     let chromium = is_one_of(&CHROMIUM);
     if (chromium || is_one_of(&GECKO)) && (says_private(&w.title) || started_private(w.pid)) {
@@ -51,6 +67,7 @@ pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static 
     match browser_window(w) {
         _ if !chromium => None,
         Some(incognito) => incognito.then_some(PRIVATE),
+        None if MUTE.lock().is_ok_and(|mute| mute.contains(&w.pid)) => Some(OPEN_AGAIN),
         None => Some(NOT_SURE),
     }
 }
@@ -58,6 +75,118 @@ pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static 
 /// Whether nothing of `w` may be shown.
 pub(crate) fn is_private(w: &WmWindow, config: &DiveConfig) -> bool {
     why_private(w, config).is_some()
+}
+
+/// Whether `w` shows what one runs or orders: a terminal, Pyxis, a code editor. What is on it is neither
+/// seen nor read, and the Dive may still open it and bring it up. This is the one place that tells.
+pub(crate) fn runs_commands(w: &WmWindow, config: &DiveConfig) -> bool {
+    names_of(w).0.iter().any(|name| is_terminal(name) || commands_agents(name)) || command_page(w, config).is_some()
+}
+
+/// The pages whose address said what they are: the window, by its process and id, its title then, and
+/// their entry in the list of the user.
+type Pages = BTreeMap<(u32, String), (String, String)>;
+static PAGES: Mutex<Pages> = Mutex::new(BTreeMap::new());
+
+/// The entry of `DiveConfig::command_pages` for the page that the browser window `w` shows now, by
+/// its title or by the address that was read under that title. It is all that is told of the page.
+pub(crate) fn command_page(w: &WmWindow, config: &DiveConfig) -> Option<String> {
+    if !is_browser(w) {
+        return None;
+    }
+    let parts: Vec<&str> = w.title.split(['—', '–', '|', '·', '•', '●']).flat_map(|part| part.split(" - ")).map(str::trim).collect();
+    // `(3) Pyxis`: a page counts what is new in front of its name
+    let name = |part: &str| part.strip_prefix('(').and_then(|rest| rest.split_once(") ")).map_or(part, |(_, name)| name).to_lowercase();
+    let shell = |part: &&str| {
+        const SHELLS: [&str; 12] = ["bash", "zsh", "fish", "sh", "dash", "ksh", "nu", "tmux", "screen", "login", "ssh", "su"];
+        let program = part.split(' ').next().unwrap_or_default();
+        part.ends_with(')') && part.contains(" (") && SHELLS.contains(&program.rsplit('/').next().unwrap_or_default())
+    };
+    let titled = |entry: &&String| {
+        !is_address(entry) && (parts.iter().any(|part| name(part) == entry.trim().to_lowercase()) || **entry == "ttyd" && parts.iter().any(shell))
+    };
+    config.command_pages.iter().find(titled).cloned().or_else(|| {
+        let pages = PAGES.lock().ok()?;
+        let (title, entry) = pages.get(&(w.pid, w.id.clone()))?;
+        (*title == w.title && config.command_pages.contains(entry)).then(|| entry.clone())
+    })
+}
+
+fn is_address(entry: &str) -> bool {
+    entry.contains(['.', ':'])
+}
+
+/// Remembers what the addresses of the pages in `w`, as its tree has them, say of it.
+pub(crate) fn know_page(w: &WmWindow, addresses: &[String], config: &DiveConfig) {
+    let found = config.command_pages.iter().find(|entry| is_address(entry) && addresses.iter().any(|address| is_at(address, entry)));
+    if let Ok(mut pages) = PAGES.lock() {
+        let window = (w.pid, w.id.clone());
+        match found {
+            Some(entry) => drop(pages.insert(window, (w.title.clone(), entry.clone()))),
+            None => drop(pages.remove(&window)),
+        }
+    }
+}
+
+/// Whether `address` is of what an extension opened, a popup or a side bar: it says of no name what it
+/// shows, and a password manager is one. The one that comes with Chromium shows the PDFs.
+pub(crate) fn is_an_extension(address: &str) -> bool {
+    const PDF: &str = "mhjfbmdgcfjbbpaeojofohoefgiehjai";
+    let of = ["chrome-extension://", "moz-extension://", "extension://"].iter().find_map(|scheme| address.strip_prefix(scheme));
+    of.is_some_and(|rest| !rest.starts_with(PDF))
+}
+
+/// Whether `address` is at `place`: `site.com`, `*.site.com`, or either with a port.
+fn is_at(address: &str, place: &str) -> bool {
+    let Some((scheme, rest)) = address.split_once("://") else { return false };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase();
+    let port_of = |at: &str| at.rsplit_once(':').filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())).map(|(host, port)| (host.to_string(), port.to_string()));
+    let (host, port) = port_of(&authority).unwrap_or((authority, if scheme.eq_ignore_ascii_case("https") { "443" } else { "80" }.into()));
+    let place = place.trim().to_lowercase();
+    let (wanted, wanted_port) = port_of(&place).map_or((place, None), |(host, port)| (host, Some(port)));
+    let host = host.trim_end_matches('.');
+    let here = matches!(host, "127.0.0.1" | "[::1]" | "0.0.0.0") && wanted == "localhost";
+    let named = here || host == wanted || wanted.strip_prefix("*.").is_some_and(|site| host.strip_suffix(site).is_some_and(|sub| sub.ends_with('.')));
+    named && wanted_port.is_none_or(|wanted| wanted == port)
+}
+
+/// Why the Dive neither clicks nor types in `w`, if so: `hands_off` goes by the program, and this by
+/// the page too.
+pub(crate) fn why_hands_off(w: &WmWindow, config: &DiveConfig) -> Option<&'static str> {
+    hands_off(w).or_else(|| command_page(w, config).map(|_| AGENTS_OFF))
+}
+
+/// Why nothing on `w` is looked at or read, if so. One that is not private is still told of.
+pub(crate) fn why_unseen(w: &WmWindow, config: &DiveConfig) -> Option<&'static str> {
+    why_private(w, config).or_else(|| runs_commands(w, config).then_some(NOT_LOOKED_AT))
+}
+
+/// The processes that show the file dialogs of the desktop for other apps. `None` while nobody knows.
+static PORTALS: Mutex<Option<Vec<u32>>> = Mutex::new(if cfg!(test) { Some(Vec::new()) } else { None });
+/// The processes that had a window when [`PORTALS`] was read.
+static PROGRAMS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether a program in `wm` had no window yet when the portals were read: it may be a new one.
+pub(crate) fn has_new_program(wm: &WmState) -> bool {
+    let known = PROGRAMS.lock().map(|known| known.clone()).unwrap_or_default();
+    portals().is_none() || wm.windows.iter().any(|w| !known.contains(&w.pid))
+}
+
+pub(crate) fn know_portals(wm: &WmState, programs: Option<Vec<u32>>) {
+    if let (Ok(mut known), Ok(mut seen)) = (PORTALS.lock(), PROGRAMS.lock()) {
+        *known = programs;
+        *seen = wm.windows.iter().map(|w| w.pid).collect();
+    }
+}
+
+fn portals() -> Option<Vec<u32>> {
+    PORTALS.lock().ok()?.clone()
+}
+
+/// Whether the window of `pid` may be a file dialog of the portal: it says nothing of the app it is
+/// for, which may be a private one.
+fn is_of_the_portal(pid: u32, portals: Option<&[u32]>) -> bool {
+    pid == 0 || portals.is_none_or(|programs| comes_from(pid, programs))
 }
 
 const CHROMIUM: [&str; 8] = ["chrome", "chromium", "brave", "vivaldi", "msedge", "microsoft-edge", "opera", "thorium"];
@@ -89,8 +218,31 @@ fn started_private(pid: u32) -> bool {
 /// incognito. That never changes while the window lives.
 static BROWSER_WINDOWS: Mutex<BTreeMap<(u32, String), bool>> = Mutex::new(BTreeMap::new());
 
+/// The browsers that show no window at all in the accessibility tree, not even a common one.
+static MUTE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
 fn browser_window(w: &WmWindow) -> Option<bool> {
     BROWSER_WINDOWS.lock().ok()?.get(&(w.pid, w.id.clone())).copied()
+}
+
+/// The windows that a request waited for, by their process and id: each one only once, for one that never
+/// says what it is would slow down every request.
+static WAITED: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+
+fn is_untold(w: &WmWindow, config: &DiveConfig) -> bool {
+    why_private(w, config).is_some_and(|why| why == NOT_SURE || why == OPEN_AGAIN)
+}
+
+/// Whether it is worth waiting a moment for a browser window of `wm` that is still to be told apart.
+pub(crate) fn may_soon_be_told(wm: &WmState, config: &DiveConfig) -> bool {
+    let waited = WAITED.lock().map(|waited| waited.clone()).unwrap_or_default();
+    wm.windows.iter().any(|w| is_untold(w, config) && !waited.contains(&(w.pid, w.id.clone())))
+}
+
+pub(crate) fn waited_for(wm: &WmState, config: &DiveConfig) {
+    if let Ok(mut waited) = WAITED.lock() {
+        waited.extend(wm.windows.iter().filter(|w| is_untold(w, config)).map(|w| (w.pid, w.id.clone())));
+    }
 }
 
 /// Whether a window of `wm` still has to be told apart from an incognito one.
@@ -104,12 +256,23 @@ fn is_chromium(w: &WmWindow) -> bool {
         || names(w).is_some_and(|names| names.iter().any(|n| CHROMIUM.iter().any(|name| n.to_ascii_lowercase().contains(name))))
 }
 
-/// Tells the browser windows of `wm` apart by the names the accessibility tree has for the windows.
-pub(crate) fn learn(wm: &WmState, frames: &[&str]) {
+/// Whether `w` is of a browser: a page or a side bar in it may be private, and only its tree tells.
+pub(crate) fn is_browser(w: &WmWindow) -> bool {
+    names_of(w).0.iter().any(|n| CHROMIUM.iter().chain(&GECKO).any(|name| n.to_ascii_lowercase().contains(name)))
+}
+
+/// Tells the browser windows of `wm` apart by the names the accessibility tree has for the windows of
+/// each process.
+pub(crate) fn learn(wm: &WmState, frames: &[(u32, &str)]) {
     let browsers: Vec<&WmWindow> = wm.windows.iter().filter(|w| is_chromium(w)).collect();
+    if let Ok(mut mute) = MUTE.lock() {
+        let has_tree = |w: &&&WmWindow| frames.iter().any(|(pid, _)| same_app(w.pid, *pid));
+        *mute = browsers.iter().filter(|w| !has_tree(w)).map(|w| w.pid).collect();
+    }
     for w in &browsers {
-        let same = browsers.iter().filter(|other| other.title == w.title).count();
-        if let Some(incognito) = is_incognito(&w.title, same, frames)
+        let own: Vec<&str> = frames.iter().filter(|(pid, _)| same_app(w.pid, *pid)).map(|(_, name)| *name).collect();
+        let others: Vec<&str> = browsers.iter().filter(|o| o.pid == w.pid && o.id != w.id).map(|o| o.title.as_str()).collect();
+        if let Some(incognito) = is_incognito(&w.title, &others, &own, has_tabs(w))
             && let Ok(mut known) = BROWSER_WINDOWS.lock()
         {
             known.insert((w.pid, w.id.clone()), incognito);
@@ -117,23 +280,55 @@ pub(crate) fn learn(wm: &WmState, frames: &[&str]) {
     }
 }
 
-/// Whether the window called `title` is incognito. Its title is that of any other, and only the name
-/// it has for a screen reader ends with the mode, in the language of the browser: `Page - Chromium
-/// (Incognito)`. `None` when no name is of this window, or when there are fewer than the `same`
-/// windows of that title: one that is not told yet may be the private one.
-fn is_incognito(title: &str, same: usize, frames: &[&str]) -> Option<bool> {
-    let mode = |name: &str| {
+/// Whether `w` is a window with tabs, and not that of one site, which has another `app_id`.
+fn has_tabs(w: &WmWindow) -> bool {
+    const BROWSERS: [&str; 14] = [
+        "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable", "com.google.chrome", "chromium", "chromium-browser",
+        "org.chromium.chromium", "brave-browser", "com.brave.browser", "microsoft-edge", "com.microsoft.edge", "vivaldi-stable", "opera",
+    ];
+    BROWSERS.contains(&w.app_id.to_ascii_lowercase().as_str())
+}
+
+/// Whether the window called `title` is incognito, or of a guest. Its title is that of any other, and
+/// only the name it has for a screen reader ends with the mode, in the language of the browser: `Page
+/// - Chromium (Incognito)`. `others` are the titles of the other windows of its process and `frames`
+/// all the names in its tree, which may be a beat late. The answer is for as long as the window lives,
+/// so `None` while one of them has no name yet, or a name with a mode is of no other window for sure.
+fn is_incognito(title: &str, others: &[&str], frames: &[&str], has_tabs: bool) -> Option<bool> {
+    let browser = title.rsplit(" - ").next().unwrap_or_default().trim();
+    let with_mode = |name: &str| {
         let name = name.trim();
-        let from = name.ends_with([')', '）']).then(|| name.rfind(['(', '（'])).flatten()?;
-        Some(name[from..].to_string())
+        let Some(from) = name.ends_with([')', '）']).then(|| name.rfind(['(', '（'])).flatten() else { return false };
+        // `Page - Google Chrome - Ana (work)` is of a profile with a name like that.
+        let mut parts = name[..from].rsplit(" - ").map(str::trim);
+        let (last, before) = (parts.next().unwrap_or_default(), parts.next());
+        !(has_tabs && before == Some(browser) && !last.starts_with(browser))
     };
-    // The browser may write more in the middle, as that the page plays a sound.
-    let page = title.rsplit_once(" - ").map_or(title, |(page, _)| page).trim();
-    let named: Vec<&&str> = frames.iter().filter(|name| !page.is_empty() && name.contains(page)).collect();
-    if named.iter().any(|name| mode(name).is_some_and(|mode| !title.trim().ends_with(&mode))) {
-        return Some(true);
+    // The name begins with the page, and more may follow, as that it plays a sound. When it fits two
+    // windows, `Shop` and `Shop - offers`, it is of the one with the longer page.
+    let page = |title: &str| title.rsplit_once(" - ").map_or(title, |(page, _)| page).trim().to_string();
+    let begins = |name: &str, page: &str| {
+        let rest = name.trim().strip_prefix(page).filter(|_| !page.is_empty());
+        rest.is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(['-', '(', '（']))
+    };
+    let title = title.trim();
+    let pages: Vec<String> = std::iter::once(&title).chain(others).map(|title| page(title)).collect();
+    let is_of = |name: &str, title: &str| {
+        let own = page(title);
+        begins(name, &own) && !pages.iter().any(|other| other.len() > own.len() && begins(name, other))
+    };
+    let (private, common): (Vec<&str>, Vec<&str>) =
+        frames.iter().filter(|name| !name.trim().is_empty()).partition(|name| with_mode(name) && !title.ends_with(name.trim()));
+    let same = 1 + others.iter().filter(|other| other.trim() == title).count();
+    match private.iter().filter(|name| is_of(name, title)).count() {
+        0 => {}
+        // With a common one of the same title nobody knows which is which, until one goes on.
+        some => return (some >= same).then_some(true),
     }
-    (named.len() >= same).then_some(false)
+    let all_named = private.len() + common.len() > others.len();
+    let told = common.iter().filter(|name| is_of(name, title)).count() >= same;
+    let of_others = private.iter().all(|name| others.iter().any(|other| other.trim() != title && is_of(name, other)));
+    (all_named && told && of_others).then_some(false)
 }
 
 /// Whether the name of a tab, or a title, is of something private, as a password manager in a browser.
@@ -210,35 +405,99 @@ pub(crate) fn site(address: &str) -> String {
         return host.to_string();
     }
     // `com.br`, `co.uk`: below a country a short name, or one of these, is not somebody's yet.
-    let shared = |name: &str| name.len() <= 3 || matches!(name, "info" | "blog" | "mobi" | "coop" | "asso");
-    let country = labels.last().is_some_and(|l| l.len() == 2);
+    let shared = |name: &str| name.chars().count() <= 3 || matches!(name, "info" | "blog" | "mobi" | "coop" | "asso");
+    let country = labels.last().is_some_and(|l| l.chars().count() == 2);
     let keep = if country && labels.len() > 2 && shared(labels[labels.len() - 2]) { 3 } else { 2 };
     labels[labels.len().saturating_sub(keep)..].join(".")
 }
 
-/// `text` with every address in it cut to its [`site`].
+/// `text` without the addresses in it. A word goes as it is only when it is clearly plain text or a
+/// bare domain. Any other, with a scheme, an `@`, a slash or a colon inside, leaves the [`site`] that is
+/// in it, or nothing at all.
 pub(crate) fn without_addresses(text: &str) -> String {
     let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '<' | '>' | '`');
+    let around = |c: char| c.is_ascii_punctuation() && !matches!(c, '[' | ']' | '/' | '\\' | '@' | '%' | '=') || "«»“”‘’…".contains(c);
     text.split_inclusive(ends)
         .map(|word| {
-            let (word, end) = word.strip_suffix(ends).map_or((word, ""), |bare| (bare, &word[bare.len()..]));
-            if let Some(at) = word.find("://") {
-                let scheme = word[..at].rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'));
-                let from = scheme.map_or(0, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
-                return format!("{}{}{end}", &word[..from], site(&word[from..]));
+            let word_only = word.strip_suffix(ends).unwrap_or(word);
+            let core = word_only.trim_matches(around);
+            if is_plain(core) || is_plain(core.trim_matches(['[', ']'])) {
+                return word.to_string();
             }
-            // Written without a scheme: `site.com/reset?token=...`, maybe right after `url:`.
-            let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
-            let port = authority.rfind(':').filter(|at| authority[at + 1..].chars().all(|c| c.is_ascii_digit()));
-            let host = &authority[..port.unwrap_or(authority.len())];
-            let from = host.rfind([':', '@', '(', '[', '=', ',', ';', '\'']).map_or(0, |at| at + 1);
-            let bare = &host[from..];
-            let is_host = bare == "localhost" || bare.contains('.') && bare.chars().any(|c| c.is_ascii_alphabetic());
-            // A user and a password stand before the host.
-            let keep = if authority[..from].contains('@') { 0 } else { from };
-            if is_host && authority.len() < word.len() { format!("{}{}{end}", &word[..keep], site(&word[from..])) } else { format!("{word}{end}") }
+            let at = word_only.find(core).unwrap_or(0);
+            format!("{}{}{}", &word_only[..at], what_is_left(core), &word[at + core.len()..])
         })
         .collect()
+}
+
+/// Words of the Dive itself that look like an address.
+const OWN_WORDS: [&str; 9] = [
+    "look:mark", "look:cell", "coords:auto", "coords:global", "coords:capture", "coords:norm1000", "vision:haiku", "vision:haiku+snap",
+    "vision:haiku+snap+scroll",
+];
+
+/// Whether nothing in `word` can be more of an address than its domain.
+fn is_plain(word: &str) -> bool {
+    let digits = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','));
+    let letters = |part: &str| !part.is_empty() && part.chars().all(char::is_alphabetic);
+    // the file of a kept picture, in the trace
+    let picture = word.strip_prefix("pictures/").and_then(|name| name.strip_suffix(".jpg"));
+    if picture.is_some_and(|name| name.chars().all(|c| c.is_ascii_digit() || c == '-')) {
+        return true;
+    }
+    if !word.contains(char::is_alphanumeric) || word.parse::<std::net::IpAddr>().is_ok() || OWN_WORDS.contains(&word) {
+        return true;
+    }
+    let lower = word.to_ascii_lowercase();
+    if word.contains(['\\', '／', '⁄', '∕', '：', '＠', '？']) || ["%2f", "%3a", "%3d", "%40"].iter().any(|code| lower.contains(code)) {
+        return false;
+    }
+    // the name of a person on a site
+    let word = word.strip_prefix('@').filter(|name| !name.contains('.')).unwrap_or(word);
+    if word.contains('@') {
+        return false;
+    }
+    if word.contains(':') {
+        // 10:30, 16:9, 2026-12-22T10:30:15.123-03:00
+        let clock = |time: &str| time.split(':').all(|part| digits(part) && part.split(['.', ',']).all(|n| n.len() <= 3));
+        let stamp = word.split_once('T').filter(|(day, _)| day.len() == 10 && day.chars().all(|c| c.is_ascii_digit() || c == '-'));
+        return clock(word) || stamp.is_some_and(|(_, time)| time.chars().all(|c| c.is_ascii_digit() || ":.+-Z".contains(c)));
+    }
+    if word.contains('/') {
+        // e/ou, km/h, 22/12/2026
+        return word.split('/').count() <= 3 && word.split('/').all(|part| digits(part) && part.len() <= 4 || letters(part) && part != "localhost");
+    }
+    // `site.com?token=...`
+    let host = word.split(['?', '#']).next().unwrap_or_default();
+    host.len() == word.len() || !(host.contains('.') || host == "localhost")
+}
+
+/// What is told of an address: its site, the scheme when it is of no site, or that there was one.
+fn what_is_left(word: &str) -> String {
+    const NO_SITE: [&str; 12] =
+        ["data", "file", "blob", "javascript", "about", "chrome", "view-source", "magnet", "tel", "sms", "intent", "content"];
+    let named = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    if let Some(at) = word.find("://") {
+        let from = word[..at].rfind(|c: char| !named(c)).map_or(0, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
+        return site(&word[from..]);
+    }
+    if let Some((scheme, _)) = word.split_once(':')
+        && NO_SITE.contains(&scheme.to_ascii_lowercase().as_str())
+    {
+        return format!("{scheme}:");
+    }
+    let rest = word.strip_prefix("//").unwrap_or(word);
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if let Some((ip, _)) = host.trim_start_matches('[').split_once(']').filter(|(ip, _)| ip.parse::<std::net::Ipv6Addr>().is_ok()) {
+        return format!("[{ip}]");
+    }
+    // a word before the host, as in `url:site.com`, or a port after it
+    let is_host = |part: &&str| {
+        let named = part.contains('.') && part.split('.').all(|label| !label.is_empty() && label.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_'));
+        named || *part == "localhost"
+    };
+    host.split([':', '=', '(', '[', ',', ';', '\'']).rfind(is_host).map_or_else(|| "…".into(), site)
 }
 
 /// Every text in `v`, as `told` writes it.
@@ -246,24 +505,25 @@ fn texts(v: Value, told: &dyn Fn(&str) -> String) -> Value {
     match v {
         Value::String(text) => Value::String(told(&text)),
         Value::Array(items) => Value::Array(items.into_iter().map(|v| texts(v, told)).collect()),
-        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, texts(v, told))).collect()),
+        Value::Object(map) => {
+            // a picture is no text
+            Value::Object(map.into_iter().map(|(k, v)| if k == "base64" { (k, v) } else { let v = texts(v, told); (k, v) }).collect())
+        }
         other => other,
     }
 }
 
-/// [`without_addresses`] for every text in `v`.
+/// Every text in `v` as anybody but the user may read it, in the trace too, which a model reviews: no
+/// address, and nothing that says that a private window is there.
 pub(crate) fn in_json(v: Value) -> Value {
-    texts(v, &without_addresses)
+    const REASONS: [&str; 4] = [PRIVATE, NOT_SURE, OPEN_AGAIN, UNKNOWN_PROGRAM];
+    texts(v, &|text| REASONS.iter().fold(without_addresses(text), |text, why| text.replace(why, NEUTRAL)))
 }
 
 /// What leaves the daemon on its socket or for a model. Only the user, in the HUD, reads that
 /// something private is on the screen.
 pub(crate) fn outside(v: Value, to_the_user: bool) -> Value {
-    let v = in_json(v);
-    if to_the_user {
-        return v;
-    }
-    texts(v, &|text| [PRIVATE, NOT_SURE, UNKNOWN_PROGRAM].iter().fold(text.to_string(), |text, why| text.replace(why, NEUTRAL)))
+    if to_the_user { texts(v, &without_addresses) } else { in_json(v) }
 }
 
 #[cfg(test)]
@@ -327,19 +587,139 @@ mod tests {
             assert_eq!(site(address), told, "{address}");
             assert_eq!(without_addresses(&format!("abre \"{address}\" já")), format!("abre \"{told}\" já"));
         }
-        assert_eq!(without_addresses("vê loja.com/a?chave=1\ne x@loja.com e/ou 22/12, 3.5/2"), "vê loja.com\ne x@loja.com e/ou 22/12, 3.5/2");
-        assert_eq!(without_addresses("é:https://a.com/x"), "é:a.com");
+        assert_eq!(without_addresses("vê loja.com/a?chave=1\ne x@loja.com e/ou 22/12, 3.5/2"), "vê loja.com\ne loja.com e/ou 22/12, 3.5/2");
+        assert_eq!(without_addresses("é:https://a.com/x"), "a.com");
         for (text, told) in [
-            ("url:segredo.banco.com.br/extrato?token=1", "url:banco.com.br"),
-            ("Abrir:loja.com/reset?token=1", "Abrir:loja.com"),
-            ("url:a.b.com:8080/x?token=1", "url:b.com"),
-            ("(conta.loja.com/x?t=1,2;3)", "(loja.com"),
+            ("url:segredo.banco.com.br/extrato?token=1", "banco.com.br"),
+            ("Abrir:loja.com/reset?token=1", "loja.com"),
+            ("url:a.b.com:8080/x?token=1", "b.com"),
+            ("(conta.loja.com/x?t=1,2;3)", "(loja.com)"),
             ("ana:senha@conta.loja.com/x", "loja.com"),
-            ("u=conta.loja.com/x", "u=loja.com"),
+            ("u=conta.loja.com/x", "loja.com"),
         ] {
             assert_eq!(without_addresses(text), told, "{text}");
         }
         assert_eq!(without_addresses("localhost:3000/x?token=1"), "localhost");
+    }
+
+    #[test]
+    fn a_word_passes_only_when_it_is_plain_text() {
+        // R-SAIDAS A3, and what is left of each
+        for (address, told) in [
+            ("data:text/plain,segredo-123", "data:"),
+            ("data:text/html;base64,c2VncmVkby0xMjM=", "data:"),
+            ("file:/home/ana/segredo-123.txt", "file:"),
+            ("blob:null/segredo-123", "blob:"),
+            ("//conta.banco.com.br/extrato?token=segredo-123", "banco.com.br"),
+            ("192.168.1.10/admin?token=segredo-123", "192.168.1.10"),
+            ("[::1]:3000/admin?token=segredo-123", "[::1]"),
+            ("яндекс.рф/mail?token=segredo-123", "яндекс.рф"),
+            ("银行.中国/conta?token=segredo-123", "银行.中国"),
+            ("ver:site.com/reset?token=segredo-123", "site.com"),
+            ("url:banco.com.br/extrato?conta=segredo-123", "banco.com.br"),
+            ("ana:segredo-123@banco.com.br", "banco.com.br"),
+            ("banco.com.br\\conta\\segredo-123", "banco.com.br"),
+            // a bare domain goes as it is: the limit that was accepted
+            ("loja.banco.com.br", "loja.banco.com.br"),
+            ("banco.com.br?token=segredo-123", "banco.com.br"),
+            ("ana@banco.com.br", "banco.com.br"),
+            ("ana:segredo-123", "…"),
+            ("/home/ana/segredo-123.txt", "…"),
+            ("C:\\Users\\ana\\segredo-123", "…"),
+            ("conta/segredo-123", "…"),
+            ("banco.com.br%2Freset%3Ftoken%3Dsegredo-123", "…"),
+            ("mailto:ana@banco.com.br?body=segredo-123", "banco.com.br"),
+            ("view-source:https://banco.com.br/segredo-123", "banco.com.br"),
+            ("localhost/segredo-123", "localhost"),
+        ] {
+            let text = without_addresses(&format!("vê ({address}), já"));
+            assert_eq!(text, format!("vê ({told}), já"), "{address}");
+            assert_eq!(without_addresses(&text), text, "and again changes nothing");
+        }
+        let plain = "Olá, @ana! Reunião às 10:30 (16:9) e/ou 22/12/2026; km/h, TCP/IP. C# é nº 1: \"notas.txt\" v1.2.3 192.168.0.1 50% a+b=c R$ 3,50 «sim» / … 2026-12-22T06:28:33.123-03:00";
+        assert_eq!(without_addresses(plain), plain);
+    }
+
+    #[test]
+    fn a_file_dialog_of_the_portal_is_private() {
+        let me = std::process::id();
+        let mut other = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        assert!(is_of_the_portal(other.id(), Some(&[me])), "the dialog was started by it");
+        assert!(is_of_the_portal(me, None), "nobody knows");
+        assert!(is_of_the_portal(0, Some(&[])));
+        assert!(!is_of_the_portal(me, Some(&[])) && !is_of_the_portal(me, Some(&[other.id()])));
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    fn a_page_that_is_a_terminal_or_pyxis_is_known_by_its_name() {
+        let config = DiveConfig::default();
+        let page = |app: &str, title: &str| command_page(&window(app, title), &config);
+        for (app, title, name) in [
+            ("firefox", "Pyxis — Mozilla Firefox", "Pyxis"),
+            ("google-chrome", "PyxisAI - Google Chrome", "PyxisAI"),
+            ("chrome-abcdef-Default", "Pyxis", "Pyxis"),
+            ("google-chrome", "(3) Pyxis - Google Chrome", "Pyxis"),
+            ("google-chrome", "Conversa secreta - Pyxis - Google Chrome", "Pyxis"),
+            ("firefox", "● main.rs - cofre - code-server — Mozilla Firefox", "code-server"),
+            ("firefox", "bash (gr08) — Mozilla Firefox", "ttyd"),
+            ("firefox", "vim segredo | /bin/zsh -l (gr08) — Mozilla Firefox", "ttyd"),
+            ("firefox", "Untitled.ipynb - JupyterLab — Mozilla Firefox", "JupyterLab"),
+        ] {
+            assert_eq!(page(app, title).as_deref(), Some(name), "{title}");
+            assert_eq!(why_unseen(&window("firefox", title), &config), Some(NOT_LOOKED_AT), "{title}");
+            assert!(why_hands_off(&window("firefox", title), &config).is_some(), "{title}");
+        }
+        // the names in the text of a page, and the same title in an app that is no browser
+        for (app, title) in [
+            ("firefox", "Como instalar o Pyxis no Linux — Mozilla Firefox"), ("firefox", "Loja (Brasil) — Mozilla Firefox"),
+            ("firefox", "fish tacos (receita) e mais — Mozilla Firefox"), ("lume-files", "Pyxis"),
+        ] {
+            assert_eq!(page(app, title), None, "{title}");
+        }
+        // the list is the user's
+        let own = DiveConfig { command_pages: vec!["Grafana".into()], ..DiveConfig::default() };
+        assert_eq!(command_page(&window("firefox", "Pyxis"), &own), None);
+        assert_eq!(command_page(&window("firefox", "Discos - Grafana"), &own).as_deref(), Some("Grafana"));
+    }
+
+    #[test]
+    fn a_page_is_known_by_its_address_while_it_is_there() {
+        for (address, place, is) in [
+            ("https://pyxis.asterly.dev/chat/1", "pyxis.asterly.dev", true),
+            ("https://ana.pyxishub.app/", "*.pyxishub.app", true),
+            ("https://pyxishub.app.golpe.com/", "*.pyxishub.app", false),
+            ("https://golpe.com/pyxis.asterly.dev", "pyxis.asterly.dev", false),
+            ("http://localhost:4751/x", "localhost:4751", true),
+            ("http://127.0.0.1:4751/", "localhost:4751", true),
+            ("http://[::1]:4747/", "localhost:4747", true),
+            ("http://localhost:3000/", "localhost:4751", false),
+            ("http://localhost/", "localhost:4751", false),
+        ] {
+            assert_eq!(is_at(address, place), is, "{address} {place}");
+        }
+        let config = DiveConfig::default();
+        let at = |title: &str| WmWindow { id: "by-address".into(), ..window("firefox", title) };
+        assert_eq!(command_page(&at("Conversa"), &config), None);
+        know_page(&at("Conversa"), &["https://loja.com/".into(), "http://localhost:4751/c/9".into()], &config);
+        assert_eq!(command_page(&at("Conversa"), &config).as_deref(), Some("localhost:4751"));
+        assert_eq!(command_page(&at("Loja"), &config), None, "another tab");
+        know_page(&at("Conversa"), &["https://loja.com/".into()], &config);
+        assert_eq!(command_page(&at("Conversa"), &config), None);
+    }
+
+    #[test]
+    fn terminals_and_apps_that_command_agents_are_told_and_not_seen() {
+        let config = DiveConfig::default();
+        for app in ["foot", "com.gr08.Term", "herdr", "asterly-pyxis", "code", "t3code"] {
+            let w = window(app, "x");
+            assert_eq!((why_private(&w, &config), why_unseen(&w, &config)), (None, Some(NOT_LOOKED_AT)), "{app}");
+        }
+        for app in ["firefox", "lume-edit", "gr08-edit", "lume-files"] {
+            assert_eq!(why_unseen(&window(app, "x"), &config), None, "{app}");
+        }
+        assert_eq!(why_unseen(&window("org.keepassxc.KeePassXC", "x"), &config), Some(PRIVATE));
     }
 
     #[test]
@@ -357,14 +737,46 @@ mod tests {
         }
         // and Chromium only to a screen reader
         let normal = "Pagina7 - Chromium";
-        for frame in ["Pagina7 - Chromium (Incognito)", "Pagina7 - Chromium (Modo anônimo)", "Pagina7 - Chromium（シークレット モード）", "Pagina7 - Playing audio - Chromium (Incognito)"] {
-            assert_eq!(is_incognito(normal, 1, &[frame]), Some(true), "{frame}");
-            assert_eq!(is_incognito(normal, 2, &[normal, frame]), Some(true), "nobody knows which of the two is which");
+        let tabs = |title: &str, others: &[&str], frames: &[&str]| is_incognito(title, others, frames, true);
+        for frame in ["Pagina7 - Chromium (Incognito)", "Pagina7 - Chromium (Modo anônimo)", "Pagina7 - Chromium（シークレット モード）", "Pagina7 - Playing audio - Chromium (Incognito)", "Pagina7 - Chromium (Guest)"] {
+            assert_eq!(tabs(normal, &[], &[frame]), Some(true), "{frame}");
+            assert_eq!(tabs(normal, &[normal], &[normal, frame]), None, "nobody knows which of the two is which");
+            assert_eq!(tabs(normal, &[normal], &[frame, frame]), Some(true), "both are");
         }
-        assert_eq!(is_incognito(normal, 1, &["Outra - Chromium (Incognito)", normal]), Some(false));
-        assert_eq!(is_incognito("Lista (3)", 1, &["Lista (3)"]), Some(false), "an app of a site");
-        assert_eq!(is_incognito(normal, 2, &[normal]), None, "one of the two is not told yet");
-        assert_eq!(is_incognito(normal, 1, &["Outra - Chromium"]), None);
+        assert_eq!(tabs(normal, &["Outra - Chromium"], &["Outra - Chromium (Incognito)", normal]), Some(false));
+        assert_eq!(tabs(normal, &[normal], &[normal]), None, "one of the two is not told yet");
+        assert_eq!(tabs(normal, &[], &["Outra - Chromium"]), None);
+        // its own name is still that of the page before, and another window has a page that begins alike
+        assert_eq!(tabs("Banco - Chromium", &["Banco do Brasil - Chromium"], &["New Tab - Chromium (Incognito)", "Banco do Brasil - Chromium"]), None);
+        assert_eq!(tabs("Banco - Chromium", &["Banco do Brasil - Chromium"], &["Banco do Brasil - Chromium"]), None, "or it has none at all");
+        // a common one is not taken for an incognito one with a longer name, for that would last
+        for longer in ["Loja de webcams", "Loja - ofertas"] {
+            let other = format!("{longer} - Chromium");
+            let private = format!("{other} (Incognito)");
+            assert_eq!(tabs("Loja - Chromium", &[&other], &["Loja - Chromium", &private]), Some(false), "{longer}");
+            assert_eq!(tabs(&other, &["Loja - Chromium"], &["Loja - Chromium", &private]), Some(true), "{longer}");
+        }
+        // the window of one site
+        let site = |title: &str, frames: &[&str]| is_incognito(title, &[], frames, false);
+        assert_eq!(site("Lista (3)", &["Lista (3)"]), Some(false));
+        assert_eq!(site("Lista", &["Lista (Incognito)"]), Some(true));
+        assert_eq!(site("Radio - Google Chrome", &["Radio - Google Chrome - Playing audio (Incognito)"]), Some(true));
+        // a profile of Chrome has its name after that of the browser, and only a common window tells it
+        let page = "Exame - Google Chrome";
+        for (name, incognito) in [
+            ("Exame - Google Chrome - Ana (vfr.com.br)", false),
+            ("Exame - Google Chrome - Ana (Incognito)", false),
+            ("Exame - Google Chrome (Incognito)", true),
+            ("Exame - Google Chrome Beta (Incognito)", true),
+        ] {
+            assert_eq!(tabs(page, &[], &[name]), Some(incognito), "{name}");
+        }
+        // what a page calls itself changes nothing
+        for page in ["Google Chrome - dicas", "x - Google Chrome", "x - Google Chrome - Ana", "x (Incognito) - y", "x - Google Chrome (Incognito) - y"] {
+            let title = format!("{page} - Google Chrome");
+            assert_eq!(tabs(&title, &[], &[&format!("{title} (Incognito)")]), Some(true), "{title}");
+            assert_eq!(tabs(&title, &[], &[&title]), Some(false), "{title}");
+        }
     }
 
     #[test]
@@ -374,19 +786,35 @@ mod tests {
         let wm = WmState { windows: vec![w("told-1", "Loja - Chromium"), w("told-2", "Exame - Chromium")], ..WmState::default() };
         assert!(has_new_browser(&wm) && screen(&wm, &config).windows.is_empty());
         assert_eq!(why_private(&wm.windows[0], &config), Some(NOT_SURE));
-        learn(&wm, &["Loja - Chromium", "Exame - Chromium (Incognito)"]);
+        assert!(may_soon_be_told(&wm, &config));
+        let me = std::process::id();
+        learn(&wm, &[(me + 1, "Loja - Chromium"), (me + 1, "Exame - Chromium")]);
+        assert!(has_new_browser(&wm), "these are of another program");
+        assert_eq!(why_private(&wm.windows[0], &config), Some(OPEN_AGAIN), "it shows nothing at all");
+        // with one common window in the tree, of the other nobody but the user reads that it is there
+        learn(&wm, &[(me, "Outra - Chromium")]);
+        assert_eq!(why_private(&wm.windows[1], &config), Some(NOT_SURE));
+        // what goes to a model or the trace is the same for both
+        assert_eq!(outside(OPEN_AGAIN.into(), false), outside(NOT_SURE.into(), false));
+        learn(&wm, &[(me, "Loja - Chromium"), (me, "Exame - Chromium (Incognito)")]);
         assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [None, Some(PRIVATE)]);
         assert!(!has_new_browser(&wm));
+        assert!(!may_soon_be_told(&wm, &config));
+        // one that never says what it is is waited for once, and stays hidden
+        let silent = WmState { windows: vec![w("silent", "Loja - Chromium")], ..WmState::default() };
+        assert!(may_soon_be_told(&silent, &config));
+        waited_for(&silent, &config);
+        assert!(!may_soon_be_told(&silent, &config) && is_private(&silent.windows[0], &config));
         // it goes on to another page, whose name nobody read yet
         assert_eq!(why_private(&w("told-2", "Outra - Chromium"), &config), Some(PRIVATE));
     }
 
     #[test]
     fn only_the_user_reads_that_something_private_is_there() {
-        let reply = serde_json::json!({ "error": format!("no picture: {PRIVATE}"), "payload": [NOT_SURE, UNKNOWN_PROGRAM, "https://a.b.com/x"] });
+        let reply = serde_json::json!({ "error": format!("no picture: {PRIVATE}"), "payload": [NOT_SURE, OPEN_AGAIN, UNKNOWN_PROGRAM, "https://a.b.com/x"] });
         let (user, others) = (outside(reply.clone(), true), outside(reply, false));
         assert_eq!(user["error"], format!("no picture: {PRIVATE}"));
-        assert_eq!(others, serde_json::json!({ "error": format!("no picture: {NEUTRAL}"), "payload": [NEUTRAL, NEUTRAL, "b.com"] }));
+        assert_eq!(others, serde_json::json!({ "error": format!("no picture: {NEUTRAL}"), "payload": [NEUTRAL, NEUTRAL, NEUTRAL, "b.com"] }));
     }
 
     /// Who reads a title outside this file, and how many times. None of them tells it as it is:
@@ -396,7 +824,7 @@ mod tests {
         // the app a shortcut names
         ("daemon.rs", 1),
         // scenes, and looking for the window of a title
-        ("scene.rs", 13),
+        ("scene.rs", 15),
     ];
 
     /// What in `code` reads a title, or hands over whole windows.
@@ -432,6 +860,15 @@ mod tests {
         for (name, code) in code_in("src") {
             assert_eq!(code.matches("let public").count(), code.matches("let public = privacy::screen(").count(), "{name}");
         }
+    }
+
+    #[test]
+    fn only_one_function_tells_what_is_private() {
+        let around = |code: &str| code.contains("is_window_blocked") || code.contains("blocked_app_ids.iter()") || code.contains("default_blocked_app_ids");
+        for (name, code) in code_in("src").iter().filter(|(name, _)| name != "privacy.rs") {
+            assert!(!around(code), "{name}: ask privacy::why_private");
+        }
+        assert!(around("if is_window_blocked(&w.app_id, &w.title, config) {"));
     }
 
     #[test]

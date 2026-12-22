@@ -9,7 +9,7 @@ use lume_wm::DiveMode;
 use serde::{Deserialize, Serialize};
 
 use crate::paths::config_path;
-use crate::safety::default_blocked_app_ids;
+use crate::safety::{default_blocked_app_ids, default_command_pages};
 
 /// Who listens, talks and decides what to do on screen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,6 +142,10 @@ pub struct DiveConfig {
     pub jpeg_quality: u8,
     #[serde(default = "default_blocked_app_ids")]
     pub blocked_app_ids: Vec<String>,
+    /// Pages that are a terminal or command agents, by the name at the end of their title or by their
+    /// address (`site.com`, `*.site.com`, `localhost:4751`): neither seen nor read, clicked or typed in.
+    #[serde(default = "default_command_pages")]
+    pub command_pages: Vec<String>,
     /// Active voice provider (`eleven_realtime` or `eleven_labs`).
     #[serde(default)]
     pub voice_provider: VoiceProvider,
@@ -253,6 +257,7 @@ impl Default for DiveConfig {
             max_capture_dim: default_max_capture_dim(),
             jpeg_quality: default_jpeg_quality(),
             blocked_app_ids: default_blocked_app_ids(),
+            command_pages: default_command_pages(),
             voice_provider: VoiceProvider::default(),
             realtime_model: default_realtime_model(),
             voice_language: default_voice_language(),
