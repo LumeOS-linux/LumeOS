@@ -989,10 +989,10 @@ exit 0
         raise AssertionError("portal daemon-reload never ran")
 
     def assert_children(proc, pids):
-        # lume-bar has the one that brings it back in between.
+        # lume-bar and lume-idle have the one that brings them back in between.
         for p, desc in pids:
             up = ppid_of(p)
-            assert (ppid_of(up) if desc.startswith("lume-bar") else up) == proc.pid, (p, desc)
+            assert (ppid_of(up) if desc.startswith(("lume-bar", "lume-idle")) else up) == proc.pid, (p, desc)
 
     srun_ok = '#!/usr/bin/env bash\nopts=(); desc=""\nwhile (( $# > 0 )); do case "$1" in --description=*) desc="${1#--description=}"; opts+=("$1"); shift;; --) shift; break;; *) opts+=("$1"); shift;; esac; done\nprintf "timeout=%s opts=%s\\n" "${SYSTEMD_BUS_TIMEOUT:-}" "${opts[*]}" >> "{rec}/srun.log"\nprintf "ui_enter %s\\n" "$desc" >> "{rec}/events.log"\nexec "$@"\n'
     inner, env, rec, fbin = setup_ui_slice("uislice_ok", srun_ok)
@@ -1291,6 +1291,21 @@ wait
     assert_all_dead([(script_pid, "session script")] + list(pids), "bar_nocomp")
     for s in wl_socks: s.close()
     print("[OK] lume-bar: comes back from any exit, after 5 in a minute every 30 s, never beside another of this session, and does not hold its end")
+
+    # 10c. lume-idle too: without it the screen is not locked before sleep.
+    proc, pids, rec, runs, ilog = desktop_case("idle_back", 'if (( n == 1 )); then exit 1; fi\nif (( n == 2 )); then exit 0; fi\nexec sleep 60', prog="lume-idle")
+    third = desktop_runs(runs, 3, 5.0)[2]
+    for rc in (1, 0):
+        assert f"lume-idle exited with {rc}; restarting" in ilog.read_text(), ilog.read_text()
+    os.kill(third, signal.SIGKILL)
+    fourth = desktop_runs(runs, 4, 3.0)[3]
+    stop_session(proc, pids, "idle_back", [fourth])
+
+    proc, pids, rec, runs, ilog = desktop_case("idle_nowl", "exit 1", with_sock=False, prog="lume-idle")
+    desktop_runs(runs, 1, 3.0); time.sleep(1.5)
+    assert len(runs.read_text().split()) == 1, "lume-idle restarted without a Wayland socket"
+    stop_session(proc, pids, "idle_nowl")
+    print("[OK] lume-idle: any exit brings it back, not without Wayland, TERM takes it down")
 
     # 11. Optional clean-install hooks:
     #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed),

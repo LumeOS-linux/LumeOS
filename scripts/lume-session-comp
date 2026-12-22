@@ -673,8 +673,9 @@ fi
 #    lume-idle (timeouts from ~/.config/lumeos/idle.toml, ScreenSaver inhibits,
 #    logind Lock / PrepareForSleep), swayidle only when lume-idle is missing.
 #    hypridle belongs to the Hyprland preset and is never started here.
+#    Without lume-idle the screen is not locked before sleep: any exit brings it back.
 if command -v lume-idle >/dev/null 2>&1; then
-    _spawn "$LOGDIR/idle.log" lume-idle
+    _spawn "$LOGDIR/idle.log" "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" always lume-idle
 elif command -v swayidle >/dev/null 2>&1; then
     _lock_cmd=""
     if [[ -n "${LUME_LOCK_SESSION+x}" ]]; then
