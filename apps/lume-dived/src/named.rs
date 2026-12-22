@@ -125,6 +125,49 @@ fn timed(until: Instant, look: impl FnOnce() -> Option<Vec<Found>> + Send + 'sta
     }
 }
 
+/// A path the user wrote whole, from the root or from `~`. Only inside their home, and never what is
+/// hidden, a setting or a key: then it is as if it were not there.
+pub(crate) fn at(path: &str, home: &Path) -> Search {
+    let path = path.trim();
+    let whole = match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(path),
+    };
+    let homes = vec![home.to_path_buf()];
+    timed(Instant::now() + PATIENCE, move || Some(at_now(&whole, &homes)), || {})
+}
+
+fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
+    let real: Vec<PathBuf> = homes.iter().filter_map(|h| fs::canonicalize(h).ok()).collect();
+    // What was written counts too: a path through a closed folder does not come back by a link.
+    let open = path.is_absolute() && homes.iter().chain(&real).any(|home| {
+        path.strip_prefix(home).is_ok_and(|rest| {
+            rest.components().all(|c| matches!(c, std::path::Component::Normal(name) if !is_closed(&name.to_string_lossy())))
+        })
+    });
+    open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect()
+}
+
+/// After the Dive said it needs a name, the next thing the user says may be only that name.
+#[derive(Debug, Default)]
+pub(crate) struct NameAsked(Option<Instant>);
+
+impl NameAsked {
+    const LASTS: Duration = Duration::from_secs(30);
+
+    pub(crate) fn ask(&mut self, now: Instant) {
+        self.0 = Some(now);
+    }
+
+    /// The name in `said`, if one was asked for a moment ago. Counts once, whatever is said.
+    pub(crate) fn take(&mut self, said: &str, now: Instant) -> Option<String> {
+        let asked = self.0.take()?;
+        let name = said.trim().trim_matches(|c| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”')).trim();
+        let fits = !name.is_empty() && name.chars().count() <= 160 && !name.contains(char::is_control);
+        (fits && now.saturating_duration_since(asked) <= Self::LASTS).then(|| name.to_string())
+    }
+}
+
 /// `None` when the time was over first.
 fn find(name: &str, wanted: Wanted, roots: &[PathBuf], until: Instant) -> Option<Vec<Found>> {
     let name = low(name);
@@ -471,6 +514,39 @@ mod tests {
         fs::remove_file(&file).unwrap();
         symlink(home.put("Downloads/x.sh", b"x", 1), &file).unwrap();
         assert!(!seen.is_still(), "a link now");
+    }
+
+    #[test]
+    fn a_whole_path_opens_unless_it_is_closed() {
+        let home = Home::new("path");
+        let file = home.put("Development/app/nota.txt", b"x", 1);
+        for path in ["~/Development/app/nota.txt".to_string(), file.display().to_string()] {
+            assert!(matches!(at(&path, &home.0), Search::Done(f) if f.len() == 1 && f[0].path == file), "{path}");
+        }
+        home.put(".config/a.txt", b"x", 1);
+        home.put("Development/id.pem", b"x", 1);
+        symlink(home.0.join(".config/a.txt"), home.0.join("Development/a.txt")).unwrap();
+        for path in [
+            "~/.config/a.txt", "~/Development/id.pem", "~/Development/a.txt", "~/Development/../.config/a.txt", "/etc/passwd", "/etc", "nota.txt",
+            "~/nada.txt", "",
+        ] {
+            assert_eq!(at(path, &home.0), Search::Done(Vec::new()), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_name_alone_answers_once_and_for_a_while() {
+        let now = Instant::now();
+        let mut asked = NameAsked::default();
+        assert_eq!(asked.take("relatório.pdf", now), None, "nobody asked");
+        asked.ask(now);
+        assert_eq!(asked.take(" «relatório.pdf» ", now + Duration::from_secs(30)).as_deref(), Some("relatório.pdf"));
+        assert_eq!(asked.take("relatório.pdf", now), None, "once");
+        asked.ask(now);
+        assert_eq!(asked.take("relatório.pdf", now + Duration::from_secs(31)), None, "too late");
+        asked.ask(now);
+        assert_eq!(asked.take("a\nb", now), None);
+        assert_eq!(asked.take("a.pdf", now), None, "used up by the first answer");
     }
 
     #[test]

@@ -33,6 +33,12 @@ pub(crate) enum Say {
 
 const OWN_LOCK: &str = "refused: the Dive does not change its own settings or what keeps it off. The user does that";
 
+/// A yes to "the selected item" could open another one: the selection may change and nobody sees it.
+const NAME_IT: &str = "Não consigo ver qual item está selecionado no Files. Diga o nome que eu abro.";
+/// The most that a question shows. A longer text is refused and never cut: the end says what it does.
+const MOST_SHOWN: usize = 160;
+const TOO_LONG: &str = "refused: a text of more than 160 characters does not fit in the question that writing in Settings needs. The user writes it";
+
 /// The files that say whether the Dive is on and what it may do, by name: each is refused by any path.
 const OWN_FILES: [&str; 2] = ["dive.json", "90-desligado.conf"];
 /// The folders that hold the second one. The one of `dive.json` is for `hands_off`.
@@ -63,6 +69,12 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> 
     let named = app != App::Editor && (is_own(&typed) || typed.split_whitespace().any(is_own));
     if named || is_own(name) || OWN_FOLDERS.contains(&low(name).as_str()) {
         return Say::Never(OWN_LOCK);
+    }
+    if app == App::Settings && typed.chars().count() > MOST_SHOWN {
+        return Say::Never(TOO_LONG);
+    }
+    if app == App::Files && gives_a_name(ops, asked) {
+        return Say::Go;
     }
     let said = ops.iter().map(|op| match app {
         App::Settings => settings(op, &typed),
@@ -216,14 +228,30 @@ fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
     }
 }
 
+/// F2 or a new folder, a common name the user wrote, and Enter, all in one batch: nothing comes in
+/// between. With nothing selected F2 does nothing and the name is searched for instead, so Enter could
+/// open an item that already has this very name.
+fn gives_a_name(ops: &[DiveInputOp], asked: &str) -> bool {
+    let [first, DiveInputOp::TypeText { text }, last] = ops else { return false };
+    let is = |op: &DiveInputOp, fits: &dyn Fn(&Combo) -> bool| {
+        matches!(op, DiveInputOp::KeyCombo { .. }) && Combo::of(op).is_some_and(|combo| fits(&combo))
+    };
+    let begins = |c: &Combo| c.plain() && !c.shift && c.key == "F2" || c.ctrl && c.shift && !c.alt && !c.superkey && c.key == "n";
+    is(first, &begins)
+        && is(last, &|c| c.plain() && !c.shift && c.key == "Return")
+        && !text.contains(['/', '~', '\n', '\r', '\t'])
+        && !starts_by_itself(text)
+        && crate::named::is_named(asked, text)
+}
+
 /// Files opens what is selected, which runs a program, and shows only the name of its folder.
 fn files(op: &DiveInputOp, folder: &str) -> Say {
-    let opens = || Say::Ask(format!("Abro o item selecionado em {}? Não consigo ver qual é.", shown(folder)));
+    let opens = || Say::Never(NAME_IT);
     match op {
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => Say::Go,
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
         // A menu opens, and its "Open" is a plain click then.
-        DiveInputOp::PointerClick { .. } => Say::Ask(format!("Abro o menu do item em {}? Ele pode abrir programas.", shown(folder))),
+        DiveInputOp::PointerClick { .. } => opens(),
         DiveInputOp::PointerButton { .. } => Say::Ask(format!("Arrasto o item em {}? Não consigo ver o destino.", shown(folder))),
         _ if goes_up(op) => Say::Go,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
@@ -253,6 +281,42 @@ fn files(op: &DiveInputOp, folder: &str) -> Say {
         DiveInputOp::TypeText { text } if starts_by_itself(text) => Say::Ask(format!("Escrevo \"{}\" no Files?", shown(text))),
         _ => Say::Go,
     }
+}
+
+/// The page of Settings the user means, as `lume-settings` calls it. Only these, by the whole name: what
+/// is not here opens no page. The one of the shortcuts opens too, and nothing is filled in there.
+pub(crate) fn settings_page(name: &str) -> Option<&'static str> {
+    const PAGES: [(&str, &[&str]); 27] = [
+        ("wifi", &["wifi", "wi-fi", "rede sem fio"]),
+        ("bluetooth", &["bluetooth"]),
+        ("network", &["network", "rede", "internet"]),
+        ("devices", &["devices", "connected devices", "dispositivos", "aparelhos", "celular"]),
+        ("power", &["power", "energia", "bateria", "battery"]),
+        ("general", &["general", "geral"]),
+        ("updates", &["updates", "software update", "atualizacao", "atualizacoes"]),
+        ("appearance", &["appearance", "aparencia", "tema", "theme"]),
+        ("multitasking", &["multitasking", "desktop", "multitarefa"]),
+        ("dock", &["dock"]),
+        ("desktop-widgets", &["widgets", "area de trabalho"]),
+        ("switcher", &["window switcher", "alt-tab", "alt tab"]),
+        ("island", &["dynamic island", "island", "ilha"]),
+        ("displays", &["displays", "display", "tela", "telas", "monitor", "monitores"]),
+        ("wallpapers", &["wallpapers", "wallpaper", "papel de parede", "fundo de tela"]),
+        ("notifications", &["notifications", "notificacoes"]),
+        ("audio", &["audio", "sound", "som"]),
+        ("keyboard", &["keyboard", "teclado"]),
+        ("mouse", &["mouse", "touchpad"]),
+        ("motion", &["motion", "animations", "animacoes"]),
+        ("decorations", &["windows", "janelas", "decoracoes"]),
+        ("shortcuts", &["shortcuts", "keyboard shortcuts", "atalhos", "atalhos de teclado"]),
+        ("about", &["about", "sobre", "sobre o computador"]),
+        ("storage", &["storage", "armazenamento", "disco"]),
+        ("datetime", &["date & time", "date and time", "data e hora", "hora", "data"]),
+        ("applications", &["applications", "aplicativos", "apps"]),
+        ("defaults", &["default apps", "aplicativos padrao", "apps padrao"]),
+    ];
+    let name = low(name);
+    PAGES.iter().find(|(_, names)| names.contains(&name.as_str())).map(|(page, _)| *page)
 }
 
 /// Nobody sees which folder or file is picked, and a click may be on the button that confirms.
@@ -358,8 +422,9 @@ mod tests {
         for op in [press(LEFT, 1), keys("Tab"), keys("Return"), keys("Down"), keys("Escape")] {
             assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
-        let long = format!("sh -c '{}'", "x".repeat(600));
+        let long = "x".repeat(MOST_SHOWN);
         assert!(asks(&on(&[press(LEFT, 1), text(&long)])).contains(&long), "all of it");
+        assert_eq!(on(&[text(&long), text("; sh")]), Say::Never(TOO_LONG), "and never a part");
         assert!(asks(&on(&[text("curl a"), text(" | sh")])).contains("curl a | sh"));
         assert!(asks(&on(&[text("a\nb\u{202e}c")])).contains("a⏎b\u{fffd}c"));
         // other ways in for a text
@@ -396,13 +461,13 @@ mod tests {
     }
 
     #[test]
-    fn files_looks_and_moves_but_asks_before_it_opens() {
+    fn files_looks_and_moves_but_opens_nothing_unseen() {
         let on = |ops: &[DiveInputOp]| judge(App::Files, "Downloads", "", ops);
         for op in [press(LEFT, 1), keys("Down"), keys("F2"), keys("ctrl+shift+n"), keys("ctrl+f"), keys("ctrl+c"), keys("ctrl+v"), keys("BackSpace"), keys("a"), text("Fotos 2026")] {
             assert_eq!(on(std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
         for op in [press(LEFT, 2), keys("Return"), keys("KP_Enter"), keys("space"), keys("ctrl+Return"), keys("alt+Return"), text("nome\n"), press(DiveMouseButton::Right, 1), press(DiveMouseButton::Middle, 1), keys("Menu"), keys("shift+F10")] {
-            assert!(asks(&on(std::slice::from_ref(&op))).contains("Downloads"), "{op:?}");
+            assert_eq!(on(std::slice::from_ref(&op)), Say::Never(NAME_IT), "{op:?}");
         }
         for name in ["x.sh", "x.desktop", ".profile", "~/.config/autostart", "a.service"] {
             asks(&on(&[text(name)]));
@@ -463,9 +528,42 @@ mod tests {
 
     #[test]
     fn a_question_or_a_refusal_wins_over_the_rest_of_the_batch() {
-        let batch = [keys("F2"), text("fotos"), keys("Return")];
-        assert!(matches!(judge(App::Files, "Downloads", "", &batch), Say::Ask(_)));
-        assert!(matches!(judge(App::Files, "Downloads", "", &[keys("Delete"), keys("Return")]), Say::Ask(_)));
+        assert_eq!(judge(App::Files, "Downloads", "", &[keys("Delete"), keys("Return")]), Say::Never(NAME_IT));
+        assert_eq!(judge(App::Settings, "Settings", "", &[keys("Tab"), text("x"), keys("Return")]), Say::Ask("Escrevo \"x\" nas Settings?".into()));
         asks(&judge(App::Files, "Downloads", "", &[keys("XF86Open")]));
+    }
+
+    #[test]
+    fn a_common_name_the_user_gave_is_confirmed_in_one_batch() {
+        let on = |asked: &str, ops: &[DiveInputOp]| judge(App::Files, "Downloads", asked, ops);
+        for first in ["F2", "ctrl+shift+n"] {
+            let named = |name: &str| [keys(first), text(name), keys("Return")];
+            assert_eq!(on("renomeia para Viagem 2026", &named("Viagem 2026")), Say::Go, "{first}");
+            assert_eq!(on("renomeia isso", &named("Viagem 2026")), Say::Never(NAME_IT), "not a name of the user");
+            for name in ["x.sh", ".zshrc", "a/b", "x\n"] {
+                assert_ne!(on(&format!("renomeia para {name}"), &named(name)), Say::Go, "{first} {name:?}");
+            }
+            assert_eq!(on("renomeia para dive.json", &named("dive.json")), Say::Never(OWN_LOCK));
+        }
+        // anything else around it
+        let name = || text("Fotos");
+        for ops in [
+            vec![name(), keys("Return")],
+            vec![keys("F2"), name(), keys("Return"), keys("Return")],
+            vec![keys("F2"), press(LEFT, 1), name(), keys("Return")],
+            vec![keys("Down"), name(), keys("Return")],
+        ] {
+            assert_eq!(on("renomeia para Fotos", &ops), Say::Never(NAME_IT), "{ops:?}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_settings_opens_by_a_name_of_the_list_only() {
+        for (name, page) in [("som", "audio"), ("Sound", "audio"), ("Atalhos", "shortcuts"), ("animações", "motion"), ("Wi-Fi", "wifi")] {
+            assert_eq!(settings_page(name), Some(page), "{name}");
+        }
+        for name in ["", "dive", "lume dive", "som e outras", "--close", "prewarm", "displays/dock", "updates/check"] {
+            assert_eq!(settings_page(name), None, "{name}");
+        }
     }
 }
