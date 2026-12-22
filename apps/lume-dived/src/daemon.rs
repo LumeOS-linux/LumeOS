@@ -9708,6 +9708,37 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_dialog_of_a_shortcut_ends_nothing_as_it_opens_or_closes() {
+        let (sock, seen) = fake_comp_showing("dialog-turn", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("dialog-turn").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        let key = |keys: &[&str]| json!({ "type": "key_combo", "keys": keys });
+        // one after the other, each with the screen that follows it
+        for (id, keys, then) in [
+            ("1", &["ctrl", "o"][..], showing(&["1", "2", "3"], Some("3"))),
+            ("3", &["Tab"], showing(&["1", "2", "3"], Some("3"))),
+            ("3", &["Return"], showing(&["1", "2"], Some("1"))),
+            ("1", &["Down"], showing(&["1", "2"], Some("1"))),
+        ] {
+            describes_nothing(id);
+            shared.lock().await.looked = Some(id.into());
+            after_inputs(&sock, inputs(&seen) + 1, then.clone());
+            let request = ClientRequest::McpSteps { steps: vec![key(keys)], reason: None, coord_space: None };
+            let reply = in_task(epoch, dispatch_request(request, &shared)).await;
+            assert!(reply.ok, "{keys:?}: {reply:?}");
+            let mut st = shared.lock().await;
+            // a dialog may be slow
+            later(&mut st, Duration::from_millis(1100));
+            update_wm_state(&mut st, then);
+            assert!(st.active_cancel.is_some() && st.front.doubt.is_none(), "{keys:?}");
+        }
+        assert_eq!(targets(&seen), ["1", "3", "3", "1"]);
+        crate::actions::tests::describe_screen(None);
+    }
+
+    #[tokio::test]
     async fn the_second_of_the_dive_counts_from_the_end_of_its_step() {
         let (sock, _seen) = fake_comp_showing("second", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
         let shared = acting(&sock);
