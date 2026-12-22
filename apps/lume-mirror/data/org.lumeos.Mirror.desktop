@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Phone Mirroring
+Comment=See and use your phone from this computer
+Exec=lume-mirror
+Icon=org.lumeos.Mirror
+Categories=Utility;
+Keywords=phone;android;mirror;screen;galaxy;scrcpy;
+StartupWMClass=org.lumeos.Mirror
+StartupNotify=true

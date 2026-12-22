@@ -141,7 +141,8 @@ pub struct Phone {
     /// `"pc"`, `"phone"`, or `""`.
     pub bt_moving_to: String,
     pub bt_updated_at: i64,
-    /// Whether `mirror_cmd` is configured for this device.
+    /// Whether its screen can be shown here: a Lume Connect device, or one
+    /// with a `mirror_cmd` of its own.
     pub has_mirror: bool,
     /// Whether Taildrop is used before falling back to scp.
     pub taildrop: bool,
@@ -346,7 +347,7 @@ pub fn swap_audio(which: Which) {
     send_cmd(which, DevCmd::SwapAudio);
 }
 
-/// Launches the configured scrcpy mirror command detached.
+/// Shows its screen here: `lume-mirror`, or the command configured for it, detached.
 pub fn mirror(which: Which) {
     send_cmd(which, DevCmd::Mirror);
 }
@@ -441,6 +442,16 @@ fn load_config_from(which: Which, settings: &Value, env_resolver: Option<&str>) 
             .filter(|s| !s.is_empty())
             .or_else(|| env_resolver.filter(|s| !s.is_empty()).map(str::to_string))
     };
+    // Our own, unless a command says otherwise (an empty one: none at all).
+    let mirror_cmd = |kind: &str| -> Vec<String> {
+        let key = format!("{kind}_mirror_cmd");
+        let id = get_str(&format!("{kind}_device_id"));
+        match settings.get(&key) {
+            Some(Value::Array(_)) => get_cmd(&key),
+            _ if id.is_empty() => Vec::new(),
+            _ => vec!["lume-mirror".into(), id],
+        }
+    };
     match which {
         Which::Phone => {
             let host = get_str("phone_host");
@@ -464,7 +475,7 @@ fn load_config_from(which: Which, settings: &Value, env_resolver: Option<&str>) 
                 taildrop: true,
                 env,
                 bt_cmd: get_cmd("phone_bt_cmd"),
-                mirror_cmd: get_cmd("phone_mirror_cmd"),
+                mirror_cmd: mirror_cmd("phone"),
             }
         }
         Which::Tablet => {
@@ -489,7 +500,7 @@ fn load_config_from(which: Which, settings: &Value, env_resolver: Option<&str>) 
                 taildrop: false,
                 env,
                 bt_cmd: get_cmd("tablet_bt_cmd"),
-                mirror_cmd: get_cmd("tablet_mirror_cmd"),
+                mirror_cmd: mirror_cmd("tablet"),
             }
         }
     }
@@ -1305,5 +1316,16 @@ mod tests {
         let minimal = serde_json::json!({ "phone_host": "192.0.2.30" });
         let phone_min = load_config_from(Which::Phone, &minimal, None);
         assert!(phone_min.env.is_empty());
+    }
+    #[test]
+    fn its_screen_shows_through_our_own_mirror_unless_told_otherwise() {
+        let mut settings = serde_json::json!({ "phone_host": "192.0.2.10", "phone_device_id": "s22" });
+        let cmd = |s: &Value| load_config_from(Which::Phone, s, None).mirror_cmd;
+        assert_eq!(cmd(&settings), ["lume-mirror", "s22"]);
+        settings["phone_mirror_cmd"] = serde_json::json!(["scrcpy", "-e"]);
+        assert_eq!(cmd(&settings), ["scrcpy", "-e"]);
+        settings["phone_mirror_cmd"] = serde_json::json!([]);
+        assert!(cmd(&settings).is_empty());
+        assert!(load_config_from(Which::Tablet, &settings, None).mirror_cmd.is_empty());
     }
 }

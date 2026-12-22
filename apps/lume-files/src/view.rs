@@ -1519,8 +1519,7 @@ impl<'a> Geometry<'a> {
 }
 
 /// A sidebar row or a tab that files can be dropped onto: `to` takes them;
-/// while a drag is over it (`hovered`) it is tinted with the accent. Only
-/// entering and leaving send a message, never the motion.
+/// while a drag is over it (`hovered`) it is tinted with the accent.
 pub fn drop_target<'a>(
     content: Element<'a, Message>,
     to: crate::dnd::DropTo,
@@ -1545,13 +1544,7 @@ pub fn drop_target<'a>(
         // The same tree either way: a hover does not rebuild the row's state.
         widget::container(content).into()
     };
-    cosmic::widget::DndDestination::for_data::<crate::dnd::Dropped>(content, move |data, action| match data {
-        Some(dropped) => Message::FileDrop(to.clone(), dropped, action),
-        None => Message::DropHover(None),
-    })
-    .on_enter(move |_, _, _| Message::DropHover(Some(key)))
-    .on_leave(|| Message::DropHover(None))
-    .into()
+    crate::drop_spot::DropSpot::new(content, to, key).into()
 }
 
 /// Where a drop onto the pane of `tab` goes: its folder, or the Trash.

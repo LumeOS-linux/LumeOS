@@ -98,6 +98,8 @@ jobs:
 
           # Collect .desktop, D-Bus service, and XDG Desktop Portal descriptors
           find apps -path '*/data/*.desktop' -type f -exec cp -v {} "$STAGE/share/applications/" \;
+          mkdir -p "$STAGE/share/icons/hicolor/scalable/apps"
+          find apps -path '*/data/org.lumeos.*.svg' -type f -exec cp -v {} "$STAGE/share/icons/hicolor/scalable/apps/" \;
           find apps -path '*/data/*.service' -type f -exec cp -v {} "$STAGE/share/dbus-1/services/" \;
           find apps -path '*/data/*.portal'  -type f -exec cp -v {} "$STAGE/share/xdg-desktop-portal/portals/" \;
 

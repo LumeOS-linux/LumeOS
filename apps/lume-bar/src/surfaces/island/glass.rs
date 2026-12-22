@@ -196,6 +196,18 @@ impl IslandGlass {
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.74), Color::from_rgba(1.0, 1.0, 1.0, 0.70))
     }
 
+    /// The accent written with on it (a label, an icon, the equalizer): the
+    /// popups' rule for their glass (`lume_ui::palette::accent_text`), on its
+    /// tone; at rest only that side is worked out.
+    pub(crate) fn accent_text(&self, accent: Color) -> Color {
+        use lume_ui::palette::accent_text;
+        match self.tone {
+            t if t <= 0.0 => accent_text(accent, false),
+            t if t >= 1.0 => accent_text(accent, true),
+            t => mix(accent_text(accent, false), accent_text(accent, true), t),
+        }
+    }
+
     pub(crate) fn fg_faint(&self) -> Color {
         self.mix(Color::from_rgba(0.071, 0.082, 0.110, 0.50), Color::from_rgba(1.0, 1.0, 1.0, 0.48))
     }

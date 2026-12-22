@@ -15,6 +15,7 @@
 //!
 //!   lume-files [--layout nautilus|finder] [--new-window] [PATH...]
 
+mod aim;
 mod anim;
 mod chooser;
 mod chrome;
@@ -22,6 +23,7 @@ mod columns_dialog;
 mod dates;
 mod dbus;
 mod dnd;
+mod drop_spot;
 mod float;
 mod fold_table;
 mod groups;

@@ -102,6 +102,7 @@ impl Drop for Sim {
 impl Sim {
     /// A scratch folder of 200 files (or folders), open.
     fn new(view: View, folders: bool) -> Self {
+        aim::forget();
         let turn = icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -263,7 +264,9 @@ struct Over(u128);
 impl Over {
     fn new(sim: &mut Sim) -> Self {
         let rects = sim.ui(|ui, renderer, _| ui.dnd_rectangles(0, renderer).into_rectangles());
-        Self(rects.iter().map(|r| r.id).find(|id| id >> 100 == 1).expect("the pane's"))
+        // The largest: the sidebar's rows are the others.
+        let area = |r: &&cosmic::iced::clipboard::dnd::DndDestinationRectangle| r.rectangle.width * r.rectangle.height;
+        Self(rects.iter().max_by(|a, b| area(a).total_cmp(&area(b))).expect("the pane's").id)
     }
 
     fn offer(&self, sim: &mut Sim, event: OfferEvent<cosmic::iced::clipboard::dnd::DndSurface>) {
@@ -429,6 +432,26 @@ fn a_new_drag_at_the_same_place_is_a_movement() {
     }
 }
 
+/// A drag dropped here whose files never came does not hold the next one.
+#[test]
+fn a_drop_that_never_came_is_over_with_a_press() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (_, at) = sim.middle();
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        sim.press(at);
+        sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        sim.turn_around();
+        sim.frame();
+        let there = sim.there(at);
+        over.at(&mut sim, at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
+    }
+}
+
 /// Nor does another button pressed in the middle of a drag, or something that
 /// opens over the window and closes in the middle of our own, make it move.
 #[test]
@@ -458,6 +481,61 @@ fn a_drag_that_goes_on_at_the_same_place_is_no_movement() {
             sim.frame();
             over.let_go(&mut sim);
             assert_eq!(over.data(&mut sim), None, "{view:?}, our own: {own}, a button: {button}");
+        }
+    }
+}
+
+/// The sidebar grows over the pane, or gives way to it, under a drag that
+/// stands still: what came there takes nothing until the drag moves.
+#[test]
+fn a_drop_does_not_go_across_the_sidebars_edge_by_itself() {
+    type Rects = Vec<cosmic::iced::clipboard::dnd::DndDestinationRectangle>;
+    let rects = |sim: &mut Sim| -> Rects { sim.ui(|ui, renderer, _| ui.dnd_rectangles(0, renderer).into_rectangles()) };
+    // The compositor's side of it: off the rectangle it was on, on another.
+    let tell = |sim: &mut Sim, on: &mut Option<u128>, at: Point| {
+        let here = rects(sim)
+            .iter()
+            .map(|r| (r.id, r.rectangle.clone()))
+            .filter(|(_, r)| (r.x..r.x + r.width).contains(&at.x.into()) && (r.y..r.y + r.height).contains(&at.y.into()))
+            .min_by(|(_, a), (_, b)| (a.width * a.height).total_cmp(&(b.width * b.height)))
+            .map(|(id, _)| id)
+            .expect("something that takes a drop");
+        if let Some(was) = on.filter(|&was| was != here) {
+            Over(was).offer(sim, OfferEvent::LeaveDestination);
+        }
+        *on = Some(here);
+        Over(here).at(sim, at);
+    };
+    const NARROW: f32 = 800.0;
+    const WIDE: f32 = 1200.0;
+    for view in [View::List, View::Grid] {
+        for (before, after) in [(NARROW, WIDE), (WIDE, NARROW)] {
+            let mut sim = Sim::new(view, true);
+            // Beside a sidebar of 180, over a row of one of 260.
+            sim.app.window_w = WIDE;
+            let all = rects(&mut sim);
+            let pane = &all.iter().max_by(|a, b| a.rectangle.height.total_cmp(&b.rectangle.height)).unwrap().rectangle;
+            let row = all.iter().map(|r| &r.rectangle).find(|r| r.height < 60.0 && r.y > pane.y).expect("a sidebar row");
+            let at = Point::new(220.0, (row.y + row.height / 2.0) as f32);
+            sim.app.window_w = before;
+            sim.frame();
+            let mut on = None;
+            tell(&mut sim, &mut on, at);
+            let was = on;
+            sim.app.window_w = after;
+            sim.frame();
+            tell(&mut sim, &mut on, at);
+            assert_ne!(was, on, "the edge is not between them");
+            sim.frame();
+            assert_eq!(sim.app.drop_hover, None, "{view:?}, {before} to {after}");
+            Over(on.unwrap()).let_go(&mut sim);
+            assert_eq!(Over(on.unwrap()).data(&mut sim), None, "{view:?}, {before} to {after}");
+
+            tell(&mut sim, &mut on, at);
+            tell(&mut sim, &mut on, Point::new(at.x, at.y + 1.0));
+            assert_eq!(sim.app.drop_hover.is_some(), after == WIDE, "{view:?}, {before} to {after}");
+            Over(on.unwrap()).let_go(&mut sim);
+            assert!(Over(on.unwrap()).data(&mut sim).is_some(), "{view:?}, {before} to {after}");
         }
     }
 }
