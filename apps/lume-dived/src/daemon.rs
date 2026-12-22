@@ -3193,7 +3193,7 @@ pub(crate) mod tests {
     static TURNS: std::sync::Mutex<Vec<(std::path::PathBuf, usize, WmState)>> = std::sync::Mutex::new(Vec::new());
 
     /// Whose windows each fake shows when it was given none of its own: the ones its daemon knows of.
-    static SHOWS: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Mutex<SharedState>>)>> = std::sync::Mutex::new(Vec::new());
+    static MIRRORED: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Mutex<SharedState>>)>> = std::sync::Mutex::new(Vec::new());
 
     /// How long each fake takes to answer its next `snapshot`, once for each entry.
     static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
@@ -3248,7 +3248,7 @@ pub(crate) mod tests {
                         if req["op"] == "snapshot" {
                             screen = shown();
                             if screen.is_none() && mirrors {
-                                let daemon = SHOWS.lock().unwrap().iter().rev().find(|(at, _)| *at == socket).and_then(|d| d.1.upgrade());
+                                let daemon = MIRRORED.lock().unwrap().iter().rev().find(|(at, _)| *at == socket).and_then(|d| d.1.upgrade());
                                 if let Some(daemon) = daemon {
                                     screen = Some(daemon.lock().await.wm_state.clone());
                                 }
@@ -3341,7 +3341,7 @@ pub(crate) mod tests {
             ..WmState::default()
         };
         let shared = Arc::new(Mutex::new(st));
-        SHOWS.lock().unwrap().push((socket.to_path_buf(), Arc::downgrade(&shared)));
+        MIRRORED.lock().unwrap().push((socket.to_path_buf(), Arc::downgrade(&shared)));
         shared
     }
 
@@ -4181,7 +4181,8 @@ pub(crate) mod tests {
             let epoch = task_gen(&shared).await;
             if name == "off" { shared.lock().await.config.enabled = false } else { shared.lock().await.halt_motion() }
             let pin = Pinned::anywhere("1");
-            let act = in_task(epoch, dispatch_to(&shared, &key(), &pin));
+            let keys = key();
+            let act = in_task(epoch, dispatch_to(&shared, &keys, &pin));
             let said = tokio::time::timeout(Duration::from_millis(500), act).await.expect("at once");
             assert_eq!((said, snapshots(&seen)), (Err(why.to_string()), 0), "{name}");
             // and whoever comes next finds the controls free
@@ -4215,7 +4216,8 @@ pub(crate) mod tests {
             }
             let shared = acting(&sock);
             let pin = Pinned::anywhere("1");
-            let act = dispatch_to(&shared, &key(), &pin);
+            let keys = key();
+            let act = dispatch_to(&shared, &keys, &pin);
             let said = tokio::time::timeout(Duration::from_millis(1800), act).await.expect("it waits 1 s and no more");
             assert_eq!((said, inputs(&seen)), (Err(FRONT_UNREAD.to_string()), 0), "{name}");
         }

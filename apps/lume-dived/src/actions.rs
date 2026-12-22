@@ -1123,6 +1123,7 @@ async fn steps_now(
     reason: Option<String>,
     space: Option<&str>,
     actor: Actor,
+    began: Option<Pinned>,
 ) -> Report {
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
