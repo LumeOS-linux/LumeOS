@@ -671,8 +671,9 @@ mod tests {
         home.put(".config/a.txt", b"x", 1);
         home.put("Development/id.pem", b"x", 1);
         symlink(home.0.join(".config/a.txt"), home.0.join("Development/a.txt")).unwrap();
+        symlink(home.0.join("Development"), home.0.join(".atalho")).unwrap();
         for path in [
-            "~/.config/a.txt", "~/Development/id.pem", "~/Development/a.txt", "~/Development/../.config/a.txt", "/etc/passwd", "/etc", "nota.txt",
+            "~/.atalho/app/nota.txt", "~/.config/a.txt", "~/Development/id.pem", "~/Development/a.txt", "~/Development/../.config/a.txt", "/etc/passwd", "/etc", "nota.txt",
             "~/nada.txt", "",
         ] {
             assert_eq!(at(path, &home.0).exact, [], "{path}");
