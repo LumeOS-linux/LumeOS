@@ -219,6 +219,11 @@ pub struct ControlColors {
     pub accent_top: Color,
     pub accent_hover: Color,
     pub accent_pressed: Color,
+    /// A slider's knob, top and bottom, and the hairline around what is
+    /// typed in or dragged.
+    pub knob_top: Color,
+    pub knob_base: Color,
+    pub line: Color,
     /// What is written on the accent.
     pub on_accent: Color,
     /// The soft plates: chosen, danger, good news.
@@ -380,6 +385,9 @@ impl Palette {
                 accent_top: paint(if own { values.control.own_top } else { values.control.accent_top }),
                 accent_hover: paint(if own { values.control.own_hover } else { values.control.accent_hover }),
                 accent_pressed: paint(values.control.accent_pressed),
+                knob_top: paint(values.control.knob_top),
+                knob_base: paint(values.control.knob_base),
+                line: paint(values.control.line),
                 on_accent: written_on(accent, paint(values.control.on_accent)),
                 chosen: paint(values.control.chosen),
                 danger_soft: paint(values.control.danger_soft),
