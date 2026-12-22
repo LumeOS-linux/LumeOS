@@ -46,6 +46,19 @@ class Hand(lab.Arena):
         return first, time.time() if seen else first + 1
 
 
+def in_time(name, web, seen):
+    """Did the first Esc fall while the Dive was still at it? If not, the run says nothing about the brake, good or bad."""
+    if seen.get("missed"):
+        return False
+    if seen["reason"] == "DoubleEscape":
+        return True
+    if name == "stop-scroll":
+        return (seen["last_letter_ms"] or 0) > 300  # it still moved, well after the keys
+    codes = [c for e in web.of("keys") for c in e["codes"]]
+    first = next((i for i, c in enumerate(codes) if "(Escape)" in c), None)
+    return first is not None and any("(Escape)" not in c for c in codes[first + 1:])
+
+
 def one_escape(here, ears, case):
     web = here.web
     if not lab.until(lambda: typing_begins(here), case.seconds, 0.005):
@@ -130,8 +143,16 @@ def once(name, dived):
             codes = [c for e in web.of("keys") for c in e["codes"]]
             print("KEYS", len(codes), "Esc at", [i for i, c in enumerate(codes) if "(Escape)" in c], "last", codes[-6:], flush=True)
             print("TIMES", [(e["ts"][17:23], e["ev"], e.get("ms"), e.get("reason") or e.get("error")) for e in here.trace() if e["ev"] in ("focus.checked", "input.sent", "text.checked", "lease.aborted", "assistant.reply")][:12], flush=True)
+        if a.keep:
+            kept = pathlib.Path(a.keep) / f"{time.strftime('%m%d-%H%M%S')}-{name}"
+            kept.mkdir(parents=True)
+            for trace in (root / "state").glob("lumeos/dive/trace-*.jsonl"):
+                shutil.copy(trace, kept)
+            (kept / "page-events.json").write_text(json.dumps(web.events, ensure_ascii=False))
+            (kept / "stop.json").write_text(json.dumps(run.stop, ensure_ascii=False))
         bad = [e["what"] for e in web.of("bad")]
-        return {"why": case.check(run) or run.stop.get("missed") or run.stop.get("one") or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
+        valid = {} if name not in ("stop", "stop-scroll") else {"valid": in_time(name, web, run.stop)}
+        return {**valid, "why": case.check(run) or run.stop.get("missed") or run.stop.get("one") or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
     finally:
         for p in reversed(started):
             p.terminate()
@@ -146,9 +167,11 @@ ap = argparse.ArgumentParser()
 ap.add_argument("dived")
 ap.add_argument("cases", nargs="*")
 ap.add_argument("--runs", type=int, default=3)
+ap.add_argument("--ones", type=int, default=1, help="runs of one Esc alone")
+ap.add_argument("--keep", help="folder for the traces")
 a = ap.parse_args()
 bad = 0
-for name in ("simple", "one-esc"):
+for name in ["simple"] + ["one-esc"] * a.ones:
     first = once(name, a.dived)
     print("RESULT " + json.dumps({"case": name, "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
     bad += bool(first["why"])
