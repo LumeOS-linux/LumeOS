@@ -416,6 +416,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
 
 
 def outside(level, name, a, config):
+    import arena
+    arena.not_here()
     box = pathlib.Path(tempfile.mkdtemp(prefix="dive-bench-"))
     (box / "config.json").write_text(json.dumps(config))
     asked, brain = [], level == "B"

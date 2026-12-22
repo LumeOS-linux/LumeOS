@@ -7,7 +7,7 @@ A nested lume-comp has a single output, so this one runs on a headless sway: a 1
 and, on its right, a 4K one at scale 1.5. It uses the installed sway, or one unpacked in
 ~/.cache/lume-dive-bench/sway/root. Exits 1 when the pill is lost, left behind or doubled.
 """
-import argparse, json, pathlib, shutil, socket, struct, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, shutil, socket, struct, subprocess, sys, tempfile, time
 
 import hud
 import run as lab
@@ -148,6 +148,8 @@ def inside(dive, keep):
 
 
 def main():
+    if not os.uname().nodename.startswith("lumeos-"):
+        sys.exit("refused: only on a test VM")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dive", default=str(lab.HOME / ".local/bin/lume-dive"))
     ap.add_argument("--keep", help="folder for the screenshots and the Wayland log")

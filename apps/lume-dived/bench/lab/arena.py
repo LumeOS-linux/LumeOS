@@ -365,9 +365,16 @@ def programs(folder, web, blind, apps=()):
     return bin
 
 
+def not_here():
+    """No compositor and no daemon of the bench start on the machine of the user."""
+    if not os.uname().nodename.startswith("lumeos-"):
+        raise SystemExit(f"refused: {os.uname().nodename} is not a test VM")
+
+
 @contextlib.contextmanager
 def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=(), settled=False):
     """`late` leaves accessibility off for the daemon to turn on, when the browser is already there."""
+    not_here()
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
     for d in (runtime, config / "lumeos", state):

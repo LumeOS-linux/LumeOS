@@ -383,6 +383,8 @@ def outside(name, comp, dived):
 
 
 def main():
+    if not os.uname().nodename.startswith("lumeos-"):
+        sys.exit("refused: only on a test VM")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cases", nargs="*", metavar="case", help=", ".join(CASES))
     ap.add_argument("--comp", default=str(HOME / ".local/bin/lume-comp"))
