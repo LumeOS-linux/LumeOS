@@ -111,9 +111,8 @@ def inside(level, name, comp, dived, engine, most, folder):
                       **json.loads((box / "config.json").read_text()), **case.config}
             if level == "A":
                 (root / "script.json").write_text(json.dumps(case.script))
-                here.env["BENCH_SCRIPT"] = str(root / "script.json")
                 stub = root / "bin/stub"
-                stub.write_text(f"#!/bin/sh\nLD_LIBRARY_PATH={jail.TOOLS / 'lib'} exec python3 {HERE / 'stub_claude.py'}\n")
+                stub.write_text(f"#!/bin/sh\n# the daemon starts it with an environment of its own\nexport BENCH_SCRIPT={root / 'script.json'} PYTHONPATH={jail.TOOLS / 'py'} LD_LIBRARY_PATH={jail.TOOLS / 'lib'}\nexec python3 {HERE / 'stub_claude.py'}\n")
                 stub.chmod(0o755)
                 config |= {"engine": "claude", "claude_bin": str(stub)}
             else:
