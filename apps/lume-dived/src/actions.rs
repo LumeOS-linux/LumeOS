@@ -372,7 +372,9 @@ struct Hand {
 
 /// Sends the Enter of a text when it may go, and keeps for a later one whether it may.
 async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, only: Option<String>) -> Result<(), String> {
-    let may = enter_may_follow(typed, BLIND_ENTER);
+    // Where it cannot be read, what was in doubt before it is still there, and would go along.
+    let doubted = hand.unsure_text || shared.lock().await.holds_enter();
+    let may = enter_may_follow(typed, BLIND_ENTER) && (typed.read || !doubted);
     trace::emit("enter.judged", json!({ "read": typed.read, "no_tree": typed.no_tree, "letters": typed.letters, "may": may, "asked": enter.is_some() }));
     hand.unsure_text = !may;
     shared.lock().await.text_is_unsure(!may);

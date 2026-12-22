@@ -3543,11 +3543,13 @@ async fn run_plan(
     // before gave the keyboard, and the text goes without it. Not with an Enter, which would press a button.
     // An Enter that comes with a text presses the button that has the keyboard, as one of its own does. A click
     // or a target in this plan gives the keyboard to something else first.
-    let first = steps.iter().position(|step| matches!(step, Step::Click { .. } | Step::Type { .. } | Step::Keys { .. }));
-    if let Some(Step::Type { at, text, submit }) = first.map(|i| &steps[i])
-        && at.is_empty()
-        && (*submit || text.contains(['\n', '\r']))
-    {
+    let goes_elsewhere = |step: &Step| match step {
+        Step::Click { .. } | Step::Keys { .. } => true,
+        Step::Type { at, .. } => !at.is_empty(),
+        _ => false,
+    };
+    let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
+    if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
         let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
         if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
             turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
@@ -10362,6 +10364,14 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn a_short_text_does_not_send_the_long_one_before_it() {
+            let long = "a".repeat(500);
+            let steps = json!([{ "type": "type_text", "text": long }, { "type": "type_text", "text": "oi", "submit": true }]);
+            let (reply, ops) = asks("long-short", says_nothing(true), false, steps).await;
+            assert_eq!((reply.error.as_deref(), enters(&ops)), (Some(CHECK_BEFORE_ENTER), 0));
+        }
+
+        #[tokio::test]
         async fn one_with_a_line_break_is_not_even_typed() {
             for (i, text) in ["oi\ntudo bem?", "oi\n", "oi\rtudo"].into_iter().enumerate() {
                 for submit in [false, true] {
@@ -11269,8 +11279,12 @@ sys.stdin.read()
         #[tokio::test]
         async fn a_text_with_an_enter_does_not_press_the_button_of_before() {
             // without a target it goes to whatever has the keyboard, and the click gave it to the button
-            for (i, text) in [r#""text":"ok","submit":true"#, r#""text":"ok\n""#].into_iter().enumerate() {
-                let types = format!(r#"{{"ops":[{{"type":"type_text",{text}}}]}}"#);
+            for (i, text) in [
+                r#"{"type":"type_text","text":"ok","submit":true}"#,
+                r#"{"type":"type_text","text":"ok\n"}"#,
+                r#"{"type":"type_text","text":"o"},{"type":"type_text","text":"k","submit":true}"#,
+            ].into_iter().enumerate() {
+                let types = format!(r#"{{"ops":[{text}]}}"#);
                 turned_down_after_a_click(&format!("types-button{i}"), None, &types).await;
             }
             // a field that has the keyboard is no button
