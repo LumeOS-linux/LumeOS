@@ -1287,10 +1287,18 @@ fn runs_this(pid: u32, exe: &Path) -> bool {
 /// if they were installed for everybody. Fixed here: no setting adds a name.
 ///
 /// This is trust in a path, not in a program: whoever may write to that folder may put another program
-/// at one of these names. None of them may run a command or a program the Dive names, so the terminal
-/// (`lume-term`), the Dive itself and the monitor, which kills processes, never belong here. An app
-/// that can be led to run something enters only with the refusal of that act.
-const OF_LUMEOS: [&str; 3] = ["lume-calc", "lume-player", "lume-viewer"];
+/// at one of these names. The terminal (`lume-term`), the Dive itself and the monitor, which kills
+/// processes, never belong here. Files, the editor and Settings can be led to run something: what they do
+/// goes by the rules of `lumeos_apps.rs`.
+const OF_LUMEOS: [&str; 6] = ["lume-calc", "lume-edit", "lume-files", "lume-player", "lume-settings", "lume-viewer"];
+
+/// Which app of LumeOS this window is, by the file that runs and never by what the window says. The ones
+/// of a package count too: they run the same code.
+pub(crate) fn app_of_lumeos(w: &lume_wm::WmWindow) -> Option<&'static str> {
+    let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten()?;
+    let name = OF_LUMEOS.into_iter().find(|name| exe.file_name().is_some_and(|exe| exe == *name))?;
+    (is_of_lumeos(w.pid, &exe, &home()) || is_installed(w.pid, &exe)).then_some(name)
+}
 
 /// Whether the process `pid` runs one of [`OF_LUMEOS`] from exactly `~/.local/bin`, and nobody but
 /// the user and root can change that file or a folder from it up to `home`.
@@ -4254,7 +4262,7 @@ pub(crate) mod tests {
         app
     }
 
-    fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
+    pub(crate) fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
         loop {
             // another test may be starting a program with this file still open for writing
             match std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()).spawn() {
@@ -4776,7 +4784,7 @@ sys.stdin.read()
             let _ = (app.kill(), app.wait());
             touched
         };
-        for name in ["lume-calc", "lume-player", "lume-viewer"] {
+        for name in OF_LUMEOS {
             put(&bin.join(name));
             assert_eq!(from(&bin.join(name)), ALL, "{name}");
         }

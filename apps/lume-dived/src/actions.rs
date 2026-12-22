@@ -1621,6 +1621,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], meant: &Me
         if meant.window.as_ref().is_some_and(|window| *window != front.id) {
             return Err(ANOTHER_WINDOW.into());
         }
+        // A reason of its own is a whole sentence, and may ask the user for something.
+        if let Verdict::Never(why) = found {
+            return Err(why.into());
+        }
         return only_the_user(found).map_or(Ok(Vec::new()), Err);
     }
     let use_of = |keys: &[String]| use_of(keys, is_browser(&app), meant.by_user);
@@ -2670,7 +2674,14 @@ mod tests {
             });
         }
 
+        /// The program behind the windows, when a test has one of its own.
+        static PROGRAM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
         fn windows(front: &str, app: &str) -> WmState {
+            let pid = match PROGRAM.load(std::sync::atomic::Ordering::Acquire) {
+                0 => crate::daemon::tests::installed_app(),
+                pid => pid,
+            };
             let window = |id: &str| WmWindow {
                 id: id.into(),
                 app_id: app.into(),
@@ -2678,7 +2689,7 @@ mod tests {
                 width: 800,
                 height: 600,
                 focused: id == front,
-                pid: std::process::id() as _,
+                pid,
                 ..WmWindow::default()
             };
             WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()), ..WmState::default() }
@@ -3801,6 +3812,92 @@ mod tests {
                 assert_eq!(desk.lock().unwrap().sent.len(), 3);
                 shared.lock().await.config.enabled = false;
                 assert_eq!(dispatch_ops(&shared, &rename).await, Err(DIVE_OFF.to_string()));
+            });
+        }
+
+        /// The apps of LumeOS as they run: from `~/.local/bin`, without a tree, through the whole gate.
+        #[test]
+        fn files_the_editor_and_settings_go_by_their_rules_through_the_gate() {
+            use std::os::unix::fs::PermissionsExt;
+            let mut app = Desk::new(None, vec![]);
+            app.tree = Tree::None;
+            on("files_the_editor_and_settings_go_by_their_rules_through_the_gate", app, async |shared, desk| {
+                let home = std::fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+                let bin = home.join(".local/bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                for dir in [&home, &home.join(".local"), &bin] {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let open = async |name: &str, title: &'static str, asked: &str| {
+                    let path = bin.join(name);
+                    if !path.exists() {
+                        std::fs::copy(std::fs::canonicalize("/usr/bin/cat").unwrap(), &path).unwrap();
+                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    let app = crate::daemon::tests::start(&path, &[]);
+                    PROGRAM.store(app.id(), std::sync::atomic::Ordering::Release);
+                    let mut st = shared.lock().await;
+                    (st.asked, st.last_press) = (asked.into(), None);
+                    (st.turn_guard, st.agent_guard) = (TurnGuard::default(), TurnGuard::for_agent());
+                    let mut desk = desk.lock().unwrap();
+                    desk.title = title;
+                    desk.sent.clear();
+                    st.wm_state = desk.windows();
+                    app
+                };
+                let combo = |keys: &str| DiveInputOp::KeyCombo { keys: vec![keys.into()] };
+                let text = |text: &str| DiveInputOp::TypeText { text: text.into() };
+                let sent = || desk.lock().unwrap().sent.len();
+                let refused = async |ops: &[DiveInputOp]| {
+                    let before = sent();
+                    let why = dispatch_ops(&shared, ops).await.unwrap_err();
+                    assert_eq!(sent(), before, "{ops:?}");
+                    why
+                };
+
+                let mut files = open("lume-files", "Downloads", "renomeia para Viagem").await;
+                for ops in [&[combo("Return")][..], &[combo("space")]] {
+                    assert!(refused(ops).await.contains("Diga o nome"), "{ops:?}");
+                }
+                let twice = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 2 };
+                assert!(refused(&[twice]).await.contains("Diga o nome"));
+                assert!(refused(&[text("dive.json")]).await.contains("its own settings"));
+                // a click: nobody said what it does, it says that it erases, it is on a folder
+                for (step, why) in [(click_at(1), OTHER), (says_at(1, "Opções"), OTHER), (says_at(1, "Excluir arquivo"), "erases")] {
+                    let error = run_at(&shared, &[step.clone()]).await.error.unwrap_or_default();
+                    assert!(error.starts_with(ONLY_THE_USER) && error.contains(why), "{step}: {error}");
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
+                }
+                assert_eq!(sent(), 0);
+                assert_eq!(run_at(&shared, &[says_at(1, "a pasta Fotos")]).await.error, None);
+                assert_eq!(sent(), 1);
+                assert_eq!(dispatch_ops(&shared, &[combo("F2"), text("Viagem"), combo("Return")]).await.err(), None);
+                assert_eq!(sent(), 4);
+                // the name of the window is nothing, the program is all
+                PROGRAM.store(crate::daemon::tests::installed_app(), std::sync::atomic::Ordering::Release);
+                assert!(!refused(&[combo("Return")]).await.contains("Diga o nome"));
+                let _ = (files.kill(), files.wait());
+
+                let mut editor = open("lume-edit", "notas.txt", "escreve oi e salva").await;
+                assert_eq!(run(&shared, &[types("oi")]).await.error, None);
+                assert_eq!(dispatch_ops(&shared, &[combo("ctrl+s")]).await.err(), None);
+                assert_eq!(sent(), 2);
+                let _ = (editor.kill(), editor.wait());
+                let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
+                assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
+                let _ = (editor.kill(), editor.wait());
+
+                let mut settings = open("lume-settings", "Settings", "muda o tema").await;
+                for op in [text("sh"), combo("ctrl+v"), combo("s")] {
+                    assert!(refused(&[op]).await.starts_with(ONLY_THE_USER));
+                }
+                assert_eq!(run_at(&shared, &[says_at(1, "Dark")]).await.error, None);
+                let _ = (settings.kill(), settings.wait());
+
+                let mut calc = open("lume-calc", "Calculator", "quanto é 2+2").await;
+                assert_eq!(dispatch_ops(&shared, &[text("2+2")]).await.err(), None);
+                assert_eq!(dispatch_ops(&shared, &[combo("Return")]).await.err(), None);
+                let _ = (calc.kill(), calc.wait());
             });
         }
 
