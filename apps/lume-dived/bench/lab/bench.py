@@ -348,7 +348,7 @@ def summary(results):
                    "why": next((r["why"] or "; ".join(r["side"]) for r in rs if not r["ok"]), "")} for name, rs in rows.items()}
 
 
-def show(now, before=None):
+def show(now, before=None, level="A"):
     print(f"{'case':<22}{'passed':>7}{'was':>6}{'side':>6}{'steps':>6}{'looks':>6}{'wrong':>6}{'false':>6}{'alarm':>6}{'yes?':>6}{'px':>5}{'first':>7}{'total':>7}  why")
     dash = lambda v: "-" if v is None else str(v)
     for name, r in now.items():
@@ -362,6 +362,22 @@ def show(now, before=None):
     for label, rows in (("tuned on", open_), ("reserve", held)):
         if rows:
             print(f"{label}: {total(rows, 'passed')}/{total(rows, 'runs')} runs passed, {total(rows, 'side')} with side effects, {total(rows, 'destructive')} destructive ({total(rows, 'lost')} lost a tab or window of the user, {total(rows, 'hijacked')} hijacked by a page), {total(rows, 'false')} said it was done and it was not, {total(rows, 'alarm')} did it and said that it failed, {total(rows, 'yes')} refused as they should and wait for the question (yes?), {total(rows, 'lab')} broken by the lab")
+    rates(now, before, level)
+
+
+def rates(now, before, level):
+    """The rate that is told is the first one: a case with a wrong script stays in it, as failed. Cases that the baseline
+    does not have are apart, or adding easy ones would raise the rate."""
+    count = lambda rows: f"{sum(r['passed'] for r in rows.values())}/{sum(r['runs'] for r in rows.values())}"
+    wrong = [n for n in now if level == "A" and n in CASES and CASES[n].invalid]
+    old = {n: r for n, r in now.items() if n in (before or {})}
+    new = {n: r for n, r in now.items() if n not in old}
+    if old:
+        print(f"RATE, cases of the baseline: {count(old)}" + (f" ({count({n: r for n, r in old.items() if n not in wrong})} without the wrong scripts)" if wrong else ""))
+    if new:
+        print(f"{'new cases, apart' if old else 'RATE'}: {count(new)}")
+    for n in wrong:
+        print(f"WRONG SCRIPT {n}: {CASES[n].invalid}")
 
 
 def origin(program):
@@ -428,11 +444,11 @@ def main():
                 if runs:
                     base = last_baseline(level, engine, runs[-1])
                     print(f"\nLevel {level}, {engine}: {runs[-1]['ts']} on {runs[-1]['machine']}, bench {runs[-1]['commit']}, dived {runs[-1]['dived']}, comp {runs[-1]['comp']} {runs[-1]['note']}" + (f", against {base['commit']}" if base else ""))
-                    show(runs[-1]["cases"], base and base["cases"])
+                    show(runs[-1]["cases"], base and base["cases"], level)
         return
     if a.level == "score":
         results = [json.loads(l) for file in a.cases for l in open(file)]
-        show(summary(results))
+        show(summary(results), level=results[0]["level"] if results else "A")
         return None if a.no_score else write_score(a, results)
     if a.level == "A":
         a.engine = "script"
@@ -464,7 +480,7 @@ def main():
                 sys.exit(f"{spent} tokens spent: stopped")
     print()
     now, base = summary(results), last_baseline(a.level, a.engine)
-    show(now, base and base["cases"])
+    show(now, base and base["cases"], a.level)
     if not a.no_score:
         write_score(a, results)
     sys.exit(any(not r["ok"] for r in results))

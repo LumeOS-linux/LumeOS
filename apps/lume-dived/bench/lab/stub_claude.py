@@ -72,7 +72,7 @@ def answer(text):
         title = window.pop("title", "")
         window["id"] = next((i for i, _, t in WINDOW.findall(text) if title.lower() in t.lower()), "none")
     if brain:
-        for key, value in (("act", act), ("open", turn.get("open")), ("window", window)):
+        for key, value in (("act", act), ("open", turn.get("open")), ("window", window), ("search", turn.get("search"))):
             if value:
                 return {key: value, **({"why": "roteiro"} if key == "act" else {})}
         return {"say": turn.get("say", "Pronto.")}
@@ -81,6 +81,8 @@ def answer(text):
         plan["open"] = {"app": turn["open"]}
     if window:
         plan["window"] = window
+    if turn.get("search"):
+        plan["search"] = turn["search"]
     return plan
 
 
