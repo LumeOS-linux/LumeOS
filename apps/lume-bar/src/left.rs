@@ -205,7 +205,6 @@ impl Topbar {
                         Some(Some(AppIcon::Raster(h))) => image(h.clone())
                             .width(APP_ICON)
                             .height(APP_ICON)
-                            .border_radius([4.0; 4])
                             .opacity(if minimized { 0.4_f32 } else { 1.0_f32 })
                             .into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
@@ -348,7 +347,7 @@ impl Topbar {
                     let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
                     let icon: Element<'a, Msg> = match self.icons.get(&c.class) {
                         Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).into(),
-                        Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).border_radius([4.0; 4]).into(),
+                        Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
                         None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
                         Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
