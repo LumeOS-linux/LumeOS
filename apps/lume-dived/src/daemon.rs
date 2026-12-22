@@ -1027,7 +1027,11 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
-    refresh_windows(shared).await;
+    if !refresh_windows(shared).await && privacy::window_of(&action).is_some() {
+        // What is behind the id now cannot be told.
+        let why = in_task(epoch, Brake::admit(shared, &Action::Lease)).await.err();
+        return DaemonReply::err(why.unwrap_or_else(|| privacy::NO_SUCH_WINDOW.into()));
+    }
     match window_action(shared, epoch, &comp, Action::Window(&action)).await {
         Ok(()) => DaemonReply::ok(),
         Err(err) => DaemonReply::err(err),
@@ -1475,12 +1479,12 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
     wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| !may_be_shown(why))
 }
 
-/// The windows as they are now, and not as the last event left them.
-async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+/// The windows as they are now, and not as the last event left them. `false` when they cannot be read.
+async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> bool {
     let comp = { shared.lock().await.comp.clone() };
-    if let Ok(now) = comp.snapshot().await {
-        update_wm_state(&mut *shared.lock().await, now);
-    }
+    let Ok(now) = comp.snapshot().await else { return false };
+    update_wm_state(&mut *shared.lock().await, now);
+    true
 }
 
 fn command_exists(name: &str) -> bool {
@@ -3552,7 +3556,8 @@ pub(crate) mod tests {
 
     /// A quick answer of the model that closes a window. Returns what the user reads.
     async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
-        let (sock, seen) = fake_comp(name, "ok");
+        let wm = WmState { windows: vec![window("1", "firefox", (0, 0, 800, 600), true)], ..WmState::default() };
+        let (sock, seen) = fake_comp_showing(name, "ok", Some(wm));
         let shared = acting(&sock);
         let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
         let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
@@ -5029,7 +5034,7 @@ sys.stdin.read()
         assert!((x - 3740.9).abs() < 0.5, "x={x}");
         assert!((y - 351.1).abs() < 0.5, "y={y}");
     }
-    /// In the title of every private window, and nowhere else.
+    /// In the title and the app of every private window, and nowhere else.
     const MARK: &str = "zebra-marca-7";
 
     /// A public window, and private ones of every kind: from the blocklist, minimized, of a program
@@ -5039,9 +5044,9 @@ sys.stdin.read()
         WmState {
             windows: vec![
                 WmWindow { title: "Relatorio de vendas".into(), ..window("1", "firefox", (0, 0, 800, 600), focused == "1") },
-                mark("2", "org.keepassxc.KeePassXC"),
-                WmWindow { minimized: true, ..mark("3", "bitwarden") },
-                WmWindow { pid: 0, ..mark("4", "quem-sera") },
+                mark("2", "org.keepassxc.zebra-marca-7"),
+                WmWindow { minimized: true, ..mark("3", "bitwarden-zebra-marca-7") },
+                WmWindow { pid: 0, ..mark("4", "quem-sera-zebra-marca-7") },
                 mark("5", ""),
                 WmWindow { title: format!("{MARK} | Bitwarden Web Vault"), ..mark("6", "google-chrome") },
             ],
@@ -5230,6 +5235,61 @@ sys.stdin.read()
                 assert_eq!(context["payload"]["workspaces"][0]["windows"], 1);
                 assert_eq!(context["payload"]["focused_window"], "1");
             }
+        }
+    }
+
+    fn on_window(id: &str) -> [lume_wm::WmAction; 7] {
+        use lume_wm::WmAction as A;
+        let id = || id.to_string();
+        [
+            A::FocusWindow { id: id() },
+            A::CloseWindow { id: id() },
+            A::MinimizeWindow { id: id() },
+            A::RestoreWindow { id: id() },
+            A::MoveWindowToWorkspace { id: id(), workspace: 2 },
+            A::ToggleFloat { id: id() },
+            A::ToggleFullscreen { id: id() },
+        ]
+    }
+
+    #[tokio::test]
+    async fn an_action_on_a_private_window_is_answered_as_if_it_were_not_there() {
+        let (sock, seen) = fake_comp_showing("told-of", "ok", Some(private_screen("2")));
+        let shared = acting(&sock);
+        let acted = || seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
+        // blocked, blocked and minimized, unknown program, no app, a password manager in a browser
+        for (at, name) in ["focus", "close", "minimize", "restore", "move", "float", "fullscreen"].iter().enumerate() {
+            let ask = |id: &str| [ClientRequest::McpWindowAction { action: on_window(id)[at].clone() }];
+            let none = on_the_socket(&shared, &ask("999")).await;
+            assert!(none[0].contains(privacy::NO_SUCH_WINDOW), "{name}: {none:?}");
+            for id in ["2", "3", "4", "5", "6"] {
+                assert_eq!(on_the_socket(&shared, &ask(id)).await, none, "{name} {id}");
+            }
+            assert_eq!(acted(), at, "{name}: nothing private reached the compositor");
+            let public = on_the_socket(&shared, &ask("1")).await;
+            assert!(public[0].contains("\"ok\":true"), "{name}: {public:?}");
+            assert_eq!(acted(), at + 1, "{name}");
+        }
+        // Another workspace may come up, whatever is there: refusing would say what is.
+        let workspace = ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWorkspace { id: 1 } };
+        assert!(on_the_socket(&shared, &[workspace]).await[0].contains("\"ok\":true"));
+    }
+
+    #[tokio::test]
+    async fn an_action_goes_by_the_windows_of_now() {
+        // the last event showed a public window, and by now its tab is a password manager
+        let mut now = private_screen("1");
+        now.windows[0].title = "Bitwarden".into();
+        let (sock, seen) = fake_comp_showing("of-now", "ok", Some(now));
+        let shared = acting(&sock);
+        // and here nobody answers what is there now
+        let (silent, unread) = fake_comp("unread", "ok");
+        for (shared, seen) in [(shared, seen), (acting(&silent), unread)] {
+            for action in on_window("1") {
+                let reply = execute_window_action(&shared, action).await;
+                assert_eq!(reply.error.as_deref(), Some(privacy::NO_SUCH_WINDOW));
+            }
+            assert!(seen.lock().unwrap().iter().all(|r| r["op"] != "action"));
         }
     }
 

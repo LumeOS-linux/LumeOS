@@ -9,15 +9,22 @@
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{UNKNOWN_PROGRAM, is_window_blocked};
-use lume_wm::{WmState, WmWindow};
+use lume_wm::{WmAction, WmState, WmWindow};
 use serde_json::Value;
 
 use crate::daemon::names_of;
 
+/// The names `w` goes by, or `None` when nobody can tell its program. One that is told, though anybody
+/// could have changed it (an app in the folder of the user), is not that: it gets no clicks, and it
+/// is no secret.
+fn names(w: &WmWindow) -> Option<Vec<String>> {
+    let (names, why) = names_of(w);
+    (why != Some(UNKNOWN_PROGRAM)).then_some(names)
+}
+
 /// Whether nothing of `w` may be shown. What cannot be told counts as private.
 pub(crate) fn is_private(w: &WmWindow, config: &DiveConfig) -> bool {
-    let (names, why) = names_of(w);
-    let known = (why != Some(UNKNOWN_PROGRAM) && !w.app_id.trim().is_empty()).then_some(names);
+    let known = names(w).filter(|_| !w.app_id.trim().is_empty());
     known.is_none_or(|names| names.iter().any(|name| is_window_blocked(name, &w.title, config)))
         || is_private_name(&w.title, config)
 }
@@ -41,6 +48,30 @@ pub(crate) fn screen(wm: &WmState, config: &DiveConfig) -> WmState {
     }
     let focused_window = wm.focused_window.clone().filter(|id| windows.iter().any(|w| w.id == *id));
     WmState { windows, workspaces, focused_window, ..wm.clone() }
+}
+
+/// The answer to a model or a client that acts on a window nobody told it of, whether there is none
+/// or it is private: the two must read the same.
+pub(crate) const NO_SUCH_WINDOW: &str = "refused: there is no window with that id";
+
+/// The window `action` is on, by its id.
+pub(crate) fn window_of(action: &WmAction) -> Option<&str> {
+    use WmAction as A;
+    match action {
+        A::FocusWindow { id }
+        | A::CloseWindow { id }
+        | A::MinimizeWindow { id }
+        | A::RestoreWindow { id }
+        | A::MoveWindowToWorkspace { id, .. }
+        | A::ToggleFloat { id }
+        | A::ToggleFullscreen { id } => Some(id),
+        _ => None,
+    }
+}
+
+/// Whether the window `action` is on is one that is told of. An action on none always is.
+pub(crate) fn is_on_a_told_window(wm: &WmState, config: &DiveConfig, action: &WmAction) -> bool {
+    window_of(action).is_none_or(|id| wm.windows.iter().any(|w| w.id == id && !is_private(w, config)))
 }
 
 /// The title of a window that is not private. While a page loads it is often the whole address.
@@ -128,6 +159,24 @@ mod tests {
     }
 
     #[test]
+    fn an_app_of_the_users_folder_is_not_an_unknown_one() {
+        // no clicks there may be decided elsewhere; to call it private would blind the Dive with Pyxis open
+        let dir = std::env::temp_dir().join(format!("lume-dived-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("notas");
+        std::fs::copy("/bin/bash", &bin).unwrap();
+        let start = || std::process::Command::new(&bin).stdin(std::process::Stdio::piped()).spawn();
+        // another test that forks now may still hold the copy open
+        let mut app = (0..50)
+            .find_map(|_| start().map_err(|_| std::thread::sleep(std::time::Duration::from_millis(20))).ok())
+            .expect("it starts");
+        let config = DiveConfig::default();
+        let own = WmWindow { pid: app.id(), ..window("notas", "Lista") };
+        let (told, unknown) = (!is_private(&own, &config), is_private(&WmWindow { pid: 0, ..own.clone() }, &config));
+        let _ = (app.kill(), app.wait(), std::fs::remove_dir_all(&dir));
+        assert_eq!((told, unknown), (true, true));
+    }
+
     fn an_address_is_told_by_its_domain() {
         for (address, told) in [
             ("https://ana:senha@conta.banco.com.br:8443/x?token=1#y", "banco.com.br"),

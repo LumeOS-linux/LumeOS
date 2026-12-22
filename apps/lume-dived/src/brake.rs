@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
+use crate::privacy;
 use crate::scene::Element;
 
 /// What is about to be done.
@@ -123,6 +124,10 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
+        }
+        // Asked by a model or a client, who may only know of the windows they are told of.
+        Action::Window(action) if !privacy::is_on_a_told_window(&st.wm_state, &st.config, action) => {
+            Err(privacy::NO_SUCH_WINDOW.into())
         }
         Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
         Action::Element { touch, .. } => {
