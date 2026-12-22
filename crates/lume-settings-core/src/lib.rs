@@ -27,3 +27,5 @@ pub mod wallpapers;
 pub mod watch;
 pub mod wifi;
 pub mod workspaces;
+
+pub use lume_wm::mark_part;

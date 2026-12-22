@@ -4,6 +4,7 @@
 
 mod dive_feed;
 pub mod lume_comp;
+pub mod part;
 pub mod protocol;
 
 use std::path::Path;
