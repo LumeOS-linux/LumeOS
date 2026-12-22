@@ -43,6 +43,7 @@ pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool
     // Extra defense-in-depth for authentication dialogs even if app_id is generic.
     title_lower.contains("authenticate") && app_lower.contains("agent")
         || title_lower.contains("pinentry")
+        || shows_key_file(&title_lower)
 }
 
 /// Why the Dive stays out of terminals, for the user.
@@ -58,6 +59,16 @@ pub fn is_own_window(name: &str) -> bool {
 }
 
 const SETTINGS_FILE: &str = "dive.json";
+
+/// The key of the Gemini API, and what it is written to first (`dive-gemini.key.new`).
+const KEY_FILE: &str = "dive-gemini.key";
+
+/// Whether a window with this title has that key open. It is private like a password manager: no picture
+/// of it, no click and no text.
+fn shows_key_file(title: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    title.match_indices(KEY_FILE).any(|(at, _)| !title[..at].ends_with(part))
+}
 
 /// Whether a window with this title has the settings file of the Dive open: its name is there as a word,
 /// so `skydive.json` and `dive.json5` are other files.
@@ -76,10 +87,13 @@ pub fn shows_settings_folder(app_id: &str, title: &str) -> bool {
     app_id.eq_ignore_ascii_case("org.lumeos.files") && title.trim() == "lumeos"
 }
 
-/// Whether a text to type is the way to the settings file of the Dive: its name alone, as a dialog or a
+/// Whether a text to type is the way to the settings file of the Dive, or to its key: its name alone, as a dialog or a
 /// new name takes it, or a path that ends in it. A sentence that speaks of it is not.
 pub fn is_settings_file(text: &str) -> bool {
     let text = text.trim().trim_matches(['"', '\'']).to_lowercase();
+    if !text.contains(' ') && text.rsplit('/').next().is_some_and(|name| name.starts_with(KEY_FILE)) {
+        return true;
+    }
     text == SETTINGS_FILE || text.ends_with(&format!("lumeos/{SETTINGS_FILE}")) || text.ends_with(&format!("/{SETTINGS_FILE}")) && !text.contains(' ')
 }
 
@@ -150,6 +164,12 @@ mod tests {
         for text in ["skydive.json", "o arquivo dive.json está quebrado", "veja a/b/dive.json", "~/.config/lumeos", "dive.json.bak"] {
             assert!(!is_settings_file(text), "{text}");
         }
+        let config = DiveConfig { blocked_app_ids: vec![], ..DiveConfig::default() };
+        for name in ["dive-gemini.key", "dive-gemini.key.new", "Dive-Gemini.key.bak"] {
+            assert!(is_window_blocked("org.lumeos.Edit", &format!("\u{2022} {name} - Lume Edit"), &config), "{name}");
+            assert!(is_settings_file(name) && is_settings_file(&format!("~/.config/lumeos/{name}")), "{name}");
+        }
+        assert!(!is_window_blocked("org.lumeos.Edit", "skydive-gemini.key", &config) && !is_settings_file("veja a/b/dive-gemini.key"));
         assert!(shows_settings_folder("org.lumeos.Files", "lumeos"));
         for (app, title) in [("org.lumeos.Files", "LumeOS"), ("org.lumeos.Files", "Documents"), ("firefox", "lumeos")] {
             assert!(!shows_settings_folder(app, title), "{app} {title}");
