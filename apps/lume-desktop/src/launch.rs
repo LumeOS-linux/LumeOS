@@ -307,10 +307,15 @@ pub fn launcher_does(d: &DesktopFile, trusted: bool) -> Result<LauncherDoes, Ref
 fn run_launcher(path: &Path) -> Result<(), Refusal> {
     let (d, trusted) = read_launcher(path)?;
     match launcher_does(&d, trusted)? {
-        LauncherDoes::Url(url) => open::that_detached(&url).map_err(|e| {
-            log::warn!("opening {url}: {e}");
-            Refusal::NoApp
-        }),
+        LauncherDoes::Url(url) => {
+            if lume_comp::start(std::process::Command::new("xdg-open").arg(&url)) {
+                return Ok(());
+            }
+            open::that_detached(&url).map_err(|e| {
+                log::warn!("opening {url}: {e}");
+                Refusal::NoApp
+            })
+        }
         LauncherDoes::Run => run_entry(&d, Some(path), &[], true),
     }
 }

@@ -247,7 +247,7 @@ fn command_line(command: &std::process::Command) -> Option<String> {
     }?;
     let run = shell_command(program.to_str()?, command.get_args())?;
     match command.get_current_dir() {
-        Some(dir) => Some(format!("cd {} && {run}", shell_quote_arg(dir.to_str()?)?)),
+        Some(dir) => Some(format!("cd -- {} && {run}", shell_quote_arg(dir.to_str()?)?)),
         None => Some(run),
     }
 }
@@ -256,8 +256,11 @@ fn command_line(command: &std::process::Command) -> Option<String> {
 /// own: started by another app it would run in that one's. False: it is the
 /// caller's to start.
 pub fn start(command: &std::process::Command) -> bool {
-    crate::detect_compositor() == crate::CompositorKind::LumeComp
-        && command_line(command).is_some_and(|line| try_exec_at(&socket_path(), &line).handled())
+    crate::detect_compositor() == crate::CompositorKind::LumeComp && start_at(&socket_path(), command)
+}
+
+fn start_at(path: &Path, command: &std::process::Command) -> bool {
+    command_line(command).is_some_and(|line| try_exec_at(path, &line).handled())
 }
 
 /// Writes `WmAction::Exec` non-blocking right away (before UI hide) and reads reply / runs `fallback` off-thread.
@@ -1401,7 +1404,7 @@ mod tests {
     fn a_command_is_handed_over_in_its_folder_with_its_arguments_as_given() {
         let mut c = std::process::Command::new("/bin/sh");
         c.args(["-c", "it's $HOME"]).current_dir("/tmp/a b");
-        assert_eq!(command_line(&c).as_deref(), Some(r"cd '/tmp/a b' && exec '/bin/sh' '-c' 'it'\''s $HOME'"));
+        assert_eq!(command_line(&c).as_deref(), Some(r"cd -- '/tmp/a b' && exec '/bin/sh' '-c' 'it'\''s $HOME'"));
         assert!(command_line(&std::process::Command::new("sh")).is_some_and(|l| l.starts_with("exec '/")));
         for name in ["/nowhere/app", "no-such-program", "bin/sh", ""] {
             assert_eq!(command_line(&std::process::Command::new(name)), None, "{name}");
@@ -1410,6 +1413,29 @@ mod tests {
         let mut odd = std::process::Command::new("/bin/sh");
         odd.arg(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"));
         assert_eq!(command_line(&odd), None);
+    }
+
+    #[test]
+    fn a_command_lume_comp_did_not_take_is_the_caller_s() {
+        use std::io::{BufRead, Write};
+        let command = std::process::Command::new("/bin/true");
+        assert!(!start_at(&temp_sock("nobody"), &command));
+        let sock = temp_sock("start");
+        let _ = std::fs::remove_file(&sock);
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            [r#"{"ok":true}"#, r#"{"ok":false,"error":"no"}"#].map(|reply| {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+                writeln!(s, "{reply}").unwrap();
+                line
+            })
+        });
+        assert!(start_at(&sock, &command));
+        assert!(!start_at(&sock, &command));
+        assert!(server.join().unwrap().iter().all(|l| l.contains("exec '/bin/true'")));
+        let _ = std::fs::remove_file(&sock);
     }
 
     #[test]
