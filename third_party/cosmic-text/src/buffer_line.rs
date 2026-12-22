@@ -97,6 +97,11 @@ impl BufferLine {
         self.text
     }
 
+    /// The text and its attributes, out of the line.
+    pub(crate) fn into_parts(self) -> (String, AttrsList) {
+        (self.text, self.attrs_list)
+    }
+
     /// Get line ending
     pub const fn ending(&self) -> LineEnding {
         self.ending

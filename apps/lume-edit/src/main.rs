@@ -975,11 +975,9 @@ impl App {
             }
             Message::Scroll(delta) => {
                 let mut editor = self.doc().tab.editor.lock().unwrap();
-                editor.with_buffer_mut(|buffer| {
-                    let mut scroll = buffer.scroll();
-                    scroll.vertical += delta;
-                    buffer.set_scroll(scroll);
-                });
+                let mut scroll = editor.with_buffer(|buffer| buffer.scroll());
+                scroll.vertical += delta;
+                editor.set_scroll(scroll);
             }
             Message::Find(msg) => {
                 let (task, edited) =
