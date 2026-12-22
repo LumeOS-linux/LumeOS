@@ -62,8 +62,8 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
-use crate::privacy;
-use crate::worker_pool::WarmWorkerPool;
+use crate::privacy::{self, Named};
+use crate::worker_pool::{FastVisionPlan, WarmWorkerPool};
 
 
 pub(crate) struct TimedOverlay {
@@ -119,6 +119,10 @@ pub(crate) struct SharedState {
     only_looks: Option<u64>,
     /// The generation the turn began with, for what its model asks through the socket.
     turn_gen: u64,
+    /// The generation of the turn and what the user wrote for it, until a window is looked for with it.
+    /// The search takes it, whatever comes of it, so there is one for each request. No words when they
+    /// did not come from the window of the Dive.
+    asked: Option<(u64, Option<String>)>,
     /// The end of the turn was not said yet.
     turn_open: bool,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
@@ -195,6 +199,7 @@ impl SharedState {
             turns: 0,
             only_looks: None,
             turn_gen: 0,
+            asked: None,
             turn_open: false,
             active_cancel: None,
             voice_stop: None,
@@ -399,6 +404,7 @@ impl SharedState {
 
     fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
+        self.asked = None;
         self.stops += 1;
         if let Some(cancel) = self.active_cancel.take() {
             let _ = cancel.send(true);
@@ -765,7 +771,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             match turn {
                 // The turn may stop, or be replaced, before this request gets to act.
                 Some(epoch) => in_task(epoch, dispatch_request(req, &owned)).await,
-                None => dispatch_request(req, &owned).await,
+                None => TYPED.scope(hud, dispatch_request(req, &owned)).await,
             }
         };
         let reply = if takes_controls {
@@ -1010,22 +1016,107 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
         }
         ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
+        ClientRequest::McpFocusNamed { words } => focus_named(shared, &words).await,
         ClientRequest::McpOpen { url, app, args } => {
             execute_mcp_open(shared, url, app, args).await
         }
     }
 }
 
+/// "Off: only looks" holds for windows too (R3-D1).
+fn why_no_window_moves(st: &SharedState) -> Option<&'static str> {
+    if !st.config.enabled {
+        return Some(DIVE_OFF);
+    }
+    (st.mode() != DiveMode::Act).then_some("window actions need Act mode: Guide only looks")
+}
+
+/// Focuses the one window whose title has `words`, for a model that is told no title. They must be of
+/// the user, in the request that runs, and it works once in each. Whatever goes wrong with the search
+/// ends the request, so the model neither tries other names nor says that it is done.
+async fn focus_named(shared: &Arc<Mutex<SharedState>>, words: &str) -> DaemonReply {
+    /// A search that brings up nothing is answered this long after it was asked for, never before and
+    /// never later: the time tells neither what was found nor how long the windows took to read.
+    const ANSWERED_AFTER: Duration = Duration::from_millis(1200);
+    let answer_at = tokio::time::Instant::now() + ANSWERED_AFTER;
+    let epoch = task_gen(shared).await;
+    if let Some(why) = why_no_window_moves(&*shared.lock().await) {
+        return DaemonReply::err(why);
+    }
+    let brake = match in_task(epoch, Brake::admit(shared, &Action::Lease)).await {
+        Ok(admitted) => admitted.brake,
+        Err(why) => return DaemonReply::err(why),
+    };
+    let (comp, asked) = {
+        let mut st = shared.lock().await;
+        (st.comp.clone(), st.asked.take_if(|(turn, _)| *turn == epoch))
+    };
+    let Some((_, prompt)) = asked else { return end_search(shared, epoch, privacy::ONE_SEARCH, privacy::ONE_SEARCH).await };
+    let Some(prompt) = prompt else { return end_search(shared, epoch, privacy::NOT_TYPED, privacy::NOT_TYPED).await };
+    let Some(words) = privacy::words_of_the_user(&prompt, words) else {
+        trace::emit("window.named", json!({ "found": false, "words_of_the_user": false }));
+        return end_search(shared, epoch, privacy::NOT_ONE, privacy::NOT_ONE).await;
+    };
+    let look = async {
+        refresh_windows(shared).await;
+        let named = {
+            let st = shared.lock().await;
+            Named::find(&st.wm_state, &st.config, &words)
+        };
+        // Read again, for the brake to compare.
+        refresh_windows(shared).await;
+        named
+    };
+    // Only the look may run out of time: what went out is never answered as if it had not.
+    let named = tokio::select! {
+        biased;
+        () = brake.pulled() => return DaemonReply::err(STOPPED),
+        named = tokio::time::timeout_at(answer_at, look) => named.unwrap_or(Err(privacy::NOT_ONE)),
+    };
+    let done = match &named {
+        Ok(named) => window_action(shared, epoch, &comp, Action::Named(named)).await,
+        Err(_) => Err(privacy::NOT_ONE.to_string()),
+    };
+    let Err(why) = done else {
+        trace::emit("window.named", json!({ "found": true, "words_of_the_user": true }));
+        return DaemonReply::ok();
+    };
+    if why == STOPPED || why == DIVE_OFF {
+        return DaemonReply::err(why);
+    }
+    if why != privacy::NOT_ONE {
+        return end_search(shared, epoch, privacy::NO_FOCUS, privacy::NO_FOCUS).await;
+    }
+    tokio::select! {
+        biased;
+        () = brake.pulled() => return DaemonReply::err(STOPPED),
+        () = tokio::time::sleep_until(answer_at) => {}
+    }
+    trace::emit("window.named", json!({ "found": false, "words_of_the_user": true }));
+    end_search(shared, epoch, named.err().unwrap_or(privacy::NOT_ONE), privacy::NOT_ONE).await
+}
+
+/// Ends the turn of `epoch` with `why`, which the user reads whatever the model says. The model is told
+/// `told`.
+async fn end_search(shared: &Arc<Mutex<SharedState>>, epoch: u64, why: &'static str, told: &str) -> DaemonReply {
+    let mut st = shared.lock().await;
+    if st.turn_open && st.turn_gen == epoch && st.may_act(epoch) {
+        st.stopped_by = Some(why);
+        st.halt_motion();
+        st.asked = None;
+        if let Some(cancel) = st.active_cancel.take() {
+            let _ = cancel.send(true);
+        }
+    }
+    DaemonReply::err(told)
+}
+
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
     let epoch = task_gen(shared).await;
     let comp = {
         let st = shared.lock().await;
-        if !st.config.enabled {
-            // "Off: only looks" holds for windows too (R3-D1).
-            return DaemonReply::err(DIVE_OFF);
-        }
-        if st.mode() != DiveMode::Act {
-            return DaemonReply::err("window actions need Act mode: Guide only looks");
+        if let Some(why) = why_no_window_moves(&st) {
+            return DaemonReply::err(why);
         }
         st.comp.clone()
     };
@@ -1053,6 +1144,7 @@ async fn window_action(
     let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
     match action {
         Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
+        Action::Named(named) => admitted.brake.window(comp, named.focus()).await,
         _ => Err("not a window action".into()),
     }
 }
@@ -1592,6 +1684,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     let summary = st.stopped_by.take().filter(|_| !ok).unwrap_or(summary);
     st.halt_motion();
     st.active_cancel = None;
+    st.asked = None;
     st.lease = None;
     st.only_looks = None;
     st.status.lease_active = false;
@@ -1691,8 +1784,9 @@ async fn start_prompt_turn(
         st.lease_before_turn = st.old_lease();
         st.turn_open = true;
         st.stopped_by = None;
-        // It begins with no lease of before.
+        // It begins with no lease of before, and with no words of before.
         st.lease = None;
+        st.asked = None;
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.turn_guard = TurnGuard::default();
@@ -1721,6 +1815,7 @@ async fn start_prompt_turn(
         // that comes before the next line runs, refuses whatever the turn does.
         let epoch = st.halt.load(Ordering::Acquire);
         st.turn_gen = epoch;
+        st.asked = Some((epoch, typed_by_the_user().then(|| prompt.clone())));
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
@@ -2016,7 +2111,7 @@ async fn run_claude_skydive_loop(
             break;
         }
 
-        let plan = match worker_pool
+        let mut plan = match worker_pool
             .run_claude_inline_vision_step(
                 &config,
                 mode,
@@ -2036,6 +2131,19 @@ async fn run_claude_skydive_loop(
                 break;
             }
         };
+
+        // A window by its title comes first: nothing is said of it before it is in front, and the rest of
+        // the plan was aimed at the window that was there, so the model looks again.
+        if let Some(words) = plan.window.as_ref().and_then(privacy::focus_by_name) {
+            if let Some(err) = focus_named(&shared, &words).await.error {
+                overall_ok = false;
+                final_say = err;
+                break;
+            }
+            let more = plan.continue_loop || !plan.ops.is_empty() || plan.open.is_some();
+            let say = plan.say.take().filter(|_| !more);
+            plan = FastVisionPlan { say, continue_loop: more, ..FastVisionPlan::default() };
+        }
 
         // Start speaking IMMEDIATELY in parallel while executing desktop ops!
         if let Some(ref say) = plan.say
@@ -2316,6 +2424,17 @@ tokio::task_local! {
     /// The `halt` generation a task started under. A stop, a new prompt or the user speaking bumps
     /// `halt`, and from then on nothing of the old task may take the controls again.
     static TASK_GEN: u64;
+}
+
+tokio::task_local! {
+    /// The prompt that is carried out came from the window of the Dive, where the user writes.
+    static TYPED: bool;
+}
+
+/// Whether the words of this prompt are of the user. Any program of the user may send a prompt, and what
+/// it writes there names no window: see [`focus_named`].
+fn typed_by_the_user() -> bool {
+    TYPED.try_with(|typed| *typed).unwrap_or(false)
 }
 
 /// What a task stopped by the user gets when it still tries to act.
@@ -5304,6 +5423,352 @@ sys.stdin.read()
         // Another workspace may come up, whatever is there: refusing would say what is.
         let workspace = ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWorkspace { id: 1 } };
         assert!(on_the_socket(&shared, &[workspace]).await[0].contains("\"ok\":true"));
+    }
+
+    /// In every title of the windows a request looks for, and in no prompt.
+    const SECRET_TITLE: &str = "girafa-titulo-16";
+
+    /// The window in front and these behind it, each by its id, its app and its title.
+    fn titled(others: &[(&str, &str, &str)]) -> WmState {
+        let mut windows = vec![WmWindow { title: "Receita".into(), ..window("1", "firefox", (0, 0, 800, 600), true) }];
+        for (id, app, title) in others {
+            let pid = if *app == "quem" { 0 } else { installed_app() };
+            windows.push(WmWindow { pid, title: format!("{title} {SECRET_TITLE}"), ..window(id, app, (900, 0, 300, 300), false) });
+        }
+        WmState { windows, focused_window: Some("1".into()), ..WmState::default() }
+    }
+
+    /// Every way a search for "mapa" brings up nothing: the windows at the first look and at the second.
+    fn no_single_map() -> Vec<(&'static str, WmState, WmState)> {
+        let one = || titled(&[("7", "firefox", "Mapa")]);
+        let same = |name, wm: WmState| (name, wm.clone(), wm);
+        vec![
+            same("none", titled(&[("7", "firefox", "Agenda")])),
+            same("several", titled(&[("7", "firefox", "Mapa"), ("8", "firefox", "Mapa")])),
+            same("private", titled(&[("7", "org.keepassxc.KeePassXC", "Mapa")])),
+            same("terminal", titled(&[("7", "foot", "Mapa")])),
+            same("unknown", titled(&[("7", "quem", "Mapa")])),
+            ("renamed", one(), titled(&[("7", "firefox", "Mapa novo")])),
+            ("closed", one(), titled(&[])),
+            ("one more", one(), titled(&[("7", "firefox", "Mapa"), ("8", "firefox", "Mapa")])),
+            ("private by now", one(), titled(&[("7", "org.keepassxc.KeePassXC", "Mapa")])),
+        ]
+    }
+
+    const TO_THE_MAP: &str = "compara os dois projetos e vai para a janela do mapa";
+
+    /// A request the user typed, whose model thinks and has the tools. Returns its generation.
+    async fn typed(shared: &Arc<Mutex<SharedState>>, prompt: &str) -> u64 {
+        assert!(TYPED.scope(true, start_prompt_turn(shared, prompt.into(), None, None)).await.ok);
+        let st = shared.lock().await;
+        assert!(st.status.last_message.as_deref().is_some_and(|m| m.starts_with('🧠')), "{:?}", st.status);
+        st.turn_gen
+    }
+
+    /// What the model of the turn of `epoch` reads when it looks for `words`, and after how long.
+    async fn look_for(shared: &Arc<Mutex<SharedState>>, epoch: u64, words: &str) -> (String, Duration) {
+        let started = Instant::now();
+        let reply = in_task(epoch, dispatch_request(ClientRequest::McpFocusNamed { words: words.into() }, shared));
+        let reply = tokio::time::timeout(Duration::from_secs(20), reply).await.expect("it answers");
+        (privacy::outside(serde_json::to_value(reply).unwrap(), false).to_string(), started.elapsed())
+    }
+
+    async fn thinking(name: &str, states: Vec<Option<WmState>>) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Value>>>, FakeCli) {
+        // the name goes into a shell script
+        let name = &name.replace(' ', "-");
+        let (sock, seen) = fake_comp_showing(name, "ok", states);
+        let shared = acting(&sock);
+        let claude = FakeCli::mute(name);
+        shared.lock().await.config.claude_bin = Some(claude.bin.clone());
+        (shared, seen, claude)
+    }
+
+    fn moved(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "action").map(|r| r["action"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_search_that_finds_no_single_window_reads_the_same_to_all_but_the_user() {
+        keep_the_journal();
+        let (mut told, mut read) = (Vec::new(), Vec::new());
+        for (name, first, second) in no_single_map() {
+            let (shared, seen, _claude) = thinking(&format!("named-{name}"), vec![Some(first.clone()), Some(first), Some(second)]).await;
+            let mut hud = shared.lock().await.events_tx.subscribe();
+            let client = listen(&shared).await;
+            let epoch = typed(&shared, TO_THE_MAP).await;
+            let (reply, after) = look_for(&shared, epoch, "mapa").await;
+            assert!(after >= Duration::from_millis(1200) && after < Duration::from_millis(1700), "{name}: {after:?}");
+            let (ok, summary) = finished(&mut hud).await;
+            assert!(!ok, "{name}");
+            assert!(moved(&seen).is_empty(), "{name}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // the overlays go by the clock and not by the search
+            let client: Vec<String> = client.lock().unwrap().iter().filter(|e| !e.contains("overlay_updated") && !e.contains("lease_active\":true")).cloned().collect();
+            assert!(client.iter().any(|e| e.contains("turn_finished")), "{client:?}");
+            let status = on_the_socket(&shared, &[ClientRequest::GetStatus]).await;
+            told.push((name, reply, client, status));
+            read.push((name, summary));
+        }
+        for (name, reply, client, status) in &told {
+            assert!(reply.contains(privacy::NOT_ONE), "{name}: {reply}");
+            assert_eq!((reply, client, status), (&told[0].1, &told[0].2, &told[0].3), "{name}");
+        }
+        let said = |name: &str| read.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        assert_eq!(said("none"), privacy::NOT_ONE);
+        for (name, word) in [("several", "Mais de uma"), ("private", "é privada"), ("terminal", "é um terminal"), ("unknown", "reconhecer")] {
+            assert!(said(name).contains(word), "{name}: {}", said(name));
+        }
+        assert!(written(SECRET_TITLE).is_empty(), "{:?}", written(SECRET_TITLE));
+        let traced = trace::tests::KEPT.lock().unwrap().iter().filter(|l| l.starts_with("window.named")).cloned().collect::<Vec<_>>();
+        assert!(traced.len() >= told.len());
+        let known = [(false, true), (false, false), (true, true)].map(|(found, own)| format!("window.named {}", json!({ "found": found, "words_of_the_user": own })));
+        assert!(traced.iter().all(|line| known.contains(line)), "{traced:?}");
+    }
+
+    #[tokio::test]
+    async fn windows_that_take_too_long_to_read_do_not_delay_the_answer() {
+        let (shared, seen, _claude) = thinking("named-slow", vec![Some(titled(&[("7", "firefox", "Mapa")]))]).await;
+        let epoch = typed(&shared, TO_THE_MAP).await;
+        // from here on it answers after 1.6 s, to whatever it is asked
+        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-named-slow-2", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::remove_file(dir.join("comp.sock"));
+        let late = UnixListener::bind(dir.join("comp.sock")).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = late.accept().await {
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        log.lock().unwrap().push(serde_json::from_str::<Value>(&line).unwrap());
+                        tokio::time::sleep(Duration::from_millis(1600)).await;
+                        let state = titled(&[("7", "firefox", "Mapa")]);
+                        let _ = write.write_all(format!("{}\n", json!({ "ok": true, "state": state })).as_bytes()).await;
+                    }
+                });
+            }
+        });
+        let quick = std::mem::replace(&mut shared.lock().await.comp, LumeCompBackend::with_socket(dir.join("comp.sock")));
+        let (reply, after) = look_for(&shared, epoch, "mapa").await;
+        assert!(reply.contains(privacy::NOT_ONE), "{reply}");
+        assert!(after >= Duration::from_millis(1200) && after < Duration::from_millis(1700), "{after:?}");
+        assert!(asked.lock().unwrap().iter().any(|r| r["op"] == "snapshot"), "it was asked");
+        // the late answer finds the next request open, and focuses nothing
+        shared.lock().await.comp = quick;
+        typed(&shared, TO_THE_MAP).await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(moved(&seen).is_empty() && moved(&asked).is_empty(), "{seen:?} {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_the_search_short() {
+        // while the windows are read, and while the answer waits for its time
+        for reads in [false, true] {
+            let name = format!("named-stop-{reads}");
+            let (shared, seen, _claude) = thinking(&name, vec![Some(titled(&[]))]).await;
+            let epoch = typed(&shared, TO_THE_MAP).await;
+            let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}-silent", std::process::id()));
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::remove_file(dir.join("comp.sock"));
+            let _silent = UnixListener::bind(dir.join("comp.sock")).unwrap();
+            if !reads {
+                shared.lock().await.comp = LumeCompBackend::with_socket(dir.join("comp.sock"));
+            }
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                shared.lock().await.stop_all(ESCAPED);
+            };
+            let ((reply, after), ()) = tokio::join!(look_for(&shared, epoch, "mapa"), stop);
+            assert!(reply.contains(STOPPED), "{name}: {reply}");
+            assert!(after < Duration::from_millis(700), "{name}: {after:?}");
+            assert!(moved(&seen).is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_one_window_of_the_title_gets_the_focus_and_nobody_reads_which() {
+        let focus = json!({ "type": "focus_window", "id": "7" });
+        for (name, others) in [
+            ("alone", vec![("7", "firefox", "Mapa")]),
+            ("by a private one", vec![("6", "org.keepassxc.KeePassXC", "Mapa"), ("7", "firefox", "Mapa")]),
+            ("by a terminal", vec![("7", "firefox", "Mapa"), ("8", "foot", "Mapa")]),
+            ("by an unknown one", vec![("6", "quem", "Mapa"), ("7", "firefox", "Mapa")]),
+        ] {
+            let (shared, seen, _claude) = thinking(&format!("named-one-{name}"), vec![Some(titled(&others))]).await;
+            let epoch = typed(&shared, TO_THE_MAP).await;
+            assert_eq!(look_for(&shared, epoch, "janela do mapa").await.0, r#"{"ok":true}"#, "{name}");
+            assert_eq!(moved(&seen), [focus.clone()], "{name}");
+            // one for each request, though it would find it again
+            assert!(look_for(&shared, epoch, "mapa").await.0.contains(privacy::ONE_SEARCH), "{name}");
+            assert_eq!(moved(&seen).len(), 1, "{name}");
+        }
+        assert!(written(SECRET_TITLE).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hidden_window_that_changes_meanwhile_does_not_count() {
+        let with = |app, title| Some(titled(&[("6", app, title), ("7", "firefox", "Mapa")]));
+        let first = with("org.keepassxc.KeePassXC", "Mapa");
+        let (shared, seen, _claude) = thinking("named-hidden-change", vec![first.clone(), first, with("org.keepassxc.KeePassXC", "Outro")]).await;
+        let epoch = typed(&shared, TO_THE_MAP).await;
+        assert_eq!(look_for(&shared, epoch, "mapa").await.0, r#"{"ok":true}"#);
+        assert_eq!(moved(&seen).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_tries_names_gets_one_search_and_the_request_ends() {
+        let wm = || vec![Some(titled(&[("7", "firefox", "Agenda"), ("8", "firefox", "Projetos")]))];
+        // "projetos" is of the user and would find a window, but comes too late; "agenda" never was theirs
+        for (name, first) in [("series", "mapa"), ("series-foreign", "agenda"), ("series-empty", ""), ("series-stopwords", "a janela do")] {
+            let (shared, seen, claude) = thinking(name, wm()).await;
+            let mut hud = shared.lock().await.events_tx.subscribe();
+            let epoch = typed(&shared, TO_THE_MAP).await;
+            assert!(look_for(&shared, epoch, first).await.0.contains(privacy::NOT_ONE), "{name}");
+            let looks = |op: &str| seen.lock().unwrap().iter().filter(|r| r["op"] == op).count();
+            let before = looks("snapshot");
+            for words in ["projetos", "agenda", "dois projetos", "mapa"] {
+                assert!(look_for(&shared, epoch, words).await.0.contains(STOPPED), "{name} {words}");
+            }
+            assert_eq!(looks("snapshot"), before, "{name}: no window was even looked at");
+            assert_eq!(finished(&mut hud).await, (false, privacy::NOT_ONE.to_string()), "{name}");
+            assert!(moved(&seen).is_empty(), "{name}");
+            assert!(claude.all_gone().await, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_search_is_left_for_the_next_request() {
+        let (shared, seen, _claude) = thinking("named-next", vec![Some(titled(&[("7", "firefox", "Mapa")]))]).await;
+        let old = typed(&shared, TO_THE_MAP).await;
+        // not even one that was never made
+        let new = typed(&shared, "compara os dois projetos").await;
+        assert!(look_for(&shared, old, "mapa").await.0.contains(STOPPED), "the model of before");
+        assert!(look_for(&shared, new, "mapa").await.0.contains(privacy::NOT_ONE), "a word of the request before");
+        assert!(moved(&seen).is_empty());
+
+        // it goes with a stop, with a new list of private apps and with the end of the turn
+        for way in 0..3 {
+            typed(&shared, TO_THE_MAP).await;
+            assert!(shared.lock().await.asked.is_some());
+            let mut st = shared.lock().await;
+            match way {
+                0 => st.stop_all(ASKED),
+                1 => st.forget_the_screen().await,
+                _ => {
+                    let turn = st.turns;
+                    assert!(end_turn(&mut st, turn, true, "Pronto."));
+                }
+            }
+            assert!(st.asked.is_none(), "{way}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_of_another_program_names_no_window() {
+        let (shared, seen, _claude) = thinking("named-other", vec![Some(titled(&[("7", "firefox", "Mapa")]))]).await;
+        let named = ClientRequest::McpFocusNamed { words: "mapa".into() };
+        let prompt = ClientRequest::Prompt { text: TO_THE_MAP.into(), mode: None, engine: None };
+        let replies = on_the_socket(&shared, &[prompt, named]).await;
+        assert!(replies[0].contains("\"ok\":true"), "{replies:?}");
+        assert!(replies[1].contains(crate::peer::ONLY_IN_A_REQUEST), "{replies:?}");
+        let looks = || seen.lock().unwrap().iter().filter(|r| r["op"] == "snapshot").count();
+        let before = looks();
+        let epoch = shared.lock().await.turn_gen;
+        assert!(look_for(&shared, epoch, "mapa").await.0.contains(privacy::NOT_TYPED));
+        assert_eq!(looks(), before, "no window was read for it");
+        assert!(moved(&seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_program_neither_uses_nor_spends_the_search_of_the_user() {
+        let (shared, seen, _claude) = thinking("named-both", vec![Some(titled(&[("7", "firefox", "Mapa")]))]).await;
+        let named = || ClientRequest::McpFocusNamed { words: "mapa".into() };
+        let prompt = |text: &str| ClientRequest::Prompt { text: text.into(), mode: None, engine: None };
+        let epoch = typed(&shared, TO_THE_MAP).await;
+        let replies = on_the_socket(&shared, &[named(), prompt("  ")]).await;
+        assert!(replies.iter().all(|r| r.contains("\"ok\":false")), "{replies:?}");
+        assert_eq!(look_for(&shared, epoch, "mapa").await.0, r#"{"ok":true}"#, "the user still has it");
+        assert_eq!(moved(&seen).len(), 1);
+
+        // a whole prompt takes the place of the request of the user, as any does, and gets none of its words
+        let old = typed(&shared, TO_THE_MAP).await;
+        assert!(on_the_socket(&shared, &[prompt("compara os dois projetos e vai para o mapa")]).await[0].contains("\"ok\":true"));
+        assert!(look_for(&shared, old, "mapa").await.0.contains(STOPPED));
+        let new = shared.lock().await.turn_gen;
+        assert!(look_for(&shared, new, "mapa").await.0.contains(privacy::NOT_TYPED));
+        assert_eq!(moved(&seen).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_title_is_looked_for_while_the_dive_only_looks() {
+        for (name, enabled, mode) in [("named-off", false, DiveMode::Act), ("named-guide", true, DiveMode::Guide)] {
+            let (shared, seen, _claude) = thinking(name, vec![Some(titled(&[("7", "firefox", "Mapa")]))]).await;
+            {
+                let mut st = shared.lock().await;
+                st.config.enabled = enabled;
+                st.status.mode = mode;
+            }
+            let epoch = typed(&shared, TO_THE_MAP).await;
+            let reply = look_for(&shared, epoch, "mapa").await.0;
+            assert!(reply.contains(if enabled { "need Act mode" } else { DIVE_OFF }), "{reply}");
+            assert!(moved(&seen).is_empty());
+        }
+    }
+
+    /// The quick model answers with each of `plans` in turn. Returns the end of the turn, what the
+    /// windows were asked to do, and everything the HUD showed.
+    async fn quick(name: &str, wm: WmState, plans: &[Value]) -> ((bool, String), Vec<Value>, String, Vec<Value>) {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(wm)]);
+        let shared = acting(&sock);
+        let answers: Vec<String> = plans.iter().map(|p| format!("read -r line; echo '{}'", json!({ "type": "result", "result": p.to_string() }))).collect();
+        let claude = FakeCli::saying(name, &format!("{}; exec sleep 60", answers.join("; ")));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        let mut shown = shared.lock().await.events_tx.subscribe();
+        assert!(TYPED.scope(true, start_prompt_turn(&shared, "vai para a janela do mapa".into(), None, None)).await.ok);
+        let end = finished(&mut events).await;
+        let mut all = String::new();
+        while let Ok(event) = shown.try_recv() {
+            all.push_str(&serde_json::to_string(&event).unwrap());
+        }
+        let inputs = seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect();
+        (end, moved(&seen), all, inputs)
+    }
+
+    #[tokio::test]
+    async fn the_quick_model_says_it_is_there_only_when_it_is() {
+        let find = |words: &str| json!({ "say": "Foquei o mapa.", "window": { "type": "focus_by_name", "words": words } });
+        let focus = [json!({ "type": "focus_window", "id": "7" })];
+        let one = || titled(&[("7", "firefox", "Mapa")]);
+        let (end, acted, shown, _) = quick("quick-one", one(), &[find("mapa")]).await;
+        assert_eq!((end, acted.as_slice()), ((true, "Foquei o mapa.".into()), &focus[..]));
+        assert!(shown.contains("Foquei"));
+        for (name, first, _) in no_single_map().into_iter().take(5) {
+            let (end, acted, shown, _) = quick(&format!("quick-{name}"), first, &[find("mapa")]).await;
+            assert!(!end.0 && acted.is_empty() && !shown.contains("Foquei"), "{name}: {end:?} {acted:?} {shown}");
+        }
+        let (end, acted, ..) = quick("quick-foreign", titled(&[("7", "firefox", "Agenda")]), &[find("agenda")]).await;
+        assert_eq!((end, acted.len()), ((false, privacy::NOT_ONE.into()), 0));
+        // it is for the focus and for nothing else
+        for kind in ["close_window", "minimize_window", "toggle_fullscreen", "move_window_to_workspace"] {
+            let plan = json!({ "say": "ok", "window": { "type": kind, "words": "mapa", "workspace": 2 } });
+            assert!(quick(&format!("quick-{kind}"), one(), &[plan]).await.1.is_empty(), "{kind}");
+        }
+    }
+
+    #[tokio::test]
+    async fn what_was_planned_for_the_window_before_is_not_done_in_the_new_one() {
+        let mut first = json!({ "say": "Cliquei.", "window": { "type": "focus_by_name", "words": "mapa" } });
+        first["ops"] = json!([{ "type": "key_combo", "keys": ["Tab"] }]);
+        let (end, acted, shown, inputs) = quick("quick-ops", titled(&[("7", "firefox", "Mapa")]), &[first, json!({ "say": "Pronto." })]).await;
+        assert_eq!((end, acted.len()), ((true, "Pronto.".into()), 1));
+        assert!(inputs.is_empty() && !shown.contains("Cliquei"), "{inputs:?} {shown}");
     }
 
     #[tokio::test]

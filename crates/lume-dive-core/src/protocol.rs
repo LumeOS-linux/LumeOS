@@ -129,6 +129,9 @@ pub enum ClientRequest {
     },
     /// Internal/MCP: dispatch a safe window-management action via `lume-comp`.
     McpWindowAction { action: WmAction },
+    /// Internal/MCP: focus the one window whose title has `words`, which the user wrote in the request
+    /// that runs. The daemon looks for it, and the answer tells no title, no id and no count.
+    McpFocusNamed { words: String },
     /// Internal/MCP: open a URL or launch a desktop application directly (Act mode only).
     McpOpen {
         #[serde(default, skip_serializing_if = "Option::is_none")]

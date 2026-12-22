@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
-use crate::privacy;
+use crate::privacy::{self, Named};
 use crate::scene::Element;
 
 /// What is about to be done.
@@ -30,6 +30,8 @@ pub(crate) enum Action<'a> {
     Lease,
     Input(&'a [DiveInputOp]),
     Window(&'a WmAction),
+    /// The window the user named by words of its title gets the focus, and nothing else is done to it.
+    Named(&'a Named),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
     /// An app opens: which one is for `open.rs`.
@@ -98,7 +100,7 @@ impl Brake {
     }
 
     /// Returns once the task is stopped.
-    async fn pulled(&self) {
+    pub(crate) async fn pulled(&self) {
         while self.check().is_ok() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -128,6 +130,8 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         Action::Window(action) if !privacy::is_on_a_told_window(&st.wm_state, &st.config, action) => {
             Err(privacy::NO_SUCH_WINDOW.into())
         }
+        // The windows may have changed since it was found.
+        Action::Named(named) if !named.is_there(&st.wm_state, &st.config) => Err(privacy::NOT_ONE.into()),
         Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
         Action::Element { touch, .. } => {
             let wm = &st.wm_state;
@@ -140,7 +144,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
             let why = front.and_then(|w| privacy::why_hands_off(w, &st.config)).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
-        Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),
+        Action::Lease | Action::Shortcut(_) | Action::Named(_) | Action::Open => Ok(None),
     }
 }
 

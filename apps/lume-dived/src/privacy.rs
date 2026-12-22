@@ -11,12 +11,13 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::{AGENTS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
+use lume_dive_core::safety::{AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
 use lume_wm::{WmAction, WmState, WmWindow};
 use serde_json::Value;
 
-use crate::daemon::{hands_off, names_of};
+use crate::daemon::{hands_off, may_be_shown, names_of};
 use crate::peer::{comes_from, same_app};
+use crate::router::normalize_pt;
 
 /// Why there is no looking, clicking or typing, for the user. It does not say which window.
 pub(crate) const PRIVATE: &str = "A private window is on screen";
@@ -337,7 +338,9 @@ pub(crate) fn is_private_name(name: &str, config: &DiveConfig) -> bool {
 }
 
 /// What a model is told below a list of windows.
-pub(crate) const NO_TITLES: &str = "(Titles are not listed. If you cannot tell which window is meant, ask the user.)\n";
+pub(crate) const NO_TITLES: &str = "(Titles are not listed. When the user names a window by its title, the window action \
+     {\"type\":\"focus_by_name\",\"words\":\"...\"}, with words copied from their request, brings it up; it works once per request. \
+     If you cannot tell which window is meant, ask the user.)\n";
 
 /// The windows as anybody outside may know them: the private ones were never there, and no title is
 /// told, for it says what a mail is about or who one talks to. The one in front is told with its
@@ -379,6 +382,99 @@ pub(crate) fn window_of(action: &WmAction) -> Option<&str> {
 /// Whether the window `action` is on is one that is told of. An action on none always is.
 pub(crate) fn is_on_a_told_window(wm: &WmState, config: &DiveConfig, action: &WmAction) -> bool {
     window_of(action).is_none_or(|id| wm.windows.iter().any(|w| w.id == id && !is_private(w, config)))
+}
+
+/// The one answer to a search by title that brought up nothing: no window, several, a private one or one
+/// that changed meanwhile read the same to everybody but the user.
+pub(crate) const NOT_ONE: &str = "Não achei uma única janela com as palavras do seu pedido, então não mudei de janela.";
+/// Why it brought up nothing, for the user alone: [`in_json`] tells the others [`NOT_ONE`] instead.
+const SEVERAL_FIT: &str = "Mais de uma janela combina com o seu pedido. Vá até a certa ou escreva um pedido mais exato.";
+const PRIVATE_FITS: &str = "A janela que combina com o seu pedido é privada, então o Dive não mexe nela.";
+const TERMINAL_FITS: &str = "A janela que combina com o seu pedido é um terminal, e o Dive não abre terminais.";
+const UNKNOWN_FITS: &str = "O Dive não conseguiu reconhecer a janela que combina com o seu pedido, então não mexe nela.";
+/// The answer when lume-comp did not give it the focus.
+pub(crate) const NO_FOCUS: &str = "Achei a janela, mas não consegui trazê-la para a frente.";
+/// The answer to a second search in the same request.
+pub(crate) const ONE_SEARCH: &str = "Só procuro uma janela pelo título por pedido.";
+/// The answer when the request did not come from the window of the Dive.
+pub(crate) const NOT_TYPED: &str = "Só procuro uma janela pelo título quando o pedido é escrito na janela do Dive.";
+
+/// The words of the window action `focus_by_name`, if `action` is one.
+pub(crate) fn focus_by_name(action: &Value) -> Option<String> {
+    (action["type"] == "focus_by_name").then(|| action["words"].as_str().unwrap_or_default().to_string())
+}
+
+/// Words that say what to do or fit any title. They are not looked for.
+const NO_NAMES: [&str; 62] = [
+    "a", "o", "as", "os", "um", "uma", "e", "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas", "para", "pra", "pro", "por",
+    "com", "que", "the", "an", "of", "to", "in", "on", "and", "my", "minha", "meu", "janela", "janelas", "aba", "abas", "window", "windows",
+    "tab", "tabs", "abre", "abra", "abrir", "vai", "va", "ir", "foca", "foque", "focar", "mostra", "mostre", "mostrar", "traz", "traga",
+    "muda", "mude", "open", "go", "focus", "show", "switch",
+];
+/// The names of the browsers, which are in the title of each of their windows: they may go along with
+/// another word and never alone.
+const BROWSER_NAMES: [&str; 10] = ["google", "mozilla", "microsoft", "edge", "zen", "browser", "navegador", "web", "nightly", "tor"];
+
+/// `words` as they are looked for, when the user wrote every one of them in `prompt` and one of them at
+/// least may be of a title.
+pub(crate) fn words_of_the_user(prompt: &str, words: &str) -> Option<Vec<String>> {
+    let prompt = normalize_pt(prompt);
+    let mut words: Vec<String> = normalize_pt(words).split_whitespace().map(str::to_string).collect();
+    let written = words.iter().all(|word| prompt.split_whitespace().any(|said| said == word));
+    words.retain(|word| !NO_NAMES.contains(&word.as_str()));
+    let names = |word: &String| !BROWSER_NAMES.iter().chain(&CHROMIUM).chain(&GECKO).any(|name| name == word);
+    (written && words.iter().any(names)).then_some(words)
+}
+
+/// The one window whose title has the words of the user. It never leaves the daemon, not even its id,
+/// and all it is good for is [`Named::focus`], through `brake.rs`.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Named {
+    words: Vec<String>,
+    id: String,
+    pid: u32,
+    title: String,
+}
+
+/// An action is written down with `{:?}`.
+impl std::fmt::Debug for Named {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Named")
+    }
+}
+
+impl Named {
+    /// The window of `wm` with all of `words` in its title, if there is exactly one, or what the user reads
+    /// instead. A private window, or one the Dive may not bring up, is no candidate: beside one that is, it
+    /// changes nothing.
+    pub(crate) fn find(wm: &WmState, config: &DiveConfig, words: &[String]) -> Result<Self, &'static str> {
+        let fits = |w: &&WmWindow| {
+            let title = normalize_pt(&title(w));
+            !words.is_empty() && words.iter().all(|word| title.split_whitespace().any(|part| part == word))
+        };
+        let why_hidden = |w: &WmWindow| match why_private(w, config).or_else(|| hands_off(w).filter(|why| !may_be_shown(why))) {
+            None => None,
+            Some(UNKNOWN_PROGRAM | NOT_SURE | OPEN_AGAIN) => Some(UNKNOWN_FITS),
+            Some(TERMINALS_OFF) => Some(TERMINAL_FITS),
+            Some(_) => Some(PRIVATE_FITS),
+        };
+        let found: Vec<(&WmWindow, Option<&'static str>)> = wm.windows.iter().filter(fits).map(|w| (w, why_hidden(w))).collect();
+        let shown: Vec<&WmWindow> = found.iter().filter(|(_, hidden)| hidden.is_none()).map(|(w, _)| *w).collect();
+        match shown[..] {
+            [w] => Ok(Self { words: words.to_vec(), id: w.id.clone(), pid: w.pid, title: w.title.clone() }),
+            [] => Err(found.iter().find_map(|(_, hidden)| *hidden).unwrap_or(NOT_ONE)),
+            _ => Err(SEVERAL_FIT),
+        }
+    }
+
+    /// Whether the same search still gives this window, with the same title.
+    pub(crate) fn is_there(&self, wm: &WmState, config: &DiveConfig) -> bool {
+        Self::find(wm, config, &self.words).as_ref() == Ok(self)
+    }
+
+    pub(crate) fn focus(&self) -> WmAction {
+        WmAction::FocusWindow { id: self.id.clone() }
+    }
 }
 
 /// The title of a window that is not private. While a page loads it is often the whole address.
@@ -517,7 +613,10 @@ fn texts(v: Value, told: &dyn Fn(&str) -> String) -> Value {
 /// address, and nothing that says that a private window is there.
 pub(crate) fn in_json(v: Value) -> Value {
     const REASONS: [&str; 4] = [PRIVATE, NOT_SURE, OPEN_AGAIN, UNKNOWN_PROGRAM];
-    texts(v, &|text| REASONS.iter().fold(without_addresses(text), |text, why| text.replace(why, NEUTRAL)))
+    const FITS: [&str; 4] = [SEVERAL_FIT, PRIVATE_FITS, TERMINAL_FITS, UNKNOWN_FITS];
+    let neutral = REASONS.map(|why| (why, NEUTRAL)).into_iter().chain(FITS.map(|why| (why, NOT_ONE)));
+    let neutral: Vec<(&str, &str)> = neutral.collect();
+    texts(v, &|text| neutral.iter().fold(without_addresses(text), |text, (why, told)| text.replace(why, told)))
 }
 
 /// What leaves the daemon on its socket or for a model. Only the user, in the HUD, reads that
@@ -869,6 +968,53 @@ mod tests {
             assert!(!around(code), "{name}: ask privacy::why_private");
         }
         assert!(around("if is_window_blocked(&w.app_id, &w.title, config) {"));
+    }
+
+    #[test]
+    fn a_window_is_looked_for_only_with_words_of_the_user() {
+        let ask = "Vai para a janela do ORÇAMENTO de 2026 no Firefox, por favor";
+        let found = |words: &str| words_of_the_user(ask, words).map(|w| w.join(" "));
+        for (words, looked_for) in [("orçamento", "orcamento"), ("Orcamento 2026", "orcamento 2026"), ("janela do orc\u{327}amento", "orcamento"), ("orçamento firefox", "orcamento firefox")] {
+            assert_eq!(found(words).as_deref(), Some(looked_for), "{words}");
+        }
+        // of a page or of the model, a part of a word, one of each, and nothing that names a window
+        for words in ["banco", "orça", "orçamento banco", "", "  ", "...", "a", "do", "a janela", "vai para", "firefox", "a janela do firefox"] {
+            assert_eq!(found(words), None, "{words}");
+        }
+    }
+
+    #[test]
+    fn the_window_of_a_title_is_the_only_one_that_may_be_told_of() {
+        let config = DiveConfig::default();
+        let pid = crate::daemon::tests::installed_app();
+        let win = |id: &str, app: &str, title: &str| WmWindow { id: id.into(), pid, ..window(app, title) };
+        let find = |windows: Vec<WmWindow>| Named::find(&WmState { windows, ..WmState::default() }, &config, &["mapa".to_string()]);
+        let map = || win("1", "firefox", "Mapa da serra — Mozilla Firefox");
+        let recipe = || win("2", "firefox", "Receita — Mozilla Firefox");
+        let vault = || win("3", "org.keepassxc.KeePassXC", "Mapa de senhas");
+        let term = || win("4", "foot", "mapa");
+        let unknown = || WmWindow { pid: 0, ..win("5", "quem", "mapa") };
+        let address = || win("6", "firefox", "https://site.com/mapa — Mozilla Firefox");
+        for hidden in [None, Some(vault()), Some(term()), Some(unknown())] {
+            for first in [true, false] {
+                let mut windows = vec![recipe(), address(), map()];
+                windows.splice(if first { 0..0 } else { 3..3 }, hidden.clone());
+                let named = find(windows).expect("the public one");
+                assert_eq!(named.focus(), WmAction::FocusWindow { id: "1".into() });
+                assert_eq!(format!("{named:?}"), "Named", "an action is written down like that");
+            }
+        }
+        let why = |windows| find(windows).unwrap_err();
+        assert_eq!(why(vec![recipe(), address()]), NOT_ONE);
+        assert_eq!(why(vec![recipe(), vault()]), PRIVATE_FITS);
+        assert_eq!(why(vec![recipe(), term()]), TERMINAL_FITS);
+        assert_eq!(why(vec![recipe(), unknown()]), UNKNOWN_FITS);
+        assert_eq!(why(vec![map(), vault(), WmWindow { id: "7".into(), ..map() }]), SEVERAL_FIT);
+        for why in [SEVERAL_FIT, PRIVATE_FITS, TERMINAL_FITS, UNKNOWN_FITS] {
+            let event = serde_json::json!({ "summary": why });
+            assert_eq!(outside(event.clone(), false), serde_json::json!({ "summary": NOT_ONE }));
+            assert_eq!(outside(event.clone(), true), event);
+        }
     }
 
     #[test]

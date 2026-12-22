@@ -22,6 +22,7 @@ pub enum Peer {
 }
 
 pub const NOT_FOR_MODELS: &str = "refused: a model may only use the Dive tools";
+pub const ONLY_IN_A_REQUEST: &str = "refused: a window is only looked for by its title in a request of the user";
 pub const ONLY_THE_HUD: &str = "refused: the settings of Lume Dive only change in its own window";
 
 impl Peer {
@@ -50,9 +51,12 @@ impl Peer {
                 | R::McpCapture { .. }
                 | R::McpSteps { .. }
                 | R::McpWindowAction { .. }
+                | R::McpFocusNamed { .. }
                 | R::McpOpen { .. },
             ) => None,
             (Self::Model, _) => Some(NOT_FOR_MODELS),
+            // The words are of the user and for the model that answers them, not for who comes by.
+            (_, R::McpFocusNamed { .. }) => Some(ONLY_IN_A_REQUEST),
             (
                 Self::Other,
                 R::UpdateConfig { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
@@ -252,7 +256,11 @@ mod tests {
         ] {
             assert_eq!(Peer::Model.refusal(&req), Some(NOT_FOR_MODELS), "{req:?}");
         }
-        for req in [R::McpContext { include_a11y: true }, R::Stop, R::OverlayClear] {
+        let named = R::McpFocusNamed { words: "mapa".into() };
+        for peer in [Peer::Hud, Peer::Other] {
+            assert_eq!(peer.refusal(&named), Some(ONLY_IN_A_REQUEST), "{peer:?}");
+        }
+        for req in [R::McpContext { include_a11y: true }, R::Stop, R::OverlayClear, named] {
             assert_eq!(Peer::Model.refusal(&req), None, "{req:?}");
         }
     }

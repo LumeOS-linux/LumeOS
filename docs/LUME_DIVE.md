@@ -15,6 +15,7 @@
    - **Terminals, Pyxis and code editors are told of and never looked at or read**, for what is on them may be a secret. A picture shows only the window in front, and there is none while one of these, or a private window, is in the same place, even below.
    - Without a picture the request goes on with the list of elements, and the user reads so once.
    - No title but the one of the window in front goes to a model, and an address only as its domain.
+   - A model asks for a window by its title with `focus_by_name`: the daemon looks for it and focuses it in one act, and tells no title, id or count. It takes only words the user typed in the Dive for that request, once per request, and only when one window that may be told of has them all. A search that fails ends the request, with the same answer at the same moment whatever the reason; only the user reads which it was.
    - A change of the user's list ends what runs and throws away all that was read, the warm models too.
 3. **3-tier Skydive-speed routing (100% subscription-only AI):**
    - **Tier 0 — Reflex (<20 ms, zero LLM):** unambiguous direct physical commands (`scroll to bottom/top`, `scroll down/up`) execute immediately in Rust with visible Skydive cursor feedback.
@@ -108,7 +109,7 @@ Headless Tokio daemon with two modes:
      - `dive_guide`: draws GPU click-through annotations (`arrow`, `highlight`, `tooltip`, `ghost_cursor`, `pulse`) on the screen with optional TTL.
      - `dive_clear_overlay`: clears active guide annotations.
      - `dive_act_batch`: acquires/uses an `Act` lease and executes a validated batch of pointer/scroll/key/text operations in `lume-comp` (denied in `Guide` mode or on blocklisted windows).
-     - `dive_window_action`: focus, close, minimize, maximize, float, or switch workspace via `lume-comp`.
+     - `dive_window_action`: focus (by id, or by words of the title), close, minimize, maximize, float, or switch workspace via `lume-comp`.
 
 ### 4.3 `apps/lume-dive`
 Native Rust Wayland overlay built on `libcosmic` / `iced` (`wgpu`) + `lume-ui`:

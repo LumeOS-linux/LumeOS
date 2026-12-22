@@ -220,7 +220,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "dive_window_action",
-            "description": "Perform a native lume-comp window management action: focus_window, focus_workspace, close_window, minimize_window, restore_window, move_window_to_workspace, toggle_float, toggle_fullscreen.",
+            "description": "Perform a native lume-comp window management action: focus_window, focus_workspace, close_window, minimize_window, restore_window, move_window_to_workspace, toggle_float, toggle_fullscreen. When the user names a window by its title, use focus_by_name with `words` copied from their request: it works once per request, and only when one single window has them in its title.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -228,6 +228,7 @@ pub fn tool_definitions() -> Value {
                     "action": {
                         "oneOf": [
                             { "type": "object", "required": ["type", "id"], "properties": { "type": { "const": "focus_window" }, "id": { "type": "string" } } },
+                            { "type": "object", "required": ["type", "words"], "properties": { "type": { "const": "focus_by_name" }, "words": { "type": "string" } } },
                             { "type": "object", "required": ["type", "id"], "properties": { "type": { "const": "focus_workspace" }, "id": { "type": "integer" } } },
                             { "type": "object", "required": ["type", "id"], "properties": { "type": { "const": "close_window" }, "id": { "type": "string" } } },
                             { "type": "object", "required": ["type", "id"], "properties": { "type": { "const": "minimize_window" }, "id": { "type": "string" } } },
@@ -383,6 +384,10 @@ async fn call_tool(sock: &Path, name: &str, args: Value) -> Result<Value, String
                 .get("action")
                 .cloned()
                 .ok_or_else(|| "missing required 'action' object".to_string())?;
+            if let Some(words) = crate::privacy::focus_by_name(&raw_action) {
+                daemon_request(sock, &ClientRequest::McpFocusNamed { words }).await?;
+                return Ok(json!({ "content": [{ "type": "text", "text": "Window action executed." }] }));
+            }
             // Accept both canonical WmAction objects AND flat shorthand like {"action":"focus","window_id":"win-20"}.
             let action: WmAction = if let Some(shorthand) = raw_action.as_str() {
                 let win_id = args
@@ -514,6 +519,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "dive_guide"));
         assert!(tools.iter().any(|t| t["name"] == "dive_act_batch"));
 
+        assert!(list.to_string().contains("focus_by_name"));
+
         // Notification returns None.
         let notif = handle_jsonrpc_message(
             &sock,
@@ -521,5 +528,25 @@ mod tests {
         )
         .await;
         assert!(notif.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_window_by_its_title_is_asked_of_the_daemon_by_words_alone() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-mcp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("dive.sock");
+        let _ = std::fs::remove_file(&sock);
+        let daemon = tokio::net::UnixListener::bind(&sock).unwrap();
+        let asked = tokio::spawn(async move {
+            let (stream, _) = daemon.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let line = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+            write.write_all(b"{\"ok\":true}\n").await.unwrap();
+            line
+        });
+        let action = json!({ "action": { "type": "focus_by_name", "words": "mapa" } });
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), call_tool(&sock, "dive_window_action", action)).await.unwrap().unwrap();
+        assert_eq!(asked.await.unwrap(), r#"{"op":"mcp_focus_named","words":"mapa"}"#);
+        assert_eq!(answer["content"][0]["text"], "Window action executed.");
     }
 }
