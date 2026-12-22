@@ -215,6 +215,11 @@ impl Proof {
         self.standing() == Fate::Ran && !self.acts.iter().any(astray)
     }
 
+    /// Whether a text went out that nobody could read back.
+    pub fn has_unread_text(&self) -> bool {
+        self.acts.iter().any(|act| act.kind == Kind::Type && act.fate == Some(Fate::Ran))
+    }
+
     /// The last thing that went out, when it is a press whose effect may still show: a page or an app can
     /// be slower than the look after it. With another action behind it, nobody could tell whose effect it is.
     pub fn awaited(&self) -> Option<Kind> {

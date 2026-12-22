@@ -3462,7 +3462,9 @@ async fn run_claude_skydive_loop(
                 // The Dive itself saw the last of it work.
                 Some(true) if standing == Fate::Seen && !say.is_empty() => (true, with_acts(say)),
                 // It went out whole, and where the app does not show it nobody can look: no error.
-                Some(true) | None if unread_only => (true, log.finished()),
+                Some(true) | None if unread_only && (say.is_empty() || proof.has_unread_text()) => (true, log.finished()),
+                // It scrolled an app that does not describe its screen: the answer stands, with that under it.
+                Some(true) | None if unread_only => (true, with_acts(say)),
                 Some(true) if standing == Fate::Seen => (true, log.finished()),
                 // Only the model saw it, in the picture. It ends here, and it is not told as done.
                 Some(true) if standing == Fate::Ran => {

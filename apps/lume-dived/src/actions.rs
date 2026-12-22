@@ -950,9 +950,10 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         if length.is_some_and(|before| now > before) {
             grew = Instant::now();
         }
-        length = Some(now);
-        // In all first: a short text has one limit for both, and is judged by what it holds.
-        if grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
+        // One slow reading does not tell that it stopped: two that show the same do.
+        let same = length.replace(now) == Some(now);
+        // A short text has one limit for both, and is judged by what it holds.
+        if same && grew.elapsed() >= patience.still || began.elapsed() >= patience.most && patience.most == patience.still {
             return Field::Differs(shown);
         }
         if began.elapsed() >= patience.most {
@@ -1442,9 +1443,21 @@ pub(crate) mod tests {
         let (field, _, took) = watch(&long, 20, 400, usize::MAX).await;
         assert!(matches!(field, Field::Differs(shown) if shown.chars().count() == 400), "{took:?}");
         // it grows, and there is no end to it: nobody can say
-        let (field, _, took) = watch(&"x".repeat(1_000_000), 1, usize::MAX, usize::MAX).await;
+        let (field, _, took) = watch(&"x".repeat(20_000), 1, usize::MAX, usize::MAX).await;
         assert_eq!(field, Field::Growing);
         assert!(took >= Duration::from_millis(600) && took < Duration::from_millis(900), "{took:?}");
+        // reading it takes longer than it may stand still, and it grows all the same
+        let reads = std::cell::Cell::new(0);
+        let slow = || {
+            reads.set(reads.get() + 1);
+            let shown = long.chars().take(reads.get() * 250).collect::<String>();
+            async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Some(shown)
+            }
+        };
+        let patience = Patience { still: Duration::from_millis(60), most: Duration::from_secs(5), between: Duration::from_millis(5) };
+        assert!(matches!(watch_field(&slow, &|s: &String| holds_text(s, &long, false), &|| false, &patience).await, Field::Holds(_)));
         // a stop is not kept waiting
         let (field, reads, _) = watch(&long, 1, usize::MAX, 3).await;
         assert_eq!((field, reads), (Field::Stopped, 3));
