@@ -360,6 +360,10 @@ struct Dev {
     starting: Option<Starting>,
     /// Pointer speed read from the device (used unless the config sets one).
     device_speed: Option<i32>,
+    /// A click over there may have been on that very setting: read it again.
+    speed_check: Option<Instant>,
+    /// Its screen and speed are being asked with `adb`.
+    asking: Asking,
     failed: bool,
     /// Paths of the drag the pointer carried, while the list comes in.
     carry_paths: Vec<String>,
@@ -371,6 +375,16 @@ struct Dev {
     no_overlay: Option<Instant>,
     /// The desktop was told so once.
     no_overlay_told: bool,
+}
+
+/// One question at a time for each device: a cable that hangs `adb` must not
+/// pile them up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asking {
+    No,
+    Out,
+    /// Asked for once more meanwhile: what is out may answer from before.
+    OutAndAgain,
 }
 
 struct Starting {
@@ -432,6 +446,8 @@ struct Daemon {
     android_names: HashMap<String, String>,
     /// Off only in tests: no `adb` query is started.
     ask_adb: bool,
+    /// The `adb` the screen and the speed are asked with.
+    adb: String,
 }
 
 /// Asking the paired devices who they are: first wait (each next one twice as long), and how
@@ -442,6 +458,11 @@ const ASK_TIMES: u8 = 5;
 
 /// How often a pause is checked against a `lume-sidecar` that may be gone.
 const PAUSE_CHECK: Duration = Duration::from_secs(5);
+/// After a button comes up on the device, its pointer speed is read again this
+/// much later: once the setting it may have changed is written.
+const SPEED_CHECK: Duration = Duration::from_millis(400);
+/// How long the first question about a device may take.
+const FIRST_QUERY_WAIT: Duration = Duration::from_secs(30);
 
 /// Runs until the process ends. Until a device is linked in the
 /// configuration it only waits for SIGHUP (nothing else runs, adb included).
@@ -567,6 +588,7 @@ impl Daemon {
             deferred: false,
             android_names: HashMap::new(),
             ask_adb: true,
+            adb: adb::adb(),
         }
     }
 
@@ -591,6 +613,9 @@ impl Daemon {
             }
             if let Some(t) = d.typist.as_ref().and_then(Typist::deadline) {
                 take(self.t0 + t);
+            }
+            if let Some(t) = d.speed_check {
+                take(t);
             }
             if let Some(t) = d.keyboard_grace {
                 take(t);
@@ -915,6 +940,8 @@ impl Daemon {
                     keyboard_retry: None,
                     starting: None,
                     device_speed: None,
+                    speed_check: None,
+                    asking: Asking::No,
                     failed: false,
                     carry_paths: Vec::new(),
                     carry_files: Vec::new(),
@@ -924,7 +951,7 @@ impl Daemon {
                     no_overlay_told: false,
                 },
             );
-            self.query_size(&serial, true);
+            self.query_size(&serial);
         }
         if !self.devs.is_empty() {
             self.ensure_comp().await;
@@ -943,9 +970,15 @@ impl Daemon {
         }
     }
 
-    /// Screen size (rotation applied) and, the first time, pointer speed.
-    /// Read-only `adb` commands, off the main loop.
-    fn query_size(&self, serial: &str, with_speed: bool) {
+    /// Screen size (rotation applied) and pointer speed: either may change
+    /// while the device is on. Read-only `adb` commands, off the main loop.
+    fn query_size(&mut self, serial: &str) {
+        self.query(serial, true);
+    }
+
+    /// `speed` too: not on entering, where the device has the pointer to
+    /// place, and what reaches it late there it accelerates.
+    fn query(&mut self, serial: &str, speed: bool) {
         // On the sealed channel the device tells it by itself.
         if let Some(d) = self.devs.get(serial)
             && d.via != Via::Usb
@@ -962,15 +995,20 @@ impl Daemon {
         if !self.ask_adb {
             return;
         }
-        let tx = self.tx.clone();
-        let serial = serial.to_string();
+        let Some(d) = self.devs.get_mut(serial) else {
+            return;
+        };
+        if d.asking != Asking::No {
+            d.asking = Asking::OutAndAgain;
+            return;
+        }
+        d.asking = Asking::Out;
+        // Not linked yet, nothing else asks again: one just plugged in may be slow.
+        let wait = if d.ctl.is_some() { adb::QUERY_WAIT } else { FIRST_QUERY_WAIT };
+        let (tx, adb, serial) = (self.tx.clone(), self.adb.clone(), serial.to_string());
         tokio::spawn(async move {
-            let size = adb::display_size(&serial).await;
-            let speed = if with_speed {
-                adb::pointer_speed(&serial).await
-            } else {
-                None
-            };
+            let size = adb::display_size(&adb, &serial, wait).await;
+            let speed = if speed { adb::pointer_speed(&adb, &serial, wait).await } else { None };
             let _ = tx.send(Internal::Size { serial, size, speed }).await;
         });
     }
@@ -1121,7 +1159,7 @@ impl Daemon {
                     .map(|d| d.serial.clone())
                     .collect();
                 for s in serials {
-                    self.query_size(&s, false);
+                    self.query_size(&s);
                 }
             }
             net::Event::HidGone { peer, id, which } => {
@@ -1325,7 +1363,16 @@ impl Daemon {
                 serial,
                 size,
                 speed,
-            } => self.size_known(&serial, size, speed).await,
+            } => {
+                let again = self.devs.get_mut(&serial).is_some_and(|d| {
+                    std::mem::replace(&mut d.asking, Asking::No) == Asking::OutAndAgain
+                });
+                self.size_known(&serial, size, speed).await;
+                // Not at once: a visit may have just begun.
+                if again && let Some(d) = self.devs.get_mut(&serial) {
+                    d.speed_check.get_or_insert(Instant::now() + SPEED_CHECK);
+                }
+            }
             Internal::Paused { seq, map, names } => {
                 if seq != self.sidecar_gen {
                     return;
@@ -1471,8 +1518,11 @@ impl Daemon {
     /// drag is cancelled first (in apply), then forgotten.
     async fn visit_ended(&mut self, serial: &str, outs: Vec<Out>) {
         self.cable_rtt.take_if(|(s, _)| s == serial);
-        // The device may have rotated meanwhile.
-        self.query_size(serial, false);
+        // The device may have rotated meanwhile. What a click would ask is asked here.
+        if let Some(d) = self.devs.get_mut(serial) {
+            d.speed_check = None;
+        }
+        self.query_size(serial);
         self.apply(serial, outs).await;
         let up = self.devs.get_mut(serial).and_then(|d| d.typist.as_mut()).map(Typist::release);
         for m in up.into_iter().flatten().chain([ToDevice::Leave]) {
@@ -1782,8 +1832,14 @@ impl Daemon {
         let Some(d) = self.devs.get_mut(serial) else {
             return;
         };
-        if speed.is_some() {
+        if speed.is_some() && speed != d.device_speed {
             d.device_speed = speed;
+            let accel = d.cfg.accel(speed);
+            if let Some(c) = d.ctl.as_mut() {
+                c.set_accel(accel);
+            } else if let Some(s) = d.starting.as_mut() {
+                s.ctl.set_accel(accel);
+            }
         }
         let Some((w, h)) = size else {
             warn!(%serial, "screen size unknown: device not linked");
@@ -1976,14 +2032,20 @@ impl Daemon {
                 self.catch_down(&serial);
                 // The device may have rotated since the last visit: if so the
                 // pointer is placed again when the answer comes.
-                self.query_size(&serial, false);
+                self.query(&serial, false);
                 if self.devs.get(&serial).is_some_and(|d| matches!(d.via, Via::Wifi { touch: true, .. })) {
                     self.query_layout();
                 }
                 outs
             }
             FromComp::Motion { ux, uy, .. } => ctl.motion(ux, uy, now),
-            FromComp::Button { code, pressed } => ctl.button(code, pressed, now),
+            FromComp::Button { code, pressed } => {
+                let outs = ctl.button(code, pressed, now);
+                if !pressed && let Some(d) = self.devs.get_mut(&serial).filter(|d| d.via == Via::Usb) {
+                    d.speed_check.get_or_insert(Instant::now() + SPEED_CHECK);
+                }
+                outs
+            }
             FromComp::Axis {
                 v120_x,
                 v120_y,
@@ -2007,6 +2069,15 @@ impl Daemon {
 
     async fn tick(&mut self) {
         let now = self.now();
+        let mut speeds = Vec::new();
+        for d in self.devs.values_mut() {
+            if d.speed_check.take_if(|t| Instant::now() >= *t).is_some() {
+                speeds.push(d.serial.clone());
+            }
+        }
+        for s in speeds {
+            self.query_size(&s);
+        }
         // Only whether the sessions are still there: a `lume-sidecar` that
         // crashed pokes nobody.
         if self.pause_check.is_some_and(|t| Instant::now() >= t) {
@@ -2512,7 +2583,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell settings get system pointer_speed') echo $S >> \"$D/speeds\"; echo 0;;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
@@ -2638,6 +2709,9 @@ mod tests {
         }
         daemon.abort();
         let lines: Vec<&str> = mouse.lines().collect();
+        // The speed was read when linked (what is asked on leaving may still be out).
+        let speeds = std::fs::read_to_string(dir.join("speeds")).unwrap();
+        assert!(speeds.lines().filter(|l| *l == "R52T").count() >= 1, "{speeds}");
         assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
         assert!(lines[1].contains("\"command\":\"delay\""));
         // Parked in the top-left corner, parked again on entering, then
@@ -2897,6 +2971,102 @@ mod tests {
         d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
         settle(&mut d).await;
         assert!(d.devs.is_empty());
+    }
+
+    /// The pointer speed is asked again once a click over there may have
+    /// changed it, not on the press, and the answer reaches the controller.
+    #[tokio::test]
+    async fn a_click_on_the_device_has_its_pointer_speed_read_again() {
+        let (mut d, _path, _rx) = unit_daemon("speed", PHONE);
+        d.devices_changed(cable(&["RXCT"])).await;
+        mice_up(&mut d);
+        d.size_known("RXCT", Some((2560, 1600)), Some(0)).await;
+        let link = d.devs["RXCT"].links[0].0;
+        d.from_comp(FromComp::Enter { link, frac: 0.5 }).await;
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        assert!(d.devs["RXCT"].speed_check.is_none());
+        d.from_comp(FromComp::Button { code: 0x110, pressed: false }).await;
+        let due = d.devs["RXCT"].speed_check.expect("asked for");
+        assert!(d.next_deadline().is_some_and(|t| t <= due), "the loop wakes for it");
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        d.from_comp(FromComp::Button { code: 0x110, pressed: false }).await;
+        assert_eq!(d.devs["RXCT"].speed_check, Some(due), "clicks in a row wait for one reading");
+        d.tick().await;
+        assert!(d.devs["RXCT"].speed_check.is_some(), "not yet");
+        d.devs.get_mut("RXCT").unwrap().speed_check = Some(Instant::now());
+        d.tick().await;
+        assert!(d.devs["RXCT"].speed_check.is_none());
+
+        d.size_known("RXCT", Some((2560, 1600)), Some(-7)).await;
+        assert_eq!(d.devs["RXCT"].device_speed, Some(-7));
+        let told = d.devs["RXCT"].cfg.accel(Some(-7));
+        assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), told);
+        // The visit's end asks by itself: no second question after it.
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        d.from_comp(FromComp::Button { code: 0x110, pressed: false }).await;
+        assert!(d.devs["RXCT"].speed_check.is_some());
+        d.from_comp(FromComp::Leave { link, reason: LeaveReason::Returned }).await;
+        assert!(d.devs["RXCT"].speed_check.is_none());
+        assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), told);
+        // One that could not be read changes nothing.
+        d.size_known("RXCT", Some((2560, 1600)), None).await;
+        assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), told);
+    }
+
+    /// An `adb` that never answers: one question at a time, given up and its
+    /// processes ended, whatever is asked meanwhile.
+    #[tokio::test]
+    async fn an_adb_that_never_answers_is_not_piled_up() {
+        let (mut d, path, mut rx) = unit_daemon("hung", PHONE);
+        d.devices_changed(cable(&["RXCT"])).await;
+        mice_up(&mut d);
+        d.size_known("RXCT", Some((2560, 1600)), Some(-7)).await;
+        let (dir, pids) = (path.parent().unwrap(), path.with_file_name("pids"));
+        let _ = std::fs::remove_file(&pids);
+        let hung = dir.join("adb");
+        std::fs::write(&hung, format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 1000\n", pids.display())).unwrap();
+        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        d.adb = hung.display().to_string();
+        d.ask_adb = true;
+        let started = || std::fs::read_to_string(&pids).map_or(0, |t| t.lines().count());
+        // What is asked while one is out makes one more of them, not one each.
+        for _ in 0..10 {
+            d.query_size("RXCT");
+        }
+        for (round, again) in [(1, true), (2, false)] {
+            let answer = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match rx.recv().await {
+                        Some(ev @ Internal::Size { .. }) => return ev,
+                        Some(_) => {}
+                        None => panic!("no answer"),
+                    }
+                }
+            });
+            let ev = answer.await.expect("given up");
+            assert!(matches!(ev, Internal::Size { size: None, speed: None, .. }));
+            assert_eq!(started(), 2 * round, "the screen and the speed, once");
+            d.internal(ev).await;
+            assert_eq!(d.devs["RXCT"].asking, Asking::No);
+            assert_eq!(d.devs["RXCT"].speed_check.is_some(), again);
+            if again {
+                tokio::time::sleep(SPEED_CHECK).await;
+                d.tick().await;
+                assert_eq!(d.devs["RXCT"].asking, Asking::Out);
+            }
+        }
+        assert_eq!(d.devs["RXCT"].device_speed, Some(-7), "what was known stays");
+        assert!(d.devs["RXCT"].ctl.is_some(), "and so does the link");
+        for pid in std::fs::read_to_string(&pids).unwrap().lines() {
+            let gone = || std::fs::read_to_string(format!("/proc/{pid}/cmdline")).map_or(true, |c| !c.contains("sleep"));
+            for _ in 0..100 {
+                if gone() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(gone(), "{pid} still there");
+        }
     }
 
     /// A phone that stops taking what it is sent loses the visit, not the

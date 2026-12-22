@@ -258,6 +258,11 @@ impl Controller {
         (self.p.width, self.p.height)
     }
 
+    #[cfg(test)]
+    pub fn accel(&self) -> AccelParams {
+        self.p.accel
+    }
+
     pub fn estimate(&self) -> (f32, f32) {
         (self.est.x, self.est.y)
     }
@@ -314,6 +319,13 @@ impl Controller {
         let out = vec![self.slam(now)];
         self.place = Some(frac * (self.est.len_along(self.facing()) - 1.0));
         out
+    }
+
+    /// Android's pointer speed changed. The estimate holds up to here, and
+    /// only what follows goes by the new one: nothing moves now.
+    pub fn set_accel(&mut self, accel: AccelParams) {
+        self.p.accel = accel;
+        self.est.params = accel;
     }
 
     /// Fraction along the facing edge the pointer is at (or will be placed at).
@@ -930,6 +942,73 @@ mod tests {
         c.connected(ms(0));
         entered(&mut c, f32::NAN, 100);
         assert_eq!(c.estimate(), (0.0, 800.0));
+    }
+
+    /// A device at `speed`, where the reports really take the pointer.
+    struct Device(Estimator);
+
+    impl Device {
+        fn new(speed: i32) -> Self {
+            Self(Estimator::new(at_speed(speed), 2560, 1600))
+        }
+
+        /// Whether the pointer was given back among `out`.
+        fn takes(&mut self, out: &[Out], t: u64) -> bool {
+            for m in mice(out) {
+                self.0.apply(ms(t), m.dx as i32, m.dy as i32);
+            }
+            out.iter().any(is_return)
+        }
+    }
+
+    fn at_speed(speed: i32) -> AccelParams {
+        AccelParams { scale: (speed as f32 / 4.0).exp2(), ..AccelParams::default() }
+    }
+
+    /// `raw` px sideways at 4 px every 6 ms; whether the pointer was given back.
+    fn walk(c: &mut Controller, d: &mut Device, t: &mut u64, raw: i32) -> bool {
+        let mut back = false;
+        for _ in 0..raw.abs() / 4 {
+            back |= d.takes(&c.motion(4.0 * raw.signum() as f32, 0.0, ms(*t)), *t);
+            *t += 6;
+        }
+        *t += 100;
+        back |= d.takes(&c.tick(ms(*t)), *t);
+        *t += 100;
+        back
+    }
+
+    #[test]
+    fn a_pointer_speed_changed_during_the_visit_does_not_give_the_pointer_back_from_mid_screen() {
+        // Not told, it does: this is the fault.
+        for told in [false, true] {
+            let mut c = tablet_right_of_desktop();
+            let mut d = Device::new(0);
+            d.takes(&c.connected(ms(0)), 0);
+            d.takes(&c.enter(1, 0.5, ms(100)), 100);
+            d.takes(&c.tick(ms(155)), 155);
+            let mut t = 1000;
+            assert!(!walk(&mut c, &mut d, &mut t, 400));
+            // The person sets the slowest speed over there.
+            d.0.params = at_speed(-7);
+            if told {
+                let at = c.estimate();
+                c.set_accel(at_speed(-7));
+                assert_eq!(c.estimate(), at);
+                assert_eq!(c.deadline(), None, "nothing goes out for it");
+            }
+            assert!(!walk(&mut c, &mut d, &mut t, 6400));
+            let x = d.0.x;
+            assert!((1900.0..2560.0).contains(&x), "{x}");
+            let back = walk(&mut c, &mut d, &mut t, -3600);
+            assert_eq!(back, !told);
+            if told {
+                assert!(d.0.x > 700.0, "still mid-screen: {}", d.0.x);
+                assert!((c.estimate().0 - d.0.x).abs() < 4.0, "{:?} {}", c.estimate(), d.0.x);
+                // Really against the edge it goes back.
+                assert!(walk(&mut c, &mut d, &mut t, -6400));
+            }
+        }
     }
 
     #[test]
