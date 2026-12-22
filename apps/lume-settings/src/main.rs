@@ -180,7 +180,6 @@ enum Message {
     SelectHover(Option<usize>),
     SelectPick(usize),
     SelectClose,
-    Resized(window::Id, Size),
     Scale(f32),
     Frame,
     Demo(Demo),
@@ -191,11 +190,8 @@ struct App {
     core: Core,
     /// The window, while it is up.
     win: Option<window::Id>,
-    /// Current logical window size, used to clip `ext-background-effect` blur
-    /// strictly to the sidebar column.
-    win_size: Size,
-    /// Last `(blur_enabled, height_px)` sent via `ext-background-effect`.
-    applied_blur: Option<(bool, u32)>,
+    /// The sidebar's glass, as last told to the compositor.
+    glass: lume_ui::sidebar::Glass,
     /// Currently open Wayland `xdg_popup` for a LumeSelect dropdown.
     select_popup: Option<select::PopupState>,
     /// Drives 3 `RedrawRequested` frames after `SelectPick` so `LumeSelect::update`
@@ -400,12 +396,11 @@ impl App {
         *instance::STATUS.lock().unwrap() = format!("{state} {}", self.section.info().id);
     }
 
-    /// Clips compositor blur (`ext-background-effect`) strictly to the sidebar
-    /// column when `blur_enabled` is on. Temporarily a no-op while blur &
-    /// transparency are locked OFF (window is opaque, `transparent: false`).
+    /// The compositor's blur under the sidebar's column and only there, as
+    /// clear as Window Decorations > Opacity says (`lume_ui::sidebar`).
     fn sync_sidebar_blur(&mut self) -> Task<Message> {
-        self.applied_blur = None;
-        Task::none()
+        let Some(id) = self.win else { return Task::none() };
+        self.glass.sync(id, SIDEBAR_W, self.lights.active).discard()
     }
 
     /// Maps the window over the warm process, on `section` when given. A
@@ -431,9 +426,8 @@ impl App {
             min_size: Some(WINDOW_MIN),
             // No frame of our own: Hyprland's title bar (hyprbars) is the window's.
             decorations: false,
-            // Keep `transparent: false` while blur & transparency are locked OFF so
-            // winit sets a full-window wl_surface opaque_region and Hyprland can
-            // occlusion-cull windows behind Settings.
+            // Opaque all over: the compositor leaves out what is behind. With a
+            // glass sidebar, `sync_sidebar_blur` says what is left of that.
             transparent: false,
             exit_on_close_request: false,
             platform_specific: window::settings::PlatformSpecific {
@@ -443,9 +437,9 @@ impl App {
             ..Default::default()
         });
         self.win = Some(id);
-        self.win_size = WINDOW_SIZE;
-        self.applied_blur = None;
+        self.glass = lume_ui::sidebar::Glass::default();
         self.set_status();
+        lume_ui::sidebar::reload();
         let blur_task = self.sync_sidebar_blur();
         Task::batch([
             opened.map(|_| cosmic::Action::App(Message::Nop)),
@@ -473,7 +467,7 @@ impl App {
         let Some(id) = self.win.take() else {
             return popup_close;
         };
-        self.applied_blur = None;
+        self.glass = lume_ui::sidebar::Glass::default();
         self.ctx.page_scroll.reset();
         self.pages.left(self.section);
         self.pages.before_exit();
@@ -686,10 +680,7 @@ impl App {
         let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
-        // Window uses `transparent: false` (opaque swapchain), so sidebar
-        // controls must remain fully opaque (`alpha = 1.0`) to avoid exposing
-        // cycling uninitialized swapchain buffers (flicker).
-        let bg = look.card_bg;
+        let bg = lume_ui::sidebar::plate(look.card_bg, self.lights.active);
         let edge = look.card_edge;
         let card = widget::container(inner)
             .width(Length::Fill)
@@ -737,7 +728,7 @@ impl App {
                     .on_press(Message::Query(String::new())),
             );
         }
-        let bg = look.sidebar_search;
+        let bg = lume_ui::sidebar::plate(look.sidebar_search, self.lights.active);
         let edge = look.card_edge;
         let capsule = widget::container(row)
             .height(SEARCH_H)
@@ -797,10 +788,8 @@ impl App {
                 nav = nav.push(self.sidebar_item(item, active_listed));
             }
         }
-        // Keep the sidebar fully opaque (`alpha = 1.0`) while the window uses
-        // `transparent: false` (opaque swapchain) so `wgpu` never blends
-        // semi-transparent pixels over cycling swapchain garbage.
-        let bg = Color { a: 1.0, ..look.sidebar_bg };
+        // The window's only see-through part, over the compositor's blur.
+        let bg = lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active);
 
         let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
@@ -967,8 +956,11 @@ impl Application for App {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         let section = flags.section;
+        // The sidebar's glass is ours (`sync_sidebar_blur`), one per surface.
+        core.set_auto_blur(Default::default());
         core.window.content_container = false;
         core.window.show_headerbar = false;
+        lume_ui::sidebar::init(APP_ID);
         let mut store = Store::open(store::default_path());
         store.allow_create();
         let accent = store.get("accent").and_then(|v| v.as_str()).map(str::to_string);
@@ -976,8 +968,7 @@ impl Application for App {
         let mut app = App {
             core,
             win: None,
-            win_size: WINDOW_SIZE,
-            applied_blur: None,
+            glass: lume_ui::sidebar::Glass::default(),
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,
@@ -1204,6 +1195,11 @@ impl Application for App {
                     log::warn!("{e}");
                 }
                 self.refresh_look();
+                lume_ui::sidebar::reload();
+                return self.sync_sidebar_blur();
+            }
+            Message::Lights(lume_ui::lights::Event::Focus(on)) => {
+                self.lights.update(lume_ui::lights::Event::Focus(on));
                 return self.sync_sidebar_blur();
             }
             Message::Lights(e) => match self.lights.update(e) {
@@ -1259,12 +1255,6 @@ impl Application for App {
             }
             Message::SelectClose => {
                 return self.close_select_popup();
-            }
-            Message::Resized(id, size) => {
-                if self.win == Some(id) {
-                    self.win_size = size;
-                    return self.sync_sidebar_blur();
-                }
             }
             Message::Scale(scale) => {
                 lume_ui::scroll::set_display_scale(scale);
@@ -1422,7 +1412,6 @@ impl Application for App {
             // only the surface's end, never this request.
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
-                Event::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
                 _ => None,
             }),

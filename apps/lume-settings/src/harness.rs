@@ -178,8 +178,7 @@ impl Bench {
         let mut app = App {
             core,
             win: Some(window::Id::unique()),
-            win_size: WINDOW_SIZE,
-            applied_blur: None,
+            glass: lume_ui::sidebar::Glass::default(),
             select_popup: None,
             select_flush: 0,
             shortcut_recording: None,

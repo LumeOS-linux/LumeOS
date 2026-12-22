@@ -206,6 +206,9 @@ impl SctkEventLoop {
                                 }
                             }
                             crate::platform_specific::Action::ResizeWindow(id) => {
+                                if state.opaque_windows.contains_key(&id) {
+                                    state.apply_opaque(id, false);
+                                }
                                 if let Some((_, v)) = state.windows.iter()
                                     .find(|w| w.id == id)
                                     .map(|w| state.corner_radii.get(&id))
@@ -221,6 +224,12 @@ impl SctkEventLoop {
                                 if let Some(v) = state.pending_corner_radius.remove(&id) {
                                     _ = state.handle_action(iced_runtime::platform_specific::wayland::Action::RoundedCorners(id, Some(v)));
                                 }
+                                if state.opaque_windows.contains_key(&id) {
+                                    if let Some(w) = state.windows.iter().find(|w| w.id == id) {
+                                        w.window.set_transparent(true);
+                                    }
+                                    state.apply_opaque(id, false);
+                                }
                                 if let Some(blur) = state.pending_blur.remove(&id) {
                                     _ = state.handle_action(iced_runtime::platform_specific::wayland::Action::BlurSurface(id, Some(blur)));
                                 }
@@ -232,6 +241,7 @@ impl SctkEventLoop {
                                     old.destroy();
                                 }
                                 _ = state.pending_blur.remove(&id);
+                                _ = state.opaque_windows.remove(&id);
                                 _ = state.pending_corner_radius.remove(&id);
                                 if let Some(pos) = state
                                     .windows
@@ -539,6 +549,7 @@ impl SctkEventLoop {
                         pending_delete: None,
                         pending_commit: None,
                         pending_blur: HashMap::new(),
+                        opaque_windows: HashMap::new(),
                     },
                     _features: Default::default(),
                 };

@@ -167,8 +167,11 @@ fn main() -> cosmic::iced::Result {
                 return Ok(());
             }
             cosmic_files::localize::localize();
+            lume_ui::sidebar::init(<App as Application>::APP_ID);
             let settings = lume_ui::settings(
                 Settings::default()
+                    // Opaque all over, but for a glass sidebar (`sync_glass`).
+                    .transparent(false)
                     .size_limits(Limits::NONE.min_width(520.0).min_height(320.0))
                     .exit_on_close(false),
             );
@@ -963,6 +966,8 @@ pub struct App {
     own_drag: bool,
     /// The main window has the keyboard.
     focused: bool,
+    /// The sidebar's glass, as last told to the compositor.
+    glass: lume_ui::sidebar::Glass,
     /// Ctrl+L: the path being typed.
     path_edit: Option<pathbar::PathEdit>,
     search_id: widget::Id,
@@ -1479,7 +1484,10 @@ impl App {
             Message::WindowOpened(id) => {
                 if self.core.main_window_id() == Some(id) {
                     self.mime_apps.start_loading();
-                    return window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s)));
+                    return Task::batch([
+                        self.sync_glass(),
+                        window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s))),
+                    ]);
                 }
             }
             Message::WindowSize(id, w, h) => {
@@ -1503,6 +1511,7 @@ impl App {
                     if focused && self.chooser.is_none() {
                         dbus::claim_active_window();
                     }
+                    return self.sync_glass();
                 }
             }
             Message::CloseRequested(id) => {
@@ -2784,7 +2793,8 @@ impl App {
                 }
             }
             Message::Frame => self.prune(Instant::now()),
-            Message::None | Message::ThemeChanged => {}
+            Message::ThemeChanged => return self.sync_glass(),
+            Message::None => {}
         }
         Task::none()
     }
@@ -4346,7 +4356,30 @@ impl App {
     /// The sidebar card's width: a fifth of the window, 180 to 260 (the
     /// Finder's is 214 in a 980 window).
     fn sidebar_w(&self) -> f32 {
-        (self.window_w * 0.22).clamp(180.0, 260.0)
+        let w = (self.window_w * 0.22).clamp(180.0, chrome::SIDEBAR_MAX_W);
+        if !self.is_glass() {
+            return w;
+        }
+        // Nothing is under where the sidebar and the folder meet: on a whole
+        // pixel, or it would shine through.
+        let scale = self.scale.max(1.0);
+        (w * scale).round() / scale
+    }
+
+    /// The sidebar is see-through, over the compositor's blur.
+    fn is_glass(&self) -> bool {
+        self.chooser.is_none() && lume_ui::sidebar::opacity().of(self.focused) < 1.0
+    }
+
+    /// Tells the compositor where the sidebar's glass is. As wide as it ever
+    /// gets: the folder covers what is past it, and a resize moves nothing.
+    fn sync_glass(&mut self) -> Task<Message> {
+        match self.core.main_window_id() {
+            Some(id) if self.chooser.is_none() => {
+                self.glass.sync(id, chrome::SIDEBAR_MAX_W, self.focused).discard()
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Where the content starts: past the floating sidebar and its insets.
@@ -4602,6 +4635,8 @@ impl Application for App {
         core.window.content_container = false;
         // The header is ours (view), libcosmic's is off.
         core.window.show_headerbar = false;
+        // The sidebar's glass is ours (`sync_glass`), one per surface.
+        core.set_auto_blur(Default::default());
         let layout = flags.layout;
         let prefs = ViewPrefs::from_settings(&flags.settings);
         follow_icon_theme(&flags.settings);
@@ -4643,6 +4678,7 @@ impl Application for App {
             drop_hover_gen: 0,
             own_drag: false,
             focused: false,
+            glass: lume_ui::sidebar::Glass::default(),
             path_edit: None,
             search_id: widget::Id::unique(),
             pending_mount: None,
@@ -4696,6 +4732,8 @@ impl Application for App {
         }
         app.active = 0;
         tasks.push(app.update_title());
+        // Before the first frame.
+        tasks.push(app.sync_glass());
         if let Some(id) = app.core.main_window_id() {
             tasks.push(window::scale_factor(id).map(move |s| cosmic::Action::App(Message::WindowScale(id, s))));
             // Like Nautilus's window, when its last one was maximized (never for chooser sheets).
@@ -4922,7 +4960,12 @@ impl Application for App {
                 Some(DropHover::Sidebar(i)) => Some(i),
                 _ => None,
             },
+            self.focused,
         );
+        // Under everything, unless what is under the sidebar is the
+        // compositor's glass (the folder has its own ground).
+        let under: fn(&cosmic::Theme) -> cosmic::iced::Color =
+            if self.is_glass() { |_| cosmic::iced::Color::TRANSPARENT } else { view::content_bg };
         let content = widget::container(pane)
             .padding([0.0, 0.0, 0.0, self.content_x()])
             .width(Length::Fill)
@@ -4930,7 +4973,7 @@ impl Application for App {
         let ground = widget::container(widget::Space::new().width(Length::Fill).height(Length::Fill))
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill(view::content_bg));
+            .class(view::fill(under));
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(5);
         layers.push(ground.into());
         layers.push(float::mute_cursor(content, popup_open));
@@ -5005,7 +5048,7 @@ impl Application for App {
         widget::container(stack)
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(view::fill(view::content_bg))
+            .class(view::fill(under))
             .into()
     }
 
