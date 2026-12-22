@@ -41,6 +41,11 @@ pub(crate) fn save_config(config: &DiveConfig) -> std::io::Result<()> {
     config.save()
 }
 
+/// Where the key of the Gemini API is.
+pub(crate) fn gemini_key_path() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-gemini-key-in-tests".into() } else { lume_dive_core::paths::gemini_key_path() }
+}
+
 /// The key of the voice service, which costs the user money.
 pub(crate) fn voice_key() -> Option<String> {
     reach("voice key").ok().and_then(|()| resolve_elevenlabs_key())
@@ -104,13 +109,14 @@ mod tests {
     async fn a_test_leaves_what_is_the_users_alone() {
         assert!(save_config(&DiveConfig::default()).is_err());
         assert_eq!(voice_key(), None);
+        assert_ne!(gemini_key_path(), lume_dive_core::paths::gemini_key_path());
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
         assert_eq!(SceneClient::enable_session_accessibility().await, Err("no accessibility bus in tests".into()));
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 7] = [
+    const ONLY_HERE: [&str; 8] = [
         "LumeCompBackend::new(",
         "LumeCompBackend::default(",
         "lume_comp::socket_path",
@@ -118,6 +124,7 @@ mod tests {
         "DiveConfig::load()",
         ".save()",
         "resolve_elevenlabs_key",
+        "paths::gemini_key_path",
     ];
 
     /// What opens a way out: the function it stands in must refuse in a test before it.

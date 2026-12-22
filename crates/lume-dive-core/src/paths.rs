@@ -20,6 +20,11 @@ pub fn socket_path() -> PathBuf {
     PathBuf::from("/tmp/lume-dive.sock")
 }
 
+/// Where the key of the Gemini API is kept, next to `dive.json` and never in it.
+pub fn gemini_key_path() -> PathBuf {
+    config_path().with_file_name("dive-gemini.key")
+}
+
 /// Returns `~/.config/lumeos/dive.json`.
 pub fn config_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {

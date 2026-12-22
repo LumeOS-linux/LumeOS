@@ -11,6 +11,7 @@ pub mod overlay;
 pub mod paths;
 pub mod protocol;
 pub mod safety;
+pub mod secret;
 
 pub use config::{
     AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider, default_app_aliases,
@@ -18,4 +19,5 @@ pub use config::{
 };
 pub use overlay::{OverlayColor, OverlayItem};
 pub use protocol::{ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry};
+pub use secret::Secret;
 pub use safety::{AGENTS_OFF, TERMINALS_OFF, commands_agents, default_blocked_app_ids, is_terminal, is_window_blocked};

@@ -55,7 +55,11 @@ impl Peer {
             (Self::Model, _) => Some(NOT_FOR_MODELS),
             (
                 Self::Other,
-                R::UpdateConfig { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
+                R::UpdateConfig { .. }
+                | R::SetMode { .. }
+                | R::SetEngine { .. }
+                | R::SetVoiceReply { .. }
+                | R::SetGeminiKey { .. },
             ) => Some(ONLY_THE_HUD),
             _ => None,
         }
@@ -218,6 +222,7 @@ mod tests {
             R::SetMode { mode: DiveMode::Guide },
             R::SetEngine { engine: DiveEngine::Claude },
             R::SetVoiceReply { enabled: false },
+            R::SetGeminiKey { key: None },
         ] {
             assert_eq!(Peer::Other.refusal(&req), Some(ONLY_THE_HUD), "{req:?}");
         }
@@ -230,6 +235,7 @@ mod tests {
             R::SetMode { mode: DiveMode::Act },
             R::SetEngine { engine: DiveEngine::Gemini },
             R::Prompt { text: "x".into(), mode: Some(DiveMode::Act), engine: None },
+            R::SetGeminiKey { key: None },
             R::VoiceStart,
             R::VoiceToggle,
             R::SetVoiceReply { enabled: true },

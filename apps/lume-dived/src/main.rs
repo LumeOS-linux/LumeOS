@@ -10,6 +10,9 @@ mod daemon;
 mod ears;
 mod eleven_realtime;
 mod engine;
+#[allow(dead_code)] // the fast path starts to use it with the engine choice
+mod gemini;
+mod gemini_key;
 mod glide;
 mod look;
 mod mcp_server;

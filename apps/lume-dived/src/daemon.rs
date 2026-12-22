@@ -179,6 +179,7 @@ impl SharedState {
             voice_listening: false,
             voice_reply: config.voice_reply,
             elevenlabs_ready: session::voice_key().is_some(),
+            gemini_ready: crate::gemini_key::load(&session::gemini_key_path()).is_ok(),
             active_window_title: None,
             last_message: None,
         };
@@ -805,6 +806,20 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             }
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
+        }
+        ClientRequest::SetGeminiKey { key } => {
+            let path = session::gemini_key_path();
+            let done = match &key {
+                Some(key) => crate::gemini_key::save(&path, key),
+                None => crate::gemini_key::remove(&path),
+            };
+            let mut st = shared.lock().await;
+            st.status.gemini_ready = crate::gemini_key::load(&path).is_ok();
+            st.broadcast_status();
+            match done {
+                Ok(()) => DaemonReply::ok_status(st.status.clone()),
+                Err(why) => DaemonReply::err(why),
+            }
         }
         ClientRequest::VoiceStart => start_voice_session(shared).await,
         ClientRequest::VoiceStop => stop_voice_session(shared).await,

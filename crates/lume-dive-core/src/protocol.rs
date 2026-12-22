@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::config::DiveEngine;
 use crate::overlay::OverlayItem;
+use crate::secret::Secret;
 
 /// High-level runtime state of `lume-dived`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +50,9 @@ pub struct DiveStatus {
     pub voice_reply: bool,
     #[serde(default)]
     pub elevenlabs_ready: bool,
+    /// A key for the Gemini API is kept. The key itself never leaves the daemon.
+    #[serde(default)]
+    pub gemini_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,6 +90,8 @@ pub enum ClientRequest {
     SetMode { mode: DiveMode },
     /// Switch active subscription AI backend (`gemini` or `claude`).
     SetEngine { engine: DiveEngine },
+    /// Keep this key for the Gemini API, or forget the one there is. Nothing gives it back.
+    SetGeminiKey { key: Option<Secret> },
     /// Start live PipeWire microphone streaming to ElevenLabs Scribe v2 Realtime.
     VoiceStart,
     /// Stop live microphone streaming.
