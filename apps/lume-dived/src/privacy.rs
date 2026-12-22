@@ -944,6 +944,34 @@ mod tests {
     }
 
     #[test]
+    fn what_common_text_loses() {
+        // titles and buttons as people write them: these stay whole
+        for text in [
+            "Abrir/Fechar", "Aceitar e/ou recusar", "Salvar como…", "Página 1/10", "Reunião 22/12/2026 às 14:30", "Windows/Linux/macOS",
+            "Relatório final.docx - LibreOffice Writer", "Re: Proposta comercial", "Preço: R$ 1.299,90 (10% off)", "Tela cheia (F11)", "Wi-Fi: conectado",
+            "\"O Hobbit\" - Wikipédia", "Você tem 3 mensagens!", "Atendimento 24/7", "50 km/h", "Dr. João, S.A.", "Loja – Ofertas | Início", "Curtir · Comentar · Compartilhar",
+        ] {
+            assert_eq!(without_addresses(text), text);
+        }
+        // and these lose a word, for it could be a part of an address
+        for (text, told) in [
+            ("Atalho Ctrl/Cmd+K", "Atalho …"),
+            ("Wi-Fi/Bluetooth", "…"),
+            ("C++/Rust para iniciantes", "… para iniciantes"),
+            ("R$/kg", "…"),
+            ("Assunto:Proposta comercial", "… comercial"),
+            ("Aberto das 12:30–13:00", "Aberto das …"),
+            ("Nome/CPF/E-mail/Telefone", "…"),
+            ("Início/Vendas/Relatórios/2026", "…"),
+            ("Contato: ana@loja.com.br", "Contato: loja.com.br"),
+            ("main.rs:42 - Editor", "main.rs - Editor"),
+            ("Desconto%20especial.pdf", "…"),
+        ] {
+            assert_eq!(without_addresses(text), told, "{text}");
+        }
+    }
+
+    #[test]
     fn no_secret_leaves_in_any_mix_of_scheme_separator_and_encoding() {
         const SECRET: &str = "girafa-9137";
         let code = |text: &str| text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
