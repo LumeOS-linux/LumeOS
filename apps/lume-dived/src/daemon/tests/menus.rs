@@ -967,8 +967,10 @@ async fn a_click_that_only_opens_a_menu_gets_another_look() {
     for (name, prompt, says, later, works, looks) in [
         ("done", "exporta o relatório", vec![&opens[..], says_so], vec![(1, open())], false, 2),
         ("no-verdict", "exporta o relatório", vec![&opens[..], forgets], vec![(1, open())], false, 2),
+        ("unknown-verb", "abre o menu Arquivo e plimba", vec![&opens[..], says_so], vec![(1, open())], false, 2),
         ("goes-on", "exporta o relatório", vec![&opens[..], &chooses[..], found], vec![(1, open()), (2, done())], true, 3),
         ("asked-for", "abre o menu Arquivo", vec![&opens[..], says_so], vec![(1, open())], true, 1),
+        ("asked-what", "abre o menu Arquivo e me diz o que tem", vec![&opens[..], r#"{"say":"Tem Abrir e Exportar.","done":true}"#], vec![(1, open())], true, 2),
     ] {
         let (ok, answer, asked) = loop_of(&format!("menu-opens-{name}"), prompt, &says, page(), later).await;
         assert_eq!((ok, asked), (works, looks), "{name}: {answer}");
@@ -978,24 +980,38 @@ async fn a_click_that_only_opens_a_menu_gets_another_look() {
 
 #[test]
 fn only_who_asks_for_the_menu_gets_no_more_than_that() {
-    for (prompt, name, only) in [
-        ("abre o menu Arquivo", Some("Arquivo"), true),
-        ("Clica em Arquivo, por favor", Some("Arquivo"), true),
-        ("clica com o botão direito na foto", Some("foto"), true),
-        ("mostra as opções", None, true),
-        ("exporta o relatório", Some("Arquivo"), false),
-        ("abre o menu Arquivo e exporta", Some("Arquivo"), false),
-        ("abre o relatório", Some("Arquivo"), false),
-        ("clica com o botão direito na foto", None, false),
+    use OfMenu::{More, Open, Told};
+    for (prompt, name, asked) in [
+        ("abre o menu Arquivo", "Arquivo", Open),
+        ("Clica em Arquivo, por favor", "Arquivo", Open),
+        ("clica com o botão direito na foto", "foto", Open),
+        ("clica nos três pontinhos", "Mais opções", Open),
+        ("mostra as opções", "", Open),
+        ("abre o menu Arquivo e me diz o que tem", "Arquivo", Told),
+        ("o que tem no menu Editar?", "Editar", Told),
+        ("abre o menu Arquivo e lê as opções", "Arquivo", Told),
+        ("clica com o botão direito na foto", "", More),
+        ("exporta o relatório", "Arquivo", More),
+        ("abre o relatório", "Arquivo", More),
+        ("abre o menu Arquivo e exporta", "Arquivo", More),
+        // verbs that nobody knows
+        ("abre o menu Arquivo e formata isso", "Arquivo", More),
+        ("abre o menu Arquivo e plimba", "Arquivo", More),
+        ("clica em Arquivo e zunhar", "Arquivo", More),
+        ("abre o menu Arquivo e me diz o que tem e frubica tudo", "Arquivo", More),
     ] {
-        assert_eq!(asks_for_the_menu(prompt, name), only, "{prompt} {name:?}");
+        assert_eq!(asked_of_the_menu(prompt, name), asked, "{prompt} {name:?}");
     }
 }
 
 /// The menu of GTK and Qt takes the keyboard from its window, and nothing is listed. A window that closed leaves none.
 #[test]
 fn a_menu_that_hides_its_window_was_left_open_too() {
-    let hidden = || Scene { window_id: String::new(), ..listed(vec![]) };
+    let hidden = || {
+        let mut screen = listed(vec![]);
+        screen.window_id.clear();
+        screen
+    };
     let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
     let gone = WmState { windows: vec![], focused_window: None, ..WmState::default() };
     for (name, before, after, now, left) in [

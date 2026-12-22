@@ -146,6 +146,7 @@ impl TurnGuard {
         let over = self.failures >= MAX_FAILURES || self.missed >= MAX_FAILURES;
         if closes_menu && self.escape == Escape::Left && (over || self.turned_down >= MAX_FAILURES) {
             self.escape = Escape::Going;
+            self.batches += 1;
             return Ok(());
         }
         if self.turned_down >= MAX_FAILURES || self.resized >= MAX_RESIZES {
@@ -220,7 +221,7 @@ impl TurnGuard {
     /// The last Escape did not go out, and may try again: as often as anything else.
     fn kept_back(&mut self) {
         if self.escape == Escape::Going {
-            self.escape = if self.turned_down < MAX_FAILURES { Escape::Left } else { Escape::Gone };
+            self.escape = if self.turned_down < MAX_FAILURES && self.resized < MAX_RESIZES { Escape::Left } else { Escape::Gone };
         }
     }
 
