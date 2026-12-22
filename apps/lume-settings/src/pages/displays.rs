@@ -2762,7 +2762,8 @@ impl Table {
         if let Some(p) = self.held_bar.filter(|_| pass == art::Pass::Over) {
             let w = 46.0;
             let bar = art::rr(p.x - w / 2.0, p.y - 3.0, w, 6.0, 3.0);
-            frame.fill(&bar, if pal.dark { Color::from_rgb8(0x3A, 0x3D, 0x46) } else { Color::WHITE });
+            // The same material as the menu bar on the main screen.
+            frame.fill(&bar, pal.menu_bar());
             frame.stroke(&bar, Stroke::default().with_color(pal.accent).with_width(1.2));
         }
     }
