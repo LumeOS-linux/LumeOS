@@ -87,7 +87,7 @@ impl std::fmt::Debug for Question {
 impl Question {
     /// The question for a listener that is not the HUD: that there is one, and none of its words.
     pub fn for_others(&self) -> Self {
-        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), ..self.clone() }
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), ..self.clone() }
     }
 
     /// The one line the user reads.
@@ -353,5 +353,6 @@ mod tests {
         assert!(!format!("{send:?}").contains("segredo"));
         let others = serde_json::to_string(&send.for_others()).unwrap();
         assert!(!others.contains("segredo") && !others.contains("exemplo"), "{others}");
+        assert!(!Question { code: true, ..send }.for_others().code, "nor that there is a code");
     }
 }

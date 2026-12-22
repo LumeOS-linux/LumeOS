@@ -200,9 +200,9 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         _ => Page::None,
     };
     let text = match (at.kind, at.element) {
-        (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field).await,
+        (Kind::Send, Some(field)) if field.is_editable() => text_of(client, field, &at.window.title).await,
         // An amount or a name in a form is what it pays, and one that changes takes the yes back.
-        (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene).await,
+        (Kind::Send | Kind::Pay, Some(_)) => text_of_form(client, at.scene, &at.window.title).await,
         _ => Text::None,
     };
     let deal = match (at.kind, at.element) {
@@ -248,25 +248,25 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
     })
 }
 
-/// Whether `field` may hold a code, which nobody needs to read on a question. One that does not tell what
-/// stands around it may.
-async fn is_code(client: &SceneClient, field: &Element) -> bool {
+/// Whether `field` may hold a code, which nobody needs to read on a question. What it is for may stand only in
+/// the title of the window. One that does not tell what stands around it may.
+async fn is_code(client: &SceneClient, field: &Element, title: &str) -> bool {
     // By the name alone most of them are none, and nothing is asked for those.
     if !risk::is_code(&field.name, &["código".to_string()]) {
         return false;
     }
-    client.text_around(field).await.is_none_or(|text| risk::is_code(&field.name, &text.near))
+    risk::is_code(&field.name, &[title.to_string()]) || client.text_around(field).await.is_none_or(|text| risk::is_code(&field.name, &text.near))
 }
 
 /// `field` is no password: those are refused before anything is asked.
-async fn text_of(client: &SceneClient, field: &Element) -> Text {
-    let (text, code) = tokio::join!(client.read_text(field), is_code(client, field));
+async fn text_of(client: &SceneClient, field: &Element, title: &str) -> Text {
+    let (text, code) = tokio::join!(client.read_text(field), is_code(client, field, title));
     text.map_or(Text::Unread, |text| Text::Read { fields: vec![Field { name: String::new(), text, code }], unread: false })
 }
 
 /// What stands in the fields that a "Send" button may send: nobody says which ones it takes. A password or the
 /// number of a card is not even read.
-async fn text_of_form(client: &SceneClient, scene: &Scene) -> Text {
+async fn text_of_form(client: &SceneClient, scene: &Scene, title: &str) -> Text {
     const MOST: usize = 12;
     // The address bar is a field of the browser, not of the page.
     let paged = scene.elements.iter().any(|e| e.page.is_some());
@@ -276,7 +276,7 @@ async fn text_of_form(client: &SceneClient, scene: &Scene) -> Text {
         .filter(|e| e.is_editable() && !e.is_password() && !risk::is_secret(e.role, &e.name) && !e.offscreen && (e.page.is_some() || !paged))
         .take(MOST + 1)
         .collect();
-    let read = join_all(fields.iter().take(MOST).map(|field| async { tokio::join!(client.read_text(field), is_code(client, field)) })).await;
+    let read = join_all(fields.iter().take(MOST).map(|field| async { tokio::join!(client.read_text(field), is_code(client, field, title)) })).await;
     let mut unread = fields.len() > MOST;
     let mut found = Vec::new();
     for (field, (text, code)) in fields.iter().zip(read) {
@@ -629,7 +629,12 @@ pub fn for_the_user(why: &str) -> Option<&'static str> {
 /// through: "Contrato (1)" and "Contrato (2)" are two documents.
 fn same_title(a: &str, b: &str, closes: bool) -> bool {
     let (a, b) = (bare_title(a, closes), bare_title(b, closes));
-    let goes_on = |(a, b): (&(u32, bool), &(u32, bool))| a.1 == b.1 && a.0.abs_diff(b.0) <= if a.1 { 120 } else { 2 };
+    let goes_on = |(a, b): (&(u32, bool), &(u32, bool))| {
+        // After 23:59 comes 00:00. What has more hours than a day is no clock of one.
+        let (day, most) = if a.1 { (86_400, 120) } else { (1_440, 2) };
+        let apart = a.0.abs_diff(b.0);
+        a.1 == b.1 && (apart <= most || a.0.max(b.0) < day && day - apart <= most)
+    };
     a.0 == b.0 && a.1.len() == b.1.len() && a.1.iter().zip(&b.1).all(goes_on)
 }
 
@@ -1355,11 +1360,12 @@ pub(crate) mod tests {
 
     #[test]
     fn a_clock_or_the_news_in_a_title_is_no_other_window() {
-        for (a, b) in [("Reunião · 12:04", "Reunião · 12:05"), ("Aula 0:59:50", "Aula 1:00:20"), ("Inbox — 1 nova", "Inbox — 3 novas"), ("Chat (2 new)", "Chat (2 new)")] {
+        for (a, b) in [("Reunião · 12:04", "Reunião · 12:05"), ("Aula 0:59:50", "Aula 1:00:20"), ("Reunião · 23:59", "Reunião · 00:00"), ("Agora 23:59:30", "Agora 00:00:10"), ("Inbox — 1 nova", "Inbox — 3 novas"), ("Chat (2 new)", "Chat (2 new)")] {
             assert!(same_title(a, b, false) && same_title(b, a, true), "{a} {b}");
         }
         let others = [
             ("Relatório 2025", "Relatório 2026"), ("Aula 3 - Curso", "Aula 4 - Curso"), ("Consulta 14:00", "Consulta 15:00"), ("Aula 0:10:00", "Aula 0:20:00"),
+            ("Reunião 23:50", "Reunião 00:00"), ("Aula 24:01", "Aula 0:00"), ("Aula 99:59", "Aula 23:58"),
             ("nota 12:04", "nota"), ("Doc [1]", "Doc [2]"), ("Contrato (1).pdf - Leitor", "Contrato (2).pdf - Leitor"),
         ];
         for (a, b) in others {

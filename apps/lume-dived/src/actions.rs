@@ -4409,6 +4409,23 @@ mod tests {
             }
 
             #[test]
+            fn a_code_that_only_the_title_tells_of_stays_out_too() {
+                let widgets = vec![widget("", ENTRY, "482913"), widget("Mensagem", ENTRY, "oi"), widget("Enviar", BUTTON, "")];
+                on("asked::a_code_that_only_the_title_tells_of_stays_out_too", Desk::new(None, widgets), async |shared, _| {
+                    let client = shared.lock().await.scene_client.clone();
+                    let wm = fresh_wm(&shared).await;
+                    let scene = read_scene(&shared, &wm).await;
+                    let button = scene.elements.iter().find(|e| e.name == "Enviar");
+                    for (title, code) in [("Cadastro", false), ("Verificação em duas etapas", true)] {
+                        let front = WmWindow { title: title.into(), ..focused_window(&wm).unwrap().clone() };
+                        let at = Setting { element: button, ..Setting::new(Kind::Send, &front, &scene) };
+                        let line = confirm::tests::line(&confirm::subject(&client, at).await.unwrap());
+                        assert_eq!((line.contains("482913"), line.contains("um código")), (!code, code), "{line}");
+                    }
+                });
+            }
+
+            #[test]
             fn a_move_and_a_click_look_again_with_the_pointer_there() {
                 let desk = Desk::new(None, vec![widget("Excluir", BUTTON, ""), widget("Comprar", BUTTON, "")]);
                 on("asked::a_move_and_a_click_look_again_with_the_pointer_there", desk, async |shared, desk| {
