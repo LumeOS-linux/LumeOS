@@ -365,7 +365,7 @@ def programs(folder, web, blind, apps=()):
 
 
 @contextlib.contextmanager
-def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=()):
+def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, apps=(), files=(), settled=False):
     """`late` leaves accessibility off for the daemon to turn on, when the browser is already there."""
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
@@ -408,6 +408,12 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
             output = here.state()["outputs"][0]
             spec = {k: output.get(k) or 0 for k in ("name", "x", "y", "width", "height", "transform")}
             here.action(type="set_outputs", outputs=[spec | {"refresh_mhz": output.get("refresh_mhz") or 60000, "scale": scale}])
+            # The nested desktop starts at 1280x800 and grows after this. lume-comp counts with the real size only at the
+            # next change of an output or a layer, and then moves every window once: with the HUD, a layer that comes and
+            # goes, it is made to happen here, before there is a window. The rest keeps the places it was measured with.
+            for again in (scale + 0.25, scale) if settled else ():
+                time.sleep(1)
+                here.action(type="set_outputs", outputs=[{k: here.state()["outputs"][0].get(k) or 0 for k in spec} | {"refresh_mhz": output.get("refresh_mhz") or 60000, "scale": again}])
         bus = ["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method"]
         address = until(lambda: subprocess.run([*bus, "org.a11y.Bus.GetAddress"], env=env, capture_output=True, text=True).stdout, 6)
         address = (address or "").strip().removeprefix("('").removesuffix("',)")
