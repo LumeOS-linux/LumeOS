@@ -4434,6 +4434,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn gemini_reads_all_that_was_tried_also_what_was_refused_or_is_not_known() {
+        let (shared, _fake, _others, dir) = with_gemini("story", vec![]).await;
+        let config = shared.lock().await.config.clone();
+        assert_eq!(so_far(&shared, &config, "NOTE").await, "NOTE", "nothing was tried");
+        let fates = [
+            (Some(Fate::Seen), "done"),
+            (Some(Fate::Ran), "sent"),
+            (Some(Fate::Nothing), "NOT done"),
+            (Some(Fate::Refused), "REFUSED"),
+            (Some(Fate::Unknown), "UNKNOWN"),
+            (None, "UNKNOWN"),
+        ];
+        for (i, (fate, _)) in fates.iter().enumerate() {
+            shared.lock().await.proof.add(Act::new(Kind::Click, format!("ato {i}"), *fate));
+        }
+        let told = so_far(&shared, &config, "NOTE").await;
+        for (i, (_, word)) in fates.iter().enumerate() {
+            let line = told.lines().nth(i).unwrap();
+            assert!(line.starts_with(&format!("{}. ato {i}: {word}", i + 1)), "{line}");
+        }
+        assert_eq!(told.lines().last(), Some("NOTE"), "{told}");
+        // Claude has it in its conversation
+        assert_eq!(so_far(&shared, &DiveConfig { engine: DiveEngine::Claude, ..config }, "NOTE").await, "NOTE");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_month_that_is_spent_and_a_request_that_is_too_long_end_with_what_was_done() {
+        let (shared, fake, _others, dir) = with_gemini("spent", vec![]).await;
+        shared.lock().await.config.gemini_month_limit = Some(0);
+        let told = ask(&shared, "o que tem nessa tela?").await;
+        assert_eq!(told, (false, "O Gemini chegou ao teto de gasto do mês. Mude o teto nos ajustes do Dive.".into()));
+        assert_eq!(fake.questions(), 0);
+        let log = TurnLog { done: vec!["abri o app".into()], ..TurnLog::default() };
+        let told = log.failed(Fault::TooMuch.why());
+        assert!(told.starts_with("Não terminei: o pedido ficou longo demais. O que fiz: "), "{told}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// All that is logged, at every level.
     struct Logged(std::sync::Mutex<String>);
 

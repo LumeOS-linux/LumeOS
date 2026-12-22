@@ -37,6 +37,11 @@ const MOST_FOR_A_PICTURE: u64 = 2_240;
 const LONGEST_ERROR: usize = 64 << 10;
 
 impl Took {
+    /// Tokens it can have taken: what Google told, and the most of what it never did.
+    pub fn most(&self) -> u64 {
+        [self.tokens, self.untold_most].iter().map(|t| t.sent + t.answer + t.thought).sum()
+    }
+
     fn sent(&mut self, most: Tokens) {
         self.sends += 1;
         self.untold += 1;
@@ -154,6 +159,8 @@ pub enum Fault {
     TooSlow,
     /// It thought or wrote past `most_tokens`.
     TooLong,
+    /// The request took all the tokens one may (`gemini_fast.rs`).
+    TooMuch,
     /// Google would not answer this.
     Withheld,
     UnknownModel,
@@ -163,7 +170,7 @@ pub enum Fault {
 
 impl Fault {
     /// Every one, to find a fault again from its words.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Key(NoKey::Missing),
         Self::Key(NoKey::Unsafe),
         Self::Key(NoKey::Unreadable),
@@ -175,6 +182,7 @@ impl Fault {
         Self::Down,
         Self::TooSlow,
         Self::TooLong,
+        Self::TooMuch,
         Self::Withheld,
         Self::UnknownModel,
         Self::Misfit,
@@ -194,6 +202,7 @@ impl Fault {
             Self::Down => ("o Gemini está fora do ar", "Peça de novo daqui a pouco."),
             Self::TooSlow => ("o Gemini demorou demais para responder", "Peça de novo."),
             Self::TooLong => ("a resposta do Gemini ficou longa demais", "Peça em partes menores."),
+            Self::TooMuch => ("o pedido ficou longo demais", "Peça em partes menores."),
             Self::Withheld => ("o Gemini não quis responder a isso", "Peça de outro jeito."),
             Self::UnknownModel => ("o modelo escolhido do Gemini não existe", "Escolha outro nos ajustes do Dive."),
             Self::Misfit => ("o Gemini respondeu de um jeito que o Dive não entendeu", "Peça de novo."),

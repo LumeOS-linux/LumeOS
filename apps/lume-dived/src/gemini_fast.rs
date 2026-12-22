@@ -22,6 +22,9 @@ use crate::gemini_engine::Engine;
 const REMEMBERED: usize = 6;
 /// Of each thing said in them.
 const CLIP: usize = 400;
+/// Tokens one request may take, all its looks together: 25 cents or so on the fast model. It bounds what
+/// one request that goes round in circles can cost.
+const MOST_FOR_A_REQUEST: u64 = 150_000;
 const ACROSS: f64 = 1000.0;
 
 /// How it points, for the rules of the plan.
@@ -30,6 +33,8 @@ pub const POINTS: &str = "from 0 to 1000 across and down the attached image";
 #[derive(Default)]
 struct Memory {
     told: VecDeque<String>,
+    /// Tokens of the request that is going on.
+    taken: u64,
 }
 
 /// The plans of Gemini, with what was said before. Clones share both.
@@ -44,6 +49,11 @@ impl Planner {
         Self { engine, memory: Arc::default() }
     }
 
+    /// A request begins: it may take as much as any other.
+    pub async fn begin(&self) {
+        self.memory.lock().await.taken = 0;
+    }
+
     /// The plan for `asked`, as JSON text for the reader of plans. `request` is what the user said.
     pub async fn plan(
         &self,
@@ -55,7 +65,13 @@ impl Planner {
         time: Duration,
     ) -> Result<String, Fault> {
         let model = config.gemini(false).map_err(|_| Fault::UnknownModel)?;
-        let before = self.memory.lock().await.told.iter().cloned().collect::<String>();
+        let before = {
+            let memory = self.memory.lock().await;
+            if memory.taken >= MOST_FOR_A_REQUEST {
+                return Err(Fault::TooMuch);
+            }
+            memory.told.iter().cloned().collect::<String>()
+        };
         let text = if before.is_empty() { asked.to_string() } else { format!("EARLIER, oldest first:\n{before}NOW:\n{asked}") };
         let question = Question {
             model,
@@ -66,8 +82,11 @@ impl Planner {
             // A plan takes a few hundred; the rest is room to think.
             most_tokens: if model.effort <= Effort::Low { 4_096 } else { 16_384 },
         };
-        let (answer, _) = self.engine.ask(&question, config.gemini_month_limit, time).await.map_err(|(fault, _)| fault)?;
+        let asked = self.engine.ask(&question, config.gemini_month_limit, time).await;
         let mut memory = self.memory.lock().await;
+        let (Ok((_, took)) | Err((_, took))) = &asked;
+        memory.taken += took.most();
+        let (answer, _) = asked.map_err(|(fault, _)| fault)?;
         memory.told.push_back(format!("USER: {}\nYOU: {}\n", clip(request), clip(&answer)));
         while memory.told.len() > REMEMBERED {
             memory.told.pop_front();
@@ -265,6 +284,23 @@ mod tests {
         );
         assert_eq!(sent(1).as_array().unwrap().len(), 2, "one picture, the new one");
         assert_eq!(sent(2)[1]["text"], "terceiro", "forgotten");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn one_request_has_a_limit_and_the_next_begins_from_nothing() {
+        let fake = FakeGemini::that(vec![answer("{}"), answer("{}")]).await;
+        let (engine, dir) = engine("budget", &fake);
+        let planner = Planner::new(engine);
+        let config = DiveConfig::default();
+        let ask = || planner.plan(&config, "", "x", "x", &FRAME, TIME);
+        ask().await.unwrap();
+        assert_eq!(planner.memory.lock().await.taken, 3_335, "what Google told");
+        planner.memory.lock().await.taken = MOST_FOR_A_REQUEST;
+        assert_eq!(ask().await, Err(Fault::TooMuch));
+        assert_eq!(fake.questions(), 1);
+        planner.begin().await;
+        ask().await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

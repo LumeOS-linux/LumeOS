@@ -277,6 +277,9 @@ impl WarmWorkerPool {
     ) -> Result<FastVisionPlan, String> {
         if config.engine == DiveEngine::Gemini {
             let gemini = self.gemini.as_ref().ok_or("nobody to ask for a plan")?;
+            if step_index == 0 {
+                gemini.begin().await;
+            }
             let rules = fast_rules(mode, config, POINTS);
             let asked = fast_question(user_prompt, so_far, mode, wm_state, scene, frame, step_index);
             let plan = gemini.plan(config, &rules, &asked, user_prompt, frame, STEP_LIMIT);
