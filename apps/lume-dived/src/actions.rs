@@ -2079,9 +2079,14 @@ async fn type_all(
 }
 
 /// Whether a text takes the place of what the field holds: in those of a single line only, and never in an editor.
-fn replaces(element: &Element) -> bool {
+///
+/// Qt says neither of its fields. One in a program of its own, as high as a line and with no line break in what it `shows`,
+/// is of a single line too. In a page it may be the draft of a conversation.
+fn replaces(element: &Element, shows: Option<&str>) -> bool {
+    const A_LINE: f64 = 44.0;
     let state = |bit: u32| element.states >> bit & 1 == 1;
-    state(STATE_SINGLE_LINE) && !state(STATE_MULTI_LINE)
+    let looks = || element.page.is_none() && element.role == "entry" && element.rect.h <= A_LINE && shows.is_some_and(|shows| !has_lines(shows));
+    !state(STATE_MULTI_LINE) && (state(STATE_SINGLE_LINE) || looks())
 }
 
 /// Whether a field that shows `shown` holds `text` and nothing else.
@@ -2094,6 +2099,8 @@ struct Written {
     shown: String,
     /// Something else was there before, and still is.
     added: bool,
+    /// It took the place of whatever was there.
+    replaced: bool,
 }
 
 /// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the
@@ -2107,12 +2114,12 @@ async fn type_into(
 ) -> Result<Option<Written>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
-    let replace = replaces(element);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
 
     // A password is not read before either.
     let before = if secret { None } else { client.read_text(element).await };
     let empty = before.as_ref().is_some_and(String::is_empty);
+    let replace = replaces(element, before.as_deref());
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
         return Ok(None);
@@ -2171,7 +2178,7 @@ async fn type_into(
     let old = before.as_deref().map(letters).filter(|old| !old.is_empty() && !replace);
     let written = |shown: String| {
         let now = letters(&shown);
-        Written { added: old.is_some_and(|old| now.contains(&old) && now.chars().count() > letters(text).chars().count()), shown }
+        Written { added: old.is_some_and(|old| now.contains(&old) && now.chars().count() > letters(text).chars().count()), replaced: replace, shown }
     };
     error.map_or(Ok(shown.map(written)), Err)
 }
@@ -3136,7 +3143,7 @@ async fn run_step(
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
             let added = shown.as_ref().is_some_and(|written| written.added);
-            let alone = shown.is_some_and(|written| replaces(&element) || is_alone(&written.shown, text));
+            let alone = shown.is_some_and(|written| written.replaced || is_alone(&written.shown, text));
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
             let whole = typed.read && !text.trim().is_empty();
             let (sent, title) = {
