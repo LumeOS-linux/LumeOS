@@ -4185,9 +4185,12 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
                 };
-                let steps = [types("Viagem")];
-                let (report, ()) = tokio::join!(run(&shared, &steps), stop);
-                assert!(report.error.is_some() && sent() == before && began.elapsed() < Duration::from_millis(450), "{:?}", began.elapsed());
+                // A whole step reads the screen once more after the stop, so the time is taken at the gate.
+                let name = [text("Viagem")];
+                let look = async { (gate(&shared, &name, false).await.err(), began.elapsed()) };
+                let ((why, took), ()) = tokio::join!(look, stop);
+                assert_eq!(why.as_deref(), Some(STOPPED));
+                assert!(sent() == before && took >= Duration::from_millis(90) && took < Duration::from_millis(400), "{took:?}");
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
                 for (between, goes) in [(says_at(1, "a pasta Fotos"), 2), (key("Down"), 1)] {
