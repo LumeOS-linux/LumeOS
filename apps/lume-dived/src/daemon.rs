@@ -3538,6 +3538,19 @@ async fn run_plan(
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
     // before gave the keyboard, and the text goes without it. Not with an Enter, which would press a button.
+    // An Enter that comes with a text presses the button that has the keyboard, as one of its own does. A click
+    // or a target in this plan gives the keyboard to something else first.
+    let first = steps.iter().position(|step| matches!(step, Step::Click { .. } | Step::Type { .. } | Step::Keys { .. }));
+    if let Some(Step::Type { at, text, submit }) = first.map(|i| &steps[i])
+        && at.is_empty()
+        && (*submit || text.contains(['\n', '\r']))
+    {
+        let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
+        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
+            turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
+            return Err(Halted::before_anything(REPEATED, plan));
+        }
+    }
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
@@ -11195,6 +11208,20 @@ sys.stdin.read()
         #[tokio::test]
         async fn typing_with_a_line_break_where_it_was_clicked_is_turned_down() {
             turned_down_after_a_click("types-line", undescribed(), r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"Ana\nBia"}]}"#).await;
+        }
+
+        #[tokio::test]
+        async fn a_text_with_an_enter_does_not_press_the_button_of_before() {
+            // without a target it goes to whatever has the keyboard, and the click gave it to the button
+            for (i, text) in [r#""text":"ok","submit":true"#, r#""text":"ok\n""#].into_iter().enumerate() {
+                let types = format!(r#"{{"ops":[{{"type":"type_text",{text}}}]}}"#);
+                turned_down_after_a_click(&format!("types-button{i}"), None, &types).await;
+            }
+            // a field that has the keyboard is no button
+            crate::actions::tests::describe_screen(screen(true));
+            let turn = run("types-in-field", &[CLICKS, r#"{"ops":[{"type":"type_text","text":"ok","submit":true}]}"#, GIVES_UP], vec![]).await;
+            crate::actions::tests::describe_screen(None);
+            assert!(!turn.asked.get(2).is_some_and(|asked| asked.contains(REPEATED)), "{}", turn.answer);
         }
 
         #[tokio::test]
