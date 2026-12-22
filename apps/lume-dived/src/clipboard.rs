@@ -1313,18 +1313,28 @@ mod tests {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
         let (socket, pid, keys) = (var("DIVE_AREA_SOCKET"), var("DIVE_AREA_PID").parse().unwrap(), var("DIVE_AREA_KEYS"));
         let phone = PathBuf::from(var("DIVE_AREA_PHONE"));
+        let text = std::env::var("DIVE_AREA_TEXT").unwrap_or_else(|_| TEXT.to_string());
+        // the user stops it after so many milliseconds; `DIVE_AREA_HELD`: while it is certain that nothing went out
+        let stop = std::env::var("DIVE_AREA_STOP").map_or(60_000, |ms| ms.parse().unwrap());
+        let is_held = std::env::var_os("DIVE_AREA_HELD").is_some();
         let connect = move || {
             let end = Line::connect(socket).map_err(|e| e.to_string())?;
             Ok((Connection::from_socket(end).map_err(|e| e.to_string())?, phone))
         };
         let start = Instant::now();
-        let pasted = paste_through(connect, TEXT, Program::of(pid).unwrap(), || Ok(()), async |_| {
+        let paste = paste_through(connect, &text, Program::of(pid).unwrap(), || Ok(()), async |held| {
+            if is_held {
+                held.waits();
+            }
             println!("keys after {:?}", start.elapsed());
-            let done = tokio::process::Command::new("sh").args(["-c", &keys]).status().await;
+            let done = tokio::process::Command::new("sh").args(["-c", &keys]).kill_on_drop(true).status().await;
+            println!("keys out after {:?}", start.elapsed());
             if done.is_ok_and(|done| done.success()) { Ok(()) } else { Err("the keys did not go out".into()) }
-        })
-        .await;
-        println!("{pasted:?} after {:?}", start.elapsed());
+        });
+        match tokio::time::timeout(Duration::from_millis(stop), paste).await {
+            Ok(pasted) => println!("{pasted:?} after {:?}", start.elapsed()),
+            Err(_) => println!("stopped after {:?}", start.elapsed()),
+        }
         // what was given back is there for as long as this runs
         tokio::time::sleep(Duration::from_secs(20)).await;
     }
