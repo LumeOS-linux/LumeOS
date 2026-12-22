@@ -132,6 +132,8 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     cmd = [*start, "--die-with-parent", "--new-session", "--hostname", "dive-bench",
            "--ro-bind", "/", "/"]
     cmd += ["--dev", "/dev", "--proc", "/proc"]
+    if OWNERS:  # these two are root's and closed as well: shared memory, and the way to the render node
+        cmd += [*mine, "--tmpfs", "/dev/shm", "--perms", "0755", "--dir", "/dev/dri"]
     for node in nodes:
         cmd += ["--dev-bind", node, node]
     for empty in ("/tmp", "/run", "/var/tmp", "/mnt", "/media", str(HOME)):
