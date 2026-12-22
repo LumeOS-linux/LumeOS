@@ -134,6 +134,9 @@ fn all_run(told: &str) -> bool {
 /// Says `why` where the user sees it while there is no panel to say it.
 fn tell_outside(why: &str) {
     eprintln!("lume-dive: {why}");
+    if session::reach().is_err() {
+        return;
+    }
     let _ = StdCommand::new("notify-send").args(["-a", "Lume Dive", "Lume Dive", why]).stdin(Stdio::null()).status();
 }
 
