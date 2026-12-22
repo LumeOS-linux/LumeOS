@@ -297,10 +297,23 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&call.cwd).unwrap().count(), 0, "{} is empty", call.cwd);
         assert!(call.cwd.contains("/lume-dive-model"));
         assert!(call.env.contains(&format!("{MARK}={}", mark(reach))));
+        // the account it uses is the one the daemon was told to use
+        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        assert_eq!(call.env.iter().find_map(|var| var.strip_prefix("CLAUDE_CONFIG_DIR=")), folder.as_deref());
         for var in &call.env {
             let name = var.split('=').next().unwrap();
             assert!(matches!(name, MARK | "ENABLE_TOOL_SEARCH") || ENVIRONMENT.contains(&name), "the model got {name}");
         }
+    }
+
+    /// The aim, the voice, the review, the Fast and the Deep one: the test below, in a process that has the folder.
+    #[test]
+    fn every_model_uses_the_account_in_the_folder_of_the_daemon() {
+        let test = "model_cli::tests::no_model_gets_a_shell_files_web_or_the_users_setup";
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        let ran = again.args(["--exact", test]).env("CLAUDE_CONFIG_DIR", "/invented/dive-claude").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
 
     #[tokio::test]
