@@ -361,8 +361,7 @@ pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, middl
 
 async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64, f64), placed: &Placed, left: &mut Left) -> Result<(), String> {
     let started = tokio::time::Instant::now();
-    // Without the pointer on the canvas nothing is pasted.
-    hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await?;
+    point(hands, middle).await?;
     if matches!(hands.focus().await?, Focus::Nowhere) {
         hands.send(DiveInputOp::PointerClick { x: Some(middle.0), y: Some(middle.1), button: lume_wm::DiveMouseButton::Left, count: 1 }).await?;
     }
@@ -396,7 +395,7 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
                     if asked.abs() < 1.0 || went.abs() < 1.0 { 1.0 } else { (asked / went).clamp(0.05, 20.0) }
                 };
                 let by = (right * scale(asked.0, missing.map(|m| m.0), right), down * scale(asked.1, missing.map(|m| m.1), down));
-                hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await?;
+                point(hands, middle).await?;
                 hands.send(DiveInputOp::PointerScroll { dx: by.0, dy: by.1 }).await?;
                 tokio::time::sleep(moment() * 2).await;
                 (asked, missing) = (by, Some((right, down)));
@@ -404,6 +403,13 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, middle: (f64,
         }
     }
     Err("there was no free room on the canvas for the diagram. It was taken back".into())
+}
+
+/// Excalidraw pastes where it saw the pointer move last, and in the corner when it never did: a pointer that is
+/// there already has to move all the same.
+async fn point<H: Hands>(hands: &mut H, (x, y): (f64, f64)) -> Result<(), String> {
+    hands.send(DiveInputOp::PointerMoveAbs { x: x - 9.0, y: y - 9.0 }).await?;
+    hands.send(DiveInputOp::PointerMoveAbs { x, y }).await
 }
 
 /// What is on the canvas now, or `None` when Excalidraw does not say.
@@ -633,6 +639,9 @@ pub(crate) mod tests {
         copied: Option<String>,
         /// The place in the drawing under the pointer.
         under: (f64, f64),
+        /// Where the pointer is, and whether the page saw it move.
+        pointer: Option<(f64, f64)>,
+        saw_it: bool,
         zoom: f64,
         pastes: usize,
         sent: Vec<DiveInputOp>,
@@ -696,6 +705,10 @@ pub(crate) mod tests {
             assert!(may_send(&op), "{op:?}");
             canvas.sent.push(op.clone());
             match op {
+                DiveInputOp::PointerMoveAbs { x, y } => {
+                    canvas.saw_it |= canvas.pointer != Some((x, y));
+                    canvas.pointer = Some((x, y));
+                }
                 DiveInputOp::PointerClick { .. } => canvas.needs_click = false,
                 DiveInputOp::PointerScroll { dx, dy } => canvas.under = (canvas.under.0 + dx / canvas.zoom, canvas.under.1 + dy / canvas.zoom),
                 DiveInputOp::KeyCombo { .. } if canvas.needs_click || canvas.deaf => {}
@@ -727,7 +740,9 @@ pub(crate) mod tests {
                         let v: Value = serde_json::from_str(&canvas.offered).unwrap();
                         // all goes in the middle of the pointer
                         let far = |key: &str, size: &str| v["elements"].as_array().unwrap().iter().map(|e| e[key].as_f64().unwrap() + e[size].as_f64().unwrap_or(0.0)).fold(0.0, f64::max);
-                        let at = (canvas.under.0 - far("x", "width") / 2.0, canvas.under.1 - far("y", "height") / 2.0);
+                        // what it did not see move is in the corner
+                        let corner = if canvas.saw_it { 0.0 } else { -5000.0 };
+                        let at = (corner + canvas.under.0 - far("x", "width") / 2.0, canvas.under.1 - far("y", "height") / 2.0);
                         let mut now = pasted(&before, &canvas.offered, at, canvas.pastes);
                         if let Some(spoil) = canvas.spoils {
                             spoil(&mut now);
@@ -808,6 +823,15 @@ pub(crate) mod tests {
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
             assert_eq!(compare(&Drawing::default(), &canvas.now, &placed), Outcome::Done);
         }
+    }
+
+    #[tokio::test]
+    async fn it_is_not_in_the_corner_when_the_pointer_was_there_already() {
+        let left = |canvas: &Canvas| canvas.now.elements.values().filter_map(|e| e["x"].as_f64()).fold(f64::MAX, f64::min);
+        let (done, usual) = drawn(Canvas::default(), &order()).await;
+        assert_eq!(done, Ok(()));
+        let (done, there) = drawn(Canvas { pointer: Some((500.0, 400.0)), ..Canvas::default() }, &order()).await;
+        assert_eq!((done, left(&there)), (Ok(()), left(&usual)));
     }
 
     #[tokio::test]
@@ -893,8 +917,8 @@ pub(crate) mod tests {
         let (_, whole) = drawn(Canvas::default(), &order()).await;
         for after in 0..whole.batches {
             let (done, canvas) = drawn(Canvas { stops_after: Some(after), ..Canvas::default() }, &order()).await;
-            // the fourth thing that goes out is the paste
-            let left = if after < 3 { Left::Nothing } else { Left::Unknown };
+            // the fifth thing that goes out is the paste
+            let left = if after < 4 { Left::Nothing } else { Left::Unknown };
             assert_eq!(done, Err(Failed { why: "stopped".into(), left }));
             assert_eq!(canvas.batches, after + 1, "nothing more was tried");
         }
@@ -921,7 +945,7 @@ pub(crate) mod tests {
             let (done, canvas) = drawn(Canvas { now: old.clone(), spoils: Some(spoils), looks_away_after: Some(after), ..Canvas::default() }, &order()).await;
             assert!(done.unwrap_err().why.contains("no more keys were sent"));
             // the pointer comes first and takes the focus from nobody
-            assert_eq!(canvas.batches, after.max(1));
+            assert_eq!(canvas.batches, after.max(2));
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
         }
     }
@@ -1050,6 +1074,9 @@ pub(crate) mod tests {
                 }));
             }
         }
+        // what was given back is there for as long as this runs
+        println!("ACABOU");
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 
     /// Somebody else draws from another computer. `steps` is what `take_back` does without the look that makes it stop.
@@ -1061,16 +1088,19 @@ pub(crate) mod tests {
                 for theirs in ["nobody", "before the last look", "without a look"] {
                     page(if old { "old" } else { "clear" }).await;
                     let (mut hands, mut board, middle) = hands().await;
-                    hands.send(DiveInputOp::PointerMoveAbs { x: middle.0, y: middle.1 }).await.unwrap();
+                    point(&mut hands, middle).await.unwrap();
                     let before = look(&mut hands, &board).await.unwrap().expect("the drawing before");
                     board.offer(&paste(&order())).await.unwrap();
                     board.pressing().await.unwrap();
                     press(&mut hands, Key::Paste).await.unwrap();
                     let read = board.was_read(patience()).await;
                     let (after, _) = settled(&mut hands, &board, &before, &order()).await.unwrap();
-                    if theirs != "nobody" {
-                        page("theirs").await;
-                    }
+                    let ids_in = |scene: &Value| -> Vec<String> {
+                        let all = scene["elements"].as_array().unwrap().iter();
+                        all.filter(|e| e["isDeleted"] != json!(true)).filter_map(|e| Some(e["id"].as_str()?.to_string())).collect()
+                    };
+                    let ours: Vec<&String> = after.elements.keys().filter(|id| !before.elements.contains_key(*id)).collect();
+                    let with_theirs = if theirs == "nobody" { Vec::new() } else { ids_in(&page("theirs").await) };
                     let said = if theirs == "without a look" {
                         let mut undos = 1;
                         press(&mut hands, Key::Undo).await.unwrap();
@@ -1086,17 +1116,18 @@ pub(crate) mod tests {
                     let back = board.borrowed.give_back().await;
                     drop(hands.line);
                     tokio::time::sleep(Duration::from_millis(700)).await;
-                    let scene = page("scene").await;
-                    let ids: Vec<&str> = scene["elements"].as_array().unwrap().iter().filter(|e| e["isDeleted"] != json!(true)).filter_map(|e| e["id"].as_str()).collect();
-                    let is_there = |all: &Drawing| all.elements.keys().filter(|id| ids.contains(&id.as_str())).count();
+                    let ids = ids_in(&page("scene").await);
                     println!("DESFAZER {}", json!({
                         "round": round, "old": old, "theirs": theirs, "read": read, "said": said, "back": format!("{back:?}"),
-                        "ours_pasted": after.elements.keys().filter(|id| !before.elements.contains_key(*id)).count(),
-                        "ours_left": after.elements.keys().filter(|id| !before.elements.contains_key(*id) && ids.contains(&id.as_str())).count(),
-                        "before": before.elements.len(), "before_left": is_there(&before), "theirs_there": ids.contains(&"theirs"),
+                        "ours_pasted": ours.len(), "ours_with_theirs": ours.iter().filter(|id| with_theirs.contains(id)).count(),
+                        "ours_left": ours.iter().filter(|id| ids.contains(id)).count(),
+                        "before": before.elements.len(), "before_left": before.elements.keys().filter(|id| ids.contains(id)).count(),
+                        "theirs_there": ids.iter().any(|id| id == "theirs"),
                     }));
                 }
             }
         }
+        println!("ACABOU");
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
