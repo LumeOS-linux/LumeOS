@@ -1146,8 +1146,14 @@ async fn resolve_inner(
         }
     }
     if let Some(text) = &target.text {
-        let scene = scene_for_lookup(shared, wm).await;
-        if let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
+        let mut scene = scene_for_lookup(shared, wm).await;
+        if scene.menu_open() {
+            // It may have closed since.
+            scene = Box::pin(scene_now(shared)).await;
+        }
+        // What is behind an open menu may have the name of an entry, and takes no click while it is open.
+        let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
+        if !in_menu && let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
@@ -1155,8 +1161,7 @@ async fn resolve_inner(
                 other => return other,
             }
         }
-        let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
-        if scene.menu_open() && !in_menu && Box::pin(scene_now(shared)).await.menu_open() {
+        if scene.menu_open() && !in_menu {
             // The picture would find it on the page, under the menu or beside it.
             return Err(MENU_OPEN.into());
         }

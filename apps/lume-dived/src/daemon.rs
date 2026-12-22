@@ -465,7 +465,6 @@ impl SharedState {
         self.lent_to.filter(|(_, epoch)| *epoch == self.halt.load(Ordering::Acquire)).map(|(id, _)| id)
     }
 
-    /// The Dive is about to do something that brings `what` to the front.
     /// What the Dive did last, to put back with [`SharedState::did_not_act`].
     fn last_act(&self) -> LastAct {
         LastAct { acted: self.front.acted.clone(), stood: self.front.stood.clone(), front: self.front.last.clone(), sent: self.sent() }
@@ -486,6 +485,7 @@ impl SharedState {
         self.front.stood = before.stood;
     }
 
+    /// The Dive is about to do something that brings `what` to the front.
     pub(crate) fn acts(&mut self, what: Brings) {
         self.front.stood = names(&self.wm_state);
         self.front.acted = Some((Instant::now(), what));
