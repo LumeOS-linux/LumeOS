@@ -1467,7 +1467,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 }
 
 /// The windows as they are now, and not as the last event left them.
-async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     let comp = { shared.lock().await.comp.clone() };
     if let Ok(now) = comp.snapshot().await {
         update_wm_state(&mut *shared.lock().await, now);
@@ -1586,7 +1586,7 @@ fn spawn_turn(
 }
 
 /// The window with the focus.
-fn in_front(wm: &WmState) -> Option<&lume_wm::WmWindow> {
+pub(crate) fn in_front(wm: &WmState) -> Option<&lume_wm::WmWindow> {
     let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
     named.or_else(|| wm.windows.iter().find(|w| w.focused))
 }
@@ -1616,7 +1616,9 @@ fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig
 
 /// Why the keys of a shortcut stay in when the window the user had in front is no longer there. It does not
 /// name the new one, which may be private.
-const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
+pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
+/// Why a point on a window counts no more.
+const RESIZED: &str = "the window changed its size since it was looked at, so nothing was sent: look again";
 const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
 
 async fn start_prompt_turn(
@@ -2197,7 +2199,7 @@ async fn act_batch_now(
         }
     }
 
-    let result = dispatch_to(shared, &ops, Some(window)).await;
+    let result = dispatch_to(shared, &ops, &Pinned::anywhere(window)).await;
 
     // 2. The animated GhostCursor and the live action badge, of what was done.
     let mut st = shared.lock().await;
@@ -2416,7 +2418,6 @@ pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option
     st.set_lease_active(active);
 }
 
-/// Sends raw input through the `lume-comp` lease. A refusal is final. Returns the backend.
 /// Gives the lease back after a batch. When lume-comp turned the batch down it is the same lease,
 /// and Esc twice is watched for all along: no op of ours can fail with a key or a button down.
 /// Stopped in the middle of a batch, what comes next on that socket is the answer to it, so the
@@ -2447,31 +2448,89 @@ pub(crate) async fn settle_lease(shared: &Arc<Mutex<SharedState>>, lease: HeldLe
     shared.lock().await.lose_control();
 }
 
-pub(crate) async fn dispatch_ops(
-    shared: &Arc<Mutex<SharedState>>,
-    ops: &[DiveInputOp],
-) -> Result<&'static str, String> {
-    dispatch_to(shared, ops, None).await
+/// A step that begins and sends `ops` at once.
+#[cfg(test)]
+pub(crate) async fn dispatch_ops(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<&'static str, String> {
+    Brake::admit(shared, &Action::Lease).await?;
+    refresh_windows(shared).await;
+    let to = {
+        let st = shared.lock().await;
+        Pinned::for_ops(&st.wm_state, &st.config, ops)?
+    };
+    dispatch_to(shared, ops, &to).await
 }
 
-/// [`dispatch_ops`], and when `only` names a window, to that one or to none. `lume-comp` gets its id with the
-/// batch, for a focus that changes after this.
-async fn dispatch_to(
+/// The window a step was worked out on, and where it was then.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pinned {
+    pub(crate) id: String,
+    /// `None` for keys, which go to the window wherever it is.
+    pub(crate) place: Option<[i32; 4]>,
+    /// A point may be on a window beside the one in front.
+    pub(crate) in_front: bool,
+}
+
+impl Pinned {
+    pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
+        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]), in_front: true }
+    }
+
+    pub(crate) fn anywhere(id: &str) -> Self {
+        Self { id: id.into(), place: None, in_front: true }
+    }
+
+    /// The window that `ops` would go to on this screen, for a step that names none: the one under its point, or
+    /// the one in front for keys.
+    pub(crate) fn for_ops(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Self, String> {
+        let id = input_target(wm, config, ops)?;
+        let w = wm.windows.iter().find(|w| Some(&w.id) == id.as_ref()).ok_or(NO_FRONT)?;
+        Ok(Self { in_front: in_front(wm).is_some_and(|front| front.id == w.id), ..Self::at(w) })
+    }
+
+    /// How far the window went since: the points on it go along. With another size what is on it is somewhere
+    /// else, and with another window in front there is nothing to go to.
+    pub(crate) fn moved(&self, wm: &WmState) -> Result<(f64, f64), String> {
+        let now = if self.in_front { in_front(wm) } else { wm.windows.iter().find(|w| w.id == self.id) };
+        let now = now.filter(|w| w.id == self.id).ok_or(FRONT_CHANGED)?;
+        let Some([x, y, width, height]) = self.place else { return Ok((0.0, 0.0)) };
+        if (now.width, now.height) != (width, height) {
+            return Err(RESIZED.into());
+        }
+        Ok((f64::from(now.x - x), f64::from(now.y - y)))
+    }
+}
+
+/// `ops` with every point `(dx, dy)` further.
+fn shifted(ops: &[DiveInputOp], (dx, dy): (f64, f64)) -> Vec<DiveInputOp> {
+    let mut ops = ops.to_vec();
+    for op in &mut ops {
+        if let DiveInputOp::PointerMoveAbs { x, y } | DiveInputOp::PointerClick { x: Some(x), y: Some(y), .. } = op {
+            *x += dx;
+            *y += dy;
+        }
+    }
+    ops
+}
+
+/// Sends raw input through the `lume-comp` lease, to the window that the step chose or to none. A refusal is
+/// final. `lume-comp` gets the id with the batch, for a focus that changes after this. Returns the backend.
+pub(crate) async fn dispatch_to(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
-    only: Option<&str>,
+    only: &Pinned,
 ) -> Result<&'static str, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let admitted = Brake::admit(shared, &Action::Input(ops)).await;
-    if let Some(only) = only
-        && !admitted.as_ref().is_ok_and(|a| a.target.as_deref() == Some(only))
-        && in_front(&shared.lock().await.wm_state).is_none_or(|w| w.id != only)
-    {
-        // Before the reason of the door, which may name the app that is there now.
+    // An off or stopped Dive asks lume-comp for nothing, not even for the windows.
+    let brake = Brake::admit(shared, &Action::Lease).await?.brake;
+    refresh_windows(shared).await;
+    brake.check()?;
+    // Before the reason of the door, which may name the app that is there now.
+    let ops = shifted(ops, only.moved(&shared.lock().await.wm_state)?);
+    let target = Brake::admit(shared, &Action::Input(&ops)).await?.target;
+    if target.as_ref() != Some(&only.id) {
         return Err(FRONT_CHANGED.into());
     }
-    let target = admitted?.target;
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -2487,13 +2546,16 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    let result = lease.send(ops.to_vec(), target).await;
+    let result = lease.send(ops, only).await;
     settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
         err => format!("lume-comp input batch rejected: {err}"),
     })
 }
+
+/// Nobody knows where the input would go.
+pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input to";
 
 /// Why a key or a button that only goes down, or only up, is refused. It would stay down until
 /// something else let go of it; a click and a shortcut press and let go by themselves.
@@ -2563,7 +2625,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     }
     if keys || needs_focused {
         let Some(win) = focused else {
-            return Err("refused: no focused window to send this input to".into());
+            return Err(NO_FRONT.into());
         };
         if blocked(win) {
             return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
@@ -3046,6 +3108,13 @@ pub(crate) mod tests {
         fake_comp_showing(name, acquire, Vec::new())
     }
 
+    /// What each fake shows once it got that many inputs: the step before opened or closed something.
+    static TURNS: std::sync::Mutex<Vec<(std::path::PathBuf, usize, WmState)>> = std::sync::Mutex::new(Vec::new());
+
+    fn after_inputs(socket: &Path, count: usize, state: WmState) {
+        TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
+    }
+
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
     /// answer to a `None`.
     fn fake_comp_showing(
@@ -3061,11 +3130,13 @@ pub(crate) mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let socket = path.clone();
         tokio::spawn(async move {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
                 next_id += 1;
                 let (id, log, states) = (next_id, Arc::clone(&log), Arc::clone(&states));
+                let socket = socket.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
@@ -3073,6 +3144,11 @@ pub(crate) mod tests {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
                         let shown = || {
+                            let sent = log.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count();
+                            let turned = TURNS.lock().unwrap().iter().rev().find(|(at, count, _)| *at == socket && sent >= *count).map(|t| t.2.clone());
+                            if turned.is_some() {
+                                return turned;
+                            }
                             let mut states = states.lock().unwrap();
                             if states.len() > 1 { states.pop_front().flatten() } else { states.front().cloned().flatten() }
                         };
@@ -3083,6 +3159,17 @@ pub(crate) mod tests {
                             },
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
+                            // as lume-comp 26 does
+                            Some("dive_input") if !req["target_window_id"].is_string() || req["target_pinned"] != true => {
+                                json!({ "ok": false, "error": "refused: the target window was not pinned by the step", "reason": "target_not_pinned" })
+                            }
+                            // the user holds Enter: the text stops there
+                            Some("dive_input") if req["ops"].to_string().contains("held") => {
+                                json!({ "ok": false, "error": "refused: a key is held", "reason": "key_held", "ops_done": 0, "typed": 4 })
+                            }
+                            Some("dive_input") if req["target_window_id"] == "covered" => {
+                                json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
+                            }
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
@@ -3469,6 +3556,188 @@ pub(crate) mod tests {
         assert!(second.iter().all(|why| why.contains("sensitive-app blocklist")), "{second:?}");
     }
 
+    /// One window in front, somewhere.
+    fn alone(id: &str, app: &str, rect: (i32, i32, i32, i32)) -> WmState {
+        WmState { windows: vec![window(id, app, rect, true)], focused_window: Some(id.into()), ..WmState::default() }
+    }
+
+    fn sent(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect()
+    }
+
+    const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
+
+    #[tokio::test]
+    async fn a_click_goes_to_the_window_it_was_worked_out_on_or_nowhere() {
+        let click = [DiveInputOp::PointerClick { x: Some(100.0), y: Some(50.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let pin = Pinned::at(&window("1", "firefox", PLACE, true));
+        for (name, now, outcome) in [
+            ("same", alone("1", "firefox", PLACE), Ok((100.0, 50.0))),
+            // it went somewhere else, and the button with it
+            ("moved", alone("1", "firefox", (300, 40, 800, 600)), Ok((400.0, 90.0))),
+            ("resized", alone("1", "firefox", (0, 0, 500, 600)), Err(RESIZED)),
+            // another one of the same app, in the same place
+            ("another", alone("2", "firefox", PLACE), Err(FRONT_CHANGED)),
+            ("none", WmState::default(), Err(FRONT_CHANGED)),
+        ] {
+            let (sock, seen) = fake_comp_showing(&format!("pinned-{name}"), "ok", vec![Some(now)]);
+            let shared = acting(&sock);
+            let said = dispatch_to(&shared, &click, &pin).await;
+            match outcome {
+                Ok((x, y)) => {
+                    assert_eq!(said, Ok("lume-comp"), "{name}");
+                    let sent = sent(&seen);
+                    assert_eq!((sent.len(), &sent[0]["target_window_id"]), (1, &json!("1")), "{name}");
+                    assert_eq!((&sent[0]["ops"][0]["x"], &sent[0]["ops"][0]["y"]), (&json!(x), &json!(y)), "{name}");
+                }
+                Err(why) => assert_eq!((said, inputs(&seen)), (Err(why.to_string()), 0), "{name}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn input_goes_by_the_windows_of_now() {
+        // the last event showed a browser, and a terminal is there by now
+        let (sock, seen) = fake_comp_showing("of-now-keys", "ok", vec![Some(alone("2", "foot", PLACE))]);
+        let shared = acting(&sock);
+        assert_eq!((dispatch_ops(&shared, &key()).await, inputs(&seen)), (Err(TERMINALS_OFF.to_string()), 0));
+        // and one that is not off limits gets the keys itself
+        let (sock, seen) = fake_comp_showing("of-now-other", "ok", vec![Some(alone("3", "firefox", PLACE))]);
+        assert_eq!(dispatch_ops(&acting(&sock), &key()).await, Ok("lume-comp"));
+        assert_eq!(sent(&seen)[0]["target_window_id"], "3");
+        // a scroll too
+        let (sock, seen) = fake_comp_showing("of-now-scroll", "ok", vec![Some(alone("2", "foot", PLACE))]);
+        let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
+        let said = crate::glide::scroll(&acting(&sock), (100.0, 100.0), &Pinned::anywhere("2"), reach, crate::glide::Pace::default()).await;
+        assert_eq!((said, inputs(&seen)), (Err(TERMINALS_OFF.to_string()), 0));
+    }
+
+    #[tokio::test]
+    async fn a_scroll_stops_when_another_window_comes_in_front() {
+        for (name, next) in [("other", alone("2", "firefox", PLACE)), ("terminal", alone("2", "foot", PLACE)), ("moved", alone("1", "firefox", (400, 0, 800, 600)))] {
+            let (sock, seen) = fake_comp_showing(&format!("scroll-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            after_inputs(&sock, 5, next);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 30_000.0 };
+            let pin = Pinned::anywhere("1");
+            let scroll = crate::glide::scroll(&shared, (100.0, 100.0), &pin, reach, crate::glide::Pace::parse(Some("slow")));
+            let said = tokio::time::timeout(Duration::from_secs(10), scroll).await.expect("it stops").unwrap_err();
+            assert!(said.contains("the window in front changed"), "{name}: {said}");
+            assert!((5..60).contains(&inputs(&seen)), "{name}: {}", inputs(&seen));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_element_is_not_touched_without_a_window_in_front() {
+        let (sock, _) = fake_comp("no-front", "ok");
+        let shared = acting(&sock);
+        let field = crate::scene::tests::element("Nome", 0.0, 0.0, false);
+        for touch in [Touch::Focus, Touch::Reveal] {
+            assert!(Brake::admit(&shared, &Action::Element { element: &field, touch }).await.is_ok(), "{touch:?}");
+        }
+        shared.lock().await.wm_state = WmState::default();
+        for touch in [Touch::Focus, Touch::Reveal] {
+            assert!(Brake::admit(&shared, &Action::Element { element: &field, touch }).await.is_err(), "{touch:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_enter_after_the_text_goes_to_the_window_of_the_text_or_nowhere() {
+        let steps = vec![json!({ "type": "type_text", "text": "oi" }), json!({ "type": "key", "key": "Return" })];
+        let ask = |steps: Vec<Value>| ClientRequest::McpSteps { steps, reason: None, coord_space: None };
+        for (name, next, both) in [("stays", "1", true), ("goes", "2", false)] {
+            let (sock, seen) = fake_comp_showing(&format!("enter-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            after_inputs(&sock, 1, alone(next, "firefox", PLACE));
+            let reply = dispatch_request(ask(steps.clone()), &shared).await;
+            assert_eq!((reply.ok, inputs(&seen)), (both, if both { 2 } else { 1 }), "{name}: {reply:?}");
+        }
+        // a step that says where to type does not follow the click into another window, and says which came
+        let (sock, seen) = fake_comp_showing("type-opens", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        after_inputs(&sock, 1, alone("2", "thunderbird", PLACE));
+        let there = json!({ "type": "type_text", "x": 100, "y": 100, "text": "oi" });
+        let request = ClientRequest::McpSteps { steps: vec![there], reason: None, coord_space: Some("global".into()) };
+        let reply = dispatch_request(request, &shared).await;
+        assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{reply:?}");
+        assert!(reply.error.as_deref().is_some_and(|err| err.contains("type there in the next step")), "{reply:?}");
+        let payload = reply.payload.unwrap();
+        assert!(payload["changed"].as_str().unwrap().contains("another window is active"), "{payload}");
+        assert!(payload["screen_after"].as_str().unwrap().contains("thunderbird"), "{payload}");
+        // a click may open the window that the text is for
+        let (sock, seen) = fake_comp_showing("enter-opens", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        after_inputs(&sock, 1, alone("2", "firefox", PLACE));
+        let click = json!({ "type": "click", "x": 100, "y": 100 });
+        let request = ClientRequest::McpSteps { steps: [vec![click], steps].concat(), reason: None, coord_space: Some("global".into()) };
+        let reply = dispatch_request(request, &shared).await;
+        let to: Vec<Value> = sent(&seen).iter().map(|r| r["target_window_id"].clone()).collect();
+        assert!(reply.ok && to == ["1", "2", "2"], "{reply:?} {to:?}");
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_input_names_the_window_its_step_chose() {
+        // the fake turns down what does not
+        let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100 });
+        let with = |mut step: Value, more: Value| {
+            step.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            step
+        };
+        let kinds = [
+            ("click", at("click")),
+            ("double", with(at("click"), json!({ "count": 2 }))),
+            ("right", with(at("click"), json!({ "button": "right" }))),
+            ("hover", at("hover")),
+            ("scroll-at", with(at("scroll"), json!({ "dy": 300 }))),
+            ("scroll", json!({ "type": "scroll", "dy": 300 })),
+            ("type-at", with(at("type_text"), json!({ "text": "oi" }))),
+            ("type", json!({ "type": "type_text", "text": "oi" })),
+            ("submit", json!({ "type": "type_text", "text": "oi", "submit": true })),
+            ("key", json!({ "type": "key", "key": "Return" })),
+            ("combo", json!({ "type": "key_combo", "keys": ["ctrl", "l"] })),
+        ];
+        for (name, step) in kinds {
+            let (sock, seen) = fake_comp_showing(&format!("kind-{name}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &acting(&sock)).await;
+            let sent = sent(&seen);
+            assert!(reply.ok && !sent.is_empty(), "{name}: {reply:?}");
+            assert!(sent.iter().all(|r| r["target_window_id"] == "1" && r["target_pinned"] == true), "{name}: {sent:?}");
+        }
+        let (sock, seen) = fake_comp_showing("kind-shortcut", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let reply = execute_mcp_act_batch(&acting(&sock), "1", key(), None, Some("global".into())).await;
+        assert!(reply.ok && inputs(&seen) == 1, "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_point_may_be_on_the_window_beside_the_one_in_front() {
+        let mut both = alone("1", "firefox", (0, 0, 400, 600));
+        both.windows.push(window("2", "firefox", (400, 0, 400, 600), false));
+        let (sock, seen) = fake_comp_showing("beside", "ok", vec![Some(both)]);
+        let click = json!({ "type": "click", "x": 500, "y": 100 });
+        let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("global".into()) };
+        assert!(dispatch_request(request, &acting(&sock)).await.ok);
+        assert_eq!(sent(&seen)[0]["target_window_id"], "2");
+    }
+
+    #[tokio::test]
+    async fn a_text_that_was_turned_down_is_not_sent_again_and_no_enter_follows() {
+        let (sock, seen) = fake_comp_showing("held", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let steps = vec![json!({ "type": "type_text", "text": "held" }), json!({ "type": "key", "key": "Return" })];
+        let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &acting(&sock)).await;
+        assert_eq!((reply.ok, inputs(&seen)), (false, 1), "{reply:?}");
+        assert!(format!("{reply:?}").contains("4 characters"), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn a_scroll_does_not_blame_the_user_for_a_window_on_top() {
+        let (sock, _) = fake_comp_showing("covered", "ok", vec![Some(alone("covered", "firefox", PLACE))]);
+        let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
+        let pin = Pinned::anywhere("covered");
+        let said = crate::glide::scroll(&acting(&sock), (100.0, 100.0), &pin, reach, crate::glide::Pace::default()).await.unwrap_err();
+        assert!(said.contains("the window in front changed") && !said.contains("took the mouse"), "{said}");
+    }
+
     #[tokio::test]
     async fn an_off_dive_does_nothing_whatever_the_way() {
         use lume_wm::WmAction as A;
@@ -3741,7 +4010,7 @@ pub(crate) mod tests {
                 st.wm_state.focused_window = Some("grabbed".into());
             }
             let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
-            let said = crate::glide::scroll(&shared, (100.0, 100.0), reach, crate::glide::Pace::default()).await;
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere("grabbed"), reach, crate::glide::Pace::default()).await;
             assert!(said.unwrap_err().contains("took the mouse"));
             assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(armed));
             assert_eq!(acquired(&seen), 1);

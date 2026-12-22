@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
-    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
+    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveReason, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
     WmLayerGeometry, WmRequest, WmResponse, WmState,
 };
 
@@ -58,10 +58,48 @@ pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
     }
 }
 
+/// What `lume-comp` answered to a `dive_input` that it turned down or broke off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRefused {
+    /// None for a batch that is wrong in itself: an unknown key, over a limit.
+    pub reason: Option<DiveReason>,
+    pub error: String,
+    pub ops_done: u64,
+    pub typed: u64,
+}
+
+impl InputRefused {
+    /// The reason inside an error of [`DiveLeaseClient::send_input_to`].
+    pub fn reason_of(err: &io::Error) -> Option<DiveReason> {
+        err.get_ref()?.downcast_ref::<Self>()?.reason
+    }
+}
+
+impl std::fmt::Display for InputRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)?;
+        // Who reads this must not send again what is already there.
+        if self.ops_done + self.typed > 0 {
+            write!(f, " (after {} operations and {} characters, which already went out)", self.ops_done, self.typed)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InputRefused {}
+
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
-/// the lease itself (revoked, unknown) means it is gone.
+/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; one that
+/// this version does not know, or a batch without its window, ends it too.
 pub fn lease_survives(err: &io::Error) -> bool {
+    use DiveReason as R;
+    if let Some(reason) = InputRefused::reason_of(err) {
+        return match reason {
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
+            R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
+        };
+    }
     err.kind() == io::ErrorKind::Other && !err.to_string().to_ascii_lowercase().contains("lease")
 }
 
@@ -657,22 +695,22 @@ impl DiveLeaseClient {
         self.mode
     }
 
-    /// Sends a batch of synthetic input operations under this active `Act` lease.
-    pub async fn send_input(&mut self, ops: Vec<DiveInputOp>) -> io::Result<()> {
-        self.send_input_to(ops, None).await
-    }
-
-    /// Like [`Self::send_input`], for one window: `lume-comp` refuses the batch when a pointer op
-    /// would land elsewhere or the keyboard focus is on another window.
-    pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: Option<String>) -> io::Result<()> {
-        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id };
+    /// Sends a batch of synthetic input under this active `Act` lease, for the window that the step chose
+    /// when it began: `lume-comp` refuses the batch when a pointer op would land elsewhere or the keyboard
+    /// focus is on another window. There is no way to send one without a window.
+    pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
+        let target_window_id = Some(target_window_id.to_string());
+        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
         let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             Ok(())
         } else {
-            Err(io::Error::other(
-                resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
-            ))
+            Err(io::Error::other(InputRefused {
+                reason: resp.reason,
+                error: resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
+                ops_done: resp.ops_done.unwrap_or(0),
+                typed: resp.typed.unwrap_or(0),
+            }))
         }
     }
 
@@ -933,12 +971,43 @@ mod tests {
     }
 
     #[test]
+    fn what_lume_comp_turned_down_is_told_by_its_reason() {
+        let refused = |answer: &str| {
+            let resp: WmResponse = serde_json::from_str(answer).unwrap();
+            io::Error::other(InputRefused {
+                reason: resp.reason,
+                error: resp.error.unwrap(),
+                ops_done: resp.ops_done.unwrap_or(0),
+                typed: resp.typed.unwrap_or(0),
+            })
+        };
+        // the sentence says the opposite each time
+        for (reason, keeps) in [
+            ("target_gone", true),
+            ("focus_elsewhere", true),
+            ("pointer_elsewhere", true),
+            ("pointer_grabbed", true),
+            ("batch_running", true),
+            ("key_held", true),
+            ("target_not_pinned", false),
+            ("lease_lost", false),
+            ("session_locked", false),
+            ("one_from_the_future", false),
+        ] {
+            let error = if keeps { "refused: the lease" } else { "refused: no" };
+            let err = refused(&format!(r#"{{"ok":false,"error":"{error}","reason":"{reason}","ops_done":0,"typed":0}}"#));
+            assert_eq!(lease_survives(&err), keeps, "{reason}");
+            assert_eq!(err.to_string(), error);
+        }
+        let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
+        assert!(half.to_string().contains("7 characters"), "{half}");
+    }
+
+    #[test]
     fn a_batch_names_its_window_and_a_lock_is_a_user_stop() {
-        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()) };
+        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()), target_pinned: true };
         let line = serde_json::to_value(&req).unwrap();
-        assert_eq!(line["target_window_id"], "42");
-        let plain = serde_json::to_value(WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: None }).unwrap();
-        assert!(plain.get("target_window_id").is_none());
+        assert_eq!((&line["target_window_id"], &line["target_pinned"]), (&"42".into(), &true.into()));
         let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
         assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked });
         assert!(DiveAbortReason::SessionLocked.is_user_stop() && DiveAbortReason::DoubleEscape.is_user_stop());
@@ -1065,16 +1134,15 @@ mod tests {
                         WmRequest::Snapshot => WmResponse {
                             ok: true,
                             state: Some(sample_state(2, Some("win-1"))),
-                            lease_id: None,
-                            error: None,
+                            ..WmResponse::default()
                         },
                         WmRequest::Action { action } => {
                             let ok = !matches!(&action, WmAction::CloseWindow { id } if id == "missing");
                             actions_srv.lock().await.push(action);
                             if ok {
-                                WmResponse { ok: true, state: None, lease_id: None, error: None }
+                                WmResponse { ok: true, ..WmResponse::default() }
                             } else {
-                                WmResponse { ok: false, state: None, lease_id: None, error: Some("window not found".into()) }
+                                WmResponse { ok: false, error: Some("window not found".into()), ..WmResponse::default() }
                             }
                         }
                         WmRequest::Subscribe
@@ -1083,7 +1151,7 @@ mod tests {
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
                         | WmRequest::PopupTones => {
-                            WmResponse { ok: false, state: None, lease_id: None, error: Some("unexpected".into()) }
+                            WmResponse { ok: false, error: Some("unexpected".into()), ..WmResponse::default() }
                         }
                     };
                     let mut out = serde_json::to_string(&resp).unwrap();
@@ -1155,7 +1223,7 @@ mod tests {
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     } else if line.contains("snapshot") {
-                        let resp = WmResponse { ok: true, state: Some(WmState::default()), lease_id: None, error: None };
+                        let resp = WmResponse { ok: true, state: Some(WmState::default()), ..WmResponse::default() };
                         let _ = w.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).await;
                     }
                 });
@@ -1319,8 +1387,7 @@ mod tests {
                             let resp = WmResponse {
                                 ok: true,
                                 state: Some(sample_state(1, Some("win-1"))),
-                                lease_id: None,
-                                error: None,
+                                ..WmResponse::default()
                             };
                             let mut out = serde_json::to_string(&resp).unwrap();
                             out.push('\n');
@@ -1478,16 +1545,17 @@ mod tests {
                         assert_eq!(mode, DiveMode::Act);
                         assert_eq!(holder, "test-dive");
                         expected_lease = 7;
-                        WmResponse { ok: true, state: None, lease_id: Some(7), error: None }
+                        WmResponse { ok: true, lease_id: Some(7), ..WmResponse::default() }
                     }
-                    WmRequest::DiveInput { lease_id, ops, .. } => {
+                    WmRequest::DiveInput { lease_id, ops, target_window_id, target_pinned } => {
+                        assert_eq!((target_window_id.as_deref(), target_pinned), (Some("42"), true));
                         assert_eq!(lease_id, expected_lease);
                         received_ops += ops.len();
-                        WmResponse { ok: true, state: None, lease_id: None, error: None }
+                        WmResponse { ok: true, ..WmResponse::default() }
                     }
                     WmRequest::DiveRelease { lease_id } => {
                         assert_eq!(lease_id, expected_lease);
-                        WmResponse { ok: true, state: None, lease_id: None, error: None }
+                        WmResponse { ok: true, ..WmResponse::default() }
                     }
                     other => panic!("unexpected request: {other:?}"),
                 };
@@ -1505,10 +1573,10 @@ mod tests {
         assert_eq!(lease.mode(), DiveMode::Act);
 
         lease
-            .send_input(vec![
+            .send_input_to(vec![
                 DiveInputOp::PointerMoveAbs { x: 420.0, y: 260.0 },
                 DiveInputOp::TypeText { text: "hello".into() },
-            ])
+            ], "42")
             .await
             .unwrap();
         lease.release().await.unwrap();

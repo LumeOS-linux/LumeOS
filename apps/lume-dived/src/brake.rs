@@ -19,7 +19,7 @@ use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, NO_FRONT, Pinned, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::scene::Element;
 
@@ -128,12 +128,15 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         Action::Element { touch, .. } => {
             let wm = &st.wm_state;
             let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-            let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
-            if let Some(front) = front.filter(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
+            // Without one nobody knows which window the element is of.
+            let Some(front) = named.or_else(|| wm.windows.iter().find(|w| w.focused)) else {
+                return Err(NO_FRONT.into());
+            };
+            if is_window_blocked(&front.app_id, &front.title, &st.config) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }
             // An app that only takes no orders may still scroll.
-            let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
+            let why = hands_off(front).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
         Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),
@@ -151,14 +154,14 @@ impl HeldLease {
         Self { client, brake }
     }
 
-    /// Sends one batch. A stop while the compositor carries it out ends the wait, and the lease must
+    /// Sends one batch to the window that its step chose. A stop while the compositor carries it out ends the wait, and the lease must
     /// be dropped then, which closes its socket: `return_lease` does so for every stopped task.
-    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, target: Option<String>) -> std::io::Result<()> {
+    pub(crate) async fn send(&mut self, ops: Vec<DiveInputOp>, to: &Pinned) -> std::io::Result<()> {
         let stopped = || std::io::Error::other(STOPPED);
         self.brake.check().map_err(|_| stopped())?;
         tokio::select! {
             biased;
-            sent = self.client.send_input_to(ops, target) => sent,
+            sent = self.client.send_input_to(ops, &to.id) => sent,
             () = self.brake.pulled() => Err(stopped()),
         }
     }
