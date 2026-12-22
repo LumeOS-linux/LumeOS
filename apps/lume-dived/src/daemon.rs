@@ -11721,6 +11721,50 @@ sys.stdin.read()
         pub(crate) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
+    /// The whole way of "abre jogo.sh" from a model: nothing starts before the yes, nor after a no.
+    #[tokio::test]
+    async fn a_file_that_may_run_starts_only_after_the_yes_of_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-runs-{}", std::process::id()));
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        let (file, ran) = (home.join("Downloads/jogo.sh"), home.join("ran"));
+        fs::write(&file, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        HOME.set(Some(home.clone()));
+        let (sock, _) = fake_comp("may-run", "ok");
+        let shared = acting(&sock);
+        // The search has 300 ms, and the machine of the tests may be busy.
+        let open = async || {
+            for _ in 0..20 {
+                shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                shared.lock().await.asked = "abre o arquivo jogo.sh".into();
+                let reply = execute_mcp_open(&shared, None, Some("jogo.sh".into()), vec![]).await;
+                if reply.ok || reply.error.as_deref().is_some_and(|why| why.starts_with("refused")) {
+                    return reply;
+                }
+            }
+            panic!("it is never found");
+        };
+        let alone = open().await;
+        assert!(!alone.ok && alone.error.as_deref().is_some_and(|why| why.starts_with("refused: this is for the user to press")), "{alone:?}");
+        for go in [false, true] {
+            let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+            let user = async {
+                let (question, answer) = tokio::time::timeout(Duration::from_secs(20), hud.recv()).await.expect("a question").unwrap();
+                assert_eq!(question.line(), "Abro «jogo.sh», de «~/Downloads»? Ele pode rodar como programa.");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(!ran.exists(), "not before the yes");
+                answer.send(go).unwrap();
+            };
+            let (reply, ()) = tokio::join!(open(), user);
+            assert_eq!(reply.ok, go, "{reply:?}");
+            let started = (0..200).any(|_| ran.exists() || { std::thread::sleep(Duration::from_millis(if go { 10 } else { 2 })); false });
+            assert_eq!(started, go);
+        }
+        HOME.set(None);
+        let _ = fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn the_apps_of_lumeos_get_clicks_only_from_their_own_place() {
         let home = fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("lume-dived-home-{}", std::process::id()));
@@ -14075,6 +14119,16 @@ sys.stdin.read()
                 assert!(turn.answer.starts_with("Não consegui: ") && turn.answer.contains("Nenhum passo foi concluído."), "{last}: {}", turn.answer);
                 let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.answer);
                 assert!(!all.contains("Pronto") && !all.contains("salvei"), "{last}: {all}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_claim_after_a_yes_that_fell_says_why_and_that_nothing_was_done() {
+            for (i, last) in [r#"{"say":"Pronto."}"#, r#"{"say":"Pronto.","done":true}"#].iter().enumerate() {
+                let turn = run(&format!("fell{i}"), &[CLICK, last], vec![failed(confirm::CHANGED)]).await;
+                assert!(!turn.ok && turn.spoken.is_empty(), "{last}: {}", turn.answer);
+                assert!(turn.answer.contains("a tela mudou depois do seu sim") && turn.answer.contains("Nenhum passo foi concluído."), "{last}: {}", turn.answer);
+                assert!(!turn.answer.contains("Pronto") && !turn.shown.iter().any(|shown| shown.contains("Pronto")), "{last}: {}", turn.answer);
             }
         }
 

@@ -5326,6 +5326,28 @@ pub(crate) mod tests {
                 assert_eq!(dispatch_ops(&shared, &[combo("Delete")]).await.err(), None);
                 assert_eq!(sent(), 3);
                 assert!(refused(&[combo("Delete")]).await.contains("erases"), "one request, one picture");
+                // The user says yes to one picture, and another one is there when the key would go out.
+                for (after, goes) in [("praia.jpg", true), ("gato.jpg", false), ("(2) praia.jpg", false)] {
+                    shared.lock().await.typed = crate::lumeos_apps::Typed::default();
+                    shared.lock().await.asked = "limpa isso".into();
+                    desk.lock().unwrap().title = "praia.jpg";
+                    // each is a request of its own
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    let before = sent();
+                    let mut hud = crate::confirm::tests::cards(&*shared.lock().await);
+                    let user = async {
+                        let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
+                        assert_eq!(question.line(), "Mando «praia.jpg» para a lixeira?");
+                        assert_eq!(sent(), before, "nothing before the yes");
+                        desk.lock().unwrap().title = after;
+                        tokio::time::sleep(Duration::from_millis(260)).await;
+                        answer.send(true).unwrap();
+                    };
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &[combo("Delete")]), user);
+                    assert_eq!(done.is_ok(), goes, "{after}: {done:?}");
+                    assert_eq!(sent(), before + usize::from(goes), "{after}");
+                    drop(hud);
+                }
                 // another picture came after the request: nothing goes out
                 let _ = (viewer.kill(), viewer.wait());
                 let mut viewer = open("lume-viewer", "gato.jpg", "apaga essa foto").await;
