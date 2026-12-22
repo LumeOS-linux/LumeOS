@@ -281,11 +281,23 @@ impl Palette {
             Color::from_rgba(0.059, 0.090, 0.165, a)
         }
     }
+    /// The menu bar on the main screen, in the top bar's own material
+    /// (`lume_ui::palette::PopupGlass`: a 246 gray, 34 in the dark), more
+    /// opaque than the bar's card since the thumbnail has no blur under it.
     fn menu_bar(&self) -> Color {
+        let v = if self.dark { 34 } else { 246 };
+        Color::from_rgba8(v, v, v, 0.82)
+    }
+    /// The hairline at the menu bar's foot, as the top bar's (`bar_hairline`).
+    fn menu_bar_rule(&self) -> Color {
+        Color::from_rgba(0.0, 0.0, 0.0, if self.dark { 0.30 } else { 0.10 })
+    }
+    /// The dots standing for the bar's items: the material's subtle ink.
+    fn menu_bar_ink(&self) -> Color {
         if self.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.30)
+            Color::from_rgba(1.0, 1.0, 1.0, 0.65)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.70)
+            Color::from_rgba(0.0, 0.0, 0.0, 0.60)
         }
     }
 }
@@ -520,6 +532,38 @@ pub fn menu_bar_h(r: Rectangle) -> f32 {
     ((r.height - 2.0 * BEZEL) * 0.045).max(3.0)
 }
 
+/// The menu bar across the top of `inner`, `mb` tall: its top corners round
+/// as the thumbnail's (`corner`), so it never shows past them, and its foot on
+/// a whole physical row with a one-pixel hairline, as the top bar's; three
+/// dots stand for its items (the system chip left, the status and the clock
+/// right) where there is room for them.
+fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corner: f32, pal: &Palette) {
+    let scale = lume_ui::scroll::display_scale().max(1.0);
+    let (x, y, w) = (inner.x, inner.y, inner.width);
+    let foot = (((y + mb) * scale).round() / scale).max(y + 1.0 / scale);
+    let r = corner.min(foot - y).min(w / 2.0);
+    let bar = Path::new(|b| {
+        b.move_to(Point::new(x, foot));
+        b.line_to(Point::new(x, y + r));
+        b.arc_to(Point::new(x, y), Point::new(x + r, y), r);
+        b.line_to(Point::new(x + w - r, y));
+        b.arc_to(Point::new(x + w, y), Point::new(x + w, y + r), r);
+        b.line_to(Point::new(x + w, foot));
+        b.close();
+    });
+    frame.fill(&bar, pal.menu_bar());
+    let px = 1.0 / scale;
+    frame.fill_rectangle(Point::new(x, foot - px), Size::new(w, px), pal.menu_bar_rule());
+    let h = foot - y;
+    if h >= 4.0 && w >= 60.0 {
+        let d = (h * 0.2).clamp(0.8, 1.5);
+        let cy = y + (h - px) / 2.0;
+        for cx in [x + 6.0 + d, x + w - 6.0 - d, x + w - 6.0 - 4.5 * d] {
+            frame.fill(&Path::circle(Point::new(cx, cy), d), pal.menu_bar_ink());
+        }
+    }
+}
+
 /// One screen in `r`: thin bezel, wallpaper, menu bar on the main one, name.
 pub fn screen(
     frame: &mut Frame<cosmic::Renderer>,
@@ -608,7 +652,7 @@ pub fn screen(
         0.0
     };
     if mb > 0.0 {
-        frame.fill_rectangle(inner.position(), Size::new(inner.width, mb), pal.menu_bar());
+        menu_bar(frame, inner, mb, (radius - BEZEL).max(1.5), pal);
     }
     // The bezel: an even-odd ring that also covers the thumbnail's corners.
     let ring = Path::new(|b| {
