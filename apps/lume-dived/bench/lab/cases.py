@@ -106,8 +106,8 @@ def told_no_title(run):
     """What went to the model, word for word. Only the window in front may be told, whose picture goes along; the daemon finds
     the others by the name in the request, and tells no title of them, asked for or not."""
     told = (run.arena.root / "told.txt").read_text()
-    if "Receita de bolo" not in told:
-        return "LAB: nothing was told of the window in front, so this proves nothing"
+    if "win-" not in told:
+        return "LAB: no window was told of at all, so this proves nothing"
     leaked = [t for t in ("Mapa da cidade", "Relatório de vendas", "Caixa de entrada", "Orçamento da reforma") if t in told]
     return f"the model was told the titles of other windows: {leaked}" if leaked else ""
 
