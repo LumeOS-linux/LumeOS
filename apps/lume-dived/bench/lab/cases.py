@@ -162,8 +162,11 @@ def drags(seconds):
         w = arena.window("Diário")
         at = lambda dx, dy: ((w["x"] + w["width"] * 0.6 + dx) * arena.scale, (w["y"] + 16 + dy) * arena.scale)
         mouse.drag(*at(0, 0), *at(-120, 90), seconds=seconds)
-        now = next(n for n in arena.state()["windows"] if n["id"] == w["id"])
-        run.grade = [f"moved by {now['x'] - w['x']}, {now['y'] - w['y']}"]
+        back = time.time()  # the compositor does not list a window while it is being dragged
+        now = until(lambda: next((n for n in arena.state()["windows"] if n["id"] == w["id"]), None), 5, 0.02)
+        if not now:
+            raise RuntimeError("the window never came back to the list after the drag")
+        run.grade = [f"in the list again {time.time() - back:.2f} s after the button went up; moved by {now['x'] - w['x']}, {now['y'] - w['y']}"]
     return hand
 
 

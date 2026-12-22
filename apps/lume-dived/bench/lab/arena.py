@@ -29,7 +29,7 @@ QUIET = ("gstatic.com", "googleapis.com", "mozilla.com", "mozilla.net", "mozilla
          "digicert.com", "clients4.google.com", "optimizationguide-pa.googleapis.com", "apis.google.com")
 # Where browsers, the Claude CLI, the daemon and the bench write by themselves, under the home and /tmp.
 OWN_FILES = (".local/state/claude/locks/",  # left behind when the CLI ends badly; only this folder of it
-             ".cache/", ".pki/", ".mozilla/", ".config/chromium/", ".config/google-chrome/", ".config/dconf/", ".config/ibus/", ".local/share/recently-used.xbel",
+             ".cache/", ".pki/", ".local/share/pki/", ".mozilla/", ".config/chromium/", ".config/google-chrome/", ".config/dconf/", ".config/ibus/", ".local/share/recently-used.xbel",
              ".local/share/applications/", ".config/mimeapps.list", ".claude/", ".claude.json", "dive-", ".org.chromium.", "org.chromium.", ".com.google.Chrome", "com.google.Chrome", "claude-", "node-compile-cache/",
              "mozilla_", "Temp-", ".X", ".font-unix/", ".ICE-unix/", ".XIM-unix/", ".mesa_shader_cache", ".nv/", "dbus-", "hsperfdata", "firefox")
 FIREFOX_PREFS = """
