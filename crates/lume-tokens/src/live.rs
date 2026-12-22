@@ -8,12 +8,13 @@ const FILE: &str = include_str!("../tokens.toml");
 
 /// The tables a program reads from `now()`; the rest it takes from the
 /// constants, built in, until its widgets are written again.
-const FOLLOWED: [&str; 6] = [
+const FOLLOWED: [&str; 7] = [
     "palette.",
     "text.style.",
     "control.",
     "switch.",
     "slider.tahoe_",
+    "select.",
     "stepper.",
 ];
 

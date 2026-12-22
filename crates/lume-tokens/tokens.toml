@@ -317,38 +317,13 @@ outer_pad_x = 6.0
 # The check mark's size (`PopoverRow.qml`: 15 × 0.9).
 check = 14.0
 
-# The dropdown (`shell::select`, `SettingsSelect.qml`).
+# The field that opens a list (`shell::select`): a raised control with the
+# choice in it and two arrows at its end.
 [select]
-# Field height (`SettingsSelect.qml`: `implicitHeight: 24`).
-field_height = 24.0
-# Field corner radius (LumeOS floating control).
-field_radius = 10.0
-# Open list corner radius (`Theme.qml`: `settingsRadius: 12`).
-list_radius = 12.0
-# Max list height before scrolling (`SettingsSelect.qml`: `Math.min(220, ...)`).
-max_list_height = 220.0
-# The field: dark rest and hover (text colour over the card), light
-# hover (text colour over white); its edge (text colour over the fill).
-field_dark_rest = 0.14
-field_dark_hover = 0.20
-field_light_hover = 0.07
-field_edge = { dark = 0.10, light = 0.10 }
-field_edge_w = 1.0
-# The field's insets (`leftMargin 10`, `rightMargin 4..6`), the chevron
-# and the gap before it.
-field_pad_l = 10.0
-field_pad_r = 6.0
-chevron = 16.0
-chevron_gap = 6.0
-# The open list: dark fill (text colour over the card; light is white),
-# shadow alpha, offset and blur, vertical padding, gap under the field.
-list_dark_fill = 0.08
-list_shadow = { dark = 0.25, light = 0.09 }
-list_shadow_y = 2.0
-list_shadow_blur = 10.0
-list_pad_y = 6.0
-list_gap = 4.0
-list_edge_w = 1.0
+pad_l = 12.0
+pad_r = 9.0
+gap = 8.0
+arrows = 13.0
 
 # The − / + stepper (`shell::stepper`): the value between its two buttons, on
 # one plate.
