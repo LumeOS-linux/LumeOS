@@ -30,6 +30,12 @@ M = [
  ("ligar volta a só olhar", dae, "let mode = st.status.mode;", "let mode = DiveMode::Guide;", [D]),
  ("atalho inicia o desativado", hud, 'state.starts_with("disabled") || ', "", [H]),
  ("atalho inicia o desconhecido", hud, "(!known).then_some(NO_SERVICE)", "None", [H]),
+ ("serviço travado passa por ligado", hud, '["active", "activating"].contains(state)', '!state.is_empty() || ["active"].contains(state)', [H]),
+ ("botão mente o modo", hud, 'DiveMode::Act => "Turn on: it clicks and types for you"', 'DiveMode::Act => "Turn on: it only looks "', [H]),
+ ("oferece ligar sem o daemon", hud, "let off = self.daemon_connected && !self.config.enabled;", "let off = !self.config.enabled;", [H]),
+ ("sem modo salvo, age", cfg, 'Stored::Read(file, config) if !file.contains_key("default_mode") =>', 'Stored::Read(file, config) if file.is_empty() && false =>', [C]),
+ ("ilegível volta agindo", cfg, "return Self { unreadable: true, default_mode: DiveMode::Guide,", "return Self { unreadable: true, default_mode: DiveMode::Act,", [C]),
+ ("sem arquivo, age", cfg, "Stored::Absent => Self { default_mode: DiveMode::Guide,", "Stored::Absent => Self { default_mode: DiveMode::Act,", [C]),
 ]
 def test(args, limit):
     t = time.time()
