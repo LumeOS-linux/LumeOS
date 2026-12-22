@@ -3361,6 +3361,17 @@ pub(crate) mod tests {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count()
     }
 
+    /// Waits until lume-comp was sent so many batches. With an end: a test that waits for ever holds the
+    /// machine of everybody else.
+    async fn sent(seen: &std::sync::Mutex<Vec<Value>>, batches: usize) {
+        let enough = async {
+            while inputs(seen) < batches {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), enough).await.expect("the input goes out");
+    }
+
     fn key() -> Vec<DiveInputOp> {
         vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]
     }
@@ -3531,9 +3542,7 @@ pub(crate) mod tests {
         let (sock, seen) = fake_comp("scroll-stop", "ok");
         let shared = acting(&sock);
         assert!(start_prompt_turn(&shared, "rola pra baixo devagar".into(), None, None).await.ok);
-        while inputs(&seen) < 5 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        sent(&seen, 5).await;
         let gate = Arc::clone(&shared.lock().await.lease_gate);
         assert!(gate.try_lock().is_err(), "the scroll has the controls");
         shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
@@ -3563,9 +3572,12 @@ pub(crate) mod tests {
             st.events_tx.subscribe()
         };
         assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
-        while shared.lock().await.lease.is_none() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let leased = async {
+            while shared.lock().await.lease.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), leased).await.expect("it gets the controls");
         assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
         tokio::time::sleep(Duration::from_millis(700)).await;
         {
@@ -3928,12 +3940,15 @@ pub(crate) mod tests {
     /// Starts a turn whose model never answers, and gives the number of its lease.
     async fn turn_that_waits(shared: &Arc<Mutex<SharedState>>) -> u64 {
         assert!(start_prompt_turn(shared, "compara os dois projetos".into(), None, None).await.ok);
-        loop {
-            if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
-                return id;
+        let leased = async {
+            loop {
+                if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        };
+        tokio::time::timeout(Duration::from_secs(5), leased).await.expect("the turn gets the controls")
     }
 
     #[tokio::test]
@@ -4089,9 +4104,7 @@ pub(crate) mod tests {
         let shared = acting(&sock);
         let (lines, mut write) = connect(&shared);
         send_line(&mut write, &slow_scroll()).await;
-        while inputs(&seen) < 5 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        sent(&seen, 5).await;
         drop((lines, write));
         tokio::time::sleep(Duration::from_millis(60)).await;
         let sent = inputs(&seen);
@@ -4601,9 +4614,7 @@ pub(crate) mod tests {
         for (reason, why) in [(DiveAbortReason::DoubleEscape, ESCAPED), (DiveAbortReason::SessionLocked, LOCKED)] {
             let before = inputs(&seen);
             assert!(start_prompt_turn(&shared, "rola pra baixo devagar".into(), None, None).await.ok);
-            while inputs(&seen) < before + 3 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            sent(&seen, before + 3).await;
             {
                 let mut st = shared.lock().await;
                 let id = st.newest_lease;
