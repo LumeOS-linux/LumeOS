@@ -4259,7 +4259,7 @@ async fn run_claude_skydive_loop(
             break;
         }
 
-        let ran_before = log.done_raw.len();
+        let acts_before = shared.lock().await.proof.acts().len();
         let result = run_plan(&shared, &plan, &scene, prompt, turn, &mut log).await;
         screen_cache.invalidate().await;
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -4268,7 +4268,8 @@ async fn run_claude_skydive_loop(
             break;
         }
         // The next question to this process begins with it, in this request or in another.
-        let some = log.done_raw.len() > ran_before;
+        // Also the click and the text of a step that did not get to its end.
+        let some = shared.lock().await.proof.acts().iter().skip(acts_before).any(|act| matches!(act.fate, Some(Fate::Seen | Fate::Ran)));
         let in_doubt = shared.lock().await.proof.is_in_doubt();
         let outcome = match &result {
             Err(Halted::End(error) | Halted::Retry { error, .. }) => outcome_of(error, some, in_doubt),
@@ -9950,7 +9951,7 @@ sys.stdin.read()
         let secret = json!({ "open": { "url": "https://ana:senha123@interno.local/a?token=abc" } });
         type Prepare = fn(&mut SharedState);
         // the plan, the state, the mode, a stop while it answers, and what the next question begins with
-        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 13] = [
+        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 14] = [
             ("refused", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), terminal, None, None, Some("did NOT run. Why: o Dive não abre nem usa terminais")),
             ("address", plan(secret), nothing, None, None, Some("did NOT run. Why: o Dive só abre endereços comuns")),
             ("whole", plan(json!({ "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] })), nothing, None, None, Some("did NOT run. Why: o Dive não usa atalhos")),
@@ -9959,6 +9960,8 @@ sys.stdin.read()
             // it went out, and nobody knows what came of it
             ("lost", plan(json!({ "ops": [{ "type": "key", "key": "fails: timed out" }] })), nothing, None, None, Some(proof::MAY_HAVE_HAPPENED)),
             ("lost-last", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "fails: timed out" }] })), nothing, None, None, Some("the first actions of your last reply ran, and one after them is UNKNOWN")),
+            // the text is there, and only its Enter did not go
+            ("written", plan(json!({ "ops": [{ "type": "type_text", "text": "oi", "submit": true }] })), nothing, None, None, Some("only the first actions of your last reply ran")),
             ("looks", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, Some(DiveMode::Guide), None, Some("did NOT run. Why: the Dive only looks")),
             ("answer", json!({ "say": "São 10 horas." }).to_string(), nothing, None, None, Some("NO action")),
             ("claim", plan(json!({})), nothing, None, None, Some("NO action")),
