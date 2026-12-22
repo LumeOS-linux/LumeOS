@@ -1424,6 +1424,21 @@ impl SctkState {
                                 } else{
                                     layer_surface.surface.set_input_region(None);
                                 }
+                                // The region is double-buffered: committed now, not
+                                // with the next frame, which a surface on its way
+                                // out (or one that draws nothing new, a scrim) may
+                                // never draw, and until then it kept taking the
+                                // presses meant for what is under it (F85). With a
+                                // present already on its way, that one commits it
+                                // (a commit from here could land inside it), as
+                                // `apply_blur` does.
+                                let surface = layer_surface.surface.wl_surface();
+                                if !matches!(
+                                    self.frame_status.get(&surface.id()),
+                                    Some(FrameStatus::RequestedRedraw | FrameStatus::Ready)
+                                ) {
+                                    surface.commit();
+                                }
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::OpaqueZone { id, zone } => {
