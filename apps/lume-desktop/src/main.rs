@@ -18,10 +18,11 @@
 //!   on `Layer::Background`, shows where it lands;
 //! - while icons are dragged, a lift over the whole screen that shows them
 //!   on their way, gone with the drop;
-//! - the menu, the gallery and a notice, each on its own; while the menu
-//!   or the gallery is open, a catcher over the whole screen on
-//!   `Layer::Background` (above the wallpaper, below everything else), so
-//!   that a click on the bare wallpaper closes them.
+//! - the menu (and its submenu), the gallery and a notice, each on its own;
+//! - and over the bare wallpaper, on a connection of its own (`bare`), a
+//!   cover of one transparent pixel that takes the press, the right click
+//!   and the drag where nothing else is, and the selection rectangle drawn
+//!   in subsurfaces of one pixel each: no buffer of the screen's size.
 //!
 //! The compositor's glass is asked only under the cards (`set_blur_region`);
 //! the base asks for none.
@@ -42,6 +43,7 @@
 //! widget (`lume_settings_core::desktop`), live through settings.json; what
 //! is changed here is written back there (`prefs`).
 
+mod bare;
 mod entry;
 mod files;
 mod glass;
@@ -153,7 +155,20 @@ fn over(ms: u64) -> Duration {
     if animated() { Duration::from_millis(ms) } else { Duration::ZERO }
 }
 const MENU_W: f32 = 230.0;
-const GALLERY_W: f32 = 440.0;
+/// The menus' layers: of the popups' material (lume-comp's `_menu`).
+const MENU_NAMESPACE: &str = "lume_desktop_menu";
+/// The gallery's: a popover of the material.
+const GALLERY_NAMESPACE: &str = "lume_desktop_gallery_popover";
+/// The gallery (macOS's «Edit Widgets»): a sheet of the material along the
+/// bottom of the screen, at most this large, this far from the screen's
+/// edges; its list of kinds on the left, the footer with «Done».
+const GALLERY_MAX: Size = Size::new(1240.0, 560.0);
+const GALLERY_INSET: f32 = 16.0;
+const GALLERY_SIDE_W: f32 = 230.0;
+const GALLERY_FOOT_H: f32 = 56.0;
+const GALLERY_RADIUS: f32 = 26.0;
+/// The Dock's distance from the bottom of the screen.
+const DOCK_EDGE: f32 = 8.0;
 const NOTICE: Size = Size::new(440.0, 64.0);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// How long after the last screen came or went the screens are taken as
@@ -163,6 +178,11 @@ const OUTPUTS_SETTLE: Duration = Duration::from_millis(400);
 const PROBE_W: f32 = 1.0;
 /// Under the icons' names, so that they read on any wallpaper.
 const LABEL_SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.6);
+/// The selection rectangle (macOS's, square): a tint of the accent, a white
+/// edge and a ring of the accent outside it, so that it reads on any wallpaper.
+const BAND_FILL: f32 = 0.26;
+const BAND_EDGE: f32 = 0.85;
+const BAND_RING: f32 = 0.55;
 /// An icon's picture: this far below its cell's top, in a plate this wide
 /// around it (the selection's).
 const ICON_TOP: f32 = 6.0;
@@ -184,10 +204,10 @@ const BADGE_SHADOW_BLUR: f32 = 3.0;
 /// centred, this far below the top of the space the bar leaves.
 const TARGET: Size = Size::new(196.0, 44.0);
 const TARGET_TOP: f32 = 12.0;
-/// Edit mode's capsule that ends it, centred at the top; a notice then
-/// comes under it.
-const DONE: Size = Size::new(76.0, 32.0);
-const DONE_GAP: f32 = 8.0;
+/// A menu's column for check marks (its submenus'), and the room between
+/// the gallery's previews.
+const MENU_CHECK_W: f32 = 16.0;
+const GALLERY_PREVIEW_GAP: f32 = 24.0;
 
 /// The widgets' dates (names of days and months, the long date) in
 /// Portuguese: the bar's rule (`LC_TIME` before `LANG`), so the desktop's
@@ -285,8 +305,18 @@ enum Message {
     /// A frame while the widgets turn from one tone to the other.
     ToneFrame,
     Menu(MenuAction),
-    Add(Kind, Span),
     CloseGallery,
+    /// What happened on the bare wallpaper (`bare`).
+    Bare(bare::Event),
+    /// The pointer on a menu's row with a submenu (its index), or on another.
+    SubMenu(Option<usize>),
+    /// The gallery's list: one kind, or all (None).
+    GalleryKind(Option<Kind>),
+    GallerySearch(String),
+    /// The pointer on a preview of the gallery, or off them.
+    GalleryHover(Option<(Kind, Span)>),
+    /// A press on a preview: a click adds it, a drag takes it to the desk.
+    GalleryGrab(Kind, Span),
     NoticeOver(u64),
     OutputsSettled(u64),
     NotOpened(window::Id, String, launch::Refusal),
@@ -295,8 +325,6 @@ enum Message {
     /// The notice's «Undo»: the shortcuts it told of come back.
     Undo,
     Restored(window::Id, Vec<(Undo, Result<(), shortcut::Failure>)>),
-    /// Edit mode's «OK».
-    EndEdit,
     /// A motion of a surface (a widget's, the outline) is over: its number.
     Arrived(window::Id, u64),
     /// A frame of the shadow of a widget picked up or let go.
@@ -325,19 +353,28 @@ struct Undo {
 enum MenuAction {
     Open,
     OpenFolder,
-    AddWidget,
     Arrange,
     Remove(u64),
     Resize(u64, Span),
     /// The selection's shortcuts off the desktop.
     RemoveShortcuts,
-    /// Into edit mode, or out of it.
-    Edit,
+    /// The gallery, and edit mode with it (macOS's «Edit Widgets…»).
+    EditWidgets,
+    /// Settings, at its wallpapers.
+    Wallpaper,
+    /// Settings, at the desktop's.
+    ViewOptions,
+    /// The icons kept in this order (or where they are put: `Sort::None`).
+    Sort(store::Sort),
 }
 
 #[derive(Debug, Clone)]
 enum Row {
     Item(String, MenuAction),
+    /// An item with a check mark when it is what is chosen.
+    Check(String, MenuAction, bool),
+    /// An item that opens a menu of its own beside it.
+    Sub(String, Vec<Row>),
     Sep,
 }
 
@@ -345,10 +382,12 @@ enum Row {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Over {
     Menu,
+    /// The submenu beside the menu's row.
+    SubMenu,
     Gallery,
+    /// A widget taken from the gallery, under the pointer.
+    Ghost,
     Notice,
-    /// Edit mode's «OK».
-    Done,
 }
 
 /// A layer showing a menu, the gallery or a notice over a screen.
@@ -369,6 +408,8 @@ struct Menu {
     surface: window::Id,
     rect: Rectangle,
     rows: Vec<Row>,
+    /// The row whose submenu is open.
+    sub: Option<usize>,
 }
 
 impl Menu {
@@ -377,11 +418,38 @@ impl Menu {
             + rows
                 .iter()
                 .map(|r| match r {
-                    Row::Item(..) => tm::ROW_H,
+                    Row::Item(..) | Row::Check(..) | Row::Sub(..) => tm::ROW_H,
                     Row::Sep => 2.0 * tm::SEP_GAP + tm::SEP_H,
                 })
                 .sum::<f32>()
     }
+
+    /// The submenu open, and where: beside its row, on the side with room.
+    fn submenu(&self, screen: Size) -> Option<(&[Row], Rectangle)> {
+        let at = self.sub?;
+        let Row::Sub(_, rows) = self.rows.get(at)? else { return None };
+        let top = self.rect.y + tm::CARD_PAD + Menu::height(&self.rows[..at]) - 2.0 * tm::CARD_PAD;
+        let h = Menu::height(rows);
+        let right = self.rect.x + self.rect.width - SUBMENU_OVERLAP;
+        let x = if right + MENU_W <= screen.width - 4.0 { right } else { (self.rect.x - MENU_W + SUBMENU_OVERLAP).max(4.0) };
+        let y = (top - tm::CARD_PAD).min(screen.height - h - 4.0).max(4.0);
+        Some((rows, Rectangle::new(Point::new(x, y), Size::new(MENU_W, h))))
+    }
+}
+
+/// How far a submenu goes over its menu's edge (macOS's: they touch).
+const SUBMENU_OVERLAP: f32 = 4.0;
+
+/// A widget being taken from the gallery to the desk.
+struct Taken {
+    kind: Kind,
+    span: Span,
+    /// The gallery's surface, where the pointer is reported.
+    surface: window::Id,
+    /// Where it was pressed and where the pointer is, in the screen's coordinates.
+    at: Point,
+    now: Point,
+    moved: bool,
 }
 
 struct Screen {
@@ -392,6 +460,8 @@ struct Screen {
     /// The output's logical size. Its width is the screen's (nothing here
     /// keeps a side); its height includes the bar's.
     logical: Option<Size>,
+    /// Where the output is among the others (logical px).
+    position: Option<Point>,
     /// The height the bar leaves, once the base was told it.
     usable_h: Option<f32>,
     base: Option<Base>,
@@ -518,8 +588,9 @@ enum Grab {
     Icon(String),
     /// Pressed on a widget: a drag of it.
     Widget { id: u64, start: Rectangle },
-    /// Pressed on nothing: a selection rectangle, added to `base`.
-    Band { base: BTreeSet<String> },
+    /// Pressed on nothing: a selection rectangle, added to `base`; the
+    /// icons it can take and where, as it starts (not at every step).
+    Band { base: BTreeSet<String>, icons: Option<Vec<(String, Rectangle)>> },
 }
 
 struct Press {
@@ -582,12 +653,30 @@ struct Desktop {
     notice_seq: u64,
     overlays: Vec<Overlay>,
     lift: Option<Lift>,
-    /// While the menu or the gallery is open: (its surface, the screen's base).
-    catcher: Option<(window::Id, window::Id)>,
+    /// The gallery's list: the kind shown (None: all), the search, and the
+    /// preview under the pointer.
+    gallery_kind: Option<Kind>,
+    gallery_query: String,
+    gallery_hover: Option<(Kind, Span)>,
+    /// How far above the bottom of the screen the gallery keeps: over the
+    /// Dock, when it is along the bottom.
+    gallery_floor: f32,
+    /// A widget taken from the gallery, while it is.
+    taken: Option<Taken>,
+    /// The press under way started on the bare wallpaper (`bare` draws its
+    /// rectangle itself).
+    bare_press: bool,
+    /// The screen (connector) of the last press on the bare wallpaper: its
+    /// keys are that screen's.
+    bare_screen: Option<String>,
+    /// Menus opened so far: each has its own nets (`bare`).
+    menus: u64,
+    /// Bumped when a drag's rectangle changes the selection.
+    selection_seq: u64,
     /// Each kind's entry as last read from the file or written to it.
     published: [Option<WidgetPref>; WidgetKind::ALL.len()],
-    /// Edit mode, and the screen's base it was asked on (where its «OK»
-    /// and the catcher are).
+    /// Edit mode, and the screen's base it was asked on: while the gallery
+    /// is open, with a «−» on each widget and each shortcut.
     editing: Option<window::Id>,
     /// The shortcuts the notice numbered so can bring back.
     undo: Option<(u64, Vec<Undo>)>,
@@ -646,7 +735,15 @@ impl Application for Desktop {
             notice_seq: 0,
             overlays: Vec::new(),
             lift: None,
-            catcher: None,
+            gallery_kind: None,
+            gallery_query: String::new(),
+            gallery_hover: None,
+            gallery_floor: 0.0,
+            taken: None,
+            bare_press: false,
+            bare_screen: None,
+            menus: 0,
+            selection_seq: 0,
             published: [None; WidgetKind::ALL.len()],
             editing: None,
             undo: None,
@@ -661,7 +758,9 @@ impl Application for Desktop {
 
     fn subscription(&self) -> Subscription<Message> {
         let on = self.config.enabled;
-        let shown = |k: Kind| on && self.config.widgets && self.shown(k);
+        // The gallery's previews are live: the source of each kind it lists runs while it is open.
+        let listed = self.gallery_kinds();
+        let shown = |k: Kind| on && self.config.widgets && (self.shown(k) || listed.contains(&k));
         Subscription::batch([
             event::listen_with(|event, status, id| match event {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => Some(Message::Output(e, output)),
@@ -692,11 +791,9 @@ impl Application for Desktop {
             }),
             lume_ui::theme::subscription().map(Message::Palette),
             Subscription::run(settings_stream),
-            if on && self.config.widgets && *IS_LUME_COMP {
-                Subscription::run(popup_tone_stream)
-            } else {
-                Subscription::none()
-            },
+            // The widgets' tone, and the menus' and the gallery's (of the material too).
+            if on && *IS_LUME_COMP { Subscription::run(popup_tone_stream) } else { Subscription::none() },
+            if on { Subscription::run(bare_stream) } else { Subscription::none() },
             // The widgets turning to another tone draw every frame of its 150 ms.
             if lume_ui::tone::turning() {
                 cosmic::iced::window::frames().map(|_| Message::ToneFrame)
@@ -737,14 +834,34 @@ impl Application for Desktop {
             _ => None,
         };
         let before = ticks.map(|_| self.surfaces_seen());
+        // A step of a drag: of a selection rectangle (drawn by `bare`: only
+        // the files' strip, when the selection changed) or of a widget taken
+        // from the gallery (its ghost, only moved). Nothing else changes with
+        // it: no surface, glass or preference is gone over again.
+        let pointer = matches!(&message, Message::Mouse(_, mouse::Event::CursorMoved { .. }, _));
+        let band = self.press.as_ref().is_some_and(|p| matches!(p.grab, Grab::Band { .. }));
+        if matches!(&message, Message::Bare(bare::Event::Drag { .. })) || (pointer && (band || self.taken.is_some())) {
+            return self.step(message);
+        }
+        // The pointer or the keys on the menus and the gallery: only them.
+        let only = matches!(&message, Message::SubMenu(_) | Message::GalleryHover(_) | Message::GalleryKind(_) | Message::GallerySearch(_))
+            .then(|| self.surfaces_seen());
         let task = self.on_message(message);
         // A move of a widget dragged changes nothing but where lume-comp
         // shows surfaces: what follows has nothing to do.
         if std::mem::take(&mut self.only_motion) {
+            self.track();
             return task;
         }
+        self.track();
         let prefs = self.sync_prefs();
         let tasks = Task::batch([task, prefs, self.sync_drag(), self.sync_surfaces(), self.sync_overlays(), self.sync_glass()]);
+        self.sync_bare();
+        if let Some(seen) = only
+            && self.surfaces_seen() == seen
+        {
+            window::changed(self.overlays.iter().filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu | Over::Gallery)).map(|o| o.id).collect::<Vec<_>>());
+        }
         if let (Some(kinds), Some(before)) = (ticks, before) {
             if self.surfaces_seen() == before {
                 window::changed(self.surfaces_showing(kinds));
@@ -782,6 +899,46 @@ impl Application for Desktop {
 }
 
 impl Desktop {
+    /// A step of a drag (see `update`).
+    fn step(&mut self, message: Message) -> Task<Message> {
+        let seq = self.selection_seq;
+        let task = self.on_message(message);
+        // Said by a press not yet a drag: here, nothing changes either way.
+        self.only_motion = false;
+        self.track();
+        let mut ids: Vec<window::Id> = Vec::new();
+        let ghost = if self.taken.is_some() {
+            // Made as the drag starts, then moved: a layer's margin is
+            // applied on its surface's next commit, so it is drawn again.
+            let t = self.sync_overlays();
+            ids.extend(self.overlays.iter().filter(|o| o.kind == Over::Ghost).map(|o| o.id));
+            t
+        } else {
+            Task::none()
+        };
+        if self.selection_seq != seq {
+            ids.extend(self.screens.iter().filter_map(|s| s.base.as_ref().map(|b| b.id)));
+        }
+        let (band, drag_band) = self.wanted_band();
+        bare::want_band(band, drag_band);
+        window::changed(ids);
+        Task::batch([task, ghost])
+    }
+
+    /// What follows from the rest, after every message: the pointer is
+    /// tracked while something is held or carried (and only then), a press
+    /// on the bare wallpaper is over with the press, a widget is carried
+    /// only out of an open gallery.
+    fn track(&mut self) {
+        if self.gallery.is_none() {
+            self.taken = None;
+        }
+        if self.press.is_none() {
+            self.bare_press = false;
+        }
+        TRACKING.store(self.press.is_some() || self.taken.is_some(), Ordering::Relaxed);
+    }
+
     fn on_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Output(event, output) => self.on_output(event, output),
@@ -791,9 +948,14 @@ impl Desktop {
                 if let Some(o) = self.overlays.iter().position(|o| o.id == id).map(|at| self.overlays.remove(at)) {
                     match o.kind {
                         Over::Menu => self.menu = None,
-                        Over::Gallery => self.gallery = None,
+                        Over::SubMenu => {
+                            if let Some(m) = self.menu.as_mut() {
+                                m.sub = None;
+                            }
+                        }
+                        Over::Gallery => self.close_gallery(),
+                        Over::Ghost => self.taken = None,
                         Over::Notice => self.notice = None,
-                        Over::Done => self.editing = None,
                     }
                 }
                 Task::none()
@@ -813,9 +975,6 @@ impl Desktop {
                 }
                 if self.outline.as_ref().is_some_and(|o| o.id == id) {
                     self.outline = None;
-                }
-                if self.catcher.is_some_and(|(c, _)| c == id) {
-                    self.catcher = None;
                 }
                 self.forget_gone();
                 Task::none()
@@ -880,6 +1039,10 @@ impl Desktop {
                 let config = Config::read();
                 let was = self.config;
                 self.config = config;
+                // The widgets off: no gallery to add them from.
+                if self.gallery.is_some() && !(config.enabled && config.widgets) {
+                    self.close_gallery();
+                }
                 if !config.enabled {
                     self.menu = None;
                     self.gallery = None;
@@ -898,7 +1061,8 @@ impl Desktop {
                 if !turned {
                     return Task::none();
                 }
-                let ids: Vec<window::Id> = self.screens.iter().flat_map(|s| s.cards.iter().map(|c| c.id)).collect();
+                let mut ids: Vec<window::Id> = self.screens.iter().flat_map(|s| s.cards.iter().map(|c| c.id)).collect();
+                ids.extend(self.overlays.iter().filter(|o| o.kind == Over::Ghost).map(|o| o.id));
                 Task::batch(ids.into_iter().map(|id| lens(id, material)))
             }
             // Every widget shares the namespace, so one tone for them all (the
@@ -916,16 +1080,37 @@ impl Desktop {
             }
             Message::ToneFrame => Task::none(),
             Message::Menu(action) => self.on_menu(action),
-            Message::Add(kind, span) => {
-                let Some((id, i)) = self.gallery.take().and_then(|id| Some((id, self.screen_of(id)?))) else { return Task::none() };
-                if self.add_widget(i, kind, span) {
-                    Task::none()
-                } else {
-                    self.tell(id, tr("Não há lugar livre para esse widget", "There is no free place for this widget").to_string())
-                }
-            }
             Message::CloseGallery => {
-                self.gallery = None;
+                self.close_gallery();
+                Task::none()
+            }
+            Message::Bare(event) => self.on_bare(event),
+            Message::SubMenu(at) => {
+                if let Some(m) = self.menu.as_mut() {
+                    m.sub = at.filter(|i| matches!(m.rows.get(*i), Some(Row::Sub(..))));
+                }
+                Task::none()
+            }
+            Message::GalleryKind(kind) => {
+                self.gallery_kind = kind;
+                Task::none()
+            }
+            Message::GallerySearch(query) => {
+                self.gallery_query = query;
+                Task::none()
+            }
+            Message::GalleryHover(over) => {
+                self.gallery_hover = over;
+                Task::none()
+            }
+            Message::GalleryGrab(kind, span) => {
+                let Some(o) = self.overlays.iter().find(|o| o.kind == Over::Gallery) else { return Task::none() };
+                let Some((on, p)) = *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) else { return Task::none() };
+                if on != o.id {
+                    return Task::none();
+                }
+                let at = p + Vector::new(o.area.x, o.area.y);
+                self.taken = Some(Taken { kind, span, surface: o.id, at, now: at, moved: false });
                 Task::none()
             }
             Message::NoticeOver(seq) => {
@@ -944,10 +1129,6 @@ impl Desktop {
             Message::Removed(on, done) => self.on_removed(on, done),
             Message::Undo => self.undo_removal(),
             Message::Restored(on, done) => self.on_restored(on, done),
-            Message::EndEdit => {
-                self.editing = None;
-                Task::none()
-            }
             Message::Arrived(id, n) => self.arrived(id, n),
             Message::LiftFrame(id) => {
                 // Only the surface of the shadow changes, and nothing else.
@@ -976,6 +1157,7 @@ impl Desktop {
                     make: String::new(),
                     model: String::new(),
                     logical: None,
+                    position: None,
                     usable_h: None,
                     base: None,
                     cards: Vec::new(),
@@ -985,6 +1167,7 @@ impl Desktop {
                     s.make = info.make.clone();
                     s.model = info.model.clone();
                     s.logical = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
+                    s.position = info.logical_position.map(|(x, y)| Point::new(x as f32, y as f32));
                 }
                 self.screens.push(s);
             }
@@ -994,6 +1177,7 @@ impl Desktop {
                     s.make = info.make.clone();
                     s.model = info.model.clone();
                     s.logical = info.logical_size.map(|(w, h)| Size::new(w as f32, h as f32));
+                    s.position = info.logical_position.map(|(x, y)| Point::new(x as f32, y as f32));
                 }
             }
             OutputEvent::Removed => {
@@ -1219,40 +1403,7 @@ impl Desktop {
             window::all_changed();
         }
         tasks.push(self.sync_lift());
-        tasks.push(self.sync_catcher());
         Task::batch(tasks)
-    }
-
-    /// The catcher, over the screen whose menu or gallery is open, or that
-    /// edit mode was asked on (a click on the bare wallpaper ends it).
-    fn sync_catcher(&mut self) -> Task<Message> {
-        let open = self.menu.as_ref().map(|m| m.surface).or(self.gallery).or(self.editing);
-        let want = open.and_then(|on| self.screen_of(on)).and_then(|i| Some((self.base_id(i)?, self.screens[i].output.clone())));
-        match (self.catcher, want) {
-            (Some((_, owner)), Some((base, _))) if owner == base => Task::none(),
-            (had, want) => {
-                let mut tasks: Vec<Task<Message>> = had.iter().map(|(id, _)| destroy_layer_surface(*id)).collect();
-                self.catcher = None;
-                if let Some((base, output)) = want {
-                    let id = window::Id::unique();
-                    tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
-                        id,
-                        layer: Layer::Background,
-                        keyboard_interactivity: KeyboardInteractivity::None,
-                        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-                        output: IcedOutput::Output(output),
-                        namespace: NAMESPACE.to_string(),
-                        size: Some((None, None)),
-                        exclusive_zone: 0,
-                        size_limits: Limits::NONE.min_width(1.0).min_height(1.0).max_width(16384.0).max_height(16384.0),
-                        ..Default::default()
-                    }));
-                    tasks.push(set_blur_region(id, Some(Vec::new())).discard());
-                    self.catcher = Some((id, base));
-                }
-                Task::batch(tasks)
-            }
-        }
     }
 
     /// The lift: over the whole screen while icons are dragged on it, and
@@ -1315,8 +1466,7 @@ impl Desktop {
     /// The screen a surface of ours is on, and where its top left corner is
     /// on that screen: what turns a point on it into the screen's.
     fn origin(&self, surface: window::Id) -> Option<(usize, Vector)> {
-        let whole = self.lift.as_ref().filter(|l| l.id == surface).map(|l| l.owner);
-        if let Some(owner) = whole.or(self.catcher.filter(|(c, _)| *c == surface).map(|(_, owner)| owner)) {
+        if let Some(owner) = self.lift.as_ref().filter(|l| l.id == surface).map(|l| l.owner) {
             let i = self.screens.iter().position(|s| s.base.as_ref().is_some_and(|b| b.id == owner))?;
             return Some((i, Vector::ZERO));
         }
@@ -1599,6 +1749,13 @@ impl Desktop {
         let (entries, device) = listing.map_or((Vec::new(), None), |l| (l.entries, Some(l.device)));
         self.entries = entries;
         self.scanned = true;
+        // Kept in an order: each file in its place in it, a new one too.
+        if !self.store.sort.is_none() {
+            self.sort_entries();
+            if let Some(i) = self.primary() {
+                self.mon(i).icons.clear();
+            }
+        }
         let names: HashSet<&str> = self.entries.iter().map(|e| e.name.as_str()).collect();
         self.selected.retain(|n| names.contains(n.as_str()));
         // A file gone takes its place with it, but only when the folder is
@@ -1629,6 +1786,27 @@ impl Desktop {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// The files in the order chosen (`Sort::None`: as listed, folders
+    /// first and by name, as Files has them). Newest and largest first, as
+    /// macOS's.
+    fn sort_entries(&mut self) {
+        use cosmic_files::item::ItemMetadata;
+        use std::cmp::Reverse;
+        use store::Sort;
+        let size = |e: &Entry| match &e.metadata {
+            ItemMetadata::Path { metadata, .. } if !metadata.is_dir() => metadata.len(),
+            _ => 0,
+        };
+        let by_name = |a: &Entry, b: &Entry| cosmic_files::localize::LANGUAGE_SORTER.compare(&a.label, &b.label).then_with(|| a.name.cmp(&b.name));
+        let dirs_first = |a: &Entry, b: &Entry| b.metadata.is_dir().cmp(&a.metadata.is_dir());
+        match self.store.sort {
+            Sort::None | Sort::Name => self.entries.sort_by(|a, b| dirs_first(a, b).then_with(|| by_name(a, b))),
+            Sort::Kind => self.entries.sort_by(|a, b| dirs_first(a, b).then_with(|| a.mime.essence_str().cmp(b.mime.essence_str())).then_with(|| by_name(a, b))),
+            Sort::Modified => self.entries.sort_by(|a, b| Reverse(a.modified).cmp(&Reverse(b.modified)).then_with(|| by_name(a, b))),
+            Sort::Size => self.entries.sort_by(|a, b| dirs_first(b, a).then_with(|| Reverse(size(a)).cmp(&Reverse(size(b)))).then_with(|| by_name(a, b))),
+        }
     }
 
     /// Opens the selection. What each click does is decided off the UI
@@ -1815,6 +1993,9 @@ impl Desktop {
     /// screen's coordinates (where everything is laid out). While a button
     /// is held, the surface pressed on keeps the pointer, also off itself.
     fn on_mouse(&mut self, id: window::Id, event: mouse::Event, status: event::Status) -> Task<Message> {
+        if self.taken.as_ref().is_some_and(|t| t.surface == id) {
+            return self.on_taken(event);
+        }
         let Some((i, origin)) = self.origin(id) else { return Task::none() };
         match event {
             mouse::Event::CursorMoved { position } => self.drag_to(id, position + origin),
@@ -1824,27 +2005,7 @@ impl Desktop {
                     return Task::none();
                 }
                 let Some(at) = cursor_on(id).map(|p| p + origin) else { return Task::none() };
-                // The menu and the gallery are layers of their own: a click on
-                // the desktop is outside them, and only closes them.
-                if self.menu.take().is_some() | self.gallery.take().is_some() {
-                    return Task::none();
-                }
-                // A widget settling is not yet where it is seen, nor where it
-                // takes the pointer: a click waits for it to be there (for as
-                // long as that takes at most, whatever comes or not).
-                if self.settling.is_some_and(|until| Instant::now() < until)
-                    && self.screens[i].cards.iter().any(|c| c.pending.is_some() || c.raised)
-                {
-                    return Task::none();
-                }
-                match button {
-                    mouse::Button::Left => self.left_press(i, id, at),
-                    mouse::Button::Right => {
-                        self.right_press(i, at);
-                        Task::none()
-                    }
-                    _ => Task::none(),
-                }
+                self.pressed(i, id, at, button)
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => self.release(),
             // The surface pressed on keeps the pointer until the button is
@@ -1860,6 +2021,315 @@ impl Desktop {
         TRACKING.store(false, Ordering::Relaxed);
         self.press = None;
         self.let_go(false)
+    }
+
+    /// A press on screen `i` (on its surface `id`), at `at` in its coordinates.
+    fn pressed(&mut self, i: usize, id: window::Id, at: Point, button: mouse::Button) -> Task<Message> {
+        // The menu is a layer of its own: a click outside it only closes it,
+        // a right one opens it again there (as macOS's). (With `bare`, the
+        // menu's nets take those presses first: see `Event::Outside`.)
+        if self.menu.take().is_some() && button != mouse::Button::Right {
+            return Task::none();
+        }
+        // While the gallery is open the desk is edited (a «−», a drag); a
+        // click on nothing closes it, as macOS's.
+        if self.gallery.is_some() && matches!(self.hit(i, at), Hit::Empty) {
+            self.close_gallery();
+            return Task::none();
+        }
+        // A widget settling is not yet where it is seen, nor where it
+        // takes the pointer: a click waits for it to be there (for as
+        // long as that takes at most, whatever comes or not).
+        if self.settling.is_some_and(|until| Instant::now() < until)
+            && self.screens[i].cards.iter().any(|c| c.pending.is_some() || c.raised)
+        {
+            return Task::none();
+        }
+        match button {
+            mouse::Button::Left => self.left_press(i, id, at),
+            mouse::Button::Right => {
+                self.right_press(i, at);
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// What happened on the bare wallpaper: as on the screen's own surface,
+    /// in its coordinates.
+    fn on_bare(&mut self, event: bare::Event) -> Task<Message> {
+        let screen_named = |this: &Self, name: &str| this.screens.iter().position(|s| s.connector.as_deref() == Some(name));
+        match event {
+            bare::Event::Press { screen, button, x, y, shift, ctrl } => {
+                let Some(i) = screen_named(self, &screen) else { return Task::none() };
+                let Some(base) = self.base_id(i) else { return Task::none() };
+                {
+                    let mut m = MODIFIERS.lock().unwrap_or_else(|e| e.into_inner());
+                    m.set(keyboard::Modifiers::SHIFT, shift);
+                    m.set(keyboard::Modifiers::CTRL, ctrl);
+                }
+                self.bare_screen = Some(screen.to_string());
+                let button = match button {
+                    bare::Button::Left => mouse::Button::Left,
+                    bare::Button::Right => mouse::Button::Right,
+                };
+                let task = self.pressed(i, base, Point::new(x, y), button);
+                self.bare_press = self.press.as_ref().is_some_and(|p| p.surface == base);
+                task
+            }
+            bare::Event::Drag { screen, x, y } => {
+                let Some(base) = screen_named(self, &screen).and_then(|i| self.base_id(i)) else { return Task::none() };
+                if self.bare_press {
+                    let _ = self.drag_to(base, Point::new(x, y));
+                }
+                Task::none()
+            }
+            bare::Event::Release { .. } => {
+                if !std::mem::take(&mut self.bare_press) {
+                    return Task::none();
+                }
+                self.release()
+            }
+            // A press out of the menu, on its net: the menu closes (the nets
+            // are down already) and the press goes no further, as macOS's;
+            // a right one on the bare desk opens the menu there.
+            bare::Event::Outside { screen, button, x, y, on_desk } => {
+                self.menu = None;
+                let at = Point::new(x, y);
+                if button == bare::Button::Right
+                    && on_desk
+                    && let Some(i) = screen_named(self, &screen)
+                    && let Some(size) = self.size(i)
+                    && !dock_strip(size, &lume_shell_core::dock::DockConfig::read()).is_some_and(|d| d.contains(at))
+                {
+                    self.right_press(i, at);
+                }
+                Task::none()
+            }
+            // A menu does not stay over another workspace.
+            bare::Event::Workspace => {
+                self.menu = None;
+                Task::none()
+            }
+            bare::Event::Key(key) => {
+                let named = self.bare_screen.as_deref().and_then(|n| screen_named(self, n));
+                let Some(base) = named.or_else(|| self.primary()).and_then(|i| self.base_id(i)) else { return Task::none() };
+                use keyboard::key::Named;
+                let (key, modifiers) = match key {
+                    bare::Key::Escape => (keyboard::Key::Named(Named::Escape), keyboard::Modifiers::empty()),
+                    bare::Key::Enter => (keyboard::Key::Named(Named::Enter), keyboard::Modifiers::empty()),
+                    bare::Key::SelectAll => (keyboard::Key::Character("a".into()), keyboard::Modifiers::CTRL),
+                };
+                self.on_key(base, key, modifiers, event::Status::Ignored)
+            }
+            bare::Event::Gone => Task::none(),
+        }
+    }
+
+    /// What the covers of the bare wallpaper should be: one on each screen
+    /// shown, with holes where the desktop's other surfaces take the pointer;
+    /// a net on each while a menu is open, with holes for its cards; and the
+    /// rectangle of a drag that started on the files' strip.
+    fn sync_bare(&self) {
+        let mut wanted = bare::Wanted::default();
+        if self.config.enabled {
+            for (i, s) in self.screens.iter().enumerate() {
+                let (Some(name), Some(size), Some(base)) = (s.connector.as_ref(), self.size(i), s.base.as_ref()) else { continue };
+                let mut holes = Vec::new();
+                if base.files {
+                    holes.push(bare::Rect::around(size.width - base.width, 0.0, base.width, size.height));
+                }
+                for c in &s.cards {
+                    holes.extend(c.input.iter().map(|r| bare::Rect::around(c.area.x + r.x, c.area.y + r.y, r.width, r.height)));
+                }
+                for o in self.overlays.iter().filter(|o| o.input && o.owner == base.id) {
+                    holes.push(bare::Rect::around(o.card.x, o.card.y, o.card.width, o.card.height));
+                }
+                // The bar's height: where the screen starts on its output.
+                let top = s.logical.map_or(0.0, |l| l.height - size.height).max(0.0).round() as i32;
+                wanted.screens.push(bare::Screen { name: name.clone(), holes, top });
+            }
+            if let Some(m) = &self.menu
+                && let Some(name) = self.screen_of(m.surface).and_then(|i| self.screens[i].connector.clone())
+            {
+                let holes = self
+                    .overlays
+                    .iter()
+                    .filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu))
+                    .map(|o| bare::Rect::around(o.card.x, o.card.y, o.card.width, o.card.height))
+                    .collect();
+                wanted.net = Some(bare::Net { screen: name, holes, menu: self.menus });
+            }
+        }
+        (wanted.band, wanted.drag_band) = self.wanted_band();
+        let a = self.palette.accent;
+        wanted.look = bare::Look {
+            fill: bare::Rgba([a.r, a.g, a.b, BAND_FILL]),
+            edge: bare::Rgba([1.0, 1.0, 1.0, BAND_EDGE]),
+            ring: bare::Rgba([a.r, a.g, a.b, BAND_RING]),
+        };
+        bare::want(wanted);
+    }
+
+    /// The selection rectangle `bare` draws: the app's (a drag that started
+    /// on the files' strip), and whether the press on a cover is a selection.
+    fn wanted_band(&self) -> (Option<(String, bare::Rect)>, bool) {
+        let band = self.press.as_ref().filter(|p| matches!(p.grab, Grab::Band { .. }));
+        let drag_band = self.bare_press && band.is_some();
+        let app = band
+            .filter(|p| !self.bare_press && p.moved)
+            .and_then(|p| {
+                let name = self.screen_of(p.surface).and_then(|i| self.screens[i].connector.clone())?;
+                let r = layout::band(p.at, p.now);
+                Some((name, bare::Rect::around(r.x, r.y, r.width, r.height).solid()))
+            });
+        (app, drag_band)
+    }
+
+    // --- The gallery ----------------------------------------------------
+
+    fn open_gallery(&mut self, on: window::Id) {
+        use lume_shell_core::dock;
+        let d = dock::DockConfig::read();
+        self.gallery_floor =
+            if d.enabled && d.primary_position == dock::DockPosition::Bottom { dock::plate_depth(d.icon_size) + DOCK_EDGE } else { 0.0 };
+        self.gallery = Some(on);
+        self.editing = Some(on);
+        self.gallery_kind = None;
+        self.gallery_query.clear();
+        self.gallery_hover = None;
+    }
+
+    /// «Done»: the gallery and edit mode end together. What it drew and
+    /// sampled for its previews goes with it: only the desk's widgets keep
+    /// their documents, and the CPU's history only while one shows it.
+    fn close_gallery(&mut self) {
+        self.gallery = None;
+        self.editing = None;
+        self.taken = None;
+        self.gallery_hover = None;
+        self.gallery_query.clear();
+        lume_ui::tone::forget(GALLERY_NAMESPACE);
+        // On the material or not as the desk draws them (`widgets::view`).
+        let material = self.widget_data(&[]).material().is_some();
+        let in_use: Vec<(Kind, Span, bool)> = (0..self.screens.len())
+            .filter(|i| self.screens[*i].base.is_some())
+            .filter_map(|i| self.store.monitors.get(&self.key(i)))
+            .flat_map(|m| m.widgets.iter().filter(|w| !w.hidden).map(|w| (w.kind, w.span, material)))
+            .collect();
+        widgets::keep_only(&in_use);
+        if !self.shown(Kind::System) {
+            self.samples.clear();
+            self.sampled = None;
+        }
+    }
+
+    /// The kinds the gallery lists now (none while it is closed).
+    fn gallery_kinds(&self) -> Vec<Kind> {
+        if self.gallery.is_some() { gallery_kinds(self.gallery_kind, &self.gallery_query) } else { Vec::new() }
+    }
+
+    /// A click on a preview: the widget in the first free place.
+    fn add_from_gallery(&mut self, kind: Kind, span: Span) -> Task<Message> {
+        let Some((id, i)) = self.gallery.and_then(|id| Some((id, self.screen_of(id)?))) else { return Task::none() };
+        if self.add_widget(i, kind, span) {
+            Task::none()
+        } else {
+            self.tell(id, tr("Não há lugar livre para esse widget", "There is no free place for this widget").to_string())
+        }
+    }
+
+    /// The pointer while a widget is taken from the gallery: it follows,
+    /// and where it is let go it is put (on the gallery, nowhere).
+    fn on_taken(&mut self, event: mouse::Event) -> Task<Message> {
+        let Some(t) = self.taken.as_mut() else { return Task::none() };
+        let area = self.overlays.iter().find(|o| o.id == t.surface).map(|o| (o.area, o.card));
+        let Some((area, card)) = area else {
+            self.taken = None;
+            return Task::none();
+        };
+        match event {
+            mouse::Event::CursorMoved { position } => {
+                t.now = position + Vector::new(area.x, area.y);
+                if !t.moved && (t.now - t.at).x.hypot((t.now - t.at).y) >= DRAG_START {
+                    t.moved = true;
+                }
+                Task::none()
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                TRACKING.store(false, Ordering::Relaxed);
+                let Some(t) = self.taken.take() else { return Task::none() };
+                if !t.moved {
+                    return self.add_from_gallery(t.kind, t.span);
+                }
+                if card.contains(t.now) {
+                    return Task::none();
+                }
+                let (kind, span) = (t.kind, t.span);
+                // Put back to see where it is let go.
+                self.taken = Some(t);
+                let target = self.taken_at();
+                self.taken = None;
+                let (Some(id), Some((i, at))) = (self.gallery, target) else { return Task::none() };
+                if self.place_at(i, kind, span, at) {
+                    Task::none()
+                } else {
+                    self.tell(id, tr("Não há lugar livre aí para esse widget", "There is no room there for this widget").to_string())
+                }
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Where a widget taken from the gallery is: the screen under the
+    /// pointer, and the point on it.
+    fn taken_at(&self) -> Option<(usize, Point)> {
+        let t = self.taken.as_ref()?;
+        let i = self.gallery.and_then(|g| self.screen_of(g))?;
+        let screens: Vec<Option<(Point, Size, f32)>> = (0..self.screens.len())
+            .map(|j| {
+                let s = &self.screens[j];
+                let (pos, logical, size) = (s.position?, s.logical?, self.size(j)?);
+                Some((pos, logical, logical.height - size.height))
+            })
+            .collect();
+        Some(screen_under(&screens, i, t.now))
+    }
+
+    /// Where a widget taken from the gallery is drawn: its card centred on
+    /// the pointer, kept on the screen as `place_at` keeps it.
+    fn ghost(&self) -> Option<(usize, Rectangle)> {
+        let t = self.taken.as_ref().filter(|t| t.moved)?;
+        let (j, at) = self.taken_at()?;
+        let size = self.size(j)?;
+        let item = t.span.size();
+        let m = layout::MARGIN;
+        let x = (at.x - item.width / 2.0).clamp(m, (size.width - item.width - m).max(m)).round();
+        let y = (at.y - item.height / 2.0).clamp(m, (size.height - item.height - m).max(m)).round();
+        Some((j, Rectangle::new(Point::new(x, y), item)))
+    }
+
+    /// A new widget of `kind` and `span` let go centred on `at`: it lands
+    /// as a widget dragged does (`layout::landing`), and the widgets in its
+    /// way make room (`layout::make_room`). False when there is none.
+    fn place_at(&mut self, i: usize, kind: Kind, span: Span, at: Point) -> bool {
+        let Some(size) = self.size(i) else { return false };
+        let item = span.size();
+        let seen = Rectangle::new(Point::new(at.x - item.width / 2.0, at.y - item.height / 2.0), item);
+        let kept: Vec<(u64, Rectangle)> = self.widget_rects(i).into_iter().map(|(w, r)| (w.id, r)).collect();
+        let rects: Vec<Rectangle> = kept.iter().map(|(_, r)| *r).collect();
+        let landing = layout::landing(seen, size, &rects, widgets::PITCH, widgets::GAP);
+        let Some(room) = layout::make_room(landing, &kept, size, widgets::GAP) else { return false };
+        for w in self.mon(i).widgets.iter_mut() {
+            if let Some((_, r)) = room.iter().find(|(v, r)| *v == w.id && kept.iter().any(|(k, q)| k == v && q != r)) {
+                w.spot = Spot::of(*r, size);
+            }
+        }
+        let id = self.store.take_id();
+        self.mon(i).widgets.push(Placed { id, kind, span, spot: Spot::of(landing, size), hidden: false });
+        self.keep_cells();
+        self.store.save();
+        true
     }
 
     fn left_press(&mut self, i: usize, id: window::Id, at: Point) -> Task<Message> {
@@ -1903,7 +2373,7 @@ impl Desktop {
                 if !ctrl && !shift {
                     self.selected.clear();
                 }
-                Grab::Band { base: self.selected.clone() }
+                Grab::Band { base: self.selected.clone(), icons: None }
             }
         };
         self.press = Some(Press { surface: id, at, now: at, grab, moved: false });
@@ -1926,20 +2396,32 @@ impl Desktop {
         if let Grab::Widget { id: widget, start } = press.grab {
             return self.drag_widget(widget, start);
         }
-        if let Grab::Band { base } = &press.grab {
-            let band = layout::band(press.at, press.now);
-            let base = base.clone();
-            let Some(i) = self.screen_of(id) else { return Task::none() };
-            let Some((_, arr, _)) = self.arrangement(i) else { return Task::none() };
-            let mut selected = base;
-            for (idx, _, rect) in &arr.icons {
-                if layout::overlaps(icon_area(*rect), band) {
-                    selected.insert(self.entries[*idx].name.clone());
-                }
+        let band = layout::band(press.at, press.now);
+        if matches!(press.grab, Grab::Band { icons: None, .. }) {
+            let areas = self.icon_areas(id);
+            if let Some(Press { grab: Grab::Band { icons, .. }, .. }) = self.press.as_mut() {
+                *icons = Some(areas);
             }
-            self.selected = selected;
         }
+        let Some(Press { grab: Grab::Band { base, icons: Some(icons) }, .. }) = self.press.as_ref() else { return Task::none() };
+        // The selection is the base and what the rectangle takes: built
+        // again only when an icon goes in or out.
+        let taken = |(name, area): &(String, Rectangle)| base.contains(name) || layout::overlaps(*area, band);
+        if icons.iter().all(|i| taken(i) == self.selected.contains(&i.0)) {
+            return Task::none();
+        }
+        let mut selected = base.clone();
+        selected.extend(icons.iter().filter(|i| taken(i)).map(|(n, _)| n.clone()));
+        self.selected = selected;
+        self.selection_seq += 1;
         Task::none()
+    }
+
+    /// The icons on the screen of surface `id`, by name, with what of them
+    /// a selection rectangle takes.
+    fn icon_areas(&self, id: window::Id) -> Vec<(String, Rectangle)> {
+        let Some((_, arr, _)) = self.screen_of(id).and_then(|i| self.arrangement(i)) else { return Vec::new() };
+        arr.icons.iter().map(|(idx, _, rect)| (self.entries[*idx].name.clone(), icon_area(*rect))).collect()
     }
 
     /// The card of widget `id` on screen `i`.
@@ -2356,6 +2838,8 @@ impl Desktop {
             return;
         }
         let selected = self.selected.clone();
+        // Put by hand: no longer kept in an order (as macOS's).
+        self.store.sort = store::Sort::None;
         let monitor = self.mon(i);
         monitor.icons.retain(|n, c| selected.contains(n) || !targets.contains(c));
         for (name, cell) in moved {
@@ -2366,10 +2850,7 @@ impl Desktop {
     }
 
     fn right_press(&mut self, i: usize, at: Point) {
-        let edit = Row::Item(
-            if self.editing.is_some() { tr("Concluir a edição", "Done editing") } else { tr("Editar a Mesa", "Edit desktop") }.into(),
-            MenuAction::Edit,
-        );
+        let edit = Row::Item(tr("Editar widgets…", "Edit Widgets…").into(), MenuAction::EditWidgets);
         let rows = match self.hit(i, at) {
             Hit::Icon(name) | Hit::IconBadge(name) => {
                 if !self.selected.contains(&name) {
@@ -2399,26 +2880,39 @@ impl Desktop {
                     .map(|s| Row::Item(format!("{} {}", tr("Tamanho:", "Size:"), s.name(*PT)), MenuAction::Resize(wid, *s)))
                     .collect();
                 rows.push(Row::Sep);
-                rows.push(Row::Item(tr("Adicionar widget…", "Add widget…").into(), MenuAction::AddWidget));
                 rows.push(Row::Item(tr("Remover widget", "Remove widget").into(), MenuAction::Remove(wid)));
                 rows.push(Row::Sep);
                 rows.push(edit);
                 rows
             }
+            // macOS's desktop menu, with what the desktop has (see the F75 report).
             Hit::Empty => {
-                let mut rows = Vec::new();
+                let mut rows = vec![Row::Item(tr("Alterar papel de parede…", "Change Wallpaper…").into(), MenuAction::Wallpaper)];
                 if self.config.widgets {
-                    rows.push(Row::Item(tr("Adicionar widget…", "Add widget…").into(), MenuAction::AddWidget));
-                }
-                if self.files_on(i) {
-                    rows.push(Row::Item(tr("Organizar ícones", "Clean up icons").into(), MenuAction::Arrange));
-                }
-                if !rows.is_empty() {
                     rows.push(edit);
                 }
                 if self.files_on(i) {
+                    use store::Sort;
+                    let now = self.store.sort;
+                    let by = |label: (&'static str, &'static str), sort: Sort| Row::Check(tr(label.0, label.1).into(), MenuAction::Sort(sort), now == sort);
                     rows.push(Row::Sep);
-                    rows.push(Row::Item(tr("Abrir a pasta no Arquivos", "Open the folder in Files").into(), MenuAction::OpenFolder));
+                    rows.push(Row::Sub(
+                        tr("Ordenar por", "Sort By").into(),
+                        vec![
+                            by(("Nenhum", "None"), Sort::None),
+                            Row::Sep,
+                            by(("Nome", "Name"), Sort::Name),
+                            by(("Tipo", "Kind"), Sort::Kind),
+                            by(("Data de modificação", "Date Modified"), Sort::Modified),
+                            by(("Tamanho", "Size"), Sort::Size),
+                        ],
+                    ));
+                    rows.push(Row::Item(tr("Arrumar", "Clean Up").into(), MenuAction::Arrange));
+                }
+                rows.push(Row::Item(tr("Mostrar opções de visualização", "Show View Options").into(), MenuAction::ViewOptions));
+                if self.files_on(i) {
+                    rows.push(Row::Sep);
+                    rows.push(Row::Item(tr("Abrir a Mesa no Arquivos", "Open Desktop in Files").into(), MenuAction::OpenFolder));
                 }
                 rows
             }
@@ -2430,7 +2924,8 @@ impl Desktop {
         let h = Menu::height(&rows);
         let x = at.x.min(size.width - MENU_W - 4.0).max(4.0);
         let y = if at.y + h > size.height - 4.0 { (at.y - h).max(4.0) } else { at.y };
-        self.menu = Some(Menu { surface, rect: Rectangle::new(Point::new(x, y), Size::new(MENU_W, h)), rows });
+        self.menu = Some(Menu { surface, rect: Rectangle::new(Point::new(x, y), Size::new(MENU_W, h)), rows, sub: None });
+        self.menus += 1;
     }
 
     fn placed(&self, i: usize, id: u64) -> Option<Placed> {
@@ -2446,8 +2941,17 @@ impl Desktop {
                 let name = self.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 return open_task(menu.surface, name, self.dir.clone());
             }
-            MenuAction::AddWidget => self.gallery = Some(menu.surface),
+            MenuAction::EditWidgets => self.open_gallery(menu.surface),
+            MenuAction::Wallpaper => return settings_task(menu.surface, "wallpapers"),
+            MenuAction::ViewOptions => return settings_task(menu.surface, "desktop-widgets"),
             MenuAction::Arrange => {
+                self.mon(i).icons.clear();
+                self.keep_cells();
+                self.store.save();
+            }
+            MenuAction::Sort(sort) => {
+                self.store.sort = sort;
+                self.sort_entries();
                 self.mon(i).icons.clear();
                 self.keep_cells();
                 self.store.save();
@@ -2456,9 +2960,6 @@ impl Desktop {
             MenuAction::RemoveShortcuts => {
                 let names = self.selected.clone();
                 return self.remove_shortcuts(menu.surface, &names);
-            }
-            MenuAction::Edit => {
-                self.editing = if self.editing.is_some() { None } else { self.base_id(i) };
             }
             MenuAction::Resize(id, span) => {
                 if !self.resize_widget(i, id, span) {
@@ -2536,7 +3037,9 @@ impl Desktop {
 
     fn on_key(&mut self, id: window::Id, key: keyboard::Key, modifiers: keyboard::Modifiers, status: event::Status) -> Task<Message> {
         use keyboard::key::Named;
-        if status != event::Status::Ignored || self.screen_of(id).is_none() {
+        // The gallery's keys too (it takes the keyboard for its search).
+        let ours = self.screen_of(id).is_some() || self.overlays.iter().any(|o| o.id == id);
+        if status != event::Status::Ignored || !ours {
             return Task::none();
         }
         match key {
@@ -2545,7 +3048,10 @@ impl Desktop {
                 if self.press.is_some() {
                     return self.cancel_press();
                 }
-                if self.menu.take().is_none() && self.gallery.take().is_none() && self.editing.take().is_none() {
+                if self.menu.take().is_some() {
+                } else if self.gallery.is_some() || self.editing.is_some() {
+                    self.close_gallery();
+                } else {
                     self.selected.clear();
                 }
                 Task::none()
@@ -2598,6 +3104,10 @@ impl Desktop {
                 }
             }
         }
+        // The gallery, when it lists one of them (its previews are live).
+        if self.gallery_kinds().iter().any(|k| kinds.contains(k)) {
+            ids.extend(self.overlays.iter().filter(|o| o.kind == Over::Gallery).map(|o| o.id));
+        }
         ids
     }
 
@@ -2610,58 +3120,99 @@ impl Desktop {
         let mut out = Vec::new();
         if let Some(m) = &self.menu {
             out.push((Over::Menu, m.surface, m.rect, true));
+            if let Some((_, r)) = size_of(m.surface).and_then(|size| m.submenu(size)) {
+                out.push((Over::SubMenu, m.surface, r, true));
+            }
         }
         if let Some(g) = self.gallery
             && let Some(size) = size_of(g)
         {
-            out.push((Over::Gallery, g, gallery_rect(size), true));
-        }
-        // Edit mode's «OK», out of the way of the target while it is up.
-        let done = self.editing.filter(|_| self.target().is_none()).and_then(|on| Some((on, size_of(on)?)));
-        if let Some((on, size)) = done {
-            out.push((Over::Done, on, done_rect(size), true));
+            out.push((Over::Gallery, g, gallery_rect(size, self.gallery_floor), true));
+            // On the screen under the pointer, where it would be put (the
+            // layer only moves, on that screen).
+            if let Some((j, r)) = self.ghost()
+                && let Some(on) = self.base_id(j)
+            {
+                out.push((Over::Ghost, on, r, false));
+            }
         }
         if let Some((on, _, seq)) = &self.notice
             && let Some(size) = size_of(*on)
         {
             let undo = self.undo.as_ref().is_some_and(|(s, _)| s == seq);
-            out.push((Over::Notice, *on, notice_rect(size, self.editing.is_some()), undo));
+            out.push((Over::Notice, *on, notice_rect(size), undo));
         }
         out
     }
 
-    /// One layer for each card open: on `Layer::Bottom`, mapped after the
+    /// One layer for each card open (the menus apart, on `Layer::Top`): on `Layer::Bottom`, mapped after the
     /// screen's own surface, so above it and its icons and widgets, which
     /// the compositor's glass then blurs (drawn on the screen's surface, the
     /// card could only have shown them sharp through it). Sized to the card
     /// and its shadow, in the same frame as the screen's surface (both keep
-    /// out of the space the bar takes).
+    /// out of the space the bar takes). The menus and the gallery are of the
+    /// popups' material (their namespaces); the widget taken from the gallery
+    /// is a widget's lens, and only moves.
     fn sync_overlays(&mut self) -> Task<Message> {
         let wanted = self.wanted_overlays();
         let mut tasks = Vec::new();
-        self.overlays.retain(|o| {
-            let keep = wanted.iter().any(|(k, on, card, input)| *k == o.kind && *on == o.owner && *card == o.card && *input == o.input);
-            if !keep {
+        let mut menu_gone = false;
+        self.overlays.retain_mut(|o| {
+            let same = |(k, on, card, input): &(Over, window::Id, Rectangle, bool)| *k == o.kind && *on == o.owner && *input == o.input && (*card == o.card || (o.kind == Over::Ghost && card.size() == o.card.size()));
+            let Some((_, _, card, _)) = wanted.iter().find(|w| same(w)) else {
                 tasks.push(destroy_layer_surface(o.id));
+                menu_gone |= o.kind == Over::Menu;
+                return false;
+            };
+            if *card != o.card {
+                // The ghost, further on: its layer moved, in the same frame.
+                let area = Rectangle::new(Point::new(card.x - widgets::MARGIN, card.y - widgets::MARGIN), o.area.size());
+                tasks.push(set_margin(o.id, area.y as i32, 0, 0, area.x as i32));
+                (o.card, o.area) = (*card, area);
             }
-            keep
+            true
         });
+        if menu_gone {
+            lume_ui::tone::forget(MENU_NAMESPACE);
+        }
+        let material = self.palette.popup_opacity.is_some();
         for (kind, owner, card, input) in wanted {
             if self.overlays.iter().any(|o| o.kind == kind) {
                 continue;
             }
             let Some(i) = self.screen_of(owner) else { continue };
             let Some(size) = self.size(i) else { continue };
-            let area = overlay_area(card, size);
+            let area = match kind {
+                Over::Ghost => Rectangle::new(
+                    Point::new(card.x - widgets::MARGIN, card.y - widgets::MARGIN),
+                    Size::new(card.width + 2.0 * widgets::MARGIN, card.height + 2.0 * widgets::MARGIN),
+                ),
+                _ => overlay_area(card, size),
+            };
             let inner = Rectangle::new(Point::new(card.x - area.x, card.y - area.y), card.size());
+            let namespace = match kind {
+                Over::Menu | Over::SubMenu => MENU_NAMESPACE,
+                Over::Gallery => GALLERY_NAMESPACE,
+                Over::Ghost => WIDGET_NAMESPACE,
+                Over::Notice => NAMESPACE,
+            };
             let id = window::Id::unique();
             tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                 id,
-                layer: Layer::Bottom,
-                keyboard_interactivity: KeyboardInteractivity::None,
+                // The menus above the windows, as any menu; their keys come
+                // through their nets (`bare`), which hold the keyboard. The
+                // widget taken from the gallery goes over the windows and the
+                // Dock too, as it is carried. The gallery's search takes the
+                // keyboard on a click.
+                layer: if matches!(kind, Over::Menu | Over::SubMenu | Over::Ghost) { Layer::Top } else { Layer::Bottom },
+                keyboard_interactivity: if kind == Over::Gallery {
+                    KeyboardInteractivity::OnDemand
+                } else {
+                    KeyboardInteractivity::None
+                },
                 anchor: Anchor::TOP | Anchor::LEFT,
                 output: IcedOutput::Output(self.screens[i].output.clone()),
-                namespace: NAMESPACE.to_string(),
+                namespace: namespace.to_string(),
                 margin: IcedMargin { top: area.y as i32, right: 0, bottom: 0, left: area.x as i32 },
                 size: Some((Some(area.width as u32), Some(area.height as u32))),
                 exclusive_zone: 0,
@@ -2673,6 +3224,9 @@ impl Desktop {
             }));
             // Asked before the layer exists: set when it is made, once.
             tasks.push(set_blur_region(id, Some(vec![inner])).discard());
+            if kind == Over::Ghost {
+                tasks.push(lens(id, material));
+            }
             self.overlays.push(Overlay { kind, owner, card, area, input, id });
         }
         Task::batch(tasks)
@@ -2682,10 +3236,24 @@ impl Desktop {
         let p = self.palette;
         let card: Element<'_, Message> = match o.kind {
             Over::Menu => match &self.menu {
-                Some(m) => self.menu_view(m),
+                Some(m) => self.menu_view(m.rect, &m.rows, m.sub),
                 None => widget::Space::new().into(),
             },
-            Over::Gallery => self.gallery_view(),
+            Over::SubMenu => match self.menu.as_ref().and_then(|m| Some((m, self.size(self.screen_of(m.surface)?)?))) {
+                Some((m, size)) => match m.submenu(size) {
+                    Some((rows, r)) => self.menu_view(r, rows, None),
+                    None => widget::Space::new().into(),
+                },
+                None => widget::Space::new().into(),
+            },
+            Over::Gallery => self.gallery_view(o.card),
+            Over::Ghost => match self.taken.as_ref() {
+                Some(t) => {
+                    let history = self.history_for(t.kind, t.span);
+                    widgets::view(t.kind, t.span, &self.widget_data(&history))
+                }
+                None => widget::Space::new().into(),
+            },
             Over::Notice => match &self.notice {
                 Some((_, text, _)) => {
                     let r = o.card;
@@ -2709,9 +3277,9 @@ impl Desktop {
                 }
                 None => widget::Space::new().into(),
             },
-            Over::Done => self.done_view(),
         };
-        let at = Point::new(o.card.x - o.area.x, o.card.y - o.area.y);
+        // The ghost's view is the widget's, with its margin: from the corner.
+        let at = if o.kind == Over::Ghost { Point::ORIGIN } else { Point::new(o.card.x - o.area.x, o.card.y - o.area.y) };
         stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(card).position(at)]
             .width(o.area.width)
             .height(o.area.height)
@@ -2748,15 +3316,14 @@ impl Desktop {
         self.press.as_ref().filter(|press| press.moved && matches!(press.grab, Grab::Icon(_))).map(Press::by)
     }
 
-    /// The base: the files, and the selection rectangle being drawn. Drawn
-    /// in its own coordinates, the screen's moved by its place.
+    /// The base: the files. Drawn in its own coordinates, the screen's moved
+    /// by its place.
     fn base_view(&self, i: usize) -> Element<'_, Message> {
         let Some((_, arr, _)) = self.arrangement(i) else { return widget::Space::new().into() };
         let Some((_, origin)) = self.base_id(i).and_then(|id| self.origin(id)) else { return widget::Space::new().into() };
         if !self.files_on(i) {
             return widget::Space::new().into();
         }
-        let p = self.palette;
         let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(Length::Fill).height(Length::Fill).into()];
         let dragging = self.icons_dragged();
         let mut lifted = Vec::new();
@@ -2778,23 +3345,8 @@ impl Desktop {
             }
         }
         layers.extend(lifted);
-        if let Some(press) = self.press.as_ref().filter(|press| press.moved && self.screen_of(press.surface) == Some(i))
-            && matches!(press.grab, Grab::Band { .. })
-        {
-            let r = layout::band(press.at, press.now);
-            let (fill, edge) = (p.accent_soft, p.accent_outline);
-            layers.push(
-                pin(container(widget::Space::new()).width(r.width).height(r.height).class(cosmic::style::Container::Custom(
-                    Box::new(move |_| container::Style {
-                        background: Some(Background::Color(fill)),
-                        border: Border { radius: 4.0.into(), width: 1.0, color: edge },
-                        ..Default::default()
-                    }),
-                )))
-                .position(r.position() - origin)
-                .into(),
-            );
-        }
+        // The selection rectangle is not drawn here: `bare` draws it over
+        // everything, whole, wherever the drag goes.
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
 
@@ -2973,24 +3525,52 @@ impl Desktop {
             .into()
     }
 
-    fn menu_view<'a>(&'a self, m: &'a Menu) -> Element<'a, Message> {
-        let p = self.palette;
-        let rows: Vec<Element<'a, Message>> = m
-            .rows
+    /// A menu of the popups' material (its tone, lume-comp's), its rows as
+    /// the shell's menus have them; `open`: the row whose submenu is open.
+    fn menu_view<'a>(&'a self, rect: Rectangle, rows: &'a [Row], open: Option<usize>) -> Element<'a, Message> {
+        let p = lume_ui::tone::look_for(MENU_NAMESPACE, &self.palette).unwrap_or(self.palette);
+        // A submenu's rows (with check marks) keep it open; the menu's others close it.
+        let in_sub = rows.iter().any(|r| matches!(r, Row::Check(..)));
+        let checks = in_sub;
+        let row = |i: usize, label: &'a str, check: bool, sub: bool, press: Message| {
+            let mut parts: Vec<Element<'a, Message>> = Vec::new();
+            if checks {
+                let mark: Element<'a, Message> = if check {
+                    lume_ui::symbol::symbol(lume_ui::symbol::sym::CHECKMARK, 11.0, cosmic::iced::font::Weight::Semibold).into()
+                } else {
+                    widget::Space::new().into()
+                };
+                parts.push(container(mark).width(MENU_CHECK_W).into());
+            }
+            parts.push(lume_ui::text::body(label).size(lume_ui::text::px(tm::FONT)).width(Length::Fill).into());
+            if sub {
+                parts.push(lume_ui::symbol::symbol(lume_ui::symbol::sym::CHEVRON_RIGHT, 11.0, cosmic::iced::font::Weight::Semibold).into());
+            }
+            let lit = sub && open == Some(i);
+            let button = widget::button::custom(
+                container(widget::row::with_children(parts).align_y(Alignment::Center))
+                    .padding([0.0, tm::TEXT_PAD_R, 0.0, if checks { tm::TEXT_PAD_L - 4.0 } else { tm::TEXT_PAD_L }])
+                    .height(tm::ROW_H)
+                    .center_y(tm::ROW_H)
+                    .width(Length::Fill),
+            )
+            .padding(0)
+            .width(Length::Fill)
+            .class(row_class(p, lit))
+            .on_press(press);
+            let hover = if in_sub { None } else { Some(Message::SubMenu(sub.then_some(i))) };
+            match hover {
+                Some(m) => widget::mouse_area(button).on_enter(m).into(),
+                None => Element::from(button),
+            }
+        };
+        let items: Vec<Element<'a, Message>> = rows
             .iter()
-            .map(|r| match r {
-                Row::Item(label, action) => widget::button::custom(
-                    container(lume_ui::text::body(label.as_str()).size(lume_ui::text::px(tm::FONT)))
-                        .padding([0.0, tm::TEXT_PAD_L])
-                        .height(tm::ROW_H)
-                        .center_y(tm::ROW_H)
-                        .width(Length::Fill),
-                )
-                .padding(0)
-                .width(Length::Fill)
-                .class(row_class(p))
-                .on_press(Message::Menu(*action))
-                .into(),
+            .enumerate()
+            .map(|(i, r)| match r {
+                Row::Item(label, action) => row(i, label.as_str(), false, false, Message::Menu(*action)),
+                Row::Check(label, action, on) => row(i, label.as_str(), *on, false, Message::Menu(*action)),
+                Row::Sub(label, _) => row(i, label.as_str(), false, true, Message::SubMenu(Some(i))),
                 Row::Sep => {
                     let line = p.card.divider;
                     container(container(widget::Space::new()).width(Length::Fill).height(tm::SEP_H).class(
@@ -3004,80 +3584,142 @@ impl Desktop {
                 }
             })
             .collect();
-        // The shell's card (`lume_ui::shell::card`, whose corner is the menus'
-        // `tokens::menu::CARD_RADIUS`), with the rows inset by the menus' pad.
-        lume_ui::shell::card::card(
-            container(widget::column::with_children(rows)).padding(tm::CARD_PAD).width(m.rect.width).height(m.rect.height),
+        material_card(
+            container(widget::column::with_children(items)).padding(tm::CARD_PAD).width(rect.width).height(rect.height),
             p,
-            m.rect.width,
+            rect.width,
+            tm::CARD_RADIUS,
         )
     }
 
-    /// Edit mode's «OK»: a capsule of the shell's glass, its text in the
-    /// accent.
-    fn done_view(&self) -> Element<'_, Message> {
-        let p = self.palette;
-        let style = move |lit: bool| {
-            let mut s = widget::button::Style::new();
-            s.background = Some(Background::Color(if lit { lume_ui::palette::over(p.card.bg, p.fg, 0.08) } else { p.card.bg }));
-            s.border_radius = (DONE.height / 2.0).into();
-            s.border_width = lume_ui::tokens::card::EDGE_W;
-            s.border_color = p.card.edge;
-            s.text_color = Some(p.accent);
-            s
-        };
-        widget::button::custom(
-            container(lume_ui::text::emphasized("OK", lume_ui::text::Style::Body))
-                .width(DONE.width)
-                .height(DONE.height)
-                .center_x(DONE.width)
-                .center_y(DONE.height),
-        )
-        .padding(0)
-        .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .on_press(Message::EndEdit)
-        .into()
-    }
-
-    fn gallery_view(&self) -> Element<'_, Message> {
-        let p = self.palette;
-        let mut col: Vec<Element<'_, Message>> = vec![
-            widget::row::with_children(vec![
-                lume_ui::text::headline(tr("Adicionar widget", "Add widget")).class(cosmic::style::Text::Color(p.fg)).into(),
-                widget::Space::new().width(Length::Fill).into(),
-                lume_ui::close_button(Message::CloseGallery),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
+    /// The gallery (macOS's «Edit Widgets»): the kinds on the left, with the
+    /// search; on the right each kind's widgets live, in each of its sizes;
+    /// a click on one adds it, a drag puts it where it is let go; «Done».
+    fn gallery_view(&self, r: Rectangle) -> Element<'_, Message> {
+        let p = lume_ui::tone::look_for(GALLERY_NAMESPACE, &self.palette).unwrap_or(self.palette);
+        let ink = |c: Color| cosmic::style::Text::Color(c);
+        // --- The list on the left.
+        let mut side: Vec<Element<'_, Message>> = vec![
+            widget::text_input::search_input(tr("Buscar widgets", "Search Widgets"), &self.gallery_query)
+                .on_input(Message::GallerySearch)
+                .on_clear(Message::GallerySearch(String::new()))
+                .into(),
+            widget::Space::new().height(12.0).into(),
         ];
-        for kind in Kind::ALL {
-            let mut row: Vec<Element<'_, Message>> = vec![
-                lume_ui::text::body(kind.name(*PT)).class(cosmic::style::Text::Color(p.fg)).into(),
-                widget::Space::new().width(Length::Fill).into(),
-            ];
-            for span in kind.spans() {
-                row.push(
-                    widget::button::custom(lume_ui::text::callout(span.name(*PT)))
-                        .padding([4.0, 10.0])
-                        .class(lume_ui::flat_class(0.08, 8.0))
-                        .on_press(Message::Add(kind, *span))
+        for kind in std::iter::once(None).chain(gallery_kinds(None, "").into_iter().map(Some)) {
+            let on = self.gallery_kind == kind;
+            let label = match kind {
+                Some(k) => k.name(*PT),
+                None => tr("Todos os widgets", "All Widgets"),
+            };
+            let text = if on { lume_ui::text::emphasized(label, lume_ui::text::Style::Body) } else { lume_ui::text::body(label) };
+            let entry = widget::row::with_children(vec![app_tile(kind, chrono::Datelike::day(&self.now)), text.class(ink(p.fg)).into()])
+                .spacing(9.0)
+                .align_y(Alignment::Center);
+            side.push(
+                widget::button::custom(container(entry).padding([0.0, 9.0]).height(32.0).center_y(32.0).width(Length::Fill))
+                    .padding(0)
+                    .width(Length::Fill)
+                    .class(plate_class(p, on))
+                    .on_press(Message::GalleryKind(kind))
+                    .into(),
+            );
+        }
+        let side = container(widget::column::with_children(side).spacing(2.0)).padding([18.0, 12.0]).width(GALLERY_SIDE_W).height(Length::Fill);
+        // --- Each kind's widgets.
+        let shown = self.gallery_kinds();
+        // The previews in the look widgets have without the material: a card
+        // of their own over the gallery's glass.
+        let mut look = self.palette;
+        look.popup_opacity = None;
+        let mut sections: Vec<Element<'_, Message>> = Vec::new();
+        for kind in &shown {
+            // One stack a row: each widget's view is its card with the room
+            // of its shadow around it, which is drawn over its neighbours'
+            // room, never laid out (that would part them, or shrink them).
+            let m = widgets::MARGIN;
+            let spans = kind.spans();
+            let width = spans.iter().map(|s| s.size().width).sum::<f32>() + GALLERY_PREVIEW_GAP * (spans.len() as f32 - 1.0);
+            let tallest = spans.iter().map(|s| s.size().height).fold(0.0, f32::max);
+            // As tall as a view (each must fit the stack whole): room below
+            // for the captions and the next kind.
+            let mut layers: Vec<Element<'_, Message>> = vec![widget::Space::new().width(width).height(tallest + 2.0 * m).into()];
+            let mut x = 0.0;
+            for span in spans {
+                let history = self.history_for(*kind, *span);
+                let mut data = self.widget_data(&history);
+                data.palette = look;
+                let size = span.size();
+                // Its card where the row has it, its shadow's room around.
+                layers.push(pin(widgets::view(*kind, *span, &data)).position(Point::new(x - m, -m)).overflow(true).into());
+                let card = Rectangle::new(Point::new(x, 0.0), size);
+                layers.push(
+                    pin(container(lume_ui::text::caption(span.name(*PT)).class(ink(p.fg_subtle))).width(size.width).center_x(size.width))
+                        .position(Point::new(card.x, card.y + size.height + 10.0))
                         .into(),
                 );
+                layers.push(
+                    pin(widget::mouse_area(widget::Space::new().width(size.width).height(size.height))
+                        .on_press(Message::GalleryGrab(*kind, *span))
+                        .on_enter(Message::GalleryHover(Some((*kind, *span))))
+                        .on_exit(Message::GalleryHover(None)))
+                    .position(card.position())
+                    .into(),
+                );
+                if self.gallery_hover == Some((*kind, *span)) {
+                    let at = badge_center(card);
+                    layers.push(pin(plus_badge()).position(Point::new(at.x - BADGE / 2.0, at.y - BADGE / 2.0)).into());
+                }
+                x += size.width + GALLERY_PREVIEW_GAP;
             }
-            col.push(lume_ui::shell::card::plate(widget::row::with_children(row).spacing(6.0).align_y(Alignment::Center), p));
+            let previews = stack(layers).width(width).height(tallest + 2.0 * m);
+            sections.push(
+                widget::column::with_children(vec![
+                    lume_ui::text::emphasized(kind.name(*PT), lume_ui::text::Style::Title3).class(ink(p.fg)).into(),
+                    lume_ui::text::callout(kind_blurb(*kind)).class(ink(p.fg_subtle)).into(),
+                    widget::Space::new().height(14.0).into(),
+                    previews.into(),
+                ])
+                .spacing(2.0)
+                .into(),
+            );
         }
-        lume_ui::shell::card::card(
-            container(widget::column::with_children(col).spacing(GALLERY_GAP))
-                .width(GALLERY_W)
-                .padding(lume_ui::shell::card::CARD_PAD),
-            p,
-            GALLERY_W,
+        if sections.is_empty() {
+            sections.push(lume_ui::text::body(tr("Nenhum widget encontrado.", "No widgets match.")).class(ink(p.fg_subtle)).into());
+        }
+        let body = widget::scrollable(
+            container(widget::column::with_children(sections).spacing(4.0)).padding([22.0, 28.0]).width(Length::Fill),
         )
+        .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
+            cosmic::iced::widget::scrollable::Scrollbar::new().width(0.0).scroller_width(0.0),
+        ))
+        .height(Length::Fill);
+        let done = widget::button::custom(
+            container(lume_ui::text::emphasized(tr("Concluído", "Done"), lume_ui::text::Style::Body)).padding([0.0, 18.0]).height(28.0).center_y(28.0),
+        )
+        .padding(0)
+        .class(accent_class(p))
+        .on_press(Message::CloseGallery);
+        let foot = container(
+            widget::row::with_children(vec![
+                lume_ui::text::callout(tr(
+                    "Clique num widget para adicionar, ou arraste-o até onde quiser.",
+                    "Click a widget to add it, or drag it to where you want it.",
+                ))
+                .class(ink(p.fg_subtle))
+                .width(Length::Fill)
+                .into(),
+                done.into(),
+            ])
+            .align_y(Alignment::Center),
+        )
+        .padding([0.0, 20.0, 0.0, 24.0])
+        .height(GALLERY_FOOT_H)
+        .center_y(GALLERY_FOOT_H)
+        .width(Length::Fill);
+        let main = widget::column::with_children(vec![body.into(), hairline(p, false), foot.into()]).width(Length::Fill);
+        let all = widget::row::with_children(vec![side.into(), hairline(p, true), main.into()]).width(r.width).height(r.height);
+        material_card(all, p, r.width, GALLERY_RADIUS)
     }
 }
 
@@ -3106,6 +3748,55 @@ fn open_task(on: window::Id, name: String, path: PathBuf) -> Task<Message> {
             Ok(()) => Message::Noop,
             Err(why) => Message::NotOpened(on, name, why),
         }
+    })
+}
+
+/// Where point `p` of screen `i` is, among `screens` (each one's place among
+/// the outputs, its logical size and the bar's height, when known): the
+/// screen under it and the point in that screen's coordinates; screen `i`
+/// itself when it is on none (between them, or not known).
+fn screen_under(screens: &[Option<(Point, Size, f32)>], i: usize, p: Point) -> (usize, Point) {
+    let Some(Some((pos, _, top))) = screens.get(i) else { return (i, p) };
+    let global = Point::new(pos.x + p.x, pos.y + top + p.y);
+    for (j, s) in screens.iter().enumerate() {
+        let Some((pos, logical, top)) = s else { continue };
+        if Rectangle::new(*pos, *logical).contains(global) {
+            return (j, Point::new(global.x - pos.x, global.y - pos.y - top));
+        }
+    }
+    (i, p)
+}
+
+/// Where the Dock is on a screen of `size` (its plate and the gap to the
+/// edge, along the whole side): no desk there, for a right click outside a menu.
+fn dock_strip(size: Size, d: &lume_shell_core::dock::DockConfig) -> Option<Rectangle> {
+    use lume_shell_core::dock::{DockPosition, plate_depth};
+    if !d.enabled {
+        return None;
+    }
+    let depth = plate_depth(d.icon_size) + DOCK_EDGE;
+    Some(match d.primary_position {
+        DockPosition::Bottom => Rectangle::new(Point::new(0.0, size.height - depth), Size::new(size.width, depth)),
+        DockPosition::Left => Rectangle::new(Point::ORIGIN, Size::new(depth, size.height)),
+        DockPosition::Right => Rectangle::new(Point::new(size.width - depth, 0.0), Size::new(depth, size.height)),
+    })
+}
+
+/// Settings, at `section`, off the UI thread; a refusal comes back as a notice.
+fn settings_task(on: window::Id, section: &'static str) -> Task<Message> {
+    cosmic::task::future(async move {
+        let started = tokio::task::spawn_blocking(move || match std::process::Command::new("lume-settings").arg(section).spawn() {
+            // It hands the request to the Settings running and ends, or is
+            // Settings itself: waited for on a thread of its own, no zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+                true
+            }
+            Err(_) => false,
+        })
+        .await
+        .unwrap_or(false);
+        if started { Message::Noop } else { Message::NotOpened(on, "lume-settings".into(), launch::Refusal::Missing) }
     })
 }
 
@@ -3146,34 +3837,149 @@ fn icon_area(cell: Rectangle) -> Rectangle {
     Rectangle::new(Point::new(cell.x + 14.0, cell.y + 6.0), Size::new(cell.width - 28.0, cell.height - 12.0))
 }
 
-const GALLERY_GAP: f32 = 8.0;
-
-/// The gallery's size: its title row and a plate for each kind of
-/// [`Kind::ALL`], at the text size now (the user's, which can change). The
-/// card hugs what it holds; this is the surface it sits on.
-fn gallery_size() -> Size {
-    let s = lume_ui::text::scale();
-    // A row's line (Body: 16) or its size buttons (Callout: 15, padded 4 + 4),
-    // in a plate padded 15 above and below; a couple of px for rounding.
-    let row = (16.0 * s).max(15.0 * s + 8.0).ceil() + 2.0 * 15.0 + 2.0;
-    let title = (16.0 * s).max(lume_ui::tokens::list::CLOSE).ceil();
-    let n = Kind::ALL.len() as f32;
-    Size::new(GALLERY_W, 2.0 * lume_ui::shell::card::CARD_PAD + title + n * (GALLERY_GAP + row))
+/// The gallery: along the bottom of the screen (`floor` above it: the
+/// Dock's), centred, as large as [`GALLERY_MAX`] where the screen has room.
+fn gallery_rect(screen: Size, floor: f32) -> Rectangle {
+    let w = GALLERY_MAX.width.min(screen.width - 2.0 * GALLERY_INSET).max(1.0).floor();
+    let h = GALLERY_MAX.height.min((screen.height - floor) * 0.66).max(1.0).floor();
+    Rectangle::new(Point::new(((screen.width - w) / 2.0).round(), (screen.height - floor - h - GALLERY_INSET).round()), Size::new(w, h))
 }
 
-fn gallery_rect(screen: Size) -> Rectangle {
-    let size = gallery_size();
-    Rectangle::new(Point::new(((screen.width - size.width) / 2.0).round(), ((screen.height - size.height) / 3.0).round()), size)
+/// The notice, at the top.
+fn notice_rect(screen: Size) -> Rectangle {
+    Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), MARGIN), NOTICE)
 }
 
-/// The notice, at the top; in edit mode, under its «OK».
-fn notice_rect(screen: Size, editing: bool) -> Rectangle {
-    let top = if editing { MARGIN + DONE.height + DONE_GAP } else { MARGIN };
-    Rectangle::new(Point::new(((screen.width - NOTICE.width) / 2.0).round(), top), NOTICE)
+/// The kinds the gallery lists, by name: `only` one, or all, those whose
+/// name or blurb has `query` (any case).
+fn gallery_kinds(only: Option<Kind>, query: &str) -> Vec<Kind> {
+    let query = query.trim().to_lowercase();
+    let mut kinds: Vec<Kind> = Kind::ALL
+        .into_iter()
+        .filter(|k| only.is_none_or(|o| o == *k))
+        .filter(|k| query.is_empty() || format!("{} {}", k.name(*PT), kind_blurb(*k)).to_lowercase().contains(&query))
+        .collect();
+    kinds.sort_by(|a, b| a.name(*PT).cmp(b.name(*PT)));
+    kinds
 }
 
-fn done_rect(screen: Size) -> Rectangle {
-    Rectangle::new(Point::new(((screen.width - DONE.width) / 2.0).round(), MARGIN), DONE)
+/// What the gallery says of each kind.
+fn kind_blurb(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Clock => tr("A hora, num relance.", "See the time at a glance."),
+        Kind::Calendar => tr("O dia e o mês.", "See the date and the month."),
+        Kind::System => tr("O processador, a memória e o gráfico.", "Keep an eye on the processor, the memory and the graphics."),
+        Kind::Battery => {
+            tr("A carga deste computador e dos aparelhos ligados a ele.", "See the charge of this computer and of the devices connected to it.")
+        }
+    }
+}
+
+/// A kind's tile in the gallery's list (an app's icon in macOS's): its
+/// colour and its symbol; the calendar's shows today; all of them, a grid.
+fn app_tile<'a>(kind: Option<Kind>, day: u32) -> Element<'a, Message> {
+    use lume_ui::symbol::sym;
+    let (fill, glyph): (Color, Element<'a, Message>) = {
+        let sym_of = |s| lume_ui::symbol::symbol(s, 12.0, cosmic::iced::font::Weight::Semibold).class(cosmic::style::Text::Color(Color::WHITE)).into();
+        match kind {
+            None => (Color::from_rgb8(0x8E, 0x8E, 0x93), sym_of(sym::SQUARE_GRID_2X2)),
+            Some(Kind::Clock) => (Color::from_rgb8(0x1C, 0x1C, 0x1E), sym_of(sym::CLOCK)),
+            Some(Kind::System) => (Color::from_rgb8(0x5E, 0x5C, 0xE6), sym_of(sym::CPU)),
+            Some(Kind::Battery) => (Color::from_rgb8(0x34, 0xC7, 0x59), sym_of(sym::BATTERY_100PERCENT)),
+            Some(Kind::Calendar) => (
+                Color::from_rgb8(0xE5, 0x48, 0x4D),
+                lume_ui::text::emphasized(day.to_string(), lume_ui::text::Style::Caption).class(cosmic::style::Text::Color(Color::WHITE)).into(),
+            ),
+        }
+    };
+    container(glyph)
+        .width(22.0)
+        .height(22.0)
+        .center_x(22.0)
+        .center_y(22.0)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border { radius: 6.0.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+/// The «+» on a preview under the pointer (macOS's): a white disc.
+fn plus_badge<'a>() -> Element<'a, Message> {
+    container(
+        lume_ui::symbol::symbol(lume_ui::symbol::sym::PLUS, 12.0, cosmic::iced::font::Weight::Bold)
+            .class(cosmic::style::Text::Color(Color::from_rgb8(0x3A, 0x3A, 0x3C))),
+    )
+    .width(BADGE)
+    .height(BADGE)
+    .center_x(BADGE)
+    .center_y(BADGE)
+    .class(cosmic::style::Container::Custom(Box::new(|_| container::Style {
+        background: Some(Background::Color(Color::WHITE)),
+        border: Border { radius: (BADGE / 2.0).into(), ..Default::default() },
+        shadow: Shadow { color: BADGE_SHADOW, offset: Vector::new(0.0, BADGE_SHADOW_Y), blur_radius: BADGE_SHADOW_BLUR },
+        ..Default::default()
+    })))
+    .into()
+}
+
+/// A hairline of the card's divider: across (`down` false) or down.
+fn hairline<'a>(p: Palette, down: bool) -> Element<'a, Message> {
+    let line = p.card.divider;
+    let c = container(widget::Space::new()).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: Some(Background::Color(line)),
+        ..Default::default()
+    })));
+    if down { c.width(1.0).height(Length::Fill).into() } else { c.width(Length::Fill).height(1.0).into() }
+}
+
+/// A card of the popups' material (`p` is its look at its tone), as the
+/// bar's menus have it (`kit::card_frame`): its frame and its two contact
+/// shadows. Without the material, the shell's card.
+fn material_card<'a>(content: impl Into<Element<'a, Message>>, p: Palette, width: f32, radius: f32) -> Element<'a, Message> {
+    match p.glass {
+        Some(g) => lume_ui::frame::framed(container(content).width(width).clip(true), p.card.bg, radius, p.card.frame, g.contact[0])
+            .and_shadow(g.contact[1])
+            .into(),
+        None => lume_ui::shell::card::card(content, p, width),
+    }
+}
+
+/// A row of the gallery's list: a plate under the one shown, a lighter
+/// one under the pointer.
+fn plate_class(p: Palette, on: bool) -> cosmic::style::Button {
+    let style = move |hover: bool| {
+        let mut s = widget::button::Style::new();
+        let veil = if on { Some(p.row_veil_pressed) } else if hover { Some(p.row_veil) } else { None };
+        s.background = veil.map(Background::Color);
+        s.border_radius = 8.0.into();
+        s.text_color = Some(p.fg);
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
+    }
+}
+
+/// «Done»: a capsule in the accent.
+fn accent_class(p: Palette) -> cosmic::style::Button {
+    let style = move |lit: bool| {
+        let mut s = widget::button::Style::new();
+        s.background = Some(Background::Color(if lit { lume_ui::palette::over(p.accent, Color::BLACK, 0.12) } else { p.accent }));
+        s.border_radius = 14.0.into();
+        s.text_color = Some(p.fg_on_accent);
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
+    }
 }
 
 fn target_rect(screen: Size) -> Rectangle {
@@ -3212,8 +4018,10 @@ fn card_input(inner: Rectangle, editing: bool) -> Vec<Rectangle> {
 /// A menu row as the shell's menus have it (the dock's, the tray's: one
 /// plate in the accent under the pointer, at once, `menu_plate::AT_ONCE`,
 /// its text in the ink over the accent); nothing at rest.
-fn row_class(p: Palette) -> cosmic::style::Button {
+fn row_class(p: Palette, open: bool) -> cosmic::style::Button {
     let style = move |lit: bool| {
+        // The row whose submenu is open stays lit.
+        let lit = lit || open;
         let mut s = widget::button::Style::new();
         s.background = lit.then_some(Background::Color(p.accent));
         s.border_radius = tm::HIGHLIGHT_RADIUS.into();
@@ -3262,17 +4070,53 @@ fn overlay_area(card: Rectangle, screen: Size) -> Rectangle {
 static IS_LUME_COMP: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
 
-/// lume-comp's tone of the widgets (F70): as the desktop connects, then as it
-/// changes. Only `lume_desktop_widget`'s are this process's.
+/// lume-comp's tone of the widgets, the menus and the gallery (F70): as the
+/// desktop connects, then as it changes. Only those namespaces are this
+/// process's.
 fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     cosmic::iced::stream::channel(8, async |mut out| {
         use cosmic::iced::futures::SinkExt;
         let mut news = lume_wm::lume_comp::subscribe_popup_tones();
         while let Some(news) = news.recv().await {
-            if matches!(&news, lume_wm::ToneNews::Tone(tone) if tone.namespace != WIDGET_NAMESPACE) {
+            if matches!(&news, lume_wm::ToneNews::Tone(tone) if ![WIDGET_NAMESPACE, MENU_NAMESPACE, GALLERY_NAMESPACE].contains(&tone.namespace.as_str())) {
                 continue;
             }
             if out.send(Message::ToneNews(news)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// What happens on the bare wallpaper (`bare`). Of drags in a row only the
+/// last is passed on: the rectangle is drawn by `bare` at the pointer's pace,
+/// and the selection under it needs no more than one a frame.
+fn bare_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(16, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        bare::listen(tx);
+        let mut next = None;
+        loop {
+            let event = match next.take() {
+                Some(e) => e,
+                None => match rx.recv().await {
+                    Some(e) => e,
+                    None => return,
+                },
+            };
+            let mut event = event;
+            if matches!(event, bare::Event::Drag { .. }) {
+                while let Ok(e) = rx.try_recv() {
+                    if matches!(e, bare::Event::Drag { .. }) {
+                        event = e;
+                    } else {
+                        next = Some(e);
+                        break;
+                    }
+                }
+            }
+            if out.send(Message::Bare(event)).await.is_err() {
                 return;
             }
         }
@@ -3540,6 +4384,7 @@ mod tests {
                 make: "Lume".into(),
                 model: (*name).to_string(),
                 logical: Some(Size::new(SCREEN.width, SCREEN.height + 38.0)),
+                position: None,
                 usable_h: Some(SCREEN.height),
                 base: Some(Base { id: window::Id::unique(), width: PROBE_W, files: false }),
                 cards: Vec::new(),
@@ -3871,17 +4716,64 @@ mod tests {
     }
 
     #[test]
-    fn the_gallery_holds_every_kind() {
-        let size = gallery_size();
-        // Its title row and a plate for each kind, at text scale 1: none cut.
-        let row = 2.0 * 15.0 + 15.0 + 8.0;
-        let need = 2.0 * lume_ui::shell::card::CARD_PAD + lume_ui::tokens::list::CLOSE + Kind::ALL.len() as f32 * (GALLERY_GAP + row);
-        assert_eq!(Kind::ALL.len(), 4);
-        assert!(size.height >= need, "{} < {need}", size.height);
-        assert!(size.height <= need + 4.0 * 4.0, "no more than a few px a row to spare: {}", size.height);
-        let r = gallery_rect(Size::new(1280.0, 800.0));
-        assert_eq!(r.size(), size);
-        assert!(r.y >= 0.0 && r.y + r.height <= 800.0);
+    fn the_gallery_lists_the_kind_asked_or_what_the_search_finds() {
+        // All, by name (as its list on the left).
+        let all = gallery_kinds(None, "  ");
+        assert_eq!(all.len(), Kind::ALL.len());
+        assert!(all.windows(2).all(|p| p[0].name(*PT) <= p[1].name(*PT)));
+        // A search, in any case, in either language: the batteries only.
+        let batt = Kind::Battery.name(*PT)[..4].to_uppercase();
+        assert_eq!(gallery_kinds(None, &batt), vec![Kind::Battery]);
+        assert!(gallery_kinds(Some(Kind::Clock), &batt).is_empty());
+        assert!(gallery_kinds(None, "no such widget").is_empty());
+        // One kind.
+        assert_eq!(gallery_kinds(Some(Kind::System), ""), vec![Kind::System]);
+    }
+
+    #[test]
+    fn the_gallery_sits_along_the_bottom_and_holds_the_largest_row() {
+        for screen in [Size::new(1280.0, 762.0), Size::new(1920.0, 1048.0), Size::new(2560.0, 1408.0)] {
+            let r = gallery_rect(screen, 0.0);
+            assert_eq!(r.center_x().round(), (screen.width / 2.0).round(), "centred");
+            assert_eq!(r.y + r.height, screen.height - GALLERY_INSET, "along the bottom");
+            // Over the Dock when it is along the bottom.
+            let over = gallery_rect(screen, 80.0);
+            assert_eq!(over.y + over.height, screen.height - 80.0 - GALLERY_INSET);
+            assert!(r.x >= GALLERY_INSET && r.y > 0.0);
+            // The largest kind's row (the calendar's three sizes) and a large
+            // widget's height fit in its right side, from 1920 up.
+            let need = Span::S.size().width + 2.0 * Span::L.size().width + 2.0 * GALLERY_PREVIEW_GAP + 2.0 * 28.0;
+            if screen.width >= 1920.0 {
+                assert!(r.width - GALLERY_SIDE_W - 1.0 >= need, "{} < {need}", r.width - GALLERY_SIDE_W);
+            }
+        }
+    }
+
+    #[test]
+    fn a_submenu_opens_beside_its_row_on_the_side_with_room() {
+        let rows = vec![
+            Row::Item("a".into(), MenuAction::Wallpaper),
+            Row::Sep,
+            Row::Sub("Sort By".into(), vec![Row::Check("Name".into(), MenuAction::Sort(store::Sort::Name), true)]),
+        ];
+        let screen = Size::new(1280.0, 762.0);
+        let h = Menu::height(&rows);
+        let mut m = Menu { surface: window::Id::unique(), rect: Rectangle::new(Point::new(100.0, 200.0), Size::new(MENU_W, h)), rows, sub: None };
+        assert!(m.submenu(screen).is_none(), "closed");
+        m.sub = Some(2);
+        let (sub, r) = m.submenu(screen).expect("open");
+        assert_eq!(sub.len(), 1);
+        assert_eq!(r.x, 100.0 + MENU_W - SUBMENU_OVERLAP, "to the right");
+        // Its first row level with the row that opened it.
+        let row_top = 200.0 + tm::CARD_PAD + tm::ROW_H + 2.0 * tm::SEP_GAP + tm::SEP_H;
+        assert_eq!(r.y + tm::CARD_PAD, row_top);
+        // Near the right edge: to the left.
+        m.rect.x = screen.width - MENU_W - 4.0;
+        let (_, r) = m.submenu(screen).expect("open");
+        assert!(r.x + r.width <= m.rect.x + SUBMENU_OVERLAP);
+        // A row with no submenu opens none.
+        m.sub = Some(0);
+        assert!(m.submenu(screen).is_none());
     }
 
     #[test]
@@ -3904,14 +4796,13 @@ mod tests {
     }
 
     #[test]
-    fn the_target_ok_and_notice_do_not_overlap() {
+    fn the_target_and_the_notice_sit_at_the_top_and_the_gallery_below() {
         let screen = Size::new(1280.0, 762.0);
-        let (done, target) = (done_rect(screen), target_rect(screen));
+        let target = target_rect(screen);
         assert_eq!(target.center_x(), screen.width / 2.0);
         assert_eq!(target.y, TARGET_TOP);
-        assert_eq!(done.center_x(), screen.width / 2.0);
-        assert_eq!(notice_rect(screen, false).y, MARGIN);
-        assert!(!layout::overlaps(done, notice_rect(screen, true)));
+        assert_eq!(notice_rect(screen).y, MARGIN);
+        assert!(!layout::overlaps(notice_rect(screen), gallery_rect(screen, 80.0)));
     }
 
     #[test]
@@ -3943,5 +4834,56 @@ mod tests {
         }
         assert_eq!(files::tests::inotify_fds(), before, "the watch is still there after its subscription went");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// R-F75: the widget taken from the gallery goes to the screen under the
+    /// pointer, in that screen's coordinates (below its bar).
+    #[test]
+    fn a_widget_let_go_from_the_gallery_lands_as_a_dragged_one_and_others_make_room() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[(0, Kind::Clock, Span::M, 0, 0)]);
+        let before = d.widget_rects(0);
+        let clock = before[0].1;
+        // Let go a little off the clock's own place: on it, it takes it.
+        assert!(d.place_at(0, Kind::System, Span::S, Point::new(clock.x + 12.0, clock.y + 9.0)));
+        let after = d.widget_rects(0);
+        assert_eq!(after.len(), 2);
+        let of = |k: Kind| after.iter().find(|(w, _)| w.kind == k).unwrap().1;
+        let (old, new) = (of(Kind::Clock), of(Kind::System));
+        assert_eq!(new.position(), clock.position(), "on the grid, where the clock was");
+        assert!(!layout::overlaps(old, new), "the clock made room: {old:?} {new:?}");
+        assert_ne!(old.position(), clock.position());
+    }
+
+    #[test]
+    fn a_widget_carried_off_its_screen_is_on_the_next() {
+        let bar = 38.0;
+        let screens = [
+            Some((Point::new(0.0, 0.0), Size::new(1280.0, 800.0), bar)),
+            Some((Point::new(1280.0, 0.0), Size::new(1920.0, 1080.0), 0.0)),
+            None,
+        ];
+        assert_eq!(screen_under(&screens, 0, Point::new(100.0, 100.0)), (0, Point::new(100.0, 100.0)));
+        // Off the right edge of the first: on the second, which has no bar.
+        assert_eq!(screen_under(&screens, 0, Point::new(1380.0, 100.0)), (1, Point::new(100.0, 138.0)));
+        // Off every screen, or a screen not known: where it was.
+        assert_eq!(screen_under(&screens, 0, Point::new(100.0, 2000.0)), (0, Point::new(100.0, 2000.0)));
+        assert_eq!(screen_under(&screens, 2, Point::new(5.0, 5.0)), (2, Point::new(5.0, 5.0)));
+    }
+
+    /// A right click outside a menu, on the Dock, is no right click on the desk.
+    #[test]
+    fn the_dock_s_side_is_not_the_desk() {
+        use lume_shell_core::dock::{DockConfig, DockPosition};
+        let size = Size::new(1280.0, 762.0);
+        let mut d = DockConfig { enabled: true, primary_position: DockPosition::Bottom, ..DockConfig::default() };
+        let strip = dock_strip(size, &d).expect("the Dock is on");
+        assert!(strip.contains(Point::new(640.0, 755.0)));
+        assert!(!strip.contains(Point::new(640.0, 300.0)));
+        assert_eq!(strip.width, size.width);
+        d.primary_position = DockPosition::Left;
+        assert!(dock_strip(size, &d).is_some_and(|r| r.contains(Point::new(5.0, 300.0)) && !r.contains(Point::new(640.0, 300.0))));
+        d.enabled = false;
+        assert_eq!(dock_strip(size, &d), None);
     }
 }

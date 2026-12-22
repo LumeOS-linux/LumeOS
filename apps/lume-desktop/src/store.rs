@@ -26,9 +26,31 @@ pub struct Store {
     pub monitors: BTreeMap<String, Monitor>,
     /// The next widget's id.
     pub next_id: u64,
+    /// The order the icons are kept in (the desktop menu's «Sort By»).
+    #[serde(skip_serializing_if = "Sort::is_none")]
+    pub sort: Sort,
     /// The file was there and could not be read: it is not written over.
     #[serde(skip)]
     pub unreadable: bool,
+}
+
+/// The order the icons are kept in: where they were put (`None`), or one
+/// that a new file takes its place in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    None,
+    Name,
+    Kind,
+    Modified,
+    Size,
+}
+
+impl Sort {
+    pub fn is_none(&self) -> bool {
+        *self == Sort::None
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
