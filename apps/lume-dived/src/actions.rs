@@ -50,6 +50,8 @@ const MAX_AGENT_BATCHES: usize = 120;
 const PICTURE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Time an app gets to react before the first look.
 const FIRST_LOOK: Duration = Duration::from_millis(220);
+/// The same after Enter, which a page takes at once or not at all: a slow answer is waited for anyway.
+const FIRST_LOOK_AFTER_ENTER: Duration = Duration::from_millis(120);
 const LOOK_EVERY: Duration = Duration::from_millis(90);
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
@@ -459,7 +461,7 @@ enum Expect {
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Scene) -> String {
-    let after = settle(shared, before, Expect::Window).await;
+    let after = settle(shared, before, Expect::Window, None).await;
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -473,52 +475,115 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
     read_scene(shared, &wm).await
 }
 
+/// An Enter that ended a text, and the screen right before it: what the typing itself brought up, such as
+/// suggestions, is no answer to the Enter.
+#[derive(Debug)]
+struct Entered {
+    before: Arc<Scene>,
+    /// The field and what it held. `None` for a password, which is never read.
+    field: Option<(Element, String)>,
+    /// The field gave the text away: whoever sends a message sees this, and no element may change.
+    emptied: bool,
+}
+
+impl Entered {
+    /// Whether something came up that answers the Enter. Suggestions come up by themselves, and the ones that
+    /// close say nothing: a slow search closes them at once and answers later.
+    fn answered_by(&self, now: &Scene) -> bool {
+        let text = self.field.as_ref().map(|(_, text)| text.trim().to_lowercase()).unwrap_or_default();
+        now.appeared_since(&self.before).iter().any(|e| {
+            !matches!(e.role, "item" | "menuitem" | "menu")
+                && !e.is_editable()
+                && (text.is_empty() || !e.name.to_lowercase().contains(&text))
+        })
+    }
+
+    async fn look_at_the_field(&mut self, shared: &Arc<Mutex<SharedState>>) {
+        if let Some((field, _)) = self.field.as_ref().filter(|_| !self.emptied) {
+            let client = { shared.lock().await.scene_client.clone() };
+            self.emptied = client.read_text(field).await.is_some_and(|text| text.trim().is_empty());
+        }
+    }
+}
+
+/// Decides, look by look, when the screen has reacted and is still again.
+struct Watch<'a> {
+    before: &'a Scene,
+    expect: Expect,
+    /// The screen at the last look, once something happened.
+    last: Option<u64>,
+    /// Only a small sign was seen, so it has to stay still for longer.
+    small: bool,
+    still: u32,
+    calm_by: Duration,
+}
+
+impl<'a> Watch<'a> {
+    const CALM: Duration = Duration::from_millis(600);
+    const GIVE_UP: Duration = Duration::from_secs(6);
+
+    fn new(before: &'a Scene, expect: Expect) -> Self {
+        Self { before, expect, last: None, small: false, still: 0, calm_by: Duration::ZERO }
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::from_millis(match self.expect {
+            Expect::Little => 0,
+            Expect::Link => 800,
+            Expect::Page => 2500,
+            Expect::Window => 5000,
+        })
+    }
+
+    /// Another page, or one on its way.
+    fn another_page(&self, now: &Scene) -> bool {
+        now.loading
+            || now.title != self.before.title
+            || now.window_id != self.before.window_id
+            // Suggestions below a field come and go by themselves.
+            || now.appeared_since(self.before).len() > if self.expect == Expect::Page { 3 } else { 0 }
+    }
+
+    /// Whether the wait is over with this look, taken `at` this long after it began.
+    fn over(&mut self, at: Duration, now: &Scene, entered: Option<&Entered>) -> bool {
+        let another = self.another_page(now);
+        let content = now.content();
+        let Some(last) = self.last.replace(content) else {
+            self.small = !another && entered.is_some_and(|e| e.emptied || e.answered_by(now));
+            if !another && !self.small && at < self.patience() {
+                self.last = None;
+                return false;
+            }
+            self.calm_by = at + Self::CALM;
+            return !self.small && !now.loading && content == self.before.content();
+        };
+        // Two equal looks in a row, but a page with a clock or a carousel never gets there.
+        self.small &= !another;
+        self.still = if last == content { self.still + 1 } else { 0 };
+        if now.loading {
+            self.calm_by = at + Self::CALM;
+        }
+        let calm = self.still >= if self.small { 2 } else { 1 };
+        !now.loading && (calm || at >= self.calm_by) || at >= Self::GIVE_UP
+    }
+}
+
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect, mut entered: Option<&mut Entered>) -> Arc<Scene> {
     let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
-    let take = || async {
-        let wm = fresh_wm(shared).await;
-        read_scene(shared, &wm).await
-    };
-    tokio::time::sleep(FIRST_LOOK).await;
-    let mut scene = take().await;
-    let patience = Duration::from_millis(match expect {
-        Expect::Little => 0,
-        Expect::Link => 800,
-        Expect::Page => 2500,
-        Expect::Window => 5000,
-    });
-    let reacted = |now: &Scene| {
-        now.loading
-            || now.title != before.title
-            || now.window_id != before.window_id
-            // Suggestions below a field come and go by themselves.
-            || now.appeared_since(before).len() > if expect == Expect::Page { 3 } else { 0 }
-    };
-    while !reacted(&scene) && started.elapsed() < patience {
-        tokio::time::sleep(LOOK_EVERY).await;
-        scene = take().await;
-    }
-    if !scene.loading && scene.content() == before.content() {
-        return scene;
-    }
-    // Two equal looks in a row, but a page with a clock or a carousel never gets there.
-    let give_up = started + Duration::from_secs(6);
-    let mut calm_by = Instant::now() + Duration::from_millis(600);
+    let mut watch = Watch::new(before, expect);
+    tokio::time::sleep(if entered.is_some() { FIRST_LOOK_AFTER_ENTER } else { FIRST_LOOK }).await;
     loop {
-        tokio::time::sleep(LOOK_EVERY).await;
-        let next = take().await;
-        let calm = next.content() == scene.content();
-        let now = Instant::now();
-        if next.loading {
-            calm_by = now + Duration::from_millis(600);
+        if let Some(entered) = entered.as_deref_mut() {
+            entered.look_at_the_field(shared).await;
         }
-        scene = next;
-        if !scene.loading && (calm || now >= calm_by) || now >= give_up {
+        let scene = scene_now(shared).await;
+        if watch.over(started.elapsed(), &scene, entered.as_deref()) {
             return scene;
         }
+        tokio::time::sleep(LOOK_EVERY).await;
     }
 }
 
@@ -1038,6 +1103,7 @@ async fn steps_now(
     let mut last_click: Option<Aimed> = None;
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
+    let mut entered: Option<Entered> = None;
     for (i, step) in steps.iter().enumerate() {
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
@@ -1046,7 +1112,8 @@ async fn steps_now(
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }
-        match run_step(shared, step, reason.as_deref(), space, actor, &mut last_click).await {
+        entered = None;
+        match run_step(shared, step, reason.as_deref(), space, actor, &mut last_click, &mut entered).await {
             Ok(line) => report.done.push(line),
             Err(err) => {
                 report.error = Some(err);
@@ -1056,17 +1123,18 @@ async fn steps_now(
         expect = expectation(step, last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            now = settle(shared, &now, expect).await;
+            now = settle(shared, &now, expect, entered.as_mut()).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect).await;
+    let after = settle(shared, &now, expect, entered.as_mut()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
-        changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
+        // The text went somewhere, and nobody saw where: neither sent nor not sent.
+        changed = if entered.is_some_and(|e| e.emptied) { TAKEN } else { "NOTHING happened after Enter, so the search or form was probably not sent" }.into();
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
@@ -1083,6 +1151,10 @@ async fn steps_now(
     report.scene = Some(after);
     report
 }
+
+/// Not a proof, so it begins like nothing that counts as one.
+const TAKEN: &str = "after Enter the field is empty, and no element shows what became of the text: look at the window before you \
+     say that it was sent, and do NOT type it again";
 
 /// Whether a click landed on the address bar of a browser: a field of the window, not of the page.
 async fn in_address_bar(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> bool {
@@ -1147,6 +1219,7 @@ async fn run_step(
     space: Option<&str>,
     actor: Actor,
     last_click: &mut Option<Aimed>,
+    entered: &mut Option<Entered>,
 ) -> Result<String, String> {
     let name_of = |aimed: &Aimed, at: &Target| {
         aimed.element.as_ref().map_or_else(|| at.label(), |e| e.name.clone())
@@ -1211,7 +1284,10 @@ async fn run_step(
             ensure_focus(shared, &element).await?;
             type_into(shared, &element, text).await?;
             if *submit {
+                let before = scene_now(shared).await;
+                let field = (!element.is_password()).then(|| (element.clone(), text.clone()));
                 send(shared, &[enter]).await?;
+                *entered = Some(Entered { before, field, emptied: false });
             }
             Ok(typed_line(*submit))
         }
@@ -1232,6 +1308,93 @@ mod tests {
             let Step::Click { at, count, .. } = parse_step(&raw).unwrap() else { panic!() };
             assert_eq!((at.element, count), (Some(3042), 1));
         }
+    }
+
+    /// A page of `names`, each a button.
+    fn page(title: &str, names: &[&str]) -> Scene {
+        let mut scene = Scene::empty(1, None, "");
+        (scene.window_id, scene.title) = ("w".into(), title.into());
+        for (i, name) in names.iter().enumerate() {
+            scene.elements.push(crate::scene::tests::element(name, 10.0, 30.0 * i as f64, false));
+        }
+        scene
+    }
+
+    /// The first look that ends the wait after Enter, in ms, when the page looks like `at(ms)` and the field is
+    /// empty from `emptied` on. The screen is looked at as often as `settle` does it.
+    fn waits(before: &Scene, typed: &Scene, emptied: Option<u64>, at: impl Fn(u64) -> Scene) -> u64 {
+        let field = Element { role: "entry", ..crate::scene::tests::element("Mensagem", 10.0, 400.0, false) };
+        let mut entered = Entered { before: Arc::new(typed.clone()), field: Some((field, "Tinta azul".into())), emptied: false };
+        let mut watch = Watch::new(before, Expect::Page);
+        let mut ms = FIRST_LOOK_AFTER_ENTER.as_millis() as u64;
+        loop {
+            entered.emptied |= emptied.is_some_and(|from| ms >= from);
+            if watch.over(Duration::from_millis(ms), &at(ms), Some(&entered)) {
+                return ms;
+            }
+            assert!(ms < 10_000, "it never ends");
+            ms += LOOK_EVERY.as_millis() as u64;
+        }
+    }
+
+    #[test]
+    fn a_message_that_was_sent_is_not_waited_for() {
+        let chat = page("Conversa", &["Enviar", "Anexar"]);
+        // the text is on no list: only the field says that it went
+        assert!(waits(&chat, &chat, Some(0), |_| chat.clone()) <= 300);
+        assert!(waits(&chat, &chat, Some(400), |_| chat.clone()) <= 700, "a slow one is waited for");
+        // the field keeps the text, and one thing came up
+        let sent = page("Conversa", &["Enviar", "Anexar", "Apagar mensagem"]);
+        assert!(waits(&chat, &chat, None, |_| sent.clone()) <= 300);
+    }
+
+    #[test]
+    fn a_slow_search_is_waited_for() {
+        let shop = page("Loja", &["Entrar", "Carrinho"]);
+        // while it was typed, suggestions came up; Enter closes them, and the shop answers 1.5 s later
+        let mut typed = page("Loja", &["Entrar", "Carrinho", "tinta azul fosca", "Limpar histórico"]);
+        typed.elements[2].role = "item";
+        let results = page("tinta azul - Loja", &["Entrar", "Carrinho", "Adicionar", "Filtrar"]);
+        let slow = |ms: u64| if ms < 1500 { shop.clone() } else { results.clone() };
+        assert!((1500..2500).contains(&waits(&shop, &typed, None, slow)));
+        // suggestions that arrive after Enter are no answer either
+        let late = |ms: u64| if ms < 200 { shop.clone() } else if ms < 1500 { typed_only(&typed) } else { results.clone() };
+        assert!((1500..2500).contains(&waits(&shop, &shop, None, late)));
+        // nor does a page on its way out count, however still it is
+        let mut loading = shop.clone();
+        loading.loading = true;
+        let loads = |ms: u64| if ms < 200 { shop.clone() } else if ms < 1800 { loading.clone() } else { results.clone() };
+        assert!(waits(&shop, &typed, Some(0), loads) >= 1800);
+    }
+
+    /// The page with its suggestions and without the button that came with them.
+    fn typed_only(typed: &Scene) -> Scene {
+        let mut scene = typed.clone();
+        scene.elements.truncate(3);
+        scene
+    }
+
+    #[test]
+    fn an_enter_that_did_nothing_uses_up_the_wait() {
+        let shop = page("Loja", &["Entrar", "Carrinho"]);
+        let typed = page("Loja", &["Entrar", "Carrinho", "Limpar"]);
+        assert!(waits(&shop, &shop, None, |_| shop.clone()) >= 2500);
+        assert!(waits(&shop, &typed, None, |_| typed.clone()) >= 2500, "what the typing brought up is no answer");
+    }
+
+    #[test]
+    fn a_page_that_never_stands_still_is_left_at_last() {
+        let chat = page("Conversa", &["Enviar"]);
+        let clock = |ms: u64| page("Conversa", &["Enviar", if ms / 90 % 2 == 0 { "12:01" } else { "12:02" }]);
+        assert!(waits(&chat, &chat, Some(0), clock) <= 900);
+    }
+
+    #[test]
+    fn a_text_nobody_saw_arrive_is_neither_sent_nor_not_sent() {
+        for proof in ["another window is active now", "the page changed", "appeared: ", "went away: ", "NOTHING happened"] {
+            assert!(!TAKEN.starts_with(proof));
+        }
+        assert!(TAKEN.contains("do NOT type it again"));
     }
 
     #[test]
