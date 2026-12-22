@@ -1,0 +1,1070 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! A text pasted into one window through the clipboard of the user, who gets it back as it was.
+//!
+//! [`paste_once`] first reads all that is on the clipboard, in every format. What is marked as a secret, or
+//! cannot be kept whole, cannot be given back either: then nothing is touched and nothing is pasted.
+//!
+//! Our text is for one program alone. Histories and the phone read every new copy, so each reader is looked up
+//! by the pipe it reads from: another program gets nothing, and does not count as the window having read.
+//! It is marked as a secret too.
+//!
+//! Once Ctrl+V may be out, the text stays for [`HOLD`] or until that program read it, whatever becomes of the
+//! request: a window that reads late would get what the user had there, and write it in the document. What the
+//! user copies in the meantime is theirs, and nothing goes over it.
+//!
+//! What was there is kept in memory only, and is in no error, no log and no type that can be printed. It comes
+//! back marked as well, for it is no new copy. Three things do not come back: who owned it (it is the Dive now,
+//! so it goes when the daemon ends), what was there when the daemon is killed in between, and a copy made in
+//! the instant between the last look and the give back.
+//!
+//! A thread of its own talks to the compositor (`ext-data-control`), and stays to hand out what was given back
+//! until somebody copies something else.
+
+use std::io::{Read, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::Interest;
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, oneshot, watch};
+use wayland_client::backend::WaylandError;
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self as device, ExtDataControlDeviceV1 as Device},
+    ext_data_control_manager_v1::{self as manager, ExtDataControlManagerV1 as Manager},
+    ext_data_control_offer_v1::{self as offer, ExtDataControlOfferV1 as Offer},
+    ext_data_control_source_v1::{self as source, ExtDataControlSourceV1 as Source},
+};
+
+/// Longer than this for one format, twice this for all, or bigger, and it is not borrowed.
+const PATIENCE: Duration = Duration::from_secs(2);
+const MOST_BYTES: usize = 64 << 20;
+/// How long the window has to read after Ctrl+V.
+const HOLD: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 3000 });
+const TEXTS: [&str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
+/// What password managers put beside a secret. Its being there is what counts, for `wl-paste` and `lumed` too.
+const SECRET: (&str, &str) = ("x-kde-passwordManagerHint", "secret");
+/// Tells our own text apart from what somebody copies.
+const OURS: &str = "application/x-lume-dive";
+/// On what was given back: the mark of a secret beside it is ours.
+const BACK: &str = "application/x-lume-dive-back";
+/// Orders of X11 that look like formats. To ask for the last one would take the data away.
+const NO_FORMATS: [&str; 5] = ["TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE"];
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Pasted {
+    pub(crate) went: Went,
+    pub(crate) back: Back,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Went {
+    /// After Ctrl+V the program of the window read the text. In which field it put it is not known.
+    Read,
+    /// Ctrl+V is out, or may be, and the program did not read in time. Never to be tried again.
+    Unsure,
+    /// Ctrl+V is not out.
+    Not(WhyNot),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum WhyNot {
+    /// What is on the clipboard is marked as a secret.
+    Secret,
+    /// What is on the clipboard cannot be kept whole. The words name no content.
+    CannotKeep(String),
+    /// The user copied something before Ctrl+V.
+    UserCopied,
+    Stopped(String),
+    Failed(String),
+}
+
+/// The clipboard at the end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Back {
+    Untouched,
+    Restored,
+    /// It has what the user copied meanwhile.
+    UserCopied,
+    Failed,
+}
+
+/// Pastes `text` into the window of the program `to`, once at most.
+///
+/// `still` says whether the request and its window are as they were. It is asked before the clipboard is
+/// touched and right before `press`. `press` sends Ctrl+V, and fails only when it is certain that nothing went
+/// out. This may be dropped at any time: the clipboard comes back all the same.
+pub(crate) async fn paste_once(text: &str, to: u32, still: impl Fn() -> Result<(), String>, press: impl Future<Output = Result<(), String>>) -> Pasted {
+    if let Err(why) = crate::session::reach("clipboard") {
+        return Pasted { went: Went::Not(WhyNot::Failed(why)), back: Back::Untouched };
+    }
+    paste_through(|| Connection::connect_to_env().map_err(|e| e.to_string()), text, to, still, press).await
+}
+
+async fn paste_through(
+    connect: impl FnOnce() -> Result<Connection, String> + Send + 'static,
+    text: &str,
+    to: u32,
+    still: impl Fn() -> Result<(), String>,
+    press: impl Future<Output = Result<(), String>>,
+) -> Pasted {
+    let untouched = |why| Pasted { went: Went::Not(why), back: Back::Untouched };
+    if let Err(why) = still() {
+        return untouched(WhyNot::Stopped(why));
+    }
+    let mut lent = match Borrowed::take_from(connect).await {
+        Ok(lent) => lent,
+        Err(why) => return untouched(why),
+    };
+    if let Err(why) = still() {
+        return untouched(WhyNot::Stopped(why));
+    }
+    let went = lent.paste(text, to, still, press).await;
+    Pasted { went, back: lent.give_back().await }
+}
+
+type Formats = Vec<(String, Arc<[u8]>)>;
+
+/// What became of the text on the clipboard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fate {
+    Waits,
+    Read,
+    /// The user copied something.
+    Replaced,
+}
+
+type Seen = Arc<watch::Sender<Fate>>;
+
+enum Order {
+    /// Puts this text on it for one program, and says whether it is there.
+    Offer(String, u32, oneshot::Sender<bool>),
+    /// Ctrl+V goes out once this is heard, so from here on the text stays.
+    Pressed(oneshot::Sender<()>),
+    /// It did not go out after all.
+    NotPressed,
+}
+
+/// The clipboard, given back when this is dropped.
+struct Borrowed {
+    /// Without it the thread gives the clipboard back.
+    orders: mpsc::UnboundedSender<Order>,
+    fate: watch::Receiver<Fate>,
+    back: oneshot::Receiver<Back>,
+}
+
+impl Borrowed {
+    async fn take_from(connect: impl FnOnce() -> Result<Connection, String> + Send + 'static) -> Result<Self, WhyNot> {
+        let (orders, orders_rx) = mpsc::unbounded_channel();
+        let (seen, fate) = watch::channel(Fate::Waits);
+        let (ready, is_ready) = oneshot::channel();
+        let (tell_back, back) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("dive-clipboard".into())
+            .spawn(move || {
+                let mut desk = match connect().and_then(|conn| Desk::open(conn, Arc::new(seen))) {
+                    Ok(desk) => desk,
+                    Err(err) => return drop(ready.send(Err(WhyNot::Failed(err)))),
+                };
+                let was = match desk.save() {
+                    Ok(was) => was,
+                    Err(why) => return drop(ready.send(Err(why))),
+                };
+                // Nobody waits for it any more: nothing was put on the clipboard yet.
+                if ready.send(Ok(())).is_err() {
+                    return;
+                }
+                let run = tokio::runtime::Builder::new_current_thread().enable_all().build();
+                let _ = run.map(|run| run.block_on(desk.lend(orders_rx, was, tell_back)));
+            })
+            .map_err(|e| WhyNot::Failed(e.to_string()))?;
+        let all = tokio::time::timeout(PATIENCE * 2, is_ready).await;
+        all.map_err(|_| WhyNot::CannotKeep("it takes too long to read".into()))?.map_err(|_| WhyNot::Failed("the clipboard thread ended".into()))??;
+        Ok(Self { orders, fate, back })
+    }
+
+    async fn paste(&mut self, text: &str, to: u32, still: impl Fn() -> Result<(), String>, press: impl Future<Output = Result<(), String>>) -> Went {
+        let (tell, there) = oneshot::channel();
+        let _ = self.orders.send(Order::Offer(text.to_string(), to, tell));
+        match tokio::time::timeout(PATIENCE, there).await {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Went::Not(WhyNot::UserCopied),
+            _ => return Went::Not(WhyNot::Failed("the clipboard does not answer".into())),
+        }
+        if let Err(why) = still() {
+            return Went::Not(WhyNot::Stopped(why));
+        }
+        // Said before it goes out, for this may be dropped while it does.
+        let (tell, heard) = oneshot::channel();
+        let _ = self.orders.send(Order::Pressed(tell));
+        if heard.await.is_err() {
+            return Went::Not(WhyNot::Failed("the clipboard thread ended".into()));
+        }
+        if *self.fate.borrow() == Fate::Replaced {
+            let _ = self.orders.send(Order::NotPressed);
+            return Went::Not(WhyNot::UserCopied);
+        }
+        if let Err(why) = press.await {
+            let _ = self.orders.send(Order::NotPressed);
+            return Went::Not(WhyNot::Failed(why));
+        }
+        match tokio::time::timeout(HOLD, self.fate.wait_for(|fate| *fate != Fate::Waits)).await {
+            Ok(Ok(fate)) if *fate == Fate::Read => Went::Read,
+            _ => Went::Unsure,
+        }
+    }
+
+    async fn give_back(self) -> Back {
+        drop(self.orders);
+        match tokio::time::timeout(HOLD + PATIENCE, self.back).await {
+            Ok(Ok(back)) => back,
+            _ => Back::Failed,
+        }
+    }
+}
+
+/// What a source of ours hands out, and to whom: to all, or to the one program that counts.
+struct Handout {
+    formats: Formats,
+    to: Option<(u32, Seen)>,
+}
+
+/// Whether the program `pid` is at the other end of `pipe`.
+fn reads(pid: u32, pipe: &std::fs::File) -> bool {
+    let Ok(ours) = pipe.metadata() else { return false };
+    let name = format!("pipe:[{}]", ours.ino());
+    std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|all| {
+        all.flatten().map(|fd| fd.path()).any(|fd| {
+            // the end to read from, not the one to write to
+            std::fs::read_link(&fd).is_ok_and(|link| link.as_os_str() == name.as_str()) && fd.symlink_metadata().is_ok_and(|link| link.permissions().mode() & 0o400 != 0)
+        })
+    })
+}
+
+#[derive(Default)]
+struct State {
+    /// Offers that were announced and are of no selection yet.
+    offers: Vec<(Offer, Vec<String>)>,
+    /// What is on the clipboard.
+    now: Option<(Offer, Vec<String>)>,
+    /// It changed since somebody looked.
+    changed: bool,
+    /// The source of ours that is on the clipboard.
+    ours: Option<Source>,
+    over: bool,
+}
+
+impl State {
+    fn has(&self, mime: &str) -> bool {
+        self.now.as_ref().is_some_and(|(_, mimes)| mimes.iter().any(|m| m.eq_ignore_ascii_case(mime)))
+    }
+}
+
+struct Desk {
+    conn: Connection,
+    queue: EventQueue<State>,
+    state: State,
+    manager: Manager,
+    device: Device,
+    seen: Seen,
+}
+
+impl Desk {
+    fn open(conn: Connection, seen: Seen) -> Result<Self, String> {
+        let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+        let hand = queue.handle();
+        let manager: Manager = globals.bind(&hand, 1..=1, ()).map_err(|_| "this compositor does not lend the clipboard")?;
+        let seat: wl_seat::WlSeat = globals.bind(&hand, 1..=1, ()).map_err(|e| e.to_string())?;
+        let device = manager.get_data_device(&seat, &hand, ());
+        let mut state = State::default();
+        queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+        Ok(Self { conn, queue, state, manager, device, seen })
+    }
+
+    /// One format of what is on the clipboard now.
+    fn receive(&self, mime: &str, most: usize) -> Result<Vec<u8>, String> {
+        let (offer, _) = self.state.now.as_ref().ok_or("nothing is on the clipboard")?;
+        let (from, to) = std::io::pipe().map_err(|e| e.to_string())?;
+        offer.receive(mime.to_string(), to.as_fd());
+        self.conn.flush().map_err(|e| e.to_string())?;
+        drop(to);
+        let (done, all) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = from.take(most as u64 + 1).read_to_end(&mut bytes);
+            let _ = done.send(read.map(|_| bytes));
+        });
+        let bytes = all.recv_timeout(PATIENCE).map_err(|_| "a program does not hand out what it copied")?.map_err(|e| e.to_string())?;
+        if bytes.len() > most { Err("what is on the clipboard is too big to be kept".into()) } else { Ok(bytes) }
+    }
+
+    /// All that is on the clipboard, in every format and in the same order. A secret is not even read.
+    fn save(&mut self) -> Result<Formats, WhyNot> {
+        if self.state.has(OURS) {
+            return Err(WhyNot::Failed("another text of the Dive is on the clipboard".into()));
+        }
+        let again = self.state.has(BACK);
+        if self.state.has(SECRET.0) && !again {
+            return Err(WhyNot::Secret);
+        }
+        self.state.changed = false;
+        let mut all = self.all().map_err(WhyNot::CannotKeep)?;
+        // A program that ends while it hands something out leaves half of it, which looks like all of it.
+        self.queue.roundtrip(&mut self.state).map_err(|e| WhyNot::Failed(e.to_string()))?;
+        if self.state.changed {
+            return Err(WhyNot::CannotKeep("it changed while it was read".into()));
+        }
+        if again {
+            all.retain(|(mime, _)| mime != BACK && !mime.eq_ignore_ascii_case(SECRET.0));
+        }
+        Ok(all)
+    }
+
+    fn all(&self) -> Result<Formats, String> {
+        let Some((_, mimes)) = &self.state.now else { return Ok(Vec::new()) };
+        let mut room = MOST_BYTES;
+        let mut all = Vec::new();
+        for mime in mimes.iter().filter(|mime| !NO_FORMATS.contains(&mime.as_str())) {
+            let bytes = self.receive(mime, room)?;
+            room -= bytes.len();
+            all.push((mime.clone(), bytes.into()));
+        }
+        Ok(all)
+    }
+
+    /// Puts `formats` on it with the mark of a secret and `mark`, and hears what the compositor says to that.
+    fn put(&mut self, mut formats: Formats, mark: &str, to: Option<(u32, Seen)>) -> bool {
+        // Nothing was there, so nothing is there again.
+        if formats.is_empty() {
+            self.device.set_selection(None);
+            self.state.ours = None;
+        } else {
+            formats.push((SECRET.0.into(), SECRET.1.as_bytes().into()));
+            formats.push((mark.into(), Vec::new().into()));
+            let mimes: Vec<String> = formats.iter().map(|(mime, _)| mime.clone()).collect();
+            let source = self.manager.create_data_source(&self.queue.handle(), Handout { formats, to });
+            mimes.into_iter().for_each(|mime| source.offer(mime));
+            self.device.set_selection(Some(&source));
+            self.state.ours = Some(source);
+        }
+        self.queue.roundtrip(&mut self.state).is_ok()
+    }
+
+    /// Carries out orders until there is nobody to give any, and then gives `was` back.
+    async fn lend(mut self, mut orders: mpsc::UnboundedReceiver<Order>, was: Formats, tell: oneshot::Sender<Back>) {
+        let Ok(fd) = self.conn.as_fd().try_clone_to_owned() else { return };
+        let line = std::os::unix::net::UnixStream::from(fd);
+        let Ok(line) = line.set_nonblocking(true).and_then(|()| UnixStream::from_std(line)) else { return };
+        let mut fate = self.seen.subscribe();
+        let (mut offered, mut stays) = (false, None::<tokio::time::Instant>);
+        loop {
+            tokio::select! {
+                biased;
+                more = self.wait(&line) => if !more { return },
+                order = orders.recv() => match order {
+                    Some(Order::Offer(text, to, there)) => {
+                        // What was copied a moment ago may not have been told yet.
+                        let free = self.queue.roundtrip(&mut self.state).is_ok() && !self.look();
+                        if free {
+                            let text: Arc<[u8]> = text.into_bytes().into();
+                            let formats = TEXTS.iter().map(|mime| ((*mime).to_string(), Arc::clone(&text))).collect();
+                            offered = true;
+                            if !self.put(formats, OURS, Some((to, Arc::clone(&self.seen)))) {
+                                return;
+                            }
+                        }
+                        let _ = there.send(free && !self.look());
+                    }
+                    Some(Order::Pressed(heard)) => {
+                        stays = Some(tokio::time::Instant::now() + HOLD);
+                        // what was read before Ctrl+V was not read because of it
+                        self.seen.send_if_modified(|fate| *fate == Fate::Read && { *fate = Fate::Waits; true });
+                        let _ = heard.send(());
+                    }
+                    Some(Order::NotPressed) => stays = None,
+                    None => break,
+                },
+            }
+            self.look();
+        }
+        while let Some(until) = stays
+            && *fate.borrow_and_update() == Fate::Waits
+        {
+            tokio::select! {
+                more = self.wait(&line) => if !more { return },
+                _ = fate.changed() => {}
+                () = tokio::time::sleep_until(until) => break,
+            }
+            self.look();
+        }
+        if self.queue.roundtrip(&mut self.state).is_err() {
+            return;
+        }
+        if self.look() {
+            let _ = tell.send(Back::UserCopied);
+            return;
+        }
+        if !offered {
+            let _ = tell.send(Back::Untouched);
+            return;
+        }
+        let empty = was.is_empty();
+        let there = self.put(was, BACK, None) && if empty { self.state.now.is_none() } else { self.state.has(BACK) };
+        let _ = tell.send(if there { Back::Restored } else { Back::Failed });
+        while self.state.ours.is_some() && self.wait(&line).await {}
+    }
+
+    /// Whether the user copied something since all was read.
+    fn look(&mut self) -> bool {
+        if std::mem::take(&mut self.state.changed) && self.state.now.is_some() && !self.state.has(OURS) {
+            self.seen.send_replace(Fate::Replaced);
+        }
+        *self.seen.borrow() == Fate::Replaced
+    }
+
+    /// Handles what the compositor says, and returns after it said something. `false` when it is gone.
+    async fn wait(&mut self, line: &UnixStream) -> bool {
+        match self.queue.dispatch_pending(&mut self.state) {
+            Ok(0) => {}
+            Ok(_) => return !self.state.over,
+            Err(_) => return false,
+        }
+        if self.conn.flush().is_err() {
+            return false;
+        }
+        let Some(guard) = self.queue.prepare_read() else { return true };
+        if line.readable().await.is_err() {
+            return false;
+        }
+        let read = line.try_io(Interest::READABLE, || match guard.read() {
+            Ok(_) => Ok(()),
+            Err(WaylandError::Io(err)) => Err(err),
+            Err(err) => Err(std::io::Error::other(err)),
+        });
+        // nothing to read after all is no error
+        if read.is_err_and(|err| err.kind() != std::io::ErrorKind::WouldBlock) {
+            return false;
+        }
+        self.queue.dispatch_pending(&mut self.state).is_ok() && !self.state.over
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<Manager, ()> for State {
+    fn event(_: &mut Self, _: &Manager, _: manager::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<Device, ()> for State {
+    fn event(state: &mut Self, _: &Device, event: device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            device::Event::DataOffer { id } => state.offers.push((id, Vec::new())),
+            device::Event::Selection { id } => {
+                let new = id.and_then(|id| state.offers.iter().position(|(offer, _)| *offer == id)).map(|at| state.offers.remove(at));
+                if let Some((old, _)) = std::mem::replace(&mut state.now, new) {
+                    old.destroy();
+                }
+                state.changed = true;
+            }
+            // of the middle button: not touched
+            device::Event::PrimarySelection { id: Some(id) } => {
+                state.offers.retain(|(offer, _)| *offer != id);
+                id.destroy();
+            }
+            device::Event::Finished => state.over = true,
+            _ => {}
+        }
+    }
+
+    event_created_child!(Self, Device, [device::EVT_DATA_OFFER_OPCODE => (Offer, ())]);
+}
+
+impl Dispatch<Offer, ()> for State {
+    fn event(state: &mut Self, offer: &Offer, event: offer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let offer::Event::Offer { mime_type } = event
+            && let Some((_, mimes)) = state.offers.iter_mut().find(|(known, _)| known == offer)
+        {
+            mimes.push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<Source, Handout> for State {
+    fn event(state: &mut Self, source: &Source, event: source::Event, handout: &Handout, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            source::Event::Send { mime_type, fd } => {
+                let Some((_, bytes)) = handout.formats.iter().find(|(mime, _)| *mime == mime_type) else { return };
+                let (bytes, to) = (Arc::clone(bytes), handout.to.clone());
+                let is_text = TEXTS.contains(&mime_type.as_str());
+                // Whoever reads slowly must not hold up the rest.
+                std::thread::spawn(move || {
+                    let mut pipe = std::fs::File::from(fd);
+                    // Anybody else finds an empty text.
+                    if is_text && to.as_ref().is_some_and(|(pid, _)| !reads(*pid, &pipe)) {
+                        return;
+                    }
+                    if pipe.write_all(&bytes).is_ok()
+                        && is_text
+                        && let Some((_, seen)) = to
+                    {
+                        seen.send_if_modified(|fate| *fate == Fate::Waits && { *fate = Fate::Read; true });
+                    }
+                });
+            }
+            source::Event::Cancelled => {
+                state.ours.take_if(|ours| ours.id() == source.id());
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream as Line;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Instant;
+    use wayland_protocols::ext::data_control::v1::server::{
+        ext_data_control_device_v1::{self as s_device, ExtDataControlDeviceV1 as SDevice},
+        ext_data_control_manager_v1::{self as s_manager, ExtDataControlManagerV1 as SManager},
+        ext_data_control_offer_v1::{self as s_offer, ExtDataControlOfferV1 as SOffer},
+        ext_data_control_source_v1::{self as s_source, ExtDataControlSourceV1 as SSource},
+    };
+    use wayland_server::protocol::wl_seat as s_seat;
+    use wayland_server::{Client, DataInit, Display, DisplayHandle, Resource, backend::ClientData};
+
+    /// What a program copied, and how it hands it out.
+    #[derive(Clone)]
+    enum Content {
+        Nothing,
+        App(Vec<(String, Vec<u8>)>),
+        /// It never answers.
+        Mute(Vec<String>),
+        /// It ends in the middle of the answer.
+        Dies(Vec<String>),
+        Client(SSource),
+    }
+
+    /// The compositor, with the clipboard and the programs around the Dive.
+    struct World {
+        content: Content,
+        device: Option<SDevice>,
+        /// How many times the Dive put something on it.
+        put: usize,
+    }
+
+    struct Nobody;
+    impl ClientData for Nobody {}
+
+    /// The formats a source of the Dive announced.
+    type Announced = std::sync::Mutex<Vec<String>>;
+
+    impl World {
+        fn mimes(&self) -> Vec<String> {
+            match &self.content {
+                Content::Nothing => Vec::new(),
+                Content::App(all) => all.iter().map(|(mime, _)| mime.clone()).collect(),
+                Content::Mute(mimes) | Content::Dies(mimes) => mimes.clone(),
+                Content::Client(source) => source.data::<Announced>().unwrap().lock().unwrap().clone(),
+            }
+        }
+
+        /// Tells the Dive what is on the clipboard now, as a compositor does after every change.
+        fn tell(&self, hand: &DisplayHandle) {
+            let Some(device) = &self.device else { return };
+            let mimes = self.mimes();
+            if mimes.is_empty() {
+                return device.selection(None);
+            }
+            let offer = device.client().unwrap().create_resource::<SOffer, (), Self>(hand, 1, ()).unwrap();
+            device.data_offer(&offer);
+            mimes.into_iter().for_each(|mime| offer.offer(mime));
+            device.selection(Some(&offer));
+        }
+
+        fn copy(&mut self, content: Content, hand: &DisplayHandle) {
+            if let Content::Client(source) = std::mem::replace(&mut self.content, content) {
+                source.cancelled();
+            }
+            self.tell(hand);
+        }
+    }
+
+    impl wayland_server::GlobalDispatch<SManager, ()> for World {
+        fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, new: wayland_server::New<SManager>, _: &(), init: &mut DataInit<'_, Self>) {
+            init.init(new, ());
+        }
+    }
+
+    impl wayland_server::GlobalDispatch<s_seat::WlSeat, ()> for World {
+        fn bind(_: &mut Self, _: &DisplayHandle, _: &Client, new: wayland_server::New<s_seat::WlSeat>, _: &(), init: &mut DataInit<'_, Self>) {
+            init.init(new, ());
+        }
+    }
+
+    impl wayland_server::Dispatch<s_seat::WlSeat, ()> for World {
+        fn request(_: &mut Self, _: &Client, _: &s_seat::WlSeat, _: s_seat::Request, _: &(), _: &DisplayHandle, _: &mut DataInit<'_, Self>) {}
+    }
+
+    impl wayland_server::Dispatch<SManager, ()> for World {
+        fn request(world: &mut Self, _: &Client, _: &SManager, request: s_manager::Request, _: &(), hand: &DisplayHandle, init: &mut DataInit<'_, Self>) {
+            match request {
+                s_manager::Request::CreateDataSource { id } => drop(init.init(id, Announced::default())),
+                s_manager::Request::GetDataDevice { id, .. } => {
+                    world.device = Some(init.init(id, ()));
+                    world.tell(hand);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl wayland_server::Dispatch<SSource, Announced> for World {
+        fn request(_: &mut Self, _: &Client, _: &SSource, request: s_source::Request, announced: &Announced, _: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+            if let s_source::Request::Offer { mime_type } = request {
+                announced.lock().unwrap().push(mime_type);
+            }
+        }
+    }
+
+    impl wayland_server::Dispatch<SDevice, ()> for World {
+        fn request(world: &mut Self, _: &Client, _: &SDevice, request: s_device::Request, _: &(), hand: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+            if let s_device::Request::SetSelection { source } = request {
+                world.put += 1;
+                world.copy(source.map_or(Content::Nothing, Content::Client), hand);
+            }
+        }
+    }
+
+    impl wayland_server::Dispatch<SOffer, ()> for World {
+        fn request(world: &mut Self, _: &Client, _: &SOffer, request: s_offer::Request, _: &(), hand: &DisplayHandle, _: &mut DataInit<'_, Self>) {
+            let s_offer::Request::Receive { mime_type, fd } = request else { return };
+            match &world.content {
+                Content::App(all) => {
+                    let bytes = all.iter().find(|(mime, _)| *mime == mime_type).unwrap().1.clone();
+                    std::thread::spawn(move || std::fs::File::from(fd).write_all(&bytes));
+                }
+                Content::Mute(_) => std::mem::forget(fd),
+                Content::Dies(_) => {
+                    std::fs::File::from(fd).write_all(b"half of ").unwrap();
+                    world.copy(Content::Nothing, hand);
+                }
+                Content::Client(source) => source.send(mime_type, fd.as_fd()),
+                Content::Nothing => {}
+            }
+        }
+    }
+
+    type Work = Box<dyn FnOnce(&mut World, &DisplayHandle) + Send>;
+
+    /// A compositor of this test alone. The Dive gets its end of the connection by hand: there is no
+    /// socket with a name, and nobody looks at `WAYLAND_DISPLAY`.
+    struct Fake {
+        work: std_mpsc::Sender<Work>,
+        end: Option<Line>,
+    }
+
+    impl Fake {
+        fn with(content: Content) -> Self {
+            let (ours, end) = Line::pair().unwrap();
+            let (work, todo) = std_mpsc::channel::<Work>();
+            std::thread::spawn(move || {
+                let mut display = Display::<World>::new().unwrap();
+                let mut hand = display.handle();
+                hand.create_global::<World, SManager, ()>(1, ());
+                hand.create_global::<World, s_seat::WlSeat, ()>(1, ());
+                hand.insert_client(ours, Arc::new(Nobody)).unwrap();
+                let mut world = World { content, device: None, put: 0 };
+                loop {
+                    match todo.recv_timeout(Duration::from_millis(2)) {
+                        Ok(work) => work(&mut world, &hand),
+                        Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std_mpsc::RecvTimeoutError::Disconnected) => return,
+                    }
+                    let _ = display.dispatch_clients(&mut world);
+                    let _ = display.flush_clients();
+                }
+            });
+            Self { work, end: Some(end) }
+        }
+
+        /// The connection of the Dive to this compositor.
+        fn connect(&mut self) -> impl FnOnce() -> Result<Connection, String> + Send + 'static + use<> {
+            let end = self.end.take().unwrap();
+            move || Connection::from_socket(end).map_err(|e| e.to_string())
+        }
+
+        /// What a program of its own gets when it asks for the text, as a history or the phone does.
+        fn watcher_reads(&self) -> Vec<u8> {
+            let (from, to) = std::io::pipe().unwrap();
+            let cat = std::process::Command::new("cat").stdin(from).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            self.send("text/plain;charset=utf-8", to);
+            cat.wait_with_output().unwrap().stdout
+        }
+
+        /// This process reads the text: it is the program of the window when its number is given.
+        fn window_reads(&self) -> Vec<u8> {
+            let (mut from, to) = std::io::pipe().unwrap();
+            self.send("text/plain;charset=utf-8", to);
+            let mut bytes = Vec::new();
+            from.read_to_end(&mut bytes).unwrap();
+            bytes
+        }
+
+        fn send(&self, mime: &str, to: std::io::PipeWriter) {
+            let mime = mime.to_string();
+            self.ask(move |world, _| match &world.content {
+                Content::Client(source) => source.send(mime, to.as_fd()),
+                Content::App(all) => (&to).write_all(&all.iter().find(|(m, _)| *m == mime).unwrap().1).unwrap(),
+                _ => {}
+            });
+        }
+
+        fn puts(&self) -> usize {
+            self.ask(|world, _| world.put)
+        }
+
+        fn ask<T: Send + 'static>(&self, work: impl FnOnce(&mut World, &DisplayHandle) -> T + Send + 'static) -> T {
+            let (tx, rx) = std_mpsc::channel();
+            self.work.send(Box::new(move |world, hand| drop(tx.send(work(world, hand))))).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).expect("the compositor of the test answers")
+        }
+
+        fn copy(&self, content: Content) {
+            self.ask(move |world, hand| world.copy(content, hand));
+        }
+
+        /// What another program gets when it pastes: every format, in order.
+        fn pasted(&self) -> Vec<(String, Vec<u8>)> {
+            let (mimes, whole) = self.ask(|world, _| (world.mimes(), if let Content::App(all) = &world.content { Some(all.clone()) } else { None }));
+            whole.unwrap_or_else(|| {
+                mimes.into_iter().map(|mime| {
+                    let (mut from, to) = std::io::pipe().unwrap();
+                    let wanted = mime.clone();
+                    self.ask(move |world, _| if let Content::Client(source) = &world.content { source.send(wanted, to.as_fd()) });
+                    let mut bytes = Vec::new();
+                    from.read_to_end(&mut bytes).unwrap();
+                    (mime, bytes)
+                }).collect()
+            })
+        }
+
+        /// All of `was` is there, and marked so that no history takes it for a new copy.
+        async fn comes_back(&self, was: &[(String, Vec<u8>)]) {
+            let mut was = was.to_vec();
+            if !was.is_empty() {
+                was.extend(formats(&[("x-kde-passwordManagerHint", b"secret"), (BACK, b"")]));
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.ask(|world, _| world.mimes()) != was.iter().map(|(mime, _)| mime.clone()).collect::<Vec<_>>() {
+                assert!(Instant::now() < until, "it has {:?}", self.ask(|world, _| world.mimes()));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // the bytes too, and not once only
+            for _ in 0..2 {
+                assert!(self.pasted() == was, "what came back is not what was there");
+            }
+        }
+    }
+
+    fn formats(all: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+        all.iter().map(|(mime, bytes)| ((*mime).to_string(), bytes.to_vec())).collect()
+    }
+
+    /// Each kind of thing somebody may have copied.
+    #[allow(clippy::type_complexity)]
+    fn things() -> Vec<(&'static str, Vec<(String, Vec<u8>)>)> {
+        let big: Vec<u8> = (0..9_000_000_u32).map(|n| (n % 251) as u8).collect();
+        vec![
+            ("nothing", Vec::new()),
+            ("a text", formats(&[("text/plain;charset=utf-8", "coração".as_bytes()), ("text/plain", b"coracao"), ("text/html", "<b>coração</b>".as_bytes())])),
+            ("a picture", formats(&[("image/png", &[0x89, b'P', b'N', b'G', 0, 255, 10, 13]), ("image/bmp", &[0; 4096])])),
+            ("files that were cut", formats(&[("x-special/gnome-copied-files", b"cut\nfile:///a"), ("text/uri-list", b"file:///a\r\n")])),
+            ("an empty format", formats(&[("text/plain", b""), ("application/x-own", b"x")])),
+            ("something big", vec![("image/tiff".to_string(), big)]),
+        ]
+    }
+
+    const OLD: &[u8] = "coração".as_bytes();
+
+    fn old() -> Vec<(String, Vec<u8>)> {
+        things().remove(1).1
+    }
+
+    /// Ctrl+V, and the window reads right after it.
+    async fn press(fake: &Fake, pressed: &AtomicUsize) -> Result<(), String> {
+        pressed.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(fake.window_reads(), TEXT.as_bytes());
+        Ok(())
+    }
+
+    const TEXT: &str = "linha um\nlinha dois\n\tação";
+
+    fn me() -> u32 {
+        std::process::id()
+    }
+
+    async fn soon<T>(test: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(20), test).await.expect("the test ends")
+    }
+
+    #[tokio::test]
+    async fn the_text_is_read_and_all_that_was_there_comes_back() {
+        for (what, was) in things() {
+            soon(async {
+                let mut fake = Fake::with(if was.is_empty() { Content::Nothing } else { Content::App(was.clone()) });
+                let pressed = AtomicUsize::new(0);
+                let connect = fake.connect();
+                let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &pressed)).await;
+                assert_eq!(pasted, Pasted { went: Went::Read, back: Back::Restored }, "{what}");
+                assert_eq!((pressed.into_inner(), fake.puts()), (1, 2), "{what}");
+                fake.comes_back(&was).await;
+            })
+            .await;
+        }
+    }
+
+    /// The mark on what was given back is ours: it can be borrowed again, and does not pile up.
+    #[tokio::test]
+    async fn it_works_twice_in_a_row() {
+        soon(async {
+            let given: Vec<_> = old().into_iter().chain(formats(&[("x-kde-passwordManagerHint", b"secret"), (BACK, b"")])).collect();
+            let mut fake = Fake::with(Content::App(given));
+            let connect = fake.connect();
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &AtomicUsize::new(0))).await;
+            assert_eq!(pasted, Pasted { went: Went::Read, back: Back::Restored });
+            fake.comes_back(&old()).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_secret_and_what_cannot_be_kept_are_not_touched() {
+        let mimes = || vec!["text/plain".to_string(), "image/png".to_string()];
+        let secret = |hint: &str| Content::App(formats(&[("text/plain;charset=utf-8", b"hunter2"), (hint, b"secret")]));
+        let keep = |why: &str| WhyNot::CannotKeep(why.into());
+        for (content, why) in [
+            (secret("x-kde-passwordManagerHint"), WhyNot::Secret),
+            (secret("X-KDE-PasswordManagerHint"), WhyNot::Secret),
+            // it would never answer, so nothing of a secret was even asked for
+            (Content::Mute(vec!["text/plain".into(), "x-kde-passwordManagerHint".into()]), WhyNot::Secret),
+            (Content::Mute(mimes()), keep("a program does not hand out what it copied")),
+            (Content::Dies(mimes()), keep("it changed while it was read")),
+            (Content::App(vec![("image/bmp".into(), vec![1; MOST_BYTES + 1])]), keep("what is on the clipboard is too big to be kept")),
+            (Content::App(formats(&[("text/plain", b"x"), (OURS, b"")])), WhyNot::Failed("another text of the Dive is on the clipboard".into())),
+        ] {
+            soon(async {
+                let mut fake = Fake::with(content);
+                let pressed = AtomicUsize::new(0);
+                let connect = fake.connect();
+                let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &pressed)).await;
+                assert_eq!(pasted, Pasted { went: Went::Not(why), back: Back::Untouched });
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!((pressed.into_inner(), fake.puts()), (0, 0));
+            })
+            .await;
+        }
+    }
+
+    /// Histories and the phone look at every copy: before Ctrl+V, and after it but before the window.
+    #[tokio::test]
+    async fn whoever_watches_the_clipboard_gets_nothing_and_does_not_count() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let still = || {
+                if fake.puts() > 0 {
+                    assert_eq!(fake.watcher_reads(), b"");
+                }
+                Ok(())
+            };
+            let pasted = paste_through(connect, TEXT, me(), still, async {
+                assert_eq!(fake.watcher_reads(), b"");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(fake.puts(), 1, "it stays for the window");
+                assert_eq!(fake.window_reads(), TEXT.as_bytes());
+                Ok(())
+            })
+            .await;
+            assert_eq!(pasted, Pasted { went: Went::Read, back: Back::Restored });
+            // what is given back is for all, and marked
+            assert_eq!(fake.watcher_reads(), OLD);
+            fake.comes_back(&old()).await;
+        })
+        .await;
+    }
+
+    /// Only a watcher read: that is no paste, and the text stayed as long as it has to.
+    #[tokio::test]
+    async fn a_watcher_alone_is_not_the_window() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let (connect, start) = (fake.connect(), Instant::now());
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), async {
+                assert_eq!(fake.watcher_reads(), b"");
+                Ok(())
+            }).await;
+            assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
+            assert!(start.elapsed() >= HOLD);
+            fake.comes_back(&old()).await;
+        })
+        .await;
+    }
+
+    /// Another program than the one of the window, even when it reads as the window would.
+    #[tokio::test]
+    async fn the_text_is_for_the_program_of_the_window_only() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let other = std::os::unix::process::parent_id();
+            let pasted = paste_through(connect, TEXT, other, || Ok(()), async {
+                assert_eq!(fake.window_reads(), b"");
+                Ok(())
+            }).await;
+            assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
+        })
+        .await;
+    }
+
+    /// The window may have read our text before Ctrl+V, for a menu or a history of its own.
+    #[tokio::test]
+    async fn what_was_read_before_the_keys_does_not_count() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let still = || {
+                if fake.puts() > 0 {
+                    assert_eq!(fake.window_reads(), TEXT.as_bytes());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(())
+            };
+            let pasted = paste_through(connect, TEXT, me(), still, async { Ok(()) }).await;
+            assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
+        })
+        .await;
+    }
+
+    /// The request ends right after Ctrl+V and the window is slow: it gets our text and never the old one.
+    #[tokio::test]
+    async fn after_the_keys_the_text_stays_for_a_slow_window_whatever_happens() {
+        for dropped in [true, false] {
+            soon(async {
+                let mut fake = Fake::with(Content::App(old()));
+                let connect = fake.connect();
+                let (out, is_out) = oneshot::channel();
+                let task = tokio::spawn(paste_through(connect, TEXT, me(), || Ok(()), async move {
+                    let _ = out.send(());
+                    // a stop may come while the keys are on their way
+                    if dropped { std::future::pending().await } else { Ok(()) }
+                }));
+                is_out.await.unwrap();
+                if dropped {
+                    task.abort();
+                }
+                tokio::time::sleep(HOLD / 2).await;
+                assert_eq!(fake.window_reads(), TEXT.as_bytes());
+                fake.comes_back(&old()).await;
+                if !dropped {
+                    assert_eq!(task.await.unwrap(), Pasted { went: Went::Read, back: Back::Restored });
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_the_keys_gives_it_back_at_once() {
+        // the third time it is asked is right before the keys
+        for (stops_at, back) in [(1, Back::Untouched), (2, Back::Untouched), (3, Back::Restored)] {
+            soon(async {
+                let mut fake = Fake::with(Content::App(old()));
+                let (connect, pressed, asked) = (fake.connect(), AtomicUsize::new(0), AtomicUsize::new(0));
+                let still = || if asked.fetch_add(1, Ordering::SeqCst) + 1 == stops_at { Err("stopped".to_string()) } else { Ok(()) };
+                let start = Instant::now();
+                let pasted = paste_through(connect, TEXT, me(), still, press(&fake, &pressed)).await;
+                assert_eq!(pasted, Pasted { went: Went::Not(WhyNot::Stopped("stopped".into())), back });
+                assert!(start.elapsed() < HOLD, "nothing to wait for");
+                assert_eq!(pressed.into_inner(), 0);
+                if back == Back::Restored {
+                    fake.comes_back(&old()).await;
+                } else {
+                    assert!(fake.puts() == 0 && fake.pasted() == old());
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_that_did_not_go_out_give_it_back_at_once() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let (connect, start) = (fake.connect(), Instant::now());
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), async { Err("the brake said no".into()) }).await;
+            assert_eq!(pasted, Pasted { went: Went::Not(WhyNot::Failed("the brake said no".into())), back: Back::Restored });
+            assert!(start.elapsed() < HOLD);
+            fake.comes_back(&old()).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn what_the_user_copies_meanwhile_is_theirs() {
+        let theirs = formats(&[("text/plain;charset=utf-8", b"do usuario")]);
+        for before in [true, false] {
+            soon(async {
+                let mut fake = Fake::with(Content::App(old()));
+                let (connect, pressed, start) = (fake.connect(), AtomicUsize::new(0), Instant::now());
+                let copies = || {
+                    fake.copy(Content::App(theirs.clone()));
+                    std::thread::sleep(Duration::from_millis(50));
+                };
+                let still = || {
+                    if before && fake.puts() == 1 {
+                        copies();
+                    }
+                    Ok(())
+                };
+                let pasted = paste_through(connect, TEXT, me(), still, async {
+                    pressed.fetch_add(1, Ordering::SeqCst);
+                    copies();
+                    Ok(())
+                })
+                .await;
+                let went = if before { Went::Not(WhyNot::UserCopied) } else { Went::Unsure };
+                assert_eq!(pasted, Pasted { went, back: Back::UserCopied });
+                assert_eq!(pressed.into_inner(), usize::from(!before), "their text is never pasted for ours");
+                assert!(start.elapsed() < HOLD, "nothing to wait for");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(fake.pasted() == theirs && fake.puts() == 1);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_compositor_of_its_own_a_test_touches_nothing() {
+        // whatever WAYLAND_DISPLAY says
+        let failed = |why: &str| Pasted { went: Went::Not(WhyNot::Failed(why.into())), back: Back::Untouched };
+        assert_eq!(paste_once(TEXT, me(), || Ok(()), async { Ok(()) }).await, failed("no clipboard in tests"));
+        let (end, other) = Line::pair().unwrap();
+        drop(other);
+        let pasted = paste_through(move || Connection::from_socket(end).map_err(|e| e.to_string()), TEXT, me(), || Ok(()), async { Ok(()) }).await;
+        assert!(matches!(pasted, Pasted { went: Went::Not(WhyNot::Failed(_)), back: Back::Untouched }));
+    }
+}

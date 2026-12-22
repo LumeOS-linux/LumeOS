@@ -6,6 +6,9 @@ mod aim;
 mod brain;
 mod brake;
 mod capture;
+// Nobody calls it yet: the paste into lume-edit comes next.
+#[cfg_attr(not(test), allow(dead_code))]
+mod clipboard;
 mod daemon;
 mod ears;
 mod eleven_realtime;
