@@ -165,7 +165,8 @@ fun LumeSegmented(
             val on = key == selected
             Box(
                 Modifier
-                    .weight(1f)
+                    // even parts, a little wider for a longer word
+                    .weight(6f + label.length)
                     .then(if (on) Modifier.shadow(if (c.dark) 0.dp else 2.dp, CircleShape).background(c.thumb, CircleShape) else Modifier)
                     .clip(CircleShape)
                     .selectable(on, enabled = enabled, role = Role.RadioButton) { onSelect(key) }

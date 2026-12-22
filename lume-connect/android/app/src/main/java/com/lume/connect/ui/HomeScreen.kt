@@ -113,7 +113,7 @@ private fun LinkCard(ui: LumeUi, act: LumeActions) {
             .heightIn(min = 122.dp),
     ) {
         // The mark's drawable carries the adaptive icon's margins: drawn larger, into the corner.
-        Box(Modifier.align(Alignment.TopEnd).size(112.dp)) {
+        Box(Modifier.align(Alignment.TopEnd).padding(end = 8.dp).size(112.dp)) {
             Image(
                 painterResource(com.lume.brand.R.drawable.ic_lume_fg), null,
                 Modifier.align(Alignment.Center).requiredSize(216.dp),

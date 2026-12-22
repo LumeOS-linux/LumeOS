@@ -181,25 +181,25 @@ fun LumeNotice(title: String, text: String, color: Color, action: String? = null
 /** Ten steps, 0.1 to 1.0. [onDone] comes when the finger lifts. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LumeStepSlider(value: Float, onChange: (Float) -> Unit, onDone: () -> Unit, label: String, spoken: String, enabled: Boolean = true) {
+fun LumeStepSlider(value: Float?, onChange: (Float) -> Unit, onDone: () -> Unit, label: String, spoken: String, enabled: Boolean = true) {
     val c = Lume.colors
     val track = if (enabled) c.brand else c.sub
     Slider(
-        value = value.coerceIn(0.1f, 1f),
+        value = (value ?: 0.1f).coerceIn(0.1f, 1f),
         onValueChange = onChange,
         onValueChangeFinished = onDone,
         enabled = enabled,
         valueRange = 0.1f..1f,
         steps = 8,
         modifier = Modifier.semantics { contentDescription = label; stateDescription = spoken },
-        thumb = { Box(Modifier.size(24.dp).shadow(3.dp, CircleShape).background(Color.White, CircleShape)) },
+        thumb = { if (value != null) Box(Modifier.size(24.dp).shadow(3.dp, CircleShape).background(Color.White, CircleShape)) },
         track = { state ->
             val at = (state.value - 0.1f) / 0.9f
             Canvas(Modifier.fillMaxWidth().heightIn(min = 6.dp)) {
                 val y = size.height / 2
                 val w = 6.dp.toPx()
                 drawLine(c.fill, Offset(w / 2, y), Offset(size.width - w / 2, y), w, StrokeCap.Round)
-                if (at > 0f) drawLine(track, Offset(w / 2, y), Offset(w / 2 + (size.width - w) * at, y), w, StrokeCap.Round)
+                if (value != null && at > 0f) drawLine(track, Offset(w / 2, y), Offset(w / 2 + (size.width - w) * at, y), w, StrokeCap.Round)
             }
         },
     )

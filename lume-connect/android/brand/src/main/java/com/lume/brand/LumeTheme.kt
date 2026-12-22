@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 
 /** Lume's colours, light or dark. Read them with [Lume.colors]. */
 @Immutable
@@ -95,7 +96,8 @@ val Inter = FontFamily(
 )
 
 private val LumeTypography = Typography().run {
-    fun TextStyle.inter() = copy(fontFamily = Inter)
+    // Material tracks small text out for Roboto; Inter is spaced as drawn.
+    fun TextStyle.inter() = copy(fontFamily = Inter, letterSpacing = 0.sp)
     Typography(
         displayLarge.inter(), displayMedium.inter(), displaySmall.inter(),
         headlineLarge.inter(), headlineMedium.inter(), headlineSmall.inter(),

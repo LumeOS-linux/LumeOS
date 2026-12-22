@@ -64,7 +64,7 @@ private fun ColumnScope.RoutinesNotices(ui: RoutinesUi, act: RoutinesActions) {
     if (ui.handover == HandoverState.WAITING) {
         LumeNotice(
             "As rotinas ainda estão no Lume Routines",
-            "Atualize o Lume Routines para a última versão: ele entrega as rotinas ao Lume e elas passam a rodar aqui. Até lá, o que você liga abaixo não roda.",
+            "Atualize o Lume Routines para a última versão: ele entrega as rotinas ao Lume e elas passam a rodar aqui.",
             c.warn,
         )
         gap()
@@ -86,10 +86,13 @@ private fun ColumnScope.RoutinesNotices(ui: RoutinesUi, act: RoutinesActions) {
 private fun ScreenOffCard(ui: RoutinesUi, act: RoutinesActions) = LumeCard {
     LumeRow("Ao apagar a tela", "Volta ao normal quando acender", LumeSection.SCREEN_OFF)
     LumeDivider()
-    LumeSwitchRow("Modo avião", ui.prefs.airplaneOnScreenOff, act::airplane)
+    LumeSwitchRow("Modo avião", ui.prefs.airplaneOnScreenOff, act::airplane, enabled = ui.ours)
     LumeDivider()
-    LumeSwitchRow("Economia de bateria", ui.prefs.powerSaveOnScreenOff, act::powerSave)
+    LumeSwitchRow("Economia de bateria", ui.prefs.powerSaveOnScreenOff, act::powerSave, enabled = ui.ours)
 }
+
+/** The routines are Lume's: until the old app hands them over, its choices would overwrite these. */
+private val RoutinesUi.ours get() = handover != HandoverState.WAITING
 
 /** A reading, or why there is none. */
 private fun Readings.say(what: Busy, value: String?): String = when {
@@ -166,7 +169,7 @@ private fun AnimationsCard(ui: RoutinesUi, act: RoutinesActions, auto: Boolean =
         val word = shown?.let(::times) ?: if (scales != null) "Diferentes" else "–"
         Column(Modifier.weight(1f)) {
             LumeStepSlider(
-                shown ?: 1f, { held = it }, { held?.let(act::animScale) },
+                shown, { held = it }, { held?.let(act::animScale) },
                 "Velocidade das animações", word, enabled = ui.now.usable(scales),
             )
         }
@@ -177,7 +180,7 @@ private fun AnimationsCard(ui: RoutinesUi, act: RoutinesActions, auto: Boolean =
     }
     if (auto) {
         LumeDivider()
-        LumeSwitchRow("Mais rápidas dentro dos apps", ui.prefs.autoAnimationsInApp, act::autoAnimations, "Efeitos em 0,3× nos apps e desligados na tela inicial")
+        LumeSwitchRow("Mais rápidas dentro dos apps", ui.prefs.autoAnimationsInApp, act::autoAnimations, "Efeitos em 0,3× nos apps e desligados na tela inicial", enabled = ui.ours)
     }
 }
 
