@@ -28,31 +28,44 @@ use cosmic::iced::font::{Family, Weight};
 use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Font, Pixels};
 use cosmic::widget;
+use lume_tokens::values::text as values;
+use lume_tokens::values::text::style;
+use lume_tokens::{TextStyle, Weight as Heft};
 
 /// The interface's monospace (paths, keys, hashes, values typed by hand).
 /// The terminal keeps the font its user picks.
-pub const MONO_FAMILY: &str = "SF Mono";
-const TEXT_FAMILY: &str = "SF Pro Text";
-const DISPLAY_FAMILY: &str = "SF Pro Display";
+pub const MONO_FAMILY: &str = values::MONO_FAMILY;
+const TEXT_FAMILY: &str = values::TEXT_FAMILY;
+const DISPLAY_FAMILY: &str = values::DISPLAY_FAMILY;
 
 /// Canonical LumeOS typography tokens shared across every desktop app
 /// (Settings, Files, Launcher, Bar, Monitor, Viewer, Edit, Player, Calc, Term).
 /// Always scale sizes through [`px`] so the user's `ui_font_size` preference
 /// scales every surface proportionally.
-pub const SIZE_PAGE_TITLE: f32 = 17.0;
-pub const SIZE_ROW: f32 = 13.0;
-pub const SIZE_CTL: f32 = 12.5;
-pub const SIZE_SUB: f32 = 11.5;
-pub const SIZE_COMPACT: f32 = 11.5;
-pub const SIZE_GROUP: f32 = 11.0;
+pub const SIZE_PAGE_TITLE: f32 = values::SIZE_PAGE_TITLE;
+pub const SIZE_ROW: f32 = values::SIZE_ROW;
+pub const SIZE_CTL: f32 = values::SIZE_CTL;
+pub const SIZE_SUB: f32 = values::SIZE_SUB;
+pub const SIZE_COMPACT: f32 = values::SIZE_COMPACT;
+pub const SIZE_GROUP: f32 = values::SIZE_GROUP;
 
 /// Canonical font weights shared across every desktop app.
 /// - `WEIGHT_TITLE`: page headers, active tabs, section headers, filled accent actions.
 /// - `WEIGHT_ROW`: row titles, sidebar items, launcher titles & search, menus, neutral controls.
 /// - `WEIGHT_BODY`: subtitles, helper descriptions, secondary metadata.
-pub const WEIGHT_TITLE: Weight = Weight::Semibold;
-pub const WEIGHT_ROW: Weight = Weight::Medium;
-pub const WEIGHT_BODY: Weight = Weight::Normal;
+pub const WEIGHT_TITLE: Weight = weight(values::WEIGHT_TITLE);
+pub const WEIGHT_ROW: Weight = weight(values::WEIGHT_ROW);
+pub const WEIGHT_BODY: Weight = weight(values::WEIGHT_BODY);
+
+/// A token's weight, as iced has it.
+const fn weight(w: Heft) -> Weight {
+    match w {
+        Heft::Regular => Weight::Normal,
+        Heft::Medium => Weight::Medium,
+        Heft::Semibold => Weight::Semibold,
+        Heft::Bold => Weight::Bold,
+    }
+}
 
 /// A macOS text style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,31 +148,37 @@ impl Style {
     /// A calculator's keys, at the sizes macOS draws its Calculator's.
     pub const KEYS: [Style; 4] = [Style::KeyDigit, Style::KeyTool, Style::KeySign, Style::KeyName];
 
+    /// Its line of `[text.style]` (`tokens.toml`).
+    const fn token(self) -> TextStyle {
+        match self {
+            Style::LargeTitle => style::LARGE_TITLE,
+            Style::Title1 => style::TITLE1,
+            Style::Title2 => style::TITLE2,
+            Style::Title3 => style::TITLE3,
+            Style::Headline => style::HEADLINE,
+            Style::Body => style::BODY,
+            Style::Callout => style::CALLOUT,
+            Style::Subheadline => style::SUBHEADLINE,
+            Style::Footnote => style::FOOTNOTE,
+            Style::Caption => style::CAPTION,
+            Style::PaneTitle => style::PANE_TITLE,
+            Style::ToolbarTitle => style::TOOLBAR_TITLE,
+            Style::Row => style::ROW,
+            Style::Control => style::CONTROL,
+            Style::Readout => style::READOUT,
+            Style::Compact => style::COMPACT,
+            Style::GroupTitle => style::GROUP_TITLE,
+            Style::KeyDigit => style::KEY_DIGIT,
+            Style::KeyTool => style::KEY_TOOL,
+            Style::KeySign => style::KEY_SIGN,
+            Style::KeyName => style::KEY_NAME,
+        }
+    }
+
     /// (size, line height, weight, emphasized weight) at scale 1.
     const fn spec(self) -> (f32, f32, Weight, Weight) {
-        match self {
-            Style::LargeTitle => (26.0, 32.0, Weight::Normal, Weight::Bold),
-            Style::Title1 => (22.0, 26.0, Weight::Normal, Weight::Bold),
-            Style::Title2 => (17.0, 22.0, Weight::Normal, Weight::Bold),
-            Style::Title3 => (15.0, 20.0, Weight::Normal, Weight::Semibold),
-            Style::Headline => (13.0, 16.0, Weight::Semibold, Weight::Bold),
-            Style::Body => (13.0, 16.0, Weight::Normal, Weight::Semibold),
-            Style::Callout => (12.0, 15.0, Weight::Normal, Weight::Semibold),
-            Style::Subheadline => (11.0, 14.0, Weight::Normal, Weight::Semibold),
-            Style::Footnote => (10.0, 13.0, Weight::Normal, Weight::Semibold),
-            Style::Caption => (10.0, 13.0, Weight::Normal, Weight::Medium),
-            Style::PaneTitle => (14.5, 20.0, Weight::Normal, Weight::Semibold),
-            Style::ToolbarTitle => (13.5, 19.0, Weight::Normal, Weight::Semibold),
-            Style::Row => (13.0, 18.0, Weight::Medium, Weight::Semibold),
-            Style::Control => (12.5, 18.0, Weight::Normal, Weight::Semibold),
-            Style::Readout => (12.0, 17.0, Weight::Medium, Weight::Semibold),
-            Style::Compact => (11.5, 16.0, Weight::Normal, Weight::Medium),
-            Style::GroupTitle => (10.5, 15.0, Weight::Normal, Weight::Semibold),
-            Style::KeyDigit => (28.0, 34.0, Weight::Normal, Weight::Medium),
-            Style::KeyTool => (23.0, 28.0, Weight::Medium, Weight::Semibold),
-            Style::KeySign => (33.0, 40.0, Weight::Medium, Weight::Semibold),
-            Style::KeyName => (20.0, 24.0, Weight::Normal, Weight::Medium),
-        }
+        let t = self.token();
+        (t.size, t.line, weight(t.weight), weight(t.emphasized))
     }
 
     /// The size, px.
