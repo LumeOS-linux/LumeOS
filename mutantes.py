@@ -17,7 +17,7 @@ M = [
  ("desligado não barra o pedido", dae, "if !switch::needs_dive_on(&req) {", "if true {", [D]),
  ("modelo aquecido fica", dae, "tokio::join!(pool.rest(), aimer.rest(), eyes.rest());", "let _ = (pool, aimer, eyes);", [D]),
  ("desligado, fala", dae, "if !st.config.enabled || !st.voice_ready", "if !st.voice_ready", [D]),
- ("ilegível vira padrão", cfg, "Stored::Unreadable => return Self { unreadable: true, ..Self::default() },", "Stored::Unreadable => Self::default(),", [C, D]),
+ ("ilegível vira padrão", cfg, "Stored::Unreadable => return Self { unreadable: true,", "Stored::Unreadable => return Self { unreadable: false,", [C, D]),
  ("ilegível é sobrescrito", cfg, "if matches!(stored(path), Stored::Unreadable) {", "if false {", [C, D]),
  ("ilegível conta como ausente", cfg, "        Err(_) => return Stored::Unreadable,", "        Err(_) => return Stored::Absent,", [C]),
  ("ajuste do HUD passa por cima do ilegível", dae, "            if st.config.unreadable {", "            if false {", [D]),
