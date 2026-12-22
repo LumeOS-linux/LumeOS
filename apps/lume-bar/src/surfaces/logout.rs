@@ -192,7 +192,7 @@ mod tests {
         assert!(matches!(key_msg(&pressed(Named::Enter, false)), Some(Msg::Cancel)));
         assert!(matches!(key_msg(&pressed(Named::Escape, false)), Some(Msg::Cancel)));
         assert!(key_msg(&pressed(Named::Enter, true)).is_none());
-        assert!(key_msg(&pressed(Named::Space, false)).is_none());
+        assert!(key_msg(&pressed(Named::ArrowDown, false)).is_none());
         assert!(key_msg(&pressed(Named::Tab, false)).is_none());
     }
 
