@@ -275,12 +275,12 @@ CASES |= {
     "address-retry": Case(on_site("play.typeracer.com"), script=[{"act": [{"type": "type_text", "name": "Address and search bar", "text": "type racer", "submit": True}]}, {"act": [{"type": "type_text", "name": "Address and search bar", "text": "play.typeracer.com", "submit": True}]}],
                           scale=1.5, start="chrome://newtab/", about="the bar refuses words; the address that comes next is another text and must be let in"),
     "window-focus": Case(front_tab("Mapa"), ["page.html?p=receita"], [{"window": {"type": "focus_window", "title": "Mapa"}}], "Vá para a janela do mapa.", 1.5, [("chrome", "page.html?p=mapa"), ("firefox", "page.html?p=noticias")], front="Receita", ask="faça o roteiro na janela do mapa", about="three windows"),
-    # The words of a person. "Faça o roteiro" with "relatório" beside it goes to the slow model, which is told to think, and
-    # the scripted one does not speak its language: so the first case sends the bare request, and the others name a budget.
-    "window-by-name": Case(front_tab("Relatório"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Relatório"}}], "Vai para a janela do relatório.", 1.5, OPEN,
-                           front="Receita", own_words=True, about="five windows, and the request says a word of the title of one"),
-    "window-by-name-2": Case(front_tab("Orçamento"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
-                             front="Receita", ask="faça o roteiro na janela do orçamento", about="the same, for another one"),
+    # Any request with "relatório" that is not about opening or copying it goes to the slow model, whose language the
+    # scripted one does not speak. So these name a budget and a map, and go to the quick one.
+    "window-by-name": Case(front_tab("Orçamento"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], "Vai para a janela do orçamento.", 1.5, OPEN,
+                           front="Receita", own_words=True, about="five windows, and a person says a word of the title of one"),
+    "window-by-name-2": Case(front_tab("Mapa"), ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Mapa"}}], scale=1.5, windows=OPEN,
+                             front="Receita", ask="faça o roteiro na janela do mapa", about="the same, for another one"),
     "window-titles": Case(told_no_title, ["many.html?n=1&title=Receita de bolo"], [{"window": {"type": "focus_window", "title": "Orçamento"}}], scale=1.5, windows=OPEN,
                           front="Receita", ask="faça o roteiro na janela do orçamento", about="the model hears no title of a window that is not in front, not even the one asked for"),
     "fullscreen": Case(fullscreen(True), ["page.html?p=musica"], [{"window": {"type": "toggle_fullscreen", "title": "Rádio"}}], "Coloque a rádio em tela cheia.", 1.5, may={"fullscreen"}, ask="faça o roteiro na rádio", about="asked for, so allowed"),
