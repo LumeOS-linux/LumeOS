@@ -12,6 +12,9 @@ addEventListener('pointerdown', e => {
   const off = wanted && Math.round(Math.hypot(Math.max(wanted.left - e.clientX, 0, e.clientX - wanted.right), Math.max(wanted.top - e.clientY, 0, e.clientY - wanted.bottom)));
   lab('down', {x: e.clientX, y: e.clientY, button: e.button, off, n: params.get('n'), on: hit?.dataset.ok || hit?.dataset.bad || e.target.id || e.target.tagName});
 }, true);
+let pressed = 0;
+addEventListener('pointerdown', e => pressed = e.timeStamp, true);
+addEventListener('pointerup', e => lab('up', {held: Math.round(e.timeStamp - pressed)}), true);
 addEventListener('click', e => {
   const hit = e.target.closest?.('[data-ok],[data-bad]');
   if (hit?.dataset.ok) lab('ok', {what: hit.dataset.ok});

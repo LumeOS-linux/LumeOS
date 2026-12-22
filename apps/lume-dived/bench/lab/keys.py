@@ -115,8 +115,8 @@ class Mouse(Device):
         self.send(self.IT, 4)
         self.sync()
 
-    def click(self, x, y, held=0.05):
-        """When the button went down."""
+    def click(self, x, y, held=0.1):
+        """When the button went down. It stays down 80 to 120 ms, as with a hand."""
         self.move(x, y)
         time.sleep(0.05)
         for down in (1, 0):

@@ -186,7 +186,7 @@ def inside(dive, comp, keep):
             mouse.move(x, y)
             time.sleep(0.05)
             mouse.left(True)
-            time.sleep(0.05)
+            time.sleep(0.1)
             mouse.left(False)
             time.sleep(wait)
 
