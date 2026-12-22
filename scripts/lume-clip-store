@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# lume-clip-store: `cliphist store`, except for the copies that Lume Dive asks of Excalidraw to see what is on its
+# canvas: nobody made those, and one drawing makes several. `wl-paste --watch` runs it for each new text, as
+#
+#   timeout -k 1 3 lume-clip-store || exec cliphist store
+#
+# so without this file, or when it breaks or hangs before it took the copy, all is as it was. It fails only while it
+# has not read anything.
+#
+# Before the Dive asks, it writes "asks <until>" in the file below, and "sha256 <sum> <until>" once it read the copy
+# (milliseconds since 1970). A copy is left out only when it is the very same, byte for byte. In doubt it is kept:
+# no file, no sum in time, another sum. Nothing here is written to a log.
+#
+# Only a scene of Excalidraw is ever looked at, so only that may get into the history a moment late.
+set -u
+umask 077
+
+# Nothing waits longer than this, whatever the notice says.
+MOST_MS=2000
+SCENE='{"type":"excalidraw/clipboar'
+
+now() { printf '%s' "${EPOCHREALTIME/[.,]/}" | cut -c1-13; }
+
+# 0: it is one of the Dive's. 1: it is not. 2: the Dive is still reading one.
+is_of_the_dive() {
+    local word value until answer=1
+    while read -r word value until; do
+        case $word in
+            sha256) [[ $value == "$sum" && $until =~ ^[0-9]{1,15}$ && $(now) -lt $until ]] && return 0 ;;
+            asks) [[ $value =~ ^[0-9]{1,15}$ && $(now) -lt $value ]] && answer=2 ;;
+        esac
+    done < "$notice" 2>/dev/null
+    return "$answer"
+}
+
+decide() {
+    trap 'rm -f "$copy"' EXIT
+    local sum end
+    if sum=$(sha256sum < "$copy") && sum=${sum%% *} && [[ -n $sum ]]; then
+        end=$(( $(now) + MOST_MS ))
+        while is_of_the_dive; case $? in 0) return ;; 1) false ;; *) (( $(now) < end )) ;; esac; do
+            sleep 0.02
+        done
+    fi
+    cliphist store < "$copy"
+}
+
+# All in one function: a file that was cut short does nothing at all.
+main() {
+    local notice="${XDG_RUNTIME_DIR:-/nonexistent}/lume-dive-copies" copy
+    # Without a notice, and with what cliphist leaves out by itself (a password), there is nothing to look at.
+    if [[ ! -r $notice || ${CLIPBOARD_STATE:-data} != data ]]; then
+        exec cliphist store
+    fi
+    copy=$(mktemp "$XDG_RUNTIME_DIR/lume-clip.XXXXXX") || return 1
+    head -c "${#SCENE}" > "$copy"
+    if [[ $(tr -d '\0' < "$copy") != "$SCENE" ]]; then
+        cat "$copy" - | cliphist store
+        rm -f "$copy"
+        return 0
+    fi
+    # When there is no room for all of it, what there is still comes first.
+    if ! cat >> "$copy"; then
+        cat "$copy" - | cliphist store
+        rm -f "$copy"
+        return 0
+    fi
+    # `wl-paste` looks at the next copy only when this one ends, so the waiting is done apart.
+    decide < /dev/null > /dev/null 2>&1 &
+    return 0
+}
+
+main
+exit

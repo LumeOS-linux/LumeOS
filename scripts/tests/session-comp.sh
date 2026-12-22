@@ -231,7 +231,7 @@ try:
     uapp = wait_user_app(rec)
 
     order_text = (rec / "order.log").read_text()
-    assert "wl-paste --type text --watch cliphist store" in order_text
+    assert "wl-paste --type text --watch sh -c timeout -k 1 3 lume-clip-store || exec cliphist store" in order_text
     assert "wl-paste --type image --watch cliphist store" in order_text
     for log_name in (
         "polkit.log",

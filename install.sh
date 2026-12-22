@@ -75,6 +75,7 @@ HELPER_SCRIPTS=(
   lume-accent-sync
   lume-lock-session
   lume-firstboot-setup
+  lume-clip-store
 )
 
 PATH_BIN_SCRIPTS=(
@@ -85,6 +86,7 @@ PATH_BIN_SCRIPTS=(
   lume-accent-sync
   lume-lock-session
   lume-firstboot-setup
+  lume-clip-store
 )
 
 SYSTEMD_UNITS=(

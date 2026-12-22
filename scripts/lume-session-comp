@@ -739,7 +739,9 @@ fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
 if command -v wl-paste >/dev/null 2>&1 && command -v cliphist >/dev/null 2>&1; then
-    _spawn "$LOGDIR/cliphist-text.log" wl-paste --type text --watch cliphist store
+    # lume-clip-store leaves out what Lume Dive copies to look at its own drawing. Without it, or when it fails or
+    # hangs, it is `cliphist store` as ever.
+    _spawn "$LOGDIR/cliphist-text.log" wl-paste --type text --watch sh -c 'timeout -k 1 3 lume-clip-store || exec cliphist store'
     _spawn "$LOGDIR/cliphist-image.log" wl-paste --type image --watch cliphist store
 fi
 

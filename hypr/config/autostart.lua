@@ -16,7 +16,7 @@ hl.on("hyprland.start", function ()
     hl.exec_cmd("sh -c 'pgrep -x lume-launcherd >/dev/null || $HOME/.local/bin/lume-launcherd serve >> $HOME/.cache/lumeos/launcherd.log 2>&1'")
     hl.exec_cmd("sh -c 'pgrep -x lume-launcher-ui >/dev/null || $HOME/.local/bin/lume-launcher-ui >> $HOME/.cache/lumeos/launcher-ui.log 2>&1'")
     -- Clipboard history watchers for LumeOS Clipboard Manager (Super+Shift+V).
-    hl.exec_cmd("wl-paste --type text --watch cliphist store")
+    hl.exec_cmd("wl-paste --type text --watch sh -c 'timeout -k 1 3 lume-clip-store || exec cliphist store'")
     hl.exec_cmd("wl-paste --type image --watch cliphist store")
 end)
 

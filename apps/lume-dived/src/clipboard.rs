@@ -15,7 +15,8 @@
 //!
 //! For work of more than one step there is [`Borrowed`]: several texts, and what the program copies because it was
 //! asked to. Such a copy is made by the program, with no mark, so a history gets it. It is covered as soon as it
-//! was read, which is before [`PHONE`] looks: it hears of a copy first and reads it a little later.
+//! was read, which is before [`PHONE`] looks: it hears of a copy first and reads it a little later. The history has
+//! read it by then, so [`Notice`] tells `lume-clip-store` which one it was.
 //!
 //! What was there is kept in memory only, and is in no error, no log and no type that can be printed. It comes
 //! back marked as well, for it is no new copy, and the program that sends copies to the phone finds it empty: not
@@ -222,6 +223,59 @@ enum Fate {
 
 type Seen = Arc<watch::Sender<Fate>>;
 
+/// What `lume-clip-store` reads before it puts a scene in the history: that a copy was asked for, and the sums of the
+/// ones that came. Never what is in them. All of it ends by itself, so a Dive that is gone changes nothing.
+struct Notice {
+    file: PathBuf,
+    /// Each until when, in milliseconds since 1970.
+    asks: Option<u128>,
+    came: std::collections::VecDeque<(String, u128)>,
+}
+
+/// How long the history has to come and look at a sum, and how many there are at once.
+const TOLD: Duration = Duration::from_secs(5);
+const MOST_TOLD: usize = 16;
+
+impl Notice {
+    /// Beside the socket of the phone, in the directory of the session.
+    fn beside(phone: &Path) -> Self {
+        Self { file: phone.with_file_name("lume-dive-copies"), asks: None, came: std::collections::VecDeque::new() }
+    }
+
+    fn at(after: Duration) -> u128 {
+        (std::time::SystemTime::now() + after).duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis())
+    }
+
+    /// A copy is asked for, and is read within this time or not at all.
+    fn asks(&mut self, within: Duration) {
+        self.asks = Some(Self::at(within));
+        self.tell();
+    }
+
+    fn came(&mut self, copy: &[u8]) {
+        use sha2::{Digest, Sha256};
+        let sum = Sha256::digest(copy).iter().map(|byte| format!("{byte:02x}")).collect();
+        self.asks = None;
+        self.came.push_back((sum, Self::at(TOLD)));
+        while self.came.len() > MOST_TOLD {
+            self.came.pop_front();
+        }
+        self.tell();
+    }
+
+    /// When it cannot be written the history keeps the copy, as it always did.
+    fn tell(&self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let sums = self.came.iter().map(|(sum, until)| format!("sha256 {sum} {until}\n"));
+        let all: String = sums.chain(self.asks.map(|until| format!("asks {until}\n"))).collect();
+        let new = self.file.with_extension("new");
+        let open = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new);
+        if open.and_then(|mut file| file.write_all(all.as_bytes())).is_ok() {
+            let _ = std::fs::rename(&new, &self.file);
+        }
+    }
+}
+
 /// How a copy that was asked for is known, and who waits for it.
 type Asked = (fn(&str) -> bool, Option<oneshot::Sender<Option<String>>>);
 
@@ -244,6 +298,7 @@ pub(crate) struct Borrowed {
     orders: mpsc::UnboundedSender<Order>,
     fate: watch::Receiver<Fate>,
     back: oneshot::Receiver<Back>,
+    notice: Arc<std::sync::Mutex<Notice>>,
 }
 
 impl Borrowed {
@@ -277,15 +332,15 @@ impl Borrowed {
                     Err(why) => return drop(ready.send(Err(why))),
                 };
                 // Nobody waits for it any more: nothing was put on the clipboard yet.
-                if ready.send(Ok(())).is_err() {
+                if ready.send(Ok(Arc::clone(&desk.notice))).is_err() {
                     return;
                 }
                 run.block_on(desk.lend(orders_rx, was, tell_back));
             })
             .map_err(|e| WhyNot::Failed(e.to_string()))?;
         let all = tokio::time::timeout(PATIENCE * 2, is_ready).await;
-        all.map_err(|_| WhyNot::CannotKeep("it takes too long to read".into()))?.map_err(|_| WhyNot::Failed("the clipboard thread ended".into()))??;
-        Ok(Self { orders, fate, back })
+        let notice = all.map_err(|_| WhyNot::CannotKeep("it takes too long to read".into()))?.map_err(|_| WhyNot::Failed("the clipboard thread ended".into()))??;
+        Ok(Self { orders, fate, back, notice })
     }
 
     async fn paste(&mut self, text: &str, to: Program, still: impl Fn() -> Result<(), String>, press: impl AsyncFnOnce(Held) -> Result<(), String>) -> Went {
@@ -350,6 +405,10 @@ impl Borrowed {
     /// Asked before the keys go out: the next text copied is ours to read when `is` says so. Any other, and
     /// silence, is `None`.
     pub(crate) fn expect(&self, is: fn(&str) -> bool, within: Duration) -> impl Future<Output = Option<String>> + use<> {
+        // It is there before the keys go out, so whoever gets the copy finds it.
+        if let Ok(mut notice) = self.notice.lock() {
+            notice.asks(within);
+        }
         let (reply, copied) = oneshot::channel();
         let _ = self.orders.send(Order::Expect(is, reply));
         async move { tokio::time::timeout(within, copied).await.ok()?.ok()? }
@@ -499,6 +558,7 @@ struct Desk {
     seen: Seen,
     /// The socket of the program that sends copies to the phone.
     phone: PathBuf,
+    notice: Arc<std::sync::Mutex<Notice>>,
 }
 
 impl Desk {
@@ -510,7 +570,8 @@ impl Desk {
         let device = manager.get_data_device(&seat, &hand, ());
         let mut state = State::default();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
-        Ok(Self { conn, queue, state, manager, device, seen, phone })
+        let notice = Arc::new(std::sync::Mutex::new(Notice::beside(&phone)));
+        Ok(Self { conn, queue, state, manager, device, seen, phone, notice })
     }
 
     /// One format of what is on the clipboard now.
@@ -673,6 +734,9 @@ impl Desk {
                 let text = text.filter(|text| is(text));
                 // One that comes when nobody waits for it any more was asked for all the same.
                 let ours = text.is_some();
+                if let (Some(text), Ok(mut notice)) = (&text, self.notice.lock()) {
+                    notice.came(text.as_bytes());
+                }
                 if let Some(reply) = reply.take() {
                     let _ = reply.send(text);
                 }
@@ -1599,6 +1663,48 @@ mod tests {
             })
             .await;
         }
+    }
+
+    /// What `lume-clip-store` reads: a copy is asked for before it comes, each one that came is known by its sum also
+    /// when the next was asked for already, and nothing of it is written down.
+    #[tokio::test]
+    async fn the_history_hears_which_copies_were_asked_for() {
+        soon(async {
+            let dir = std::env::temp_dir().join(format!("dive-notice-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("lume-dive-copies");
+            let told = || std::fs::read_to_string(&file).unwrap_or_default();
+            let mut fake = Fake::with(Content::App(old()));
+            fake.phone = dir.join("lume-connect.sock");
+            let connect = fake.connect();
+            let lent = Borrowed::take_from(connect).await.unwrap();
+            assert!(!file.exists(), "nobody asked yet");
+            for n in 1..=2 {
+                let copied = lent.expect(|text| text.starts_with("cena"), Duration::from_secs(2));
+                assert!(told().lines().last().unwrap().starts_with("asks "), "before the keys: {}", told());
+                fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", format!("cena {n}").as_bytes())])));
+                assert_eq!(copied.await, Some(format!("cena {n}")));
+                assert_eq!((told().lines().count(), told().contains("asks")), (n, false), "{}", told());
+            }
+            let sum = |text: &str| {
+                let mut child = std::process::Command::new("sha256sum").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+                child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+                String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()[..64].to_string()
+            };
+            let all = told();
+            let of: Vec<&str> = all.lines().map(|line| line.split(' ').nth(1).unwrap()).collect();
+            assert_eq!(of, [sum("cena 1"), sum("cena 2")]);
+            assert!(!all.contains("cena"));
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            // a copy of the user is never told of
+            let copied = lent.expect(|text| text.starts_with("cena"), Duration::from_secs(2));
+            fake.copy(Content::App(formats(&[("text/plain;charset=utf-8", b"do usuario")])));
+            assert_eq!(copied.await, None);
+            assert!(!told().contains(&sum("do usuario")));
+            assert_eq!(lent.give_back().await, Back::UserCopied);
+            std::fs::remove_dir_all(&dir).unwrap();
+        })
+        .await;
     }
 
     #[tokio::test]
