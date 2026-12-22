@@ -13,6 +13,7 @@ use cosmic::widget;
 use cosmic::{Element, theme};
 use cosmic_files::item::Item;
 use cosmic_files::location::Location;
+use lume_ui::virtual_list::{Placed, placed};
 
 use crate::Message;
 use crate::layout::{Layout, View};
@@ -75,44 +76,25 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     use std::hash::{Hash, Hasher};
     if tab.view == View::List {
         let pitch = list_row_h(tab, layout);
-        let tree = tab.use_tree();
-        if tab.groups.is_empty() && !tree {
-            return Rows::even(tab.visible.len(), pitch, (LIST_PAD_TOP, list_pad_bottom()));
+        let pads = (LIST_PAD_TOP, list_pad_bottom());
+        let count = tab.visible.len();
+        let extras = tab.placeholders();
+        if tab.groups.is_empty() && extras.is_empty() {
+            return Rows::even(count, pitch, pads);
         }
-        // Each row (a position in `visible`) at its place: a header before
-        // each group's first one, the tree's "Loading…" or "Empty" row
-        // after its folder.
-        let mut heads = tab.groups.iter().map(|h| h.at).peekable();
-        let mut tops = Vec::with_capacity(tab.visible.len() + 1);
-        let mut y = 0.0;
-        for (pos, &i) in tab.visible.iter().enumerate() {
-            while heads.next_if(|&at| at <= pos).is_some() {
-                y += GROUP_HEADER_H;
-            }
-            tops.push(y);
-            y += pitch;
-            if tree
-                && let Some(item) = tab.items.get(i)
-                && item.metadata.is_dir()
-                && item.path_opt().is_some_and(|p| tab.folder_placeholder(p).is_some())
-            {
-                y += pitch;
-            }
-        }
-        tops.push(y);
-        return Rows::tops(tops.into(), (LIST_PAD_TOP, list_pad_bottom()));
+        // A header before each group's first row, the tree's "Loading…" or
+        // "Empty" row after its folder.
+        let heads = tab.groups.iter().map(|h| h.at).filter(|&at| at < count).collect();
+        return Rows::broken(count, pitch, (GROUP_HEADER_H, heads), extras, pads);
     }
     let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
     let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (columns, layout.grid_icon_draw.to_bits(), tab.visible.len()).hash(&mut h);
+    (columns, layout.grid_icon_draw.to_bits(), tab.visible.len(), type_key()).hash(&mut h);
     // The row of the name being written is as tall as its field asks, past
     // what it takes of the gap under it.
-    let written = tab.rename.as_ref().and_then(|r| {
-        let field = (rename_h() - FIELD_SPARE - GRID_GAP).max(0.0);
-        tab.visible.iter().position(|&i| tab.items.get(i).is_some_and(|item| item.path_opt() == Some(&r.from))).map(|pos| (pos, field))
-    });
+    let written = renamed_pos(tab).map(|pos| (pos, (rename_h() - FIELD_SPARE - GRID_GAP).max(0.0)));
     written.map(|(pos, field)| (pos, field.to_bits())).hash(&mut h);
     names().for_each(|n| n.hash(&mut h));
     tab.groups.iter().for_each(|g| g.at.hash(&mut h));
@@ -456,14 +438,25 @@ fn text_w(s: &str, heading: bool) -> f32 {
     if heading { label_w(s, Style::Subheadline, true) } else { label_w(s, Style::Body, false) }
 }
 
+/// The text scale and the font: what was measured of the text is of these,
+/// and the settings may change both with the window open.
+fn type_key() -> (u32, cosmic::iced::Font) {
+    (cosmic::font::text_scale().to_bits(), cosmic::font::default())
+}
+
 /// About the width of `s` as body text: its characters' widths added up
 /// (each shaped once), so a long listing finds its widest cell, and the
 /// names that fit in one line, without shaping every text.
 fn advance_w(s: &str) -> f32 {
+    type Advances = (Option<(u32, cosmic::iced::Font)>, HashMap<char, f32>);
     thread_local! {
-        static ADVANCES: std::cell::RefCell<HashMap<char, f32>> = std::cell::RefCell::new(HashMap::new());
+        static ADVANCES: std::cell::RefCell<Advances> = std::cell::RefCell::new((None, HashMap::new()));
     }
-    ADVANCES.with_borrow_mut(|known| {
+    ADVANCES.with_borrow_mut(|(of, known)| {
+        if *of != Some(type_key()) {
+            *of = Some(type_key());
+            known.clear();
+        }
         s.chars()
             .map(|c| {
                 *known.entry(c).or_insert_with(|| {
@@ -506,13 +499,7 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
     let place = place_of(tab);
     let shown = cols.shown(place);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8).hash(&mut h);
-    for &i in &tab.visible {
-        let Some(item) = tab.items.get(i) else { continue };
-        item.metadata.file_size().hash(&mut h);
-        item.metadata.children_count().hash(&mut h);
-        tab.modified.get(i).map(String::len).hash(&mut h);
-    }
+    (tab.rev, place as u8, cols.visible_bits(), sort.by as u8, type_key()).hash(&mut h);
     let key = h.finish();
     let cached = tab.natural_widths.borrow().filter(|(k, _)| *k == key).map(|(_, w)| w);
     let widths = cached.unwrap_or_else(|| {
@@ -1066,43 +1053,215 @@ mod list_anim {
     }
 }
 
-/// Row range whose thumbnails should be framed in list view: covers the
-/// viewport plus one `ScrollFilter::band` above and below so upward/downward
-/// scrolling between band updates never exposes unframed thumbnails.
-fn list_on_screen_range(scroll_y: f32, viewport_h: f32, row_h: f32) -> std::ops::Range<usize> {
-    let step = row_h.max(1.0);
-    let vh = viewport_h.max(2160.0);
-    let pad = crate::marquee::ScrollFilter::band(vh);
-    let start = ((scroll_y - pad).max(0.0) / step) as usize;
-    let end = ((scroll_y + vh + pad) / step) as usize + 2;
-    start..end
+/// The part of the content to build around the viewport, from one offset to
+/// another (none past the ends of the content): some scrolling goes by before
+/// more has to be. `content_h` as laid out, the insets included.
+fn built_part(tab: &Tab, content_h: f32) -> (f32, f32) {
+    // Not measured yet: a tall window's.
+    let vh = if tab.viewport_h > 0.0 { tab.viewport_h } else { 1400.0 };
+    let pad = 1.5 * crate::marquee::ScrollFilter::band(vh);
+    // The scroll may be stale, past the end.
+    let y = tab.scroll_y.clamp(0.0, (content_h - vh).max(0.0));
+    let (top, end) = (y - pad, y + vh + pad);
+    (
+        if top <= 0.0 { f32::NEG_INFINITY } else { top },
+        if end >= content_h { f32::INFINITY } else { end },
+    )
 }
 
+/// What an item is under in the listing's widgets (`virtual_list::placed`),
+/// wherever it goes: a sort, a filter or a zoom moves it.
+fn item_key(item: &Item, what: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match item.path_opt() {
+        Some(path) => path.as_os_str().hash(&mut h),
+        None => item.name.hash(&mut h),
+    }
+    what.hash(&mut h);
+    h.finish()
+}
+
+fn head_key(label: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("group", label).hash(&mut h);
+    h.finish()
+}
+
+/// The list's rows, and the part of the content they fill: only those around
+/// the viewport are built, and the one being renamed (its field has the
+/// keyboard and the text typed).
 #[allow(clippy::too_many_arguments)]
 fn list<'a>(
     tab: &'a Tab,
     starred: &Starred,
     layout: &Layout,
+    content_w: f32,
     scale: f32,
     cols: Columns,
     top_inset: f32,
     locked: bool,
-) -> Element<'a, Message> {
+) -> (Element<'a, Message>, (f32, f32)) {
     let row_h = list_row_h(tab, layout);
-    let tree = tab.use_tree();
-    let place = place_of(tab);
-    let now = tab.animating().then(std::time::Instant::now);
-    let clock = std::time::Instant::now();
-    // The first row on screen: the cascade counts from it.
-    let first_row = (tab.scroll_y / row_h.max(1.0)) as usize;
-    let on_screen = list_on_screen_range(tab.scroll_y, tab.viewport_h, row_h);
-    let is_trash = !tab.is_starred() && tab.location.is_trash();
-    let mut column = widget::column::with_capacity(tab.visible.len() + tab.groups.len());
-    let mut heads = tab.groups.iter().peekable();
-    for (pos, &i) in tab.visible.iter().enumerate() {
-        while let Some(head) = heads.next_if(|h| h.at <= pos) {
-            column = column.push(group_header(&head.label));
+    let now = std::time::Instant::now();
+    let look = ListLook { tab, starred, layout, scale, cols, place: place_of(tab), locked, row_h, now };
+    let at = rows(tab, layout, content_w);
+    let mut children = Vec::new();
+    let mut put = |key: u64, y: f32, element: Element<'a, Message>| {
+        let child = Placed { key, x: LIST_PAD_X, y: top_inset + y, width: None, element };
+        children.push(child);
+    };
+    // Where the headers before `pos` start (they end at the row).
+    let heads_at = |pos: usize| {
+        let first = tab.groups.partition_point(|h| h.at < pos);
+        tab.groups[first..].iter().take_while(move |h| h.at == pos)
+    };
+    let (content_h, part);
+    if tab.tree_moving() {
+        // Rows on their way in or out: each at the height it has now, from
+        // the first one down.
+        let mut y = LIST_PAD_TOP;
+        let mut entries: Vec<(f32, f32, ListEntry<'a>)> = Vec::with_capacity(tab.visible.len());
+        let mut add = |h: f32, entry: ListEntry<'a>| {
+            entries.push((y, h, entry));
+            y += h;
+        };
+        for (pos, &i) in tab.visible.iter().enumerate() {
+            heads_at(pos).for_each(|head| add(GROUP_HEADER_H, ListEntry::Head(&head.label)));
+            let item = &tab.items[i];
+            let path = item.path_opt();
+            let tween = path.filter(|_| tab.item_depth(i) > 0).and_then(|p| tab.expand_tween(p));
+            add(tween.map_or(row_h, |t| row_h * t.reveal.value(now)), ListEntry::Item(pos));
+            if !look.tree() || !item.metadata.is_dir() {
+                continue;
+            }
+            let Some(path) = path else { continue };
+            if let Some(label) = tab.folder_placeholder(path) {
+                add(row_h, ListEntry::Placeholder(i, label));
+            } else if let Some(branch) = tab.collapsing_for(path).filter(|b| !b.tween.done(now)) {
+                // A branch whose time is up is never drawn, even before the
+                // next frame drops it.
+                let p = branch.tween.value(now);
+                match &branch.content {
+                    crate::tab::CollapsingContent::Rows(indices) => {
+                        for &i in indices.iter().filter(|&&i| i < tab.items.len()) {
+                            add(row_h * p, ListEntry::Closing(i, p));
+                        }
+                    }
+                    crate::tab::CollapsingContent::Empty { depth } => add(row_h * p, ListEntry::ClosingEmpty(i, *depth, p)),
+                }
+            }
         }
+        content_h = y + LIST_PAD_BOTTOM;
+        part = built_part(tab, top_inset + content_h);
+        for (y, h, entry) in entries {
+            let (top, end) = (top_inset + y, top_inset + y + h);
+            let renamed = matches!(entry, ListEntry::Item(pos) if look.renames(pos));
+            if renamed || (end >= part.0 && top <= part.1) {
+                let (key, element) = look.entry(entry);
+                put(key, y, element);
+            }
+        }
+    } else {
+        content_h = at.height();
+        part = built_part(tab, top_inset + content_h);
+        let range = if tab.visible.is_empty() {
+            0..0
+        } else {
+            // And the next: its group's header may be in the part already.
+            at.at(part.0 - top_inset)..(at.at(part.1 - top_inset) + 2).min(tab.visible.len())
+        };
+        let extras = tab.placeholders();
+        let renamed = look.renamed().filter(|pos| !range.contains(pos));
+        for pos in range.chain(renamed) {
+            let y = at.top(pos);
+            let heads = heads_at(pos).count() as f32;
+            for (k, head) in heads_at(pos).enumerate() {
+                let (key, element) = look.entry(ListEntry::Head(&head.label));
+                put(key, y - (heads - k as f32) * GROUP_HEADER_H, element);
+            }
+            let (key, element) = look.entry(ListEntry::Item(pos));
+            put(key, y, element);
+            if extras.binary_search(&pos).is_ok()
+                && let Some(label) = tab.item_at(pos).and_then(Item::path_opt).and_then(|p| tab.folder_placeholder(p))
+            {
+                let (key, element) = look.entry(ListEntry::Placeholder(tab.visible[pos], label));
+                put(key, y + row_h, element);
+            }
+        }
+    }
+    (placed(top_inset + content_h, children), part)
+}
+
+/// What the list has a row for.
+enum ListEntry<'a> {
+    Head(&'a str),
+    /// The item at a position.
+    Item(usize),
+    /// The "Loading…" or "Empty" of the open folder at an index of `items`.
+    Placeholder(usize, &'static str),
+    /// A row of a folder closing, how much of it is left.
+    Closing(usize, f32),
+    /// The same for its "Empty", with its depth.
+    ClosingEmpty(usize, u16, f32),
+}
+
+/// What the list's rows are built with.
+struct ListLook<'a, 's> {
+    tab: &'a Tab,
+    starred: &'s Starred,
+    layout: &'s Layout,
+    scale: f32,
+    cols: Columns,
+    place: Place,
+    locked: bool,
+    row_h: f32,
+    now: std::time::Instant,
+}
+
+impl<'a> ListLook<'a, '_> {
+    fn tree(&self) -> bool {
+        self.tab.use_tree()
+    }
+
+    fn renames(&self, pos: usize) -> bool {
+        let rename = self.tab.rename.as_ref();
+        rename.is_some_and(|r| self.tab.item_at(pos).and_then(Item::path_opt) == Some(&r.from))
+    }
+
+    /// Where the item being renamed is.
+    fn renamed(&self) -> Option<usize> {
+        renamed_pos(self.tab)
+    }
+
+    fn entry(&self, entry: ListEntry<'a>) -> (u64, Element<'a, Message>) {
+        let (tab, row_h) = (self.tab, self.row_h);
+        match entry {
+            ListEntry::Head(label) => (head_key(label), group_header(label)),
+            ListEntry::Item(pos) => (item_key(&tab.items[tab.visible[pos]], "row"), self.item(pos)),
+            ListEntry::Placeholder(i, label) => {
+                let depth = tab.item_depth(i).saturating_add(1);
+                (item_key(&tab.items[i], "placeholder"), tree_placeholder_row(label, depth, row_h))
+            }
+            ListEntry::Closing(i, p) => {
+                let row = collapsing_item_row(tab, self.layout, self.scale, self.cols, i, row_h);
+                let row = list_anim::clip_reveal(row, row_h * p, row_h, -(1.0 - p) * crate::anim::EXPAND_SLIDE);
+                (item_key(&tab.items[i], "closing"), crate::motion::fade_rise(row, p, 0.0))
+            }
+            ListEntry::ClosingEmpty(i, depth, p) => {
+                let row = tree_placeholder_row("Empty", depth, row_h);
+                (item_key(&tab.items[i], "closing"), list_anim::clip_reveal(row, row_h * p, row_h, 0.0))
+            }
+        }
+    }
+
+    fn item(&self, pos: usize) -> Element<'a, Message> {
+        let Self { tab, starred, layout, scale, cols, place, locked, row_h, now } = *self;
+        // The first row on screen: the cascade counts from it.
+        let first_row = (tab.scroll_y / row_h.max(1.0)) as usize;
+        let is_trash = !tab.is_starred() && tab.location.is_trash();
+        let i = tab.visible[pos];
         let item = &tab.items[i];
         let selected = tab.selected.contains(&pos);
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
@@ -1133,10 +1292,10 @@ fn list<'a>(
             layout.list_icon_draw,
             scale,
             &item.icon_handle_list,
-            on_screen.contains(&pos),
+            true,
         );
         let row = widget::row::with_capacity(10)
-            .push(if tree { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
+            .push(if self.tree() { after_prefix(tree_prefix(tab, item, tab.item_depth(i), true), icon) } else { icon })
             .push(name);
         let row = push_column_cells(row, tab, item, i, cols, place, true)
             .push(star_cell(item, starred, is_trash))
@@ -1155,68 +1314,25 @@ fn list<'a>(
             .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
             .on_right_press_window_position()
             .into();
-        if let Some(now) = now
-            && let Some(tween) = item.path_opt().and_then(|p| tab.expand_tween(p))
-        {
+        if let Some(tween) = item.path_opt().and_then(|p| tab.expand_tween(p)) {
             let p = tween.reveal.value(now);
             entry = list_anim::clip_reveal(entry, row_h * p, row_h, -(1.0 - p) * crate::anim::EXPAND_SLIDE);
             entry = crate::motion::fade_rise(entry, tween.fade.value(now), 0.0);
         }
         if let Some((opacity, rise)) =
-            pos.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock))
+            pos.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, now))
         {
             entry = crate::motion::fade_rise(entry, opacity, rise);
         }
-        column = column.push(entry);
-
-        if tree
-            && item.metadata.is_dir()
-            && let Some(path) = item.path_opt()
-        {
-            if let Some(placeholder) = tab.folder_placeholder(path) {
-                column = column.push(tree_placeholder_row(
-                    placeholder,
-                    tab.item_depth(i).saturating_add(1),
-                    row_h,
-                ));
-            } else if let Some(branch) = tab
-                .collapsing_for(path)
-                .filter(|b| !b.tween.done(now.unwrap_or_else(std::time::Instant::now)))
-            {
-                // A branch whose time is up is never drawn, even before the
-                // next frame drops it.
-                let p = branch.tween.value(now.unwrap_or_else(std::time::Instant::now));
-                let h = row_h * p;
-                match &branch.content {
-                    crate::tab::CollapsingContent::Rows(indices) => {
-                        for &ci in indices {
-                            if ci < tab.items.len() {
-                                column = column.push(crate::motion::fade_rise(
-                                    list_anim::clip_reveal(
-                                        collapsing_item_row(tab, layout, scale, cols, ci, row_h),
-                                        h,
-                                        row_h,
-                                        -(1.0 - p) * crate::anim::EXPAND_SLIDE,
-                                    ),
-                                    p,
-                                    0.0,
-                                ));
-                            }
-                        }
-                    }
-                    crate::tab::CollapsingContent::Empty { depth } => {
-                        column = column.push(list_anim::clip_reveal(
-                            tree_placeholder_row("Empty", *depth, row_h),
-                            h,
-                            row_h,
-                            0.0,
-                        ));
-                    }
-                }
-            }
-        }
+        entry
     }
-    widget::container(column).padding([LIST_PAD_TOP + top_inset, LIST_PAD_X, list_pad_bottom(), LIST_PAD_X]).into()
+}
+
+/// Where the item being renamed is in the listing.
+fn renamed_pos(tab: &Tab) -> Option<usize> {
+    let from = tab.rename.as_ref()?.from.as_os_str();
+    let is = |i: &usize| tab.items.get(*i).and_then(Item::path_opt).is_some_and(|p| p.as_os_str() == from);
+    tab.visible.iter().position(is)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1457,7 +1573,7 @@ pub fn items_in_rect(
                 return hit;
             }
             let at = rows(tab, layout, content_w);
-            for pos in 0..tab.visible.len() {
+            for pos in at.at(ry0 - list_inset)..at.at(ry1 - list_inset) + 1 {
                 let y0 = list_inset + at.top(pos) + half_gap;
                 let y1 = list_inset + at.top(pos) + row_h - half_gap;
                 if y1 > ry0 && y0 < ry1 {
@@ -1488,6 +1604,24 @@ pub fn items_in_rect(
         }
     }
     hit
+}
+
+/// The items a pane `h` high shows when scrolled to `y`, and where they are in
+/// the scrolled content.
+#[cfg(test)]
+pub fn shown_rects(
+    tab: &Tab,
+    layout: &Layout,
+    content_w: f32,
+    top_inset: f32,
+    y: f32,
+    h: f32,
+) -> Vec<(usize, cosmic::iced::Rectangle)> {
+    let geo = Geometry::new(tab, *layout, content_w, top_inset, Columns::default());
+    (0..tab.visible.len())
+        .filter_map(|pos| Some((pos, geo.rect(pos)?)))
+        .filter(|(_, r)| r.y + r.height > y && r.y < y + h)
+        .collect()
 }
 
 /// Where the items are, for a drag (in the scrolled content, as
@@ -1793,9 +1927,12 @@ pub fn items<'a>(
         .into();
     }
     let list_inset = top_inset + HEADER_ROW_H;
-    let body = match tab.view {
-        View::List => list(tab, starred, layout, scale, cols, list_inset, locked),
-        View::Grid => grid(tab, starred, layout, content_w, scale, top_inset, locked),
+    let (body, built) = match tab.view {
+        View::List => {
+            let (list, built) = list(tab, starred, layout, content_w, scale, cols, list_inset, locked);
+            (list, Some(built))
+        }
+        View::Grid => (grid(tab, starred, layout, content_w, scale, top_inset, locked), None),
     };
     let tab_id = tab.id;
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
@@ -1830,6 +1967,7 @@ pub fn items<'a>(
         || Message::MarqueeCancel,
         || Message::EmptyClick,
     )
+    .built(built)
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
     .on_pinch((!locked).then_some(Message::ZoomPinch))
@@ -2513,32 +2651,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn list_on_screen_covers_one_scroll_band_above_and_below() {
-        let row_h = 36.0f32;
-        let viewport_h = 1000.0f32;
-        let scroll_y = 20_000.0f32; // e.g., after pressing End on a large folder
-        let first_row = (scroll_y / row_h) as usize;
-        let on_screen = list_on_screen_range(scroll_y, viewport_h, row_h);
-        let band = crate::marquee::ScrollFilter::band(viewport_h);
-
-        // Scrolling up by almost a full throttle band before Scrolled updates
-        // must still hit framed rows at the top edge.
-        let top_after_scroll_up = ((scroll_y - (band - 1.0)) / row_h) as usize;
-        assert!(top_after_scroll_up < first_row);
-        assert!(
-            on_screen.contains(&top_after_scroll_up),
-            "row {top_after_scroll_up} entering from top was outside {on_screen:?}"
-        );
-
-        // Scrolling down by almost a full throttle band must hit framed rows at the bottom.
-        let bottom_after_scroll_down = ((scroll_y + viewport_h + (band - 1.0)) / row_h) as usize;
-        assert!(
-            on_screen.contains(&bottom_after_scroll_down),
-            "row {bottom_after_scroll_down} entering from bottom was outside {on_screen:?}"
-        );
-
-        // At scroll_y = 0, range clamps cleanly to row 0 without underflow.
-        assert_eq!(list_on_screen_range(0.0, viewport_h, row_h).start, 0);
-    }
 }

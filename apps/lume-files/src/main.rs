@@ -33,6 +33,8 @@ mod icons;
 #[cfg(test)]
 mod identity_tests;
 mod layout;
+#[cfg(test)]
+mod listing_tests;
 mod look;
 mod marquee;
 mod motion;

@@ -610,6 +610,12 @@ pub struct Tab {
     /// The columns' natural widths, with the listing's fingerprint they
     /// were measured for (`view::sized_columns`).
     pub natural_widths: std::cell::RefCell<Option<(u64, [f32; crate::viewprefs::COLUMN_COUNT])>>,
+    /// Goes up whenever what is listed (or an open folder) changes: what was
+    /// worked out of the whole listing is good while it stays.
+    pub rev: u64,
+    /// The open folders with a "Loading…" or "Empty" row under them, by
+    /// position, and the `rev` they are of (`placeholders`).
+    placeholder_rows: std::cell::RefCell<Option<(u64, std::rc::Rc<[usize]>)>>,
     /// The grid rows' tops, with the fingerprint they were measured for
     /// (`view::rows`).
     pub grid_tops: std::cell::RefCell<Option<(u64, std::rc::Rc<[f32]>)>>,
@@ -694,6 +700,8 @@ impl Tab {
             folder_columns: None,
             extra_dates: HashMap::new(),
             natural_widths: std::cell::RefCell::new(None),
+            rev: 0,
+            placeholder_rows: std::cell::RefCell::new(None),
             grid_tops: std::cell::RefCell::new(None),
             loading: false,
             scan_gen: 0,
@@ -744,6 +752,7 @@ impl Tab {
         if !created && !accessed {
             return;
         }
+        self.rev += 1;
         let now = SystemTime::now();
         for &idx in indices {
             let Some(item) = self.items.get(idx) else { continue };
@@ -896,6 +905,33 @@ impl Tab {
                 if has_visible { None } else { Some("Empty") }
             }
         }
+    }
+
+    /// The positions of the open folders that have a [`Self::folder_placeholder`].
+    pub fn placeholders(&self) -> std::rc::Rc<[usize]> {
+        let find = || -> std::rc::Rc<[usize]> {
+            if !self.use_tree() || self.expanded.is_empty() {
+                return [].into();
+            }
+            let folder = |i: usize| self.items.get(i).filter(|item| item.metadata.is_dir()).and_then(Item::path_opt);
+            let with = |i: usize| folder(i).is_some_and(|p| self.folder_placeholder(p).is_some());
+            (0..self.visible.len()).filter(|&pos| with(self.visible[pos])).collect()
+        };
+        let mut kept = self.placeholder_rows.borrow_mut();
+        if let Some((rev, rows)) = &*kept
+            && *rev == self.rev
+        {
+            debug_assert_eq!(**rows, *find(), "the listing changed without its rev");
+            return rows.clone();
+        }
+        let rows = find();
+        *kept = Some((self.rev, rows.clone()));
+        rows
+    }
+
+    /// Folders opening or closing: their rows are not at their full height.
+    pub fn tree_moving(&self) -> bool {
+        !self.expand_tweens.is_empty() || !self.collapsing.is_empty()
     }
 
     pub fn has_loading_folders(&self) -> bool {
@@ -1150,6 +1186,7 @@ impl Tab {
     }
 
     fn reset_for_scan(&mut self) -> (u64, ScanTarget) {
+        self.rev += 1;
         self.motion.reset();
         self.title = self.base_title();
         self.items.clear();
@@ -1424,6 +1461,7 @@ impl Tab {
 
     /// Marks `folder` (at `depth`) as expanded and returns the lazy scan to run.
     fn expand_folder(&mut self, folder: PathBuf, depth: u16, animate: bool) -> FolderScanReq {
+        self.rev += 1;
         // Cancel any in-flight collapse of this folder (or its descendants) so
         // its dying rows do not collide with the fresh expansion.
         let before = self.collapsing.len();
@@ -1519,6 +1557,7 @@ impl Tab {
     /// Applies a finished background scan for one expanded folder. Returns
     /// `None` if the response is stale (superseded or folder collapsed).
     pub fn folder_scanned(&mut self, mut scan: FolderScan, cols: Columns) -> Option<FolderScanOutcome> {
+        self.rev += 1;
         if scan.scan_gen != self.scan_gen {
             return None;
         }
@@ -1776,6 +1815,7 @@ impl Tab {
     /// Drops items no longer referenced by `root_indices`, `expanded`, or
     /// `collapsing` and remaps all stored item indices.
     fn compact_items(&mut self) {
+        self.rev += 1;
         let n = self.items.len();
         let mut keep = vec![false; n];
         for &i in &self.root_indices {
@@ -1861,6 +1901,7 @@ impl Tab {
     /// and finds in it what was chosen, by file. What is not listed any more
     /// leaves the choice: it never passes to what took its place.
     pub fn refilter(&mut self) {
+        self.rev += 1;
         let from_pending = !self.select_after_scan.is_empty();
         let files = std::mem::take(&mut self.chosen.files);
         let keep = if from_pending { self.select_after_scan.iter().cloned().collect() } else { files };

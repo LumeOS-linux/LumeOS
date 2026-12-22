@@ -13,6 +13,10 @@
 //! actually changes** — never on every scrolled pixel. Live scroll metrics are
 //! mirrored into [`State`] through a `Cell` so keyboard navigation
 //! ([`State::reveal_offset`]) works with zero scroll messages.
+//!
+//! Rows of uneven heights, or cells of a grid, whose places the caller knows
+//! by itself: [`placed`] shows the few it is given, each where it says and
+//! known by its key.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -717,9 +721,246 @@ impl<'a, M: 'a> From<VirtualList<'a, M>> for Element<'a, M> {
     }
 }
 
+/// A child of [`placed`]: where it is in the content, and what it is.
+pub struct Placed<'a, M> {
+    /// The same thing keeps its widget state under the same key, wherever it
+    /// moves to; another key starts anew.
+    pub key: u64,
+    pub x: f32,
+    pub y: f32,
+    /// None: what `x` leaves on both sides.
+    pub width: Option<f32>,
+    pub element: Element<'a, M>,
+}
+
+/// Content `height` px high holding `children` only, each at its place: what
+/// is on screen (and around) of a listing too long to be built whole. The
+/// caller builds them again when the viewport leaves them.
+pub fn placed<'a, M: 'a>(height: f32, children: Vec<Placed<'a, M>>) -> Element<'a, M> {
+    Element::new(PlacedList { height: height.max(0.0), children })
+}
+
+struct PlacedList<'a, M> {
+    height: f32,
+    children: Vec<Placed<'a, M>>,
+}
+
+/// The keys of the children, in the tree's order.
+#[derive(Default)]
+struct PlacedState(Vec<u64>);
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for PlacedList<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PlacedState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(PlacedState(self.children.iter().map(|c| c.key).collect()))
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(self.height))
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(|c| Tree::new(&c.element)).collect()
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        let keys = &mut tree.state.downcast_mut::<PlacedState>().0;
+        let had = std::mem::take(keys).into_iter().zip(std::mem::take(&mut tree.children));
+        // Several under one key (a listing may repeat a file): in their order.
+        let mut old: std::collections::HashMap<u64, std::collections::VecDeque<Tree>> = Default::default();
+        for (key, child) in had {
+            old.entry(key).or_default().push_back(child);
+        }
+        keys.reserve(self.children.len());
+        tree.children.reserve(self.children.len());
+        for child in &mut self.children {
+            let kept = old.get_mut(&child.key).and_then(std::collections::VecDeque::pop_front);
+            let mut state = kept.unwrap_or_else(|| Tree::new(&child.element));
+            state.diff(child.element.as_widget_mut());
+            keys.push(child.key);
+            tree.children.push(state);
+        }
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let width = limits.max().width;
+        let nodes = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .map(|(child, tree)| {
+                let w = child.width.unwrap_or(width - 2.0 * child.x).max(0.0);
+                let limits = layout::Limits::new(Size::ZERO, Size::new(w, f32::INFINITY));
+                let node = child.element.as_widget_mut().layout(tree, renderer, &limits);
+                node.move_to(Point::new(child.x, child.y))
+            })
+            .collect();
+        layout::Node::with_children(Size::new(width, self.height), nodes)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((child, tree), layout) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            child.element.as_widget_mut().operate(tree, layout.with_virtual_offset(vo), renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((child, tree), layout) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            let layout = layout.with_virtual_offset(vo);
+            child.element.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let vo = layout.virtual_offset();
+        self.children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, tree), layout)| {
+                let layout = layout.with_virtual_offset(vo);
+                child.element.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((child, tree), layout) in self.children.iter().zip(&tree.children).zip(layout.children()) {
+            if layout.bounds().intersects(viewport) {
+                let layout = layout.with_virtual_offset(vo);
+                child.element.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            }
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let vo = layout.virtual_offset();
+        let overlays: Vec<_> = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .filter_map(|((child, tree), layout)| {
+                let layout = layout.with_virtual_offset(vo);
+                child.element.as_widget_mut().overlay(tree, layout, renderer, viewport, translation)
+            })
+            .collect();
+        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        dnd_rectangles: &mut DndDestinationRectangles,
+    ) {
+        let vo = layout.virtual_offset();
+        for ((child, tree), layout) in self.children.iter().zip(&tree.children).zip(layout.children()) {
+            let layout = layout.with_virtual_offset(vo);
+            child.element.as_widget().drag_destinations(tree, layout, renderer, dnd_rectangles);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_placed_child_keeps_its_state_by_its_key() {
+        // A child whose state is a number of its own.
+        struct Numbered(u32);
+        impl Widget<(), cosmic::Theme, cosmic::Renderer> for Numbered {
+            fn state(&self) -> tree::State {
+                tree::State::new(self.0)
+            }
+            fn tag(&self) -> tree::Tag {
+                tree::Tag::of::<u32>()
+            }
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fill, Length::Fixed(10.0))
+            }
+            fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+                layout::atomic(limits, Length::Fill, 10.0)
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut cosmic::Renderer,
+                _: &cosmic::Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+        let list = |keys: &[u64], made: u32| {
+            let children = keys
+                .iter()
+                .map(|&key| Placed { key, x: 0.0, y: key as f32 * 10.0, width: None, element: Element::new(Numbered(made)) })
+                .collect();
+            placed::<()>(1000.0, children)
+        };
+        let mut first = list(&[1, 2, 3, 3], 1);
+        let mut tree = Tree::new(&first);
+        tree.diff(first.as_widget_mut());
+        let made = |tree: &Tree| tree.children.iter().map(|c| *c.state.downcast_ref::<u32>()).collect::<Vec<_>>();
+        assert_eq!(made(&tree), [1, 1, 1, 1]);
+        // Scrolled by one, and one of the twins gone.
+        tree.diff(list(&[2, 3, 4], 2).as_widget_mut());
+        assert_eq!(made(&tree), [1, 1, 2]);
+        // Moved around.
+        tree.diff(list(&[4, 9, 2], 3).as_widget_mut());
+        assert_eq!(made(&tree), [2, 3, 1]);
+    }
 
     fn step_scroll(
         state: &mut State,
