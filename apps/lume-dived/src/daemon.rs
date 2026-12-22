@@ -7343,6 +7343,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_click_on_something_named_goes_on_after_what_was_there_already() {
+        let steps = vec![json!({ "type": "wait", "for": "Go!" }), json!({ "type": "click", "target": "Largar" })];
+        for (name, says) in [("already", &["Go!"][..]), ("then", &["3", "Go!"])] {
+            let front = alone("1", "firefox", PLACE);
+            crate::actions::tests::describe_screen(Some(buttons(&front, &[("Largar", 180.0, 190.0)])));
+            window_says(says);
+            let (sock, seen) = fake_comp_showing(&format!("wait-named-{name}"), "ok", vec![Some(front)]);
+            let ask = ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: None };
+            let reply = dispatch_request(ask, &acting(&sock)).await;
+            let clicks: Vec<_> = sent(&seen).iter().map(|r| (r["ops"][0]["x"].clone(), r["ops"][0]["y"].clone())).collect();
+            assert_eq!((reply.ok, clicks.as_slice()), (true, &[(json!(200.0), json!(200.0))][..]), "{name}: {reply:?}");
+        }
+        crate::scene::tests::WORDS.set(None);
+        crate::actions::tests::describe_screen(None);
+    }
+
+    #[tokio::test]
     async fn a_window_that_does_not_tell_what_it_says_goes_back_to_the_model() {
         let waits = r#"{"say":"Esperando.","ops":[{"type":"wait","for":"Go!","seconds":0.3},{"type":"type_text","text":"oi"}],"continue_loop":false}"#;
         describes_nothing("1");
