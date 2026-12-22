@@ -38,8 +38,10 @@ impl From<&Metadata> for DiskStamp {
 /// A save under way, and what was asked for meanwhile.
 #[derive(Debug, Default)]
 pub struct Saving {
-    /// To save again: what was typed since, or to this other file.
-    pub again: Option<Option<PathBuf>>,
+    /// Where to: the file of the tab, if it goes well.
+    pub path: PathBuf,
+    /// To be saved next: the text as it was when that was asked for.
+    pub next: Option<Save>,
     /// To close the tab once it is saved.
     pub close: bool,
 }
@@ -178,10 +180,21 @@ impl Doc {
     /// Takes the text to be saved, to `to` or to the file of the tab. It is
     /// written elsewhere, and [`Self::end_save`] is to be told how that went;
     /// until then the file is not looked at.
-    pub fn begin_save(&mut self, to: Option<PathBuf>) -> Save {
+    /// None if one is under way: this one is next then, and the last asked for
+    /// is the one that counts.
+    pub fn begin_save(&mut self, to: Option<PathBuf>) -> Option<Save> {
+        let path = match &self.saving {
+            Some(saving) => Some(saving.next.as_ref().map_or(&saving.path, |next| &next.path).clone()),
+            None => self.path().map(Path::to_path_buf),
+        };
+        let save = self.tab.to_save(to.or(path).unwrap_or_default());
+        if let Some(saving) = &mut self.saving {
+            saving.next = Some(save);
+            return None;
+        }
         self.settling = None;
-        self.saving = Some(Saving::default());
-        self.tab.to_save(to.or_else(|| self.path().map(Path::to_path_buf)).unwrap_or_default())
+        self.saving = Some(Saving { path: save.path.clone(), ..Saving::default() });
+        Some(save)
     }
 
     /// What was saved is the file of this tab from then on; on an error it
@@ -220,13 +233,13 @@ impl Doc {
     /// Both at once, waiting for the disk.
     #[cfg(test)]
     pub fn save(&mut self) -> Result<(), Arc<io::Error>> {
-        let save = self.begin_save(None);
+        let save = self.begin_save(None).unwrap();
         self.end_save(&save, write(&save))
     }
 
     #[cfg(test)]
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), Arc<io::Error>> {
-        let save = self.begin_save(Some(path));
+        let save = self.begin_save(Some(path)).unwrap();
         self.end_save(&save, write(&save))
     }
 
@@ -800,7 +813,7 @@ mod tests {
             doc.refresh();
         };
         type_in(&mut doc, "a");
-        let save = doc.begin_save(None);
+        let save = doc.begin_save(None).unwrap();
         type_in(&mut doc, "b");
         let done = write(&save);
         assert_eq!(std::fs::read(&path).unwrap(), b"aone\n");
@@ -817,9 +830,33 @@ mod tests {
         doc.refresh();
         assert!(!doc.dirty);
 
+        // Asked for again and again: each in its turn, with the text of then.
+        type_in(&mut doc, "1");
+        let first = doc.begin_save(None).unwrap();
+        type_in(&mut doc, "2");
+        assert!(doc.begin_save(None).is_none());
+        type_in(&mut doc, "3");
+        assert!(doc.begin_save(None).is_none());
+        type_in(&mut doc, "4");
+        let next = doc.saving.take().unwrap().next.unwrap();
+        assert!(!next.is(&first));
+        let done = write(&first);
+        doc.end_save(&first, done).unwrap();
+        doc.saving = Some(Saving::default());
+        let done = write(&next);
+        doc.end_save(&next, done).unwrap();
+        doc.refresh();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a123one\n");
+        assert!(doc.dirty);
+        // While it is saved as another file, that is the one saved again.
+        let other = dir.join("other.txt");
+        doc.begin_save(Some(other.clone())).unwrap();
+        doc.begin_save(None);
+        assert_eq!(doc.saving.take().unwrap().next.unwrap().path, other);
+
         // Another program was faster: nothing is written, and it asks.
         type_in(&mut doc, "c");
-        let save = doc.begin_save(None);
+        let save = doc.begin_save(None).unwrap();
         std::fs::write(&path, "theirs\n").unwrap();
         let changed = Arc::new(io::Error::from(Refusal::Changed));
         assert!(doc.end_save(&save, Err(changed)).is_err());

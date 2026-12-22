@@ -68,6 +68,11 @@ impl std::fmt::Debug for Save {
 }
 
 impl Save {
+    /// Whether both are the same text for the same file.
+    pub fn is(&self, other: &Self) -> bool {
+        (&self.path, self.index) == (&other.path, other.index)
+    }
+
     /// Takes as long as the disk, or who types a password, does.
     pub fn write(&self) -> io::Result<(PathBuf, fs::Metadata)> {
         let done = write::write(&self.path, self.text.as_bytes());

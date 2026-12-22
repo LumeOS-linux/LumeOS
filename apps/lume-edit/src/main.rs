@@ -439,13 +439,15 @@ impl App {
         let Some(doc) = self.docs.get_mut(index) else {
             return Task::none();
         };
+        let save = doc.begin_save(to);
         if let Some(saving) = &mut doc.saving {
-            saving.again = Some(to.or_else(|| saving.again.take().flatten()));
             saving.close |= close;
-            return Task::none();
         }
-        let save = Arc::new(doc.begin_save(to));
-        doc.saving = Some(Saving { again: None, close });
+        save.map_or_else(Task::none, |save| self.write(index, save))
+    }
+
+    fn write(&self, index: usize, save: Save) -> Task<Message> {
+        let (doc, save) = (&self.docs[index], Arc::new(save));
         let id = doc.draft_id.clone();
         cosmic::task::future(async move {
             let writing = save.clone();
@@ -493,22 +495,21 @@ impl App {
             tasks.push(self.update_title());
             tasks.push(self.sidebar.follow(path.as_deref()));
         }
-        if self.leaving {
-            if !self.docs.iter().any(|doc| doc.saving.is_some()) {
-                tasks.push(self.finish_close(close::Outcome::Exit));
-            }
-            return Task::batch(tasks);
-        }
-        match saving.again {
-            Some(Some(to)) => tasks.push(self.start_save(index, Some(to), saving.close)),
-            Some(None) if ok && dirty => {
-                if !self.docs[index].asks_to_save() {
-                    tasks.push(self.start_save(index, None, saving.close));
+        match saving.next {
+            // Another file, or the text as it was later.
+            Some(next) if next.path != save.path || ok && !next.is(save) => {
+                let doc = &mut self.docs[index];
+                if doc.path() != Some(next.path.as_path()) || !doc.asks_to_save() {
+                    doc.saving = Some(Saving { path: next.path.clone(), next: None, close: saving.close });
+                    tasks.push(self.write(index, next));
                 }
             }
             // Typed in since: that is asked about.
-            _ if ok && saving.close => tasks.push(self.close_tab(index)),
+            _ if ok && saving.close && !self.leaving => tasks.push(self.close_tab(index)),
             _ => {}
+        }
+        if self.leaving && !self.docs.iter().any(|doc| doc.saving.is_some()) {
+            tasks.push(self.finish_close(close::Outcome::Exit));
         }
         Task::batch(tasks)
     }
