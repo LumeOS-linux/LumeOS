@@ -60,6 +60,7 @@ use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
 use crate::brake::{Action, Brake, HeldLease};
+use crate::confirm::{self, ASKING, Try, Yes};
 use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
@@ -144,6 +145,8 @@ pub(crate) struct SharedState {
     pub(crate) marks: Marks,
     pub(crate) turn_guard: TurnGuard,
     pub(crate) agent_guard: TurnGuard,
+    /// The question the user has to answer on the system's card before an action (`confirm.rs`).
+    pub(crate) confirm: crate::confirm::Desk,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
     pub(crate) before_action: Option<(Arc<Scene>, Instant)>,
@@ -213,6 +216,7 @@ impl SharedState {
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
             agent_guard: TurnGuard::for_agent(),
+            confirm: crate::confirm::Desk::default(),
             agent_guard_at: Instant::now(),
             before_action: None,
             halt: Halt::default(),
@@ -240,6 +244,10 @@ impl SharedState {
     }
 
     pub(crate) fn push_overlays(&mut self, incoming: Vec<OverlayItem>) {
+        // A label over the card of a question could say something else than the card.
+        if self.confirm.is_open() {
+            return;
+        }
         let now = Instant::now();
         for item in incoming {
             let ttl = Duration::from_millis(item.ttl_ms().clamp(500, 60_000));
@@ -256,7 +264,7 @@ impl SharedState {
         self.overlay_wake.notify_one();
     }
 
-    fn clear_overlays(&mut self) {
+    pub(crate) fn clear_overlays(&mut self) {
         if !self.overlays.is_empty() {
             self.overlays.clear();
             self.broadcast_overlays();
@@ -357,7 +365,7 @@ impl SharedState {
         }
     }
 
-    fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
+    pub(crate) fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
         self.halt_motion();
         self.stops += 1;
         if let Some(cancel) = self.active_cancel.take() {
@@ -506,7 +514,7 @@ const BROKE_OFF: &str = "Parei: a tarefa falhou no meio.";
 
 /// The compositor ended a lease. The user taking the controls back (Esc twice, the lock screen) stops
 /// whatever runs. The other reasons are bookkeeping, unless it is the lease the daemon holds now.
-fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason) {
+pub(crate) fn on_lease_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason) {
     let ours = st.lease.as_ref().is_some_and(|l| l.lease_id() == lease_id);
     if ours {
         st.lease = None;
@@ -1033,24 +1041,43 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
     refresh_windows(shared).await;
-    match window_action(shared, epoch, &comp, Action::Window(&action)).await {
+    match window_action(shared, epoch, &comp, &action, false).await {
         Ok(()) => DaemonReply::ok(),
         Err(err) => DaemonReply::err(err),
     }
 }
 
 /// Sends `action` for the task of `epoch`.
-async fn window_action(
+pub(crate) async fn window_action(
     shared: &Arc<Mutex<SharedState>>,
     epoch: u64,
     comp: &LumeCompBackend,
-    action: Action<'_>,
+    action: &lume_wm::WmAction,
+    by_user: bool,
 ) -> Result<(), String> {
-    let admitted = in_task(epoch, Brake::admit(shared, &action)).await?;
-    match action {
-        Action::Window(action) | Action::Shortcut(action) => admitted.brake.window(comp, action.clone()).await,
-        _ => Err("not a window action".into()),
+    in_task(epoch, confirm::until_done(shared, |yes| window_once(shared, comp, action, by_user, yes))).await
+}
+
+async fn window_once(
+    shared: &Arc<Mutex<SharedState>>,
+    comp: &LumeCompBackend,
+    action: &lume_wm::WmAction,
+    by_user: bool,
+    yes: Option<Yes>,
+) -> Result<Try<()>, String> {
+    if yes.is_some() {
+        refresh_windows(shared).await;
     }
+    // Off, stopped or with a question open there is nothing to ask.
+    Brake::admit(shared, &Action::Lease).await?;
+    let asks = confirm::closing(&*shared.lock().await, action, by_user)?;
+    if let Some(subject) = asks.filter(|subject| !yes.as_ref().is_some_and(|yes| yes.covers(subject))) {
+        return Ok(Try::Asks(subject));
+    }
+    let yes = yes.as_ref();
+    let now = if by_user { Action::Shortcut(action, yes) } else { Action::Window(action, yes) };
+    let brake = Brake::admit(shared, &now).await?.brake;
+    brake.window(comp, action.clone()).await.map(Try::Done)
 }
 
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
@@ -1700,7 +1727,7 @@ pub(crate) async fn start_prompt_turn(
 
                 let (ok, err_msg) = if let Some(id) = existing_id {
                     let focus = lume_wm::WmAction::FocusWindow { id };
-                    let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    let done = window_action(shared, epoch, &comp, &focus, true).await;
                     if done.is_ok() {
                         show_done(shared, epoch, vec![cursor]).await;
                     }
@@ -1739,7 +1766,7 @@ pub(crate) async fn start_prompt_turn(
                     FocusedWindowKind::Minimize => lume_wm::WmAction::MinimizeWindow { id },
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
-                let (ok, summary) = match window_action(shared, epoch, &comp, Action::Shortcut(&action)).await {
+                let (ok, summary) = match window_action(shared, epoch, &comp, &action, true).await {
                     Ok(()) => {
                         show_done(shared, epoch, vec![cursor]).await;
                         (true, reply)
@@ -2413,6 +2440,16 @@ async fn dispatch_to(
     ops: &[DiveInputOp],
     only: Option<&str>,
 ) -> Result<&'static str, String> {
+    // The user is waited for between two tries, with the controls given back. Each one starts over.
+    confirm::until_done(shared, |yes| dispatch_once(shared, ops, only, yes)).await
+}
+
+async fn dispatch_once(
+    shared: &Arc<Mutex<SharedState>>,
+    ops: &[DiveInputOp],
+    only: Option<&str>,
+    yes: Option<Yes>,
+) -> Result<Try<&'static str>, String> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
     Brake::admit(shared, &Action::Lease).await?;
@@ -2429,7 +2466,7 @@ async fn dispatch_to(
         Ok(lease) => lease,
         Err(err) => {
             let own = err.to_string();
-            if own == DIVE_OFF || own == STOPPED {
+            if own == DIVE_OFF || own == STOPPED || own == ASKING {
                 // The daemon's own refusal: lume-comp was never asked.
                 return Err(own);
             }
@@ -2440,9 +2477,29 @@ async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
+    // The user's click took the pointer to the card. A page can change when it comes back, so it comes back
+    // first, and the look that counts is after that, as for any click.
+    if yes.is_some() && let Some(back) = crate::actions::pointer_first(ops) {
+        let moved = match Brake::admit(shared, &Action::Input(&back)).await {
+            Ok(admitted) => lease.send(back.to_vec(), admitted.target).await,
+            Err(why) => Err(io::Error::other(why)),
+        };
+        if let Err(err) = moved {
+            settle_lease(shared, lease, &Err(io::Error::other(err.to_string()))).await;
+            return Err(err.to_string());
+        }
+        tokio::time::sleep(crate::actions::PAGE_REACTS).await;
+    }
     // The controls are taken before the last look, so that nothing has to be waited for after it.
-    let admitted = match crate::actions::gate(shared, ops).await {
-        Ok(seen) => Brake::admit(shared, &Action::Seen(ops, &seen)).await.map(|admitted| (admitted.target, seen)),
+    let admitted = match crate::actions::gate(shared, ops, yes.is_some()).await {
+        Ok(seen) => match &seen.asks {
+            Some(subject) if !elsewhere(&*shared.lock().await) && !yes.as_ref().is_some_and(|yes| yes.covers(subject)) => {
+                let subject = subject.clone();
+                return_lease(shared, Some(lease)).await;
+                return Ok(Try::Asks(subject));
+            }
+            _ => Brake::admit(shared, &Action::Seen(ops, &seen, yes.as_ref())).await.map(|admitted| (admitted.target, seen)),
+        },
         Err(why) => Err(why),
     };
     let admitted = match admitted {
@@ -2464,7 +2521,7 @@ async fn dispatch_to(
     // How old the last look was when the batch left, and when lume-comp had it.
     trace::emit("input.looked", json!({ "us_before": before.as_micros() as u64, "us_done": looked.elapsed().as_micros() as u64 }));
     settle_lease(shared, lease, &result).await;
-    result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
+    result.map(|()| Try::Done("lume-comp")).map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
         err => format!("lume-comp input batch rejected: {err}"),
     })
@@ -3009,7 +3066,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
@@ -3019,7 +3076,7 @@ mod tests {
 
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down.
-    fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
+    pub(crate) fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         fake_comp_showing(name, acquire, Vec::new())
     }
 
@@ -3083,7 +3140,7 @@ mod tests {
         (path, seen)
     }
 
-    fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
+    pub(crate) fn acting(socket: &Path) -> Arc<Mutex<SharedState>> {
         let (events_tx, _) = broadcast::channel(16);
         let mut st = SharedState::new(DiveConfig::default(), events_tx);
         st.comp = LumeCompBackend::with_socket(socket);
@@ -3200,11 +3257,11 @@ mod tests {
         }
     }
 
-    fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+    pub(crate) fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").count()
     }
 
-    fn key() -> Vec<DiveInputOp> {
+    pub(crate) fn key() -> Vec<DiveInputOp> {
         vec![DiveInputOp::KeyCombo { keys: vec!["Tab".into()] }]
     }
 
@@ -3473,7 +3530,7 @@ mod tests {
         let button = crate::scene::tests::element("Excluir conta", 0.0, 0.0, false);
         let mut actions = vec![Action::Lease, Action::Open, Action::Input(&click), Action::Input(&keys)];
         actions.extend([Touch::Focus, Touch::Reveal].map(|touch| Action::Element { element: &button, touch }));
-        actions.extend(windows.iter().flat_map(|a| [Action::Window(a), Action::Shortcut(a)]));
+        actions.extend(windows.iter().flat_map(|a| [Action::Window(a, None), Action::Shortcut(a, None)]));
         for action in actions {
             assert_eq!(Brake::admit(&shared, &action).await.unwrap_err(), DIVE_OFF, "{action:?}");
         }
@@ -3509,26 +3566,34 @@ mod tests {
 
     /// A quick answer of the model that closes a window. Returns what the user reads.
     async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
-        plan_with_a_window_action(name, enabled, "close_window").await
+        plan_with_a_window_action(name, enabled, "close_window", true).await
     }
 
-    async fn plan_with_a_window_action(name: &str, enabled: bool, action: &str) -> (bool, String, usize) {
+    /// With a user at the card who answers `says` to what is asked.
+    async fn plan_with_a_window_action(name: &str, enabled: bool, action: &str, says: bool) -> (bool, String, usize) {
         let (sock, seen) = fake_comp(name, "ok");
         let shared = acting(&sock);
         let plan = json!({ "say": "Fechei.", "window": { "type": action, "id": "1" } }).to_string();
         let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
         let claude = FakeCli::saying(name, &answer);
-        let mut events = {
+        let (mut events, mut cards) = {
             let mut st = shared.lock().await;
             st.config.enabled = enabled;
             st.config.claude_bin = Some(claude.bin.clone());
-            st.events_tx.subscribe()
+            (st.events_tx.subscribe(), st.confirm.cards())
+        };
+        let user = async {
+            while let Some((_, answer)) = cards.recv().await {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                answer.send(says).unwrap();
+            }
+            std::future::pending::<()>().await;
         };
         // the picture of the screen, which nobody can take here
         let screen = crate::capture::CapturedFrame { width: 800, height: 600, logical_width: 800, logical_height: 600, ..Default::default() };
         shared.lock().await.screen_cache.clone().store(screen).await;
         assert!(start_prompt_turn(&shared, "o que tem nessa tela?".into(), None, None).await.ok);
-        let (ok, summary) = finished(&mut events).await;
+        let (ok, summary) = tokio::select! { done = finished(&mut events) => done, () = user => unreachable!() };
         let closed = seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
         (ok, summary, closed)
     }
@@ -3537,12 +3602,13 @@ mod tests {
     async fn the_plan_of_the_model_moves_no_window_while_the_dive_is_off() {
         let (ok, summary, closed) = plan_that_closes_a_window("plan-off", false).await;
         assert_eq!((ok, summary.as_str(), closed), (false, DIVE_OFF, 0));
-        // With the Dive on, the plan of a model still closes nothing: what is not saved is the user's.
-        let (ok, summary, closed) = plan_with_a_window_action("plan-on", true, "close_window").await;
-        assert_eq!((ok, closed), (false, 0), "{summary}");
-        assert!(summary.starts_with(crate::actions::ONLY_THE_USER), "{summary}");
+        // With the Dive on, it closes only what the user says yes to: what is not saved goes with it.
+        let (ok, summary, closed) = plan_with_a_window_action("plan-no", true, "close_window", false).await;
+        assert_eq!((ok, summary.as_str(), closed), (false, confirm::SAID_NO, 0));
+        let (ok, summary, closed) = plan_that_closes_a_window("plan-on", true).await;
+        assert_eq!((ok, summary.as_str(), closed), (true, "Fechei.", 1));
         // another action of the same plan goes out, so the test looks at the right thing
-        let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window").await;
+        let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window", false).await;
         assert_eq!((ok, summary.as_str(), moved), (true, "Fechei.", 1));
     }
 
@@ -3576,7 +3642,7 @@ mod tests {
         shared.lock().await.halt_motion();
         let focus = || lume_wm::WmAction::FocusWindow { id: "10".into() };
         assert_eq!(brake.window(&comp, focus()).await, Err(STOPPED.into()));
-        assert_eq!(window_action(&shared, epoch, &comp, Action::Window(&focus())).await, Err(STOPPED.into()));
+        assert_eq!(window_action(&shared, epoch, &comp, &focus(), false).await, Err(STOPPED.into()));
         assert_eq!(in_task(epoch, execute_window_action(&shared, focus())).await.error.as_deref(), Some(STOPPED));
         assert_eq!(lease.send(key(), None).await.unwrap_err().to_string(), STOPPED);
         assert!(brake.start(&mut tokio::process::Command::new("true")).is_err());
