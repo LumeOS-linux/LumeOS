@@ -531,6 +531,13 @@ impl ChooserFilter {
     }
 }
 
+/// What was selected before a rubber band, by path: the listing may change
+/// under it. `at`: where it is, until the listing changes.
+struct MarqueeBase {
+    paths: HashSet<PathBuf>,
+    at: Option<BTreeSet<usize>>,
+}
+
 pub struct Tab {
     pub id: u64,
     pub listing: Listing,
@@ -593,6 +600,9 @@ pub struct Tab {
     showing_search: bool,
     /// Selected after the next scan (the folder we came up from, a revealed file).
     pub select_after_scan: Vec<PathBuf>,
+    /// The selection a rubber band started over (Ctrl and Shift add to it,
+    /// Esc brings it back).
+    marquee_base: Option<MarqueeBase>,
     pub scroll_id: widget::Id,
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
@@ -661,6 +671,7 @@ impl Tab {
             is_search_results: false,
             showing_search: false,
             select_after_scan: Vec::new(),
+            marquee_base: None,
             scroll_id: widget::Id::unique(),
             scroll_y: 0.0,
             viewport_h: 0.0,
@@ -1109,6 +1120,7 @@ impl Tab {
         self.visible.clear();
         self.has_thumb_items = false;
         self.selected.clear();
+        self.forget_marquee_places();
         self.cursor = None;
         self.anchor = None;
         self.rename = None;
@@ -1162,6 +1174,7 @@ impl Tab {
         self.visible.clear();
         self.has_thumb_items = false;
         self.selected.clear();
+        self.forget_marquee_places();
         self.cursor = None;
         self.anchor = None;
         self.expanded.clear();
@@ -1826,6 +1839,7 @@ impl Tab {
             Vec::new()
         };
         self.visible = visible;
+        self.forget_marquee_places();
         self.has_thumb_items = self
             .visible
             .iter()
@@ -1888,6 +1902,11 @@ impl Tab {
 
     pub fn path_at(&self, pos: usize) -> Option<PathBuf> {
         self.item_at(pos)?.path_opt().cloned()
+    }
+
+    /// Where the item of `path` is, if it is listed.
+    pub fn position_of(&self, path: &Path) -> Option<usize> {
+        (0..self.visible.len()).find(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| p == path))
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1962,9 +1981,58 @@ impl Tab {
         self.selected.clear();
     }
 
+    /// A rubber band starts over what is selected.
+    pub fn start_marquee(&mut self) {
+        self.marquee_base = Some(MarqueeBase {
+            paths: self.selected_paths().into_iter().collect(),
+            at: Some(self.selected.clone()),
+        });
+    }
+
+    pub fn end_marquee(&mut self) {
+        self.marquee_base = None;
+    }
+
+    /// The listing changed: the base's places are found again when needed.
+    fn forget_marquee_places(&mut self) {
+        if let Some(base) = &mut self.marquee_base {
+            base.at = None;
+        }
+    }
+
+    /// Where the items selected before the rubber band are now.
+    fn marquee_places(&mut self) -> BTreeSet<usize> {
+        let Some(base) = &self.marquee_base else { return BTreeSet::new() };
+        if let Some(at) = &base.at {
+            return at.clone();
+        }
+        let at: BTreeSet<usize> = (0..self.visible.len())
+            .filter(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| base.paths.contains(p)))
+            .collect();
+        if let Some(base) = &mut self.marquee_base {
+            base.at = Some(at.clone());
+        }
+        at
+    }
+
+    /// The selection from before the rubber band again.
+    pub fn cancel_marquee(&mut self) {
+        let at = self.marquee_places();
+        let Some(base) = self.marquee_base.take() else { return };
+        self.selected = at;
+        // Its folder is being read: the rest of it when it is back.
+        self.select_after_scan = if self.loading { base.paths.into_iter().collect() } else { Vec::new() };
+    }
+
+    /// The rubber band is over `hit`.
+    pub fn move_marquee(&mut self, hit: &[usize], ctrl: bool, shift: bool) {
+        let base = self.marquee_places();
+        self.apply_marquee(&base, hit, ctrl, shift);
+    }
+
     /// Updates selection from a rubber-band (marquee) drag over `hit` positions.
     /// Plain drag replaces selection, Shift adds to `base`, Ctrl toggles against `base`.
-    pub fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
+    fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
         self.select_after_scan.clear();
         if ctrl {
             self.selected = base.clone();
