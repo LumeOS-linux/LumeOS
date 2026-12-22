@@ -11092,6 +11092,19 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn a_claim_after_only_refusals_is_not_repeated() {
+            // F89: every step was turned down, and the model says that it is done
+            let covered = || failed("\"Salvar\" is covered by \"Aviso\"");
+            for (i, last) in [r#"{"say":"Pronto, salvei!"}"#, r#"{"say":"Pronto, salvei!","done":true}"#].iter().enumerate() {
+                let turn = run(&format!("refused{i}"), &[CLICK, CLICK, last], vec![covered(), covered()]).await;
+                assert_eq!((turn.ok, turn.asked.len()), (false, 3), "{last}: {}", turn.answer);
+                assert!(turn.answer.starts_with("Não consegui: ") && turn.answer.contains("Nenhum passo foi concluído."), "{last}: {}", turn.answer);
+                let all = format!("{:?} {:?} {}", turn.shown, turn.spoken, turn.answer);
+                assert!(!all.contains("Pronto") && !all.contains("salvei"), "{last}: {all}");
+            }
+        }
+
+        #[tokio::test]
         async fn an_app_is_open_when_its_window_shows() {
             // R-VISTO B2: an app of the user that starts and shows nothing
             let dir = std::env::temp_dir().join(format!("lume-dived-app-{}", std::process::id()));
