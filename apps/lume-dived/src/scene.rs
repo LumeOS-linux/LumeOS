@@ -564,6 +564,7 @@ impl SceneClient {
     /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
     /// written to disk and disappears at logout.
     pub async fn enable_session_accessibility() -> Result<(), String> {
+        crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
             .call_method(

@@ -105,7 +105,7 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
         return Ok(());
     }
 
-    let config = DiveConfig::load();
+    let config = crate::session::config();
     let model = config.claude_smart_model.clone().unwrap_or_else(|| "sonnet".into());
     let mut file = OpenOptions::new()
         .create(true)

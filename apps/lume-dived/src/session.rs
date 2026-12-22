@@ -6,8 +6,9 @@
 //! unless the test brought its own: a socket for the compositor, a program in the temporary folder.
 //! Outside tests nothing changes.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
 use lume_wm::lume_comp::LumeCompBackend;
 
 /// Whether the session may be used for `what`.
@@ -25,17 +26,38 @@ pub(crate) fn comp() -> LumeCompBackend {
     if cfg!(test) { LumeCompBackend::with_socket("/dev/null/no-lume-comp-in-tests") } else { LumeCompBackend::new() }
 }
 
+/// The socket of the daemon that runs in the session.
+pub(crate) fn daemon_socket() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-lume-dived-in-tests".into() } else { lume_dive_core::paths::socket_path() }
+}
+
+/// The settings the user saved.
+pub(crate) fn config() -> DiveConfig {
+    if cfg!(test) { DiveConfig::default() } else { DiveConfig::load() }
+}
+
+pub(crate) fn save_config(config: &DiveConfig) -> std::io::Result<()> {
+    reach("settings of the user").map_err(std::io::Error::other)?;
+    config.save()
+}
+
+/// The key of the voice service, which costs the user money.
+pub(crate) fn voice_key() -> Option<String> {
+    reach("voice key").ok().and_then(|()| resolve_elevenlabs_key())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use lume_dive_core::config::DiveConfig;
     use lume_wm::{DiveInputOp, DiveMode, WmAction, WmState, WmWindow};
     use tokio::sync::{Mutex, broadcast};
 
     use super::*;
     use crate::daemon::{SharedState, app_command, dispatch_ops};
     use crate::model_cli::{Reach, claude, claude_bin};
+    use crate::scene::SceneClient;
+    use crate::sources::{code_in, without_tests};
 
     /// A Dive that may do everything, with a window in front and nothing injected.
     fn unprepared() -> Arc<Mutex<SharedState>> {
@@ -76,5 +98,91 @@ mod tests {
         let temp = std::env::temp_dir();
         assert!(program(&temp.join("cli").to_string_lossy()).is_ok());
         assert!(program(&temp.join("../usr/bin/claude").to_string_lossy()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_test_leaves_what_is_the_users_alone() {
+        assert!(save_config(&DiveConfig::default()).is_err());
+        assert_eq!(voice_key(), None);
+        assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
+        assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
+        assert_eq!(SceneClient::enable_session_accessibility().await, Err("no accessibility bus in tests".into()));
+    }
+
+    /// Asked for outside this file, these lead to the session with nothing to stop a test.
+    const ONLY_HERE: [&str; 7] = [
+        "LumeCompBackend::new(",
+        "LumeCompBackend::default(",
+        "lume_comp::socket_path",
+        "paths::socket_path",
+        "DiveConfig::load()",
+        ".save()",
+        "resolve_elevenlabs_key",
+    ];
+
+    /// What opens a way out: the function it stands in must refuse in a test before it.
+    const WAYS_OUT: [&str; 7] = [
+        "Command::new(",
+        "Connection::session(",
+        "Connection::system(",
+        "connection::Builder",
+        "connect_async(",
+        "TcpStream::connect(",
+        ".send()",
+    ];
+
+    /// Input that goes around `lume-comp`: Dive had it once, and it does not come back.
+    const NEVER: [&str; 5] = ["\"wtype\"", "uinput", "\"ydotool\"", "\"xdotool\"", "\"DoAction\""];
+
+    /// The lines of `code` that go out without a check, and how many ways out it has.
+    fn unguarded(code: &str) -> (Vec<String>, usize) {
+        let lines: Vec<&str> = code.lines().map(str::trim).collect();
+        let is_fn = |line: &str| line.starts_with("fn ") || line.starts_with("pub") && line.contains(" fn ") || line.starts_with("async fn ");
+        let (mut open, mut ways) = (Vec::new(), 0);
+        for (at, line) in lines.iter().enumerate().filter(|(_, line)| !line.starts_with("//")) {
+            if ONLY_HERE.iter().chain(&NEVER).any(|way| line.contains(way)) {
+                open.push(line.to_string());
+            }
+            if WAYS_OUT.iter().any(|way| line.contains(way)) {
+                ways += 1;
+                let start = lines[..at].iter().rposition(|line| is_fn(line)).unwrap_or(0);
+                let checks = |line: &&str| !line.starts_with("//") && ["session::reach(", "session::program(", "cfg!(test)"].iter().any(|c| line.contains(c));
+                if !lines[start..at].iter().any(checks) {
+                    open.push(line.to_string());
+                }
+            }
+        }
+        (open, ways)
+    }
+
+    #[test]
+    fn nothing_leaves_a_test_without_a_check() {
+        let (mut files, mut ways) = (0, 0);
+        for (name, code) in code_in("src").iter().filter(|(name, _)| name != "session.rs") {
+            let (open, found) = unguarded(code);
+            assert!(open.is_empty(), "{name}: a test could reach the session through {open:?}");
+            files += 1;
+            ways += found;
+        }
+        assert!(files > 20 && ways >= 12, "{files} files, {ways} ways out");
+    }
+
+    #[test]
+    fn a_new_way_out_without_a_check_is_noticed_wherever_it_stands() {
+        let found = |code: &str| {
+            // the same code in a test module is no way out, and after one it still is
+            let test = format!("#[cfg(test)]\nuse x;\n#[cfg(test)]\nmod tests {{\n{code}\n}}\n");
+            assert_eq!(unguarded(&without_tests(&test)).0.len(), 0, "{code}");
+            unguarded(&without_tests(&format!("{test}{code}\n"))).0.len()
+        };
+        for way in ONLY_HERE.iter().chain(&NEVER).chain(&WAYS_OUT) {
+            assert_eq!(found(&format!("    fn a() {{\n        x{way};\n    }}")), 1, "{way}");
+        }
+        for check in ["crate::session::reach(\"x\")?;", "session::program(bin)?;", "if cfg!(test) { return; }"] {
+            assert_eq!(found(&format!("    fn a() {{\n        {check}\n        Command::new(bin)\n    }}")), 0, "{check}");
+        }
+        let other = "    fn a() {\n        session::reach(\"x\")?;\n    }\n    pub async fn b() {\n        connect_async(req)\n    }";
+        assert_eq!(found(other), 1, "the check of another function");
+        assert_eq!(found("    fn a() {\n        // session::reach(\"x\")\n        Command::new(bin)\n    }"), 1, "a comment checks nothing");
     }
 }
