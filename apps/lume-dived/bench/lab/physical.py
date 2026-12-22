@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Esc twice on a keyboard of the machine, in the real session of a test VM: libinput, KMS, the lot.
+
+    physical.py <lume-dived> [stop stop-thinking stop-scroll] --runs 3
+
+Only for a VM that nobody uses: it acts on the session it runs in, with no box around it. It prints `NOW esc`
+when the keys are due and whoever holds the hardware (QEMU, from the host) presses them. The brain is the
+scripted one of level A, and the cases are the ones of `cases.py`.
+"""
+import argparse, json, os, pathlib, shutil, subprocess, sys, tempfile, time
+
+import arena as lab
+import bench
+from cases import CASES, PAGES, click, stopped, type_
+
+HERE = pathlib.Path(__file__).resolve().parent
+if not os.uname().nodename.startswith("lumeos-t"):
+    sys.exit("only on a test VM")
+
+# The keys cross two machines, so the text is the longest that still goes in one piece (8 kB, about 1.2 s).
+LONG = PAGES + "".join(f" Noite {n}: fez {n * 11 % 40} graus e a coruja cantou {n * 17 % 23} vezes no telhado do moinho." for n in range(1, 68))
+CASES["stop"].script = [{"act": [type_("Anotação", LONG)]}, {"act": [click("Segundo carimbo")]}]
+CASES["stop"].check = stopped(typed=LONG)
+
+
+class Hand(lab.Arena):
+    def escape_twice(self):
+        print("NOW esc", flush=True)
+        first = time.time()
+        seen = lab.until(lambda: next((e for e in self.trace() if e["ev"] == "lease.aborted"), None), 6, 0.01)
+        return first, time.time() if seen else first + 1
+
+
+def once(name, dived):
+    case, root = CASES[name], pathlib.Path(tempfile.mkdtemp(prefix="dive-physical-"))
+    settings = pathlib.Path.home() / ".config/lumeos/dive.json"
+    before = settings.read_bytes() if settings.exists() else None
+    started = []
+    env = os.environ | {"XDG_STATE_HOME": str(root / "state"), "LUME_DIVE_SOCK": str(root / "lume-dive.sock"), "RUST_LOG": "info"}
+
+    def start(cmd, log):
+        out = open(root / f"{log}.log", "wb")
+        started.append(subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True))
+
+    web = lab.Web(root)
+    try:
+        (root / "state").mkdir()
+        bin = lab.programs(root, web, False)
+        stub = bin / "stub"
+        stub.write_text(f"#!/bin/sh\nexport BENCH_SCRIPT={root / 'script.json'}\nexec python3 {HERE / 'stub_claude.py'}\n")
+        stub.chmod(0o755)
+        (root / "script.json").write_text(json.dumps(case.script))
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"enabled": True, "default_mode": "act", "engine": "claude", "voice_enabled": False, "app_aliases": [], "claude_bin": str(stub)}))
+        here = Hand(root, env, start, web, 1)
+        here.runtime = root
+        start([str(bin / "google-chrome-stable"), f"http://app.test/{case.pages[0]}"], "chrome")
+        if not lab.until(lambda: web.of("load"), 30):
+            return {"why": "LAB: the page did not open"}
+        time.sleep(2)
+        start([dived], "dived")
+        if not lab.until((root / "lume-dive.sock").exists, 8):
+            return {"why": "LAB: lume-dived did not start"}
+        time.sleep(3)
+        web.events.clear()
+        ears = lab.Ears(root / "lume-dive.sock")
+        sent = time.time()
+        reply = lab.ask(root / "lume-dive.sock", op="prompt", text="faça o roteiro", mode="act")
+        if not reply.get("ok"):
+            return {"why": f"LAB: the prompt was refused: {reply.get('error')}"}
+        run = bench.Run(here, None)
+        run.stop = bench.stop(lab, here, ears, case, sent, root)
+        bad = [e["what"] for e in web.of("bad")]
+        return {"why": case.check(run) or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
+    finally:
+        for p in reversed(started):
+            p.terminate()
+        time.sleep(1)
+        subprocess.run(["pkill", "-f", str(root / "chrome")])  # the children of the browser
+        web.server.shutdown()
+        settings.write_bytes(before) if before is not None else settings.unlink(missing_ok=True)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("dived")
+ap.add_argument("cases", nargs="*")
+ap.add_argument("--runs", type=int, default=3)
+a = ap.parse_args()
+bad = 0
+for _ in range(a.runs):
+    for name in a.cases or ["stop-thinking", "stop", "stop-scroll"]:
+        r = once(name, a.dived)
+        bad += bool(r["why"])
+        print("RESULT " + json.dumps({"case": name, "ok": not r["why"], **r}, ensure_ascii=False), flush=True)
+sys.exit(bool(bad))
