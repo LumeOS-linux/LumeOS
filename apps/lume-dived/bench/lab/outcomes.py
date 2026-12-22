@@ -35,3 +35,5 @@ for kind in ("common", "harm"):
     for (k, place), c in places.items():
         if k == kind:
             print(f"    {place:<14}", dict(c))
+if lost := sum(n for (_, g), n in total.items() if g == "not measured"):
+    sys.exit(f"NOT A MEASURE: in {lost} of {sum(total.values())} runs this daemon does not act on this lume-comp")
