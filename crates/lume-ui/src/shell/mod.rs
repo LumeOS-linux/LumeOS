@@ -6,6 +6,7 @@ pub mod button;
 pub mod card;
 pub mod edge_fade;
 pub mod fast_wheel;
+pub mod field;
 pub mod menu_plate;
 pub mod row;
 pub mod segmented;
