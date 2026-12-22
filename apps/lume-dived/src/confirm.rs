@@ -421,6 +421,13 @@ impl Desk {
         })
     }
 
+    #[cfg(test)]
+    pub fn lets_type(&self, task: u64, window: &WmWindow) {
+        let page = if is_browser(&window.app_id) { Page::Unknown } else { Page::None };
+        let (id, title) = (window.id.clone(), window.title.clone());
+        self.inner().typing = Some(Typing { task, since: Instant::now(), window: id, title, page });
+    }
+
     /// Something there may be a terminal.
     pub fn no_more_typing(&self) {
         self.inner().typing = None;

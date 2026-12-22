@@ -32,7 +32,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use lume_dive_core::keys;
 use crate::risk::{self, Around, Kind, Link, Press, Verdict};
-use crate::scene::{Element, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Surroundings, Terminal, Under, scene_event};
+use crate::scene::{Element, STATE_EDITABLE, STATE_MULTI_LINE, Scene, SceneClient, Terminal, Under, scene_event};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -3089,7 +3089,9 @@ mod tests {
 
         /// The user said yes to keys in the window in front.
         async fn yes_to_keys(shared: &Arc<Mutex<SharedState>>) {
-            shared.lock().await.turn_guard.told.push(blind_in("1"));
+            let task = task_gen(shared).await;
+            let wm = fresh_wm(shared).await;
+            shared.lock().await.confirm.lets_type(task, wm.windows.iter().find(|w| w.id == "1").unwrap());
         }
 
         fn page() -> Vec<Widget> {
