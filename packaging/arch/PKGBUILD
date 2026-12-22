@@ -82,6 +82,7 @@ _binaries=(
   lume-cosmic-theme
   lume-lock
   lume-idle
+  lume-keyboard
 )
 
 pkgver() {

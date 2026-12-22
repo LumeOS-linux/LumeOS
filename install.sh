@@ -55,6 +55,7 @@ BINARIES=(
   lume-lock
   lume-idle
   lume-polkit-agent
+  lume-keyboard
 )
 
 OPTIONAL_BINARIES=(
@@ -98,6 +99,7 @@ SYSTEMD_UNITS=(
   lume-cosmic-theme.service
   lume-cosmic-theme.path
   lume-lock.service
+  lume-keyboard.service
   lume-update-check.service
   lume-update-check.timer
 )

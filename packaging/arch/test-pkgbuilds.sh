@@ -189,7 +189,7 @@ expected_bins=(
   lume-viewer lume-bar lume-files lume-settings lume-term lume-edit lume-calc
   lume-player lume-mirror lume-monitor lume-launcher-ui lume-launcherd lume-launchpad
   lume-cosmic-theme lume-greeter lume-desktop lume-hints lume-lock lume-idle
-  lume-polkit-agent
+  lume-polkit-agent lume-keyboard
 )
 missing_bins=()
 for b in "${expected_bins[@]}"; do
@@ -366,6 +366,7 @@ if bash -c '
     usr/bin/lume-greeter
     usr/bin/lume-desktop
     usr/bin/lume-hints
+    usr/bin/lume-keyboard
     usr/bin/lume-session-comp
     usr/bin/lume-greeter-session
     usr/bin/lume-doctor
@@ -381,6 +382,8 @@ if bash -c '
     usr/lib/systemd/user/lume-cosmic-theme.service
     usr/lib/systemd/user/lume-cosmic-theme.path
     usr/lib/systemd/user/lume-lock.service
+    usr/lib/systemd/user/lume-keyboard.service
+    usr/share/dbus-1/services/org.lumeos.Keyboard.service
     usr/lib/systemd/user/lume-update-check.service
     usr/lib/systemd/user/lume-update-check.timer
     usr/lib/systemd/user/xdg-desktop-portal-lume-files.service
@@ -443,6 +446,8 @@ if bash -c '
     "packaged lumeos-comp.desktop invokes /usr/bin/lume-session-comp"
   assert_grep '^ExecStart=/usr/bin/lume-files --portal$' "${desk_full_pkg}/usr/lib/systemd/user/xdg-desktop-portal-lume-files.service" \
     "packaged portal systemd service invokes /usr/bin/lume-files --portal"
+  assert_grep '^ExecStart=/usr/bin/lume-keyboard$' "${desk_full_pkg}/usr/lib/systemd/user/lume-keyboard.service" \
+    "packaged lume-keyboard.service invokes /usr/bin/lume-keyboard"
   assert_grep '^ExecStart=/usr/bin/lume-lock-session$' "${desk_full_pkg}/usr/lib/systemd/user/lume-lock.service" \
     "packaged lume-lock.service invokes /usr/bin/lume-lock-session"
   assert_grep '^ExecStart=/usr/lib/lumeos/lume-update-helper --check$' "${desk_full_pkg}/usr/lib/systemd/user/lume-update-check.service" \

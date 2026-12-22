@@ -141,6 +141,7 @@ _required_binaries=(
   lume-greeter
   lume-hints
   lume-idle
+  lume-keyboard
   lume-launcher-ui
   lume-launcherd
   lume-launchpad
@@ -175,6 +176,7 @@ _systemd_units=(
   lume-accent-sync.path
   lume-cosmic-theme.service
   lume-cosmic-theme.path
+  lume-keyboard.service
 )
 
 _optional_systemd_units=(
