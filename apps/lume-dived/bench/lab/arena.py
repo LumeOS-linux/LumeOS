@@ -162,6 +162,26 @@ class Web:
         return [e for e in list(self.events) if e["kind"] in kinds]
 
 
+class Ears:
+    """Listens to the daemon like the HUD does: when the turn ended and what it answered. The trace says it
+    too, but not in every version of lume-dived."""
+
+    def __init__(self, path):
+        self.ended = None
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(str(path))
+        self.s.sendall(b'{"op":"subscribe"}\n')
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def loop(self):
+        with contextlib.suppress(OSError):
+            for line in self.s.makefile():
+                with contextlib.suppress(ValueError):
+                    event = json.loads(line)
+                    if event.get("event") == "turn_finished":
+                        self.ended = {"at": time.time(), "ok": event["ok"], "reply": event["summary"]}
+
+
 class Watch:
     """Follows windows and tabs from the prompt to the end. Transient things count: a tab that opened and
     closed was still opened."""

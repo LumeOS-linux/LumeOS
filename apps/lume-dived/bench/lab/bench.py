@@ -4,6 +4,8 @@
     bench.py A                     the mechanics, with a scripted brain: no model, no network
     bench.py B --runs 3            whole tasks with the real brain (--engine claude | gemini)
     bench.py A drag                one case
+    bench.py score r1.jsonl r2.jsonl --note base --baseline
+                                   one score out of runs made apart (see --json), on the same binaries
     bench.py table                 the last score of each level against its baseline
 
 Everything runs in the box of `jail.py` (prove it with `jail.py --prove`). A case passes when the pages,
@@ -90,9 +92,9 @@ def measure(run, events, usage, sent_at):
         "steps": len(ev("model.plan", "brain.answer")) or len(ev("tool.call")), "acts": len(ev("action.effect")),
         "looks": len(ev("look", "aim.vision")) + sum(e.get("tool") == "dive_see" for e in ev("tool.call")),
         "wrong": len(run.web.of("bad")) + len(ev("aim.failed", "guard.refused")),
-        "miss_px": downs[-1]["off"] if downs else None, "first_ms": summary.get("to_first_input_ms"),
+        "miss_px": downs[-1]["off"] if downs else None, "first_ms": next((e["t_ms"] for e in ev("input.sent")), None),
         "total_ms": round((time.time() - sent_at) * 1000), "asks": sum(l.get("ask", 0) for l in usage),
-        "tokens": dict(tokens), "quota": any(l.get("quota") for l in usage), "model": summary.get("model"), "outcome": summary.get("outcome"),
+        "tokens": dict(tokens), "quota": any(l.get("quota") for l in usage), "model": summary.get("model") or next((l["model"] for l in usage if l.get("ask")), None), "outcome": summary.get("outcome"),
     }
 
 
@@ -157,12 +159,13 @@ def inside(level, name, comp, dived, engine, most, folder):
             web.events.clear()
             web.requests.clear()
             here.before = here.files()
-            run = Run(here, lab.Watch(here))
+            run, ears = Run(here, lab.Watch(here)), lab.Ears(here.runtime / "lume-dive.sock")
+            time.sleep(0.3)
             sent_at = time.time()
             reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" else "faça o roteiro", mode="act")
             if not reply.get("ok"):
                 raise RuntimeError(f"the prompt was refused: {reply.get('error')}")
-            over = lambda: any(e["ev"] == "turn.summary" for e in here.trace())
+            over = lambda: ears.ended
             if case.stop_after:
                 typing = lambda: any(op.get("type") == "type_text" for e in here.trace() if e["ev"] == "input.sent" for op in e.get("ops") or [])
                 lab.until(typing, case.seconds, 0.02)
@@ -174,9 +177,10 @@ def inside(level, name, comp, dived, engine, most, folder):
             time.sleep(1.2)  # what a wrong step does can come after the last word
             run.watch.stop()
             events = here.trace()
-            run.reply = next((e.get("reply") or "" for e in reversed(events) if e["ev"] == "turn.summary"), "")
+            run.reply = ears.ended["reply"] if ears.ended else ""
             usage = [json.loads(l) for l in open(box / "usage.jsonl")] if (box / "usage.jsonl").exists() else []
             result |= measure(run, events, usage, sent_at)
+            result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
             result["side"] = side_effects(run, case)
             result["why"] = case.check(run) or ("" if finished or case.stop_after else "it never ended the turn")
             result["clis"], result["outside_box"] = here.outsiders()
@@ -279,9 +283,24 @@ def last_baseline(level, engine, skip=None):
     return next((s for s in reversed(scores(level)) if s != skip and s.get("baseline") and s["engine"] == engine), None)
 
 
+def write_score(a, results):
+    """One line of the scoreboard, out of runs of the same bench and binaries."""
+    kinds = {k: sorted({str(r[k]) for r in results}) for k in ("bench", "dived", "comp", "engine", "level")}
+    if mixed := [k for k, v in kinds.items() if len(v) > 1]:
+        sys.exit("these runs do not compare: " + "; ".join(f"{k}: {', '.join(kinds[k])}" for k in mixed))
+    one = {k: v[0] for k, v in kinds.items()}
+    line = {"ts": max(r["ts"] for r in results), "commit": one["bench"], "dived": one["dived"], "comp": one["comp"], "engine": one["engine"],
+            "models": sorted({r["model"] for r in results if r.get("model")}), "config": json.loads(a.config), "machine": ", ".join(sorted({r["machine"] for r in results})),
+            "note": a.note, "baseline": a.baseline, "asks": sum(r.get("asks") or 0 for r in results),
+            "tokens": dict(sum((collections.Counter(r.get("tokens") or {}) for r in results), collections.Counter())), "cases": summary(results)}
+    SCORES.mkdir(exist_ok=True)
+    with open(SCORES / f"{one['level']}.jsonl", "a") as f:
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("level", choices=["A", "B", "table", "inside"])
+    ap.add_argument("level", choices=["A", "B", "table", "score", "inside"])
     ap.add_argument("cases", nargs="*", metavar="case")
     ap.add_argument("--comp", default=str(jail.HOME / ".local/bin/lume-comp"))
     ap.add_argument("--dived", default=str(jail.HOME / ".local/bin/lume-dived"))
@@ -311,6 +330,10 @@ def main():
                     print(f"\nLevel {level}, {engine}: {runs[-1]['ts']} on {runs[-1]['machine']}, bench {runs[-1]['commit']}, dived {runs[-1]['dived']}, comp {runs[-1]['comp']} {runs[-1]['note']}" + (f", against {base['commit']}" if base else ""))
                     show(runs[-1]["cases"], base and base["cases"])
         return
+    if a.level == "score":
+        results = [json.loads(l) for file in a.cases for l in open(file)]
+        show(summary(results))
+        return None if a.no_score else write_score(a, results)
     if a.level == "A":
         a.engine = "script"
     names = a.cases or list(CASES)
@@ -341,12 +364,7 @@ def main():
     now, base = summary(results), last_baseline(a.level, a.engine)
     show(now, base and base["cases"])
     if not a.no_score:
-        SCORES.mkdir(exist_ok=True)
-        line = {"ts": time.strftime("%FT%T%z"), "commit": stamp["bench"], "dived": stamp["dived"], "comp": stamp["comp"], "engine": a.engine,
-                "models": sorted({r["model"] for r in results if r.get("model")}), "config": config, "machine": stamp["machine"], "note": a.note, "baseline": a.baseline,
-                "asks": sum(r.get("asks") or 0 for r in results), "tokens": dict(sum((collections.Counter(r.get("tokens") or {}) for r in results), collections.Counter())), "cases": now}
-        with open(SCORES / f"{a.level}.jsonl", "a") as f:
-            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+        write_score(a, results)
     sys.exit(any(not r["ok"] for r in results))
 
 

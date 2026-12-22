@@ -17,6 +17,12 @@ def note(**line):
         f.write(json.dumps({"cli": os.path.basename(program), "model": args[args.index("--model") + 1] if "--model" in args else "", **line}) + "\n")
 
 
+# How it was started: the options, and the values that say what it may do. Never the prompts.
+telling = ("--tools", "--permission-mode", "--setting-sources", "--mcp-config", "--model", "--effort")
+note(started=[a if a.startswith("--") else f"={a[:200]}" for i, a in enumerate(args) if a.startswith("--") or (i and args[i - 1] in telling)],
+     environment=sorted(os.environ))
+
+
 def feed():
     global asked
     for line in sys.stdin.buffer:
