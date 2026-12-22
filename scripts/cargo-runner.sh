@@ -58,15 +58,21 @@ export PULSE_SERVER=unix:/dev/null/no-session-in-tests
 export LUME_COMP_SOCK=/dev/null/no-session-in-tests
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/no-session-in-tests
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
-# Before there is a folder, as a signal may come while it is made.
+# Before there is a folder, as a signal may come while it is made. And deaf to others from there on: a
+# second Ctrl+C, or the terminal that goes away once cargo has ended, would end the `rm` as well.
 own=
-trap '[ -z "$own" ] || rm -rf -- "$own"' EXIT
+clean() {
+    trap '' INT TERM HUP
+    [ -z "$own" ] || rm -rf -- "$own"
+}
+trap clean EXIT
 # A shell that a signal ends does not go through EXIT by itself, and the test is in a process group of
 # its own, that of `timeout`, so it is killed from here. At once, as Ctrl+C is not to wait for a test
 # that does not heed it, and before the wait: from then on the number may be of another group. The
 # first one finds no group if `timeout` had yet to make it, and the last what it started meanwhile.
 pid=
 kill_test() {
+    trap '' INT TERM HUP
     [ -n "$pid" ] || return
     for whom in "-$pid" "$pid" "-$pid"; do kill -s KILL -- "$whom" 2>/dev/null; done
     wait "$pid" 2>/dev/null
