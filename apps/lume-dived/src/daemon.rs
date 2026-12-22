@@ -3213,7 +3213,7 @@ pub(crate) mod tests {
 
     /// A `lume-comp` that answers `dive_*` and writes down every request. `acquire` is its answer
     /// to `dive_acquire` ("ok" or an error); an op with "bad" in it is turned down, and one with
-    /// "dies" ends the connection. "comp24" gives the lease and does not count what it types.
+    /// "dies" ends the connection. "comp25" gives the lease and does not say what it can do.
     fn fake_comp(name: &str, acquire: &'static str) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         fake_comp_showing(name, acquire, Vec::new())
     }
@@ -3253,8 +3253,9 @@ pub(crate) mod tests {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
-                            Some("dive_acquire") if !["ok", "comp24"].contains(&acquire) => json!({ "ok": false, "error": acquire }),
-                            Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") if !["ok", "comp25"].contains(&acquire) => json!({ "ok": false, "error": acquire }),
+                            Some("dive_acquire") if acquire == "comp25" => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
@@ -3267,7 +3268,6 @@ pub(crate) mod tests {
                             // the window "bad" takes nothing
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
                             Some("dive_input") if req["ops"].to_string().contains("dies") => break,
-                            Some("dive_input") if acquire != "comp24" => json!({ "ok": true, "typed": 0 }),
                             _ => json!({ "ok": true }),
                         };
                         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
@@ -3656,11 +3656,6 @@ pub(crate) mod tests {
 
     fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
         seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"] != json!([])).count()
-    }
-
-    /// The empty batches, which ask before a lease whether lume-comp may be given input.
-    fn questions(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
-        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input" && r["ops"] == json!([])).count()
     }
 
     fn key() -> Vec<DiveInputOp> {
@@ -4505,8 +4500,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_lume_comp_that_types_shortcuts_gets_no_input_at_all() {
-        let (sock, seen) = fake_comp("comp24", "comp24");
+    async fn a_lume_comp_that_cannot_hold_the_window_gets_no_input_at_all() {
+        let (sock, seen) = fake_comp("comp25", "comp25");
         let shared = acting(&sock);
         let text = [DiveInputOp::TypeText { text: "um texto longo".into() }];
         for ops in [&text[..], &key()[..]] {
@@ -4528,12 +4523,11 @@ pub(crate) mod tests {
         let st = shared.lock().await;
         assert!(st.lease.is_none() && !st.status.lease_active);
         assert_eq!(inputs(&seen), 0);
-        assert!(seen.lock().unwrap().iter().all(|r| r["op"] != "dive_acquire"), "it is not even asked for the controls");
     }
 
     #[tokio::test]
     async fn the_user_reads_that_only_a_new_login_helps() {
-        let (sock, seen) = fake_comp("comp24-said", "comp24");
+        let (sock, seen) = fake_comp("comp25-said", "comp25");
         let shared = acting(&sock);
         let mut events = shared.lock().await.events_tx.subscribe();
         for shortcut in ["rola pra baixo", "copia"] {
@@ -4545,13 +4539,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn esc_twice_while_the_controls_are_asked_for_stops_the_task() {
-        // the question comes before the lease, so the lease is held as soon as it is given
         let (sock, seen) = fake_comp("asked", "ok");
         let shared = acting(&sock);
         let after = as_task(&shared, async {
             arm_kill_switch(&shared).await;
             let ops: Vec<String> = seen.lock().unwrap().iter().map(|r| r["op"].as_str().unwrap().to_string()).collect();
-            assert_eq!(ops, ["dive_input", "dive_acquire"]);
+            assert_eq!(ops, ["dive_acquire"]);
             let id = shared.lock().await.lease.as_ref().unwrap().lease_id();
             on_lease_aborted(&mut *shared.lock().await, id, DiveAbortReason::DoubleEscape);
             dispatch_ops(&shared, &key()).await
@@ -4567,17 +4560,17 @@ pub(crate) mod tests {
         for _ in 0..4 {
             assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
         }
-        assert_eq!((questions(&seen), inputs(&seen)), (1, 4), "one lease, one question");
+        assert_eq!((acquired(&seen), inputs(&seen)), (1, 4));
         // it goes away, and an older one answers at the same place
-        let (_, older) = fake_comp("swap", "comp24");
+        let (_, older) = fake_comp("swap", "comp25");
         let dies = [DiveInputOp::KeyCombo { keys: vec!["dies".into()] }];
         assert!(dispatch_ops(&shared, &dies).await.is_err());
         assert_eq!(dispatch_ops(&shared, &key()).await, Err(OLD_SESSION.into()));
-        assert_eq!((questions(&older), inputs(&older)), (1, 0));
+        assert_eq!((acquired(&older), inputs(&older)), (1, 0));
         // after a new login the newer one is there
         let (_, newer) = fake_comp("swap", "ok");
         assert_eq!(dispatch_ops(&shared, &key()).await, Ok("lume-comp"));
-        assert_eq!((questions(&newer), inputs(&newer)), (1, 1));
+        assert_eq!((acquired(&newer), inputs(&newer)), (1, 1));
     }
 
     /// A program of the system that runs until the tests end.
