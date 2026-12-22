@@ -200,6 +200,19 @@ async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
 }
 
 #[tokio::test]
+async fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front() {
+    let steps = || vec![json!({ "type": "click", "target": "Mensagem" }), json!({ "type": "type_text", "text": "bom dia" })];
+    for (moves, said) in [(Some(Moves::AfterTheClick), FRONT_CHANGED), (None, "\"Mensagem\" did not receive keyboard focus")] {
+        let typing = Typing::into_an(App { moves, ..SLOW }, &format!("waits-{moves:?}"));
+        // the field never gets the keyboard
+        FIELD.set(None);
+        let reply = typing.does(steps()).await;
+        assert!(reply.error.as_deref().is_some_and(|error| error.contains(said)), "{moves:?}: {:?}", reply.error);
+        assert!(typed(&typing.seen).is_empty(), "{moves:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
     let typing = Typing::into_an(SLOW, "stop");
     let (shared, seen) = (Arc::clone(&typing.shared), Arc::clone(&typing.seen));
