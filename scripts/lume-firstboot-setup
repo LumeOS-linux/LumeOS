@@ -161,9 +161,9 @@ if not isinstance(data, dict):
     sys.exit(1)
 
 keys = set(data.keys())
-# The bar writes the popups' material on by default (F70, popup_transparency
-# 0.335) at its first start: that alone is not an account in use.
-if data.get("popup_transparency") == 0.335:
+# The bar used to write the popups' material on by default at its first start
+# (popup_transparency, 0.335 and then 0.55): that alone is not an account in use.
+if data.get("popup_transparency") in (0.335, 0.55):
     keys.discard("popup_transparency")
 # Minimal seed: {} or {"theme": "dark"|"light"}
 if keys <= {"theme"}:
@@ -288,7 +288,9 @@ setup_user_dirs() {
     fi
 }
 
-# ----------------------- (b) Default dock_favorites & accent in settings ----
+# ----------------------- (b) Default dock_favorites in settings -------------
+# No accent: without one every program shows the factory's (tokens.toml), and
+# only a choice in Settings writes it.
 
 setup_settings_defaults() {
     local mode=$1
@@ -323,7 +325,6 @@ settings_path = sys.argv[1]
 app_dirs = [d for d in sys.argv[2].split(":") if d]
 theme_mode = sys.argv[3] if sys.argv[3] in ("dark", "light") else "dark"
 
-DEFAULT_ACCENT = "#4da7f5"
 
 BROWSER_DESKTOPS = (
     "firefox.desktop",
@@ -422,10 +423,6 @@ try:
             sys.exit(0)
 
         changed = created
-
-        if not isinstance(data.get("accent"), str) or not data["accent"].strip():
-            data["accent"] = DEFAULT_ACCENT
-            changed = True
 
         if "dock_favorites" not in data:
             data["dock_favorites"] = default_dock_favorites(browser_key)

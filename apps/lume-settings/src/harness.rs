@@ -324,6 +324,15 @@ impl Bench {
         (messages, redraw)
     }
 
+    /// A step of the wheel, `y` lines, at the time the frames have: with the
+    /// real one, a slow machine starts the glide after the frames drawn.
+    fn wheel(&mut self, y: f32) -> Vec<Message> {
+        cosmic::iced::widget::scroll_motion::set_test_clock(Some(self.now));
+        let (messages, _) = self.send(Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y } }));
+        cosmic::iced::widget::scroll_motion::set_test_clock(None);
+        messages
+    }
+
     fn frame(&mut self, ms: u64) -> (Vec<Message>, bool) {
         self.now += Duration::from_millis(ms);
         let (msgs, redraw) = self.send(Event::Window(window::Event::RedrawRequested(self.now)));
@@ -466,10 +475,7 @@ fn report_layers_and_sidebar_scroll() {
     sb.cursor = mouse::Cursor::Available(Point::new(120.0, 420.0));
     let mut total_msgs = 0usize;
     for _ in 0..5 {
-        let (m, _) = sb.send(Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
-        }));
-        total_msgs += m.len();
+        total_msgs += sb.wheel(-1.0).len();
         for _ in 0..4 {
             let (fm, _) = sb.frame(16);
             total_msgs += fm.len();
@@ -515,14 +521,14 @@ fn sidebar_scroll_emits_no_messages_and_draws_edge_fade() {
     assert_eq!(top_quads[0].1, 0.0);
     assert!((top_quads[0].2 - 1.0).abs() < 0.01);
 
+    // A machine this slow, the whole time of the frames below, changes nothing.
+    std::thread::sleep(Duration::from_millis(250));
+
     // Wheel down over the sidebar: zero Messages emitted, both top and bottom fades appear mid-scroll.
     sb.cursor = mouse::Cursor::Available(Point::new(120.0, 420.0));
     let mut total_msgs = 0usize;
     for _ in 0..3 {
-        let (m, _) = sb.send(Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -0.5 },
-        }));
-        total_msgs += m.len();
+        total_msgs += sb.wheel(-0.5).len();
         for _ in 0..4 {
             let (fm, _) = sb.frame(16);
             total_msgs += fm.len();
@@ -536,10 +542,7 @@ fn sidebar_scroll_emits_no_messages_and_draws_edge_fade() {
 
     // Scroll all the way to the bottom: still zero messages, only top fade remains.
     for _ in 0..12 {
-        let (m, _) = sb.send(Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
-        }));
-        total_msgs += m.len();
+        total_msgs += sb.wheel(-3.0).len();
         for _ in 0..4 {
             let (fm, _) = sb.frame(16);
             total_msgs += fm.len();

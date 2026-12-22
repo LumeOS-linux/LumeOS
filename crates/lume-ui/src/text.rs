@@ -29,8 +29,7 @@ use cosmic::iced::core::text::LineHeight;
 use cosmic::iced::{Font, Pixels};
 use cosmic::widget;
 use lume_tokens::values::text as values;
-use lume_tokens::values::text::style;
-use lume_tokens::{TextStyle, Weight as Heft};
+use lume_tokens::{Set, TextStyle, Weight as Heft};
 
 /// The interface's monospace (paths, keys, hashes, values typed by hand).
 /// The terminal keeps the font its user picks.
@@ -149,35 +148,36 @@ impl Style {
     pub const KEYS: [Style; 4] = [Style::KeyDigit, Style::KeyTool, Style::KeySign, Style::KeyName];
 
     /// Its line of `[text.style]` (`tokens.toml`).
-    const fn token(self) -> TextStyle {
+    pub fn token(self, set: &Set) -> TextStyle {
+        let style = &set.text.style;
         match self {
-            Style::LargeTitle => style::LARGE_TITLE,
-            Style::Title1 => style::TITLE1,
-            Style::Title2 => style::TITLE2,
-            Style::Title3 => style::TITLE3,
-            Style::Headline => style::HEADLINE,
-            Style::Body => style::BODY,
-            Style::Callout => style::CALLOUT,
-            Style::Subheadline => style::SUBHEADLINE,
-            Style::Footnote => style::FOOTNOTE,
-            Style::Caption => style::CAPTION,
-            Style::PaneTitle => style::PANE_TITLE,
-            Style::ToolbarTitle => style::TOOLBAR_TITLE,
-            Style::Row => style::ROW,
-            Style::Control => style::CONTROL,
-            Style::Readout => style::READOUT,
-            Style::Compact => style::COMPACT,
-            Style::GroupTitle => style::GROUP_TITLE,
-            Style::KeyDigit => style::KEY_DIGIT,
-            Style::KeyTool => style::KEY_TOOL,
-            Style::KeySign => style::KEY_SIGN,
-            Style::KeyName => style::KEY_NAME,
+            Style::LargeTitle => style.large_title,
+            Style::Title1 => style.title1,
+            Style::Title2 => style.title2,
+            Style::Title3 => style.title3,
+            Style::Headline => style.headline,
+            Style::Body => style.body,
+            Style::Callout => style.callout,
+            Style::Subheadline => style.subheadline,
+            Style::Footnote => style.footnote,
+            Style::Caption => style.caption,
+            Style::PaneTitle => style.pane_title,
+            Style::ToolbarTitle => style.toolbar_title,
+            Style::Row => style.row,
+            Style::Control => style.control,
+            Style::Readout => style.readout,
+            Style::Compact => style.compact,
+            Style::GroupTitle => style.group_title,
+            Style::KeyDigit => style.key_digit,
+            Style::KeyTool => style.key_tool,
+            Style::KeySign => style.key_sign,
+            Style::KeyName => style.key_name,
         }
     }
 
     /// (size, line height, weight, emphasized weight) at scale 1.
-    const fn spec(self) -> (f32, f32, Weight, Weight) {
-        let t = self.token();
+    fn spec(self) -> (f32, f32, Weight, Weight) {
+        let t = self.token(crate::tokens::now());
         (t.size, t.line, weight(t.weight), weight(t.emphasized))
     }
 
@@ -191,16 +191,16 @@ impl Style {
         (self.spec().1 * scale()).round()
     }
 
-    pub const fn weight(self) -> Weight {
+    pub fn weight(self) -> Weight {
         self.spec().2
     }
 
-    pub const fn emphasized_weight(self) -> Weight {
+    pub fn emphasized_weight(self) -> Weight {
         self.spec().3
     }
 
     /// SF Pro Display: macOS's switch, at 20 px.
-    pub const fn display(self) -> bool {
+    pub fn display(self) -> bool {
         self.spec().0 >= 20.0
     }
 

@@ -9,12 +9,12 @@
 //!   and the app is built with libcosmic's portal (lume-ui's `xdg-portal`
 //!   feature), else COSMIC's mode, `com.system76.CosmicTheme.Mode/v1/is_dark`
 //!   (toggle-theme writes it on every flip);
-//! - the accent: settings.json `accent` (Theme.accent = Settings.accent),
-//!   else the COSMIC theme's;
+//! - the accent: settings.json `accent`, else the token's;
 //! - the shell opacity knob: settings.json `shell_opacity`;
 //! - the popups' material (F70): settings.json `popup_transparency`, with
 //!   `blur_enabled` (without blur lume-comp has no glass for it), and only
-//!   when the running lume-comp has it (`tone::material_confirmed`).
+//!   when the running lume-comp has it (`tone::material_confirmed`);
+//! - the tokens tried out live: `[tokens]` of tuning.toml ([`crate::tokens`]).
 //!
 //! Live by inotify on the two folders (a write replaces the file), on a
 //! thread asleep at rest: no polling.
@@ -83,18 +83,9 @@ pub fn is_dark() -> bool {
     }
 }
 
-/// `#rrggbb` (or `#rgb`) to a colour.
-fn parse_hex(s: &str) -> Option<Color> {
-    let h = s.trim().strip_prefix('#')?;
-    if !h.is_ascii() {
-        return None;
-    }
-    let v = |i: usize, n: usize| u8::from_str_radix(h.get(i..i + n)?, 16).ok();
-    match h.len() {
-        6 => Some(Color::from_rgb8(v(0, 2)?, v(2, 2)?, v(4, 2)?)),
-        3 => Some(Color::from_rgb8(v(0, 1)? * 17, v(1, 1)? * 17, v(2, 1)? * 17)),
-        _ => None,
-    }
+/// The accent the user chose (settings.json `accent`), or the token's.
+pub fn accent(chosen: Option<&str>, dark: bool) -> Color {
+    crate::tokens::color(lume_tokens::accent(chosen, dark))
 }
 
 /// settings.json, parsed (None if missing or broken).
@@ -104,21 +95,20 @@ pub fn settings() -> Option<serde_json::Value> {
 
 /// The inputs now.
 pub fn read() -> Inputs {
+    crate::tokens::start();
     // So that `strings` on any program says which tokens it was built with.
     std::hint::black_box(lume_tokens::values::STAMP);
     let settings = settings();
-    let accent = settings
-        .as_ref()
-        .and_then(|v| parse_hex(v.get("accent")?.as_str()?))
-        .unwrap_or_else(|| cosmic::theme::active().cosmic().accent_color().into());
+    let dark = is_dark();
+    let accent = accent(settings.as_ref().and_then(|v| v.get("accent")?.as_str()), dark);
     let shell_opacity =
-        settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(1.0, |o| o.clamp(0.5, 1.0) as f32);
+        settings.as_ref().and_then(|v| v.get("shell_opacity")?.as_f64()).map_or(crate::tokens::shell::OPACITY, |o| o.clamp(0.5, 1.0) as f32);
     let blur_enabled = settings.as_ref().and_then(|v| v.get("blur_enabled")?.as_bool()).unwrap_or(false);
     // Only where lume-comp says it has the material (B3 of R-F70): an older
     // one would take the clear card for a shadow and leave it without glass.
-    let popup_opacity = crate::palette::popup_opacity_of(settings.as_ref())
-        .filter(|_| blur_enabled && crate::tone::material_confirmed());
-    Inputs { dark: is_dark(), accent, shell_opacity, blur_enabled, popup_opacity }
+    let popup_opacity =
+        crate::tone::popup_opacity(settings.as_ref().and_then(|s| s.get(crate::palette::POPUP_TRANSPARENCY_KEY)), blur_enabled);
+    Inputs { dark, accent, shell_opacity, blur_enabled, popup_opacity }
 }
 
 /// The palette now.
@@ -156,7 +146,11 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
     stream_watching(mode_dir(), settings_path())
 }
 
-fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futures::Stream<Item = Palette> {
+/// For the tests: the palettes that these two files, and the tuning.toml
+/// beside the second, make.
+#[doc(hidden)]
+pub fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futures::Stream<Item = Palette> {
+    let tuning = settings.with_file_name("tuning.toml");
     cosmic::iced::stream::channel(4, async move |mut out| {
         let mut last = current();
         let mut last_scale = crate::saved_text_scale();
@@ -194,6 +188,8 @@ fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futur
                 crate::text::set_scale(s);
                 cosmic::font::set_text_scale(s * 13.0 / 14.0);
             }
+            // A new set makes another palette, even with the same colours.
+            crate::tokens::refresh(&tuning);
             // The app's sidebar follows it too, without a watch of its own.
             let sidebar_changed = crate::sidebar::is_outdated();
             let now = current();
@@ -210,6 +206,12 @@ fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futur
     })
 }
 
+/// Made by a link, symbolic or not: nobody is writing it.
+fn is_link(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(file).is_ok_and(|m| m.is_symlink() || m.nlink() > 1)
+}
+
 /// Blocks on inotify over the mode folder and the settings folder; sends a
 /// tick when one of the two files changes. Returns as soon as the stream drops
 /// (`wake` closes) or the receiver is gone.
@@ -217,8 +219,9 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::inotify;
     let settings_dir = settings.parent().map(PathBuf::from).unwrap_or_default();
-    let wanted: [(PathBuf, OsString); 2] = [
+    let wanted: [(PathBuf, OsString); 3] = [
         (mode.to_path_buf(), OsString::from("is_dark")),
+        (settings_dir.clone(), OsString::from("tuning.toml")),
         (settings_dir, settings.file_name().map(|n| n.to_os_string()).unwrap_or_default()),
     ];
     let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;
@@ -230,10 +233,11 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
             dir.as_path(),
             inotify::WatchFlags::CLOSE_WRITE
                 | inotify::WatchFlags::MOVED_TO
+                | inotify::WatchFlags::MOVED_FROM
                 | inotify::WatchFlags::CREATE
                 | inotify::WatchFlags::DELETE,
         )?;
-        wds.push((wd, name.clone()));
+        wds.push((wd, dir.join(name)));
     }
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
     loop {
@@ -271,9 +275,11 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
                     }
                     let wd = event.wd();
                     if let Some(name) = event.file_name()
-                        && wds.iter().any(|(w, n)| *w == wd && name.to_bytes() == n.as_bytes())
+                        && let Some((_, file)) = wds.iter().find(|(w, f)| *w == wd && f.file_name().is_some_and(|n| n.as_bytes() == name.to_bytes()))
                     {
-                        hit = true;
+                        // A new file is still empty: it is read once its
+                        // writer closes it. A link comes whole.
+                        hit |= !event.events().contains(inotify::ReadFlags::CREATE) || is_link(file);
                     }
                 }
                 Err(rustix::io::Errno::INTR) => continue,
@@ -290,19 +296,6 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hex() {
-        assert_eq!(parse_hex("#3E86BE"), Some(Color::from_rgb8(0x3E, 0x86, 0xBE)));
-        assert_eq!(parse_hex("#fff"), Some(Color::WHITE));
-        assert_eq!(parse_hex("3E86BE"), None);
-        assert_eq!(parse_hex("#3E86B"), None);
-        // Multi-byte UTF-8 strings with byte length 3 or 6 must return None without panicking.
-        assert_eq!(parse_hex("#ééé"), None);
-        assert_eq!(parse_hex("#😀ab"), None);
-        assert_eq!(parse_hex("#éa"), None);
-        assert_eq!(parse_hex("#🚀"), None);
-    }
 
     fn block_on<F: std::future::Future>(fut: F, limit: std::time::Duration) -> Option<F::Output> {
         use std::sync::Arc;
@@ -415,6 +408,45 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         std::fs::write(&settings, "{}").unwrap();
         assert_eq!(block_on(rx.next(), Duration::from_secs(2)), Some(Some(())));
+
+        drop(wake_tx);
+        drop(rx);
+        handle.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_is_told_once_it_is_whole_and_one_taken_away_too() {
+        use std::io::Write;
+        use std::time::Duration;
+
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lume-theme-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("lumeos")).unwrap();
+        let (tuning, settings) = (dir.join("lumeos/tuning.toml"), dir.join("lumeos/settings.json"));
+        let (wake_tx, wake_rx) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::unbounded::<()>();
+        let (m, s) = (dir.join("mode"), settings.clone());
+        let handle = std::thread::spawn(move || watch(&m, &s, &tx, wake_rx));
+        let start = std::time::Instant::now();
+        while !dir.join("mode").exists() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let (soon, quiet) = (Duration::from_secs(2), Duration::from_millis(300));
+
+        let mut f = std::fs::File::create(&tuning).unwrap();
+        f.write_all(b"[tokens.palette").unwrap();
+        assert_eq!(block_on(rx.next(), quiet), None, "half written: nothing to read yet");
+        f.write_all(b"]\n").unwrap();
+        drop(f);
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "whole");
+
+        std::fs::rename(&tuning, dir.join("lumeos/tuning.toml.bak")).unwrap();
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "taken away");
+        std::os::unix::fs::symlink(dir.join("lumeos/tuning.toml.bak"), &tuning).unwrap();
+        assert_eq!(block_on(rx.next(), soon), Some(Some(())), "a link");
 
         drop(wake_tx);
         drop(rx);

@@ -1,7 +1,7 @@
 [Unit]
 Description=Lume Dive headless AI desktop co-pilot daemon
-PartOf=graphical-session.target
-After=graphical-session.target
+PartOf=graphical-session.target lume-comp-session.target
+After=graphical-session.target lume-comp-session.target
 
 [Service]
 Type=simple
@@ -11,4 +11,4 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=graphical-session.target lume-comp-session.target
