@@ -3,7 +3,7 @@
 //! the window is the one of something else (F89: "Reload" at 24,88, wrong 10 times out of 10).
 
 use super::*;
-use crate::actions::MENU_OPENED;
+use crate::actions::{BUTTON_HELD, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{Element, Scene, WindowMapping};
@@ -326,6 +326,71 @@ async fn a_menu_that_never_shows_that_it_closed_is_not_clicked_for_ever() {
     let (ok, said, asked, to) = interrupted_by("menu-ever-fast", &[&plan], vec![Some(in_a_menu())], vec![]).await;
     assert!(!ok && asked <= 3 && to.len() <= 3 && !said.contains("Pronto"), "{asked} {to:?} {said}");
     describe_screen(None);
+}
+
+/// `lets-go` turns down the first three, and `grabbed` all of them.
+#[tokio::test]
+async fn a_button_that_the_user_holds_is_waited_for() {
+    let at = |kind: &str| json!({ "type": kind, "x": 100, "y": 100 });
+    let ask = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+    for kind in ["click", "hover"] {
+        let (sock, seen) = fake_comp_showing(&format!("holds-{kind}"), "ok", vec![Some(alone("lets-go", "firefox", PLACE))]);
+        let reply = dispatch_request(ask(at(kind)), &acting(&sock)).await;
+        assert!(reply.ok && targets(&seen) == ["lets-go"; 4], "{kind}: {reply:?} {:?}", targets(&seen));
+    }
+    // it is never let go of: that is told, and nobody tries again
+    let (sock, seen) = fake_comp_showing("holds-on", "ok", vec![Some(alone("grabbed", "firefox", PLACE))]);
+    let began = Instant::now();
+    let reply = dispatch_request(ask(at("click")), &acting(&sock)).await;
+    assert_eq!(reply.error.as_deref(), Some(BUTTON_HELD));
+    assert!((600..2500).contains(&began.elapsed().as_millis()) && targets(&seen).len() > 1, "{:?}", began.elapsed());
+    assert_eq!(proof::fate_of_failure(BUTTON_HELD, false), Fate::Refused);
+    assert!(in_plain_words(BUTTON_HELD).contains("botão do mouse"));
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_a_button() {
+    let (sock, seen) = fake_comp_showing("holds-stop", "ok", vec![Some(alone("grabbed", "firefox", PLACE))]);
+    let shared = acting(&sock);
+    let click = json!({ "type": "click", "x": 100, "y": 100 });
+    let stop = async {
+        until_sent(&seen, 2).await;
+        shared.lock().await.halt_motion();
+        inputs(&seen)
+    };
+    let request = ClientRequest::McpSteps { steps: vec![click], reason: None, coord_space: Some("global".into()) };
+    let (reply, by_then) = tokio::join!(dispatch_request(request, &shared), stop);
+    assert_eq!(reply.error.as_deref(), Some(STOPPED));
+    assert!(inputs(&seen) <= by_then + 1, "{} after {by_then}", inputs(&seen));
+}
+
+#[tokio::test]
+async fn a_window_that_was_dragged_with_the_button_leaves_the_picture_old() {
+    // the picture is from the middle of the drag, and the window behind is not what it shows there
+    let [_, out, dropped] = dragged("grabbed");
+    let (sock, seen) = fake_comp_showing("holds-drag", "ok", vec![Some(out)]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 2, dropped);
+    let reply = dispatch_request(at_200("capture"), &shared).await;
+    assert_eq!((reply.error.as_deref(), targets(&seen).len()), (Some(PICTURE_OLD), 2));
+}
+
+#[tokio::test]
+async fn an_old_picture_is_not_tried_for_ever() {
+    let [_, out, dropped] = dragged("behind");
+    let (sock, seen) = fake_comp_showing("old-ever", "ok", vec![Some(out)]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 0, dropped);
+    let mut said = Vec::new();
+    for _ in 0..5 {
+        said.push(dispatch_request(at_200("capture"), &shared).await.error.unwrap());
+    }
+    assert!(said[..3].iter().all(|said| said == PICTURE_OLD) && said[3..].iter().all(|said| said.starts_with("stopped: the windows changed 3 times")), "{said:?}");
+    assert_eq!(inputs(&seen), 0);
 }
 
 async fn steps_of(shared: &Arc<Mutex<SharedState>>, steps: Vec<Value>) -> DaemonReply {
