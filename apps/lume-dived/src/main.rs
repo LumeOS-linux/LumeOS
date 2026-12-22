@@ -27,6 +27,7 @@ mod sources;
 mod speaker;
 mod terminals;
 mod times;
+mod titles;
 mod switch;
 mod trace;
 mod tray;

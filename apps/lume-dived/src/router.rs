@@ -609,7 +609,7 @@ pub(crate) fn normalize_pt(input: &str) -> String {
 }
 
 /// Lowercases and drops the Portuguese accents.
-fn fold_accents(text: &str) -> String {
+pub(crate) fn fold_accents(text: &str) -> String {
     let fold = |c| match c {
         'á' | 'à' | 'ã' | 'â' => 'a',
         'é' | 'ê' => 'e',
