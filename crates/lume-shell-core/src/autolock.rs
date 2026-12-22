@@ -8,12 +8,16 @@
 //! `NameOwnerChanged` signal: nothing polled), the owner checked to be
 //! `lume-idle` once each time it changes.
 //!
-//! The notification goes out once [`ABSENT_FOR`] after it went, so the
-//! session's restarter (`_KEEP_UP` in lume-session-comp) has time to bring it
-//! back and a common restart says nothing. Only in a lume-comp session, with
-//! the automatic lock on (`idle.toml`'s lock timeout), and with nothing
+//! The notification goes out once [`ABSENT_FOR`] after it went (or after the
+//! bar started, lume-idle may come up after it), so the session's restarter
+//! (`_KEEP_UP` in lume-session-comp: 1 s, or 30 s after five falls in a
+//! minute) has time to bring it back and a restart says nothing. Only in a
+//! lume-comp session with lume-idle installed (without it the session runs
+//! swayidle), the automatic lock on (`idle.toml`'s lock timeout), and nothing
 //! keeping the screen awake on purpose (Always Active, a logind "idle"
 //! inhibitor such as a video player's): then the lock not coming is wanted.
+//! Right before saying it, a `lume-idle` of this user in `/proc` counts as
+//! running: it locks without the name if another program holds it.
 //! Once per absence: not again until lume-idle came back and went again. It
 //! is closed when lume-idle comes back.
 
@@ -24,7 +28,9 @@ use futures_util::StreamExt;
 use tokio::sync::watch;
 
 /// How long lume-idle may be away before the notification.
-pub const ABSENT_FOR: Duration = Duration::from_secs(30);
+/// Past the restarter's 30 s pause after five falls in a minute, so that one
+/// does not flash it either.
+pub const ABSENT_FOR: Duration = Duration::from_secs(35);
 /// How often the conditions are read again while lume-idle is away.
 const RECHECK: Duration = Duration::from_secs(5);
 
@@ -42,6 +48,8 @@ const NOTIF_PATH: &str = "/org/freedesktop/Notifications";
 pub struct Wanted {
     /// The session is lume-comp's.
     pub lume_comp: bool,
+    /// lume-idle is installed (without it the session's idle is swayidle's).
+    pub installed: bool,
     /// The automatic lock is on (`idle.toml`: a lock timeout).
     pub lock_on: bool,
     /// Something keeps the screen awake on purpose (Always Active, an idle inhibitor).
@@ -50,7 +58,7 @@ pub struct Wanted {
 
 impl Wanted {
     fn warns(self) -> bool {
-        self.lume_comp && self.lock_on && !self.kept_awake
+        self.lume_comp && self.installed && self.lock_on && !self.kept_awake
     }
 }
 
@@ -138,7 +146,11 @@ async fn run() {
     let mut alive = idle_owns(&bus).await;
     let mut w = Watch::default();
     loop {
-        let act = w.step(alive, wanted().await, Instant::now());
+        let mut act = w.step(alive, wanted().await, Instant::now());
+        if act == Act::Show && idle_running() {
+            // Running without the name (another program holds it): it still locks.
+            act = w.step(true, wanted().await, Instant::now());
+        }
         match act {
             Act::Nothing => {}
             Act::Show => {
@@ -170,6 +182,27 @@ async fn idle_owns(bus: &zbus::fdo::DBusProxy<'_>) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == IDLE_COMM)
 }
 
+/// A `lume-idle` process of this user, read from `/proc` once, right before saying it.
+fn idle_running() -> bool {
+    let me = unsafe { libc::getuid() };
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    dir.flatten().any(|e| {
+        let p = e.path();
+        e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            && std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == IDLE_COMM)
+            && std::os::unix::fs::MetadataExt::uid(&match std::fs::metadata(&p) { Ok(m) => m, Err(_) => return false }) == me
+    })
+}
+
+/// Whether lume-idle is installed: on PATH or in ~/.local/bin, where the session looks.
+fn idle_installed() -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(std::path::Path::new(&home).join(".local/bin"));
+    }
+    dirs.iter().any(|d| d.join(IDLE_COMM).is_file())
+}
+
 /// The conditions, read when they matter (lume-idle away): nothing watched meanwhile.
 async fn wanted() -> Wanted {
     let lock_on = match std::fs::read_to_string(lume_settings_core::idle::path()) {
@@ -177,7 +210,7 @@ async fn wanted() -> Wanted {
         Err(_) => lume_settings_core::idle::DEFAULT_IDLE.lock > 0,
     };
     let always_active = lume_settings_core::store::Store::open(lume_settings_core::store::default_path()).bool("always_active", false);
-    Wanted { lume_comp: true, lock_on, kept_awake: always_active || idle_inhibited().await }
+    Wanted { lume_comp: true, installed: idle_installed(), lock_on, kept_awake: always_active || idle_inhibited().await }
 }
 
 /// A logind "idle" inhibitor (a video player, `systemd-inhibit --what=idle`).
@@ -223,9 +256,9 @@ async fn close(conn: &zbus::Connection, id: u32) {
 mod tests {
     use super::*;
 
-    const ON: Wanted = Wanted { lume_comp: true, lock_on: true, kept_awake: false };
+    const ON: Wanted = Wanted { lume_comp: true, installed: true, lock_on: true, kept_awake: false };
 
-    /// A common restart (back within the 30 s) says nothing.
+    /// A common restart (back before ABSENT_FOR) says nothing.
     #[test]
     fn a_short_absence_says_nothing() {
         let t = Instant::now();
@@ -237,7 +270,7 @@ mod tests {
         assert_eq!(w.step(true, ON, t + ABSENT_FOR * 3), Act::Nothing);
     }
 
-    /// Away for 30 s: said once, not again while still away; closed when it comes back.
+    /// Away for ABSENT_FOR: said once, not again while still away; closed when it comes back.
     #[test]
     fn said_once_and_closed_when_it_comes_back() {
         let t = Instant::now();
@@ -252,7 +285,7 @@ mod tests {
         assert_eq!(w.step(true, ON, t + ABSENT_FOR * 22), Act::Nothing);
     }
 
-    /// Back and gone again: a new absence, said again after its own 30 s.
+    /// Back and gone again: a new absence, said again after its own ABSENT_FOR.
     #[test]
     fn gone_again_is_said_again() {
         let t = Instant::now();
@@ -299,6 +332,22 @@ mod tests {
         let other = Wanted { lume_comp: false, ..ON };
         w.step(false, other, t);
         assert_eq!(w.step(false, other, t + ABSENT_FOR * 10), Act::Nothing);
+    }
+
+    /// lume-idle not installed (the session runs swayidle): never said.
+    #[test]
+    fn not_installed_says_nothing() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let none = Wanted { installed: false, ..ON };
+        w.step(false, none, t);
+        assert_eq!(w.step(false, none, t + ABSENT_FOR * 10), Act::Nothing);
+    }
+
+    /// Past the restarter's longest pause (30 s after five falls in a minute).
+    #[test]
+    fn the_wait_is_longer_than_the_restarters_pause() {
+        assert!(ABSENT_FOR > Duration::from_secs(30));
     }
 
     /// The words, with lume-comp's real lock shortcut.

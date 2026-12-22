@@ -124,7 +124,7 @@ services! {
     pieces: pieces,
     notifications: notifications if "notifications",
     alerts: alerts if "alerts" @ deferred,
-    // "Automatic lock is not running": lume-idle away for 30 s (autolock.rs).
+    // "Automatic lock is not running": lume-idle away for 35 s (autolock.rs).
     autolock: autolock @ deferred,
     bluelight: bluelight @ deferred,
     caffeine: caffeine @ deferred,
