@@ -1151,6 +1151,26 @@ pub fn device(
     }
 }
 
+/// `s` as it fits in `max_w` px at `px`: whole, or cut with «…».
+pub fn fit(s: &str, px: f32, weight: Weight, max_w: f32) -> String {
+    if text_w(s, px, weight) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    // The longest start that fits with the «…» (the width grows with it).
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let cut: String = chars[..mid].iter().collect::<String>().trim_end().to_string() + "…";
+        if text_w(&cut, px, weight) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    chars[..lo].iter().collect::<String>().trim_end().to_string() + "…"
+}
+
 /// How wide the card under a device is.
 pub fn label_width(name: &str, status: &str) -> f32 {
     text_w(name, 11.0, Weight::Semibold).max(text_w(status, 10.0, Weight::Normal) + 14.0) + 16.0
@@ -1508,6 +1528,15 @@ fn pretty(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_is_cut_to_fit() {
+        let name = "S22 Ultra de Gabriel Fabian";
+        let cut = fit(name, 11.5, Weight::Semibold, 120.0);
+        assert!(cut.ends_with('…') && cut.len() < name.len(), "{cut}");
+        assert!(text_w(&cut, 11.5, Weight::Semibold) <= 120.0);
+        assert_eq!(fit("Galaxy S22", 11.5, Weight::Semibold, 120.0), "Galaxy S22");
+    }
 
     /// The thumbnail of a screen `w`×`h`, as `screen` makes it: the inner
     /// rectangle, the menu bar's height and its corner.

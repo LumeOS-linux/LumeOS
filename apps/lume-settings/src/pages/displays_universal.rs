@@ -52,9 +52,54 @@ use crate::lang::{pt, tr};
 use crate::look::Look;
 use crate::widgets::{self, card, row, switch, text};
 
-/// The table (screens and devices) and, under it, the tray.
+/// The table (screens and devices) and, under it, the tray (one row of
+/// cards: it grows a row at a time, see [`tray_h`]).
 const CANVAS_H: f32 = 480.0;
 const TRAY_H: f32 = 152.0;
+/// A card of the tray: the device in a slot on its left (shrunk to fit it,
+/// a tablet too), the name, state and hint to its right, cut with «…».
+const CARD_W: f32 = 200.0;
+const CARD_H: f32 = TRAY_H - 34.0;
+const CARD_GAP: f32 = 12.0;
+/// The slot, from the card's left edge.
+const SLOT_X: f32 = 6.0;
+const SLOT_W: f32 = 56.0;
+const SLOT_H: f32 = CARD_H - 16.0;
+/// Where the text starts, from the card's left edge, and its right margin.
+const TEXT_X: f32 = 70.0;
+const TEXT_PAD: f32 = 10.0;
+/// The tray's line and heading, above the cards; the room under them.
+const TRAY_TOP: f32 = 26.0;
+const TRAY_BOTTOM: f32 = 8.0;
+
+/// The width of the tray's cards on a canvas `width` wide (narrower only
+/// when even one does not fit).
+fn card_w(width: f32) -> f32 {
+    CARD_W.min(width - 32.0).max(TEXT_X + 40.0)
+}
+
+/// How many cards a row of the tray takes on a canvas `width` wide.
+fn tray_cols(width: f32) -> usize {
+    (((width - 32.0 + CARD_GAP) / (card_w(width) + CARD_GAP)).floor() as usize).max(1)
+}
+
+/// How tall the tray is with `n` cards on a canvas `width` wide: one row
+/// (`TRAY_H`) and one more each time a row is full.
+fn tray_h(width: f32, n: usize) -> f32 {
+    let rows = n.div_ceil(tray_cols(width)).max(1) as f32;
+    TRAY_TOP + rows * CARD_H + (rows - 1.0) * CARD_GAP + TRAY_BOTTOM
+}
+
+/// Card `i` of the tray (`top`: the tray's top), on a canvas `width` wide.
+fn tray_card(width: f32, top: f32, i: usize) -> Rectangle {
+    let cols = tray_cols(width);
+    let w = card_w(width);
+    let (col, row) = ((i % cols) as f32, (i / cols) as f32);
+    Rectangle::new(
+        Point::new(16.0 + col * (w + CARD_GAP), top + TRAY_TOP + row * (CARD_H + CARD_GAP)),
+        Size::new(w, CARD_H),
+    )
+}
 /// How near (canvas px) an edge a device or a puller must be dropped.
 const SNAP: f32 = 60.0;
 /// Stretch an area gets when first placed, in 0..1 of the edge.
@@ -124,6 +169,8 @@ pub enum Msg {
     Enabled(String, bool),
     /// How a paired device (its pairing id) comes in as a Sidecar display.
     Transport(String, Transport),
+    /// The scene's width, when the tray's rows (so its height) change with it.
+    Width(f32),
 }
 
 /// What the page says about a device's state.
@@ -276,6 +323,9 @@ pub struct Devices {
     undo_gen: u64,
     /// What the pointer holds and what is selected, shared by both canvases.
     hand: Shared,
+    /// The scene's width as last drawn: the tray's rows, so the canvas's
+    /// height, follow it.
+    width: f32,
     /// `sidecar.json` (lume-sidecar's), `None` when there is no config
     /// folder; read again on the tick when its `stat` changed.
     sidecar_path: Option<PathBuf>,
@@ -525,6 +575,9 @@ impl Devices {
             undo: None,
             undo_gen: 0,
             hand: Shared::default(),
+            // A guess for the first frame (the card's width in a 1100 px
+            // window); the canvas tells the real one.
+            width: 620.0,
             sidecar_path: sidecar::path(),
             sidecar: sidecar::Sidecar::Off,
             sidecar_seen: None,
@@ -991,6 +1044,7 @@ impl Devices {
                 self.read_state();
                 self.tick_sidecar();
             }
+            Msg::Width(w) => self.width = w,
             Msg::Place {
                 serial,
                 name,
@@ -1146,15 +1200,17 @@ impl Devices {
             main: main.to_string(),
             undo: self.undo.is_some(),
             hand: self.hand.clone(),
+            width: self.width,
             pass: Pass::Under,
         };
+        let height = CANVAS_H - TRAY_H + tray_h(self.width, scene.in_tray());
         let layer = |pass| {
             Canvas::new(Arrange {
                 pass,
                 ..scene.clone()
             })
             .width(Length::Fill)
-            .height(Length::Fixed(CANVAS_H))
+            .height(Length::Fixed(height))
         };
         let arrange: Element<'a, Msg> =
             cosmic::iced::widget::stack![layer(Pass::Under), layer(Pass::Over)].into();
@@ -1392,6 +1448,8 @@ struct Arrange {
     main: String,
     undo: bool,
     hand: Shared,
+    /// The width the canvas's height was made for (see `Devices::width`).
+    width: f32,
     pass: Pass,
 }
 
@@ -1482,6 +1540,8 @@ struct Layout {
     rects: Vec<(String, Rectangle)>,
     /// Each tile's centre (placed or in the tray).
     centres: Vec<Option<Point>>,
+    /// Each tile's card, in the tray.
+    cards: Vec<Option<Rectangle>>,
     tray: Rectangle,
 }
 
@@ -1586,6 +1646,31 @@ impl Arrange {
         art::device_size(t.kind, t.panel).0
     }
 
+    /// The devices in the tray.
+    fn in_tray(&self) -> usize {
+        self.tiles.iter().filter(|t| t.links.is_empty()).count()
+    }
+
+    /// How much a device is shrunk in the tray: to fit its card's slot.
+    fn tray_scale(sz: Size) -> f32 {
+        (SLOT_W / sz.width).min(SLOT_H / sz.height).min(1.0)
+    }
+
+    /// A device as drawn where it sits: in the tray, shrunk to its slot.
+    fn draw_device(&self, frame: &mut Frame<cosmic::Renderer>, c: Point, t: &Tile, selected: bool, pass: Pass) {
+        let k = if t.links.is_empty() { Self::tray_scale(Self::size_of(t)) } else { 1.0 };
+        let d = self.art_of(t);
+        if k == 1.0 {
+            art::device(frame, c, &d, &self.pal, self.wall.as_ref(), selected, false, pass);
+            return;
+        }
+        frame.with_save(|f| {
+            f.translate(Vector::new(c.x, c.y));
+            f.scale(k);
+            art::device(f, Point::ORIGIN, &d, &self.pal, self.wall.as_ref(), selected, false, pass);
+        });
+    }
+
     fn rect(&self, l: &Layout, output: &str) -> Option<Rectangle> {
         l.rects.iter().find(|(n, _)| n == output).map(|(_, r)| *r)
     }
@@ -1601,7 +1686,7 @@ impl Arrange {
             y1 = y1.max(m.y as f32 + h);
         }
         let aw = (size.width - pads.0 - pads.1).max(40.0);
-        let ah = (size.height - TRAY_H - pads.2 - pads.3).max(40.0);
+        let ah = (size.height - tray_h(size.width, self.in_tray()) - pads.2 - pads.3).max(40.0);
         let k = (aw / (x1 - x0).max(1.0)).min(ah / (y1 - y0).max(1.0));
         let ox = pads.0 + (aw - (x1 - x0) * k) / 2.0;
         let oy = pads.2 + (ah - (y1 - y0) * k) / 2.0;
@@ -1690,7 +1775,7 @@ impl Arrange {
                 need.2 = need.2.max(6.0 - (c.y - sz.height / 2.0));
                 need.3 = need
                     .3
-                    .max(c.y + sz.height / 2.0 + 30.0 - (size.height - TRAY_H));
+                    .max(c.y + sz.height / 2.0 + 30.0 - (size.height - tray_h(size.width, self.in_tray())));
             }
             if need.0 <= 0.0 && need.1 <= 0.0 && need.2 <= 0.0 && need.3 <= 0.0 {
                 break;
@@ -1703,28 +1788,29 @@ impl Arrange {
             );
             (k, rects) = self.screens(size, pads);
         }
-        let tray = Rectangle::new(
-            Point::new(0.0, size.height - TRAY_H),
-            Size::new(size.width, TRAY_H),
-        );
+        let th = tray_h(size.width, self.in_tray());
+        let tray = Rectangle::new(Point::new(0.0, size.height - th), Size::new(size.width, th));
         let mut i = 0usize;
+        let mut cards = Vec::with_capacity(self.tiles.len());
         let centres = self
             .tiles
             .iter()
             .map(|t| {
                 if !t.links.is_empty() {
+                    cards.push(None);
                     return Self::centre(&rects, t);
                 }
-                let cw = 200.0;
-                let x = 16.0 + i as f32 * (cw + 12.0);
+                let card = tray_card(size.width, tray.y, i);
                 i += 1;
-                Some(Point::new(x + 34.0, tray.y + 26.0 + (TRAY_H - 34.0) / 2.0))
+                cards.push(Some(card));
+                Some(Point::new(card.x + SLOT_X + SLOT_W / 2.0, card.y + CARD_H / 2.0))
             })
             .collect();
         Layout {
             k,
             rects,
             centres,
+            cards,
             tray,
         }
     }
@@ -1908,22 +1994,19 @@ impl Arrange {
                 continue;
             }
             if let Some(c) = l.centres[i] {
+                // In the tray, its card is the device (shrunk inside it).
+                if t.links.is_empty() {
+                    if l.cards[i].is_some_and(|card| card.contains(p)) {
+                        return Some(Hit::Device(i));
+                    }
+                    continue;
+                }
                 let r = dev_rect(c, Self::size_of(t));
                 let r = Rectangle::new(
                     Point::new(r.x - 3.0, r.y - 3.0),
                     Size::new(r.width + 6.0, r.height + 6.0),
                 );
                 if r.contains(p) {
-                    return Some(Hit::Device(i));
-                }
-                // The tray's card is the device's too.
-                if t.links.is_empty()
-                    && Rectangle::new(
-                        Point::new(c.x - 34.0, l.tray.y + 26.0),
-                        Size::new(200.0, TRAY_H - 34.0),
-                    )
-                    .contains(p)
-                {
                     return Some(Hit::Device(i));
                 }
             }
@@ -1943,6 +2026,15 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for Arrange {
         cursor: mouse::Cursor,
     ) -> Option<Action<Msg>> {
         if self.pass == Pass::Under {
+            return None;
+        }
+        // The tray takes as many rows as the width lets it: the canvas's
+        // height was made for the width seen last, so a new one is told.
+        if let Event::Window(cosmic::iced::window::Event::RedrawRequested(_)) = event {
+            let n = self.in_tray();
+            if tray_h(bounds.width, n) != tray_h(self.width, n) {
+                return Some(Action::publish(Msg::Width(bounds.width)));
+            }
             return None;
         }
         let mut hand = self.hand.0.borrow_mut();
@@ -2354,7 +2446,7 @@ impl Arrange {
         );
         art::dots(
             frame,
-            Rectangle::new(Point::ORIGIN, Size::new(size.width, size.height - TRAY_H)),
+            Rectangle::new(Point::ORIGIN, Size::new(size.width, size.height - tray_h(size.width, self.in_tray()))),
             pal,
         );
         if self.monitors.is_empty() {
@@ -2410,7 +2502,7 @@ impl Arrange {
             art::label(
                 frame,
                 msg,
-                Point::new(size.width / 2.0, tray.y + TRAY_H / 2.0),
+                Point::new(size.width / 2.0, tray.y + tray.height / 2.0),
                 11.0,
                 pal.fg_subtle,
                 Weight::Normal,
@@ -2419,11 +2511,8 @@ impl Arrange {
         }
         for &i in &in_tray {
             let t = &self.tiles[i];
-            let Some(c) = l.centres[i] else { continue };
-            let card = Rectangle::new(
-                Point::new(c.x - 34.0, tray.y + 26.0),
-                Size::new(200.0, TRAY_H - 34.0),
-            );
+            let Some(card) = l.cards[i] else { continue };
+            let text_w = card.width - TEXT_X - TEXT_PAD;
             frame.fill(
                 &art::rr(card.x, card.y + 1.0, card.width, card.height, 10.0),
                 Color::from_rgba(0.0, 0.0, 0.0, 0.05),
@@ -2438,8 +2527,8 @@ impl Arrange {
             let my = card.y + card.height / 2.0;
             art::label(
                 frame,
-                &t.name,
-                Point::new(card.x + 70.0, my - 16.0),
+                &art::fit(&t.name, 11.5, Weight::Semibold, text_w),
+                Point::new(card.x + TEXT_X, my - 16.0),
                 11.5,
                 pal.fg,
                 Weight::Semibold,
@@ -2448,13 +2537,13 @@ impl Arrange {
             art::glyph(
                 frame,
                 st.glyph,
-                Point::new(card.x + 75.0, my),
+                Point::new(card.x + TEXT_X + 5.0, my),
                 self.tone(st.tone),
             );
             art::label(
                 frame,
-                &st.short,
-                Point::new(card.x + 84.0, my),
+                &art::fit(&st.short, 10.0, Weight::Normal, text_w - 14.0),
+                Point::new(card.x + TEXT_X + 14.0, my),
                 10.0,
                 pal.fg_subtle,
                 Weight::Normal,
@@ -2467,35 +2556,26 @@ impl Arrange {
             };
             art::label(
                 frame,
-                hint,
-                Point::new(card.x + 70.0, my + 16.0),
+                &art::fit(hint, 10.0, Weight::Normal, text_w),
+                Point::new(card.x + TEXT_X, my + 16.0),
                 10.0,
                 pal.fg_subtle,
                 Weight::Normal,
                 Horizontal::Left,
             );
         }
-        // A device in Sidecar shows the desktop: where it sits, or in hand.
+        // A device in Sidecar shows the desktop: where it sits, or in hand
+        // (there, at its size).
         for (i, t) in self.tiles.iter().enumerate() {
-            let at = match held {
-                Some(Held::Device { serial, at, .. })
-                    if Some(serial.as_str()) == t.serial.as_deref() =>
-                {
-                    Some(*at)
+            match held {
+                Some(Held::Device { serial, at, .. }) if Some(serial.as_str()) == t.serial.as_deref() => {
+                    art::device(frame, *at, &self.art_of(t), pal, self.wall.as_ref(), false, false, Pass::Under);
                 }
-                _ => l.centres[i],
-            };
-            if let Some(c) = at {
-                art::device(
-                    frame,
-                    c,
-                    &self.art_of(t),
-                    pal,
-                    self.wall.as_ref(),
-                    false,
-                    false,
-                    Pass::Under,
-                );
+                _ => {
+                    if let Some(c) = l.centres[i] {
+                        self.draw_device(frame, c, t, false, Pass::Under);
+                    }
+                }
             }
         }
     }
@@ -2584,16 +2664,7 @@ impl Arrange {
         {
             let Some(c) = l.centres[i] else { continue };
             if held_serial != t.serial.as_deref() || !matches!(held, Some(Held::Device { .. })) {
-                art::device(
-                    frame,
-                    c,
-                    &self.art_of(t),
-                    pal,
-                    self.wall.as_ref(),
-                    false,
-                    false,
-                    Pass::Over,
-                );
+                self.draw_device(frame, c, t, false, Pass::Over);
             }
         }
         // The placed devices and their names.
@@ -2730,6 +2801,41 @@ impl Arrange {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tray_wraps_its_cards_inside_the_scene() {
+        // 625 px: the scene in Gabriel's window at 1.6 (two cards a row).
+        for width in [260.0, 480.0, 625.0, 700.0, 1000.0] {
+            for n in [1usize, 3, 5] {
+                let h = tray_h(width, n);
+                let cards: Vec<Rectangle> = (0..n).map(|i| tray_card(width, 0.0, i)).collect();
+                for (i, c) in cards.iter().enumerate() {
+                    assert!(c.x >= 16.0 && c.x + c.width <= width - 16.0 + 0.01, "{width} {n}: card {i} {c:?}");
+                    assert!(c.y + c.height + TRAY_BOTTOM <= h + 0.01, "{width} {n}: card {i} below the tray");
+                    for d in &cards[i + 1..] {
+                        assert!(c.intersection(d).is_none_or(|r| r.width * r.height < 0.01), "{width} {n}: cards overlap");
+                    }
+                }
+            }
+        }
+        assert_eq!(tray_h(625.0, 1), TRAY_H);
+        assert_eq!(tray_h(625.0, 2), TRAY_H);
+        assert_eq!(tray_h(625.0, 3), TRAY_H + CARD_H + CARD_GAP);
+        assert_eq!(tray_h(1000.0, 3), TRAY_H);
+        assert_eq!(tray_h(1000.0, 5), TRAY_H + CARD_H + CARD_GAP);
+        assert_eq!(tray_h(625.0, 0), TRAY_H);
+    }
+
+    #[test]
+    fn a_device_in_the_tray_fits_its_slot() {
+        for (kind, panel) in [(Kind::Phone, (1440, 3088)), (Kind::Tablet, (2560, 1600)), (Kind::Tablet, (1600, 2560))] {
+            let sz = art::device_size(kind, panel).0;
+            let k = Arrange::tray_scale(sz);
+            assert!(sz.width * k <= SLOT_W + 0.01 && sz.height * k <= SLOT_H + 0.01, "{kind:?} {panel:?}: {sz:?} × {k}");
+            // Left of the text, inside the card.
+            assert!(SLOT_X + SLOT_W / 2.0 + sz.width * k / 2.0 <= TEXT_X - 4.0);
+        }
+    }
 
     #[test]
     fn a_shorter_stretch_when_the_room_is_short() {
