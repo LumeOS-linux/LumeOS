@@ -335,7 +335,9 @@ async fn take_back<H: Hands, B: Board>(hands: &mut H, board: &B, before: &Drawin
     hands.send(vec![keys("z")]).await?;
     tokio::time::sleep(MOMENT).await;
     let now = look(hands, board).await?;
-    if now.is_some_and(|now| now.elements.len() == before.elements.len() && now.changed_since(before).is_none()) {
+    // Somebody who draws along, from another computer, keeps what they drew.
+    let gone = |now: &Drawing| seen.elements.keys().all(|id| before.elements.contains_key(id) || !now.elements.contains_key(id));
+    if now.is_some_and(|now| gone(&now) && now.changed_since(before).is_none()) {
         Ok(())
     } else {
         Err(left("for to undo it did not work"))
@@ -485,7 +487,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     struct Canvas {
         now: Drawing,
-        undo: Vec<Drawing>,
+        /// What each paste put there. What others draw is not ours to undo.
+        undo: Vec<Vec<String>>,
         offered: String,
         copied: Option<String>,
         /// The place in the drawing under the pointer.
@@ -501,7 +504,8 @@ pub(crate) mod tests {
         /// After so many batches the user stops it.
         stops_after: Option<usize>,
         batches: usize,
-        /// Somebody draws right after so many batches.
+        /// Somebody draws along, from another computer, right after so many batches. The hand of the user at
+        /// this one takes the controls away, which is a stop.
         draws_after: Option<usize>,
     }
 
@@ -534,13 +538,12 @@ pub(crate) mod tests {
                             if let Some(spoil) = canvas.spoils {
                                 spoil(&mut now);
                             }
-                            canvas.undo.push(before);
+                            canvas.undo.push(now.elements.keys().filter(|id| !before.elements.contains_key(*id)).cloned().collect());
                             canvas.now = now;
                         }
                         "z" => {
-                            if let Some(before) = canvas.undo.pop() {
-                                canvas.now = before;
-                            }
+                            let ours = canvas.undo.pop().unwrap_or_default();
+                            canvas.now.elements.retain(|id, _| !ours.contains(id));
                         }
                         _ => {}
                     },
@@ -631,11 +634,12 @@ pub(crate) mod tests {
                 continue;
             }
             assert!(canvas.now.elements.contains_key("theirs"), "after {after}: {err}");
-            // drawn before the first look it was there before, and then ours is taken back from beside it
-            kept += usize::from(!err.ends_with("It was taken back"));
-            assert_eq!(err.ends_with("It was taken back"), canvas.now.elements.len() == 1, "after {after}: {err}");
+            // and what is said of ours is so
+            let there = canvas.now.elements.keys().any(|id| id.starts_with("new-"));
+            assert_eq!(err.ends_with("It was taken back"), !there, "after {after}: {err}");
+            kept += usize::from(there);
         }
-        assert!(kept > 2, "{kept}");
+        assert!(kept > 0, "it was seen in time at least once");
     }
 
     #[tokio::test]

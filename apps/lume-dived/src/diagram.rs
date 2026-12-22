@@ -76,7 +76,8 @@ pub(crate) fn read(v: &Value) -> Result<Diagram, String> {
     let text_of = |v: &Value, what: &str| -> Result<String, String> {
         let text = match v {
             Value::Null => return Ok(String::new()),
-            v => word(v).or_else(|| (v == "").then(String::new)).ok_or(format!("the text of {what} is not a text"))?,
+            Value::String(text) => text.trim().to_string(),
+            v => word(v).ok_or(format!("the text of {what} is not a text"))?,
         };
         let text: String = text.replace("\r\n", "\n").replace('\t', " ").chars().filter(|c| *c == '\n' || !c.is_control()).collect();
         if text.chars().count() > LONGEST_TEXT {
@@ -207,7 +208,8 @@ fn up(size: f64) -> f64 {
 /// Width and height of a shape, with its text whole in it.
 fn size(node: &Node) -> (f64, f64) {
     let (w, h) = room(&node.text, if node.form == Form::Box { 240.0 } else { 160.0 });
-    let (w, h) = (w + PADDING, h + PADDING);
+    // a little more, for a text as wide as its room must not be broken by a rounding
+    let (w, h) = (w + PADDING + 2.0, h + PADDING);
     match node.form {
         Form::Box => (up(w + 20.0).max(120.0), up(h + 20.0).max(60.0)),
         Form::Diamond => (up(w * 2.0).max(160.0), up(h * 2.0).max(100.0)),
