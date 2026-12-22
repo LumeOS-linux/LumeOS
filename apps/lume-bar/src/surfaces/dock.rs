@@ -31,7 +31,8 @@ use cosmic::iced::advanced::layout::{self, Layout as WidgetLayout};
 use cosmic::iced::advanced::renderer;
 use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
-use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, Layer};
+use cosmic::iced::keyboard::{self, Key, key::Named};
+use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, KeyboardInteractivity, Layer};
 use cosmic::iced::platform_specific::shell::commands::motion;
 use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{image, pin, stack, svg};
@@ -200,6 +201,9 @@ pub enum Msg {
     MenuHover(usize, f32),
     /// The pointer left the menu's rows.
     MenuLeave,
+    /// A key with the menu open: Escape closes it, the arrows move its
+    /// highlight, Enter picks the lit row.
+    Key(KeyCmd),
     /// The app's windows on their desktops, minimized; or the minimized
     /// ones back.
     Minimize(String),
@@ -219,6 +223,15 @@ pub enum Msg {
     ConfigChanged(core::DockConfig),
     /// `universal.json` changed (Settings > Displays arranged the devices).
     UniversalChanged(lume_shell_core::universal::Config),
+}
+
+/// The keys the open menu answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCmd {
+    Up,
+    Down,
+    Enter,
+    Escape,
 }
 
 /// A value on its way: from, to, since when, for how long.
@@ -1918,10 +1931,23 @@ impl Overlay for Dock {
         Task::batch([vis_task, barrier_task, evict_task, icons_task])
     }
 
+    /// The keyboard only with a menu open on that display (OnDemand, never
+    /// Exclusive: that grabs the pointer in Hyprland); without one the Dock
+    /// takes no window's keys. Closing the menu gives them back.
+    fn keyboard(&self, output: &str) -> KeyboardInteractivity {
+        if self.up.as_ref().is_some_and(|u| u.output == output && u.menu.is_some()) {
+            KeyboardInteractivity::OnDemand
+        } else {
+            KeyboardInteractivity::None
+        }
+    }
+
     fn subscription(&self) -> cosmic::iced::Subscription<Msg> {
+        let menu = self.up.as_ref().is_some_and(|u| u.menu.is_some());
         cosmic::iced::Subscription::batch([
             cosmic::iced::Subscription::run(config_stream),
             cosmic::iced::Subscription::run(universal_stream),
+            if menu { cosmic::iced::event::listen_with(key) } else { cosmic::iced::Subscription::none() },
         ])
     }
 
@@ -2258,6 +2284,35 @@ impl Overlay for Dock {
                 if let Some(up) = self.up.as_mut() {
                     up.plate.set(None, animations, Instant::now());
                 }
+            }
+            Msg::Key(KeyCmd::Escape) => self.close_menu(),
+            Msg::Key(cmd) => {
+                let Some(items) =
+                    self.up.as_ref().and_then(|u| u.menu.as_ref()).and_then(|(key, _)| self.app(key)).map(menu_items)
+                else {
+                    return Task::none();
+                };
+                let animations = !self.still;
+                let Some(up) = self.up.as_mut() else { return Task::none() };
+                if cmd == KeyCmd::Enter {
+                    if let Some(Some(item)) = up.plate.row().and_then(|i| items.into_iter().nth(i)) {
+                        return self.update(item.msg, cx);
+                    }
+                    return Task::none();
+                }
+                let rows = menu_rows(&items);
+                let n = rows.len();
+                if n == 0 {
+                    return Task::none();
+                }
+                let next = match (up.plate.row().and_then(|i| rows.iter().position(|(r, _)| *r == i)), cmd) {
+                    (Some(k), KeyCmd::Down) => (k + 1) % n,
+                    (Some(k), _) => (k + n - 1) % n,
+                    (None, KeyCmd::Down) => 0,
+                    (None, _) => n - 1,
+                };
+                let (i, y) = rows[next];
+                up.plate.set(Some((i, y, MENU_ROW_H)), animations, Instant::now());
             }
             Msg::Raise(address, ws) => {
                 self.close_menu();
@@ -3518,23 +3573,23 @@ fn menu_height(app: &App) -> f32 {
     h + lume_ui::tokens::menu::CARD_PAD * 2.0 + 4.0
 }
 
-/// An app's menu: its windows (a minimized one marked ◆ and faded),
-/// minimize or restore them, a new one, pin or unpin, close; over the one
-/// highlight plate (lume_ui::shell::menu_plate).
-fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
-    /// A row: `mark` Some for the marked rows (a menu with minimized
-    /// windows), its label in `ink`.
-    struct Item {
-        mark: Option<Option<&'static str>>,
-        label: String,
-        ink: Color,
-        checked: bool,
-        msg: Msg,
-    }
+/// A row of an app's menu: `mark` Some for the marked rows (a menu with
+/// minimized windows), `faded` a minimized window's.
+struct MenuItem {
+    mark: Option<Option<&'static str>>,
+    label: String,
+    faded: bool,
+    checked: bool,
+    msg: Msg,
+}
+
+/// An app's menu's rows in order, None a divider: its windows (a minimized
+/// one marked ◆ and faded), minimize or restore them, a new one, pin or
+/// unpin, close.
+fn menu_items(app: &App) -> Vec<Option<MenuItem>> {
     let key = || app.key.clone();
-    let row = |label: &str, checked: bool, msg: Msg| Some(Item { mark: None, label: label.to_string(), ink: look.fg, checked, msg });
-    // The rows in order; None is a divider.
-    let mut items: Vec<Option<Item>> = Vec::new();
+    let row = |label: &str, checked: bool, msg: Msg| Some(MenuItem { mark: None, label: label.to_string(), faded: false, checked, msg });
+    let mut items: Vec<Option<MenuItem>> = Vec::new();
     let (shown, gone) = (app.shown().count(), app.minimized().count());
     for w in app.windows.iter().take(MENU_WINDOWS) {
         let title = if w.title.trim().is_empty() { &app.name } else { &w.title };
@@ -3542,10 +3597,10 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
         items.push(match (gone > 0, core::minimized(w)) {
             (false, _) => row(title, core::focused(w), raise),
             (true, true) => {
-                Some(Item { mark: Some(Some("◆")), label: title.to_string(), ink: look.fg_subtle, checked: false, msg: raise })
+                Some(MenuItem { mark: Some(Some("◆")), label: title.to_string(), faded: true, checked: false, msg: raise })
             }
             (true, false) => {
-                Some(Item { mark: Some(None), label: title.to_string(), ink: look.fg, checked: core::focused(w), msg: raise })
+                Some(MenuItem { mark: Some(None), label: title.to_string(), faded: false, checked: core::focused(w), msg: raise })
             }
         });
     }
@@ -3571,6 +3626,42 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
         items.push(None);
         items.push(row(if app.windows.len() > 1 { "Close All Windows" } else { "Close Window" }, false, Msg::Close(key())));
     }
+    items
+}
+
+/// The menu's rows that light, by their index among `items`, with their
+/// top: a row MENU_ROW_H, a divider MENU_SEP_H (tokens::menu).
+fn menu_rows(items: &[Option<MenuItem>]) -> Vec<(usize, f32)> {
+    let mut y = 0.0_f32;
+    let mut rows = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Some(_) => {
+                rows.push((i, y));
+                y += MENU_ROW_H;
+            }
+            None => y += kit::MENU_SEP_H,
+        }
+    }
+    rows
+}
+
+/// What the open menu does with a key.
+fn key(event: Event, _status: cosmic::iced::event::Status, _id: cosmic::iced::window::Id) -> Option<Msg> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else { return None };
+    Some(Msg::Key(match key.as_ref() {
+        Key::Named(Named::Escape) => KeyCmd::Escape,
+        Key::Named(Named::ArrowUp) => KeyCmd::Up,
+        Key::Named(Named::ArrowDown) => KeyCmd::Down,
+        Key::Named(Named::Enter) | Key::Character(" ") => KeyCmd::Enter,
+        _ => return None,
+    }))
+}
+
+/// An app's menu ([`menu_items`]) over the one highlight plate
+/// (lume_ui::shell::menu_plate).
+fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
+    let items = menu_items(app);
     let now = Instant::now();
     let mut rows: Vec<Element<'a, Msg>> = Vec::new();
     // Each row's top as the rows are laid: a row MENU_ROW_H, a separator
@@ -3579,7 +3670,8 @@ fn menu<'a>(app: &App, look: &Look, plate: &MenuPlate) -> Element<'a, Msg> {
     let mut y = 0.0_f32;
     for (i, item) in items.into_iter().enumerate() {
         match item {
-            Some(Item { mark, label, ink, checked, msg }) => {
+            Some(MenuItem { mark, label, faded, checked, msg }) => {
+                let ink = if faded { look.fg_subtle } else { look.fg };
                 let lit = plate.glow.level(i, now);
                 rows.push(match mark {
                     None => kit::plate_item(look, None, label, checked, msg, lit),
@@ -3968,6 +4060,44 @@ impl Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Dock takes the keyboard only with its menu open, on that display,
+    /// and OnDemand (Exclusive grabs the pointer in Hyprland). Escape closes
+    /// the menu and gives the keys back; the arrows light its rows in turn.
+    #[test]
+    fn escape_closes_the_menu_and_gives_the_keyboard_back() {
+        let mut dock = Dock::up_for_test(&["DP-1", "HDMI-A-1"]);
+        dock.apps = vec![App {
+            key: "foot".into(),
+            class: "foot".into(),
+            name: "foot".into(),
+            entry: None,
+            windows: vec![hypr::Client { address: "0x1".into(), class: "foot".into(), mapped: true, ..Default::default() }],
+            pinned: false,
+        }];
+        let none = |dock: &Dock, o: &str| matches!(dock.keyboard(o), KeyboardInteractivity::None);
+        assert!(none(&dock, "DP-1") && none(&dock, "HDMI-A-1"), "no menu, no keys");
+        dock.up.as_mut().unwrap().menu = Some(("foot".into(), 600.0));
+        assert!(matches!(dock.keyboard("DP-1"), KeyboardInteractivity::OnDemand));
+        assert!(none(&dock, "HDMI-A-1"), "only the menu's display");
+
+        let sv = crate::services::Services::default();
+        let media = lume_shell_core::media::State::default();
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        // The arrows: Down lights the first row, Up from there the last.
+        let rows = menu_rows(&menu_items(&dock.apps[0]));
+        let _ = dock.update(Msg::Key(KeyCmd::Down), &mut cx);
+        assert_eq!(dock.up.as_ref().unwrap().plate.row(), Some(rows[0].0));
+        let _ = dock.update(Msg::Key(KeyCmd::Up), &mut cx);
+        assert_eq!(dock.up.as_ref().unwrap().plate.row(), Some(rows[rows.len() - 1].0));
+
+        let _ = dock.update(Msg::Key(KeyCmd::Escape), &mut cx);
+        let up = dock.up.as_ref().unwrap();
+        assert!(up.menu.is_none() && up.plate.row().is_none(), "the menu closed");
+        assert!(!up.hiding, "the rest of the Dock stays");
+        assert!(none(&dock, "DP-1"), "the keys given back");
+    }
 
     /// Pushing on a device's stretch of the Dock's edge crosses to the device:
     /// the hidden Dock's wake strip leaves it out and keeps the rest.
