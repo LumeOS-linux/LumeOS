@@ -179,6 +179,7 @@ pub async fn read_windows() -> std::io::Result<Vec<Window>> {
 enum Cmd {
     Sample,
     Interval(f64),
+    Pause(bool),
     Full(bool),
     CloseGroup { key: String, name: String, windows: Vec<Window> },
     SignalGroup { key: String, name: String, force: bool },
@@ -236,6 +237,13 @@ impl Handle {
         if secs.is_finite() && secs > 0.0 {
             self.send(Cmd::Interval(secs.max(0.5)));
         }
+    }
+
+    /// Stops the readings while nobody sees them, and takes them up again: paused,
+    /// the sampler wakes for nothing. The ends in flight are looked at again on
+    /// the first reading after it.
+    pub fn set_paused(&self, paused: bool) {
+        self.send(Cmd::Pause(paused));
     }
 
     /// Toggles full-list mode (`{"op": "full", "value": full}`): every group
@@ -446,6 +454,13 @@ async fn run_sampler(
                 match cmd {
                     Cmd::Sample => write_op(&mut stdin, &StdinOp::Sample).await,
                     Cmd::Interval(secs) => write_op(&mut stdin, &StdinOp::Interval(secs)).await,
+                    Cmd::Pause(on) => {
+                        // Nothing to answer the first sample's deadline meanwhile.
+                        if !got_sample {
+                            first_sample_at = (!on).then(|| tokio::time::Instant::now() + opts.first_sample_timeout);
+                        }
+                        write_op(&mut stdin, &StdinOp::Pause(on)).await;
+                    }
                     Cmd::Full(on) => {
                         if on != want_full {
                             want_full = on;

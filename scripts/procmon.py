@@ -18,6 +18,8 @@ stdin, one JSON object per line:
       to its main process (and the programs below a wrapper), KILL to all of it
   {"op": "interval", "value": seconds}
   {"op": "sample"}       sample now (e.g. right after a kill)
+  {"op": "pause", "value": true}  read nothing and wake for nothing until told otherwise (nobody
+                         sees the window); false takes a new CPU baseline and samples 0.4 s later
   {"op": "full", "value": true}  every group, not just the top ones (searching)
   {"op": "watch", "v": N, "targets": [[pid, start], ...]}  what an End waits on:
       each sample lists the ones still running in "alive" ("pid:start") and the
@@ -1232,6 +1234,7 @@ def main():
         log("baseline sample failed:", repr(e))
     next_at = time.monotonic() + 0.4
     last_at = time.monotonic()
+    paused = False
     sel = selectors.DefaultSelector()
     os.set_blocking(0, False)
     sel.register(0, selectors.EVENT_READ)
@@ -1239,7 +1242,8 @@ def main():
     while True:
         if os.getppid() != SHELL_PID:
             return                            # the shell died: never outlive it
-        timeout = max(0.0, min(2.0, next_at - time.monotonic()))
+        # Paused, only stdin wakes it: a request, or its end when the parent goes.
+        timeout = None if paused else max(0.0, min(2.0, next_at - time.monotonic()))
         for _key, _ev in sel.select(timeout):
             try:
                 chunk = os.read(0, 65536)
@@ -1263,6 +1267,12 @@ def main():
                         next_at = min(next_at, time.monotonic() + interval)
                     elif op == "sample":
                         next_at = time.monotonic()
+                    elif op == "pause":
+                        was, paused = paused, bool(req.get("value"))
+                        if was and not paused:
+                            m.sample(emit=False)  # the time paused is no part of the next reading
+                            last_at = time.monotonic()
+                            next_at = last_at + 0.4
                     elif op == "full":
                         # every group from the next sample on; soon when asked for (a search, the
                         # pointer resting on the list), at most once a second however often it flips
@@ -1274,7 +1284,7 @@ def main():
                         m.watch_v = int(req.get("v", 0))
                 except Exception as e:        # never die on one bad request
                     log("request failed:", repr(e))
-        if time.monotonic() >= next_at:
+        if not paused and time.monotonic() >= next_at:
             try:
                 m.sample()
             except Exception as e:

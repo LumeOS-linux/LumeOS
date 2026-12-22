@@ -22,6 +22,7 @@ pub const STUCK_AFTER_MS: u64 = 4_000;
 pub enum StdinOp {
     Sample,
     Interval(f64),
+    Pause(bool),
     Full(bool),
     Watch {
         v: u64,
@@ -45,6 +46,7 @@ impl StdinOp {
         let value = match self {
             Self::Sample => json!({ "op": "sample" }),
             Self::Interval(secs) => json!({ "op": "interval", "value": secs }),
+            Self::Pause(on) => json!({ "op": "pause", "value": on }),
             Self::Full(on) => json!({ "op": "full", "value": on }),
             Self::Watch { v, targets } => {
                 let list: Vec<[u64; 2]> = targets.iter().map(|&(pid, start)| [u64::from(pid), start]).collect();

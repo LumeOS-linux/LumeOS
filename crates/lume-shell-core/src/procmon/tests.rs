@@ -909,3 +909,9 @@ for line in sys.stdin:
     handle.shutdown().await;
     let _ = std::fs::remove_file(script);
 }
+
+#[test]
+fn pause_is_one_line_each_way() {
+    assert_eq!(StdinOp::Pause(true).to_json_line(), "{\"op\":\"pause\",\"value\":true}\n");
+    assert_eq!(StdinOp::Pause(false).to_json_line(), "{\"op\":\"pause\",\"value\":false}\n");
+}

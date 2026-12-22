@@ -222,6 +222,19 @@ impl WmState {
             .find(|o| o.focused || (!self.focused_output.is_empty() && o.name == self.focused_output))
             .or_else(|| self.outputs.first())
     }
+
+    /// The window of `app_id`, for an app of a single one.
+    pub fn window_of_app(&self, app_id: &str) -> Option<&WmWindow> {
+        self.windows.iter().find(|w| w.app_id == app_id)
+    }
+
+    /// Whether `win` can be on a screen: not minimized, and its workspace is the
+    /// one its output shows. One covered by others counts as shown. A workspace
+    /// the state does not tell of counts too.
+    pub fn is_shown(&self, win: &WmWindow) -> bool {
+        let away = self.workspaces.iter().any(|ws| ws.id == win.workspace_id && ws.output == win.output && !ws.active);
+        !win.minimized && !away
+    }
 }
 
 /// Available display mode reported by a compositor output.

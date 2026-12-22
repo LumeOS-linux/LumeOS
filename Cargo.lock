@@ -5794,6 +5794,7 @@ dependencies = [
  "lume-resources",
  "lume-shell-core",
  "lume-ui",
+ "lume-wm",
  "tokio",
 ]
 
