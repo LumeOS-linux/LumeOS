@@ -43,10 +43,15 @@ pub const NOT_ASKED: &str = "refused: this needs the user's yes on a card, and n
 pub const NO_ANSWER: &str = "refused: the user did not answer the card in time. It was not done; do not try it another way";
 pub const NO_CARD: &str =
     "refused: only the user can allow this, and they could not be asked. It was not done; do not try it another way: tell the user that it is left for them";
+pub const ENOUGH: &str = "refused: the user was already asked twice in this request. It was not done and they are not asked again; do not \
+     try it another way: stop here and tell them what is left for them to do";
 pub const TOO_LONG: &str = "refused: the name of the target is too long to show to the user whole. It was not done; do not try it another way";
 pub const PAGE_SILENT: &str = "refused: the page did not answer which site it is, so the user could not be asked. It was not done; look at the screen again";
 pub const TAKEN_BACK: &str = "refused: stopped by the user before the answer";
 pub const CHANGED: &str = "refused: the screen changed after the user's click, so it was not done";
+
+/// Cards in one request. Who gets one after another stops reading them, so the third stays with the user.
+const MOST_CARDS: usize = 2;
 
 /// How much of each quote the card gets. A name is never cut: one that is longer is refused.
 const NAME_MAX: usize = 160;
@@ -318,6 +323,8 @@ struct Inner {
     open: bool,
     /// The task that got no yes, when, and why.
     denied: Option<(u64, Instant, &'static str)>,
+    /// The task that was asked last, when, and how many cards it had.
+    shown: Option<(u64, Instant, usize)>,
 }
 
 /// The question that is open, if any, and what shows it.
@@ -344,7 +351,10 @@ impl Desk {
 
     /// Why the request of `task` gets no other question.
     fn denied(&self, task: u64, in_turn: bool) -> Option<&'static str> {
-        self.inner().denied.filter(|(denied, at, _)| *denied == task && (in_turn || at.elapsed() < NO_LASTS)).map(|(.., why)| why)
+        let holds = |of: u64, at: Instant| of == task && (in_turn || at.elapsed() < NO_LASTS);
+        let inner = self.inner();
+        let denied = inner.denied.filter(|(of, at, _)| holds(*of, *at)).map(|(.., why)| why);
+        denied.or_else(|| inner.shown.filter(|(of, at, cards)| holds(*of, *at) && *cards >= MOST_CARDS).map(|_| ENOUGH))
     }
 
     fn can_show(&self) -> bool {
@@ -538,6 +548,8 @@ async fn open(
         }
         let surface = inner.surface.clone().ok_or(NO_CARD)?;
         inner.open = true;
+        let before = inner.shown.filter(|(of, at, _)| *of == epoch && (in_turn || at.elapsed() < NO_LASTS)).map_or(0, |(.., cards)| cards);
+        inner.shown = Some((epoch, Instant::now(), before + 1));
         surface
     };
     let card = Card(desk);
@@ -570,7 +582,7 @@ mod tests {
     use crate::brake::{Action, Brake, Touch};
     use crate::daemon::{dispatch_ops, window_action as daemon_window_action};
     use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-    use lume_wm::{DiveAbortReason, DiveMode};
+    use lume_wm::{DiveAbortReason, DiveInputOp, DiveMode};
     use tokio::sync::mpsc::UnboundedReceiver;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -900,6 +912,30 @@ mod tests {
             shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
         }
         assert_eq!(room.sent(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_third_card_of_a_request_does_not_come() {
+        let mut room = room("many").await;
+        let shared = Arc::clone(&room.shared);
+        let photo = |name: &str| vec![Some(Subject { name: name.into(), ..delete_album() })];
+        for request in 0..2 {
+            for (i, name) in ["Excluir foto 1", "Excluir foto 2"].iter().enumerate() {
+                assert_eq!(can_ask(&shared).await, Ok(()));
+                let user = async { room.asked().await.1.send(true).unwrap() };
+                let (done, ()) = tokio::join!(act(&shared, photo(name)), user);
+                assert_eq!((done, room.sent()), (Ok(()), request * 2 + i + 1));
+            }
+            assert_eq!(act(&shared, photo("Excluir foto 3")).await, Err(ENOUGH.into()));
+            // it is known before anything is typed for it
+            assert_eq!(can_ask(&shared).await, Err(ENOUGH.into()));
+            assert!(room.cards.try_recv().is_err(), "no card came up");
+            assert_eq!(room.sent(), request * 2 + 2);
+            // what needs no card goes on
+            assert_eq!(as_task(&shared, dispatch_ops(&shared, &[DiveInputOp::PointerMoveAbs { x: 1.0, y: 1.0 }])).await, Ok("lume-comp"));
+            room.seen.lock().unwrap().pop();
+            shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     #[tokio::test]
