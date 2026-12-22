@@ -16,7 +16,7 @@
 //! `jq 'select(.ev=="turn.summary")'`. Never pass secrets here: typed text into password fields
 //! is redacted by the caller, and API keys are never part of any event.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -30,9 +30,11 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 
 use crate::capture::CapturedFrame;
-use crate::privacy::in_json;
+use crate::privacy::{NEUTRAL, in_json};
 
-const SCHEMA_VERSION: u32 = 1;
+/// 2: written by a Dive that tells nothing of a private window. Only these may go to a model, so it goes
+/// up again whenever what an event may have gets stricter.
+const SCHEMA_VERSION: u32 = 2;
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 3600);
 /// Folder next to the trace files with what the voice model saw.
 const PICTURES: &str = "pictures";
@@ -389,11 +391,32 @@ fn is_negative_feedback(text: &str) -> bool {
     .any(|needle| t.contains(needle))
 }
 
-/// Traces of before `privacy.rs` have the title of a private window in these two refusals.
+/// The list of private apps changed: nothing kept for the summary of a turn was read under the new one,
+/// and [`for_a_model`] leaves out all that is written before this.
+pub fn list_changed() {
+    if let Some(mut turn) = TRACER.get().and_then(|tracer| tracer.turn.lock().ok()) {
+        (turn.aims, turn.errors, turn.last_acted) = (Vec::new(), Vec::new(), None);
+    }
+    emit(LIST_CHANGED, json!({}));
+}
+
+const LIST_CHANGED: &str = "privacy.list_changed";
+
+/// What of the trace may go to a model: only events of this version, and only turns that began after the
+/// list of private apps last changed. What an older Dive wrote stays on this computer, as it is.
+pub fn for_a_model(events: Vec<Value>) -> Vec<Value> {
+    let ours: Vec<Value> = events.into_iter().filter(|e| e["v"] == json!(SCHEMA_VERSION)).collect();
+    let after = ours.iter().rposition(|e| e["ev"] == LIST_CHANGED).map_or(0, |at| at + 1);
+    let old: HashSet<String> = ours[..after].iter().filter_map(|e| e["turn"].as_str()).map(String::from).collect();
+    ours.into_iter().skip(after).filter(|e| !e["turn"].as_str().is_some_and(|turn| old.contains(turn))).collect()
+}
+
+/// Traces of before `privacy.rs` have the title of a private window in these two refusals. For the
+/// user's own terminal; to a model goes only what [`for_a_model`] lets.
 fn without_old_titles(v: Value) -> Value {
     match v {
         Value::String(s) if s.contains("blocked: sensitive window '") || s.contains("blocked: focused window '") => {
-            json!("refused: a private window")
+            json!(NEUTRAL)
         }
         Value::Array(items) => Value::Array(items.into_iter().map(without_old_titles).collect()),
         Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, without_old_titles(v))).collect()),
@@ -583,6 +606,32 @@ pub(crate) mod tests {
         ];
         let text = json!(events.map(|e| without_old_titles(in_json(e)))).to_string();
         assert!(!text.contains("conta-secreta") && text.contains("a.com") && text.contains("tool.result"), "{text}");
+        assert!(text.contains(NEUTRAL) && !text.contains("private window"), "{text}");
+    }
+
+    #[test]
+    fn what_an_older_dive_wrote_goes_to_no_model() {
+        // R-SAIDAS2 S6: three events as the main `df5107c2` wrote them, with no mark, and an old mark
+        let old = [
+            json!({ "v": 1, "turn": "a", "ev": "aim.failed", "error": "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist" }),
+            json!({ "v": 1, "turn": "a", "ev": "scene.built", "app": "org.keepassxc.KeePassXC", "title": "cofre-secreto.kdbx" }),
+            json!({ "turn": "a", "ev": "turn.summary", "heard": "abre o cofre-secreto" }),
+        ];
+        assert_eq!(for_a_model(old.to_vec()), Vec::<Value>::new());
+        let new = json!({ "v": SCHEMA_VERSION, "turn": "b", "ev": "turn.begin" });
+        let mut events = old.to_vec();
+        events.push(new.clone());
+        assert_eq!(for_a_model(events), [new]);
+    }
+
+    #[test]
+    fn turns_of_before_a_new_list_go_to_no_model() {
+        let of = |turn: &str, ev: &str| json!({ "v": SCHEMA_VERSION, "turn": turn, "ev": ev });
+        let events = vec![
+            of("a", "turn.begin"), of("a", "turn.summary"), of("b", "turn.begin"), of("b", LIST_CHANGED),
+            of("b", "turn.summary"), of("c", "turn.begin"), of("c", "turn.summary"),
+        ];
+        assert_eq!(for_a_model(events), [of("c", "turn.begin"), of("c", "turn.summary")]);
     }
 
     #[test]

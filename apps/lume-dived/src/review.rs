@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use lume_dive_core::config::DiveConfig;
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::model_cli::{Leash, Reach, claude, claude_bin, start};
-use crate::trace::{read_events, trace_dir, turn_ids};
+use crate::trace::{for_a_model, read_events, trace_dir, turn_ids};
 
 /// Keep in sync with the enum in [`INSTRUCTIONS`]; these are the buckets `--review` ranks.
 const INSTRUCTIONS: &str = r#"You audit a voice-controlled desktop assistant (Lume Dive). You receive the event trace of ONE turn: what was heard, the clickable elements the model was given, its tool calls, how each target was resolved, and timings. `t_ms` is milliseconds since the turn started; `speech.stopped` is when the user finished talking.
@@ -84,8 +84,12 @@ pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Resul
     tokio::time::timeout(std::time::Duration::from_secs(90), verdict).await.map_err(|_| "review timed out".to_string())?
 }
 
+/// Sends turns to a model, so only the user starts it, in a terminal: no timer, service or part of the Dive.
 pub async fn review_recent(count: usize) -> Result<(), String> {
-    let events = read_events(7);
+    if !std::io::stdin().is_terminal() {
+        return Err("it sends turns to Claude, so it only runs when you ask for it in a terminal".into());
+    }
+    let events = for_a_model(read_events(7));
     let done = reviewed_turns();
     let summaries: BTreeMap<&str, &Value> = events
         .iter()
@@ -174,6 +178,30 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::code_in;
+
+    #[test]
+    fn nothing_reviews_by_itself() {
+        // R-SAIDAS2 S6
+        let callers = |what: &str| -> Vec<String> {
+            let hud = code_in("../lume-dive/src").into_iter().map(|(name, code)| (format!("hud/{name}"), code));
+            let all = code_in("src").into_iter().chain(hud).filter(|(name, _)| name != "review.rs");
+            all.flat_map(|(name, code)| vec![name; code.matches(what).count()]).collect()
+        };
+        assert_eq!(callers("review_recent("), ["main.rs"]);
+        assert_eq!(callers("\"--review\""), ["main.rs"]);
+        assert_eq!(callers("review::judge("), Vec::<String>::new());
+        let (_, main) = code_in("src").into_iter().find(|(name, _)| name == "main.rs").unwrap();
+        let tight: String = main.split_whitespace().collect();
+        assert!(tight.contains("number_after(\"--review\",10){ifletErr(err)=review::review_recent(turns).await"));
+        let units: Vec<_> = std::fs::read_dir("../../systemd").unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        assert!(units.iter().any(|unit| unit.ends_with("lume-dived.service")), "are they read?");
+        for unit in units {
+            assert!(!std::fs::read_to_string(&unit).unwrap_or_default().contains("--review"), "{unit:?}");
+        }
+        let asked = code_in("src").into_iter().find(|(name, _)| name == "review.rs").unwrap().1;
+        assert_eq!(asked.matches("read_events(").count(), asked.matches("for_a_model(read_events(").count());
+    }
 
     #[test]
     fn verdict_needs_its_key_fields() {

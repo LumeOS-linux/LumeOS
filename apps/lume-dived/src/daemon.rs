@@ -366,6 +366,7 @@ impl SharedState {
     /// the models too. Each part is a new one, so what is still under way has nowhere to put anything.
     async fn forget_the_screen(&mut self) {
         self.lists += 1;
+        trace::list_changed();
         self.stop_all(LIST_CHANGED);
         self.forgot_at = self.halt.load(Ordering::Acquire);
         privacy::forget_windows();
