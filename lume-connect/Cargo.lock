@@ -1036,6 +1036,7 @@ name = "lume-secure"
 version = "0.1.0"
 dependencies = [
  "ring",
+ "serde_json",
  "sha2",
  "subtle",
 ]
