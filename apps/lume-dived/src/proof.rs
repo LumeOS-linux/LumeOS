@@ -113,13 +113,31 @@ pub fn of_the_page(name: &str) -> String {
     format!("\"{name}\"")
 }
 
+/// "clicar em x" as something that may have been done.
+fn perhaps(what: &str) -> String {
+    const DONE: [(&str, &str); 6] = [("clicar", "clicado"), ("apertar", "apertado"), ("abrir", "aberto"), ("fechar", "fechado"), ("digitar", "digitado"), ("trazer", "trazido")];
+    let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
+    match DONE.iter().find(|(says, _)| *says == verb) {
+        Some((_, done)) => format!("Talvez eu já tenha {done} {rest}."),
+        None => format!("Talvez isto já tenha sido feito: {what}."),
+    }
+}
+
 /// The actions of one request, in the order they came. It is of the turn: a request that climbs to a
 /// slower model takes it along.
 #[derive(Debug, Default)]
 pub struct Proof {
     acts: Vec<Act>,
-    /// How much had gone out when the newest action began.
+    /// How much had gone out when the newest action began, and when the request did.
     sent_before: u64,
+    sent_at_first: u64,
+}
+
+impl From<u64> for Proof {
+    /// Of a request that begins when `sent` things went out so far.
+    fn from(sent: u64) -> Self {
+        Self { sent_before: sent, sent_at_first: sent, ..Self::default() }
+    }
 }
 
 impl Proof {
@@ -141,6 +159,7 @@ impl Proof {
     /// how much went out so far. It says nothing of what nobody knows.
     pub fn how_to_go_on(&self, sent: u64) -> String {
         const REST: &str = "Para continuar, peça só o que falta, na janela certa.";
+        const SOME: &str = "Talvez parte do pedido já tenha sido feita.";
         const LOOK: &str = "Para continuar, confira na tela e peça só o que falta, na janela certa.";
         let out = |act: &&Act| match act.fate {
             Some(Fate::Nothing | Fate::Refused) => false,
@@ -150,7 +169,8 @@ impl Proof {
         };
         let last = |wanted: fn(Kind) -> bool| self.acts.iter().rfind(|act| wanted(act.kind) && out(act));
         let Some(act) = last(|kind| matches!(kind, Kind::Type | Kind::TypeAndEnter)).or_else(|| last(Kind::presses)) else {
-            return "Para continuar, peça de novo na janela certa.".into();
+            let looks_only = self.acts.iter().any(|act| out(&act)) && self.acts.iter().filter(out).all(|act| matches!(act.kind, Kind::Hover | Kind::Scroll));
+            return if sent == self.sent_at_first || looks_only { "Para continuar, peça de novo na janela certa.".into() } else { format!("{SOME} {LOOK}") };
         };
         let known = !matches!(act.fate, None | Some(Fate::Unknown));
         match (act.kind, act.fate) {
@@ -158,10 +178,10 @@ impl Proof {
             (Kind::TypeAndEnter, _) => format!("Talvez o texto já tenha ido. {LOOK}"),
             (Kind::Type, _) if known => format!("Antes disso, escrevi o texto. {REST}"),
             (Kind::Type, _) => format!("Antes disso, escrevi o texto, ou só parte dele. {LOOK}"),
-            (Kind::Steps, _) if !known => format!("Talvez parte do pedido já tenha sido feita. {LOOK}"),
-            (_, Some(Fate::Seen)) => format!("Antes disso, fiz isto: {}. {REST}", act.what),
-            (_, Some(Fate::Ran)) => format!("Antes disso, fiz isto, sem ver o efeito: {}. {LOOK}", act.what),
-            _ => format!("Talvez isto já tenha sido feito: {}. {LOOK}", act.what),
+            (Kind::Steps, _) if !known => format!("{SOME} {LOOK}"),
+            (_, Some(Fate::Seen)) => format!("A última coisa que fiz foi {}. {REST}", act.what),
+            (_, Some(Fate::Ran)) => format!("A última coisa que fiz foi {}, mas não vi o efeito. {LOOK}", act.what),
+            _ => format!("{} {LOOK}", perhaps(&act.what)),
         }
     }
 
@@ -619,17 +639,25 @@ mod tests {
             (Kind::Type, Some(Fate::Ran), 4, "Antes disso, escrevi o texto. Para continuar, peça só"),
             (Kind::Type, Some(Fate::Unknown), 4, "Antes disso, escrevi o texto, ou só parte dele. Para continuar, confira"),
             (Kind::Steps, None, 4, "Talvez parte do pedido já tenha sido feita. Para continuar, confira"),
-            (Kind::Key, Some(Fate::Seen), 4, "Antes disso, fiz isto: x. Para continuar, peça só"),
-            (Kind::Key, Some(Fate::Ran), 4, "Antes disso, fiz isto, sem ver o efeito: x. Para continuar, confira"),
+            (Kind::Key, Some(Fate::Seen), 4, "A última coisa que fiz foi x. Para continuar, peça só"),
+            (Kind::Key, Some(Fate::Ran), 4, "A última coisa que fiz foi x, mas não vi o efeito. Para continuar, confira"),
             (Kind::Key, None, 4, "Talvez isto já tenha sido feito: x. Para continuar, confira"),
             // it never left, and only the click before it is told
-            (Kind::TypeAndEnter, None, 3, "Antes disso, fiz isto: x. Para continuar, peça só"),
-            (Kind::TypeAndEnter, Some(Fate::Nothing), 5, "Antes disso, fiz isto: x. Para"),
-            (Kind::Steps, None, 3, "Antes disso, fiz isto: x. Para"),
+            (Kind::TypeAndEnter, None, 3, "A última coisa que fiz foi x. Para continuar, peça só"),
+            (Kind::TypeAndEnter, Some(Fate::Nothing), 5, "A última coisa que fiz foi x. Para"),
+            (Kind::Steps, None, 3, "A última coisa que fiz foi x. Para"),
         ] {
             assert!(after(kind, fate, sent).starts_with(says), "{kind:?} {fate:?} {sent}: {}", after(kind, fate, sent));
         }
-        assert_eq!(of(&[(Kind::Click, Some(Fate::Refused))]).how_to_go_on(1), "Para continuar, peça de novo na janela certa.");
+        // nothing went out, or only looks
+        const AGAIN: &str = "Para continuar, peça de novo na janela certa.";
+        assert_eq!(of(&[(Kind::Click, Some(Fate::Refused))]).how_to_go_on(0), AGAIN);
+        assert_eq!(of(&[(Kind::Scroll, Some(Fate::Seen))]).how_to_go_on(4), AGAIN);
+        assert_eq!(Proof::from(7).how_to_go_on(7), AGAIN);
+        // something did, and nobody knows what
+        assert!(Proof::from(7).how_to_go_on(8).starts_with("Talvez parte do pedido já tenha sido feita. Para continuar, confira"));
+        assert_eq!(perhaps("clicar em \"Salvar\""), "Talvez eu já tenha clicado em \"Salvar\".");
+        assert_eq!(perhaps("seguir com o passo"), "Talvez isto já tenha sido feito: seguir com o passo.");
     }
 
     #[test]

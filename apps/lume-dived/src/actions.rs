@@ -1849,6 +1849,13 @@ fn changes_page(step: &Step) -> bool {
     matches!(step, Step::Click { .. } | Step::Type { submit: true, .. })
 }
 
+/// Whether something with this name says that it opens another window of the program.
+fn opens_a_window(name: &str) -> bool {
+    const SAYS: [&str; 6] = ["nova janela", "janela nova", "new window", "new incognito window", "new private window", "janela separada"];
+    let name = crate::router::fold_accents(name);
+    SAYS.iter().any(|says| name.contains(says))
+}
+
 /// Whether a step goes to whatever window is in front.
 fn names_no_place(step: &Step) -> bool {
     match step {
@@ -1916,6 +1923,7 @@ async fn run_step(
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             hand.known = windows_now(shared).await;
+            shared.lock().await.asks_for_a_window(aimed.element.as_ref().is_some_and(|e| opens_a_window(&e.name)));
             press(shared, &mut aimed, *button, *count).await?;
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
@@ -2101,6 +2109,12 @@ pub(crate) mod tests {
             then();
         }
         SCREEN.with(|s| s.borrow().clone())
+    }
+
+    #[test]
+    fn a_name_that_says_so_opens_a_window() {
+        assert!(["Abrir em nova janela", "Nova janela anônima", "New Window", "Open link in new window"].iter().all(|name| opens_a_window(name)));
+        assert!(["Nova aba", "Janela", "Salvar", "New", ""].iter().all(|name| !opens_a_window(name)));
     }
 
     #[test]

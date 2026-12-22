@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -131,6 +131,7 @@ impl Brake {
             }
             let windows = now.windows.len();
             update_wm_state(&mut st, now);
+            ask_what_opened(shared, &mut st);
             // Whether the user went to another window is known a moment later, and then this may go on or it is over.
             if may_go(&st, epoch).is_ok() && st.doubts_the_front().is_some() {
                 drop(st);
@@ -169,9 +170,8 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
-        if matches!(action, Action::Input { .. }) && st.looks_first() {
-            // It was decided on a window that closed since.
-            return Err(LOOK_AGAIN.into());
+        if matches!(action, Action::Input { .. } | Action::Element { .. }) && st.keeps_off() {
+            return Err(STOPPED.into());
         }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
@@ -180,6 +180,14 @@ impl Brake {
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
+        if let Action::Input { ops, .. } = action {
+            let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
+            if let Some(keys) = keys {
+                st.asks_for_a_window(asks_for_a_window(keys));
+            }
+            let enters = keys.and_then(|keys| keys.last()).is_some_and(|key| ["return", "enter", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));
+            st.pressed(enters || ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. })));
+        }
         match action {
             Action::Lease => {}
             Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
@@ -214,6 +222,13 @@ impl Brake {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
     }
+}
+
+/// Whether these keys ask for another window of the program: Ctrl+N, and Ctrl+Shift+N.
+fn asks_for_a_window(keys: &[String]) -> bool {
+    let keys: Vec<String> = keys.iter().map(|key| key.trim().to_lowercase()).collect();
+    let ctrl = keys.iter().any(|key| ["ctrl", "control"].contains(&key.as_str()));
+    ctrl && keys.last().is_some_and(|key| key == "n") && keys.iter().all(|key| ["ctrl", "control", "shift", "n"].contains(&key.as_str()))
 }
 
 /// Whether a task of `epoch` may do anything at all.
