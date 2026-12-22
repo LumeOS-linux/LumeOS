@@ -561,6 +561,14 @@ impl App {
     }
 }
 
+/// One timer, only for a file that has just changed.
+fn settle_later(wait: watch::Wait) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(wait.delay()).await;
+        Message::Watch(watch::Msg::Settle(wait))
+    })
+}
+
 fn quoted(path: &Path) -> String {
     let name = path.file_name().map_or(path.to_string_lossy(), |n| n.to_string_lossy());
     format!("“{name}”")
@@ -1057,22 +1065,21 @@ impl App {
                     self.watcher.sync(&self.docs);
                 }
                 watch::Msg::Changed(paths) => {
+                    let waits = watch::handle_changed(&mut self.docs, &paths);
+                    return Task::batch(waits.into_iter().map(settle_later));
+                }
+                watch::Msg::Settle(wait) => {
                     let before: Vec<_> = self.docs.iter().map(|d| (d.dirty, d.disk_stamp)).collect();
-                    let title = watch::handle_changed(&mut self.docs, self.active, &paths);
+                    if let Some(again) = watch::settle(&mut self.docs, &wait) {
+                        return settle_later(again);
+                    }
                     let reloaded = self
                         .docs
                         .iter()
                         .zip(before)
                         .any(|(d, (was_dirty, stamp))| d.dirty != was_dirty || (!d.dirty && d.disk_stamp != stamp));
-                    let mut tasks = Vec::new();
-                    if title {
-                        tasks.push(self.update_title());
-                    }
                     if reloaded {
-                        tasks.push(self.save_session());
-                    }
-                    if !tasks.is_empty() {
-                        return Task::batch(tasks);
+                        return Task::batch([self.update_title(), self.save_session()]);
                     }
                 }
                 watch::Msg::Reload => {

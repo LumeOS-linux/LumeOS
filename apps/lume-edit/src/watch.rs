@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc, executor};
 use cosmic::iced::{Subscription, stream};
@@ -40,6 +41,8 @@ impl fmt::Debug for WatcherHandle {
 pub enum Msg {
     Ready(WatcherHandle),
     Changed(Vec<PathBuf>),
+    /// Time to look at a file that changed again.
+    Settle(Wait),
     Reload,
     /// The text here is kept; saving it asks nothing more.
     Ignore,
@@ -160,38 +163,155 @@ fn is_content_change(kind: &notify::EventKind) -> bool {
     }
 }
 
-/// Applies disk-change notifications to matching open documents.
-/// Clean tabs reload silently; dirty tabs show the top warning bar.
-/// Returns true if the active tab's dirty state changed (window title refresh).
-pub fn handle_changed(docs: &mut [Doc], active: usize, paths: &[PathBuf]) -> bool {
-    let mut title_changed = false;
-    for (i, doc) in docs.iter_mut().enumerate() {
-        let Some(path) = doc.path() else {
-            continue;
-        };
-        if !paths.iter().any(|p| p == path) {
-            continue;
-        }
-        // Ignore events whose metadata still matches what we opened, saved, or
-        // already noticed (suppresses our own saves and duplicate events).
-        let Some(stamp) = DiskStamp::read(path) else {
-            continue;
-        };
-        if doc.disk_stamp == Some(stamp) {
-            continue;
-        }
-        if doc.dirty {
-            doc.disk_stamp = Some(stamp);
-            doc.disk_changed = true;
-        } else {
-            let was = doc.dirty;
-            // Not read: it is marked as changed on disk, and stays so.
-            let _ = doc.reload();
-            doc.refresh();
-            if i == active && doc.dirty != was {
-                title_changed = true;
-            }
-        }
+/// A file that changed, and as it was then: read again when it is still so
+/// after [`Wait::delay`].
+#[derive(Clone, Debug)]
+pub struct Wait {
+    path: PathBuf,
+    seen: DiskStamp,
+}
+
+impl Wait {
+    /// Most programs empty a file and then write it: an empty one is given
+    /// longer to turn out to be so.
+    pub fn delay(&self) -> Duration {
+        Duration::from_millis(if self.seen.is_empty() { 1000 } else { 150 })
     }
-    title_changed
+}
+
+/// Applies disk-change notifications to matching open documents. Tabs with
+/// something typed show the notice; the others are read again once the file
+/// stops changing: what to wait for is returned, one for each at a time.
+pub fn handle_changed(docs: &mut [Doc], paths: &[PathBuf]) -> Vec<Wait> {
+    docs.iter_mut()
+        .filter(|doc| doc.path().is_some_and(|path| paths.iter().any(|p| p == path)))
+        .filter_map(|doc| {
+            // Waited for already; but no longer than that once it has something.
+            let waited = doc.settling.filter(|seen| !seen.is_empty() || doc.path().and_then(DiskStamp::read) == Some(*seen));
+            if waited.is_some() { None } else { look(doc) }
+        })
+        .collect()
+}
+
+/// The wait is over. The text is given up only for a file that stopped
+/// changing and was read whole; it waits again otherwise.
+pub fn settle(docs: &mut [Doc], wait: &Wait) -> Option<Wait> {
+    let mut docs = docs.iter_mut();
+    let doc = docs.find(|doc| doc.settling == Some(wait.seen) && doc.path() == Some(wait.path.as_path()))?;
+    let again = look(doc)?;
+    if again.seen == wait.seen {
+        if let Some(done) = doc.reload_whole(wait.seen) {
+            if let Err(e) = done {
+                // The text stays, and the notice with it.
+                log::info!("{} changed and is not read: {e}", wait.path.display());
+            }
+            doc.settling = None;
+            doc.refresh();
+            return None;
+        }
+        // Changed as it was read.
+        return look(doc);
+    }
+    Some(again)
+}
+
+/// Whether the file of `doc` is another than the one opened, saved or told of
+/// (our own saves, and events told twice, are not).
+fn look(doc: &mut Doc) -> Option<Wait> {
+    doc.settling = None;
+    let path = doc.path()?;
+    let seen = DiskStamp::read(path)?;
+    if doc.disk_stamp == Some(seen) {
+        return None;
+    }
+    let wait = Wait { path: path.to_path_buf(), seen };
+    if doc.dirty {
+        doc.disk_stamp = Some(seen);
+        doc.disk_changed = true;
+        return None;
+    }
+    doc.settling = Some(seen);
+    Some(wait)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic_edit::Config;
+    use cosmic_text::Edit;
+
+    #[test]
+    fn a_file_written_again_never_takes_the_text_away_half_way() {
+        cosmic_edit::init();
+        let dir = std::env::temp_dir().join(format!("lume-edit-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("a.txt"), dir.join("a.tmp"));
+        let paths = std::slice::from_ref(&path);
+        std::fs::write(&path, "first\n").unwrap();
+        let mut doc = Doc::open(&Config::default(), path.clone()).unwrap();
+        let mut text = doc.text();
+        for round in 0..48 {
+            let docs = std::slice::from_mut(&mut doc);
+            let (utf8, renamed) = (round % 2 == 0, round % 4 > 1);
+            let new = [format!("round {round}").as_bytes(), if utf8 { b" ol\xc3\xa1\n" } else { b" ol\xe1\n" }].concat();
+            let wait = if renamed {
+                std::fs::write(&other, &new).unwrap();
+                std::fs::rename(&other, &path).unwrap();
+                handle_changed(docs, paths).pop().unwrap()
+            } else {
+                std::fs::write(&path, "").unwrap();
+                let empty = handle_changed(docs, paths).pop().unwrap();
+                assert!(empty.delay() > Duration::from_millis(500));
+                // The start of it can be read, and is not all of it.
+                std::fs::write(&path, &new[..5]).unwrap();
+                let part = handle_changed(docs, paths).pop().unwrap();
+                assert!(part.delay() < empty.delay());
+                assert!(settle(docs, &empty).is_none(), "one wait at a time");
+                assert_eq!(docs[0].text(), text);
+                std::fs::write(&path, &new).unwrap();
+                assert!(handle_changed(docs, paths).is_empty(), "one wait at a time");
+                let whole = settle(docs, &part).unwrap();
+                assert_eq!(docs[0].text(), text);
+                whole
+            };
+            assert_eq!(docs[0].text(), text);
+            assert!(settle(docs, &wait).is_none());
+            if utf8 {
+                text = String::from_utf8(new.clone()).unwrap();
+            }
+            assert_eq!(docs[0].text(), text, "round {round}");
+            assert_eq!((docs[0].disk_changed, docs[0].dirty), (!utf8, false));
+            // Saved over only when told to.
+            assert_eq!(docs[0].asks_to_save(), !utf8);
+            assert_eq!(std::fs::read(&path).unwrap(), new);
+            assert!(handle_changed(docs, paths).is_empty());
+        }
+
+        // Typed in while it waits: the notice, and the text stays.
+        let docs = std::slice::from_mut(&mut doc);
+        std::fs::write(&path, "").unwrap();
+        let wait = handle_changed(docs, paths).pop().unwrap();
+        docs[0].tab.editor.lock().unwrap().insert_string("x", None);
+        docs[0].tab.editor.lock().unwrap().set_changed(true);
+        docs[0].refresh();
+        assert!(settle(docs, &wait).is_none());
+        assert_eq!((docs[0].text(), docs[0].disk_changed), (format!("x{text}"), true));
+        docs[0].reload().unwrap();
+        docs[0].refresh();
+
+        // Left empty, it is shown so, after the wait; taken away, nothing is.
+        std::fs::write(&path, "again\n").unwrap();
+        let wait = handle_changed(docs, paths).pop().unwrap();
+        assert!(settle(docs, &wait).is_none());
+        std::fs::write(&path, "").unwrap();
+        let wait = handle_changed(docs, paths).pop().unwrap();
+        assert_eq!(docs[0].text(), "again\n");
+        assert!(settle(docs, &wait).is_none());
+        assert_eq!((docs[0].text().as_str(), docs[0].disk_changed), ("", false));
+        std::fs::write(&path, "last\n").unwrap();
+        let wait = handle_changed(docs, paths).pop().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(settle(docs, &wait).is_none() && docs[0].settling.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

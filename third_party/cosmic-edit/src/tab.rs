@@ -204,78 +204,76 @@ impl EditorTab {
 
     /// On an error the text stays as it was.
     pub fn reload(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path_opt else {
+            log::warn!("tried to reload with no path");
+            return Ok(());
+        };
+        let text = fs::read_to_string(path)
+            .inspect_err(|err| log::error!("failed to reload {:?}: {}", path, err))?;
+        self.show(&text);
+        Ok(())
+    }
+
+    /// Puts `file_content`, what the file has now, in the place of the text:
+    /// saved, and a single step to undo.
+    pub fn show(&mut self, file_content: &str) {
         let mut editor = self.editor.lock().unwrap();
         let mut font_system = font_system().write().unwrap();
         let mut editor = editor.borrow_with(font_system.raw());
-        if let Some(path) = &self.path_opt {
-            // Save scroll
-            let scroll = editor.with_buffer(|buffer| buffer.scroll());
-            //TODO: save/restore more?
+        // Save scroll
+        let scroll = editor.with_buffer(|buffer| buffer.scroll());
+        //TODO: save/restore more?
 
-            match std::fs::read_to_string(path) {
-                Ok(file_content) => {
-                    log::info!("reloaded {:?}", path);
+        editor.set_new_line(new_line(file_content));
+        self.last_ending = last_ending(file_content);
+        let shown = shown_text(file_content);
+        let Some((del_start, del_end, insert_text)) =
+            editor.with_buffer(|buffer| diff_reload(buffer, shown))
+        else {
+            log::info!("text not changed");
+            editor.save_point();
+            return;
+        };
 
-                    editor.set_new_line(new_line(&file_content));
-                    self.last_ending = last_ending(&file_content);
-                    let shown = shown_text(&file_content);
-                    let Some((del_start, del_end, insert_text)) =
-                        editor.with_buffer(|buffer| diff_reload(buffer, shown))
-                    else {
-                        log::info!("text not changed");
-                        editor.save_point();
-                        return Ok(());
-                    };
+        // Store only the changed middle as a single change for undo
+        editor.start_change();
 
-                    // Store only the changed middle as a single change for undo
-                    editor.start_change();
-
-                    if del_start != del_end {
-                        editor.delete_range(del_start, del_end);
-                    }
-                    if !insert_text.is_empty() {
-                        editor.insert_at(del_start, &insert_text, None);
-                    }
-
-                    // Adjust cursor to closest position
-                    let mut cursor = editor.cursor();
-                    editor.with_buffer(|buffer| {
-                        cursor.line = cursor.line.min(buffer.lines.len().saturating_sub(1));
-                        cursor.index = if let Some(line) = buffer.lines.get(cursor.line) {
-                            let mut closest = line.text().len();
-                            for (i, _) in line.text().char_indices().rev() {
-                                if i >= cursor.index {
-                                    closest = i;
-                                } else {
-                                    // i < cursor.index
-                                    if cursor.index - i < closest - cursor.index {
-                                        closest = i;
-                                    }
-                                    break;
-                                }
-                            }
-                            closest
-                        } else {
-                            0
-                        }
-                    });
-                    editor.set_cursor(cursor);
-
-                    editor.finish_change();
-                    editor.save_point();
-                }
-                Err(err) => {
-                    log::error!("failed to reload {:?}: {}", path, err);
-                    return Err(err);
-                }
-            }
-
-            // Restore scroll
-            editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
-        } else {
-            log::warn!("tried to reload with no path");
+        if del_start != del_end {
+            editor.delete_range(del_start, del_end);
         }
-        Ok(())
+        if !insert_text.is_empty() {
+            editor.insert_at(del_start, &insert_text, None);
+        }
+
+        // Adjust cursor to closest position
+        let mut cursor = editor.cursor();
+        editor.with_buffer(|buffer| {
+            cursor.line = cursor.line.min(buffer.lines.len().saturating_sub(1));
+            cursor.index = if let Some(line) = buffer.lines.get(cursor.line) {
+                let mut closest = line.text().len();
+                for (i, _) in line.text().char_indices().rev() {
+                    if i >= cursor.index {
+                        closest = i;
+                    } else {
+                        // i < cursor.index
+                        if cursor.index - i < closest - cursor.index {
+                            closest = i;
+                        }
+                        break;
+                    }
+                }
+                closest
+            } else {
+                0
+            }
+        });
+        editor.set_cursor(cursor);
+
+        editor.finish_change();
+        editor.save_point();
+
+        // Restore scroll
+        editor.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
     }
 
     /// On an error the text is not on the disk, whether it was changed or not.

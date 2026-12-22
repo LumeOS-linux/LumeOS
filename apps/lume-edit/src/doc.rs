@@ -32,6 +32,10 @@ impl DiskStamp {
         Some(Self { modified: (meta.mtime(), meta.mtime_nsec()), len: meta.len(), ino: meta.ino() })
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Whether the file is as it was when a session kept `kept`.
     pub fn is_as_kept(&self, kept: &Self) -> bool {
         (self.modified, self.len) == (kept.modified, kept.len)
@@ -64,6 +68,8 @@ pub struct Doc {
     pub disk_stamp: Option<DiskStamp>,
     /// True when the file changed on disk while this tab had unsaved edits.
     pub disk_changed: bool,
+    /// It changed to this, and is read again once it stops changing (`watch.rs`).
+    pub settling: Option<DiskStamp>,
     /// Saving was asked for with the file changed on disk: nothing is written
     /// until the notice is told to.
     pub save_over: bool,
@@ -85,6 +91,7 @@ impl Doc {
             dirty: false,
             disk_stamp: None,
             disk_changed: false,
+            settling: None,
             save_over: false,
             pending_cursor: None,
         };
@@ -95,8 +102,10 @@ impl Doc {
     /// A file that is not there yet is a new one of that name.
     pub fn open(config: &Config, path: PathBuf) -> io::Result<Self> {
         let mut doc = Doc::new(config);
+        // Looked at first: changed while it is read, it is not as it was.
+        let stamp = DiskStamp::read(&path);
         doc.tab.open(path)?;
-        doc.disk_stamp = doc.path().and_then(DiskStamp::read);
+        doc.disk_stamp = stamp;
         doc.refresh();
         Ok(doc)
     }
@@ -167,10 +176,26 @@ impl Doc {
     /// notice; it is given instead when what is there now cannot be read, as
     /// saving would write over it.
     pub fn reload(&mut self) -> io::Result<()> {
+        // Looked at first: changed while it is read, it is not as it was.
+        self.disk_stamp = self.path().and_then(DiskStamp::read);
         let done = self.tab.reload();
-        if let Some(path) = self.tab.path_opt.as_deref() {
-            self.disk_stamp = DiskStamp::read(path);
+        self.reloaded(done)
+    }
+
+    /// The same, unless the file is not `seen` any more once it was read:
+    /// then nothing is done, and it says so with None.
+    pub fn reload_whole(&mut self, seen: DiskStamp) -> Option<io::Result<()>> {
+        let path = self.path()?;
+        let text = std::fs::read_to_string(path);
+        if DiskStamp::read(path) != Some(seen) {
+            return None;
         }
+        self.disk_stamp = Some(seen);
+        let done = text.map(|text| self.tab.show(&text));
+        Some(self.reloaded(done))
+    }
+
+    fn reloaded(&mut self, done: io::Result<()>) -> io::Result<()> {
         self.disk_changed = done.is_err();
         self.save_over = false;
         self.tab.editor.lock().unwrap().set_redraw(true);
@@ -611,7 +636,9 @@ mod tests {
         // Changed to that while open: the text stays, and the notice says so.
         let mut doc = Doc::open(&config, path.clone()).unwrap();
         std::fs::write(&path, latin1).unwrap();
-        crate::watch::handle_changed(std::slice::from_mut(&mut doc), 0, std::slice::from_ref(&path));
+        let docs = std::slice::from_mut(&mut doc);
+        let wait = crate::watch::handle_changed(docs, std::slice::from_ref(&path)).pop().unwrap();
+        assert!(crate::watch::settle(docs, &wait).is_none());
         assert!(doc.disk_changed);
         assert_eq!(doc.text(), "ol\u{e1}\n");
         assert_eq!(doc.reload().unwrap_err().kind(), io::ErrorKind::InvalidData);
