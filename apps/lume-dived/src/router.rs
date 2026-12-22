@@ -148,8 +148,11 @@ fn only_handles_things(prompt: &str) -> bool {
     const HANDLING: &[&str] = &[
         "abre", "abra", "abrir", "fecha", "feche", "fechar", "copia", "copie", "copiar", "cola", "cole", "colar",
         "pega", "pegue", "pegar", "baixa", "baixe", "baixar", "salva", "salve", "salvar", "exporta", "exporte",
-        "exportar", "imprime", "imprima", "imprimir", "desfaz", "desfaca", "desfazer",
+        "exportar", "imprime", "imprima", "imprimir", "desfaz", "desfaca", "desfazer", "resgata", "resgate", "resgatar",
     ];
+    // A site makes a report and gives it as a file: that is two buttons. With no file to take, somebody writes it.
+    const MAKES: &[&str] = &["gera", "gere", "gerar"];
+    const TAKES_THE_FILE: &[&str] = &["baixa", "baixe", "baixar", "exporta", "exporte", "exportar"];
     const WHICH: &[&str] = &[
         "o", "a", "os", "as", "um", "uma", "este", "esta", "esse", "essa", "meu", "minha", "ultimo", "ultima",
         "primeiro", "primeira", "novo", "nova", "outro", "outra",
@@ -163,8 +166,9 @@ fn only_handles_things(prompt: &str) -> bool {
         }
         words
     }
-    let handles = |part: &[&str]| {
-        let Some((_, mut rest)) = part.split_first().filter(|(verb, _)| HANDLING.contains(verb)) else {
+    let handles = |part: &[&str], file: bool| {
+        let known = |verb: &&str| HANDLING.contains(verb) || file && MAKES.contains(verb) && !part.contains(&"codigo");
+        let Some((_, mut rest)) = part.split_first().filter(|(verb, _)| known(verb)) else {
             return false;
         };
         if let ["para" | "pra" | "em", format] = rest[rest.len().saturating_sub(2)..]
@@ -196,11 +200,16 @@ fn only_handles_things(prompt: &str) -> bool {
     if prompt.len() > MAX_COMMAND_BYTES || !prompt.chars().all(plain) {
         return false;
     }
-    prompt.split([',', '.', '!']).map(normalize_pt).all(|clause| {
-        let words: Vec<&str> = clause.split_whitespace().collect();
-        let words = strip_courtesy(&words);
-        words.is_empty() || words.split(|w| *w == "e").all(handles)
-    })
+    let clauses: Vec<String> = prompt.split([',', '.', '!']).map(normalize_pt).collect();
+    let clauses: Vec<Vec<&str>> = clauses.iter().map(|clause| clause.split_whitespace().collect()).collect();
+    let parts: Vec<&[&str]> = clauses
+        .iter()
+        .map(|words| strip_courtesy(words))
+        .filter(|words| !words.is_empty())
+        .flat_map(|words| words.split(|w| *w == "e"))
+        .collect();
+    let file = parts.iter().any(|part| part.first().is_some_and(|verb| TAKES_THE_FILE.contains(verb)));
+    parts.iter().all(|part| handles(part, file))
 }
 
 /// Longer than any command. Dictation and pasted text stop here, before any matching.
@@ -1327,6 +1336,30 @@ mod tests {
         ] {
             assert!(Command::parse(&text).is_none());
             assert_no_reflex(&text);
+        }
+    }
+
+    #[test]
+    fn a_report_that_a_site_makes_and_a_code_to_redeem_are_fast() {
+        for said in [
+            "Gere o relatório e baixe.",
+            "gera o relatório de vendas e exporta em pdf",
+            "por favor, gere o documento, baixe",
+            "Pegue o código do pedido no Chrome e resgate no Firefox.",
+            "copia o código do vale e resgata na loja",
+        ] {
+            assert_eq!(routed(said), "model:fast", "{said}");
+        }
+        for said in [
+            "gera o relatório do mês",
+            "gera o relatório e me explica",
+            "gera o relatório com os totais do ano e baixa",
+            "gere o código da tela e baixe",
+            "baixa o documento e gera o código",
+            "faz o relatório e baixa",
+            "resgata o código que eu perdi",
+        ] {
+            assert_eq!(routed(said), "model:deep", "{said}");
         }
     }
 
