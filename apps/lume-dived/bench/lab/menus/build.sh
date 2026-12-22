@@ -1,8 +1,9 @@
 #!/bin/sh
-# build.sh <folder>: the four programs, and beside them the Qt and the GTK 4 a machine may lack. In the box the folder is /usr/local, of root.
+# build.sh <folder>: the programs, and beside them the Qt and the GTK 4 a machine may lack. In the box the folder is /usr/local, of root.
 set -e; cd "$(dirname "$0")"; out=$1; mkdir -p "$out/bin" "$out/lib" "$out/plugins"
 cc -O1 gtk.c -o "$out/bin/bench-menu-gtk" $(pkg-config --cflags --libs gtk+-3.0) -Wl,-rpath,/usr/lib -Wno-deprecated-declarations
 cc -O1 gtk4.c -o "$out/bin/bench-menu-gtk4" $(pkg-config --cflags --libs gtk4) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
+cc -O1 twins.c -o "$out/bin/bench-menu-twins" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 cc -O1 blind.c -o "$out/bin/bench-blind" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 c++ -std=c++17 -fPIC -O1 qt.cpp -o "$out/bin/bench-menu-qt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
 q=$(pkg-config --variable=plugindir Qt6Core 2>/dev/null || true); [ -d "$q" ] || q=/usr/lib/qt6/plugins

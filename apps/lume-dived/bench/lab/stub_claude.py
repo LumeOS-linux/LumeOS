@@ -97,7 +97,7 @@ def answer(text):
         return {"say": turn.get("say", "Pronto.")}
     plan = {"say": turn.get("say", ""), "reason": "roteiro", "ops": act, "continue_loop": more and "say" not in turn}
     if turn.get("open"):
-        plan["open"] = {"app": turn["open"]}
+        plan["open"] = turn["open"] if isinstance(turn["open"], dict) else {"app": turn["open"]}
     if window:
         plan["window"] = window
     if turn.get("search"):
