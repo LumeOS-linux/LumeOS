@@ -53,6 +53,7 @@ BINARIES=(
   lume-greeter
   lume-lock
   lume-idle
+  lume-polkit-agent
 )
 
 OPTIONAL_BINARIES=(

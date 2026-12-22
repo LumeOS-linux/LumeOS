@@ -5817,6 +5817,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-polkit-agent"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "libc",
+ "libcosmic",
+ "log",
+ "lume-shell-core",
+ "lume-ui",
+ "lume-wm",
+ "tokio",
+ "zbus 5.19.0",
+ "zeroize",
+]
+
+[[package]]
 name = "lume-resources"
 version = "0.1.0"
 dependencies = [

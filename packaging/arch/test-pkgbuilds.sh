@@ -189,6 +189,7 @@ expected_bins=(
   lume-viewer lume-bar lume-files lume-settings lume-term lume-edit lume-calc
   lume-player lume-monitor lume-launcher-ui lume-launcherd lume-launchpad
   lume-cosmic-theme lume-greeter lume-desktop lume-hints lume-lock lume-idle
+  lume-polkit-agent
 )
 missing_bins=()
 for b in "${expected_bins[@]}"; do

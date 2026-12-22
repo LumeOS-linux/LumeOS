@@ -58,11 +58,17 @@ impl Index {
     /// Scans the XDG and Flatpak applications directories once, in priority
     /// order (earlier wins on the same desktop file id).
     pub fn load() -> Index {
+        Index::load_from(&application_dirs())
+    }
+
+    /// Like [`Index::load`], from `dirs` only (in priority order): for whoever
+    /// must not trust the user's own entries (the polkit agent).
+    pub fn load_from(dirs: &[PathBuf]) -> Index {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
-        for dir in application_dirs() {
+        for dir in dirs {
             if dir.is_dir() {
-                scan_dir(&dir, &dir, 0, &mut seen, &mut entries);
+                scan_dir(dir, dir, 0, &mut seen, &mut entries);
             }
         }
         Index::from_entries(entries)
@@ -80,6 +86,11 @@ impl Index {
             }
         }
         Index { entries, web_apps }
+    }
+
+    /// Every entry, in priority order.
+    pub fn entries(&self) -> &[Arc<Entry>] {
+        &self.entries
     }
 
     /// Exact id first, then case-insensitive id.
