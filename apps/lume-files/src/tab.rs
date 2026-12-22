@@ -2041,6 +2041,16 @@ impl Tab {
         self.click(to, false, extend);
     }
 
+    /// Home and End: to the first item or the last. Shift selects from the
+    /// anchor to it; from the first item, if nothing was ever chosen.
+    pub fn move_to_end(&mut self, last: bool, extend: bool) {
+        let Some(end) = self.visible.len().checked_sub(1) else { return };
+        if self.cursor.is_none() {
+            self.anchor = Some(0);
+        }
+        self.click(if last { end } else { 0 }, false, extend);
+    }
+
     pub fn select_all(&mut self) {
         self.select_after_scan.clear();
         self.selected = (0..self.visible.len()).collect();
