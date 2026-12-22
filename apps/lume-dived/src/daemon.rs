@@ -127,6 +127,8 @@ pub(crate) struct SharedState {
     pub(crate) asked_in: Option<String>,
     /// What the Dive waits for: the name of a file, or which one of those it found.
     pub(crate) name_asked: crate::named::NameAsked,
+    /// What went out as text to the window that has it, see `lumeos_apps.rs`.
+    pub(crate) typed: crate::lumeos_apps::Typed,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -213,6 +215,7 @@ impl SharedState {
             asked: String::new(),
             asked_in: None,
             name_asked: crate::named::NameAsked::default(),
+            typed: crate::lumeos_apps::Typed::default(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -1062,7 +1065,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
         ClientRequest::McpOpen { url, app, args } => {
-            execute_mcp_open(shared, url, app, args).await
+            // What is only for the user stays here: this reply goes to a model.
+            let reply = execute_mcp_open(shared, url, app, args).await;
+            if reply.ok { reply } else { DaemonReply { payload: None, ..reply } }
         }
     }
 }
@@ -1159,6 +1164,22 @@ async fn execute_mcp_open(
         }
         st.config.clone()
     };
+
+    // A file or a folder that the user named in this very request, and called one.
+    if let (Some(name), None, true) = (app.as_deref(), url.as_deref(), args.is_empty()) {
+        let asked = { shared.lock().await.asked.clone() };
+        if let Some(request) = crate::named::in_request(&asked, name) {
+            return match crate::named::open(shared, epoch, request).await {
+                Ok(done) => DaemonReply::ok_payload(json!({ "launched": done })),
+                Err(why) => {
+                    // The names of the folders are for the HUD, and a model gets none.
+                    let step = StepEntry { kind: "open".into(), detail: why.user.clone() };
+                    let _ = shared.lock().await.events_tx.send(DaemonEvent::StepLog { step });
+                    DaemonReply { payload: Some(json!({ "for_user": why.user })), ..DaemonReply::err(why.model) }
+                }
+            };
+        }
+    }
 
     // B1: an installed app chosen by the user or the system, never a command from the model.
     let launch = match crate::open::plan(
@@ -1777,6 +1798,13 @@ pub(crate) async fn start_prompt_turn(
         trace::emit("prompt.received", json!({ "text": prompt }));
         (st.turns, st.stops)
     };
+    // What the Dive asked for, a name or which one, may be all that this says. If it is no name of
+    // anything, it is a new request like any other.
+    let waiting = { shared.lock().await.name_asked.take(Instant::now()) };
+    let answer = match waiting {
+        Some(waiting) => waiting.request(shared, &prompt).await,
+        None => None,
+    };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
@@ -1804,10 +1832,9 @@ pub(crate) async fn start_prompt_turn(
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else.
-        let waiting = st.name_asked.take(Instant::now());
         let reflex = matches!(route, RouteDecision::Reflex(_));
         if st.acts_on_windows()
-            && let Some(request) = crate::named::request(&prompt).or_else(|| waiting.filter(|_| !reflex)?.answer(&prompt))
+            && let Some(request) = crate::named::request(&prompt).or_else(|| answer.filter(|_| !reflex))
         {
             st.status.phase = DivePhase::Acting;
             st.broadcast_status();
@@ -1818,7 +1845,7 @@ pub(crate) async fn start_prompt_turn(
             spawn_turn(shared, turn, epoch, async move {
                 let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
                     Ok(done) => (true, done),
-                    Err(why) => (false, confirm::for_the_user(&why).map_or(why, str::to_string)),
+                    Err(why) => (false, confirm::for_the_user(&why.user).map_or(why.user, str::to_string)),
                 };
                 finish_reflex_turn(&owned, turn, ok, summary).await;
             });
@@ -2205,7 +2232,7 @@ async fn run_claude_skydive_loop(
                 // The user must read why nothing opened, not "opening it".
                 if let Some(err) = opened.error {
                     overall_ok = false;
-                    final_say = err;
+                    final_say = opened.payload.and_then(|p| p["for_user"].as_str().map(str::to_string)).unwrap_or(err);
                     break;
                 }
                 mutated_ui = true;
@@ -2696,6 +2723,10 @@ async fn dispatch_once(
         st.turn_guard.told.append(&mut seen.told);
         if ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })) {
             st.last_press = Some((Instant::now(), crate::actions::press_point(ops)));
+        }
+        // Before it goes out: what may have been written counts as written.
+        if let Some(front) = in_front(&st.wm_state).cloned() {
+            st.typed = st.typed.and(&front, ops);
         }
     }
     let before = looked.elapsed();
@@ -4934,7 +4965,7 @@ sys.stdin.read()
 
     thread_local! {
         /// The home of the user, for one test.
-        pub(super) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+        pub(crate) static HOME: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
     }
 
     #[test]

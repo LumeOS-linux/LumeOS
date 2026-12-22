@@ -46,8 +46,8 @@ impl App {
 ///
 /// It comes after what holds for every window (the Dive is on, no stop, no terminal, not a blocked one)
 /// and before accessibility is asked for anything.
-pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Verdict> {
-    match judge(App::of(front)?, &front.title, asked, said, ops) {
+pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Verdict> {
+    match judge(App::of(front)?, &front.title, asked, said, before.of(front), ops) {
         Say::Go => Some(Verdict::Free),
         Say::Ask(_) => Some(Verdict::Ask(Kind::Other)),
         Say::Never(why) => Some(Verdict::Never(why)),
@@ -123,29 +123,95 @@ const DOCUMENTS: [&str; 24] = [
 ];
 
 /// What the user is asked when [`verdict`] says so.
-pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Asks> {
-    match judge(App::of(front)?, &front.title, asked, said, ops) {
+pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &Typed) -> Option<Asks> {
+    match judge(App::of(front)?, &front.title, asked, said, before.of(front), ops) {
         Say::Ask(asks) => Some(asks),
         _ => None,
     }
 }
 
+/// Whether `front` is the editor, whose title says which file gets the text.
+pub(crate) fn is_editor(front: &WmWindow) -> bool {
+    App::of(front) == Some(App::Editor)
+}
+
+/// What the Dive wrote in a window since the last thing that begins another text, so that a name given in
+/// pieces is still one name.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct Typed {
+    window: String,
+    text: String,
+    /// The cursor went somewhere else in between: nobody knows any more what the field says.
+    moved: bool,
+}
+
+/// The words are the user's.
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Typed({}, moved: {})", self.text.len(), self.moved)
+    }
+}
+
+impl Typed {
+    fn of(&self, front: &WmWindow) -> &Self {
+        const NOTHING: &Typed = &Typed { window: String::new(), text: String::new(), moved: false };
+        if self.window == front.id { self } else { NOTHING }
+    }
+
+    /// With what `ops` wrote in `front`.
+    pub(crate) fn and(&self, front: &WmWindow, ops: &[DiveInputOp]) -> Self {
+        // More than any name, and it holds nothing else for long.
+        const MOST: usize = 4096;
+        let mut now = Self { window: front.id.clone(), ..self.of(front).clone() };
+        for op in ops {
+            let combo = Combo::of(op);
+            match op {
+                DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => {}
+                _ if goes_up(op) => {}
+                DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => (now.text, now.moved) = Default::default(),
+                DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match combo {
+                    Some(c) if c.plain() && matches!(c.key, "Return" | "KP_Enter" | "Escape" | "F2") => (now.text, now.moved) = Default::default(),
+                    Some(c) if c.plain() && c.key == "BackSpace" => drop(now.text.pop()),
+                    _ => match typed(std::slice::from_ref(op)) {
+                        Some(key) if !key.is_empty() => now.text.push_str(&key),
+                        _ => now.moved |= !now.text.is_empty(),
+                    },
+                },
+                DiveInputOp::TypeText { text } => now.text.push_str(text),
+            }
+        }
+        if now.text.len() > MOST {
+            (now.text, now.moved) = (String::new(), true);
+        }
+        now
+    }
+}
+
 /// `title` is the one the window has now, `asked` what the user wrote or said, never a text of a page
-/// or of the model. `said` is what the model calls the target of a click.
-pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, ops: &[DiveInputOp]) -> Say {
+/// or of the model. `said` is what the model calls the target of a click, and
+/// `before` what the Dive wrote there until now.
+pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typed, ops: &[DiveInputOp]) -> Say {
     if ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. })) {
         return Say::Go;
     }
     let title = title.trim();
     let name = if app == App::Editor { title.trim_start_matches('\u{2022}').trim() } else { title };
     let Some(typed) = typed(ops) else { return ask_to_press("uma tecla que não reconheço".into(), if name.is_empty() { "este app" } else { name }) };
+    // A name may come in pieces, some of them long ago.
+    let whole = format!("{}{typed}", before.text);
     // In the editor a text is only a text: it may speak of the file.
-    let named = app != App::Editor && (is_own(&typed) || typed.split_whitespace().any(is_own));
+    let named = app != App::Editor && [&typed, &whole].into_iter().any(|text| is_own(text) || text.split_whitespace().any(is_own));
     if named || is_own(name) || OWN_FOLDERS.contains(&low(name).as_str()) {
         return Say::Never(OWN_LOCK);
     }
     if app == App::Settings && typed.chars().count() > MOST_SHOWN {
         return Say::Never(TOO_LONG);
+    }
+    if app == App::Editor && writes_elsewhere(ops) {
+        return Say::Other;
+    }
+    if matches!(app, App::Files | App::Chooser) && !typed.is_empty() && !before.text.is_empty() && (before.moved || starts_by_itself(&whole)) {
+        return ask_to_write(&shown(&whole), if app == App::Files { "Files" } else { name });
     }
     if app == App::Files && gives_a_name(ops, asked) {
         return Say::Go;
@@ -266,6 +332,18 @@ fn settings(op: &DiveInputOp, typed: &str) -> Say {
         },
         _ => Say::Go,
     }
+}
+
+/// Something is written or saved after a press or a shortcut in the same batch. That may have brought
+/// another file to the front, and the title was read before it.
+fn writes_elsewhere(ops: &[DiveInputOp]) -> bool {
+    let leaves = |op: &DiveInputOp| match op {
+        DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => true,
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
+        _ => false,
+    };
+    let still = |op: &DiveInputOp| goes_up(op) || matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. });
+    ops.iter().position(leaves).is_some_and(|at| ops[at + 1..].iter().any(|op| !still(op)))
 }
 
 /// It only counts, whatever is typed.
@@ -553,7 +631,43 @@ mod tests {
 
     /// With a target that says what it is.
     fn judge(app: App, title: &str, asked: &str, ops: &[DiveInputOp]) -> Say {
-        super::judge(app, title, asked, "a pasta Fotos", ops)
+        super::judge(app, title, asked, "a pasta Fotos", &Typed::default(), ops)
+    }
+
+    fn at(id: &str) -> WmWindow {
+        WmWindow { id: id.into(), ..WmWindow::default() }
+    }
+
+    #[test]
+    fn a_name_given_in_pieces_is_one_name() {
+        let files = |before: &Typed, ops: &[DiveInputOp]| super::judge(App::Files, "Downloads", "", "", before, ops);
+        let nothing = Typed::default();
+        let some = nothing.and(&at("1"), &[keys("F2"), text("dive")]);
+        assert_eq!(files(&some, &[text(".json")]), Say::Never(OWN_LOCK));
+        let some = nothing.and(&at("1"), &[text("dive.jsonn"), keys("BackSpace")]);
+        assert_eq!(files(&some, &[keys("Return")]), Say::Never(OWN_LOCK), "taken back to it");
+        let some = nothing.and(&at("1"), &[text("notas")]).and(&at("1"), &[keys("period"), keys("s")]);
+        assert_eq!(asks(&files(&some, &[text("h")])), "Escrevo «notas.sh» em «Files»?");
+        // the rest first, and then what stands before it
+        let some = nothing.and(&at("1"), &[text(".json"), keys("Home")]);
+        assert!(matches!(files(&some, &[text("dive")]), Say::Ask(_)));
+        // a new text, or another window
+        for begins in [press(LEFT, 1), keys("Escape"), keys("F2"), keys("Return")] {
+            let some = nothing.and(&at("1"), &[text("dive"), begins]);
+            assert_eq!(files(&some, &[text(".jsonx")]), Say::Go);
+        }
+        let some = nothing.and(&at("1"), &[text("dive")]);
+        assert_eq!(some.of(&at("2")), &nothing);
+        assert!(some.and(&at("1"), &[text(&"x".repeat(5000))]).text.is_empty());
+    }
+
+    #[test]
+    fn the_editor_does_not_write_after_a_press_of_the_same_batch() {
+        let on = |ops: &[DiveInputOp]| judge(App::Editor, "notas.txt", "salva", ops);
+        for ops in [vec![press(LEFT, 1), text("x")], vec![keys("ctrl+Tab"), text("x")], vec![keys("ctrl+Page_Down"), keys("ctrl+s")], vec![keys("ctrl+o"), text("x")]] {
+            assert_eq!(on(&ops), Say::Other, "{ops:?}");
+        }
+        assert_eq!(on(&[keys("ctrl+a"), text("x"), keys("ctrl+s")]), Say::Go);
     }
 
     /// The words that the user reads, as `question.rs` puts them.
@@ -631,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_click_in_files_is_asked_when_nobody_said_what_it_does() {
-        let on = |asked: &str, said: &str| super::judge(App::Files, "Downloads", asked, said, &[press(LEFT, 1)]);
+        let on = |asked: &str, said: &str| super::judge(App::Files, "Downloads", asked, said, &Typed::default(), &[press(LEFT, 1)]);
         for said in ["", " ", "botão", "o ícone de três pontos", "Opções", "menu do arquivo", "Mais", "X", "Fotos", "canto superior", "Back up and wipe"] {
             assert!(asks(&on("limpa isso", said)).contains("Files"), "{said:?}");
         }
@@ -667,7 +781,7 @@ mod tests {
             for button in [LEFT, DiveMouseButton::Right, DiveMouseButton::Middle] {
                 for count in [1, 2] {
                     for said in ["", "a pasta Fotos", "Voltar"] {
-                        assert_ne!(super::judge(app, title, "Fotos", said, &[press(button, count)]), Say::Go, "{app:?} {button:?} {count} {said:?}");
+                        assert_ne!(super::judge(app, title, "Fotos", said, &Typed::default(), &[press(button, count)]), Say::Go, "{app:?} {button:?} {count} {said:?}");
                     }
                 }
             }

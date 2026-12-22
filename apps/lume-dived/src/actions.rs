@@ -1455,6 +1455,8 @@ impl Seen {
     }
 }
 
+/// How long the editor may take to show the title of the file that a press brought up.
+const TITLE_COMES: Duration = Duration::from_millis(400);
 const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
      middle button closes tabs and pastes";
 const ONE_PRESS: &str = "refused: a double click is for a row, an icon or a text. This takes one press: click it with a count of 1";
@@ -1634,9 +1636,9 @@ use crate::lumeos_apps::verdict as rule_of_app;
 #[cfg(test)]
 static APP_RULE: std::sync::Mutex<Option<Verdict>> = std::sync::Mutex::new(None);
 #[cfg(test)]
-fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Verdict> {
+fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, before: &crate::lumeos_apps::Typed) -> Option<Verdict> {
     let set = *APP_RULE.lock().unwrap();
-    set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
+    set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said, before))
 }
 
 async fn gated(
@@ -1666,11 +1668,20 @@ async fn gated(
         (st.config.clone(), st.asked.clone())
     };
     // The window of now: whether Ctrl+R reloads a page depends on it.
-    let wm = fresh_wm(shared).await;
+    let mut wm = fresh_wm(shared).await;
+    // A press may bring another file to the front of the editor, and its title comes a moment later.
+    let since = { shared.lock().await.last_press.map(|(at, _)| at.elapsed()) };
+    if let Some(early) = since.and_then(|since| TITLE_COMES.checked_sub(since)).filter(|early| !early.is_zero())
+        && focused_window(&wm).is_some_and(crate::lumeos_apps::is_editor)
+    {
+        tokio::time::sleep(early).await;
+        wm = fresh_wm(shared).await;
+    }
+    let before = { shared.lock().await.typed.clone() };
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
     if let Some(front) = focused_window(&wm).filter(|_| input_target(&wm, &config, ops).is_ok())
-        && let Some(found) = rule_of_app(front, ops, &asked, &meant.said)
+        && let Some(found) = rule_of_app(front, ops, &asked, &meant.said, &before)
     {
         if meant.window.as_ref().is_some_and(|window| *window != front.id) {
             return Err(ANOTHER_WINDOW.into());
@@ -1683,7 +1694,7 @@ async fn gated(
                 }
                 Err(why.into())
             }
-            Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said) {
+            Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said, &before) {
                 Some(question) => Ok((Some(Subject::of_app(kind, front, question, ops)), Vec::new())),
                 None => Err(only_the_user(found).unwrap_or_default()),
             },

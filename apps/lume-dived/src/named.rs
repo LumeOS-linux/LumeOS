@@ -223,6 +223,18 @@ impl NameAsked {
 }
 
 impl Waiting {
+    /// As [`Self::answer`], and a name that does not look like one of a file counts only when there is
+    /// something with exactly that name.
+    pub(crate) async fn request(self, shared: &Arc<TokioMutex<SharedState>>, said: &str) -> Option<Request> {
+        let request = self.answer(said)?;
+        let Request::Name(name, wanted) = &request else { return Some(request) };
+        if looks_like_a_file(name) {
+            return Some(request);
+        }
+        let seen = look_for(shared, name, *wanted).await.ok()?;
+        (!seen.exact.is_empty()).then_some(request)
+    }
+
     /// What `said` answers: a name alone, or one of those that were shown, by its number or its folder.
     pub(crate) fn answer(self, said: &str) -> Option<Request> {
         let name = bare(said);
@@ -299,6 +311,32 @@ pub(crate) fn request(prompt: &str) -> Option<Request> {
     (named.is_some() || is_path || has_known_end(name)).then(|| by_name(name, wanted))
 }
 
+/// A name with an ending, as files have.
+fn looks_like_a_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, end)| !stem.is_empty() && (1..=8).contains(&end.len()) && end.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// What a model may open by `name` in a request that says more: only what the user themselves called a
+/// folder or a file by this name, or a name with the ending of one.
+pub(crate) fn in_request(asked: &str, name: &str) -> Option<Request> {
+    const KINDS: [(&str, Wanted); 12] = [
+        ("pasta", Wanted::Folder), ("folder", Wanted::Folder), ("arquivo", Wanted::File), ("documento", Wanted::File), ("planilha", Wanted::File),
+        ("imagem", Wanted::File), ("foto", Wanted::File), ("video", Wanted::File), ("musica", Wanted::File), ("apresentacao", Wanted::File),
+        ("file", Wanted::File), ("document", Wanted::File),
+    ];
+    let name = bare(name);
+    if name.chars().count() > 160 || name.contains(char::is_control) || !is_named(asked, name) {
+        return None;
+    }
+    if name.starts_with('/') || name.starts_with("~/") || has_known_end(name) {
+        return Some(by_name(name, Wanted::Either));
+    }
+    let plain = |text: &str| low(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let (asked, bare_name) = (format!(" {} ", plain(asked)), plain(name));
+    let is_called = |kind: &str| ["", "chamada ", "chamado ", "called ", "named "].iter().any(|word| asked.contains(&format!(" {kind} {word}{bare_name} ")));
+    KINDS.iter().find(|(kind, _)| is_called(kind)).map(|(_, wanted)| by_name(name, *wanted))
+}
+
 /// `text` after one of `words`, which are in the form of [`low`].
 fn strip_words<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
     let (first, rest) = text.trim_start().split_once(char::is_whitespace)?;
@@ -313,11 +351,35 @@ fn strip_end<'a>(text: &'a str, end: &str) -> &'a str {
     }
 }
 
+/// Why nothing opened: what the user reads, and what a model hears, which has no names of folders.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unopened {
+    pub(crate) user: String,
+    pub(crate) model: String,
+}
+
+impl From<String> for Unopened {
+    fn from(why: String) -> Self {
+        Self { user: why.clone(), model: why }
+    }
+}
+
+async fn look_for(shared: &Arc<TokioMutex<SharedState>>, name: &str, wanted: Wanted) -> Result<Search, String> {
+    let (home, name) = (crate::daemon::home(), name.to_string());
+    let shown = crate::daemon::folder_of_files(&*shared.lock().await);
+    let look = move || {
+        let dirs = fs::read_to_string(home.join(".config/user-dirs.dirs")).ok();
+        let roots = roots(&home, dirs.as_deref());
+        search(&name, wanted, roots, home, &shown)
+    };
+    tokio::task::spawn_blocking(look).await.map_err(|err| err.to_string())
+}
+
 /// Does what [`request`] found. The answer is what the user reads.
-pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<String, String> {
+pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<String, Unopened> {
     let home = crate::daemon::home();
     if home.as_os_str().is_empty() {
-        return Err("Não sei qual é a sua pasta pessoal.".into());
+        return Err("Não sei qual é a sua pasta pessoal.".to_string().into());
     }
     let (name, seen) = match request {
         Request::Page(page) => {
@@ -330,28 +392,24 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             (path, tokio::task::spawn_blocking(move || at(&of, &home)).await.map_err(|err| err.to_string())?)
         }
         Request::Name(name, wanted) => {
-            let shown = crate::daemon::folder_of_files(&*shared.lock().await);
-            let (of, home) = (name.clone(), home.clone());
-            let look = move || {
-                let dirs = fs::read_to_string(home.join(".config/user-dirs.dirs")).ok();
-                let roots = roots(&home, dirs.as_deref());
-                search(&of, wanted, roots, home, &shown)
-            };
-            (name, tokio::task::spawn_blocking(look).await.map_err(|err| err.to_string())?)
+            let seen = look_for(shared, &name, wanted).await?;
+            (name, seen)
         }
     };
     let next = next(&name, &seen, &home);
     trace::emit("named.searched", json!({ "exact": seen.exact.len(), "alike": seen.alike.len(), "whole": seen.whole }));
     match next {
-        Next::Say(why) => Err(why),
+        Next::Say(why) => Err(why.into()),
         Next::Which(question, shown) => {
             shared.lock().await.name_asked.ask_which(Instant::now(), shown);
-            Err(question)
+            let count = if seen.exact.is_empty() { seen.alike.len() } else { seen.exact.len() };
+            let model = format!("found {count} with that name and asked the user which one, on the HUD. Stop here: the user answers there");
+            Err(Unopened { user: question, model })
         }
-        Next::Open(found) => start(shared, epoch, &found).await,
+        Next::Open(found) => Ok(start(shared, epoch, &found).await?),
         Next::Ask(found) => {
             let folder = place(&found, &home);
-            crate::confirm::until_done(shared, |yes| {
+            let done = crate::confirm::until_done(shared, |yes| {
                 let asks = Subject::of_program(&called(&found), &folder);
                 let found = &found;
                 async move {
@@ -361,8 +419,8 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
                     crate::confirm::allows(Some(&asks), yes.as_ref())?;
                     start(shared, epoch, found).await.map(Try::Done)
                 }
-            })
-            .await
+            });
+            Ok(done.await?)
         }
     }
 }
@@ -934,6 +992,55 @@ mod tests {
             ("abre", None),
         ] {
             assert_eq!(request(said), wants, "{said}");
+        }
+    }
+
+    /// `said` right after the Dive asked for a name, with `home` as the home.
+    fn after_the_question(home: &Home, said: &str) -> Option<Request> {
+        crate::daemon::tests::HOME.set(Some(home.0.clone()));
+        let st = SharedState::new(lume_dive_core::config::DiveConfig::default(), tokio::sync::broadcast::channel(16).0);
+        let shared = Arc::new(TokioMutex::new(st));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mut found = None;
+        // the search has 300 ms, and the machine of the tests may be busy
+        for _ in 0..20 {
+            found = runtime.block_on(Waiting::default().request(&shared, said));
+            if found.is_some() {
+                break;
+            }
+        }
+        crate::daemon::tests::HOME.set(None);
+        found
+    }
+
+    #[test]
+    fn a_new_request_after_the_question_is_a_new_request() {
+        let home = Home::new("new-request");
+        home.put("Documents/ata", b"x", 1);
+        for said in ["resume a página", "pesquisa por notebooks", "qual é a capital da França", "abre o steam", "deixa pra lá"] {
+            assert_eq!(after_the_question(&home, said), None, "{said}");
+        }
+        // what looks like a file, or is the name of something
+        let name = |name: &str| Some(Request::Name(name.into(), Wanted::Either));
+        assert_eq!(after_the_question(&home, "relatório.pdf"), name("relatório.pdf"), "it says that it did not find it");
+        assert_eq!(after_the_question(&home, "ata"), name("ata"));
+        assert_eq!(after_the_question(&home, "Fotos"), name("Fotos"));
+    }
+
+    #[test]
+    fn a_model_opens_only_what_the_user_called_a_file() {
+        let name = |name: &str, wanted| Some(Request::Name(name.into(), wanted));
+        for (asked, said, wants) in [
+            ("abre o relatório.pdf e resume", "relatório.pdf", name("relatório.pdf", Wanted::Either)),
+            ("abre a pasta Fotos e conta quantas tem", "Fotos", name("Fotos", Wanted::Folder)),
+            ("pega o arquivo chamado Ata Final e lê", "ata final", name("ata final", Wanted::File)),
+            // an app, a name of the page, a name of the model
+            ("abre o steam e joga", "steam", None),
+            ("resume essa página", "fatura.pdf", None),
+            ("abre a pasta Fotos", "Documentos", None),
+            ("abre as fotos da pasta", "fotos", None),
+        ] {
+            assert_eq!(in_request(asked, said), wants, "{asked}: {said}");
         }
     }
 
