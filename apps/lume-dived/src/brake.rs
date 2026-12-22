@@ -247,7 +247,25 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
             | WmAction::ToggleFloat { id }
             | WmAction::ToggleFullscreen { id },
         ) => Some((id.as_str(), true)),
-        _ => None,
+        // No `_`: an action that comes later has to say here which window it is on.
+        Action::Window(
+            WmAction::FocusWindow { .. }
+            | WmAction::RestoreWindow { .. }
+            | WmAction::FocusWorkspace { .. }
+            | WmAction::Exec { .. }
+            | WmAction::SetTheme { .. }
+            | WmAction::SetBlur { .. }
+            | WmAction::SetAnimations { .. }
+            | WmAction::SetOutputs { .. }
+            | WmAction::SetInput { .. }
+            | WmAction::SetDecorations { .. }
+            | WmAction::SetEdgeBarrier { .. }
+            | WmAction::MoveLayer { .. }
+            | WmAction::SetLayerCaptureHidden { .. },
+        )
+        | Action::Shortcut(_)
+        | Action::Lease
+        | Action::Open => None,
     }
 }
 

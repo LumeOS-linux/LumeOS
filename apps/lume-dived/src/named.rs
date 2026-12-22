@@ -82,9 +82,10 @@ impl Said {
         Self { words }
     }
 
-    /// The windows that it names.
-    pub fn windows(&self, wm: &WmState) -> Vec<String> {
-        let mut named = HashSet::new();
+    /// The windows that it names, and those that it says a word of, as in "fecha o mapa": enough to close it, and not
+    /// for a click in it.
+    pub fn windows(&self, wm: &WmState) -> (HashSet<String>, HashSet<String>) {
+        let (mut named, mut mentioned) = (HashSet::new(), HashSet::new());
         let mut titles: HashMap<&str, HashSet<&str>> = HashMap::new();
         let known: Vec<(&str, HashSet<String>, HashSet<String>)> = wm.windows.iter().map(|w| (w.id.as_str(), of_app(&w.app_id), of_title(&w.title))).collect();
         for Word { word, place } in self.words.iter().filter(|said| tells(&said.word)) {
@@ -93,6 +94,7 @@ impl Said {
                 all.next().filter(|_| all.next().is_none()).map(|(id, ..)| *id)
             };
             if let Some(id) = only(&|(_, app, title)| app.contains(word) || title.contains(word)) {
+                mentioned.insert(id.to_string());
                 let of_the_app = known.iter().any(|(own, app, _)| *own == id && app.contains(word));
                 if of_the_app || *place {
                     named.insert(id.to_string());
@@ -102,7 +104,7 @@ impl Said {
             }
         }
         named.extend(titles.into_iter().filter(|(_, words)| words.len() > 1).map(|(id, _)| id.to_string()));
-        named.into_iter().collect()
+        (named, mentioned)
     }
 
     /// The windows of the programs that it names, whatever other ones each has.
@@ -165,10 +167,18 @@ mod tests {
     use super::*;
 
     fn named(prompt: &str, windows: &[(&str, &str)]) -> Vec<String> {
+        named_and_said(prompt, windows).0
+    }
+
+    fn named_and_said(prompt: &str, windows: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
         let window = |(at, (title, app)): (usize, &(&str, &str))| WmWindow { id: at.to_string(), title: (*title).into(), app_id: (*app).into(), ..WmWindow::default() };
-        let mut named = Said::of(prompt).windows(&WmState { windows: windows.iter().enumerate().map(window).collect(), ..WmState::default() });
-        named.sort();
-        named
+        let (named, said) = Said::of(prompt).windows(&WmState { windows: windows.iter().enumerate().map(window).collect(), ..WmState::default() });
+        let sorted = |ids: HashSet<String>| {
+            let mut ids: Vec<String> = ids.into_iter().collect();
+            ids.sort();
+            ids
+        };
+        (sorted(named), sorted(said))
     }
 
     #[test]
@@ -196,6 +206,14 @@ mod tests {
         }
         let twins = [("Diário - Ana", "firefox"), ("Diário - Bia", "firefox"), ("Ana (2)", "org.telegram.desktop")];
         assert!(named("clique no diário", &twins).is_empty() && named("clica no firefox", &twins).is_empty() && named("fala no Ana", &twins).is_empty());
+    }
+
+    #[test]
+    fn a_word_of_a_title_says_a_window_without_naming_it() {
+        let windows = [("Receita de bolo", "firefox"), ("Mapa da cidade", "google-chrome"), ("Mapa do metro", "chromium")];
+        for (prompt, said) in [("Ponha a receita ao lado", &["0"][..]), ("fecha o mapa", &[]), ("fecha a cidade", &["1"]), ("escreve receita e fecha", &[]), ("fecha isto", &[])] {
+            assert_eq!(named_and_said(prompt, &windows), (vec![], said.iter().map(|id| (*id).to_string()).collect()), "{prompt}");
+        }
     }
 
     #[test]

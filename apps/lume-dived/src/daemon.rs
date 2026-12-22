@@ -519,12 +519,12 @@ impl SharedState {
     }
 
     /// Ends the request instead of an act on the window `id`, which is none of it: see [`Front::ours`]. An act on a
-    /// whole window (`whole`) may also be on any of those that were there, when the user said all of them. The rest of
-    /// a request that lost its window may still be told.
+    /// whole window (`whole`) may also be on one that the user said a word of, and on any of those that were there, when
+    /// they said all of them. The rest of a request that lost its window may still be told.
     pub(crate) fn keeps_off(&mut self, id: &str, whole: bool) -> bool {
         let front = &self.front;
         let known = front.known || !front.ours.is_empty();
-        let ours = front.ours.contains(id) || whole && front.all && front.began.contains_key(id);
+        let ours = front.ours.contains(id) || whole && (front.mentioned.contains(id) || front.all && front.began.contains_key(id));
         let off = self.turn_open && self.mode() == DiveMode::Act && known && !ours;
         if off {
             let gone = front.away.as_ref().is_some_and(|away| !self.wm_state.windows.iter().any(|w| w.id == *away));
@@ -1051,6 +1051,8 @@ struct Front {
     /// here: the one it began on, those the user named, what the Dive opened, a dialog or a window that its act asked
     /// for, the browser that a link brought, the one on the desktop the user sent it to, and another id of any.
     ours: HashSet<String>,
+    /// Those that the user said a word of: enough to close one or put it away, and not to act in it.
+    mentioned: HashSet<String>,
     /// The user said all the windows, or a desktop, and which.
     all: bool,
     desktop: Option<Option<i32>>,
@@ -1211,7 +1213,9 @@ impl Front {
         self.away.clone_from(&self.last);
         (self.began, self.stood, self.known) = (names(wm), names(wm), true);
         let said = named::Said::of(prompt);
-        self.ours = self.last.iter().cloned().chain(said.windows(wm)).collect();
+        let (named, mentioned) = said.windows(wm);
+        self.ours = self.last.iter().cloned().chain(named).collect();
+        self.mentioned = mentioned;
         (self.all, self.desktop, self.programs) = (said.all_windows(), said.desktop(), said.of_programs(wm));
     }
 
@@ -10490,9 +10494,17 @@ pub(crate) mod tests {
             ("none-there", None, showing(&["1", "2"], Some("2")), true),
             // it was put away before the request, so the first one that comes is the one
             ("none-away", Some("1"), showing(&["1", "2"], Some("2")), true),
+            // the same for one on another desktop, and one on the desktop that is shown is the one
+            ("none-elsewhere", Some("1"), showing(&["1", "2"], Some("2")), true),
+            ("none-here", Some("1"), showing(&["1", "2"], Some("2")), false),
         ] {
             let mut first = showing(&["1", "2"], None);
             first.windows[0].minimized = name == "none-away";
+            if ["none-elsewhere", "none-here"].contains(&name) {
+                first.outputs = vec![lume_wm::WmOutput { name: "DP-1".into(), active_workspace: 1, ..lume_wm::WmOutput::default() }];
+                first.windows[0].output = "DP-1".into();
+                first.windows[0].workspace_id = if name == "none-here" { 1 } else { 2 };
+            }
             let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(first)]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
@@ -10675,6 +10687,7 @@ pub(crate) mod tests {
             ("own", "salva", to_1(), vec![], "1", (true, true)),
             ("other-visible", "salva", to_1(), vec![], "2", (false, false)),
             ("named", "salva no mapa", to_1(), vec![], "2", (true, true)),
+            ("mentioned", "fecha o mapa", to_1(), vec![], "2", (false, true)),
             ("all", "fecha as duas janelas", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, true)),
             ("not-all", "fecha a janela", Brings::Any, vec![(those(&[TWO], "2"), A_MOMENT)], "2", (false, false)),
             ("all-but-new", "fecha tudo", Brings::Any, vec![(those(&[ONE, TWO, NEW], "1"), A_MOMENT)], "3", (false, false)),
