@@ -73,4 +73,12 @@ class SidecarTargetsTest {
         )
         assertTrue(SidecarTargets.plan(null, "tok", listOf("192.168.0.99"), null, paired, a) is Plan.Refuse)
     }
+
+    /** Its own token proves nothing: an offer never goes out of the home network. */
+    @Test
+    fun anOfferFromOutsideIsRefused() {
+        for (h in listOf("203.0.113.7", "evil.example", "localhost", "169.254.1.1"))
+            assertTrue(h, SidecarTargets.plan("offer", "tok", listOf("192.168.1.5", h), 4790, paired) is Plan.Refuse)
+        assertTrue(SidecarTargets.plan("offer", "tok", listOf("127.0.0.1", "100.64.0.9"), 4790, paired) is Plan.Go)
+    }
 }

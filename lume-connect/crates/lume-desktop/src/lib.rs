@@ -653,7 +653,11 @@ impl DaemonState {
                     bitrate_kbps,
                     usb_ready,
                 };
-                match self.rpc_call(msg, Duration::from_secs(12)).await {
+                // The device asks the person first, for up to a minute.
+                match self.rpc_call(msg, Duration::from_secs(75)).await {
+                    Ok(Message::SidecarAnswer { accepted: false, error, .. }) => {
+                        LocalResponse::err(error.unwrap_or_else(|| "refused on the device".into()))
+                    }
                     Ok(reply @ Message::SidecarAnswer { .. }) => {
                         LocalResponse::ok(serde_json::to_value(reply).unwrap_or_default())
                     }

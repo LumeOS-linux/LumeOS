@@ -19,6 +19,7 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.InetSocketAddress
+import com.lume.connect.connection.HomeAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -233,6 +234,11 @@ class SidecarClient(
         // Cable only, Wi-Fi only or either, as chosen last here or on the desktop (SidecarTransport).
         return SidecarTransport.filter(all.distinct(), SidecarTransport.current().choice)
     }
+
+    /** The address to connect to, checked as resolved: the paired URL may have a name in it. */
+    private fun where(host: String): java.net.InetAddress =
+        if (host == SidecarTargets.USB_HOST) java.net.InetAddress.getByName(host)
+        else HomeAddress.resolve(host, tailnet = true) ?: throw java.io.IOException("not an address of the home network")
 
     private fun transportOf(host: String) = when {
         host == SidecarTargets.USB_HOST -> "USB"
@@ -473,7 +479,7 @@ class SidecarClient(
                         tcpNoDelay = true
                         receiveBufferSize = 1024 * 1024
                         runCatching { trafficClass = 0x10 } // IPTOS_LOWDELAY
-                        connect(InetSocketAddress(host, port), if (host == SidecarTargets.USB_HOST) 600 else 2500)
+                        connect(InetSocketAddress(where(host), port), if (host == SidecarTargets.USB_HOST) 600 else 2500)
                     }
                 } catch (e: Exception) {
                     Log.d(TAG, "Candidate $host:$port unreachable: ${e.message}")
@@ -539,7 +545,7 @@ class SidecarClient(
             s.receiveBufferSize = 64 * 1024
             runCatching { s.trafficClass = 0x10 }
             inputSocket = s
-            s.connect(InetSocketAddress(host, params.port), 2000)
+            s.connect(InetSocketAddress(where(host), params.port), 2000)
 
             val inp = DataInputStream(s.getInputStream())
             val rawOut = s.getOutputStream()
