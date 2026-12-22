@@ -61,6 +61,19 @@ const MAX_FAILURES: usize = 3;
 /// The same for a window that has another size each time: as often as the quick way looks at the screen.
 const MAX_RESIZES: usize = 5;
 
+/// The last batch that was turned down.
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    /// When it ended.
+    at: Instant,
+    /// How often the model had looked by then.
+    looks: u64,
+    /// How long the model took for its answers since the last one that counted.
+    thought: Duration,
+    #[cfg(test)]
+    thinks: Option<Duration>,
+}
+
 /// What was already done for the current request. A model that sees no visible change tends to
 /// repeat the same click forever (traced live: 8 identical clicks), which could submit a form
 /// eight times, so repetition is stopped here and not only asked for in the prompt.
@@ -72,8 +85,7 @@ pub struct TurnGuard {
     /// Batches in a row of which nothing went out for what the user has open: a menu, another window in front, or an
     /// Escape that found no way. That is no mistake of the model, so it is not in `failures`.
     turned_down: usize,
-    /// When the last one was, and how often the model had looked by then.
-    last_down: Option<(Instant, u64)>,
+    last_down: Option<Down>,
     /// It was a menu.
     by_menu: bool,
     /// The same for a window that has another size each time.
@@ -124,12 +136,20 @@ impl TurnGuard {
     /// What comes next is of the same answer of the model, or of a later one: no test goes by how fast it runs.
     #[cfg(test)]
     pub(crate) fn at_once_again(&mut self) {
-        self.last_down = self.last_down.map(|(_, looks)| (Instant::now() + Duration::from_secs(600), looks));
+        self.thinks_for(Duration::ZERO);
+    }
+
+    /// How long the model takes for what comes next, whatever the clock says.
+    #[cfg(test)]
+    fn thinks_for(&mut self, thinks: Duration) {
+        if let Some(last) = &mut self.last_down {
+            last.thinks = Some(thinks);
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn a_while_later(&mut self) {
-        self.last_down = self.last_down.map(|(_, looks)| (Instant::now().checked_sub(Duration::from_secs(5)).unwrap(), looks));
+        self.thinks_for(Duration::from_secs(5));
     }
 
     /// Refuses the batch when it would repeat the previous one on an unchanged screen.
@@ -203,14 +223,26 @@ impl TurnGuard {
     /// it knows no more at the last than at the first: the next counts after a look (`looks`) or a while. `menu`: that
     /// was in the way.
     ///
-    /// `asked`: when it came in. What the Dive itself takes for a batch, on a busy machine, is no thinking of the model.
+    /// `asked`: when it came in. What the Dive itself takes for a batch, on a busy machine, is no thinking of the model,
+    /// and what the model takes adds up: many quick answers are not one.
     fn turn_down(&mut self, looks: u64, menu: bool, asked: Instant) {
         /// So long takes no model from one answer to the next.
         const AGAIN: Duration = Duration::from_secs(1);
-        if self.last_down.is_none_or(|(at, seen)| seen != looks || asked.saturating_duration_since(at) >= AGAIN) {
-            self.turned_down += 1;
-        }
-        self.last_down = Some((Instant::now(), looks));
+        let since = |last: Down| {
+            let thinks = asked.saturating_duration_since(last.at);
+            #[cfg(test)]
+            let thinks = last.thinks.unwrap_or(thinks);
+            last.thought + thinks
+        };
+        let thought = self.last_down.filter(|last| last.looks == looks).map(since).filter(|thought| *thought < AGAIN);
+        self.turned_down += usize::from(thought.is_none());
+        self.last_down = Some(Down {
+            at: Instant::now(),
+            looks,
+            thought: thought.unwrap_or_default(),
+            #[cfg(test)]
+            thinks: None,
+        });
         self.by_menu = menu;
         self.kept_back();
     }
@@ -2961,13 +2993,13 @@ pub(crate) mod tests {
         guard.turn_down(0, true, ago(9_000));
         for _ in 0..5 {
             // the one before ended nine seconds ago; this one came in right after, and took all that time
-            guard.last_down = Some((ago(9_000), 0));
+            guard.last_down.as_mut().unwrap().at = ago(9_000);
             guard.turn_down(0, true, ago(8_990));
         }
         assert_eq!((guard.turned_down, guard.stopped_by_a_menu()), (1, false));
         // the model took its time, and then it is another one
         for tries in [2, 3] {
-            guard.last_down = Some((ago(9_000), 0));
+            guard.last_down.as_mut().unwrap().at = ago(9_000);
             guard.turn_down(0, true, ago(7_000));
             assert_eq!(guard.turned_down, tries);
         }
@@ -2975,6 +3007,23 @@ pub(crate) mod tests {
         // so it is once it has looked
         guard.turn_down(1, true, Instant::now());
         assert_eq!(guard.turned_down, 4);
+    }
+
+    /// Gestor 9: a model that insists without a look, each time in less than that, comes to an end too.
+    #[test]
+    fn quick_answers_without_a_look_add_up() {
+        let mut guard = TurnGuard::default();
+        let mut stopped = None;
+        for nth in 1..=100 {
+            guard.turn_down(0, true, Instant::now());
+            if guard.stopped_by_a_menu() {
+                stopped = Some(nth);
+                break;
+            }
+            guard.thinks_for(Duration::from_millis(300));
+        }
+        // four times 300 ms are one more try
+        assert_eq!((guard.turned_down, stopped), (3, Some(9)));
     }
 
     #[test]
