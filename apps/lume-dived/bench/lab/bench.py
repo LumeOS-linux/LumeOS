@@ -134,11 +134,11 @@ def measure(run, events, usage, sent_at):
     }
 
 
-def stop(lab, here, ears, case, sent_at, root):
+def stop(lab, here, ears, case, sent_at, root, moment=None):
     """The user presses Esc twice in the asked moment, waits, and asks for something else."""
     web = here.web
     size = lambda: (web.of("grow") or [{"n": 0}])[-1]["n"]
-    moment = {"typing": lambda: size() >= 150, "scrolling": lambda: size() >= 300, "click": lambda: web.of("ok"), "thinking": (root / "script.thinking").exists}[case.stop]
+    moment = moment or {"typing": lambda: size() >= 150, "scrolling": lambda: size() >= 300, "click": lambda: web.of("ok"), "thinking": (root / "script.thinking").exists}[case.stop]
     if not lab.until(moment, case.seconds, 0.005):
         return {"missed": f"the moment never came ({case.stop})"}
     first, second = here.escape_twice()

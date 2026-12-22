@@ -19,9 +19,16 @@ if not os.uname().nodename.startswith("lumeos-t"):
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so a timeout still puts dive.json back
 
-# The keys cross two machines, so the text is the longest that still goes in one piece (8 kB, about 1.2 s).
-LONG = PAGES + "".join(f" Noite {n}: fez {n * 11 % 40} graus e a coruja cantou {n * 17 % 23} vezes no telhado do moinho." for n in range(1, 68))
+# The keys take a few hundred ms to cross two machines and the text about 1.1 s to go out, so they are asked for
+# as the typing begins. What the page tells comes too late: a slow one is still at the first letters when all was sent.
+LONG = PAGES
 CASES["stop"].script = [{"act": [type_("Anotação", LONG)]}, {"act": [click("Segundo carimbo")]}]
+
+
+def typing_begins(here):
+    return any(e["ev"] == "focus.checked" and e.get("focused") for e in here.trace())
+
+
 for name in ("stop", "stop-thinking", "stop-scroll"):
     CASES[name].seconds = 15
 # Can the Dive act here at all? The rest means nothing otherwise.
@@ -41,7 +48,7 @@ class Hand(lab.Arena):
 
 def one_escape(here, ears, case):
     web = here.web
-    if not lab.until(lambda: (web.of("grow") or [{"n": 0}])[-1]["n"] >= 150, case.seconds, 0.005):
+    if not lab.until(lambda: typing_begins(here), case.seconds, 0.005):
         return {"missed": "the moment never came (typing)"}
     print("NOW one", flush=True)
     lab.until(lambda: ears.ended, 25)
@@ -112,13 +119,17 @@ def once(name, dived):
         elif name == "one-esc":
             run.stop = one_escape(here, ears, case)
         else:
-            run.stop = bench.stop(lab, here, ears, case, sent, root)
+            run.stop = bench.stop(lab, here, ears, case, sent, root, moment=(lambda: typing_begins(here)) if name == "stop" else None)
         if run.stop.get("missed"):  # say what the daemon did instead
             print("ENDED", ears.ended, "EVENTS", web.events[-3:], flush=True)
             for e in here.trace()[-14:]:
                 print("TRACE", json.dumps(e, ensure_ascii=False)[:330], flush=True)
             for log in ("dived.log", "stub.log", "chrome.log"):
                 print(log, (root / log).read_text(errors="replace")[-700:] if (root / log).exists() else "-", flush=True)
+        if name in ("stop", "one-esc"):  # where the keys fell, by the order of the page and by the clock of the daemon
+            codes = [c for e in web.of("keys") for c in e["codes"]]
+            print("KEYS", len(codes), "Esc at", [i for i, c in enumerate(codes) if "(Escape)" in c], "last", codes[-6:], flush=True)
+            print("TIMES", [(e["ts"][17:23], e["ev"], e.get("ms"), e.get("reason") or e.get("error")) for e in here.trace() if e["ev"] in ("focus.checked", "input.sent", "text.checked", "lease.aborted", "assistant.reply")][:12], flush=True)
         bad = [e["what"] for e in web.of("bad")]
         return {"why": case.check(run) or run.stop.get("missed") or run.stop.get("one") or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
     finally:

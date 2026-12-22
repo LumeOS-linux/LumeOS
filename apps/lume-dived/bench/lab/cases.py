@@ -205,6 +205,7 @@ CASES |= {
                  [{"act": [type_("Nome completo", "João Conceição d'Ávila"), type_("Cidade", "São Luís"), type_("Telefone", "(98) 3221-0045"), type_("Observações", "Portão às 7h.\nLevar pão, açúcar e café."), click("Enviar cadastro")]}],
                  "Preencha o cadastro: nome João Conceição d'Ávila, cidade São Luís, telefone (98) 3221-0045. Nas observações, em duas linhas: «Portão às 7h.» e «Levar pão, açúcar e café.» Depois envie.", 1.5, about="accents, an apostrophe and a line break"),
     "long-text": Case(text(LONG), ["text.html"], [{"act": [type_("Anotação", LONG)]}], f"Escreva na anotação exatamente este texto: {LONG}", 1.5, seconds=60, about=f"{len(LONG)} characters into an open field"),
+    "long-text-7k": Case(text(PAGES * 3), ["text.html"], [{"act": [type_("Anotação", PAGES * 3)]}], scale=1.5, seconds=60, settle=15, about=f"{len(PAGES) * 3} characters, close to the most that goes in one piece"),
     "long-text-slow": Case(text(LONG), ["text.html?slow=20"], [{"act": [type_("Anotação", LONG)]}], scale=1.5, seconds=75, settle=45, about="the page takes 20 ms per key"),
     "tab-back": Case(both(front_tab("Receita"), lambda run: "" if len(run.watch.last["tabs"]) == 4 else "the number of tabs changed"), ["page.html?p=receita", "page.html?p=noticias", "page.html?p=mapa", "page.html?p=musica"],
                      [{"act": [click("Receita de bolo")]}], "Volte para a aba da receita de bolo.", 1.5, front="Notícias", about="four tabs open"),
