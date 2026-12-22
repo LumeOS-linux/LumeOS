@@ -17,7 +17,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, Buffer, BufferLine, BufferRef, Change, Color, Cursor, Edit, Editor,
-    FontSystem, Renderer, Scroll, Selection, Shaping, Style, UnderlineStyle, Weight,
+    FontSystem, LineEnding, Renderer, Scroll, Selection, Shaping, Style, UnderlineStyle, Weight,
 };
 
 pub use syntect::highlighting::Theme as SyntaxTheme;
@@ -710,6 +710,14 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
 
     fn auto_indent(&self) -> bool {
         self.editor.auto_indent()
+    }
+
+    fn new_line(&self) -> LineEnding {
+        self.editor.new_line()
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.editor.set_new_line(new_line);
     }
 
     fn set_auto_indent(&mut self, auto_indent: bool) {

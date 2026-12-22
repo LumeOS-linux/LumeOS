@@ -133,7 +133,7 @@ impl Doc {
     /// Full buffer contents, exactly what `EditorTab::save` writes to disk
     /// (with the implicit final newline).
     pub fn text(&self) -> String {
-        cosmic_edit::tab::editor_text(&self.tab.editor.lock().unwrap())
+        cosmic_edit::tab::editor_text(&self.tab.editor.lock().unwrap(), self.tab.last_ending)
     }
 
     /// Prose: no line numbers, no current line, wider margins.
@@ -159,12 +159,12 @@ impl Doc {
             if self.language != editor.syntax_name() {
                 self.language = editor.syntax_name().to_string();
             }
-            self.line_ending = editor.with_buffer(|buffer| match buffer.lines.first().map(|line| line.ending()) {
-                Some(LineEnding::CrLf) => "CRLF",
-                Some(LineEnding::Cr) => "CR",
-                Some(LineEnding::LfCr) => "LFCR",
-                Some(LineEnding::Lf | LineEnding::None) | None => "LF",
-            });
+            self.line_ending = match editor.new_line() {
+                LineEnding::CrLf => "CRLF",
+                LineEnding::Cr => "CR",
+                LineEnding::LfCr => "LFCR",
+                LineEnding::Lf | LineEnding::None => "LF",
+            };
         }
         self.title = match self.path().and_then(|p| p.file_name()) {
             Some(name) => name.to_string_lossy().into_owned(),
@@ -484,5 +484,64 @@ mod tests {
         drop(font_system);
         drop(editor);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_of_crlf_lines_stays_one_and_a_mixed_one_is_as_it_was() {
+        use crate::lines;
+        use cosmic::iced::advanced::graphics::text::font_system;
+        use cosmic_edit::tab::editor_text;
+        use cosmic_text::Action;
+        cosmic_edit::init();
+        let dir = std::env::temp_dir().join(format!("lume-edit-crlf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let open = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            Doc::open(&Config::default(), path.clone())
+        };
+        let text = |doc: &Doc| editor_text(&doc.tab.editor.lock().unwrap(), doc.tab.last_ending);
+        let enter = |doc: &Doc| {
+            let (mut editor, mut fonts) = (doc.tab.editor.lock().unwrap(), font_system().write().unwrap());
+            editor.start_change();
+            editor.action(fonts.raw(), Action::Enter);
+            editor.finish_change();
+        };
+        let undo = |doc: &Doc| {
+            doc.tab.editor.lock().unwrap().undo();
+        };
+
+        // One line says it too.
+        let doc = open("ola\r\n");
+        assert_eq!((doc.line_ending, text(&doc).as_str()), ("CRLF", "ola\r\n"));
+        enter(&doc);
+        assert_eq!(text(&doc), "\r\nola\r\n");
+        undo(&doc);
+        assert_eq!(text(&doc), "ola\r\n");
+
+        let doc = open("a\r\nb\r\n");
+        assert!(lines::move_lines(&doc.tab, false));
+        assert_eq!(text(&doc), "b\r\na\r\n");
+        lines::duplicate(&doc.tab);
+        assert_eq!(text(&doc), "b\r\na\r\na\r\n");
+        doc.tab.editor.lock().unwrap().insert_string("x\ny", None);
+        assert_eq!(text(&doc).matches('\n').count(), text(&doc).matches("\r\n").count());
+
+        // Mixed: an undo, and the file read again, give back what was there.
+        let doc = open("a\r\nb\nc\n");
+        {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.delete_range(Cursor::new(1, 0), Cursor::new(2, 0));
+            editor.finish_change();
+        }
+        assert_eq!(text(&doc), "a\r\nc\n");
+        undo(&doc);
+        assert_eq!(text(&doc), "a\r\nb\nc\n");
+        let mut doc = open("a\r\nb\r\nc\r\n");
+        std::fs::write(&path, "a\r\nb\nc\r\n").unwrap();
+        doc.tab.reload();
+        assert_eq!(text(&doc), "a\r\nb\nc\r\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

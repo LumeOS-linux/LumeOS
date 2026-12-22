@@ -220,7 +220,7 @@ fn main() {
     let times = (0..10)
         .map(|_| {
             let t = Instant::now();
-            std::hint::black_box(editor_text(&cold.editor.lock().unwrap()).len());
+            std::hint::black_box(editor_text(&cold.editor.lock().unwrap(), cold.last_ending).len());
             ms(t)
         })
         .collect();

@@ -67,6 +67,8 @@ impl Look {
             number_current: self.fg,
             number_size: 12.0,
             line: self.ink(0.035),
+            // On the olive plate the syntax's own would hardly show.
+            current_match: self.dark.then_some(Color::WHITE),
             scrollbar: self.ink(0.28),
             right,
         }

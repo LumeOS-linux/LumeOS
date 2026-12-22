@@ -22,20 +22,37 @@ pub fn shown_text(text: &str) -> &str {
     text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
 }
 
-pub fn editor_text(editor: &ViEditor<'static, 'static>) -> String {
+/// The one it strips.
+fn last_ending(text: &str) -> Option<LineEnding> {
+    match &text[shown_text(text).len()..] {
+        "\n" => Some(LineEnding::Lf),
+        "\r\n" => Some(LineEnding::CrLf),
+        _ => None,
+    }
+}
+
+/// The text with its final newline: `last`, or as new lines end.
+pub fn editor_text(editor: &ViEditor<'static, 'static>, last: Option<LineEnding>) -> String {
     editor.with_buffer(|buffer| {
         let mut text = String::new();
         for line in buffer.lines.iter() {
             text.push_str(line.text());
             text.push_str(line.ending().as_str());
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            // The implicit last one ends as the first line does.
-            let crlf = buffer.lines[0].ending() == LineEnding::CrLf;
-            text.push_str(if crlf { "\r\n" } else { "\n" });
+        let last = last.unwrap_or(editor.new_line()).as_str();
+        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with(last) {
+            text.push_str(last);
         }
         text
     })
+}
+
+/// How the lines of `text` end, for the ones written into it: as the first.
+fn new_line(text: &str) -> LineEnding {
+    match LineIter::new(text).next() {
+        Some((_, LineEnding::None)) | None => LineEnding::Lf,
+        Some((_, ending)) => ending,
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -60,6 +77,8 @@ pub struct GitDiffTab {
 
 pub struct EditorTab {
     pub path_opt: Option<PathBuf>,
+    /// How the file's last line ended: it is not in the buffer.
+    pub last_ending: Option<LineEnding>,
     attrs: Attrs<'static>,
     pub editor: Mutex<ViEditor<'static, 'static>>,
     pub context_menu_open: bool,
@@ -87,6 +106,7 @@ impl EditorTab {
 
         let mut tab = Self {
             path_opt: None,
+            last_ending: None,
             attrs,
             editor: Mutex::new(ViEditor::new(editor)),
             context_menu_open: false,
@@ -135,6 +155,8 @@ impl EditorTab {
             Ok(()) => {
                 // Keep the final newline implicit (matching `shown_text` / `editor_text`).
                 if let Ok(raw) = fs::read_to_string(&absolute) {
+                    editor.set_new_line(new_line(&raw));
+                    self.last_ending = last_ending(&raw);
                     let shown = shown_text(&raw);
                     if shown.len() != raw.len() {
                         editor.with_buffer_mut(|buffer| {
@@ -172,6 +194,8 @@ impl EditorTab {
                 Ok(file_content) => {
                     log::info!("reloaded {:?}", path);
 
+                    editor.set_new_line(new_line(&file_content));
+                    self.last_ending = last_ending(&file_content);
                     let shown = shown_text(&file_content);
                     let Some((del_start, del_end, insert_text)) =
                         editor.with_buffer(|buffer| diff_reload(buffer, shown))
@@ -233,7 +257,7 @@ impl EditorTab {
     pub fn save(&mut self) {
         if let Some(path) = &self.path_opt {
             let mut editor = self.editor.lock().unwrap();
-            let text = editor_text(&editor);
+            let text = editor_text(&editor, self.last_ending);
             match fs::write(path, &text) {
                 Ok(()) => {
                     editor.save_point();
