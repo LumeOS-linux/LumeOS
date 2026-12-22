@@ -1755,20 +1755,16 @@ where
                             // The horizontal scrollbar is on top of the buffer,
                             // so we need to ignore clicks when it is being dragged
                         } else if let Some(bar) = state.bar.get().filter(|bar| bar.beside(p)) {
-                            editor.with_buffer_mut(|buffer| {
-                                let mut scroll = buffer.scroll();
-                                // Held where it is, or brought under the pointer.
-                                let bounds = bar.bounds;
-                                if p.y < bounds.y || p.y >= bounds.y + bounds.height {
-                                    scroll.line = bar.jumped(p.y);
-                                    scroll.vertical = 0.0;
-                                    buffer.set_scroll(scroll);
-                                }
-                                state.dragging = Some(Dragging::ScrollbarV {
-                                    start_y: y,
-                                    start_scroll: scroll,
-                                });
-                            });
+                            let mut scroll = editor.with_buffer(|buffer| buffer.scroll());
+                            // Held where it is, or brought under the pointer.
+                            let bounds = bar.bounds;
+                            if p.y < bounds.y || p.y >= bounds.y + bounds.height {
+                                scroll.line = bar.jumped(p.y);
+                                scroll.vertical = 0.0;
+                                editor.set_scroll(scroll);
+                            }
+                            state.dragging =
+                                Some(Dragging::ScrollbarV { start_y: y, start_scroll: scroll });
                         } else if x >= 0.0
                             && x < buffer_size.0.unwrap_or(0.0)
                             && y >= 0.0
@@ -1919,8 +1915,7 @@ where
                                         let last = buffer.lines.len().saturating_sub(1);
                                         scroll.line = bar.dragged(start_scroll.line, by).min(last);
                                         scroll.vertical = 0.0;
-                                        buffer.set_scroll(scroll);
-                                        return;
+                                        return scroll;
                                     }
                                     //TODO: if buffer size is undefined, what should this do?
                                     let scroll_offset = (((y - start_y)
