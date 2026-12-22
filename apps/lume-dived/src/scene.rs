@@ -66,6 +66,7 @@ const ROLE_TERMINAL: u32 = 60;
 const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
 /// Alert, dialog, file chooser and the like: what they say is about their buttons.
 const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
+const ROLE_ALERT: u32 = 2;
 const ROLE_FRAME: u32 = 23;
 const ROLE_FORM: u32 = 87;
 const ROLE_APPLICATION: u32 = 75;
@@ -582,6 +583,8 @@ fn normalize(s: &str) -> String {
 /// What stands around an element, see [`SceneClient::text_around`].
 #[derive(Default)]
 pub struct Surroundings {
+    /// The dialog is one that warns.
+    pub alert: bool,
     /// `near` is all of a dialog, and not only what is next to the element.
     pub dialog: bool,
     pub form: bool,
@@ -1058,6 +1061,27 @@ impl SceneClient {
         !outside
     }
 
+    /// How many letters a field holds, without reading them. What is no text in it, such as a paragraph of its own,
+    /// counts as one.
+    pub async fn letters_in(&self, element: &Element) -> Option<i32> {
+        let conn = self.connection().await.ok()?;
+        let reply = call(&conn, &element.obj, "org.freedesktop.DBus.Properties", "Get", &(TEXT, "CharacterCount")).await?;
+        let value: OwnedValue = reply.body().deserialize().ok()?;
+        i32::try_from(value).ok()
+    }
+
+    /// Whether the page marks an element as one that destroys something: the class says it in the words of who made
+    /// the page, whatever language it is shown in.
+    pub async fn is_marked_dangerous(&self, element: &Element) -> bool {
+        const MARKS: &[&str] = &["danger", "destructive", "critical"];
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let class = attributes(&conn, &element.obj).await?.get("class")?.to_lowercase();
+            Some(class.split(|c: char| !c.is_alphanumeric()).any(|word| MARKS.contains(&word)))
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten().unwrap_or(false)
+    }
+
     /// Whether this is the field of a terminal, one inside a page too.
     pub async fn terminal(&self, element: &Element) -> Terminal {
         let Ok(conn) = self.connection().await else { return Terminal::Untold };
@@ -1473,7 +1497,7 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
     let mut level: Vec<ObjRef> = Vec::new();
     let mut below = element.clone();
     let mut boxes = 0;
-    let mut dialog = false;
+    let (mut dialog, mut alert) = (false, false);
     let (mut form, mut menu) = (false, false);
     for _ in 0..12 {
         let up = parent(conn, &below).await?;
@@ -1484,6 +1508,7 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
         if DIALOG_ROLES.contains(&role) {
             level = kids;
             dialog = true;
+            alert = role == ROLE_ALERT;
             break;
         }
         if boxes < LEVELS {
@@ -1498,7 +1523,7 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
     }
     let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
-    Some(Surroundings { dialog, form, menu, near: texts_below(conn, level, element).await, inside })
+    Some(Surroundings { alert, dialog, form, menu, near: texts_below(conn, level, element).await, inside })
 }
 
 /// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.

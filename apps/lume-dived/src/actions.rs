@@ -1887,6 +1887,30 @@ fn is_beside(field: &Element, button: &Element) -> bool {
     row && field.x - (button.x + button.w) < APART && button.x - (field.x + field.w) < APART
 }
 
+/// Whether a field is close enough to a button for what is written in it to be what the button sends: beside it, above
+/// it, or below.
+fn is_close(field: &Element, button: &Element) -> bool {
+    let apart = |a: f64, long: f64, b: f64, wide: f64| (b - (a + long)).max(a - (b + wide)).max(0.0);
+    let (field, button) = (field.rect, button.rect);
+    let (x, y) = (apart(field.x, field.w, button.x, button.w), apart(field.y, field.h, button.y, button.h));
+    x < 240.0 && y < 160.0
+}
+
+/// Whether a text waits in a field close to `button`. A search and a filter have one too: they take one line, say what
+/// they are for, and hold little. A field that does not say how much it holds may hold a text.
+async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
+    const LITTLE: i32 = 20;
+    let fields = scene.elements.iter().filter(|e| e.is_editable() && !e.offscreen && e.role != "password" && is_close(e, button));
+    let look = futures_util::future::join_all(fields.map(async |field| {
+        let field_is = as_target(field, true);
+        if risk::is_search(&field_is) {
+            return false;
+        }
+        client.letters_in(field).await.is_none_or(|letters| letters >= LITTLE || letters > 0 && risk::is_for_others(&field_is))
+    }));
+    look.await.into_iter().any(|draft| draft)
+}
+
 /// `element` goes with whether it is part of a page, see [`SceneClient::in_page`]. `true` when it is free
 /// only because the user asked for it.
 fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<bool, String> {
@@ -2347,7 +2371,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let name = risk::plain(&element.name);
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let writes = scene.elements.iter().any(|e| is_beside(e, &element) && risk::is_for_others(&as_target(e, true)));
-                let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, writes, ..around };
+                let (draft, danger) = tokio::join!(has_draft(&client, &scene, &element), client.is_marked_dangerous(&element));
+                let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, inside: &inside, twins, writes, draft, danger, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
                 let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if agreed {
@@ -3777,6 +3802,11 @@ pub(crate) mod tests {
                     if what == "Parent" && ["/menu", "/under", "/page"].contains(&p) {
                         return reply(h, &Variant::from(refs(vec!["/frame".into()]).remove(0)));
                     }
+                    if let ("CharacterCount", Some(w)) = (what.as_str(), &one)
+                        && w.readable
+                    {
+                        return reply(h, &Variant::from(w.text.chars().count() as i32));
+                    }
                     let name = match (what.as_str(), &one) {
                         ("Name", Some(w)) => w.name,
                         ("Name", None) if p == "/frame" => "Cadastro",
@@ -4585,11 +4615,11 @@ pub(crate) mod tests {
                 set(&[]);
                 desk.lock().unwrap().widgets[0].about = SILENT;
                 assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err(), None);
-                later(&shared).await;
-                desk.lock().unwrap().focus = Some(1);
                 // an ordinary page, where everything answers, is as free as ever
                 desk.lock().unwrap().widgets[0].about = &[("tag", "button")];
-                for op in [&text, &click] {
+                for op in [&click, &text] {
+                    later(&shared).await;
+                    desk.lock().unwrap().focus = Some(1);
                     assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err(), None, "{op:?}");
                 }
             });
@@ -4976,6 +5006,44 @@ pub(crate) mod tests {
                 let report = run(&shared, &[json!({ "type": "click", "target": "Lia" }), message]).await;
                 assert_eq!(report.error, None);
                 assert_eq!(desk.lock().unwrap().acted, ["clicked Lia", "sent bom dia"]);
+            });
+        }
+
+        #[test]
+        fn a_button_beside_a_text_that_waits_is_asked_about() {
+            let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Nachricht", ENTRY, ""), widget("Fertig", BUTTON, ""), widget("Entfernen", BUTTON, "")]) };
+            on("a_button_beside_a_text_that_waits_is_asked_about", desk, async |shared, desk| {
+                let field = |name, text: &str| desk.lock().unwrap().widgets[0] = Widget { text: text.into(), ..widget(name, ENTRY, "") };
+                // empty, a search, and a short text in a field that says what else it is
+                for (name, text) in [("Nachricht", ""), ("Buscar", "uma busca bem comprida de verdade"), ("Stadt", "Köln")] {
+                    field(name, text);
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    assert_eq!(does(&shared, click_at(1)).await, None, "{name} {text}");
+                }
+                for (name, text) in [("Nachricht", "ich komme morgen um zehn Uhr"), ("Mensagem", "oi")] {
+                    field(name, text);
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    let error = does(&shared, click_at(1)).await;
+                    assert!(is_asked_why(error.clone(), "sends something") && !error.unwrap().contains("komme"), "{name} {text}");
+                }
+                // one that does not say how much it holds may hold a text, unless it is there to search
+                for (name, asked) in [("Stadt", true), ("Buscar", false)] {
+                    desk.lock().unwrap().widgets[0] = Widget { readable: false, ..widget(name, ENTRY, "") };
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    assert_eq!(is_asked_why(does(&shared, click_at(1)).await, "sends something"), asked, "{name}");
+                }
+                // however many fields stand before the one that holds it
+                let before = desk.lock().unwrap().widgets.clone();
+                let fields = |n| vec![widget("Stadt", ENTRY, ""); n];
+                desk.lock().unwrap().widgets = [fields(4), vec![before[1].clone()], fields(3), vec![widget("Nachricht", ENTRY, "ich komme morgen um zehn Uhr")]].concat();
+                asks(&shared, "revisa o que escrevi", &[]).await;
+                assert!(is_asked_why(does(&shared, click_at(4)).await, "sends something"));
+                desk.lock().unwrap().widgets = before;
+                // how the page marks it
+                field("Nachricht", "");
+                desk.lock().unwrap().widgets[2].about = &[("tag", "button"), ("class", "btn btn-danger")];
+                asks(&shared, "vê os arquivos", &[]).await;
+                assert!(is_asked_why(does(&shared, click_at(2)).await, "erases something"));
             });
         }
 

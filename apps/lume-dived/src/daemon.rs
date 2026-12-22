@@ -9620,6 +9620,8 @@ pub(crate) mod tests {
         let mut events = shared.lock().await.events_tx.subscribe();
         let id = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
+        // the request that is open is no order to write, and only that is looked at for a text there
+        shared.lock().await.asked = "escreve no firefox".into();
         for why in [
             "refused: pointer grabbed by the user",
             "refused: the target window does not have the focus",
@@ -13645,8 +13647,8 @@ sys.stdin.read()
             let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
             scene.elements = vec![Element { id: 7, ..element("Seguir", 80.0, 40.0, false) }];
             if with_field {
-                // editable and focused, and no bus to ask it again
-                scene.elements.push(Element { id: 8, role: "text", states: 1 << 7 | 1 << 12, ..element("Nome", 80.0, 200.0, false) });
+                // editable and focused, no bus to ask it again, and too far from the button to be what that sends
+                scene.elements.push(Element { id: 8, role: "text", states: 1 << 7 | 1 << 12, ..element("Nome", 80.0, 400.0, false) });
                 assert!(scene.focused_field().is_some());
             }
             Some(scene)
