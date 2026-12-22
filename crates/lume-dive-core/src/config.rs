@@ -2,8 +2,10 @@
 //! Persistent configuration for Lume Dive (100% subscription-only AI backends).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use lume_wm::DiveMode;
 use serde::{Deserialize, Serialize};
@@ -354,14 +356,26 @@ impl DiveConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> io::Result<()> {
+        static SAVES: AtomicU32 = AtomicU32::new(0);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        // Of its own for every save, so two at once never write into each other's.
+        let name = format!(".dive.json.{}.{}.tmp", std::process::id(), SAVES.fetch_add(1, Ordering::Relaxed));
+        let tmp = path.with_file_name(name);
+        let _ = fs::remove_file(&tmp);
+        let written = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+            .and_then(|()| fs::rename(&tmp, path));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        written
     }
 
     pub fn resolved_bin(&self, engine: DiveEngine) -> String {
@@ -409,6 +423,9 @@ mod tests {
         let config = DiveConfig::load_from(&path);
         assert!(!config.voice_enabled && !config.speaks(), "voice stays off until it is asked for");
         config.save_to(&path).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600, "only the user reads it, whatever it was before");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "nothing is left behind");
         let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let _ = fs::remove_dir_all(&dir);
         let before: serde_json::Value = serde_json::from_str(old).unwrap();

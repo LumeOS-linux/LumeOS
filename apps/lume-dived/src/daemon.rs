@@ -22,7 +22,7 @@ use lume_dive_core::config::{
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{
-    ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
+    CANCELLED, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, OFF_NOTICE, StepEntry,
 };
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{
@@ -41,7 +41,7 @@ use crate::actions::{
 };
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
-use crate::engine::{CANCELLED, ExecutionTier, TurnEvent, run_subscription_turn};
+use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::input_fallback::execute_fallback_batch;
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -100,6 +100,8 @@ impl LastCaptureBounds {
 
 pub(crate) struct SharedState {
     pub(crate) config: DiveConfig,
+    /// Where `config` is saved: `dive.json`.
+    config_file: std::path::PathBuf,
     pub(crate) status: DiveStatus,
     pub(crate) wm_state: WmState,
     pub(crate) lease: Option<DiveLeaseClient>,
@@ -168,6 +170,7 @@ impl SharedState {
         };
         Self {
             config,
+            config_file: lume_dive_core::paths::config_path(),
             status,
             wm_state: WmState::default(),
             lease: None,
@@ -218,6 +221,37 @@ impl SharedState {
         let _ = self
             .events_tx
             .send(DaemonEvent::OverlayUpdated { items });
+    }
+
+    /// What `dive.json` says of the voice now: only its file turns it on, never a request.
+    fn voice_on_file(&self) -> bool {
+        DiveConfig::load_from(&self.config_file).voice_enabled
+    }
+
+    /// Saves the settings, leaving the switch of the voice as the user has it in the file.
+    fn save_config(&self) {
+        let config = DiveConfig { voice_enabled: self.voice_on_file(), ..self.config.clone() };
+        if let Err(err) = config.save_to(&self.config_file) {
+            log::warn!("cannot save {}: {err}", self.config_file.display());
+        }
+    }
+
+    /// The voice was switched off while it ran: the session ends, and whatever it was doing.
+    fn cut_voice(&mut self) {
+        self.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        if let Some(brain) = &self.brain_tx {
+            let _ = brain.try_send(BrainInput::Stop);
+        }
+        if let Some(realtime) = &self.realtime_input {
+            let _ = realtime.try_send(SessionInput::Abort);
+        }
+        if let Some(stop) = self.voice_stop.take() {
+            let _ = stop.send(true);
+        }
+        self.status.voice_listening = false;
+        self.status.elevenlabs_ready = false;
+        let _ = self.events_tx.send(DaemonEvent::VoicePartial { text: String::new() });
+        let _ = self.events_tx.send(DaemonEvent::VoiceLevel { level: 0.0 });
     }
 
     /// Tells the HUD to open, or keeps it for when the HUD connects.
@@ -642,8 +676,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let st = shared.lock().await;
             DaemonReply::ok_payload(serde_json::to_value(&st.config).unwrap_or_default())
         }
-        ClientRequest::UpdateConfig { config } => {
+        ClientRequest::UpdateConfig { mut config } => {
             let mut st = shared.lock().await;
+            config.voice_enabled = st.config.voice_enabled && st.voice_on_file();
             let worker_changed = st.config.engine != config.engine
                 || st.config.gemini_model != config.gemini_model
                 || st.config.claude_model != config.claude_model
@@ -651,11 +686,8 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             st.status.engine = config.engine;
             st.status.mode = config.default_mode;
             st.status.voice_reply = config.speaks();
-            if !config.voice_enabled {
-                st.status.elevenlabs_ready = false;
-                if let Some(stop) = st.voice_stop.take() {
-                    let _ = stop.send(true);
-                }
+            if st.config.voice_enabled && !config.voice_enabled {
+                st.cut_voice();
             }
             if config.default_mode == DiveMode::Guide || !config.enabled {
                 // What was under way loses the controls now, as with `SetMode`.
@@ -673,7 +705,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 tokio::spawn(async move { cache.invalidate().await });
             }
             st.config = config.clone();
-            let _ = st.config.save();
+            st.save_config();
             if worker_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone(), config.engine);
@@ -701,7 +733,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let changed = st.config.engine != engine;
             st.status.engine = engine;
             st.config.engine = engine;
-            let _ = st.config.save();
+            st.save_config();
             if changed {
                 st.worker_pool.recycle_and_prewarm(st.config.clone(), engine);
             }
@@ -730,7 +762,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             {
                 let _ = tts.send(true);
             }
-            let _ = st.config.save();
+            st.save_config();
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
@@ -1210,7 +1242,7 @@ fn end_text_turn(st: &mut SharedState, seq: u64, ok: bool, summary: String) -> O
         () if summary == CANCELLED => "cancelled",
         () => "error",
     };
-    trace::emit("assistant.reply", json!({ "ok": ok, "text": text, "error": (!ok).then_some(&text) }));
+    trace::emit("assistant.reply", json!({ "ok": ok, "text": text, "error": (!ok).then_some(&text), "spoken": ok && st.config.speaks() }));
     trace::end_turn(outcome);
     Some((ok, summary))
 }
@@ -1805,7 +1837,10 @@ async fn act_batch_now(
             let mut st = shared.lock().await;
             update_wm_state(&mut st, snap);
         }
-        let st = shared.lock().await;
+        let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return DaemonReply::err(st.refuse_off());
+        }
         if st.status.mode != DiveMode::Act {
             return DaemonReply::err(
                 "dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control.",
@@ -1982,10 +2017,6 @@ pub(crate) const STOPPED: &str = "refused: stopped by the user";
 /// What the Dive gets while the user has not turned it on (it comes off).
 pub(crate) const DIVE_OFF: &str =
     "refused: the Dive is off; the user turns it on in the HUD settings (Control)";
-
-/// What the user reads after a turn that got [`DIVE_OFF`].
-const OFF_NOTICE: &str = "The Dive is off, so it did not act on the screen. To turn it on, open the settings \
-     (the sliders icon) and click \"Off: only looks\" in Control.";
 
 /// What asking for voice gets while `voice_enabled` is off.
 const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
@@ -3027,6 +3058,61 @@ mod tests {
         let config = DiveConfig { voice_reply: true, ..DiveConfig::default() };
         let fresh = SharedState::new(config, broadcast::channel(1).0);
         assert!(!fresh.status.voice_reply && !fresh.status.elevenlabs_ready);
+    }
+
+    #[tokio::test]
+    async fn only_the_file_turns_the_voice_on_and_off_it_goes_at_once() {
+        let (sock, seen) = fake_comp("voice-file", "ok");
+        let shared = acting(&sock);
+        let file = sock.with_file_name("dive.json");
+        let _ = fs::remove_file(&file);
+        shared.lock().await.config_file = file.clone();
+        let on_file = |config: &DiveConfig| config.save_to(&file).unwrap();
+        // a request cannot turn it on
+        let mut asked = shared.lock().await.config.clone();
+        asked.voice_enabled = true;
+        asked.voice_reply = true;
+        let update = |config: DiveConfig| dispatch_request(ClientRequest::UpdateConfig { config }, &shared);
+        assert_eq!(update(asked.clone()).await.payload.unwrap()["voice_enabled"], false);
+        assert_eq!(dispatch_request(ClientRequest::VoiceStart, &shared).await.error.as_deref(), Some(VOICE_OFF));
+        assert!(!DiveConfig::load_from(&file).voice_enabled);
+        // the user turned it on in the file: another setting does not undo it, and it waits for a restart
+        on_file(&asked);
+        assert_eq!(update(shared.lock().await.config.clone()).await.payload.unwrap()["voice_enabled"], false);
+        assert!(DiveConfig::load_from(&file).voice_enabled, "kept in the file");
+
+        // it runs, and is turned off in the file: the session and its step end
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (brain_tx, mut brain_rx) = mpsc::channel(4);
+        {
+            let mut st = shared.lock().await;
+            st.config.voice_enabled = true;
+            st.voice_stop = Some(stop_tx);
+            st.brain_tx = Some(brain_tx);
+            st.status.voice_listening = true;
+        }
+        asked.voice_enabled = false;
+        on_file(&asked);
+        let late = as_task(&shared, async {
+            update(shared.lock().await.config.clone()).await;
+            dispatch_ops(&shared, &key()).await
+        })
+        .await;
+        assert_eq!(late.unwrap_err(), STOPPED, "the step under way does nothing more");
+        assert_eq!(inputs(&seen), 0);
+        assert!(*stop_rx.borrow() && matches!(brain_rx.try_recv(), Ok(BrainInput::Stop)));
+        assert!(!shared.lock().await.status.voice_listening);
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_does_not_even_pretend_to_click() {
+        let (sock, _) = fake_comp("pretend", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        let batch = ClientRequest::McpActBatch { ops: key(), reason: None, coord_space: None };
+        assert_eq!(dispatch_request(batch, &shared).await.error.as_deref(), Some(DIVE_OFF));
+        let st = shared.lock().await;
+        assert!(st.overlays.is_empty() && st.status.phase == DivePhase::Idle);
     }
 
     #[tokio::test]

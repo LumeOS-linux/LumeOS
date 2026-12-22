@@ -9,6 +9,13 @@ use serde_json::Value;
 use crate::config::DiveEngine;
 use crate::overlay::OverlayItem;
 
+/// The answer of a turn that the user stopped.
+pub const CANCELLED: &str = "Cancelled by user.";
+
+/// The end of the answer of a turn that tried to act while the Dive is off.
+pub const OFF_NOTICE: &str = "The Dive is off, so it did not act on the screen. To turn it on, open the settings \
+     (the sliders icon) and click \"Off: only looks\" in Control.";
+
 /// High-level runtime state of `lume-dived`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

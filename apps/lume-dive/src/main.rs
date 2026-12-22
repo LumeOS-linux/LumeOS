@@ -31,7 +31,7 @@ use cosmic::widget::{Canvas, mouse_area, scrollable, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DivePhase, DiveStatus};
+use lume_dive_core::protocol::{CANCELLED, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
 
@@ -424,11 +424,16 @@ impl DiveApp {
         }
     }
 
-    /// Brings the prompt up, ready to type.
+    /// Brings the prompt up, ready to type. While the Dive works the keyboard stays with the
+    /// window: it may be typing there.
     fn open_composer(&mut self) {
         self.composer = true;
-        self.grab = true;
-        self.answering = false;
+        self.grab = !self.answering && !self.is_busy();
+    }
+
+    /// The bubble tells that the user took the controls back.
+    fn stopped(&self) -> bool {
+        self.bubble_bad && self.bubble_text.starts_with("Stopped (")
     }
 
     /// Shows `text` until the next prompt.
@@ -955,6 +960,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::ConfigUpdated { config } => {
                     self.config = config;
+                    return self.sync_panel();
                 }
                 DaemonEvent::OverlayUpdated { items } => {
                     if let Some(target) = items.iter().find_map(|it| match it {
@@ -984,6 +990,8 @@ impl Application for DiveApp {
                         return self.sync_panel();
                     }
                 }
+                // Esc twice has already said why it stopped.
+                DaemonEvent::TurnFinished { summary, .. } if summary == CANCELLED && self.stopped() => {}
                 DaemonEvent::TurnFinished { ok, summary } => {
                     self.answer(summary, !ok);
                     return self.sync_panel();
@@ -1047,6 +1055,10 @@ impl Application for DiveApp {
                 return Task::batch([self.sync_panel(), after(SEND_LATEST, Msg::SendPrompt)]);
             }
             Msg::SendPrompt => {
+                if self.outbox.is_some() && !self.leaving.is_empty() {
+                    // The new surface is late: the one with the keyboard goes first all the same.
+                    return Task::batch([self.drop_leaving(), after(HANDOVER, Msg::SendPrompt)]);
+                }
                 if let Some(prompt) = self.outbox.take() {
                     return cosmic::task::future(async move {
                         Msg::RequestResult(send_request(prompt).await)
@@ -2205,6 +2217,11 @@ mod tests {
         assert!(!hud.composer);
         hear(&mut hud, DaemonSignal::Event(DaemonEvent::HudOpenSettings));
         assert!(hud.settings_open && hud.composer);
+        // while the Dive answers, the keyboard is the window's
+        hud.answering = true;
+        hud.grab = false;
+        hear(&mut hud, shown(true));
+        assert!(hud.composer && hud.answering && !hud.grab);
     }
 
     #[test]
@@ -2235,6 +2252,10 @@ mod tests {
         assert!(hud.bubble_bad && hud.current_bubble().is_some());
         let _ = hud.update(Msg::RequestResult(Err("Voice is off for now".into())));
         assert_eq!(hud.current_bubble().as_deref(), Some("Voice is off for now"));
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::Aborted { reason: "DoubleEscape".into() }));
+        let summary = CANCELLED.to_string();
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::TurnFinished { ok: false, summary }));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Stopped (DoubleEscape)"));
         hud.answering = true;
         hear(&mut hud, DaemonSignal::Disconnected);
         assert!(!hud.answering && hud.current_bubble().unwrap().contains("lume-dived stopped"));

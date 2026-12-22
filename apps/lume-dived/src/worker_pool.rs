@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use lume_dive_core::config::{DiveConfig, DiveEngine};
 use lume_dive_core::overlay::OverlayItem;
-use lume_dive_core::protocol::StepEntry;
+use lume_dive_core::protocol::{CANCELLED, StepEntry};
 use lume_wm::{DiveMode, WmState};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,7 +34,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use crate::capture::CapturedFrame;
-use crate::engine::{CANCELLED, ExecutionTier, TurnEvent, build_prompt_envelope, process_stream_json_line};
+use crate::engine::{ExecutionTier, TurnEvent, build_prompt_envelope, process_stream_json_line};
 use crate::scene::Scene;
 
 static AGY_MCP_REGISTERED_POOL: AtomicBool = AtomicBool::new(false);
@@ -545,11 +545,13 @@ async fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
                 "stream-json",
                 "--output-format",
                 "stream-json",
-                "--dangerously-skip-permissions",
                 "--strict-mcp-config",
                 "--mcp-config",
             ]);
             cmd.arg(&empty_mcp);
+            // No tools, hooks or project files, as in `brain.rs`: it only answers with a plan, and a
+            // page it reads must not get a shell that could turn the Dive on.
+            cmd.args(["--tools", "", "--setting-sources", "", "--no-session-persistence"]);
             if let Some(m) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
                 cmd.args(["--model", m]);
             }
