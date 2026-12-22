@@ -709,7 +709,7 @@ async fn resolve_inner(
         if let Some(element) = scene.find_by_name(text).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") => {
-                    log::debug!("{}", privacy::without_addresses(&format!("name match for '{text}' failed ({err}); trying vision")));
+                    log::debug!("an element found by its name could not be aimed at; trying vision");
                 }
                 other => return other,
             }

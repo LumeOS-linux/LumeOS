@@ -5229,7 +5229,7 @@ sys.stdin.read()
         for (tool, arguments) in [("dive_act", json!({ "ops": [click] })), ("dive_look", json!({ "question": "o que é isto?" }))] {
             let result = run_voice_tool(&shared, tool, &arguments).await;
             out.push((format!("voice {tool}"), format!("{} {:?}", result.output, result.scene)));
-            out.push((format!("voice memory {tool}"), crate::eleven_realtime::remembered(tool, &arguments, &result.output)));
+            out.push((format!("voice memory {tool}"), crate::eleven_realtime::remembered(tool, &result.output)));
         }
         let (brain, input) = mpsc::channel(4);
         tokio::spawn(brain::run_brain(Arc::clone(&shared), config, input, Leash::default()));

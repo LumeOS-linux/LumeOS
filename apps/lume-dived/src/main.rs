@@ -231,16 +231,38 @@ async fn print_scene(check: bool) {
         let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
-                    println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, privacy::without_addresses(&e.name), live.covered_by.as_deref().map(privacy::without_addresses));
+                    println!("{}", check_line(live.hit_test, &e.role, &e.name, live.covered_by.is_some()));
                 }
                 live.hit_test
             }
-            Err(err) => {
-                println!("error    {} {:?}: {err}", e.role, privacy::without_addresses(&e.name));
+            Err(_) => {
+                println!("{}", check_line("error", &e.role, &e.name, false));
                 "error"
             }
         };
         *counts.entry(verdict).or_default() += 1;
     }
     println!("hit tests: {counts:?}");
+}
+
+/// One element of `--check`. Of what is over it only that it is there: it may be of a private window.
+fn check_line(verdict: &str, role: &str, name: &str, covered: bool) -> String {
+    let under = if covered { " under something else" } else { "" };
+    format!("{verdict:<8} {role} {:?}{under}", privacy::without_addresses(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::code_in;
+
+    #[test]
+    fn a_check_names_only_the_element_it_is_on() {
+        // R-SAIDAS2 S9
+        assert_eq!(check_line("covered", "button", "Pagar https://a.banco.com.br/segredo", true), "covered  button \"Pagar banco.com.br\" under something else");
+        assert_eq!(check_line("error", "link", "Ajuda", false), "error    link \"Ajuda\"");
+        let code = code_in("src");
+        let of = |file: &str| code.iter().find(|(name, _)| name == file).unwrap().1.clone();
+        assert!(!of("main.rs").contains("live.covered_by.as_deref()") && !of("actions.rs").contains("log::debug!(\"{"));
+    }
 }

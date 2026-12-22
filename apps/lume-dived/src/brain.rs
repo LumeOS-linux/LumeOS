@@ -171,11 +171,11 @@ async fn next_event(session: &mut Option<Session>) -> Result<Value, String> {
     }
 }
 
-type Running = (&'static str, Value, JoinHandle<RealtimeToolResult>);
+type Running = (&'static str, JoinHandle<RealtimeToolResult>);
 
 async fn finished(tool: &mut Option<Running>) -> RealtimeToolResult {
     match tool {
-        Some((_, _, handle)) => handle
+        Some((_, handle)) => handle
             .await
             .unwrap_or_else(|_| RealtimeToolResult::text(json!({ "ok": false, "error": "the step crashed" }))),
         None => std::future::pending().await,
@@ -351,7 +351,7 @@ impl Mind {
         self.working = false;
         self.discard |= self.asked.is_some();
         // The step under way stops where it is; its input was already refused by the generation.
-        if let Some((_, _, handle)) = self.tool.take() {
+        if let Some((_, handle)) = self.tool.take() {
             handle.abort();
         }
         (self.queued, self.parked) = (None, None);
@@ -416,14 +416,14 @@ impl Mind {
             trace::emit("voice.dropped", json!({ "why": "stopped before the step", "tool": name }));
             return;
         };
-        let (state, args) = (Arc::clone(&self.shared), arguments.clone());
-        let handle = tokio::spawn(async move { in_task(epoch, run_voice_tool(&state, name, &args)).await });
-        self.tool = Some((name, arguments, handle));
+        let state = Arc::clone(&self.shared);
+        let handle = tokio::spawn(async move { in_task(epoch, run_voice_tool(&state, name, &arguments)).await });
+        self.tool = Some((name, handle));
     }
 
     async fn result(&mut self, result: RealtimeToolResult) {
-        let Some((name, arguments, _)) = self.tool.take() else { return };
-        self.remember(remembered(name, &arguments, &result.output));
+        let Some((name, _)) = self.tool.take() else { return };
+        self.remember(remembered(name, &result.output));
         let mut message = format!("[RESULTADO de {name}] {}{}", result.output, self.screen(result.scene));
         if let Some(next) = self.queued.take() {
             message = format!("{message}\n{next}");
@@ -503,7 +503,7 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
             result = finished(&mut mind.tool) => mind.result(result).await,
         }
     }
-    if let Some((_, _, step)) = mind.tool.take()
+    if let Some((_, step)) = mind.tool.take()
         && leash.is_over()
     {
         step.abort();

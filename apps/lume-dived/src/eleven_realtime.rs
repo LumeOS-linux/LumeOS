@@ -653,8 +653,9 @@ impl Memory {
     }
 }
 
-/// Short words for the memory: what a tool did, not its whole output.
-pub(crate) fn remembered(name: &str, arguments: &Value, output: &str) -> String {
+/// Short words for the memory: what a tool did, not its whole output. Only what it says it did: the
+/// arguments may have what was typed.
+pub(crate) fn remembered(name: &str, output: &str) -> String {
     let out: Value = serde_json::from_str(output).unwrap_or_default();
     let what = out["done"]
         .as_array()
@@ -662,8 +663,8 @@ pub(crate) fn remembered(name: &str, arguments: &Value, output: &str) -> String 
         .filter(|s| !s.is_empty())
         .or_else(|| out["answer"].as_str().map(String::from))
         .or_else(|| out["error"].as_str().map(|e| format!("falhou: {e}")))
-        .unwrap_or_else(|| arguments.to_string());
-    let what: String = what.chars().take(240).collect();
+        .unwrap_or_else(|| if out["ok"] == json!(true) { "feito".into() } else { "sem resultado".into() });
+    let what: String = crate::privacy::outside(json!(what), false).as_str().unwrap_or_default().chars().take(240).collect();
     format!("Dive ({name}): {what}")
 }
 
@@ -720,7 +721,7 @@ pub async fn run_eleven_realtime_loop(
     // Audio of this sentence went out, so a dropped one has to be cleared.
     let mut sent_audio = false;
     let mut answer_by: Option<Instant> = None;
-    let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+    let mut calls: HashMap<String, String> = HashMap::new();
     let mut assistant_transcript = String::new();
     let mut user_transcript = String::new();
     // The user only asked it to stop: no more tools and no more answers until they speak again.
@@ -840,8 +841,8 @@ pub async fn run_eleven_realtime_loop(
             }
             Some((call_id, generation, result)) = results_rx.recv() => {
                 floor.pending_tools = floor.pending_tools.saturating_sub(1);
-                let (name, arguments) = calls.remove(&call_id).unwrap_or_default();
-                memory.add(remembered(&name, &arguments, &result.output));
+                let name = calls.remove(&call_id).unwrap_or_default();
+                memory.add(remembered(&name, &result.output));
                 let output = with_screen(&result.output, result.scene.as_deref());
                 screen = result.scene.or(screen);
                 if hush {
@@ -983,7 +984,7 @@ pub async fn run_eleven_realtime_loop(
                         }
                         voiceover.acting();
                         floor.pending_tools += 1;
-                        calls.insert(call_id.clone(), (name.clone(), arguments.clone()));
+                        calls.insert(call_id.clone(), name.clone());
                         let (results, generation) = (results_tx.clone(), wire.generation);
                         if hush {
                             let refused = RealtimeToolResult::text(json!({ "ok": false, "error": "the user said stop" }));
@@ -1034,7 +1035,6 @@ pub async fn run_eleven_realtime_loop(
                         if message.contains("no active response") || message.contains("not active") {
                             continue;
                         }
-                        log::warn!("Eleven Realtime error: {message}");
                         crate::trace::emit("voice.error", json!({ "error": message }));
                         let _ = event_tx.send(notice(message, true)).await;
                     }
@@ -1362,10 +1362,14 @@ mod tests {
 
     #[test]
     fn remembers_what_a_tool_did_in_few_words() {
-        let line = remembered("dive_act", &json!({}), r#"{"ok":true,"done":["clicked \"Buscar\""]}"#);
+        let line = remembered("dive_act", r#"{"ok":true,"done":["clicked \"Buscar\""]}"#);
         assert_eq!(line, "Dive (dive_act): clicked \"Buscar\"");
-        let line = remembered("dive_look", &json!({}), r#"{"answer":"Linha 2, coluna 3: 4"}"#);
+        let line = remembered("dive_look", r#"{"answer":"Linha 2, coluna 3: 4"}"#);
         assert!(line.ends_with("Linha 2, coluna 3: 4"));
+        // R-SAIDAS2 S9: a result with no words brings nothing else in their place
+        assert_eq!(remembered("dive_act", r#"{"ok":true}"#), "Dive (dive_act): feito");
+        assert_eq!(remembered("dive_act", "hunter2"), "Dive (dive_act): sem resultado");
+        assert!(!remembered("dive_look", r#"{"answer":"em https://a.banco.com.br/segredo"}"#).contains("segredo"));
     }
 
     #[tokio::test]
