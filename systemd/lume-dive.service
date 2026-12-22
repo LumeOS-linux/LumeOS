@@ -1,7 +1,7 @@
 [Unit]
 Description=Lume Dive native Wayland click-through guide canvas and HUD
-PartOf=graphical-session.target
-After=graphical-session.target lume-dived.service
+PartOf=graphical-session.target lume-comp-session.target
+After=graphical-session.target lume-comp-session.target lume-dived.service
 Wants=lume-dived.service
 
 [Service]
@@ -11,4 +11,4 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=graphical-session.target lume-comp-session.target
