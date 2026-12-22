@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::brake::{Action, Brake, Touch};
+use crate::brake::{Action, Brake, Escaped, MENU_GONE_WITHIN, Touch, held_by_a_menu, menu_owner};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
 use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
@@ -72,9 +72,9 @@ pub struct TurnGuard {
     /// Batches in a row of which nothing went out because the windows had changed, and how many there may be.
     held: usize,
     may_hold: usize,
-    /// Clicks and scrolls with something else under the pointer, in the whole request: neither a look nor another
-    /// step that works gives more of them.
-    missed: usize,
+    /// Clicks and scrolls with something else under the pointer, since a click last showed on the screen: neither
+    /// a look nor another step that works gives more of them.
+    pub(crate) missed: usize,
     last: Option<LastBatch>,
     /// The one Escape that goes out after the last try, so that no menu stays open.
     escape: Escape,
@@ -546,6 +546,18 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
     shared.lock().await.wm_state.clone()
+}
+
+/// The same, once the menu that the last Escape was for is gone. It has as long as before a click.
+async fn wm_after_escape(shared: &Arc<Mutex<SharedState>>) -> WmState {
+    let by = Instant::now() + MENU_GONE_WITHIN;
+    loop {
+        let wm = fresh_wm(shared).await;
+        if focused_window(&wm).is_some() || shared.lock().await.escaped != Escaped::Just || Instant::now() >= by {
+            return wm;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Rebuilds the scene of the focused window and traces it.
@@ -1779,7 +1791,9 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>)
 /// The window for a step that names no place and comes after another one: the one of `kept` or, when `opens`, a new
 /// one that it opened. Waits a moment for it to be in front, where a click may have to bring it. For any other the
 /// model looks again.
-async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
+///
+/// `escape`: it is one, which a menu of that window takes while no window is in front.
+async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, escape: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     let epoch = task_gen(shared).await;
     loop {
@@ -1791,8 +1805,11 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, know
         if let Some(front) = front {
             return Ok(Pinned::at(front));
         }
+        if escape && let Some(owner) = menu_owner(&wm).filter(|w| w.id == kept.window.id) {
+            return Ok(Pinned::anywhere(&owner.id));
+        }
         if Instant::now() >= deadline {
-            return Err(FRONT_CHANGED.into());
+            return Err(held_by_a_menu(&*shared.lock().await, Some(&kept.window.id)).unwrap_or(FRONT_CHANGED).into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1953,7 +1970,8 @@ async fn steps_now(
         st.broadcast_status();
     }
 
-    let wm = fresh_wm(shared).await;
+    // A key is for the window that has the keyboard again once the menu is gone.
+    let wm = if names_no_place(&steps[0]) && !is_escape(&steps[0]) { wm_after_escape(shared).await } else { fresh_wm(shared).await };
     let before = scene_for_lookup(shared, &wm).await;
     let mut intent = Vec::with_capacity(steps.len());
     for step in &steps {
@@ -1961,7 +1979,8 @@ async fn steps_now(
     }
     {
         let mut st = shared.lock().await;
-        if let Err(err) = st.guard(actor).admit_with(&intent, before.signature(), before.menu_open() && matches!(&steps[..], [step] if is_escape(step))) {
+        let closes_menu = matches!(&steps[..], [step] if is_escape(step)) && (before.menu_open() || st.menu_seen().is_some());
+        if let Err(err) = st.guard(actor).admit_with(&intent, before.signature(), closes_menu) {
             trace::emit("guard.refused", json!({ "intent": intent, "error": err }));
             return Report { scene: Some(before), ..Report::fail(err) };
         }
@@ -1976,14 +1995,20 @@ async fn steps_now(
         let mut st = shared.lock().await;
         // The windows of the screen that goes with the answer.
         let front = focused_window(&wm).map(Pinned::at);
-        if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
+        // With a menu of GTK or Qt open no window is in front, and Escape is what closes it.
+        let menu = st.menu_seen().filter(|_| front.is_none() && steps.first().is_some_and(is_escape)).map(|w| Pinned::anywhere(&w.id));
+        if menu.is_some() {
+            began = menu;
+        } else if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
             // It gets the screen of now with the answer.
-            st.looked = Some(before.window_id.clone());
+            let why = held_by_a_menu(&st, st.last_seen()).filter(|_| front.is_none()).unwrap_or(LOOK_AGAIN);
+            st.looks_at(Some(before.window_id.clone()));
             drop(st);
-            trace::emit("step.held", json!({ "intent": intent, "error": LOOK_AGAIN }));
-            return Report { scene: Some(before), ..Report::fail(LOOK_AGAIN) };
+            trace::emit("step.held", json!({ "intent": intent, "error": why }));
+            return Report { scene: Some(before), ..Report::fail(why) };
+        } else {
+            began = front;
         }
-        began = front;
     }
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
@@ -2146,7 +2171,7 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
-    st.looked = Some(after.window_id.clone());
+    st.looks_at(Some(after.window_id.clone()));
     if !after.menu_open() {
         st.menu_came = None;
     } else if !before.menu_open() {
@@ -2157,6 +2182,9 @@ async fn steps_now(
     }
     if report.error.as_deref() == Some(POINTER_ELSEWHERE) {
         st.guard(actor).missed += 1;
+    } else if report.ok() && matches!(steps.last(), Some(Step::Click { .. })) && report.fates.last() == Some(&Fate::Seen) {
+        // A click that shows on the screen: it gets somewhere.
+        st.guard(actor).missed = 0;
     }
     // A step held back for another window in front is no failed try: the same one may be right after a look. But
     // that has an end as well.
@@ -2365,7 +2393,7 @@ async fn run_step(
         Step::Scroll { at, reach, pace } => {
             let ((x, y), window) = if at.is_empty() {
                 let front = match (&before, &began) {
-                    (Some(before), _) => Some(follow(shared, before, before.opens, &hand.known).await?),
+                    (Some(before), _) => Some(follow(shared, before, before.opens, false, &hand.known).await?),
                     (None, Some(began)) => Some(began.clone()),
                     (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at),
                 };
@@ -2501,7 +2529,7 @@ async fn run_step(
             let left = |err: String| if after_text { left_written(err) } else { err };
             let window = match (&before, began) {
                 // A key right after a click is for what was clicked, and for nothing that came of it.
-                (Some(before), _) => follow(shared, before, before.opens && before.click.is_none(), &hand.known).await.map_err(left)?,
+                (Some(before), _) => follow(shared, before, before.opens && before.click.is_none(), is_escape(step), &hand.known).await.map_err(left)?,
                 (None, Some(began)) => began,
                 (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at).ok_or(NO_FRONT)?,
             };

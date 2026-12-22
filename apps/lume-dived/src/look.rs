@@ -253,7 +253,7 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
     let out = match answer {
         Ok(answer) => {
             let mut st = shared.lock().await;
-            st.looked = Some(window_id.clone());
+            st.looks_at(Some(window_id.clone()));
             place(answer, &frame, &mut st.marks, window_id)
         }
         Err(error) => json!({ "ok": false, "error": error }),

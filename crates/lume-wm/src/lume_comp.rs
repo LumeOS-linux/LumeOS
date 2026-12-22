@@ -789,11 +789,15 @@ impl DiveLeaseClient {
 
     /// Whether the `lume-comp` at `path` can do all of [`NEEDED`]. It is asked with a lease that only looks, which
     /// is given back at once: that one sends nothing, moves no focus, and needs no Dive that is on. An error says
-    /// that nobody knows.
+    /// that nobody knows. The user may wait for it, so all of it has the time of one request, and nobody waits
+    /// until it is given back.
     pub async fn can_act_at(path: &Path) -> io::Result<bool> {
-        match Self::acquire_at(path, DiveMode::Guide, "lume-dived").await {
-            Ok(lease) => {
-                let _ = lease.release().await;
+        let asked = tokio::time::timeout(IO_TIMEOUT, Self::acquire_at(path, DiveMode::Guide, "lume-dived")).await;
+        match asked.unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "lume-comp did not answer"))) {
+            Ok(mut lease) => {
+                // Said before anything else is asked for. It ends with its connection too, which closes here.
+                let back = serde_json::to_string(&WmRequest::DiveRelease { lease_id: lease.lease_id }).map_err(io::Error::other)?;
+                let _ = lease.writer.try_write(format!("{back}\n").as_bytes());
                 Ok(true)
             }
             Err(err) if err.kind() == io::ErrorKind::Unsupported || err.to_string().contains("unknown variant `dive_") => Ok(false),
@@ -1867,6 +1871,33 @@ mod tests {
             let _ = std::fs::remove_file(&sock);
         }
         assert!(DiveLeaseClient::can_act_at(&temp_sock("can-act-nobody")).await.is_err());
+    }
+
+    /// "Turn on" waits for it: 2 s for the way there, 2 s for the answer and 2 s for the way back were 6 s of nothing.
+    #[tokio::test]
+    async fn what_lume_comp_can_do_is_known_within_the_time_of_one_request() {
+        let all = r#"{"ok":true,"lease_id":7,"features":["pinned_target","dive_turn","pointer_confirmed"]}"#;
+        // it says all that it can and never answers to the release, or it says nothing at all
+        for (name, first, can, most) in [("mute-release", Some(all), Some(true), IO_TIMEOUT / 2), ("mute", None, None, IO_TIMEOUT * 3 / 2)] {
+            let sock = temp_sock(&format!("can-act-{name}"));
+            let _ = std::fs::remove_file(&sock);
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                lines.next_line().await.unwrap();
+                if let Some(first) = first {
+                    w.write_all(format!("{first}\n").as_bytes()).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+            let began = std::time::Instant::now();
+            let said = tokio::time::timeout(IO_TIMEOUT * 4, DiveLeaseClient::can_act_at(&sock)).await.expect("it ends");
+            assert_eq!(said.ok(), can, "{name}");
+            assert!(began.elapsed() < most, "{name}: {:?}", began.elapsed());
+            let _ = std::fs::remove_file(&sock);
+        }
     }
 
     #[tokio::test]

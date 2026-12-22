@@ -29,22 +29,23 @@ fn comp_at(path: &Path, features: &'static [&'static str]) -> tokio::task::JoinH
     })
 }
 
-/// What `run_daemon` does with the file and with lume-comp, in the same order.
-async fn start(name: &str, text: &str) -> (Arc<Mutex<SharedState>>, PathBuf, PathBuf) {
-    A11Y_ASKED.set(0);
-    let (shared, file) = started_with(name, text);
+/// The `dive.json` of a session that is about to begin, and where its lume-comp is going to be.
+fn session_with(name: &str, text: &str) -> (PathBuf, PathBuf) {
+    let file = started_with(name, "{}").1;
+    fs::write(&file, text).unwrap();
     let socket = file.with_file_name("comp.sock");
-    {
-        let mut st = shared.lock().await;
-        st.comp = LumeCompBackend::with_socket(&socket);
-        st.config.claude_bin = Some(FakeCli::mute(name).bin);
-    }
-    (shared, file, socket)
+    (file, socket)
 }
 
-async fn go(shared: &Arc<Mutex<SharedState>>, socket: &Path) {
-    wake_soon(shared).await;
-    spawn_compositor_watcher(Arc::clone(shared), socket.to_path_buf());
+/// The daemon as `run_daemon` starts it, with that file and that lume-comp.
+async fn go(name: &str, file: &Path, socket: &Path) -> Arc<Mutex<SharedState>> {
+    A11Y_ASKED.set(0);
+    start_from(file, |st| {
+        st.settings_file = file.to_path_buf();
+        st.comp = LumeCompBackend::with_socket(socket);
+        st.config.claude_bin = Some(FakeCli::mute(name).bin);
+    })
+    .await
 }
 
 fn on_now() -> String {
@@ -63,9 +64,9 @@ async fn in_time(shared: &Arc<Mutex<SharedState>>, is: impl Fn(&SharedState) -> 
 
 #[tokio::test]
 async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_are_asked_to_describe_themselves() {
-    let (shared, file, socket) = start("start-on", &on_now()).await;
+    let (file, socket) = session_with("start-on", &on_now());
     comp_at(&socket, &lume_wm::lume_comp::NEEDED);
-    go(&shared, &socket).await;
+    let shared = go("start-on", &file, &socket).await;
     assert!(in_time(&shared, |st| !st.deaf && !st.wm_state.windows.is_empty()).await, "it hears lume-comp and sees the windows");
     let st = shared.lock().await;
     assert_eq!((st.config.enabled, st.switch.is_on(), st.status.off_notice.as_deref(), st.mode()), (true, true, None, DiveMode::Act));
@@ -73,9 +74,9 @@ async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_ar
     drop(st);
     // a yes given under other safety rules, or a no: it is off, and asks no app for anything
     for (name, text) in [("start-old-yes", r#"{"enabled": true, "default_mode": "act"}"#), ("start-no", r#"{"enabled": false}"#)] {
-        let (shared, file, socket) = start(name, text).await;
+        let (file, socket) = session_with(name, text);
         comp_at(&socket, &lume_wm::lume_comp::NEEDED);
-        go(&shared, &socket).await;
+        let shared = go(name, &file, &socket).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!shared.lock().await.config.enabled, "{name}");
         assert_eq!((saved(&file)["enabled"].clone(), A11Y_ASKED.get()), (json!(false), 0), "{name}");
@@ -84,8 +85,8 @@ async fn a_file_that_says_on_brings_the_dive_up_on_with_no_click_and_the_apps_ar
 
 #[tokio::test]
 async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_it_is_there() {
-    let (shared, file, socket) = start("start-first", &on_now()).await;
-    go(&shared, &socket).await;
+    let (file, socket) = session_with("start-first", &on_now());
+    let shared = go("start-first", &file, &socket).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     {
         let st = shared.lock().await;
@@ -102,9 +103,9 @@ async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_
 #[tokio::test]
 async fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why() {
     for (name, features) in [("start-comp26", &["pinned_target", "dive_turn"][..]), ("start-comp25", &[][..])] {
-        let (shared, file, socket) = start(name, &on_now()).await;
+        let (file, socket) = session_with(name, &on_now());
         comp_at(&socket, features);
-        go(&shared, &socket).await;
+        let shared = go(name, &file, &socket).await;
         assert!(in_time(&shared, |st| !st.config.enabled).await, "{name}");
         let st = shared.lock().await;
         assert_eq!((st.switch.is_on(), st.deaf, st.status.off_notice.as_deref()), (false, true, Some(NEEDS_UPDATE)), "{name}");
