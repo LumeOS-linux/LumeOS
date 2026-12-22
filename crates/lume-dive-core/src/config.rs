@@ -46,10 +46,10 @@ pub const GEMINI_OFF: &str = "Gemini is off for now, because its app can't be ke
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiveEngine {
-    /// Google AI subscription via local `agy` CLI (default).
-    #[default]
+    /// Google AI subscription via local `agy` CLI.
     Gemini,
-    /// Claude subscription via local `claude` CLI.
+    /// Claude subscription via local `claude` CLI (default).
+    #[default]
     Claude,
 }
 
@@ -240,7 +240,7 @@ const fn default_jpeg_quality() -> u8 {
 impl Default for DiveConfig {
     fn default() -> Self {
         Self {
-            engine: DiveEngine::Gemini,
+            engine: DiveEngine::default(),
             default_mode: default_mode(),
             gemini_model: default_gemini_model(),
             gemini_smart_model: default_gemini_smart_model(),
@@ -389,6 +389,9 @@ mod tests {
     fn the_dive_comes_off_and_a_save_keeps_what_the_user_chose() {
         // R2-D5: a new account, an empty or old file, all mean off
         assert!(!DiveConfig::default().enabled);
+        assert_eq!(DiveConfig::default().engine, DiveEngine::Claude, "nobody starts with an engine that is off");
+        let saved: DiveConfig = serde_json::from_str(r#"{"engine": "gemini"}"#).unwrap();
+        assert_eq!(saved.engine, DiveEngine::Gemini, "a saved choice stays");
         let old: DiveConfig = serde_json::from_str("{}").unwrap();
         assert!(!old.enabled);
         assert_eq!(serde_json::to_value(&old).unwrap()["enabled"], false);

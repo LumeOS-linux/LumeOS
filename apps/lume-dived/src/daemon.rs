@@ -24,7 +24,7 @@ use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
-use lume_dive_core::safety::is_window_blocked;
+use lume_dive_core::safety::{TERMINALS_OFF, is_terminal, is_window_blocked};
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
     subscribe_dive_events_at,
@@ -860,6 +860,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 }
                 st.comp.clone()
             };
+            if let Some(why) = shows_a_terminal(&shared.lock().await.wm_state, &action) {
+                return DaemonReply::err(why);
+            }
             if !is_allowed_window_action(&action) {
                 trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
                 return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
@@ -1037,6 +1040,29 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
+/// A terminal by its `app_id` or class, or by the program behind it: both `foot --app-id=x` and an
+/// unnamed window are caught by the second.
+pub(crate) fn is_terminal_window(w: &lume_wm::WmWindow) -> bool {
+    is_terminal(&w.app_id)
+        || w.pid > 0
+            && fs::read_link(format!("/proc/{}/exe", w.pid))
+                .is_ok_and(|exe| exe.file_name().is_some_and(|name| is_terminal(&name.to_string_lossy())))
+}
+
+/// Why a window action is refused when it would bring a terminal up. Putting one away is fine.
+fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
+    use lume_wm::WmAction as A;
+    let (A::FocusWindow { id }
+    | A::RestoreWindow { id }
+    | A::MoveWindowToWorkspace { id, .. }
+    | A::ToggleFloat { id }
+    | A::ToggleFullscreen { id }) = action
+    else {
+        return None;
+    };
+    wm.windows.iter().any(|w| w.id == *id && is_terminal_window(w)).then_some(TERMINALS_OFF)
+}
+
 fn command_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -1200,7 +1226,8 @@ async fn start_prompt_turn(
                 let existing_win = st.wm_state.windows.iter().find(|w| {
                     let app_l = w.app_id.to_ascii_lowercase();
                     let title_l = w.title.to_ascii_lowercase();
-                    match_tokens
+                    // a terminal whose title says "chrome" is still a terminal
+                    !is_terminal_window(w) && match_tokens
                         .iter()
                         .any(|tok| app_l.contains(tok) || title_l.contains(tok))
                 });
@@ -1534,13 +1561,14 @@ async fn run_claude_skydive_loop(
         let mut mutated_ui = false;
         if mode == DiveMode::Act {
             if let Some(ref open) = plan.open {
-                let _ = execute_mcp_open(
-                    &shared,
-                    open.url.clone(),
-                    open.app.clone(),
-                    open.args.clone(),
-                )
-                .await;
+                let opened =
+                    execute_mcp_open(&shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
+                // The user must read why nothing opened, not "opening it".
+                if let Some(err) = opened.error {
+                    overall_ok = false;
+                    final_say = err;
+                    break;
+                }
                 mutated_ui = true;
             }
             if let Some(ref win_val) = plan.window
@@ -1548,7 +1576,15 @@ async fn run_claude_skydive_loop(
                 && is_allowed_window_action(&act)
                 && shared.lock().await.may_act(epoch)
             {
-                let comp = { shared.lock().await.comp.clone() };
+                let (comp, terminal) = {
+                    let st = shared.lock().await;
+                    (st.comp.clone(), shows_a_terminal(&st.wm_state, &act))
+                };
+                if let Some(why) = terminal {
+                    overall_ok = false;
+                    final_say = why.into();
+                    break;
+                }
                 let _ = comp.send_action(act).await;
                 mutated_ui = true;
             }
@@ -1942,6 +1978,10 @@ pub(crate) async fn dispatch_ops(
                 trace::emit("input.fallback", json!({ "reason": err.to_string() }));
             });
             shared.lock().await.set_lease_active(false);
+            // Here no compositor checks where the input lands, so a terminal must not even be there.
+            if !ops.is_empty() && wm.windows.iter().any(|w| !w.minimized && is_terminal_window(w)) {
+                return Err(TERMINALS_OFF.into());
+            }
             return execute_fallback_batch(ops, &wm)
                 .await
                 .map(|()| "uinput")
@@ -1998,11 +2038,16 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w)) {
             return Err(format!("refused: '{}' is on the sensitive-app blocklist", w.app_id));
         }
+        let under = focused
+            .filter(|w| shown(w) && inside(w))
+            .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
+            .or_else(|| wm.windows.iter().filter(shown).find(inside));
+        // Every point, not only the first: a right click and "paste" runs a command too.
+        if under.is_some_and(is_terminal_window) {
+            return Err(TERMINALS_OFF.into());
+        }
         if target.is_none() {
-            target = focused
-                .filter(|w| shown(w) && inside(w))
-                .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
-                .or_else(|| wm.windows.iter().filter(shown).find(inside));
+            target = under;
             needs_focused |= target.is_none();
         }
     }
@@ -2012,6 +2057,9 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         };
         if blocked(win) {
             return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
+        }
+        if is_terminal_window(win) {
+            return Err(TERMINALS_OFF.into());
         }
         target = target.or(Some(win));
     }
@@ -2521,7 +2569,7 @@ mod tests {
         st.config.enabled = true;
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
-            windows: vec![window("1", "foot", (0, 0, 800, 600), true)],
+            windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
             focused_window: Some("1".into()),
             ..WmState::default()
         };
@@ -2811,6 +2859,57 @@ mod tests {
         wm.windows.iter_mut().for_each(|w| w.focused = false);
         assert!(input_target(&wm, &config, &bare[0]).unwrap_err().contains("no focused window"));
         assert_eq!(input_target(&wm, &config, &[]), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn the_dive_never_touches_a_terminal() {
+        // an old dive.json brings its own list of blocked apps, without terminals
+        let config = DiveConfig { blocked_app_ids: vec!["bitwarden".into()], ..DiveConfig::default() };
+        let mut hidden = window("30", "notes", (0, 900, 800, 100), false);
+        let mut other = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        hidden.pid = other.id();
+        let mut wm = WmState {
+            windows: vec![window("10", "firefox", (0, 0, 800, 600), true), window("20", "lume-term", (800, 0, 800, 600), false), hidden],
+            focused_window: Some("10".into()),
+            ..WmState::default()
+        };
+        let click = |x, y, button| DiveInputOp::PointerClick { x: Some(x), y: Some(y), button, count: 1 };
+        let (left, right) = (lume_wm::DiveMouseButton::Left, lume_wm::DiveMouseButton::Right);
+        let refused = |wm: &WmState, ops: &[DiveInputOp]| input_target(wm, &config, ops) == Err(TERMINALS_OFF.to_string());
+        assert!(refused(&wm, &[click(900.0, 100.0, left)]));
+        assert!(refused(&wm, &[click(900.0, 100.0, right)]));
+        assert!(refused(&wm, &[click(100.0, 100.0, left), click(900.0, 100.0, right)]), "the second point too");
+        assert!(refused(&wm, &[DiveInputOp::PointerMoveAbs { x: 900.0, y: 100.0 }]));
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 100.0, left)]), Ok(Some("10".into())), "the browser beside it");
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 950.0, left)]), Ok(Some("30".into())), "a program that is no terminal");
+
+        wm.focused_window = Some("20".into());
+        for op in [
+            DiveInputOp::TypeText { text: "id".into() },
+            DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "shift".into(), "v".into()] },
+            DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 },
+            DiveInputOp::PointerClick { x: None, y: None, button: right, count: 1 },
+        ] {
+            assert!(refused(&wm, &[op.clone()]), "{op:?}");
+        }
+        use lume_wm::WmAction as A;
+        assert_eq!(shows_a_terminal(&wm, &A::FocusWindow { id: "20".into() }), Some(TERMINALS_OFF));
+        assert_eq!(shows_a_terminal(&wm, &A::RestoreWindow { id: "20".into() }), Some(TERMINALS_OFF));
+        assert_eq!(shows_a_terminal(&wm, &A::FocusWindow { id: "10".into() }), None);
+        assert_eq!(shows_a_terminal(&wm, &A::MinimizeWindow { id: "20".into() }), None);
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[tokio::test]
+    async fn no_input_reaches_a_terminal_and_the_user_reads_why() {
+        let (sock, seen) = fake_comp("terminal", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state.windows[0].app_id = "foot".into();
+        assert_eq!(dispatch_ops(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
+        assert_eq!(inputs(&seen), 0);
+        let opened = execute_mcp_open(&shared, None, Some("terminal".into()), Vec::new()).await;
+        assert_eq!(opened.error.as_deref(), Some(TERMINALS_OFF));
     }
 
     #[test]

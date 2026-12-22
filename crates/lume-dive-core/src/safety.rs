@@ -45,6 +45,26 @@ pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool
         || title_lower.contains("pinentry")
 }
 
+/// Why the Dive stays out of terminals, for the user.
+pub const TERMINALS_OFF: &str = "Dive does not open or use terminals: a page could trick it into running commands on your computer";
+
+/// Whether an `app_id`, an X11 class or a program name is a terminal's. A terminal runs whatever is
+/// typed or pasted into it, so this list is fixed: no setting, old or new, takes a name off it.
+pub fn is_terminal(name: &str) -> bool {
+    // "term" covers xterm, lume-term, wezterm, gnome-terminal, terminator, terminology and so on.
+    const PARTS: [&str; 11] = [
+        "term", "ghostty", "kitty", "alacritty", "konsole", "ptyxis", "rxvt", "tilix", "yakuake", "guake", "tilda",
+    ];
+    // Too short to look for inside other names.
+    const WORDS: [&str; 14] = [
+        "foot", "footclient", "st", "stterm", "kgx", "console", "rio", "warp", "tabby", "hyper", "blackbox",
+        "contour", "havoc", "sakura",
+    ];
+    let name = name.to_lowercase();
+    PARTS.iter().any(|part| name.contains(part))
+        || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +79,21 @@ mod tests {
         assert!(is_window_blocked("polkit-gnome-authentication-agent-1", "Authenticate", &cfg));
         assert!(!is_window_blocked("firefox", "Rust docs", &cfg));
         assert!(!is_window_blocked("com.mitchellh.ghostty", "cargo test", &cfg));
+    }
+
+    #[test]
+    fn knows_terminals_by_app_id_class_and_program() {
+        for name in [
+            "lume-term", "com.lumeos.Term", "foot", "footclient", "org.codeberg.dnkl.foot", "kitty", "com.mitchellh.ghostty",
+            "Alacritty", "org.wezfurlong.wezterm", "org.kde.konsole", "org.gnome.Terminal", "gnome-terminal-server",
+            "org.gnome.Ptyxis", "org.gnome.Console", "kgx", "XTerm", "URxvt", "st-256color", "Tilix", "xfce4-terminal",
+            "com.system76.CosmicTerm", "dev.warp.Warp", "com.raggesilver.BlackBox", "terminator",
+        ] {
+            assert!(is_terminal(name), "{name}");
+        }
+        for name in ["", "firefox", "google-chrome", "lume-files", "lume-edit", "lume-calc", "asterly-pyxis", "org.gnome.TextEditor", "steam", "footage"] {
+            assert!(!is_terminal(name), "{name}");
+        }
     }
 
     #[test]

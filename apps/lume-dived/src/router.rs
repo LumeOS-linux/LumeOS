@@ -404,9 +404,6 @@ fn match_app_launch_reflex(lower: &str, aliases: &[AppAlias]) -> Option<ReflexAc
             Some(("Chrome", "chrome", &["chrome", "chromium"]))
         }
         "firefox" | "navegador" | "browser" => Some(("Firefox", "firefox", &["firefox"])),
-        "terminal" | "term" | "console" => {
-            Some(("Terminal", "terminal", &["lume-term", "ghostty", "kitty", "alacritty"]))
-        }
         "arquivos" | "files" | "gerenciador de arquivos" => {
             Some(("Files", "files", &["lume-files", "nautilus", "dolphin"]))
         }
@@ -487,6 +484,13 @@ mod tests {
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { ref command, .. })
                 if command == "asterly-pyxis"
         ));
+    }
+
+    #[test]
+    fn a_terminal_is_no_builtin_reflex() {
+        for said in ["abre o terminal", "abre o console", "open terminal", "vai pro term"] {
+            assert!(!matches!(route_prompt(said, true, &[]), RouteDecision::Reflex(_)), "{said}");
+        }
     }
 
     #[test]

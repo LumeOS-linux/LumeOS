@@ -17,14 +17,14 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
-use lume_dive_core::safety::is_window_blocked;
+use lume_dive_core::safety::{TERMINALS_OFF, is_window_blocked};
 use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{SharedState, as_task, dispatch_ops, native_input, remap_point, task_gen, update_wm_state};
+use crate::daemon::{SharedState, as_task, dispatch_ops, is_terminal_window, native_input, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
@@ -795,7 +795,13 @@ async fn press(
         && count == 1
         && !native_input(shared).await
     {
-        let client = { shared.lock().await.scene_client.clone() };
+        let client = {
+            let st = shared.lock().await;
+            if focused_window(&st.wm_state).is_some_and(is_terminal_window) {
+                return Err(TERMINALS_OFF.into());
+            }
+            st.scene_client.clone()
+        };
         let started = Instant::now();
         let outcome = client.activate(element).await;
         trace::emit(
