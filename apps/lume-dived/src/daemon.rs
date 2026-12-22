@@ -1910,8 +1910,9 @@ const fn has_slow_model(engine: DiveEngine) -> bool {
 fn after_the_fast_model(story: &str, prompt: &str) -> String {
     format!(
         "<already_tried>\nWritten by Lume Dive. Another model began this request and could not finish it. This is all that \
-         went out, in order:\n{story}Go on from the screen as it is now, and do only what is left. Nothing above that was done, \
-         sent or is unknown may be done again, not even in another way.\n</already_tried>\n\n{prompt}"
+         it tried, in order:\n{}Go on from the screen as it is now, and do only what is left. Nothing above that was done, \
+         sent or is unknown may be done again, not even in another way.\n</already_tried>\n\n{prompt}",
+        if story.is_empty() { "nothing: it only looked\n" } else { story }
     )
 }
 
@@ -3092,7 +3093,7 @@ async fn run_claude_skydive_loop(
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
     let mut log = TurnLog::default();
-    // The last failure is of an action, and every try the Fast loop has for it is gone.
+    // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
     let mut stopped = false;
@@ -3249,6 +3250,7 @@ async fn run_claude_skydive_loop(
             if mode == DiveMode::Act && plan.continue_loop {
                 if step_idx + 1 == MAX_LOOKS {
                     log.trouble = Some(if log.done.is_empty() { in_plain_words(OUT_OF_LOOKS) } else { TOO_MANY_LOOKS });
+                    gave_up = true;
                 }
                 tokio::time::sleep(Duration::from_millis(280)).await;
                 continue;
@@ -3307,7 +3309,7 @@ async fn run_claude_skydive_loop(
                 break;
             }
             Err(Halted::Retry { error, left, changed }) => {
-                if !log.goes_on_after(&error, &left, changed.as_deref()) {
+                if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
                     gave_up = error != REPEATED && error != BROKEN_PLAN;
                     break;
                 }
@@ -3331,6 +3333,7 @@ async fn run_claude_skydive_loop(
                     }
                 } else if step_idx + 1 == MAX_LOOKS {
                     log.trouble = Some(TOO_MANY_LOOKS);
+                    gave_up = true;
                 }
             }
         }
@@ -5825,6 +5828,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn out_of_looks_the_request_goes_on_and_nothing_pressed_in_doubt_does() {
+        let looks = r#"{"say":"Olhando.","continue_loop":true}"#;
+        let click = r#"{"say":"Cliquei.","ops":[{"type":"click","x":50,"y":50}],"continue_loop":true}"#;
+        // only looking: there is nothing to do twice
+        let (model, asked) = both_models("looks", &[looks], "Achei.");
+        let turn = told_for("looks", "clica no botão azul", &model, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, "Achei."));
+        assert!(told_slow(&asked).unwrap().contains("nothing: it only looked"));
+        // a click nobody saw work: the slow model could press the same thing by another way
+        let (model, asked) = both_models("looks-click", &[click, looks], "Feito.");
+        let turn = told_for("looks-click", "clica no botão azul", &model, None, |_| ()).await;
+        assert!(!turn.ok && turn.inputs == 1 && told_slow(&asked).is_none(), "{}", turn.summary);
+    }
+
+    #[tokio::test]
     async fn only_a_step_that_did_not_go_out_is_taken_further() {
         let click = r#"{"say":"Cliquei.","ops":[{"type":"click","x":50,"y":50}]}"#;
         let broken = r#"{"say":"Pronto!","ops":[{"type":"cl"#;
@@ -6081,8 +6099,12 @@ mod tests {
             assert!(!turn.ok && turn.summary.contains("O que fiz: rolei para baixo"), "{second}: {}", turn.summary);
             assert!(!turn.summary.contains("enviei") && turn.spoken.is_empty(), "{second}");
         }
-        let turn = told_for("long", "o que tem embaixo?", &answering(&[&scroll, r#"{"say":"Olhando.","continue_loop":true}"#]), None, |_| ()).await;
-        assert_eq!((turn.ok, turn.summary.as_str()), (false, format!("Não terminei: {TOO_MANY_LOOKS}. O que fiz: rolei para baixo.").as_str()));
+        // Out of looks, the slow model goes on with it and knows what ran.
+        let (model, asked) = both_models("long", &[&scroll, r#"{"say":"Olhando.","continue_loop":true}"#], "Achei embaixo.");
+        let turn = told_for("long", "o que tem embaixo?", &model, None, |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, "Achei embaixo."));
+        let got = told_slow(&asked).expect("the slow model is asked");
+        assert!(got.contains("1. ") && got.contains("do NOT do it again"), "{got}");
         let said: String = turn.shown.iter().filter_map(|e| if let DaemonEvent::AssistantDelta { text } = e { Some(text.as_str()) } else { None }).collect();
         assert!(!said.contains("Rolei.") && !said.contains("Olhando."), "after an action nothing of it is shown: {said}");
     }

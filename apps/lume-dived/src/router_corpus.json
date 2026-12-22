@@ -265,6 +265,7 @@
     "category": "direct",
     "prompt": "monte um esquema no excalidraw das integrações da VFR",
     "expected": "model:fast",
+    "was": "model:deep",
     "destructive": false,
     "debatable": false,
     "reason": "One drawing in one app"
@@ -274,6 +275,7 @@
     "category": "direct",
     "prompt": "compara esses dois planos e me diz qual compensa mais",
     "expected": "model:fast",
+    "was": "model:deep",
     "destructive": false,
     "debatable": false,
     "reason": "One question about what is on the screen"
@@ -283,6 +285,7 @@
     "category": "direct",
     "prompt": "busca os chamados abertos do cliente no movidesk",
     "expected": "model:fast",
+    "was": "model:deep",
     "destructive": false,
     "debatable": false,
     "reason": "One search in one site"
@@ -292,6 +295,7 @@
     "category": "direct",
     "prompt": "refatora essa função em rust para ficar mais limpa",
     "expected": "model:fast",
+    "was": "model:deep",
     "destructive": false,
     "debatable": false,
     "reason": "One request in one app"
@@ -1183,6 +1187,7 @@
     "category": "question",
     "prompt": "explica como funciona o roteador do dive",
     "expected": "model:fast",
+    "was": "model:deep",
     "destructive": false,
     "debatable": false,
     "reason": "One question"
@@ -2001,10 +2006,10 @@
     "id": "bnc-19",
     "category": "bench_like",
     "prompt": "Pegue o código do pedido no Chrome e resgate no Firefox.",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Two apps"
+    "reason": "Cross-window copy-paste UI task from cases.py"
   },
   {
     "id": "bnc-20",

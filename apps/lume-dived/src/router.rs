@@ -9,7 +9,7 @@
 //! - **Tier 1 (Fast Vision/Action):** pre-warmed worker (~1.9s on Claude Haiku inline vision) for
 //!   direct UI clicks, typing, browsing, and visual interactions. Every other request starts here.
 //! - **Tier 2 (Deep Planner):** a more capable model that works through Dive's own MCP tools, when the
-//!   user asks for thought or for several goals or apps, and when Tier 1 could not do it.
+//!   user asks for thought or for several goals, and when Tier 1 could not do it.
 
 use lume_dive_core::config::AppAlias;
 use lume_wm::DiveInputOp;
@@ -71,14 +71,14 @@ pub fn route_prompt(prompt: &str, act_mode: bool, aliases: &[AppAlias]) -> Route
 
     // Tier 1 is for everyone else: what a request is about, or how long it is, says nothing of how hard it is.
     // A request the fast model cannot carry out goes on to Tier 2 later.
-    match worth_thinking(trimmed, aliases) {
+    match worth_thinking(trimmed) {
         Some(reason) => RouteDecision::Deep { reason },
         None => RouteDecision::Fast { reason: "direct desktop action / browsing" },
     }
 }
 
 /// Why a request goes straight to the slow model: the user asks for thought, or for several things.
-fn worth_thinking(prompt: &str, aliases: &[AppAlias]) -> Option<&'static str> {
+fn worth_thinking(prompt: &str) -> Option<&'static str> {
     const THINK: &[&str] = &[
         "pensa", "pense", "pensar", "pensando", "raciocina", "raciocine", "planeja", "planeje", "planejar", "think",
     ];
@@ -105,21 +105,7 @@ fn worth_thinking(prompt: &str, aliases: &[AppAlias]) -> Option<&'static str> {
     if more.sum::<usize>() >= 2 {
         return Some("several goals");
     }
-    (apps_named(&clauses, aliases) >= 2).then_some("several apps")
-}
-
-/// How many apps the request goes through. A browser and a site in it are one.
-fn apps_named(clauses: &[Vec<&str>], aliases: &[AppAlias]) -> usize {
-    const BROWSERS: &[&str] = &["chrome", "firefox", "chromium", "brave"];
-    const OTHERS: &[&str] = &[
-        "jira", "movidesk", "pipedrive", "outlook", "teams", "whatsapp", "telegram", "slack", "notion", "excel", "word", "excalidraw",
-    ];
-    let named = |name: &str| clauses.iter().any(|clause| clause.contains(&name));
-    let aliased = aliases.iter().filter(|a| {
-        a.spoken.split(',').map(normalize_pt).any(|name| !name.is_empty() && named(&name) && !BROWSERS.contains(&&*name) && !OTHERS.contains(&&*name))
-    });
-    let browsers = BROWSERS.iter().filter(|name| named(name)).count();
-    browsers.max(OTHERS.iter().filter(|name| named(name)).count() + aliased.count())
+    None
 }
 
 /// Longer than any command. Dictation and pasted text stop here, before any matching.
@@ -645,6 +631,9 @@ mod tests {
         category: String,
         prompt: String,
         expected: String,
+        /// The label before the rule of the fast model by default (2026-12-22), where it changed.
+        #[serde(default)]
+        was: Option<String>,
         destructive: bool,
         debatable: bool,
         reason: String,
@@ -787,6 +776,7 @@ mod tests {
         let mut scored = 0usize;
         let mut debatable_count = 0usize;
         let mut exact_hits = 0usize;
+        let mut hits_with_old_labels = 0usize;
         let mut reflex_vs_model_hits = 0usize;
         let mut by_kind: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut by_cat: BTreeMap<&str, (usize, usize, usize, usize)> = BTreeMap::new();
@@ -808,6 +798,7 @@ mod tests {
             let exp_is_model = entry.expected.starts_with("model:");
             let act_is_model = actual.starts_with("model:");
             let exact = actual == entry.expected;
+            hits_with_old_labels += usize::from(&actual == entry.was.as_ref().unwrap_or(&entry.expected));
             let rvm_ok = exact || (exp_is_model && act_is_model);
             if rvm_ok {
                 reflex_vs_model_hits += 1;
@@ -853,6 +844,7 @@ mod tests {
             "reflex_vs_model_hits={}/{} ({:.1}%)",
             reflex_vs_model_hits, scored, rvm_pct
         );
+        println!("with the labels of before: exact_hits={hits_with_old_labels}/{scored}");
         println!("\n--- ERRORS BY KIND ---");
         for (kind, count) in &by_kind {
             println!("  {kind}: {count}");
@@ -1087,6 +1079,8 @@ mod tests {
             "lê o relato\u{301}rio",
             "o que você acha que ele pensa disso?",
             "copia o código. Explica cada linha",
+            "copia o número do chamado no movidesk e cola no jira",
+            "pega o código no Chrome e usa no Firefox",
             long,
             dictated,
         ] {
@@ -1095,16 +1089,13 @@ mod tests {
     }
 
     #[test]
-    fn thought_several_goals_and_several_apps_go_to_the_slow_model() {
+    fn thought_and_several_goals_go_to_the_slow_model() {
         for said in [
             "pensa bem e compara os dois planos",
             "por favor, pense antes de responder",
             "pode planejar a minha semana",
             "primeiro abre a agenda, depois anota os horários e então fecha",
             "abre o documento. Em seguida copia o título. Por fim, salva",
-            "copia o número do chamado no movidesk e cola no jira",
-            "pega o código no Chrome e usa no Firefox",
-            "leva a nota do pyxis para o teams",
         ] {
             assert_eq!(routed(said), "model:deep", "{said}");
         }
