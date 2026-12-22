@@ -35,8 +35,8 @@ pub fn socket_path() -> PathBuf {
 /// Why a `dive_*` request failed, as far as the caller must care.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiveFailure {
-    /// No `lume-comp` socket at all, or a `lume-comp` that predates `dive_*`: the only case in
-    /// which another way to give input may be used.
+    /// No `lume-comp` socket at all, or the one that runs is too old to be given input: it predates
+    /// `dive_*`, or types a long text as shortcuts. Only a new login helps.
     NoDiveProtocol,
     /// `lume-comp` said no (`refused: ...`: session locked, the Dive off, no seat, another window):
     /// nothing else may try.
@@ -48,7 +48,7 @@ pub enum DiveFailure {
 /// Sorts a `dive_*` error (see [`DiveFailure`]).
 pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
     let text = err.to_string();
-    let gone = matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused);
+    let gone = matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused | io::ErrorKind::Unsupported);
     if gone || text.contains("unknown variant `dive_") {
         DiveFailure::NoDiveProtocol
     } else if let Some(why) = text.strip_prefix("refused: ") {
@@ -631,6 +631,9 @@ impl DiveLeaseClient {
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
+        // Before the lease: once it is given, the caller must hold it at once, because Esc twice
+        // comes with its number.
+        may_be_given_input(&mut reader, &mut write_half).await?;
         let req = WmRequest::DiveAcquire { mode, holder: holder.to_string() };
         let resp = roundtrip_persistent(&mut reader, &mut write_half, &req).await?;
         if !resp.ok {
@@ -690,11 +693,40 @@ impl DiveLeaseClient {
     }
 }
 
+/// Whether the `lume-comp` that runs can be trusted with input. An older one types a long text on
+/// keys that are shortcuts, and closed windows with it. What is installed on disk says nothing: it
+/// starts at the next login. Asked once per lease, on its connection, which is to one process; a
+/// `lume-comp` that starts again needs another.
+///
+/// An empty batch does nothing and needs no lease, and only the newer ones count in the answer what
+/// they typed. When `dive_acquire` tells what `lume-comp` can do (`features`), asking for
+/// `pinned_target` there takes the place of this.
+async fn may_be_given_input(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+) -> io::Result<()> {
+    let req = WmRequest::DiveInput { lease_id: 0, ops: Vec::new(), target_window_id: None };
+    let answer = exchange(reader, writer, &req).await?;
+    let counts = serde_json::from_str::<serde_json::Value>(answer.trim()).is_ok_and(|a| a["typed"].is_u64());
+    if counts { Ok(()) } else { Err(io::Error::new(io::ErrorKind::Unsupported, "this lume-comp is too old to type")) }
+}
+
 async fn roundtrip_persistent(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
 ) -> io::Result<WmResponse> {
+    let line = exchange(reader, writer, req).await?;
+    serde_json::from_str::<WmResponse>(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+}
+
+/// Sends `req` and gives back the line that answers it.
+async fn exchange(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    req: &WmRequest,
+) -> io::Result<String> {
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
@@ -710,8 +742,7 @@ async fn roundtrip_persistent(
                 "lume-comp closed socket before responding",
             ));
         }
-        serde_json::from_str::<WmResponse>(line.trim())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid lume-comp response: {e}")))
+        Ok(line)
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))?
@@ -1481,7 +1512,7 @@ mod tests {
                         WmResponse { ok: true, state: None, lease_id: Some(7), error: None }
                     }
                     WmRequest::DiveInput { lease_id, ops, .. } => {
-                        assert_eq!(lease_id, expected_lease);
+                        assert!(ops.is_empty() || lease_id == expected_lease);
                         received_ops += ops.len();
                         WmResponse { ok: true, state: None, lease_id: None, error: None }
                     }
@@ -1491,7 +1522,9 @@ mod tests {
                     }
                     other => panic!("unexpected request: {other:?}"),
                 };
-                let mut out = serde_json::to_string(&resp).unwrap();
+                let mut out = serde_json::to_value(&resp).unwrap();
+                out["typed"] = 0.into();
+                let mut out = out.to_string();
                 out.push('\n');
                 w.write_all(out.as_bytes()).await.unwrap();
             }
@@ -1516,5 +1549,62 @@ mod tests {
         let ops_count = srv.await.unwrap();
         assert_eq!(ops_count, 2);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    /// A `lume-comp` whose answer to each `dive_input` is `input`; gives back what it was asked.
+    fn comp_answering(name: &str, input: &'static str) -> (PathBuf, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let sock = temp_sock(name);
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let answer = if line.contains("dive_acquire") { r#"{"ok":true,"lease_id":7}"# } else { input };
+                    log.lock().unwrap().push(line);
+                    let _ = w.write_all(format!("{answer}\n").as_bytes()).await;
+                }
+                log.lock().unwrap().push("closed".into());
+            }
+        });
+        (sock, asked)
+    }
+
+    #[tokio::test]
+    async fn a_lume_comp_that_types_shortcuts_gives_no_lease() {
+        // what comp24 answers to an empty batch, and what it answers with the screen locked
+        for (i, old) in [r#"{"ok":true}"#, r#"{"ok":false,"error":"refused: session locked"}"#].into_iter().enumerate() {
+            let (sock, asked) = comp_answering(&format!("old_comp{i}"), old);
+            let err = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.err().expect("refused");
+            assert_eq!(classify_dive_error(&err), DiveFailure::NoDiveProtocol, "{err}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2, "only the question: {asked:?}");
+            assert!(asked[0].contains(r#""ops":[]"#) && asked[1] == "closed", "no lease was asked for: {asked:?}");
+            let _ = std::fs::remove_file(&sock);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_newer_lume_comp_is_asked_once_per_lease() {
+        // comp25, which counts the characters; and comp26, which says that a batch without a lease
+        // has none and counts all the same: it is not taken for an old one
+        let comp26 = r#"{"ok":false,"error":"refused: no active dive lease","reason":"lease_lost","ops_done":0,"typed":0}"#;
+        for (i, new) in [r#"{"ok":true,"typed":0}"#, comp26].into_iter().enumerate() {
+            let (sock, asked) = comp_answering(&format!("new_comp{i}"), new);
+            let mut lease = DiveLeaseClient::acquire_at(&sock, DiveMode::Act, "test-dive").await.unwrap();
+            for _ in 0..3 {
+                // this one refuses them, and is still not asked again
+                let _ = lease.send_input(vec![DiveInputOp::TypeText { text: "oi".into() }]).await;
+            }
+            let asked = asked.lock().unwrap();
+            let empty: Vec<usize> = (0..asked.len()).filter(|i| asked[*i].contains(r#""ops":[]"#)).collect();
+            assert_eq!(empty, [0], "once, and before the lease");
+            assert!(asked[1].contains("dive_acquire"));
+            let _ = std::fs::remove_file(&sock);
+        }
     }
 }
