@@ -166,8 +166,11 @@ struct RawClient {
 fn windows_from_wm(wm: lume_wm::WmState) -> Vec<Window> {
     wm.windows
         .into_iter()
-        .filter(|w| w.pid > 0 && !w.id.is_empty())
-        .map(|w| Window { address: w.id, pid: w.pid, class: w.app_id, title: w.title })
+        .filter(|w| !w.id.is_empty())
+        .filter_map(|w| {
+            let pid = i32::try_from(w.pid).ok().filter(|&pid| pid > 0)?;
+            Some(Window { address: w.id, pid, class: w.app_id, title: w.title })
+        })
         .collect()
 }
 
@@ -468,6 +471,9 @@ async fn run_sampler(
                     Cmd::Interval(secs) => write_op(&mut stdin, &StdinOp::Interval(secs)).await,
                     Cmd::Pause(on) => {
                         // Nothing to answer the first sample's deadline meanwhile.
+                        if on {
+                            recheck_at = None;
+                        }
                         if !got_sample {
                             first_sample_at = (!on).then(|| tokio::time::Instant::now() + opts.first_sample_timeout);
                         }

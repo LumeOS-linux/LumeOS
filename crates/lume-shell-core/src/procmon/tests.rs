@@ -921,7 +921,8 @@ fn on_lume_comp_an_app_is_asked_to_close_its_windows_first() {
     let wm: lume_wm::WmState = serde_json::from_str(
         r#"{"windows": [
             {"id": "win-7", "app_id": "org.x.App", "title": "Draft", "pid": 4242},
-            {"id": "win-8", "app_id": "old", "title": "a compositor that tells no pid"}
+            {"id": "win-8", "app_id": "old", "title": "a compositor that tells no pid"},
+            {"id": "win-9", "app_id": "odd", "title": "no process has it", "pid": 2147483648}
         ]}"#,
     )
     .unwrap();
@@ -931,4 +932,62 @@ fn on_lume_comp_an_app_is_asked_to_close_its_windows_first() {
     assert_eq!(next_step(&Default::default(), &app, &windows), Some(Step::Close));
     let other = Group { key: "9:1".into(), pids: vec![9], ..app };
     assert_eq!(next_step(&Default::default(), &other, &windows), Some(Step::Term));
+}
+
+/// The sampler itself (`scripts/procmon.py`), on this machine's /proc.
+#[tokio::test]
+async fn paused_the_sampler_says_nothing_and_back_it_starts_from_now() {
+    let handle = start(Options {
+        interval_secs: 0.5,
+        dry_run: true,
+        only: String::new(),
+        script: Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/procmon.py"))),
+        want_full: false,
+        initial: None,
+        first_sample_timeout: Duration::from_secs(20),
+    });
+    let mut rx = handle.rx.clone();
+    let mut sampled_past = async |seq: u64| {
+        let wait = async {
+            while !(rx.borrow().ready && rx.borrow().sample_seq > seq) {
+                rx.changed().await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await.expect("a sample");
+    };
+    sampled_past(0).await;
+    handle.set_paused(true);
+    // One already on its way may still come.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let last = handle.snapshot().sample_seq;
+    // Asked for one, too.
+    handle.sample_now();
+    let paused = Duration::from_millis(2500);
+    tokio::time::sleep(paused).await;
+    assert_eq!(handle.snapshot().sample_seq, last);
+    handle.set_paused(false);
+    sampled_past(last).await;
+    let dt = handle.snapshot().dt;
+    assert!(dt > 0.0 && dt < paused.as_secs_f64(), "the time paused is in the reading: {dt}");
+}
+
+#[tokio::test]
+async fn paused_before_the_first_sample_is_no_failure_to_start() {
+    let script = write_temp_script("mock_mute.py", "import sys\nfor line in sys.stdin: pass\n");
+    let handle = start(Options {
+        interval_secs: 1.0,
+        dry_run: true,
+        only: String::new(),
+        script: Some(script),
+        want_full: false,
+        initial: None,
+        first_sample_timeout: Duration::from_millis(300),
+    });
+    handle.set_paused(true);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(handle.snapshot().error.is_empty());
+    // Back, it has the whole time again, and then it is one.
+    handle.set_paused(false);
+    let mut rx = handle.rx.clone();
+    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.error == ERR_START)).await.expect("an error").unwrap();
 }
