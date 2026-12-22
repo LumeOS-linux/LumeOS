@@ -6158,6 +6158,7 @@ pub(crate) mod tests {
         SLOW.lock().unwrap().push((socket.to_path_buf(), wait));
     }
 
+    mod pressed_again;
     mod typing_together;
 
     /// The sockets of compositors that press an Enter and never answer to it.

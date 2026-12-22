@@ -562,6 +562,7 @@ async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
     for (name, after) in [
         ("later-none", AfterEnter::Leaves), ("later-talk", later("Lida às 10:32", false)), ("later-types", later("Ana está digitando…", true)),
         ("later-friend", later("espere, deu problema aqui", false)), ("later-count", later("0/280", true)), ("later-news", later("Nova mensagem de João", true)),
+        ("later-stuck", later("não enviei ainda, tô no trânsito", false)),
     ] {
         assert_eq!(reads_last(name, MESSAGE, after, async |_| {}).await, (vec![sent.clone()], 1, true), "{name}");
     }
@@ -682,6 +683,31 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
     }
 }
 
+/// To type "in" a button presses it too, and what did run is not told as undone.
+#[tokio::test]
+async fn a_button_that_was_pressed_is_not_pressed_to_type() {
+    for (name, steps, told) in [
+        ("types-in", vec![json!({ "type": "type_text", "text": "oi", "target": "Comentar" })], 0),
+        ("after-one", vec![json!({ "type": "click", "target": "Ver detalhes" }), json!({ "type": "click", "target": "Comentar" })], 1),
+    ] {
+        let typing = Typing::into_an(SLOW, name);
+        FIELD.set(None);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        scene.elements = vec![Element { id: 8, ..element("Comentar", 80.0, 200.0, false) }, Element { id: 9, ..element("Ver detalhes", 80.0, 400.0, false) }];
+        describe_screen(Some(scene.clone()));
+        let at = Target { text: Some("Comentar".into()), ..Target::default() };
+        let mut old = Once::click(&at, &scene, None).unwrap();
+        let Once::Click { on, page, .. } = &mut old else { panic!() };
+        (*on, *page) = ("1".into(), in_front_is("1").windows[0].title.clone());
+        typing.shared.lock().await.ran_once.push(old);
+        let reply = typing.does(steps).await;
+        let pressed = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
+        let error = reply.error.unwrap_or_default();
+        assert!(pressed == told && error.contains("already ran for this request"), "{name}: {pressed} {error}");
+        assert_eq!(error.contains("nothing of the plan ran"), told == 0, "{name}: {error}");
+    }
+}
+
 /// Without a tree, in a request that speaks of no such thing: either of the two names is enough for a place beside the first
 /// one to be the same button, and only a name is.
 #[test]
@@ -732,14 +758,15 @@ async fn pointing_at_something_says_whether_anything_came_up() {
             while batches(&typing.seen).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // a menu takes half a second, and a tip ends the wait
-            tokio::time::sleep(Duration::from_millis(if name == "tip" { 100 } else { 500 })).await;
+            let pointed = Instant::now();
+            // a menu takes a moment, and a tip ends the wait
+            tokio::time::sleep(Duration::from_millis(if name == "tip" { 100 } else { 300 })).await;
             comes();
-            Instant::now()
+            pointed
         };
         let ((end, ended), came) = tokio::join!(async { (finished(&mut events).await, Instant::now()) }, end);
         let ((ok, said), took) = (end, ended.saturating_duration_since(came));
-        assert!(name != "tip" || took < Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_millis(if name == "tip" { 600 } else { 750 }), "{name}: {took:?}");
         WORDS.set(None);
         describe_screen(None);
         assert_eq!((ok, said.as_str()), (true, told), "{name}");
