@@ -103,6 +103,7 @@ struct VirtualAbsPointer {
 
 impl VirtualAbsPointer {
     fn open() -> Result<Self, String> {
+        crate::session::reach("uinput")?;
         let file = OpenOptions::new()
             .write(true)
             .open("/dev/uinput")
@@ -287,6 +288,7 @@ pub fn global_to_active_output_abs(x: f64, y: f64, wm_state: &WmState) -> Result
 /// Runs `wtype`. Typed text goes through its stdin (`-`), never its command line, where any
 /// process of the session could read it.
 async fn run_wtype(args: &[String], text: Option<&str>) -> Result<(), String> {
+    crate::session::reach("wtype")?;
     let run = async {
         let mut child = Command::new("wtype")
             .args(args)

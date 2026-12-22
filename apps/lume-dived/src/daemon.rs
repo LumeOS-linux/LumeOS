@@ -182,7 +182,7 @@ impl SharedState {
             tts_cancel: None,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
-            comp: LumeCompBackend::new(),
+            comp: crate::session::comp(),
             worker_pool: WarmWorkerPool::new(),
             screen_cache: ScreenCache::new(),
             scene_client: SceneClient::default(),
@@ -894,15 +894,16 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
 
 /// Starts an app in a systemd scope of its own. As a plain child it would live in the daemon's
 /// cgroup, and restarting `lume-dived` would kill the app together with the user's work.
-fn app_command(bin: &str) -> tokio::process::Command {
+pub(crate) fn app_command(bin: &str) -> Result<tokio::process::Command, String> {
+    crate::session::program(bin)?;
     let user_manager = std::env::var_os("XDG_RUNTIME_DIR")
         .is_some_and(|dir| std::path::Path::new(&dir).join("systemd/private").exists());
     if !(user_manager && command_exists("systemd-run")) {
-        return tokio::process::Command::new(bin);
+        return Ok(tokio::process::Command::new(bin));
     }
     let mut cmd = tokio::process::Command::new("systemd-run");
     cmd.args(["--user", "--scope", "--collect", "--quiet", "--slice=app.slice", "--", bin]);
-    cmd
+    Ok(cmd)
 }
 
 async fn execute_mcp_open(
@@ -952,7 +953,10 @@ async fn execute_mcp_open(
     if !shared.lock().await.may_act(epoch) {
         return DaemonReply::err(STOPPED);
     }
-    let mut cmd = app_command(&bin);
+    let mut cmd = match app_command(&bin) {
+        Ok(cmd) => cmd,
+        Err(err) => return DaemonReply::err(err),
+    };
     cmd.args(&final_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
