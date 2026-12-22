@@ -429,7 +429,14 @@ impl Bar {
             secret_mark::Step::Create => {
                 // On the bar's output: where the island is. Without one it is never
                 // shown, and the island draws the secret blank.
-                let Some((_, output)) = self.wanted_output().cloned() else { return Task::none() };
+                let Some((_, output)) = self.wanted_output().cloned() else {
+                    // No screen to put it on: lost at once, the secret stays blank
+                    // (tried again when a screen comes).
+                    if self.secret.lost() {
+                        window::changed(self.surfaces.window_ids_of("island"));
+                    }
+                    return Task::none();
+                };
                 let id = window::Id::unique();
                 self.secret_surface = Some(id);
                 self.secret_output = Some(output.clone());
@@ -1375,6 +1382,8 @@ impl Application for Bar {
                 };
                 if added {
                     self.outputs.push((name, output));
+                    // A screen came: a mark lost before may be tried again.
+                    secret_mark::try_anew();
                 }
                 // The overlays' layers follow the outputs.
                 let sync = lost.chain(self.surfaces(surfaces::Event::Sync));

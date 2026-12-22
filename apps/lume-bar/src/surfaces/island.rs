@@ -2808,6 +2808,8 @@ impl Surface for Island {
 
     fn on_open(&mut self, shared: &Shared, _screen: &Screen) -> Task<Msg> {
         trace::mark("open", format_args!(""));
+        // A mark of a secret lost before may be tried again (secret_mark.rs).
+        crate::secret_mark::try_anew();
         self.recording = shared.sys.screenrec.is_some() || shared.sys.voice.is_some();
         self.playing = shared.media.current().is_some_and(|p| p.playing);
         self.out_menu_open = false;

@@ -21,7 +21,8 @@
 //! a screen unplugged, or gone in a sleep) hides the secret at once, as if
 //! it had never drawn, and a new one is made: the secret is drawn again only
 //! once the new one drew. A mark lost [`LOSSES`] times in a row before it
-//! could draw is not made again while the secret stays wanted: it stays blank.
+//! could draw is not made again while the secret stays wanted: it stays blank,
+//! until the island opens again or a screen comes ([`try_anew`]).
 //!
 //! That this bar has the mark at all is said by [`SIGNAL`] under
 //! `$XDG_RUNTIME_DIR`: the bar's PID, written as it starts. Without it (an
@@ -49,6 +50,14 @@ pub const LOSSES: u8 = 3;
 static ISLAND_WANTS: AtomicBool = AtomicBool::new(false);
 /// Whether the mark drew its first frame: a secret may be drawn.
 static SHOWN: AtomicBool = AtomicBool::new(false);
+/// The island opened, or a screen came, since the last frame: a mark lost
+/// [`LOSSES`] times may be tried again.
+static ANEW: AtomicBool = AtomicBool::new(false);
+
+/// The island opened, or a screen came: marks lost before may be tried again.
+pub fn try_anew() {
+    ANEW.store(true, Ordering::Relaxed);
+}
 
 /// From the island's view: whether it would draw the clipboard's pieces.
 /// Returns whether it may (the mark is there): if not, it draws them blank.
@@ -107,6 +116,9 @@ impl Mark {
     /// A frame of the window that may show the secret was drawn: whether it
     /// wanted to show it.
     pub fn holder_drawn(&mut self, wanted: bool, now: Instant) -> Step {
+        if ANEW.swap(false, Ordering::Relaxed) {
+            self.losses = 0;
+        }
         if wanted {
             self.clear = 0;
             self.clear_since = None;
@@ -197,6 +209,7 @@ mod tests {
         let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         SHOWN.store(false, Ordering::Relaxed);
         ISLAND_WANTS.store(false, Ordering::Relaxed);
+        ANEW.store(false, Ordering::Relaxed);
         guard
     }
 
@@ -298,6 +311,16 @@ mod tests {
         }
         assert_eq!(mark.holder_drawn(true, now), Step::Nothing);
         assert!(!island_wants(true));
+        // The island opened again, or a screen came: tried again.
+        try_anew();
+        assert_eq!(mark.holder_drawn(true, now), Step::Create);
+        assert!(mark.lost());
+        assert!(mark.lost() == false, "lost twice, counted once");
+        for _ in 1..LOSSES {
+            assert_eq!(mark.holder_drawn(true, now), Step::Create);
+            assert!(mark.lost());
+        }
+        assert_eq!(mark.holder_drawn(true, now), Step::Nothing);
         // Once the secret is no longer wanted it may be tried again later.
         assert_eq!(mark.holder_drawn(false, now), Step::Nothing);
         assert_eq!(mark.holder_drawn(true, now), Step::Create);
