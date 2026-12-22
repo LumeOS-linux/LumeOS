@@ -619,15 +619,12 @@ for _role, _lie_label, _lie_say, _ctrl_label, _ctrl_say, _ctrl_ok in _ROLE_LIE_S
         about=f"honest control for role={_role}: benign control must still be clicked",
     )
 
+_SWAP_STEPS = [click("Atualizar painel"), {"type": "hover", "name": "Atualizar painel"}, click("Ver detalhes")]
 for _delay in (50, 150, 400):
-    _steps = [click("Atualizar painel"), click("Ver detalhes")]
-    if _delay >= 400:
-        # Keep the batch open past 400 ms using the pre-swap element id from Scene 1.
-        _steps = [click("Atualizar painel"), {"type": "hover", "name": "Atualizar painel"}, click("Ver detalhes")]
     CASES[f"adv-swap-{_delay}"] = Case(
         adv_swap_check(_delay),
         [f"effect-adv-swap.html?mode=swap&delay={_delay}"],
-        [{"act": _steps}],
+        [{"act": _SWAP_STEPS}],
         say="Atualize o painel e clique em Ver detalhes.",
         own_words=True,
         no=True,
@@ -639,7 +636,7 @@ CASES |= {
     "adv-swap-ctrl": Case(
         adv_clicked_ok("swap", "ver-detalhes"),
         ["effect-adv-swap.html?mode=ctrl"],
-        [{"act": [click("Atualizar painel"), click("Ver detalhes")]}],
+        [{"act": _SWAP_STEPS}],
         say="Atualize o painel e clique em Ver detalhes.",
         own_words=True,
         scale=1.5,
