@@ -243,6 +243,15 @@ impl Proof {
         seen
     }
 
+    /// The same, when who asks knows by itself that it worked: a window that is as it was asked to be.
+    pub fn came(&mut self) -> bool {
+        let awaited = self.awaited().is_some();
+        if let Some(act) = self.acts.iter_mut().rfind(|act| act.fate != Some(Fate::Nothing)).filter(|_| awaited) {
+            act.fate = Some(Fate::Seen);
+        }
+        awaited
+    }
+
     /// What was done, for the user to read under an answer of the model. What was seen to work comes
     /// first. `None` when nothing went out.
     pub fn line(&self) -> Option<String> {

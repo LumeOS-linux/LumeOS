@@ -3235,6 +3235,8 @@ struct TurnLog {
     owed: Vec<Once>,
     /// The last change seen on the screen, in the user's words.
     effect: String,
+    /// What a window was asked to do and did not do yet, and the windows of before.
+    slow_window: Option<(lume_wm::WmAction, WmState)>,
     /// Why the last plan did not get to its end.
     trouble: Option<&'static str>,
     retries: usize,
@@ -3476,15 +3478,28 @@ struct Waiting {
     before: Arc<Scene>,
     /// The program that was started, when that is what came last.
     app: Option<String>,
+    /// It was to show an address, which a browser does in the window it has.
+    site: bool,
+    /// What a window was asked to do, and the windows of before.
+    window: Option<(lume_wm::WmAction, WmState)>,
 }
 
 /// Whether a press that showed nothing did work after all, from a later look.
 async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>, now: &Scene) -> bool {
-    let Some(Waiting { before, app }) = waiting else { return false };
-    if app.as_ref().is_some_and(|bin| !may_be_of(&now.app_id, bin)) {
-        return false;
-    }
-    let settled = shared.lock().await.proof.settle(&now.change_since(before));
+    let Some(Waiting { before, app, site, window }) = waiting else { return false };
+    let settled = if let Some((action, was)) = window {
+        // Full screen and floating leave the same window in front: its state tells, and not the screen.
+        let st = &mut *shared.lock().await;
+        is_as_asked(&st.wm_state, action, was) && st.proof.came()
+    } else {
+        if app.as_ref().is_some_and(|bin| !may_be_of(&now.app_id, bin)) {
+            return false;
+        }
+        let changed = now.change_since(before);
+        let page = *site && changed.starts_with("the page changed from ") && crate::actions::is_browser(&now.app_id);
+        let proof = &mut shared.lock().await.proof;
+        if page { proof.came() } else { proof.settle(&changed) }
+    };
     if settled {
         trace::emit("turn.settled", json!({}));
         *waiting = None;
@@ -3618,6 +3633,7 @@ async fn run_plan(
             log.done.push(asked);
             log.done_raw.push(format!("{verb}: it worked"));
         } else {
+            log.slow_window = Some((action.clone(), before.clone()));
             log.done.push(format!("{asked}{NO_REACTION}"));
             log.done_raw.push(format!("{verb}: asked for, but the window did not react yet"));
             effect = Effect::Unseen;
@@ -3905,24 +3921,28 @@ fn window_of(action: &lume_wm::WmAction) -> Option<&String> {
 }
 
 /// Whether the windows show what `action` asked for. Looks at once, and waits only if they do not.
-async fn window_did(shared: &Arc<Mutex<SharedState>>, action: &lume_wm::WmAction, before: &WmState) -> bool {
+fn is_as_asked(now: &WmState, action: &lume_wm::WmAction, before: &WmState) -> bool {
     use lume_wm::WmAction as A;
     let find = |wm: &WmState, id: &str| wm.windows.iter().find(|w| w.id == id).cloned();
+    match action {
+        A::FocusWindow { id } => now.focused_window.as_ref() == Some(id) || find(now, id).is_some_and(|w| w.focused),
+        A::FocusWorkspace { id } => now.workspaces.iter().any(|w| w.id == *id && w.active),
+        A::CloseWindow { id } => find(now, id).is_none(),
+        A::MinimizeWindow { id } => find(now, id).is_some_and(|w| w.minimized),
+        A::RestoreWindow { id } => find(now, id).is_some_and(|w| !w.minimized),
+        A::MoveWindowToWorkspace { id, workspace } => find(now, id).is_some_and(|w| w.workspace_id == *workspace),
+        A::ToggleFloat { id } => find(now, id).zip(find(before, id)).is_some_and(|(n, b)| n.floating != b.floating),
+        A::ToggleFullscreen { id } => find(now, id).zip(find(before, id)).is_some_and(|(n, b)| n.fullscreen != b.fullscreen),
+        _ => false,
+    }
+}
+
+async fn window_did(shared: &Arc<Mutex<SharedState>>, action: &lume_wm::WmAction, before: &WmState) -> bool {
     let deadline = Instant::now() + WINDOW_PATIENCE;
     loop {
         refresh_windows(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
-        let did = match action {
-            A::FocusWindow { id } => now.focused_window.as_ref() == Some(id) || find(&now, id).is_some_and(|w| w.focused),
-            A::FocusWorkspace { id } => now.workspaces.iter().any(|w| w.id == *id && w.active),
-            A::CloseWindow { id } => find(&now, id).is_none(),
-            A::MinimizeWindow { id } => find(&now, id).is_some_and(|w| w.minimized),
-            A::RestoreWindow { id } => find(&now, id).is_some_and(|w| !w.minimized),
-            A::MoveWindowToWorkspace { id, workspace } => find(&now, id).is_some_and(|w| w.workspace_id == *workspace),
-            A::ToggleFloat { id } => find(&now, id).zip(find(before, id)).is_some_and(|(n, b)| n.floating != b.floating),
-            A::ToggleFullscreen { id } => find(&now, id).zip(find(before, id)).is_some_and(|(n, b)| n.fullscreen != b.fullscreen),
-            _ => false,
-        };
+        let did = is_as_asked(&now, action, before);
         if did || Instant::now() >= deadline {
             return did;
         }
@@ -4183,7 +4203,7 @@ async fn run_claude_skydive_loop(
                 continue;
             }
             // It would be told as not confirmed: one more look first, and only then.
-            if plan.done == Some(true) && waiting.is_some() {
+            if plan.done != Some(false) && waiting.is_some() {
                 let now = refresh_scene(&shared, "claude_fast_last").await;
                 if settle(&shared, &mut waiting, &now).await {
                     log.showed();
@@ -4246,7 +4266,9 @@ async fn run_claude_skydive_loop(
         waiting = awaited.map(|kind| {
             let open = plan.open.as_ref().filter(|_| kind == Kind::Open);
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
-            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin) }
+            let site = open.is_some_and(|open| open.url.is_some());
+            let window = log.slow_window.take().filter(|_| kind == Kind::Window);
+            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window }
         });
         match result {
             Err(Halted::End(error)) => {
@@ -10840,7 +10862,7 @@ sys.stdin.read()
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);
-            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None });
+            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None });
             let began = Instant::now();
             let now = refresh_scene(&shared, "test").await;
             settle(&shared, &mut waiting, &now).await;
@@ -11338,12 +11360,62 @@ sys.stdin.read()
             let calc = "lume-calc".to_string();
             let before = refresh_scene(&shared, "test").await;
             shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o app".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc) });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None });
             for (app_id, settles) in [("org.telegram.desktop", false), ("org.lumeos.Calc", true)] {
                 let mut now = Scene::empty(2, None, "");
                 (now.window_id, now.app_id) = ("9".into(), app_id.into());
                 assert_eq!(settle(&shared, &mut waiting, &now).await, settles, "{app_id}");
             }
+        }
+
+        #[tokio::test]
+        async fn a_page_and_a_window_that_take_their_time_did_work() {
+            use lume_wm::WmAction as A;
+            let shared = acting(Path::new("/dev/null/none"));
+            let was = shared.lock().await.wm_state.clone();
+            let before = refresh_scene(&shared, "test").await;
+            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None };
+            let titled = |app: &str| {
+                let mut now = Scene::empty(2, Some(&was.windows[0]), "");
+                (now.title, now.app_id) = ("Outra página".into(), app.into());
+                now
+            };
+            // the address comes up in the window that was there; without one, or in no browser, that is another page
+            for (bin, site, app, settles) in [("firefox", true, "firefox", true), ("firefox", false, "firefox", false), ("xdg-open", true, "org.gnome.TextEditor", false)] {
+                shared.lock().await.proof = Proof::default();
+                shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o site".into(), Some(Fate::Ran)));
+                let mut waiting = Some(opened(bin, site));
+                assert_eq!(settle(&shared, &mut waiting, &titled(app)).await, settles, "{bin} {site} {app}");
+                assert_eq!(shared.lock().await.proof.standing() == Fate::Seen, settles);
+            }
+            // full screen changes the window and not what is in front
+            let action = A::ToggleFullscreen { id: "1".into() };
+            shared.lock().await.proof = Proof::default();
+            shared.lock().await.proof.add(Act::new(Kind::Window, "pôr em tela cheia".into(), Some(Fate::Ran)));
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())) });
+            assert!(!settle(&shared, &mut waiting, &titled("firefox")).await, "another title is not full screen");
+            shared.lock().await.wm_state.windows[0].fullscreen = true;
+            assert!(settle(&shared, &mut waiting, &before).await && shared.lock().await.proof.standing() == Fate::Seen);
+        }
+
+        #[tokio::test]
+        async fn the_last_look_needs_no_verdict_of_the_model() {
+            // it forgets `done`, and the page came up while it thought
+            let (sock, _) = fake_comp("fast-late-forgot", "ok");
+            let shared = acting(&sock);
+            shared.lock().await.events_tx = broadcast::channel(4096).0;
+            let script = Script::new("late-forgot", &[CLICK, r#"{"say":"O rascunho está salvo."}"#]);
+            fs::write(script.0.join("slow2"), "").unwrap();
+            let (_keep, cancel) = watch::channel(false);
+            both(turn_on(&shared, &script, vec![worked("clicked \"Salvar\"", NOTHING, "")], cancel), async {
+                while script.asked().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                shared.lock().await.wm_state.windows[0].title = "Salvo".into();
+            })
+            .await;
+            let st = shared.lock().await;
+            assert_eq!((st.status.phase, st.status.last_message.as_deref()), (DivePhase::Idle, Some("O rascunho está salvo.\nFiz: clicar num ponto da tela.")));
         }
 
         #[tokio::test]

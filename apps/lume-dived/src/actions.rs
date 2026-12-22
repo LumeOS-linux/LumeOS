@@ -300,7 +300,7 @@ fn is_address(text: &str) -> bool {
         && (text.contains("://") || bare.contains('.') || bare.starts_with("localhost"))
 }
 
-fn is_browser(app_id: &str) -> bool {
+pub(crate) fn is_browser(app_id: &str) -> bool {
     let app = app_id.to_lowercase();
     ["firefox", "chrom", "brave", "vivaldi", "edge", "librewolf", "zen", "opera", "epiphany"]
         .iter()
