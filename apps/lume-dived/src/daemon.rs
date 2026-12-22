@@ -3307,7 +3307,12 @@ pub(crate) mod tests {
                                 json!({ "ok": false, "error": "refused: pointer grabbed by the user", "reason": "pointer_grabbed", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
-                                json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
+                                let error = req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1);
+                                let mut reply = json!({ "ok": false, "error": error, "ops_done": 0, "typed": 0 });
+                                if error.contains("lease was lost") {
+                                    reply["reason"] = json!("lease_lost");
+                                }
+                                reply
                             }
                             // the window "bad" takes nothing
                             _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),

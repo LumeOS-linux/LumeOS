@@ -68,6 +68,9 @@ pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
     }
 }
 
+/// The one refusal over the lease itself that comes without a reason.
+const NOT_AN_ACT_LEASE: &str = "refused: dive_input requires an 'act' lease";
+
 /// What `lume-comp` answered to a `dive_input` that it turned down or broke off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputRefused {
@@ -117,6 +120,10 @@ pub fn lease_survives(err: &io::Error) -> bool {
             R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
             R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
         };
+    }
+    if let Some(refused) = InputRefused::of(err) {
+        // The sentence may repeat what was asked for: "unknown keysym 'release'" has a lease in it.
+        return !refused.error.starts_with(NOT_AN_ACT_LEASE);
     }
     err.kind() == io::ErrorKind::Other && !err.to_string().to_ascii_lowercase().contains("lease")
 }
@@ -1031,6 +1038,10 @@ mod tests {
         }
         // no reason at all: the batch was wrong, not the lease
         assert!(lease_survives(&refused(r#"{"ok":false,"error":"refused: limits: 65 ops","ops_done":0,"typed":0}"#)));
+        assert!(lease_survives(&refused(r#"{"ok":false,"error":"unknown keysym 'release'","ops_done":0,"typed":0}"#)));
+        assert!(!lease_survives(&refused(
+            r#"{"ok":false,"error":"refused: dive_input requires an 'act' lease (current mode is 'guide')","ops_done":0,"typed":0}"#
+        )));
         let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
         assert!(half.to_string().contains("7 characters"), "{half}");
     }
