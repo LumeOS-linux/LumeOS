@@ -12,7 +12,6 @@
 //! nothing asked through accessibility, and lume-comp takes none of its input to a layer like the HUD. The
 //! voice does not answer: what a speaker says can come back as the user's.
 
-use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -114,18 +113,20 @@ impl Subject {
     }
 
     /// Whether a text still goes where it went when `asked` was shown. A chat gets messages while the user
-    /// reads, and those that come change nothing. When the ones that were there go away, it may be another
-    /// conversation with the same title and address: then most of them, and every heading and name, must be
-    /// there. Of what has none to compare, or a text that was not read, nothing is let through.
+    /// reads, and those only add to what is there: all that was there still is, in the same order. When one of
+    /// them is gone it may be another conversation with the same title and address, however many labels of the
+    /// app stay. Headings and names of controls prove no conversation, nor do clocks and counts: where nothing
+    /// else was read, or the text was not, nothing is let through.
     fn goes_where(&self, asked: &Self) -> bool {
-        let said = |of: &Self| -> HashSet<String> { of.near.iter().filter(|text| !of.heads.contains(text)).cloned().collect() };
-        let (were, are) = (said(asked), said(self));
+        let proves = asked.near.iter().any(|text| !asked.heads.contains(text) && !goes_by(text));
+        let mut are = self.near.iter();
         self.kind == Kind::Send
             && self.keys.is_none()
             && !(self.dialog || asked.dialog || asked.alike)
             && asked.text.is_whole()
             && asked.heads.iter().all(|head| self.heads.contains(head))
-            && were.intersection(&are).count() * 2 > were.len()
+            && proves
+            && asked.near.iter().all(|was| are.any(|is| same_said(was, is)))
     }
 }
 
@@ -669,6 +670,16 @@ fn bare_title(title: &str, closes: bool) -> (String, Vec<(u32, bool)>) {
     }
     // A title of nothing but marks is that.
     if out.is_empty() { (rest.to_string(), clocks) } else { (out.join(" "), clocks) }
+}
+
+/// Whether a text around a target changes by itself: nothing but clocks, or the count of what is new.
+fn goes_by(text: &str) -> bool {
+    let (bare, _) = bare_title(text, false);
+    bare.contains("\u{0}news") || bare.split(' ').all(|word| word == "\u{0}clock")
+}
+
+fn same_said(a: &str, b: &str) -> bool {
+    a == b || goes_by(a) && goes_by(b) && same_title(a, b, false)
 }
 
 /// "1:02:03" in seconds, and "12:04" in the smaller of its two parts.
@@ -1409,10 +1420,24 @@ pub(crate) mod tests {
         let covers = |now: Subject| Yes(asked.clone()).covers(&now);
         assert!(covers(asked.clone()));
         assert!(covers(chat(&["Ana", "oi", "tudo bem?", "vem?", "cuidado, sem volta"], &["Ana"])));
-        assert!(covers(chat(&["Ana", "tudo bem?", "vem?", "agora", "já"], &["Ana"])), "most of them stay");
-        assert!(!covers(chat(&["Ana", "vem?", "agora", "já"], &["Ana"])), "most of them went");
+        assert!(!covers(chat(&["Ana", "tudo bem?", "vem?", "agora"], &["Ana"])), "one of them went");
+        assert!(!covers(chat(&["Ana", "vem?", "tudo bem?", "oi"], &["Ana"])), "another order");
         assert!(!covers(chat(&["Bia", "oi", "tudo bem?", "vem?"], &["Bia"])), "another name");
         assert!(!covers(chat(&["Ana", "oi", "tudo bem?", "vem?"], &[])), "it is a name no more");
+        // a name that is no heading, among labels that every conversation has
+        let labels = |name: &str, said: &[&str]| chat(&[&[name], said, &["Digite uma mensagem", "Anexar", "Emoji", "Áudio"]].concat(), &["Anexar"]);
+        let ana = Yes(labels("Ana", &["oi"]));
+        assert!(ana.covers(&labels("Ana", &["oi", "vem?"])), "one message, and another one comes");
+        assert!(!ana.covers(&labels("Bia", &["olá"])) && !ana.covers(&labels("Bia", &["oi"])) && !ana.covers(&labels("Bia", &["oi", "vem?"])));
+        // said twice, it must be there twice
+        assert!(!Yes(labels("Ana", &["oi", "oi"])).covers(&labels("Ana", &["oi", "vem?"])));
+        // a clock and a count go on, and prove nothing alone
+        let news = |clock: &str, count: &str, said: &[&str]| chat(&[&[clock, count], said].concat(), &[]);
+        let asked_then = Yes(news("12:04", "3 novas mensagens", &["oi"]));
+        assert!(asked_then.covers(&news("12:05", "4 novas mensagens", &["oi", "vem?"])));
+        assert!(!asked_then.covers(&news("15:30", "3 novas mensagens", &["oi"])));
+        assert!(!Yes(news("12:04", "3 novas", &[])).covers(&news("12:05", "3 novas", &["oi"])));
+        assert!(!Yes(chat(&["chego 12:04"], &[])).covers(&chat(&["chego 12:05"], &[])), "a message is no clock");
         // the text is still what the user read, and all of it was read
         assert!(!covers(Subject { text: words("Chego às 9"), ..asked.clone() }));
         let part = |near: &[&str]| Subject { text: Text::Read { fields: vec![], unread: true }, ..chat(near, &[]) };

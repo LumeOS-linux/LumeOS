@@ -4322,8 +4322,8 @@ mod tests {
                 on("asked::a_message_that_comes_does_not_ask_again_and_another_conversation_does", Desk::new(None, chat()), async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let comes = |desk: &mut Desk| (desk.widgets[6].text, desk.widgets[7].text) = ("agora".into(), "tem certeza?".into());
-                    let scrolls = |desk: &mut Desk| (desk.widgets[1].text, desk.widgets[6].text) = (String::new(), "agora".into());
-                    for change in [comes as fn(&mut Desk), scrolls] {
+                    let one = |desk: &mut Desk| desk.widgets[6].text = "agora".into();
+                    for change in [comes as fn(&mut Desk), one] {
                         desk.lock().unwrap().widgets = chat();
                         desk.lock().unwrap().acted.clear();
                         new_request(&shared).await;
@@ -4338,7 +4338,9 @@ mod tests {
                         }
                     };
                     let name = |desk: &mut Desk| desk.widgets[0].name = "Bia";
-                    for change in [other as fn(&mut Desk), name] {
+                    // most of what is there stays, and one text does not
+                    let most = |desk: &mut Desk| (desk.widgets[1].text, desk.widgets[6].text) = ("olá".into(), "agora".into());
+                    for change in [other as fn(&mut Desk), name, most] {
                         desk.lock().unwrap().widgets = chat();
                         desk.lock().unwrap().acted.clear();
                         new_request(&shared).await;
