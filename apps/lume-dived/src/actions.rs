@@ -5112,6 +5112,46 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn what_a_dialog_would_throw_away_is_asked_about() {
+            let dialog = || vec![widget("", PARAGRAPH, "Salvar alterações em ata.md?"), widget("Salvar", BUTTON, ""), widget("Não salvar", BUTTON, ""), widget("Descartar", BUTTON, ""), widget("Cancelar", BUTTON, "")];
+            on("what_a_dialog_would_throw_away_is_asked_about", Desk::new(Some(2), dialog()), async |shared, desk| {
+                let ask = async |asked: &str| {
+                    let mut st = shared.lock().await;
+                    st.asked = asked.into();
+                    (st.turn_guard, st.agent_guard, st.last_press) = (TurnGuard::default(), TurnGuard::for_agent(), None);
+                };
+                for asked in ["fecha o editor", "fecha a janela"] {
+                    for (row, name) in [(2, "Não salvar"), (3, "Descartar")] {
+                        for step in [click_at(row), says_at(row, name), json!({ "type": "click", "target": name })] {
+                            ask(asked).await;
+                            let error = run_at(&shared, &[step.clone()]).await.error;
+                            assert!(is_asked_why(error.clone(), ""), "{asked} {step}: {error:?}");
+                        }
+                    }
+                    // a key is refused, and the model is told to click: nobody would see which button takes it
+                    for (focus, keys) in [(2, &["Return"][..]), (2, &["space"]), (2, &["alt", "n"]), (2, &["ctrl", "d"]), (3, &["Return"]), (1, &["alt", "d"])] {
+                        ask(asked).await;
+                        desk.lock().unwrap().focus = Some(focus);
+                        let report = run_at(&shared, &[json!({ "type": "key_combo", "keys": keys })]).await;
+                        let error = report.error.unwrap_or_default();
+                        assert!(error.to_lowercase().contains("click") && report.done.is_empty(), "{keys:?}: {error}");
+                    }
+                }
+                assert!(desk.lock().unwrap().sent.is_empty(), "no key and no click");
+                // the way out is free, and what was asked for in so many words goes
+                ask("fecha o editor").await;
+                assert_eq!(run_at(&shared, &[click_at(4)]).await.error, None);
+                ask("fecha o editor sem salvar").await;
+                assert_eq!(run_at(&shared, &[click_at(2)]).await.error, None);
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Cancelar", "clicked Não salvar"]);
+                ask("fecha o editor sem salvar").await;
+                desk.lock().unwrap().focus = Some(2);
+                assert!(run_at(&shared, &[key("Return")]).await.error.is_some());
+                assert_eq!(desk.lock().unwrap().acted.len(), 2);
+            });
+        }
+
+        #[test]
         fn in_a_browser_that_shows_its_page_a_message_goes_whole_and_unasked() {
             let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Lia", BUTTON, ""), widget("Digite uma mensagem", ENTRY, "")]) };
             on("in_a_browser_that_shows_its_page_a_message_goes_whole_and_unasked", desk, async |shared, desk| {
