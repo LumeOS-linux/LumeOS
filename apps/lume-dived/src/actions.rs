@@ -4068,9 +4068,9 @@ mod tests {
                 }
                 assert_eq!(sent(), 0);
                 assert_eq!(run_at(&shared, &[says_at(1, "a pasta Fotos")]).await.error, None);
-                assert_eq!(sent(), 1);
+                assert_eq!(sent(), 2, "the pointer goes there and presses");
                 assert_eq!(dispatch_ops(&shared, &[combo("F2"), text("Viagem"), combo("Return")]).await.err(), None);
-                assert_eq!(sent(), 4);
+                assert_eq!(sent(), 5);
                 // the name of the window is nothing, the program is all
                 PROGRAM.store(crate::daemon::tests::installed_app(), std::sync::atomic::Ordering::Release);
                 assert!(!refused(&[combo("Return")]).await.contains("Diga o nome"));
@@ -4190,13 +4190,13 @@ mod tests {
                 assert!(report.error.is_some() && sent() == before && began.elapsed() < Duration::from_millis(450), "{:?}", began.elapsed());
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
-                for between in [says_at(1, "a pasta Fotos"), key("Down")] {
+                for (between, goes) in [(says_at(1, "a pasta Fotos"), 2), (key("Down"), 1)] {
                     let before = sent();
                     shared.lock().await.agent_guard = TurnGuard::for_agent();
                     later(&shared).await;
                     let steps = [step(&["ctrl", "shift", "n"]), types("Viagem"), between, key("Return")];
                     assert!(run_at(&shared, &steps).await.error.unwrap().contains("Diga o nome"));
-                    assert_eq!(sent(), before + 3);
+                    assert_eq!(sent(), before + 2 + goes);
                 }
                 let before = sent();
                 shared.lock().await.turn_guard = TurnGuard::default();

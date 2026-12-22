@@ -810,8 +810,8 @@ mod tests {
         assert!(matches!(files(&some, &[text("dive")]), Say::Ask(_)));
         // a new text, or another window
         for begins in [press(LEFT, 1), keys("Escape"), keys("F2"), keys("Return")] {
-            let some = nothing.and(&at("1"), &[text("dive"), begins], 7);
-            assert_eq!(files(&some, &[text(".jsonx")]), Say::Go);
+            let some = nothing.and(&at("1"), &[text("dive."), begins], 7);
+            assert_eq!(files(&some, &[text("json")]), Say::Go);
         }
         let some = nothing.and(&at("1"), &[text("dive")], 7);
         let elsewhere = some.of(&at("2"));

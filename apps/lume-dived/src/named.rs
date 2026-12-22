@@ -238,7 +238,7 @@ impl Waiting {
     /// What `said` answers: a name alone, or one of those that were shown, by its number or its folder.
     pub(crate) fn answer(self, said: &str) -> Option<Request> {
         let name = bare(said);
-        let fits = !name.is_empty() && name.chars().count() <= 160 && !name.contains(char::is_control) && !name.contains('?');
+        let fits = !name.is_empty() && name.chars().count() <= 160 && !name.contains(char::is_control) && !said.contains('?');
         if !fits || name.split_whitespace().count() > 8 {
             return None;
         }
