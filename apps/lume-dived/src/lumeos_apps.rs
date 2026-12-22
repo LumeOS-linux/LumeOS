@@ -10,6 +10,7 @@
 //! The names of files that start by themselves are the ones known here. The list is not complete.
 
 use lume_dive_core::keys;
+use lume_dive_core::question::{Does, TEXT_MAX};
 use lume_wm::{DiveInputOp, DiveMouseButton, WmWindow};
 
 use crate::risk::{Kind, Verdict};
@@ -54,11 +55,40 @@ pub(crate) fn verdict(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: 
     }
 }
 
+/// What the question is made of. The words around it are in `question.rs`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Asks {
+    pub(crate) does: Does,
+    /// The title of the window, or what the model calls the target when `does` says that it is a guess.
+    pub(crate) what: String,
+    pub(crate) keys: Option<String>,
+    pub(crate) text: Option<String>,
+}
+
+/// The words are the user's: they go to the HUD and to no log.
+impl std::fmt::Debug for Asks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Asks({:?})", self.does)
+    }
+}
+
+fn ask(does: Does, what: &str) -> Say {
+    Say::Ask(Asks { does, what: what.into(), keys: None, text: None })
+}
+
+fn ask_to_write(text: &str, what: &str) -> Say {
+    Say::Ask(Asks { does: Does::Write, what: what.into(), keys: None, text: Some(text.into()) })
+}
+
+fn ask_to_press(keys: String, what: &str) -> Say {
+    Say::Ask(Asks { does: Does::Press, what: what.into(), keys: Some(keys), text: None })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Say {
     Go,
     /// The user says yes first, to exactly this.
-    Ask(String),
+    Ask(Asks),
     Never(&'static str),
     /// No rule of this module: the ones for every app decide. So for each plain click: it may be on a
     /// button that erases, and what the model says of its target is for them to weigh.
@@ -70,8 +100,8 @@ const OWN_LOCK: &str = "refused: the Dive does not change its own settings or wh
 /// A yes to "the selected item" could open another one: the selection may change and nobody sees it.
 const NAME_IT: &str = "Não consigo ver qual item está selecionado no Files. Diga o nome que eu abro.";
 /// The most that a question shows. A longer text is refused and never cut: the end says what it does.
-const MOST_SHOWN: usize = 160;
-const TOO_LONG: &str = "refused: a text of more than 160 characters does not fit in the question that writing in Settings needs. The user writes it";
+const MOST_SHOWN: usize = TEXT_MAX;
+const TOO_LONG: &str = "refused: a text of more than 140 characters does not fit in the question that writing in Settings needs. The user writes it";
 
 /// The files that say whether the Dive is on and what it may do, by name: each is refused by any path.
 const OWN_FILES: [&str; 2] = ["dive.json", "90-desligado.conf"];
@@ -92,6 +122,14 @@ const DOCUMENTS: [&str; 24] = [
     "xml", "rs", "c", "h", "cpp", "java",
 ];
 
+/// What the user is asked when [`verdict`] says so.
+pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Asks> {
+    match judge(App::of(front)?, &front.title, asked, said, ops) {
+        Say::Ask(asks) => Some(asks),
+        _ => None,
+    }
+}
+
 /// `title` is the one the window has now, `asked` what the user wrote or said, never a text of a page
 /// or of the model. `said` is what the model calls the target of a click.
 pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, ops: &[DiveInputOp]) -> Say {
@@ -100,7 +138,7 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, ops: &[DiveI
     }
     let title = title.trim();
     let name = if app == App::Editor { title.trim_start_matches('\u{2022}').trim() } else { title };
-    let Some(typed) = typed(ops) else { return Say::Ask(format!("{} Não reconheço uma das teclas.", what_for(app, name))) };
+    let Some(typed) = typed(ops) else { return ask_to_press("uma tecla que não reconheço".into(), if name.is_empty() { "este app" } else { name }) };
     // In the editor a text is only a text: it may speak of the file.
     let named = app != App::Editor && (is_own(&typed) || typed.split_whitespace().any(is_own));
     if named || is_own(name) || OWN_FOLDERS.contains(&low(name).as_str()) {
@@ -128,16 +166,6 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, ops: &[DiveI
         (Say::Go, Say::Go) => Say::Go,
     })
     .unwrap_or(Say::Go)
-}
-
-fn what_for(app: App, name: &str) -> String {
-    match app {
-        App::Files => format!("Faço isso em {}?", shown(name)),
-        App::Chooser => format!("Faço isso na janela \"{}\"?", shown(name)),
-        App::Editor => format!("Faço isso no arquivo {}?", shown(name)),
-        App::Settings => "Faço isso nas Settings?".into(),
-        App::Calculator | App::Shows => "Faço isso neste app?".into(),
-    }
 }
 
 /// A combination by the names of `keys.rs`: what is held, in a fixed order, and the key.
@@ -227,14 +255,14 @@ fn settings(op: &DiveInputOp, typed: &str) -> Say {
     match op {
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } | DiveInputOp::PointerButton { button: DiveMouseButton::Left, .. } => Say::Other,
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => {
-            Say::Ask("Clico com esse botão nas Settings? Ele pode colar o que está copiado.".into())
+            ask(Does::PressUnseen, "um botão das Settings, com o botão direito ou do meio")
         }
-        DiveInputOp::TypeText { .. } => Say::Ask(format!("Escrevo \"{}\" nas Settings?", shown(typed))),
+        DiveInputOp::TypeText { .. } => ask_to_write(&shown(typed), "Settings"),
         _ if goes_up(op) => Say::Go,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => match Combo::of(op) {
             Some(combo) if combo.moves() || combo.plain() && matches!(combo.key, "Return" | "KP_Enter") => Say::Go,
-            _ if !typed.trim().is_empty() => Say::Ask(format!("Escrevo \"{}\" nas Settings?", shown(typed))),
-            combo => Say::Ask(format!("Aperto {} nas Settings?", combo.map_or_else(|| "essa tecla".into(), |c| spoken(&c)))),
+            _ if !typed.trim().is_empty() => ask_to_write(&shown(typed), "Settings"),
+            combo => ask_to_press(combo.map_or_else(|| "uma tecla".into(), |c| spoken(&c)), "Settings"),
         },
         _ => Say::Go,
     }
@@ -265,13 +293,13 @@ fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
         if name.is_empty() || name == "Untitled" || is_document(name) && asks_to_save(asked) {
             Say::Go
         } else {
-            Say::Ask(format!("Salvo o arquivo {}?", shown(name)))
+            ask(Does::Save, name)
         }
     };
     match op {
         // The button that saves is one of those nobody sees.
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } if !(name.is_empty() || name == "Untitled" || is_document(name)) => {
-            Say::Ask(format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", shown(name)))
+            ask(Does::PressInEditor, name)
         }
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => Say::Other,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if !goes_up(op) => match Combo::of(op) {
@@ -357,14 +385,14 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, count: 0 | 1, .. } => match target(asked, said) {
             Target::Opens => opens(),
             Target::Told => Say::Other,
-            Target::Untold if said.trim().is_empty() || said.chars().count() > MOST_SHOWN => Say::Ask("Clico num botão do Files? Não consigo ver o que ele faz.".into()),
+            Target::Untold if said.trim().is_empty() || said.chars().count() > MOST_SHOWN => ask(Does::PressInFiles, ""),
             // The name is a guess of the model, and the question says so.
-            Target::Untold => Say::Ask(format!("Clico no que parece ser \"{}\" no Files? Não consigo conferir o que é.", shown(said))),
+            Target::Untold => ask(Does::PressInFiles, said),
         },
         DiveInputOp::PointerClick { button: DiveMouseButton::Left, .. } => opens(),
         // A menu opens, and its "Open" is a plain click then.
         DiveInputOp::PointerClick { .. } => opens(),
-        DiveInputOp::PointerButton { .. } => Say::Ask(format!("Arrasto o item em {}? Não consigo ver o destino.", shown(folder))),
+        DiveInputOp::PointerButton { .. } => ask(Does::PressInFiles, ""),
         _ if goes_up(op) => Say::Go,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => {
             let Some(combo) = Combo::of(op) else { return opens() };
@@ -378,7 +406,7 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
                 Say::Go
             } else if combo.ctrl && matches!(combo.key, "v" | "x") {
                 let common = COMMON_FOLDERS.contains(&low(folder).as_str());
-                if common || combo.key == "x" { Say::Go } else { Say::Ask(format!("Colo os arquivos em {}? Não consigo ver o caminho.", shown(folder))) }
+                if common || combo.key == "x" { Say::Go } else { ask(Does::Paste, folder) }
             } else if combo.key == "Delete" {
                 Say::Other
             } else if combo.plain() && combo.key.len() == 1 {
@@ -390,7 +418,7 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
         }
         DiveInputOp::TypeText { text } if text.contains(['\n', '\r', '\t']) => opens(),
         // A new name can make a file start by itself.
-        DiveInputOp::TypeText { text } if starts_by_itself(text) => Say::Ask(format!("Escrevo \"{}\" no Files?", shown(text))),
+        DiveInputOp::TypeText { text } if starts_by_itself(text) => ask_to_write(&shown(text), "Files"),
         _ => Say::Go,
     }
 }
@@ -435,12 +463,12 @@ pub(crate) fn settings_page(name: &str) -> Option<&'static str> {
 fn chooser(op: &DiveInputOp, title: &str, typed: &str) -> Say {
     match op {
         DiveInputOp::TypeText { .. } if typed.contains(['/', '~', '\n', '\r', '\t']) || starts_by_itself(typed) => {
-            Say::Ask(format!("Escrevo \"{}\" na janela \"{}\"?", shown(typed), shown(title)))
+            ask_to_write(&shown(typed), title)
         }
         DiveInputOp::TypeText { .. } | DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. } => Say::Go,
         _ if goes_up(op) => Say::Go,
         DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } if Combo::of(op).is_some_and(|c| c.moves() || c.plain() && c.key.len() == 1) => Say::Go,
-        _ => Say::Ask(format!("Confirmo na janela \"{}\"? Não consigo ver o arquivo nem a pasta.", shown(title))),
+        _ => ask(Does::Confirm, title),
     }
 }
 
@@ -528,9 +556,12 @@ mod tests {
         super::judge(app, title, asked, "a pasta Fotos", ops)
     }
 
-    fn asks(said: &Say) -> &str {
-        let Say::Ask(what) = said else { panic!("{said:?}") };
-        what
+    /// The words that the user reads, as `question.rs` puts them.
+    fn asks(said: &Say) -> String {
+        let Say::Ask(asks) = said else { panic!("{said:?}") };
+        let Asks { does, what, keys, text } = asks.clone();
+        let near = String::new();
+        lume_dive_core::question::Question { id: 1, does, what, near, keys, text, in_page: false, site: Vec::new(), ttl_ms: 0 }.line()
     }
 
     #[test]
@@ -544,7 +575,7 @@ mod tests {
         assert!(asks(&on(&[press(LEFT, 1), text(&long)])).contains(&long), "all of it");
         assert_eq!(on(&[text(&long), text("; sh")]), Say::Never(TOO_LONG), "and never a part");
         assert!(asks(&on(&[text("curl a"), text(" | sh")])).contains("curl a | sh"));
-        assert!(asks(&on(&[text("a\nb\u{202e}c")])).contains("a⏎b\u{fffd}c"));
+        assert!(asks(&on(&[text("a\nb\u{202e}c")])).contains("a⏎b\u{fffd}c»"));
         // other ways in for a text
         for op in [keys("ctrl+v"), keys("shift+Insert"), keys("s"), keys("slash"), keys("space"), keys("Delete"), keys("super+k"), keys("XF86Paste")] {
             asks(&on(std::slice::from_ref(&op)));
@@ -552,7 +583,7 @@ mod tests {
         for button in [DiveMouseButton::Right, DiveMouseButton::Middle] {
             asks(&on(&[press(button, 1)]));
         }
-        assert!(asks(&on(&[keys("s"), keys("h")])).contains("\"sh\""), "key by key");
+        assert!(asks(&on(&[keys("s"), keys("h")])).contains("«sh»"), "key by key");
     }
 
     #[test]
@@ -564,7 +595,7 @@ mod tests {
             assert!(matches!(save(title, "escreve oi mas não salva"), Say::Ask(_)), "{title}: asked not to");
         }
         for title in [".zshrc", "\u{2022} .bashrc", "config", "app.desktop", "instala.sh", "x.conf", "settings.json", ".notas.txt", ".txt", "config.fish"] {
-            assert!(asks(&save(title, "salva")).contains(title.trim_start_matches("\u{2022} ")), "{title}");
+            assert_eq!(asks(&save(title, "salva")), format!("Salvo o arquivo «{}»?", title.trim_start_matches("\u{2022} ")));
             asks(&judge(App::Editor, title, "salva", &[press(LEFT, 1)]));
             assert_eq!(judge(App::Editor, title, "", &[text("oi")]), Say::Go, "{title}: writing is free");
         }
@@ -604,7 +635,7 @@ mod tests {
         for said in ["", " ", "botão", "o ícone de três pontos", "Opções", "menu do arquivo", "Mais", "X", "Fotos", "canto superior", "Back up and wipe"] {
             assert!(asks(&on("limpa isso", said)).contains("Files"), "{said:?}");
         }
-        assert!(asks(&on("limpa isso", "Opções")).contains("parece ser \"Opções\""), "a guess is called one");
+        assert!(asks(&on("limpa isso", "Opções")).contains("parece ser «Opções»"), "a guess is called one");
         assert!(!asks(&on("limpa isso", &"x".repeat(MOST_SHOWN + 1))).contains("xx"));
         // never free: what it says is weighed by the rules of every app
         for said in ["a pasta Fotos", "arquivo nota", "relatorio.pdf", "Voltar", "botão Voltar", "New Folder", "barra lateral", "Excluir arquivo"] {
@@ -694,7 +725,7 @@ mod tests {
     #[test]
     fn a_question_or_a_refusal_wins_over_the_rest_of_the_batch() {
         assert_eq!(judge(App::Files, "Downloads", "", &[keys("Delete"), keys("Return")]), Say::Never(NAME_IT));
-        assert_eq!(judge(App::Settings, "Settings", "", &[keys("Tab"), text("x"), keys("Return")]), Say::Ask("Escrevo \"x\" nas Settings?".into()));
+        assert_eq!(judge(App::Settings, "Settings", "", &[keys("Tab"), text("x"), keys("Return")]), ask_to_write("x", "Settings"));
         asks(&judge(App::Files, "Downloads", "", &[keys("XF86Open")]));
     }
 

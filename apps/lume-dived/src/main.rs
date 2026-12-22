@@ -6,6 +6,7 @@ mod aim;
 mod brain;
 mod brake;
 mod capture;
+mod confirm;
 mod daemon;
 mod ears;
 mod eleven_realtime;
