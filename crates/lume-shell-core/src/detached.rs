@@ -27,7 +27,19 @@ pub struct Finished {
     pub stderr: String,
 }
 
+/// Whether the session of whoever runs this may be used: its systemd, its `lume-comp`, its runtime
+/// folder. Not by a test, which inherits it, unless it says so with [`SESSION_FOR_TESTS`].
+fn session_is_ours() -> bool {
+    !cfg!(test) || std::env::var_os(SESSION_FOR_TESTS).is_some()
+}
+
+/// Set, with `--ignored`, in a VM whose session is there to be used by the tests.
+const SESSION_FOR_TESTS: &str = "LUME_TEST_SESSION";
+
 fn runtime_dir() -> PathBuf {
+    if !session_is_ours() {
+        return std::env::temp_dir();
+    }
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
@@ -52,7 +64,7 @@ fn read_back(mut file: File) -> String {
 
 pub const APP_SLICE: &str = "app.slice";
 pub const UI_SLICE: &str = "lume-ui.slice";
-pub fn has_user_manager() -> bool { runtime_dir().join("systemd/private").exists() }
+pub fn has_user_manager() -> bool { session_is_ours() && runtime_dir().join("systemd/private").exists() }
 fn program_basename(program: &str) -> &str {
     std::path::Path::new(program).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("lume-app")
 }
@@ -501,7 +513,7 @@ pub fn launch_in_slice<I, S>(slice: &str, program: &str, args: I)
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     let (slice, prog) = (slice.to_string(), program.to_string());
     let args: Vec<std::ffi::OsString> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
-    if slice == APP_SLICE {
+    if slice == APP_SLICE && session_is_ours() {
         let (p2, a2) = (prog.clone(), args.clone());
         lume_wm::lume_comp::spawn_exec_command(&prog, &args, move || { let _ = launch_in_scope(APP_SLICE, &p2, &a2, None); });
         return;
@@ -555,6 +567,28 @@ mod tests {
     /// the stdout and stderr it inherited.
     const LEAVES_A_CHILD: &str = "sleep 20 & echo $!; echo warned >&2";
 
+    /// The suite inherits the session of whoever runs it: `launch` had `lume-comp` run commands there.
+    #[test]
+    fn a_test_uses_nothing_of_the_session() {
+        if std::env::var_os(SESSION_FOR_TESTS).is_some() {
+            return;
+        }
+        assert!(!has_user_manager());
+        assert_eq!(runtime_dir(), std::env::temp_dir());
+    }
+
+    /// Nothing asks for `lume-comp` or the systemd of the user but where a test is refused.
+    #[test]
+    fn launching_asks_first() {
+        let text = include_str!("detached.rs");
+        let code = &text[..text.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let asks = code.matches("if slice == APP_SLICE && session_is_ours() {").count();
+        assert_eq!((asks, code.matches("lume_comp::").count()), (1, 1));
+        // Each `systemd-run` is after a question of its own (one more is where it is defined).
+        let scopes = code.matches("(\"systemd-run\"").count();
+        assert_eq!((scopes, code.matches("has_user_manager()").count()), (3, 3 + 1));
+    }
+
     fn end(pid: &str) {
         let _ = std::process::Command::new("kill").arg(pid.trim()).status();
     }
@@ -602,11 +636,9 @@ mod tests {
     /// bar opened outlives a restart of the bar; a plain child does not. The
     /// test runs itself in a transient service, which ends, and looks after.
     #[test]
+    #[ignore = "starts units in the user's systemd and a command through lume-comp: only in a VM, with LUME_TEST_SESSION=1"]
     fn launched_outlives_its_unit() {
-        if !has_user_manager() {
-            eprintln!("no user systemd here: nothing to check");
-            return;
-        }
+        assert!(has_user_manager(), "it takes a user systemd and LUME_TEST_SESSION=1");
         let exe = std::env::current_exe().unwrap();
         for plain in [false, true] {
             let mark = runtime_dir().join(format!("lume-launch-unit-{}-{plain}", std::process::id()));
@@ -615,6 +647,7 @@ mod tests {
             let status = std::process::Command::new("systemd-run")
                 .args(["--user", "--wait", "--collect", "--quiet", "-p", "KillMode=control-group", "--unit", &unit])
                 .arg(format!("--setenv=LUME_LAUNCH_MARK={}", mark.display()))
+                .arg(format!("--setenv={SESSION_FOR_TESTS}=1"))
                 .arg(format!("--setenv=LUME_LAUNCH_PLAIN={}", if plain { "1" } else { "" }))
                 .arg(&exe)
                 .args(["--exact", "detached::tests::launch_from_a_unit", "--ignored", "--test-threads=1"])
@@ -630,7 +663,7 @@ mod tests {
 
     /// Run by `launched_outlives_its_unit` inside its unit.
     #[test]
-    #[ignore]
+    #[ignore = "run by launched_outlives_its_unit"]
     fn launch_from_a_unit() {
         let Some(mark) = std::env::var_os("LUME_LAUNCH_MARK") else { return };
         let script = "sleep 2; : > \"$1\"";
@@ -674,11 +707,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "starts a scope in the user's systemd: only in a VM, with LUME_TEST_SESSION=1"]
     async fn it_leaves_the_callers_cgroup() {
-        if !has_user_manager() {
-            eprintln!("no user systemd here: nothing to check");
-            return;
-        }
+        assert!(has_user_manager(), "it takes a user systemd and LUME_TEST_SESSION=1");
         let done = run("cat", &["/proc/self/cgroup"], b"").await.unwrap();
         assert!(done.stdout.trim_end().ends_with(".scope"), "{done:?}");
         assert_ne!(done.stdout, std::fs::read_to_string("/proc/self/cgroup").unwrap());
