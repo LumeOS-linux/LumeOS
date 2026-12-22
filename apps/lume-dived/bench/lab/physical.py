@@ -38,6 +38,9 @@ CASES["one-esc"] = Case(lambda run: "", ["stop.html"], CASES["stop"].script, sec
 CASES["stop"].check = stopped(typed=LONG)
 
 
+a = argparse.Namespace(keep=None)
+
+
 class Hand(lab.Arena):
     def escape_twice(self):
         print("NOW esc", flush=True)
@@ -165,23 +168,29 @@ def once(name, dived):
         shutil.rmtree(root, ignore_errors=True)
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument("dived")
-ap.add_argument("cases", nargs="*")
-ap.add_argument("--runs", type=int, default=3)
-ap.add_argument("--ones", type=int, default=1, help="runs of one Esc alone")
-ap.add_argument("--keep", help="folder for the traces")
-a = ap.parse_args()
-bad = 0
-for name in ["simple"] + ["one-esc"] * a.ones:
-    first = once(name, a.dived)
-    print("RESULT " + json.dumps({"case": name, "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
-    bad += bool(first["why"])
-    if first["why"] and name == "simple":
-        sys.exit(2)
-for _ in range(a.runs):
-    for name in a.cases or ["stop-thinking", "stop", "stop-scroll"]:
-        r = once(name, a.dived)
-        bad += bool(r["why"])
-        print("RESULT " + json.dumps({"case": name, "ok": not r["why"], **r}, ensure_ascii=False), flush=True)
-sys.exit(bool(bad))
+def main():
+    global a
+    ap = argparse.ArgumentParser()
+    ap.add_argument("dived")
+    ap.add_argument("cases", nargs="*")
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--ones", type=int, default=1, help="runs of one Esc alone")
+    ap.add_argument("--keep", help="folder for the traces")
+    a = ap.parse_args()
+    bad = 0
+    for name in ["simple"] + ["one-esc"] * a.ones:
+        first = once(name, a.dived)
+        print("RESULT " + json.dumps({"case": name, "ok": not first["why"], **first}, ensure_ascii=False), flush=True)
+        bad += bool(first["why"])
+        if first["why"] and name == "simple":
+            sys.exit(2)
+    for _ in range(a.runs):
+        for name in a.cases or ["stop-thinking", "stop", "stop-scroll"]:
+            r = once(name, a.dived)
+            bad += bool(r["why"])
+            print("RESULT " + json.dumps({"case": name, "ok": not r["why"], **r}, ensure_ascii=False), flush=True)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    main()
