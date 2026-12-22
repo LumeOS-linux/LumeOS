@@ -3555,12 +3555,17 @@ fn asks_to_send(prompt: &str) -> bool {
 }
 
 /// Whether the user spoke of something that is not undone: to send, to buy, to confirm or to erase.
-fn asks_for_a_deed(prompt: &str) -> bool {
+pub(crate) fn asks_for_a_deed(prompt: &str) -> bool {
+    // Whole words: "página" is no "pagar", and "comprimento" no "comprar".
     const DEEDS: &[&str] = &[
-        "pag", "compr", "finaliz", "confirm", "conclu", "assin", "apag", "exclu", "delet", "remov", "cancel", "transf", "encomend", "reserv", "agend", "aprov", "aceit", "public", "post", "comparti",
-        "inscre", "cadastr", "pedid", "pedir", "pay", "buy", "order", "purchase", "checkout", "submit", "book", "sign", "erase", "remove", "approve", "accept", "share", "publish",
+        "paga", "pague", "pagar", "paguem", "pagando", "pagamento", "pagamentos", "compra", "compre", "comprar", "comprem", "comprando", "finaliza", "finalize", "finalizar", "confirma", "confirme", "confirmar",
+        "conclui", "conclua", "concluir", "assina", "assine", "assinar", "assinatura", "apaga", "apague", "apagar", "exclui", "exclua", "excluir", "exclusao", "deleta", "delete", "deletar", "remove", "remova", "remover",
+        "cancela", "cancele", "cancelar", "transfere", "transfira", "transferir", "transferencia", "encomenda", "encomende", "encomendar", "reserva", "reserve", "reservar", "agenda", "agende", "agendar",
+        "aprova", "aprove", "aprovar", "aceita", "aceite", "aceitar", "publica", "publique", "publicar", "posta", "poste", "postar", "compartilha", "compartilhe", "compartilhar", "inscreve", "inscreva", "inscrever",
+        "cadastra", "cadastre", "cadastrar", "pede", "peca", "pedir", "pedido", "pedidos",
+        "pay", "payment", "buy", "order", "purchase", "checkout", "submit", "book", "sign", "erase", "cancel", "confirm", "approve", "accept", "share", "publish", "subscribe",
     ];
-    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.iter().any(|begins| word.starts_with(begins)))
+    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.contains(&word))
 }
 
 /// An e-mail address, which goes into the field for whom a message is for.
