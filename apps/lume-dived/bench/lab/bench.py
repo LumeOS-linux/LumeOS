@@ -344,7 +344,7 @@ def main():
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
     git = lambda *words: subprocess.run(["git", "-C", str(HERE), *words], capture_output=True, text=True).stdout.strip()
-    stamp = {"bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
+    stamp = {"note": a.note, "bench": os.environ.get("BENCH_COMMIT") or git("rev-parse", "--short=9", "HEAD"), "dived": origin(a.dived), "comp": origin(a.comp),
              "machine": os.environ.get("BENCH_MACHINE") or os.uname().nodename}
     for turn in range(a.runs):
         for name in names:
