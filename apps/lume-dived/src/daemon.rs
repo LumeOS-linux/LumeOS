@@ -3538,16 +3538,20 @@ enum Effect {
 /// one with tags takes a name the same way. In doubt it is not: what is said then is true as well.
 fn asks_to_send(prompt: &str) -> bool {
     const TELLS: &[&str] = &[
-        "manda", "mande", "mandar", "mandem", "envia", "envie", "enviar", "enviem", "responde", "responda", "responder", "diz", "diga", "dizer", "dizendo", "fala", "fale", "falar", "falando",
+        "manda", "mande", "mandar", "mandem", "envia", "envie", "enviar", "enviem", "responde", "responda", "responder", "diga", "dizer", "dizendo", "fale", "falar", "falando",
         "avisa", "avise", "avisar", "avisando", "pergunte", "perguntar", "perguntando", "poste", "postar", "comente", "comentar", "publique", "publicar", "conte",
-        "send", "reply", "tell", "say", "answer", "ask", "post",
+        "send", "reply", "tell", "answer", "ask", "post",
     ];
     // These are things too, or done to them: "a conta", "a pergunta".
     const TO_SOMEBODY: &[&str] = &["conta", "contar", "pergunta", "escreve", "escreva", "escrever", "comenta", "posta", "publica", "write"];
     const WHOM: &[&str] = &["pra", "pro", "pras", "pros", "para", "ao", "aos", "que", "to"];
     let prompt = crate::router::normalize_pt(prompt);
     let words: Vec<&str> = prompt.split(' ').collect();
-    words.iter().any(|word| TELLS.contains(word)) || words.windows(2).any(|two| TO_SOMEBODY.contains(&two[0]) && WHOM.contains(&two[1]))
+    // Somebody else does these too: "a fala do presidente", "o que diz a notícia".
+    const SAYS: &[&str] = &["fala", "diz", "say"];
+    const OF_ANOTHER: &[&str] = &["a", "o", "as", "uma", "da", "na", "essa", "esta", "que", "it", "they", "he", "she", "the"];
+    let says = |i: usize| SAYS.contains(&words[i]) && (i == 0 || !OF_ANOTHER.contains(&words[i - 1])) && words[i + 1..].iter().any(|word| WHOM.contains(word));
+    (0..words.len()).any(says) || words.iter().any(|word| TELLS.contains(word)) || words.windows(2).any(|two| TO_SOMEBODY.contains(&two[0]) && WHOM.contains(&two[1]))
 }
 
 /// Whether the user spoke of something that is not undone: to send, to buy, to confirm or to erase.
