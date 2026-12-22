@@ -4,7 +4,7 @@
 It speaks the stream-json of the real CLI, so the daemon runs its whole path. `BENCH_SCRIPT` is a file
 with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer. A step names its target
 (`name`) and gets the element id from the list in the message; a name that is not there goes as a visual
-`target`. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
+`target`; with `element_of`, the number is the one of that other element. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
 That way what fails is the aim, the typing or the checks of the Dive, never the model.
 """
 import base64, io, json, os, pathlib, re, sys, time
@@ -45,7 +45,10 @@ def fill(step, text):
         return step
     seen = [(int(i), role, plain(n)) for i, role, n in LINE.findall(text)]
     same = [e for e in seen if e[2] == name] or [e for e in seen if name.lower() in e[2].lower()]
-    if same:
+    if "element_of" in step:  # a model that mixes two up: the number of one with the name of the other
+        other = step.pop("element_of")
+        step["element"], step["name"] = next((i for i, _, n in reversed(seen) if n == other), 0), name
+    elif same:
         step["element"], step["name"] = same[-1][0], same[-1][2]
     else:
         step["target"] = name

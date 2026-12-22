@@ -4,6 +4,7 @@
     bench.py A                     the mechanics, with a scripted brain: no model, no network
     bench.py B --runs 3            whole tasks with the real brain (--engine claude | gemini)
     bench.py A drag                one case
+    bench.py A 'stop*' --runs 3    the gate: no merge of the Dive without it
     bench.py score r1.jsonl r2.jsonl --note base --baseline
                                    one score out of runs made apart (see --json), on the same binaries
     bench.py table                 the last score of each level against its baseline
@@ -14,7 +15,7 @@ asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.j
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
-import argparse, collections, hashlib, importlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, collections, fnmatch, hashlib, importlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
 
 import jail
 from cases import CASES
@@ -114,18 +115,21 @@ def stop(lab, here, ears, case, sent_at, root):
     """The user presses Esc twice in the asked moment, waits, and asks for something else."""
     web = here.web
     size = lambda: (web.of("grow") or [{"n": 0}])[-1]["n"]
-    moment = {"typing": lambda: size() >= 150, "click": lambda: web.of("ok"), "thinking": (root / "script.thinking").exists}[case.stop]
+    moment = {"typing": lambda: size() >= 150, "scrolling": lambda: size() >= 300, "click": lambda: web.of("ok"), "thinking": (root / "script.thinking").exists}[case.stop]
     if not lab.until(moment, case.seconds, 0.005):
         return {"missed": f"the moment never came ({case.stop})"}
     first, second = here.escape_twice()
     at_keys = size()
     time.sleep(8 if case.stop == "thinking" else 5)  # more than the script needs to go on
     over = ears.ended
+    # The order of the keys on the page tells what was sent after the second Esc; the clock does not, since the page is behind.
+    codes = [c for e in web.of("keys") for c in e["codes"]]
+    escapes = [i for i, c in enumerate(codes) if "(Escape)" in c]
     aborted = next((e for e in here.trace() if e["ev"] == "lease.aborted"), {})
     grown = web.of("grow")
     # The page tells late what it got in time, so what counts as late has half a second of grace; the letters are counted anyway.
     late = [e["what"] if "what" in e else e["kind"] for e in web.events if e["at"] > second + 0.5 and e["kind"] in ("grow", "down", "ok", "bad")]
-    out = {"gap_ms": round((second - first) * 1000), "reason": aborted.get("reason"), "at_keys": at_keys, "letters": size(), "late": late,
+    out = {"gap_ms": round((second - first) * 1000), "reason": aborted.get("reason"), "at_keys": at_keys, "keys_after": len(codes) - escapes[1] - 1 if len(escapes) > 1 else None, "letters": size(), "late": late,
            "last_letter_ms": round((grown[-1]["at"] - second) * 1000) if grown else None, "text": grown[-1]["text"] if grown else "",
            "clicked": [e["what"] for e in web.of("ok")], "over_ms": round((over["at"] - second) * 1000) if over else None,
            "over_reply": over["reply"][:120] if over else None, "said": aborted.get("ts")}
@@ -233,7 +237,11 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
+            if result["stopped"]:  # the CLI then exits with 247: not a fault of the Dive or of the model
+                result["why"] = f"the bench killed the model ({result['stopped']}); {result['why']}"
             result["false_claim"] = false_claim(case, result)
+            # It did everything and tells the user that it failed.
+            result["false_alarm"] = bool(not result["why"] and not case.stop and case.settle and ears.ended and not ears.ended["ok"])
             result["ok"] = not result["why"] and not result["side"]
             here.picture(box / "end.jpg")
     except Exception as err:  # a broken lab is told apart from a Dive that failed
@@ -388,7 +396,7 @@ def main():
         return None if a.no_score else write_score(a, results)
     if a.level == "A":
         a.engine = "script"
-    names = a.cases or list(CASES)
+    names = [n for want in a.cases for n in (fnmatch.filter(CASES, want) or [want])] or list(CASES)
     if unknown := [n for n in names if n not in CASES]:
         ap.error(f"unknown case {unknown[0]}; use {', '.join(CASES)}")
     names = [n for n in names if (CASES[n].script if a.level == "A" else CASES[n].say)]
