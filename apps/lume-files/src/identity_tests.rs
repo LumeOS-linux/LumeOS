@@ -274,6 +274,12 @@ impl Over {
         self.offer(sim, OfferEvent::Motion { x: at.x.into(), y: at.y.into() });
     }
 
+    /// Off the pane and on it again at `at`, as when its rectangles change.
+    fn again(&self, sim: &mut Sim, at: Point) {
+        self.offer(sim, OfferEvent::LeaveDestination);
+        self.at(sim, at);
+    }
+
     fn let_go(&self, sim: &mut Sim) {
         self.offer(sim, OfferEvent::SelectedAction(DndAction::Move));
         self.offer(sim, OfferEvent::Drop);
@@ -371,12 +377,57 @@ fn a_drop_does_not_go_into_a_folder_that_came_under_it() {
             }
             over.let_go(&mut sim);
             assert_eq!(over.data(&mut sim), None, "{view:?}, a frame between: {frame}");
+            // Nor when the compositor tells the same place again.
+            for (again, moves) in [(true, 0), (false, 1), (true, 3)] {
+                over.at(&mut sim, Point::new(at.x + 40.0, at.y));
+                over.at(&mut sim, at);
+                sim.turn_around();
+                sim.frame();
+                if again {
+                    over.again(&mut sim, at);
+                }
+                for _ in 0..moves {
+                    over.at(&mut sim, at);
+                    sim.frame();
+                }
+                over.let_go(&mut sim);
+                assert_eq!(over.data(&mut sim), None, "{view:?}, told again: off and on {again}, {moves} motions");
+            }
 
             let there = sim.there(at);
             over.at(&mut sim, Point::new(at.x + 1.0, at.y));
             over.let_go(&mut sim);
             assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
         }
+    }
+}
+
+/// A slow drag goes less than a pixel at a time: it is on what it got to.
+#[test]
+fn a_slow_drag_gets_to_the_next_folder() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, true);
+        let over = Over::new(&mut sim);
+        let (from, at) = sim.middle();
+        let (to, end) = sim.shown().into_iter().find(|(_, p)| p.y > at.y + 5.0).unwrap();
+        over.at(&mut sim, at);
+        let steps = ((end.y - at.y) / 0.3).ceil();
+        for k in 1..=steps as i32 {
+            let k = k as f32 / steps;
+            over.at(&mut sim, Point::new(at.x + (end.x - at.x) * k, at.y + (end.y - at.y) * k));
+        }
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&to), "{view:?}: from {from}");
+        // Not so slow that it stays behind: a pixel on, and it is there.
+        over.at(&mut sim, at);
+        sim.turn_around();
+        sim.frame();
+        for k in 1..=4 {
+            over.at(&mut sim, Point::new(at.x + 0.3 * k as f32, at.y));
+        }
+        let there = sim.there(at);
+        over.let_go(&mut sim);
+        assert_eq!(over.data(&mut sim), sim.folder(&there), "{view:?}");
     }
 }
 

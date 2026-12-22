@@ -191,6 +191,10 @@ struct State {
     drop_id: u128,
     /// A drag over the pane: where, onto what, and whether it was dropped.
     hover: Option<Hover>,
+    /// Where a drag last moved to by itself, and where a drop there went. The
+    /// same place told again (the listing's new rectangles, a new frame) is no
+    /// movement.
+    aimed: Option<(Point, Option<DropTo>)>,
     /// The item pressed, past `dnd::THRESHOLD` dragged: its tab and its path
     /// (the listing may change under the button).
     pressed: Option<(u64, PathBuf)>,
@@ -494,7 +498,15 @@ impl<M> Marquee<'_, M> {
 
     /// The drag is at `at`. Whether what is lit changed.
     fn aim(&self, state: &mut State, bounds: Rectangle, at: Point) -> bool {
-        let (hit, to) = self.target(state, bounds, at);
+        let (mut hit, mut to) = self.target(state, bounds, at);
+        match &state.aimed {
+            Some((from, meant)) if from.distance(at) < 1.0 => {
+                if *meant != to {
+                    (hit, to) = (Hit::None, None);
+                }
+            }
+            _ => state.aimed = Some((at, to.clone())),
+        }
         let was = state.hover.as_ref();
         let changed = was.is_none_or(|h| h.hit != hit || h.to != to);
         let action = was.map_or(DndAction::empty(), |h| h.action);
@@ -519,6 +531,7 @@ impl<M> Marquee<'_, M> {
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
             DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => {
+                state.aimed = None;
                 if state.own.take().is_some()
                     && let Some(drag) = &self.drag
                 {
@@ -563,6 +576,7 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Data { data, mime_type }) if mine(id) => {
+                state.aimed = None;
                 if let Some(h) = state.hover.take()
                     && h.dropped
                     && let Some(drop) = &self.drop
