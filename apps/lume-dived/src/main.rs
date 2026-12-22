@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `lume-dived`: headless daemon, embedded MCP server (`--mcp`), and quick CLI helper for Lume Dive.
 
+#![recursion_limit = "256"] // the list of the tools is one long json!
+
 mod actions;
 mod aim;
 mod brain;
