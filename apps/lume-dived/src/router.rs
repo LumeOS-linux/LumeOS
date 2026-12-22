@@ -5,10 +5,10 @@
 //!   - Scroll down/up/top/bottom
 //!   - Browser & window shortcuts (back, forward, reload, new tab, close tab, maximize, close window,
 //!     enter, copy, paste, undo)
-//! - **Tier 1 (Fast Vision/Action):** pre-warmed persistent worker (~1.9s on Claude Haiku inline vision;
-//!   ~4-5s on warm Gemini Hydrogen) for direct UI clicks, typing, browsing, and visual interactions.
-//! - **Tier 2 (Deep Planner):** higher-capability reasoning model (`gemini-4-neon-medium` / `sonnet`)
-//!   with full MCP access for Excalidraw/diagrams, VFR/Omni/Jira/KB research, comparisons, and multi-step workflows.
+//! - **Tier 1 (Fast Vision/Action):** pre-warmed worker (~1.9s on Claude Haiku inline vision) for
+//!   direct UI clicks, typing, browsing, and visual interactions.
+//! - **Tier 2 (Deep Planner):** a more capable model that works through Dive's own MCP tools, for
+//!   diagrams, comparisons and multi-step workflows.
 
 use lume_dive_core::config::AppAlias;
 use lume_wm::DiveInputOp;
@@ -404,9 +404,6 @@ fn match_app_launch_reflex(lower: &str, aliases: &[AppAlias]) -> Option<ReflexAc
             Some(("Chrome", "chrome", &["chrome", "chromium"]))
         }
         "firefox" | "navegador" | "browser" => Some(("Firefox", "firefox", &["firefox"])),
-        "terminal" | "term" | "console" => {
-            Some(("Terminal", "terminal", &["lume-term", "ghostty", "kitty", "alacritty"]))
-        }
         "arquivos" | "files" | "gerenciador de arquivos" => {
             Some(("Files", "files", &["lume-files", "nautilus", "dolphin"]))
         }
@@ -487,6 +484,13 @@ mod tests {
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { ref command, .. })
                 if command == "asterly-pyxis"
         ));
+    }
+
+    #[test]
+    fn a_terminal_is_no_builtin_reflex() {
+        for said in ["abre o terminal", "abre o console", "open terminal", "vai pro term"] {
+            assert!(!matches!(route_prompt(said, true, &[]), RouteDecision::Reflex(_)), "{said}");
+        }
     }
 
     #[test]

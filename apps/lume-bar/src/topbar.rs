@@ -1599,24 +1599,43 @@ impl Topbar {
                 OrbKind::Media => 0.0,
                 _ => 8.0,
             };
-            let mut orb = container(content)
+            let orb_shadow = Shadow {
+                color: shadow_color,
+                offset: Vector::new(0.0, 0.5),
+                blur_radius: 3.5,
+            };
+            let mut laid = container(content)
                 .height(orb_h)
                 .padding(Padding { top: 0.0, bottom: 0.0, left: pad_h, right: pad_h })
                 .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(bg.into()),
-                    border: Border { radius: (orb_h / 2.0).into(), width: 0.5, color: orb_edge },
-                    shadow: Shadow {
-                        color: shadow_color,
-                        offset: Vector::new(0.0, 0.5),
-                        blur_radius: 3.5,
-                    },
-                    ..Default::default()
-                })));
+                .align_y(Alignment::Center);
             if kind == OrbKind::Media {
-                orb = orb.width(orb_h);
+                laid = laid.width(orb_h);
             }
+            let orb: Element<'a, Msg> = match glass {
+                // In glass, the light of the island's lens along its edge, inside
+                // the pill's rim of one physical pixel: the bar's popups' light
+                // (`Edge::Soft`), which lume-comp draws on the island too, so
+                // that the island and its orbs have the same edge.
+                Some(g) => lume_ui::frame::framed(
+                    laid,
+                    bg,
+                    orb_h / 2.0,
+                    lume_ui::palette::FrameColors { outer: orb_edge, inner: Color::TRANSPARENT },
+                    orb_shadow,
+                )
+                .lens(g.tone)
+                .edge(lume_ui::relief::Edge::Soft)
+                .into(),
+                None => laid
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(bg.into()),
+                        border: Border { radius: (orb_h / 2.0).into(), width: 0.5, color: orb_edge },
+                        shadow: orb_shadow,
+                        ..Default::default()
+                    })))
+                    .into(),
+            };
 
             let mut area = mouse_area(orb)
                 .interaction(if is_dragged { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })

@@ -13,7 +13,9 @@ mod glide;
 mod input_fallback;
 mod look;
 mod mcp_server;
+mod model_cli;
 mod open;
+mod peer;
 mod review;
 mod router;
 mod scene;
@@ -32,7 +34,8 @@ use lume_dive_core::protocol::ClientRequest;
 use lume_wm::DiveMode;
 
 const USAGE: &str = "lume-dived                     run the daemon
-  --prompt \"<text>\" [--mode guide|act] [--engine gemini|claude]
+  --prompt \"<text>\" [--mode guide] [--engine gemini|claude]
+                               `--mode guide` only looks; only the HUD lets Dive act
   --voice-toggle               start or stop listening (refused while `voice_enabled` is off)
   --stop                       stop the current turn
   --scene [--check]            what Dive can click in the focused window (sends no input)
@@ -153,7 +156,7 @@ async fn main() {
 
     if let Some(idx) = args.iter().position(|a| a == "--prompt") {
         let Some(text) = args.get(idx + 1).cloned() else {
-            eprintln!("Usage: lume-dived --prompt \"<text>\" [--mode guide|act] [--engine gemini|claude]");
+            eprintln!("Usage: lume-dived --prompt \"<text>\" [--mode guide] [--engine gemini|claude]");
             std::process::exit(2);
         };
         let mode = args

@@ -929,7 +929,7 @@ impl Clipboard {
                 Some(cached) => cached.shown.as_str(),
                 None => it.preview.as_str(),
             };
-            let color = if info.kind == Kind::Link { look.accent } else { look.fg };
+            let color = if info.kind == Kind::Link { look.accent_text() } else { look.fg };
             // Text.lineHeight 1.15 over Qt's line.
             let t = label(body, 13.0, color)
                 .line_height(LineHeight::Absolute((line_px(lume_ui::text::px(13.0)) * 1.15).into()))

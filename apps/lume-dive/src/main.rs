@@ -10,7 +10,7 @@ mod panel;
 use std::io::Write;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::{Command as StdCommand, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::core::event::wayland::{Event as WlEvent, OutputEvent};
@@ -45,10 +45,7 @@ use panel::{Drag, HoldCursor, Panel, Under};
 const PILL_H: f32 = 40.0;
 const SETTINGS_W: f32 = 468.0;
 const SETTINGS_H: f32 = 550.0;
-/// What the settings card is shorter by without its four voice rows.
-const VOICE_ROWS_H: f32 = 140.0;
 const BUBBLE_MAX_W: f32 = 420.0;
-const BUBBLE_TTL: Duration = Duration::from_secs(9);
 /// Between the pill and the cards under it.
 const GAP: f32 = 8.0;
 const PROMPT_H: f32 = 52.0;
@@ -234,7 +231,6 @@ enum Msg {
     ToggleSharePictures,
     ToggleEnabled,
     ToggleKeepPictures,
-    ToggleStrictMcp,
     ToggleSettings,
     Stop,
     HideHud,
@@ -294,9 +290,6 @@ struct DiveApp {
     alias_cmd_input: String,
     active_task: Option<String>,
     bubble_text: String,
-    /// When the bubble goes away by itself. The answer of a turn has no such time: it stays until
-    /// the next prompt.
-    bubble_updated_at: Option<Instant>,
     /// The bubble tells an error or a refusal.
     bubble_bad: bool,
     /// The prompt under the pill is up.
@@ -310,6 +303,8 @@ struct DiveApp {
     outbox: Option<ClientRequest>,
     /// The daemon said how the HUD was when we connected: from then on, showing it is the user.
     greeted: bool,
+    /// Why another engine answers; the daemon says it once and it stays apart from the answer.
+    engine_note: Option<String>,
     voice_partial: String,
     voice_level: f32,
     anim_phase: f32,
@@ -441,7 +436,6 @@ impl DiveApp {
         self.active_task = None;
         self.answering = false;
         self.bubble_text = text;
-        self.bubble_updated_at = None;
         self.bubble_bad = bad;
     }
 
@@ -456,8 +450,7 @@ impl DiveApp {
         let mut rects = vec![centred(panel::TOP, self.capsule_width(), PILL_H + 6.0)];
         let mut top = panel::TOP + PILL_H + GAP;
         if self.settings_open {
-            let voice_rows = if self.config.voice_enabled { 0.0 } else { VOICE_ROWS_H };
-            rects.push(centred(top + 2.0, SETTINGS_W, SETTINGS_H + 56.0 - voice_rows));
+            rects.push(centred(top + 2.0, SETTINGS_W, SETTINGS_H + 56.0));
             return rects;
         }
         if self.composer {
@@ -465,11 +458,8 @@ impl DiveApp {
             top += PROMPT_H + GAP;
         }
         // Only a long answer takes the pointer, to scroll.
-        if let Some(answer) = self.current_bubble() {
-            let height = answer_height(&answer);
-            if height >= ANSWER_MAX_H {
-                rects.push(centred(top, BUBBLE_MAX_W, height));
-            }
+        if self.bubble_height() >= ANSWER_MAX_H {
+            rects.push(centred(top, BUBBLE_MAX_W, ANSWER_MAX_H));
         }
         rects
     }
@@ -772,14 +762,18 @@ impl DiveApp {
         if !self.voice_partial.trim().is_empty() {
             return Some(truncate_chars(self.voice_partial.trim(), 72));
         }
-        if !self.bubble_text.trim().is_empty()
-            && self
-                .bubble_updated_at
-                .is_none_or(|t| t.elapsed() <= BUBBLE_TTL)
-        {
-            return Some(self.bubble_text.trim().to_string());
+        // It stays until the next prompt.
+        let said = self.bubble_text.trim();
+        (!said.is_empty()).then(|| said.to_string())
+    }
+
+    /// Room the bubble takes under the pill.
+    fn bubble_height(&self) -> f32 {
+        let Some(mut said) = self.current_bubble().filter(|_| !self.settings_open) else { return 0.0 };
+        if let Some(note) = &self.engine_note {
+            said = format!("{said}\n\n{note}");
         }
-        None
+        answer_height(&said)
     }
 
     fn push_config_update(&self) -> Task<Msg> {
@@ -908,13 +902,13 @@ impl Application for DiveApp {
             alias_cmd_input: String::new(),
             active_task: None,
             bubble_text: String::new(),
-            bubble_updated_at: None,
             bubble_bad: false,
             composer: false,
             grab: false,
             answering: false,
             outbox: None,
             greeted: false,
+            engine_note: None,
             voice_partial: String::new(),
             voice_level: 0.0,
             anim_phase: 0.0,
@@ -978,20 +972,25 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::AssistantDelta { text } => {
                     self.bubble_text.push_str(&text);
-                    self.bubble_updated_at = Some(Instant::now());
                     self.bubble_bad = false;
                     return self.sync_panel();
                 }
                 DaemonEvent::StepLog { step } => {
+                    if step.kind == "engine" {
+                        self.engine_note = Some(step.detail);
+                        return Task::none();
+                    }
                     if step.kind == "fast" || step.kind == "deep" || step.kind == "prompt" {
                         self.active_task = Some(step.detail);
                         // The answer of the turn before is not the beginning of this one.
                         self.bubble_text.clear();
+                        self.engine_note = None;
                         return self.sync_panel();
                     }
                 }
                 // Esc twice has already said why it stopped.
-                DaemonEvent::TurnFinished { summary, .. } if summary == CANCELLED && self.stopped() => {}
+                DaemonEvent::TurnFinished { ok: false, summary }
+                    if self.stopped() && (summary == CANCELLED || summary.contains("stopped by the user")) => {}
                 DaemonEvent::TurnFinished { ok, summary } => {
                     self.answer(summary, !ok);
                     return self.sync_panel();
@@ -1041,6 +1040,7 @@ impl Application for DiveApp {
                 self.prompt.clear();
                 self.bubble_text.clear();
                 self.bubble_bad = false;
+                self.engine_note = None;
                 self.active_task = Some(prompt.clone());
                 self.settings_open = false;
                 self.composer = true;
@@ -1067,7 +1067,7 @@ impl Application for DiveApp {
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
-                self.status.engine = engine;
+                self.status.engine = engine.answering().0;
                 return self.push_config_update();
             }
             Msg::SelectMode(mode) => {
@@ -1279,10 +1279,6 @@ impl Application for DiveApp {
                 self.config.keep_pictures = !self.config.keep_pictures;
                 return self.push_config_update();
             }
-            Msg::ToggleStrictMcp => {
-                self.config.strict_mcp = !self.config.strict_mcp;
-                return self.push_config_update();
-            }
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
                 return self.sync_panel();
@@ -1434,16 +1430,6 @@ impl Application for DiveApp {
                         cur.y + (target.y - cur.y) * 0.24,
                     ));
                 }
-                // Clear expired speech bubble automatically.
-                if !self.bubble_text.is_empty()
-                    && self
-                        .bubble_updated_at
-                        .is_some_and(|t| t.elapsed() > BUBBLE_TTL)
-                {
-                    self.bubble_text.clear();
-                    self.bubble_updated_at = None;
-                    return self.sync_panel();
-                }
             }
             Msg::RequestResult(Err(err)) => {
                 self.answer(err, true);
@@ -1489,12 +1475,9 @@ impl Application for DiveApp {
             }),
         ];
 
-        // 60fps only for what animates (guides and the voice wave), a slow sweep while a bubble
-        // waits to expire, and nothing otherwise.
+        // 60fps only for what animates (guides and the voice wave), and nothing otherwise.
         if !self.overlays.is_empty() || self.status.voice_listening {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if self.bubble_updated_at.is_some() && !self.bubble_text.is_empty() {
-            subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
         Subscription::batch(subs)
@@ -1717,13 +1700,17 @@ impl DiveApp {
         }
         if let Some(bubble) = self.current_bubble() {
             let bad = self.bubble_bad;
-            let words = text(bubble)
-                .size(13.0)
-                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(ANSWER_LINE_H.into()))
-                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-                .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, 0.96)));
+            let words = |said: String, alpha: f32| {
+                text(said)
+                    .size(13.0)
+                    .line_height(cosmic::iced::widget::text::LineHeight::Absolute(ANSWER_LINE_H.into()))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
+            };
+            let note = self.engine_note.clone().map(|note| words(note, 0.72));
             let speech = container(scrollable(
-                container(words).padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
+                container(column![words(bubble, 0.96)].push_maybe(note).spacing(ANSWER_LINE_H))
+                    .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
             ))
             .max_width(BUBBLE_MAX_W)
             .max_height(ANSWER_MAX_H)
@@ -1768,6 +1755,9 @@ impl DiveApp {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
+
+        // The chosen engine may not be the one that answers.
+        let engine_note = self.config.engine.answering().1.map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         // Mode row
         let mode_row = row![
@@ -1923,23 +1913,6 @@ impl DiveApp {
             }
         }
 
-        // MCP isolation toggle
-        let mcp_row = row![
-            section_label("MCPs"),
-            chip(
-                "Fast: lume-dive only",
-                self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-            chip(
-                "All MCPs",
-                !self.config.strict_mcp,
-                Msg::ToggleStrictMcp,
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
         // Spoken App Aliases ("graphee, grafi" -> "asterly-graphee")
         let mut aliases_col = column![
             text(if voice {
@@ -2019,7 +1992,7 @@ impl DiveApp {
 
         let mut content = column![
             prompt_bar,
-            engine_row,
+            column![engine_row].push_maybe(engine_note).spacing(4),
             mode_row,
             fast_row,
             deep_row,
@@ -2032,7 +2005,6 @@ impl DiveApp {
         if voice {
             content = content.push(tts_voice_row).push(tts_model_row);
         }
-        content = content.push(mcp_row);
         if self.outputs.iter().filter(|o| !o.name.starts_with("Virtual")).count() > 1 {
             content = content.push(display_row);
         }
@@ -2240,7 +2212,6 @@ mod tests {
         let summary = answer.clone();
         hear(&mut hud, DaemonSignal::Event(DaemonEvent::TurnFinished { ok: true, summary }));
         assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
-        assert!(hud.bubble_updated_at.is_none(), "it does not go away by itself");
         assert!(!hud.answering && !hud.bubble_bad);
     }
 
@@ -2268,5 +2239,18 @@ mod tests {
         assert_eq!(answer_height(&"palavra ".repeat(400)), ANSWER_MAX_H);
         let talk = panel::size(Under::Talk).height;
         assert!(talk >= panel::TOP + PILL_H + 2.0 * GAP + PROMPT_H + ANSWER_MAX_H);
+        assert!(answer_height(&format!("ok\n\n{}", lume_dive_core::config::GEMINI_OFF)) > 3.0 * ANSWER_LINE_H);
+    }
+
+    #[test]
+    fn the_answer_shows_whole_with_the_notice_apart() {
+        let mut hud = hud();
+        let event = |event| Msg::Daemon(DaemonSignal::Event(event));
+        let step = lume_dive_core::protocol::StepEntry { kind: "engine".into(), detail: "why".into() };
+        let _ = hud.update(event(DaemonEvent::StepLog { step }));
+        let answer = format!("Primeira linha.\n{}\nÚltima linha.", "palavra ".repeat(60));
+        let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: answer.clone() }));
+        assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
+        assert_eq!(hud.engine_note.as_deref(), Some("why"));
     }
 }

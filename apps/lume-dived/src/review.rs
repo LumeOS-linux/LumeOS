@@ -11,13 +11,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::process::Stdio;
 
-use lume_dive_core::config::{DiveConfig, DiveEngine};
+use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
+use crate::model_cli::{Reach, claude, claude_bin};
 use crate::trace::{read_events, trace_dir, turn_ids};
 
 /// Keep in sync with the enum in [`INSTRUCTIONS`]; these are the buckets `--review` ranks.
@@ -71,16 +70,9 @@ fn parse_verdict(raw: &str) -> Result<Value, String> {
     Ok(verdict)
 }
 
-async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
-    let mut child = Command::new(config.resolved_bin(DiveEngine::Claude))
-        .args(["--print", "--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
-        .args(["--tools", "", "--setting-sources", "", "--no-session-persistence"])
+pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
+    let mut child = claude(&claude_bin(config), Reach::Nothing)?
         .args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"])
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("cannot start claude: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("claude has no stdin")?;

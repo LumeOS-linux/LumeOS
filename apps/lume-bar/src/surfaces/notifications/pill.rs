@@ -14,7 +14,7 @@
 //!   (screenshot preview) or color swatch.
 //! - **Zone 4 (compact bottom action strip)**: equal-width 24px action buttons
 //!   inside the same rounded card whenever the notification has 1+ real actions,
-//!   Screenshot (`Abrir / Pasta / Lixeira`), or Color Picker (`HEX / RGB / HSL`).
+//!   Screenshot (`Open / Folder / Trash`), or Color Picker (`HEX / RGB / HSL`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -60,6 +60,7 @@ pub fn glass_card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, ra
         Some(g) => lume_ui::frame::framed(content, g.card, radius, look.card.frame, g.contact[0])
             .and_shadow(g.contact[1])
             .lens(g.tone)
+            .edge(g.card_edge)
             .into(),
         None => content.into(),
     }
@@ -362,20 +363,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         Some(footer_band(btns, o.bg, look))
     } else if is_shot {
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
-            "Abrir".to_string(),
+            "Open".to_string(),
             look,
             ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
-                "Pasta".to_string(),
+                "Folder".to_string(),
                 look,
                 ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
-                "Lixeira".to_string(),
+                "Trash".to_string(),
                 look,
                 ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
@@ -436,6 +437,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         Some(g) => lume_ui::frame::framed(container(card_body).width(Length::Fill), panel, GLASS_RADIUS, look.card.frame, g.contact[0])
             .and_shadow(g.contact[1])
             .lens(g.tone)
+            .edge(g.card_edge)
             .into(),
         None => lume_ui::frame::framed(
             container(card_body).width(Length::Fill),
@@ -739,6 +741,9 @@ pub fn with_deck<'a, M: 'a>(
             if look.glass.is_some() { look.card.frame } else { FrameColors::new(look.dark, color) },
             Shadow::default(),
         )
+        // On the glass, the lens's light like the card in front (R-F70 m4).
+        .lens(look.glass.map(|g| g.tone))
+        .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge))
         .into()
     };
     // On the glass the blades are the material's card, as opaque as it.

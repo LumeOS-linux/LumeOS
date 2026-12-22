@@ -238,7 +238,7 @@ const DEMO_SCROLL_STEPS: usize = 360;
 
 /// The local user for the account row: the name from passwd's GECOS (its
 /// first field), else the login; and its initials (two at most).
-fn account() -> (String, String) {
+pub(crate) fn account() -> (String, String) {
     let login = std::env::var("USER").or_else(|_| std::env::var("LOGNAME")).unwrap_or_default();
     let gecos = std::fs::read_to_string("/etc/passwd")
         .ok()

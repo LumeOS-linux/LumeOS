@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use lume_dive_core::config::DiveConfig;
+use lume_dive_core::{TERMINALS_OFF, is_terminal};
 
 /// What to run: the program and its arguments, all from trusted places.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,7 +42,6 @@ fn known(name: &str) -> Option<(&'static [&'static str], bool)> {
         "firefox" => (&["firefox"], true),
         "brave" => (&["brave", "brave-browser"], true),
         "files" | "file-manager" | "lume-files" => (&["lume-files"], false),
-        "terminal" | "term" | "lume-term" => (&["lume-term"], false),
         "settings" | "lume-settings" => (&["lume-settings"], false),
         "editor" | "lume-edit" => (&["lume-edit"], false),
         "calculator" | "calc" | "lume-calc" => (&["lume-calc"], false),
@@ -89,10 +89,16 @@ pub fn plan(
         return Ok(Launch { bin: "xdg-open".into(), args: vec![url] });
     };
     let lower = name.to_lowercase();
+    // Neither by name nor through an alias, whatever the alias is called.
+    let alias = alias_command(config, name);
+    let program = |cmd: &str| Path::new(cmd).file_name().is_some_and(|n| is_terminal(&n.to_string_lossy()));
+    if is_terminal(name) || alias.as_deref().is_some_and(|cmd| cmd.split_whitespace().any(program)) {
+        return Err(TERMINALS_OFF.into());
+    }
     let refuse_url = |what: &str| format!("'{what}' does not take an address");
 
     // 1. The user's own alias: their command, as a single program.
-    if let Some(cmd) = alias_command(config, name) {
+    if let Some(cmd) = alias {
         if cmd.split_whitespace().count() != 1 || is_interpreter(&cmd) {
             return Err(format!("the alias '{name}' must name one app, not a command"));
         }
@@ -151,8 +157,19 @@ mod tests {
         }
         // the Lume apps open, without an address
         assert_eq!(plan(Some("lume-viewer"), None, &[], &cfg, &yes).unwrap().bin, "lume-viewer");
-        assert_eq!(plan(Some("Terminal"), None, &[], &cfg, &yes).unwrap().bin, "lume-term");
         assert!(plan(Some("files"), Some("https://a.b"), &[], &cfg, &yes).is_err());
+    }
+
+    #[test]
+    fn no_terminal_opens_not_even_by_alias() {
+        let mut cfg = DiveConfig::default();
+        cfg.app_aliases = vec![
+            AppAlias { spoken: "preto".into(), command: "ghostty".into() },
+            AppAlias { spoken: "caminho".into(), command: "/usr/bin/foot".into() },
+        ];
+        for app in ["terminal", "Terminal", "lume-term", "term", "foot", "kitty", "preto", "ghostty", "caminho", "/usr/bin/foot"] {
+            assert_eq!(plan(Some(app), None, &[], &cfg, &yes), Err(TERMINALS_OFF.to_string()), "{app}");
+        }
     }
 
     #[test]

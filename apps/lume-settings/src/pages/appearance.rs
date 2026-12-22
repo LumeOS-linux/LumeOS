@@ -63,6 +63,8 @@ pub struct Page {
     /// The island's Liquid Glass (F73), the same way, while dragged.
     island_transparency: Option<f32>,
     island_blur: Option<f32>,
+    /// The Spotlight's blur, the same way, while dragged.
+    spotlight_blur: Option<f32>,
     cursor_sizes: Vec<String>,
     picker: Option<PickerState>,
 }
@@ -94,6 +96,8 @@ pub enum Msg {
     IslandTransparencyDone,
     IslandBlur(f32),
     IslandBlurDone,
+    SpotlightBlur(f32),
+    SpotlightBlurDone,
     UiFont(usize),
     MonoFont(usize),
     TextSize(f32),
@@ -426,6 +430,19 @@ impl Page {
         changed
     }
 
+    /// Writes the Spotlight blur slider let go (1 to popup_glass::BLUR_STRENGTH_MAX), if it
+    /// changed. Whether it wrote.
+    fn write_spotlight_blur(&mut self, ctx: &mut Ctx) -> bool {
+        let Some(v) = self.spotlight_blur.take() else { return false };
+        let level = v.round().clamp(1.0, f32::from(popup_glass::BLUR_STRENGTH_MAX)) as i64;
+        let changed =
+            level != i64::from(popup_glass::PopupGlassConfig::from_store(&ctx.store).spotlight_blur_strength);
+        if changed {
+            ctx.set(popup_glass::SPOTLIGHT_BLUR_KEY, json!(level));
+        }
+        changed
+    }
+
     /// lume-comp reads the popups' keys from settings.json at most four times a second, while
     /// drawing: told now (the same SetBlur the Dock's use), an open popup shows them at once.
     fn tell_comp(ctx: &Ctx) -> Task<Msg> {
@@ -445,6 +462,7 @@ impl Page {
             popup_blur: None,
             island_transparency: None,
             island_blur: None,
+            spotlight_blur: None,
             cursor_sizes: CURSOR_SIZES.iter().map(u32::to_string).collect(),
             picker: None,
         };
@@ -595,6 +613,16 @@ impl Page {
             }
             Msg::IslandBlurDone => {
                 if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_island_blur(ctx) {
+                    return Self::tell_comp(ctx);
+                }
+            }
+            Msg::SpotlightBlur(v) => {
+                if !BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp() {
+                    self.spotlight_blur = Some(v);
+                }
+            }
+            Msg::SpotlightBlurDone => {
+                if (!BLUR_TRANSPARENCY_LOCKED || hypr::is_lume_comp()) && self.write_spotlight_blur(ctx) {
                     return Self::tell_comp(ctx);
                 }
             }
@@ -837,7 +865,7 @@ impl Page {
             let popup_max = ((1.0 - popup_glass::TRANSPARENCY_MIN) * 100.0).round();
             rows.push(slider_row(
                 "Popup transparency",
-                Some("Control Center, popovers, notifications, OSDs and menus"),
+                Some("Control Center, popovers, notifications, Spotlight, OSDs and menus"),
                 format!("{}%", popup_transparency.round()),
                 slider(
                     0.0..=popup_max,
@@ -861,6 +889,24 @@ impl Page {
                         1.0,
                         Msg::PopupBlur,
                         Some(Msg::PopupBlurDone),
+                        look,
+                    ),
+                    look,
+                ));
+                // The Spotlight is of the popups' material, at their transparency, with a
+                // stronger blur of its own: its list reads over a window full of text.
+                let spotlight_blur =
+                    self.spotlight_blur.unwrap_or(f32::from(popup_cfg.spotlight_blur_strength));
+                rows.push(slider_row(
+                    "Spotlight blur",
+                    Some("How much the Spotlight frosts what is behind it"),
+                    format!("{}%", spotlight_blur.round() * 10.0),
+                    slider(
+                        1.0..=f32::from(popup_glass::BLUR_STRENGTH_MAX),
+                        spotlight_blur,
+                        1.0,
+                        Msg::SpotlightBlur,
+                        Some(Msg::SpotlightBlurDone),
                         look,
                     ),
                     look,
@@ -1328,12 +1374,36 @@ mod tests {
             std::fs::remove_dir_all(dir).unwrap();
         }
 
+        /// Spotlight blur: its own key, in the popups' steps, only when it changes; Popup blur
+        /// stays as it was.
+        #[test]
+        fn the_spotlight_blur_is_written_in_its_steps() {
+            let (mut page, mut ctx, dir) = page_and_ctx(r#"{"popup_blur_strength":3}"#);
+            assert!(!page.write_spotlight_blur(&mut ctx), "nothing let go, nothing written");
+            page.spotlight_blur = Some(f32::from(popup_glass::SPOTLIGHT_BLUR_STRENGTH_DEFAULT));
+            assert!(!page.write_spotlight_blur(&mut ctx), "the default: nothing to write");
+            assert!(ctx.store.get(popup_glass::SPOTLIGHT_BLUR_KEY).is_none());
+            page.spotlight_blur = Some(8.6);
+            assert!(page.write_spotlight_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("spotlight_blur_strength", 0), 9);
+            page.spotlight_blur = Some(99.0);
+            assert!(page.write_spotlight_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("spotlight_blur_strength", 0), i64::from(popup_glass::BLUR_STRENGTH_MAX));
+            page.spotlight_blur = Some(-3.0);
+            assert!(page.write_spotlight_blur(&mut ctx));
+            assert_eq!(ctx.store.i64("spotlight_blur_strength", 0), 1);
+            assert!(page.spotlight_blur.is_none(), "taken once written");
+            assert_eq!(ctx.store.i64("popup_blur_strength", 0), 3, "the popups' untouched");
+            assert!(ctx.store.get("spotlight_transparency").is_none(), "no transparency of its own");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         #[test]
         fn the_popup_blur_is_written_in_its_steps() {
             let (mut page, mut ctx, dir) = page_and_ctx("{}");
             page.popup_blur = Some(f32::from(popup_glass::BLUR_STRENGTH_DEFAULT));
             assert!(!page.write_popup_blur(&mut ctx), "the default: nothing to write");
-            page.popup_blur = Some(5.4);
+            page.popup_blur = Some(4.6);
             assert!(page.write_popup_blur(&mut ctx));
             assert_eq!(ctx.store.i64("popup_blur_strength", 0), 5);
             page.popup_blur = Some(99.0);

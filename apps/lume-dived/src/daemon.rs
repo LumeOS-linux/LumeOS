@@ -24,7 +24,9 @@ use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{
     CANCELLED, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, OFF_NOTICE, StepEntry,
 };
-use lume_dive_core::safety::is_window_blocked;
+use lume_dive_core::safety::{
+    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+};
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
     subscribe_dive_events_at,
@@ -57,9 +59,9 @@ use crate::scribe;
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
+use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
-const SESSION_IDLE_RESET: Duration = Duration::from_secs(600);
 
 pub(crate) struct TimedOverlay {
     item: OverlayItem,
@@ -113,8 +115,12 @@ pub(crate) struct SharedState {
     hud_pending: Option<DaemonEvent>,
     pub(crate) agent_cursor_pos: (f32, f32),
     pub(crate) last_capture: Option<LastCaptureBounds>,
-    pub(crate) agy_conversation_id: Option<String>,
-    pub(crate) last_turn_at: Option<Instant>,
+    /// The user already read why another engine answers.
+    pub(crate) engine_notice_given: bool,
+    /// Prompts so far: what an older one still says or ends is not of the current turn. And the one
+    /// that asked to only look, while it runs.
+    turns: u64,
+    only_looks: Option<u64>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -135,8 +141,6 @@ pub(crate) struct SharedState {
     /// What the last look marked to click.
     pub(crate) marks: Marks,
     pub(crate) turn_guard: TurnGuard,
-    /// Counts the typed prompts. What an older one still says or ends is not of the current turn.
-    prompt_seq: u64,
     /// The current turn was refused control because the Dive is off: its answer has to say so.
     refused_off: bool,
     pub(crate) agent_guard: TurnGuard,
@@ -158,7 +162,7 @@ impl SharedState {
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
-            engine: config.engine,
+            engine: config.engine.answering().0,
             mode: config.default_mode,
             compositor_connected: false,
             lease_active: false,
@@ -180,8 +184,9 @@ impl SharedState {
             hud_pending: None,
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
-            agy_conversation_id: None,
-            last_turn_at: None,
+            engine_notice_given: false,
+            turns: 0,
+            only_looks: None,
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -198,7 +203,6 @@ impl SharedState {
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
-            prompt_seq: 0,
             refused_off: false,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
@@ -263,9 +267,10 @@ impl SharedState {
         }
     }
 
-    /// The refusal of anything that acts while the Dive is off, remembered for the answer.
+    /// The refusal of anything that acts while the Dive is off. When it is the turn that asked,
+    /// its answer has to say so.
     fn refuse_off(&mut self) -> &'static str {
-        self.refused_off = true;
+        self.refused_off |= NOT_THE_TURN.try_with(|()| ()).is_err();
         DIVE_OFF
     }
 
@@ -289,6 +294,14 @@ impl SharedState {
     fn clear_overlays(&mut self) {
         if !self.overlays.is_empty() {
             self.overlays.clear();
+            self.broadcast_overlays();
+        }
+    }
+
+    fn drop_agent_cursor(&mut self) {
+        let before = self.overlays.len();
+        self.overlays.retain(|entry| entry.item.id() != "dive-agent-cursor");
+        if self.overlays.len() != before {
             self.broadcast_overlays();
         }
     }
@@ -319,15 +332,20 @@ impl SharedState {
         self.halt.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// What Dive may do now: what the HUD says, or less when the turn asked for less.
+    pub(crate) fn mode(&self) -> DiveMode {
+        if self.only_looks.is_some() { DiveMode::Guide } else { self.status.mode }
+    }
+
     /// Whether a task started under `epoch` may still act: nothing stopped it and the mode is Act.
     pub(crate) fn may_act(&self, epoch: u64) -> bool {
-        self.status.mode == DiveMode::Act && self.halt.load(Ordering::Acquire) == epoch
+        self.mode() == DiveMode::Act && self.halt.load(Ordering::Acquire) == epoch
     }
 
     /// Whether window actions and the reflexes that focus or open apps may run: Act mode, and the
     /// user turned the Dive on (R3-D1).
     pub(crate) fn acts_on_windows(&self) -> bool {
-        self.status.mode == DiveMode::Act && self.config.enabled
+        self.mode() == DiveMode::Act && self.config.enabled
     }
 
     /// Sets `lease_active` and tells the clients, only when it changes.
@@ -402,7 +420,7 @@ pub async fn run_daemon() -> io::Result<()> {
     {
         let st = shared.lock().await;
         st.worker_pool
-            .prewarm_in_background(st.config.clone(), st.config.engine);
+            .prewarm_in_background(st.config.clone());
         let (aimer, config) = (st.aimer.clone(), st.config.clone());
         tokio::spawn(async move { aimer.prewarm(&config, false).await });
     }
@@ -536,15 +554,13 @@ fn spawn_overlay_sweeper(shared: Arc<Mutex<SharedState>>) {
     });
 }
 
-fn verify_same_uid(stream: &UnixStream) -> bool {
-    let Ok(cred) = stream.peer_cred() else {
-        return false;
-    };
-    let my_uid = current_uid();
-    cred.uid() == my_uid
+/// The process on the other end, if it is the user's.
+fn same_uid_peer(stream: &UnixStream) -> Option<Peer> {
+    let cred = stream.peer_cred().ok()?;
+    (cred.uid() == current_uid()).then(|| Peer::of(cred.pid()))
 }
 
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     // Read effective UID via /proc/self/status or metadata of /proc/self (zero unsafe).
     std::fs::metadata("/proc/self")
         .map(|m| std::os::unix::fs::MetadataExt::uid(&m))
@@ -552,10 +568,10 @@ fn current_uid() -> u32 {
 }
 
 async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> io::Result<()> {
-    if !verify_same_uid(&stream) {
+    let Some(peer) = same_uid_peer(&stream) else {
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
-    }
+    };
 
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
@@ -572,6 +588,23 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                 continue;
             }
         };
+
+        if let Some(why) = peer.refusal(&req) {
+            log::warn!("lume-dived: {why}");
+            let op = serde_json::to_value(&req).map(|v| v["op"].clone()).unwrap_or_default();
+            trace::emit("client.refused", json!({ "op": op, "peer": format!("{peer:?}"), "why": why }));
+            send_reply(&mut write_half, &DaemonReply::err(why)).await?;
+            continue;
+        }
+
+        // What the model of a finished turn still had to ask.
+        if peer == Peer::Model
+            && !matches!(req, ClientRequest::GetStatus | ClientRequest::Stop)
+            && shared.lock().await.active_cancel.is_none()
+        {
+            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over")).await?;
+            continue;
+        }
 
         if matches!(req, ClientRequest::Subscribe) {
             // Stream live DaemonEvents until client disconnects.
@@ -614,7 +647,8 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             }
         }
 
-        let reply = dispatch_request(req, &shared).await;
+        let work = dispatch_request(req, &shared);
+        let reply = if peer == Peer::Other { NOT_THE_TURN.scope((), work).await } else { work.await };
         send_reply(&mut write_half, &reply).await?;
     }
 
@@ -679,11 +713,11 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         ClientRequest::UpdateConfig { mut config } => {
             let mut st = shared.lock().await;
             config.voice_enabled = st.config.voice_enabled && st.voice_on_file();
-            let worker_changed = st.config.engine != config.engine
-                || st.config.gemini_model != config.gemini_model
-                || st.config.claude_model != config.claude_model
-                || st.config.strict_mcp != config.strict_mcp;
-            st.status.engine = config.engine;
+            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
+            if st.config.engine != config.engine {
+                st.engine_notice_given = false;
+            }
+            st.status.engine = config.engine.answering().0;
             st.status.mode = config.default_mode;
             st.status.voice_reply = config.speaks();
             if st.config.voice_enabled && !config.voice_enabled {
@@ -708,7 +742,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             st.save_config();
             if worker_changed {
                 st.worker_pool
-                    .recycle_and_prewarm(config.clone(), config.engine);
+                    .recycle_and_prewarm(config.clone());
             }
             st.broadcast_status();
             let _ = st
@@ -730,12 +764,13 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetEngine { engine } => {
             let mut st = shared.lock().await;
-            let changed = st.config.engine != engine;
-            st.status.engine = engine;
+            let (answers, why) = engine.answering();
+            st.status.engine = answers;
             st.config.engine = engine;
+            st.engine_notice_given = false;
             st.save_config();
-            if changed {
-                st.worker_pool.recycle_and_prewarm(st.config.clone(), engine);
+            if let Some(why) = why {
+                st.status.last_message = Some(why.into());
             }
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
@@ -854,7 +889,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 None
             };
 
-            let mode = shared.lock().await.status.mode;
+            let mode = shared.lock().await.mode();
             DaemonReply::ok_payload(json!({
                 "mode": mode,
                 "compositor": wm_state.compositor,
@@ -978,20 +1013,29 @@ async fn run_batch(
 }
 
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+    let epoch = task_gen(shared).await;
     let comp = {
         let mut st = shared.lock().await;
         if !st.config.enabled {
             // "Off: only looks" holds for windows too (R3-D1).
             return DaemonReply::err(st.refuse_off());
         }
-        if st.status.mode != DiveMode::Act {
+        if st.mode() != DiveMode::Act {
             return DaemonReply::err("window actions need Act mode: Guide only looks");
         }
         st.comp.clone()
     };
+    refresh_windows(shared).await;
+    if let Some(why) = shows_a_terminal(&shared.lock().await.wm_state, &action) {
+        return DaemonReply::err(why);
+    }
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
         return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
+    }
+    // A stop while the windows were read again.
+    if !shared.lock().await.may_act(epoch) {
+        return DaemonReply::err(STOPPED);
     }
     match comp.send_action(action).await {
         Ok(()) => DaemonReply::ok(),
@@ -1021,7 +1065,7 @@ async fn execute_mcp_open(
     let epoch = task_gen(shared).await;
     let config_snapshot = {
         let mut st = shared.lock().await;
-        if st.status.mode != DiveMode::Act {
+        if st.mode() != DiveMode::Act {
             return DaemonReply::err(
                 "dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs.",
             );
@@ -1161,6 +1205,123 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
+/// The names a window goes by: its `app_id` or class, and the program behind it, since
+/// `foot --app-id=x` chooses the first. `None` when the program cannot be told for sure.
+fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
+    let mut names = vec![w.app_id.clone()];
+    if w.pid == 0 {
+        return None;
+    }
+    let exe = fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?;
+    let exe = exe.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+    if runs_others(&exe) {
+        let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).ok()?;
+        let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
+        names.extend(names_in(&exe, &args)?);
+    }
+    names.push(exe);
+    Some(names)
+}
+
+/// What a runtime was started to run, by its name and by the folders it was installed in. The
+/// documents it opens say nothing: `~/rio/viagem.epub` is no terminal. `None` when the command line
+/// does not tell.
+fn names_in(runtime: &str, args: &[std::borrow::Cow<str>]) -> Option<Vec<String>> {
+    const INSTALLED: [&str; 7] = ["/usr/", "/opt/", "/app/", "/snap/", "/nix/", "/var/lib/flatpak/", "/tmp/.mount_"];
+    const CODE: [&str; 9] = [".asar", ".js", ".mjs", ".cjs", ".py", ".jar", ".sh", ".pl", ".rb"];
+    const NAMED: [&str; 5] = ["--class", "--app-id", "--name", "--wmclass", "--wm-class"];
+    let (first, args) = args.split_first()?;
+    // Code given on the command line itself, before any program.
+    if args.iter().take_while(|a| a.starts_with('-')).any(|a| matches!(a.as_ref(), "-c" | "-e" | "--eval")) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut add = |path: &str| {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let app = parts.iter().position(|p| *p == "resources").and_then(|at| at.checked_sub(1));
+        let from = if INSTALLED.iter().any(|dir| path.starts_with(dir)) { 0 } else { parts.len().saturating_sub(2) };
+        names.extend(app.into_iter().chain(from..parts.len()).map(|at| parts[at].to_string()));
+    };
+    add(first);
+    let mut runs = false;
+    let mut named = false;
+    for arg in args {
+        if let Some((_, value)) = arg.split_once('=').filter(|(flag, _)| NAMED.contains(flag)) {
+            add(value);
+        } else if arg.starts_with('-') {
+            named = NAMED.contains(&arg.as_ref());
+            continue;
+        } else if named
+            || !std::mem::replace(&mut runs, true)
+            || INSTALLED.iter().any(|dir| arg.starts_with(dir))
+            || CODE.iter().any(|end| arg.ends_with(end))
+            // it takes values without `=`, so what it runs is not the first word
+            || runtime == "bwrap"
+        {
+            add(arg);
+        }
+        named = false;
+    }
+    Some(names)
+}
+
+/// A program that is only the way another one runs.
+fn runs_others(exe: &str) -> bool {
+    const RUNTIMES: [&str; 18] = [
+        "bwrap", "flatpak-session-helper", "node", "nodejs", "bun", "deno", "sh", "bash", "dash", "zsh", "fish", "env", "gjs",
+        "java", "xdg-terminal-exec", "busybox", "mono", "wine",
+    ];
+    RUNTIMES.contains(&exe) || ["electron", "python", "perl", "ruby", "ld-linux"].iter().any(|p| exe.starts_with(p))
+}
+
+/// Why the Dive neither clicks nor types in this window: it runs what it is given, or nobody knows
+/// what it is.
+pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
+    let names = names_of(w);
+    let known = names.as_deref().unwrap_or(std::slice::from_ref(&w.app_id));
+    if known.iter().any(|n| is_terminal(n)) {
+        Some(TERMINALS_OFF)
+    } else if names.is_none() {
+        // Before the next one, which still lets the Dive scroll and focus.
+        Some(UNKNOWN_PROGRAM)
+    } else {
+        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
+    }
+}
+
+/// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
+/// a terminal: its title can say "chrome" too, and an unknown program may be one.
+fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmWindow> {
+    wm.windows.iter().find(|w| {
+        let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
+        names.iter().any(|name| app.contains(name) || title.contains(name))
+            && hands_off(w).is_none_or(|why| why == AGENTS_OFF)
+    })
+}
+
+/// Why a window action is refused when it would bring up a terminal, or what may be one. Putting
+/// one away is fine.
+fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
+    use lume_wm::WmAction as A;
+    let (A::FocusWindow { id }
+    | A::RestoreWindow { id }
+    | A::MoveWindowToWorkspace { id, .. }
+    | A::ToggleFloat { id }
+    | A::ToggleFullscreen { id }) = action
+    else {
+        return None;
+    };
+    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| *why != AGENTS_OFF)
+}
+
+/// The windows as they are now, and not as the last event left them.
+async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+    let comp = { shared.lock().await.comp.clone() };
+    if let Ok(now) = comp.snapshot().await {
+        update_wm_state(&mut *shared.lock().await, now);
+    }
+}
+
 fn command_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -1225,10 +1386,11 @@ fn with_off_notice(answer: &str) -> String {
 
 /// Ends a typed prompt: its answer goes to the HUD and to the trace. Returns the answer and whether
 /// it went well, or nothing when a newer prompt took its place meanwhile.
-fn end_text_turn(st: &mut SharedState, seq: u64, ok: bool, summary: String) -> Option<(bool, String)> {
-    if st.prompt_seq != seq {
+fn end_text_turn(st: &mut SharedState, turn: u64, ok: bool, summary: String) -> Option<(bool, String)> {
+    if st.turns != turn {
         return None;
     }
+    st.only_looks = None;
     let refused = std::mem::take(&mut st.refused_off);
     let (ok, summary) = if refused { (false, with_off_notice(&summary)) } else { (ok, summary) };
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
@@ -1239,7 +1401,7 @@ fn end_text_turn(st: &mut SharedState, seq: u64, ok: bool, summary: String) -> O
     let outcome = match () {
         () if refused => "refused",
         () if ok => "completed",
-        () if summary == CANCELLED => "cancelled",
+        () if summary == CANCELLED || summary.contains(STOPPED) => "cancelled",
         () => "error",
     };
     trace::emit("assistant.reply", json!({ "ok": ok, "text": text, "error": (!ok).then_some(&text), "spoken": ok && st.config.speaks() }));
@@ -1248,24 +1410,29 @@ fn end_text_turn(st: &mut SharedState, seq: u64, ok: bool, summary: String) -> O
 }
 
 /// [`end_text_turn`] of a turn that ran a model: it gives the controls back too.
-async fn end_model_turn(shared: &Arc<Mutex<SharedState>>, seq: u64, ok: bool, summary: String) -> Option<(bool, String)> {
+async fn end_model_turn(shared: &Arc<Mutex<SharedState>>, turn: u64, ok: bool, summary: String) -> Option<(bool, String)> {
     let mut st = shared.lock().await;
-    if st.prompt_seq == seq {
+    if st.turns == turn {
+        // A tool call of the model may be on the screen right now: it ends too, and the lease it
+        // holds does not come back.
+        st.halt_motion();
         st.active_cancel = None;
         st.lease = None;
         st.status.lease_active = false;
+        // The badge of the model would stay, moving, until its time ran out.
+        st.drop_agent_cursor();
     }
-    end_text_turn(&mut st, seq, ok, summary)
+    end_text_turn(&mut st, turn, ok, summary)
 }
 
 async fn finish_reflex_turn(
     shared: &Arc<Mutex<SharedState>>,
-    seq: u64,
+    turn: u64,
     ok: bool,
     summary: String,
     already_spoke: bool,
 ) -> DaemonReply {
-    let ended = end_text_turn(&mut *shared.lock().await, seq, ok, summary);
+    let ended = end_text_turn(&mut *shared.lock().await, turn, ok, summary);
     if let Some((true, summary)) = ended
         && !already_spoke
     {
@@ -1275,48 +1442,58 @@ async fn finish_reflex_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// What a prompt asked to only look at ends with it, unless another prompt took its place.
+async fn end_of_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
+    let mut st = shared.lock().await;
+    if st.only_looks == Some(turn) {
+        st.only_looks = None;
+    }
+}
+
 async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
     prompt: String,
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
-    let seq = {
+    let (turn, stops) = {
         let mut st = shared.lock().await;
-        st.prompt_seq += 1;
+        // What the turn before still does ends here, before this one is allowed anything.
+        st.halt_motion();
+        if let Some(prev) = st.active_cancel.take() {
+            let _ = prev.send(true);
+        }
+        st.turns += 1;
+        // A prompt may ask for less than the HUD allows, never for more, and only for itself.
+        st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.refused_off = false;
         st.turn_guard = TurnGuard::default();
         // Under the lock, so what an older prompt still says never lands in this turn.
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
-        st.prompt_seq
+        (st.turns, st.stops)
     };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, engine, mode, wm_state, conv_id, route, cancel_rx, worker_pool, screen_cache) = {
+    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
         let fresh = comp.snapshot().await;
         let mut st = shared.lock().await;
         if let Ok(snap) = fresh {
             update_wm_state(&mut st, snap);
         }
+        if st.turns != turn {
+            // Another prompt took over while the windows were read.
+            return DaemonReply::ok_status(st.status.clone());
+        }
+        if st.stops != stops {
+            // Stopped while the windows were read, before the turn had anything to cancel.
+            drop(st);
+            return finish_reflex_turn(shared, turn, false, STOPPED.into(), true).await;
+        }
         st.halt_motion();
-        if let Some(prev) = st.active_cancel.take() {
-            let _ = prev.send(true);
-        }
-        if let Some(m) = mode_override {
-            st.status.mode = m;
-        }
-        if let Some(e) = engine_override {
-            st.status.engine = e;
-        }
-        // Expire stale conversation context after 10 minutes idle.
-        if st
-            .last_turn_at
-            .is_some_and(|t| t.elapsed() > SESSION_IDLE_RESET)
-        {
-            st.agy_conversation_id = None;
-        }
-        st.last_turn_at = Some(Instant::now());
+        // The generation of this turn, read before the lock goes: a stop from here on, even one
+        // that comes before the next line runs, refuses whatever the turn does.
+        let epoch = st.halt.load(Ordering::Acquire);
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         trace::emit("turn.routed", routed(&route, &st));
@@ -1345,14 +1522,14 @@ async fn start_prompt_turn(
                 // Start voice confirmation IN PARALLEL with executing the input batch!
                 spawn_tts_if_enabled(shared, reply.clone()).await;
                 let exec_res =
-                    execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into())).await;
+                    in_task(epoch, execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into()))).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                return finish_reflex_turn(shared, seq, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -1361,11 +1538,12 @@ async fn start_prompt_turn(
                 drop(st);
                 // A slow scroll takes a while, so the caller does not wait for it.
                 let shared = Arc::clone(shared);
-                tokio::spawn(async move {
+                tokio::spawn(in_task(epoch, async move {
+                    arm_kill_switch(&shared).await;
                     let report = run_steps(&shared, &steps, Some(badge), None, Actor::Voice).await;
                     let summary = report.error.clone().unwrap_or(reply);
-                    finish_reflex_turn(&shared, seq, report.ok(), summary, false).await;
-                });
+                    finish_reflex_turn(&shared, turn, report.ok(), summary, false).await;
+                }));
                 return DaemonReply::ok_status(status);
             }
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp {
@@ -1375,13 +1553,7 @@ async fn start_prompt_turn(
                 reply,
             }) => {
                 // Check if a window for this app is already open -> focus in ~10 ms!
-                let existing_win = st.wm_state.windows.iter().find(|w| {
-                    let app_l = w.app_id.to_ascii_lowercase();
-                    let title_l = w.title.to_ascii_lowercase();
-                    match_tokens
-                        .iter()
-                        .any(|tok| app_l.contains(tok) || title_l.contains(tok))
-                });
+                let existing_win = open_window(&st.wm_state, &match_tokens);
                 let existing_id = existing_win.map(|w| w.id.clone());
                 let comp = st.comp.clone();
                 let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
@@ -1399,7 +1571,9 @@ async fn start_prompt_turn(
 
                 // Speak confirmation in parallel while focusing or launching the app!
                 spawn_tts_if_enabled(shared, reply.clone()).await;
-                let (ok, err_msg) = if let Some(wid) = existing_id {
+                let (ok, err_msg) = if !shared.lock().await.may_act(epoch) {
+                    (false, Some(STOPPED.into()))
+                } else if let Some(wid) = existing_id {
                     match comp
                         .send_action(lume_wm::WmAction::FocusWindow { id: wid })
                         .await
@@ -1408,7 +1582,7 @@ async fn start_prompt_turn(
                         Err(err) => (false, Some(err.to_string())),
                     }
                 } else {
-                    let r = execute_mcp_open(shared, None, Some(command), Vec::new()).await;
+                    let r = in_task(epoch, execute_mcp_open(shared, None, Some(command), Vec::new())).await;
                     (r.ok, r.error)
                 };
                 let summary = if ok {
@@ -1416,7 +1590,7 @@ async fn start_prompt_turn(
                 } else {
                     err_msg.unwrap_or_else(|| format!("Failed to open {display_name}"))
                 };
-                return finish_reflex_turn(shared, seq, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::FocusedWindow { kind, badge, reply }) => {
                 let comp = st.comp.clone();
@@ -1446,7 +1620,7 @@ async fn start_prompt_turn(
                 let Some(id) = focused_id else {
                     return finish_reflex_turn(
                         shared,
-                        seq,
+                        turn,
                         false,
                         "No focused window.".into(),
                         false,
@@ -1459,12 +1633,15 @@ async fn start_prompt_turn(
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
                 spawn_tts_if_enabled(shared, reply.clone()).await;
+                if !shared.lock().await.may_act(epoch) {
+                    return finish_reflex_turn(shared, turn, false, STOPPED.into(), true).await;
+                }
                 let res = comp.send_action(action).await;
                 let (ok, summary) = match res {
                     Ok(()) => (true, reply),
                     Err(err) => (false, format!("Window action failed: {err}")),
                 };
-                return finish_reflex_turn(shared, seq, ok, summary, true).await;
+                return finish_reflex_turn(shared, turn, ok, summary, true).await;
             }
             _ => {}
         }
@@ -1510,12 +1687,18 @@ async fn start_prompt_turn(
                 detail: prompt.clone(),
             },
         });
+        let why = st.config.engine.answering().1.or(engine_override.and_then(|e| e.answering().1));
+        if let Some(why) = why
+            && !std::mem::replace(&mut st.engine_notice_given, true)
+        {
+            let step = StepEntry { kind: "engine".into(), detail: why.into() };
+            let _ = st.events_tx.send(DaemonEvent::StepLog { step });
+        }
         (
             st.config.clone(),
-            st.status.engine,
-            st.status.mode,
+            st.mode(),
+            epoch,
             st.wm_state.clone(),
-            st.agy_conversation_id.clone(),
             route,
             cancel_rx,
             st.worker_pool.clone(),
@@ -1529,49 +1712,37 @@ async fn start_prompt_turn(
     };
 
     let shared_clone = Arc::clone(shared);
-    // The turn runs under the generation it starts with: a stop from now on refuses what it asks.
-    let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+    // The turn runs under the generation it started with: a stop refuses what it asks.
     tokio::spawn(in_task(epoch, async move {
         arm_kill_switch(&shared_clone).await;
-        // FAST PATH A: Claude Inline Vision on persistent warm worker (~1.5–2.0 s single-roundtrip!)
-        if tier == ExecutionTier::Fast && engine == DiveEngine::Claude {
+        // Fast: one plan per look at the screen, from the warm worker.
+        if tier == ExecutionTier::Fast {
             run_claude_skydive_loop(
-                shared_clone,
-                seq,
+                Arc::clone(&shared_clone),
                 worker_pool,
                 screen_cache,
                 config,
                 mode,
                 prompt,
+                turn,
                 cancel_rx,
             )
             .await;
+            end_of_turn(&shared_clone, turn).await;
             return;
         }
 
-        // FAST PATH B (Gemini warm persistent `agy`) or DEEP PATH (full MCPs)
+        // Deep: the model works through Dive's MCP tools.
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
-        if tier == ExecutionTier::Fast && engine == DiveEngine::Gemini {
-            let pool = worker_pool.clone();
-            tokio::spawn(async move {
-                pool.run_gemini_warm_turn(config, mode, wm_state, prompt, cancel_rx, tx)
-                    .await;
-            });
-        } else {
-            tokio::spawn(run_subscription_turn(
-                config, engine, mode, tier, conv_id, wm_state, prompt, cancel_rx, tx,
-            ));
-        }
+        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, tx));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
-            if st.prompt_seq != seq {
+            if st.turns != turn {
+                // Another prompt took over: the controls and the HUD are of that one.
                 break;
             }
             match ev {
-                TurnEvent::SessionId(cid) => {
-                    st.agy_conversation_id = Some(cid);
-                }
                 TurnEvent::Delta(text) => {
                     let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
                 }
@@ -1581,13 +1752,14 @@ async fn start_prompt_turn(
                 }
                 TurnEvent::Finished { ok, summary } => {
                     drop(st);
-                    if let Some((true, summary)) = end_model_turn(&shared_clone, seq, ok, summary).await {
+                    if let Some((true, summary)) = end_model_turn(&shared_clone, turn, ok, summary).await {
                         spawn_tts_if_enabled(&shared_clone, summary).await;
                     }
                     break;
                 }
             }
         }
+        end_of_turn(&shared_clone, turn).await;
     }));
 
     let st = shared.lock().await;
@@ -1619,12 +1791,12 @@ fn routed(route: &RouteDecision, st: &SharedState) -> serde_json::Value {
 #[allow(clippy::too_many_arguments)]
 async fn run_claude_skydive_loop(
     shared: Arc<Mutex<SharedState>>,
-    seq: u64,
     worker_pool: WarmWorkerPool,
     screen_cache: ScreenCache,
     config: DiveConfig,
     mode: DiveMode,
     prompt: String,
+    turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let mut final_say = String::new();
@@ -1708,7 +1880,7 @@ async fn run_claude_skydive_loop(
             }
         };
 
-        if shared.lock().await.prompt_seq != seq {
+        if shared.lock().await.turns != turn {
             return;
         }
         trace::emit(
@@ -1802,7 +1974,7 @@ async fn run_claude_skydive_loop(
         };
     }
 
-    if let Some((true, words)) = end_model_turn(&shared, seq, overall_ok, final_say).await
+    if let Some((true, words)) = end_model_turn(&shared, turn, overall_ok, final_say).await
         && !spoke_early
     {
         spawn_tts_if_enabled(&shared, words).await;
@@ -1841,7 +2013,7 @@ async fn act_batch_now(
         if !st.config.enabled {
             return DaemonReply::err(st.refuse_off());
         }
-        if st.status.mode != DiveMode::Act {
+        if st.mode() != DiveMode::Act {
             return DaemonReply::err(
                 "dive_act_batch denied: currently in Guide mode. Switch HUD to Act mode to allow desktop control.",
             );
@@ -2009,6 +2181,8 @@ tokio::task_local! {
     /// The `halt` generation a task started under. A stop, a new prompt or the user speaking bumps
     /// `halt`, and from then on nothing of the old task may take the controls again.
     static TASK_GEN: u64;
+    /// Set while the request of another program is carried out: it is not of the typed prompt.
+    static NOT_THE_TURN: ();
 }
 
 /// What a task stopped by the user gets when it still tries to act.
@@ -2153,6 +2327,12 @@ pub(crate) async fn dispatch_ops(
                 trace::emit("input.fallback", json!({ "reason": err.to_string() }));
             });
             shared.lock().await.set_lease_active(false);
+            // Here no compositor checks where the input lands, so such a window must not even be there.
+            if !ops.is_empty()
+                && let Some(why) = wm.windows.iter().filter(|w| !w.minimized).find_map(hands_off)
+            {
+                return Err(why.into());
+            }
             return execute_fallback_batch(ops, &wm)
                 .await
                 .map(|()| "uinput")
@@ -2185,6 +2365,11 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
     let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
+    // Looking further down in Pyxis gives no order; in a terminal nothing is harmless enough.
+    let only_scrolls =
+        ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
+    let refused =
+        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && *why == AGENTS_OFF));
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -2209,11 +2394,19 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if let Some(w) = wm.windows.iter().filter(shown).filter(inside).find(|w| blocked(w)) {
             return Err(format!("refused: '{}' is on the sensitive-app blocklist", w.app_id));
         }
+        let under = focused
+            .filter(|w| shown(w) && inside(w))
+            .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
+            .or_else(|| wm.windows.iter().filter(shown).find(inside));
+        // Every point, not only the first: a right click and "paste" runs a command too. One that
+        // floats there may cover the focused window, unless that one floats too and is on top.
+        let on_top = |w: &lume_wm::WmWindow| w.floating && focused.is_some_and(|f| f.id == w.id);
+        let floating = wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
+        if let Some(why) = under.and_then(refused).or(floating.filter(|_| !under.is_some_and(on_top))) {
+            return Err(why.into());
+        }
         if target.is_none() {
-            target = focused
-                .filter(|w| shown(w) && inside(w))
-                .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
-                .or_else(|| wm.windows.iter().filter(shown).find(inside));
+            target = under;
             needs_focused |= target.is_none();
         }
     }
@@ -2223,6 +2416,9 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         };
         if blocked(win) {
             return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", win.app_id));
+        }
+        if let Some(why) = refused(win) {
+            return Err(why.into());
         }
         target = target.or(Some(win));
     }
@@ -2684,6 +2880,8 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_cli::tests::FakeCli;
+    use lume_dive_core::config::GEMINI_OFF;
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
@@ -2734,7 +2932,7 @@ mod tests {
         st.config.enabled = true;
         // a focused window, which keys need (R2-B6b)
         st.wm_state = WmState {
-            windows: vec![window("1", "foot", (0, 0, 800, 600), true)],
+            windows: vec![window("1", "firefox", (0, 0, 800, 600), true)],
             focused_window: Some("1".into()),
             ..WmState::default()
         };
@@ -2751,6 +2949,95 @@ mod tests {
         assert_eq!(refused, DIVE_OFF, "the daemon refuses, not lume-comp");
         assert!(seen.lock().unwrap().is_empty(), "nothing reached the compositor");
         assert!(native_input(&shared).await, "AT-SPI is not a way around it");
+    }
+
+    #[tokio::test]
+    async fn gemini_is_answered_by_claude_and_the_user_reads_why_once() {
+        gemini_answered_by_claude("saved", DiveEngine::Gemini).await;
+        // `--engine gemini` on a Dive set to Claude
+        gemini_answered_by_claude("asked", DiveEngine::Claude).await;
+    }
+
+    async fn gemini_answered_by_claude(name: &str, saved: DiveEngine) {
+        let (sock, _) = fake_comp(&format!("gemini-{name}"), "ok");
+        let shared = acting(&sock);
+        let (claude, agy) = (FakeCli::new(&format!("answers-{name}")), FakeCli::new(&format!("agy-{name}")));
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.engine = saved;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.agy_bin = Some(agy.bin.clone());
+            st.config.voice_reply = false;
+            st.events_tx.subscribe()
+        };
+        for (turn, notice) in [(1, true), (2, false)] {
+            let prompt = "pesquisa no jira e compara os dois projetos".to_string();
+            assert!(start_prompt_turn(&shared, prompt, None, Some(DiveEngine::Gemini)).await.ok);
+            let mut told = false;
+            let summary = loop {
+                match tokio::time::timeout(Duration::from_secs(20), events.recv()).await.unwrap().unwrap() {
+                    DaemonEvent::StepLog { step } => told |= step.detail == GEMINI_OFF,
+                    DaemonEvent::TurnFinished { summary, .. } => break summary,
+                    _ => {}
+                }
+            };
+            assert_eq!(summary, "ok", "the answer stays whole");
+            assert_eq!(told, notice, "said once, apart from the answer");
+            assert_eq!((claude.count(), agy.count()), (turn, 0));
+        }
+        let st = shared.lock().await;
+        assert_eq!(st.config.engine, saved, "the user's choice stays");
+        assert_eq!(st.status.engine, DiveEngine::Claude);
+    }
+
+    #[tokio::test]
+    async fn the_socket_turns_down_settings_that_do_not_come_from_the_hud() {
+        let (sock, _) = fake_comp("settings", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(handle_client(server, Arc::clone(&shared)));
+        let (read, mut write) = client.into_split();
+        let config = DiveConfig { enabled: true, ..DiveConfig::default() };
+        let req = serde_json::to_string(&ClientRequest::UpdateConfig { config }).unwrap();
+        write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let line = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
+        let reply: DaemonReply = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.error.as_deref(), Some(crate::peer::ONLY_THE_HUD));
+        assert!(!shared.lock().await.config.enabled);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_asks_for_less_than_the_hud_allows_never_for_more() {
+        let (sock, _) = fake_comp("narrow", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::new("narrow");
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.voice_reply = false;
+            st.events_tx.subscribe()
+        };
+        let text = || "compara os dois projetos".to_string();
+        for (hud, asked, during) in [
+            (DiveMode::Act, Some(DiveMode::Guide), DiveMode::Guide),
+            (DiveMode::Act, None, DiveMode::Act),
+            (DiveMode::Guide, Some(DiveMode::Act), DiveMode::Guide),
+        ] {
+            shared.lock().await.status.mode = hud;
+            assert!(start_prompt_turn(&shared, text(), asked, None).await.ok);
+            {
+                let st = shared.lock().await;
+                assert_eq!((st.mode(), st.status.mode), (during, hud), "hud {hud:?}, asked {asked:?}");
+            }
+            if during == DiveMode::Guide {
+                assert!(!execute_mcp_open(&shared, None, Some("firefox".into()), vec![]).await.ok);
+                assert!(act_batch_now(&shared, key(), None, None).await.error.unwrap().contains("Guide"));
+            }
+            while !matches!(events.recv().await.unwrap(), DaemonEvent::TurnFinished { .. }) {}
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(shared.lock().await.mode(), hud, "the next turn starts from the HUD again");
+        }
     }
 
     fn inputs(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
@@ -2875,6 +3162,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_before_a_shortcut_runs_moves_nothing() {
+        let (sock, seen) = fake_comp("shortcut", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        // "rola pra baixo" is answered at once and scrolls in a task of its own, which has not run
+        // yet when the stop comes (the test has a single thread)
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        let summary = loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                assert!(!ok, "{summary}");
+                break summary;
+            }
+        };
+        assert!(summary.contains("stopped"), "{summary}");
+        assert!(shared.lock().await.lease.is_none());
+        let asked: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] != "snapshot").cloned().collect();
+        assert!(asked.is_empty(), "nothing reached the compositor: {asked:?}");
+    }
+
+    #[tokio::test]
     async fn a_turned_down_op_keeps_the_lease_and_only_the_user_stops() {
         // B4
         let (sock, _seen) = fake_comp("keep", "ok");
@@ -2920,6 +3228,8 @@ mod tests {
         WmWindow {
             id: id.into(),
             app_id: app.into(),
+            // a program nobody has to look at twice: this test
+            pid: std::process::id(),
             workspace_id: 1,
             x: rect.0,
             y: rect.1,
@@ -2993,24 +3303,13 @@ mod tests {
         text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
     }
 
-    /// A Gemini CLI that answers `reply` once the file it waits for exists.
+    /// A Claude CLI that answers `reply` once the file it waits for exists.
     fn fake_brain(name: &str, reply: &str) -> (String, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("lume-dived-brain-{}-{name}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let (bin, go) = (dir.join("agy"), dir.join("go"));
+        let go = std::env::temp_dir().join(format!("lume-dived-go-{}-{name}", std::process::id()));
         let _ = fs::remove_file(&go);
-        let result = json!({ "event": "result", "result": { "status": "SUCCESS", "response": reply } });
-        let script = format!(
-            "#!/bin/sh\n[ \"$1\" = mcp ] && exit 0\necho '{{\"event\":\"init\"}}'\nwhile read -r line; do\n\
-             while [ ! -e '{}' ]; do sleep 0.02; done\necho '{result}'\ndone\n",
-            go.display()
-        );
-        // Copied by a child: a file this process has just written can be busy when it is run.
-        let draft = dir.join("agy.sh");
-        fs::write(&draft, script).unwrap();
-        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(std::process::Command::new("cp").arg("-p").args([&draft, &bin]).status().unwrap().success());
-        (bin.display().to_string(), go)
+        let result = json!({ "type": "result", "result": reply });
+        let wait = format!("while [ ! -e '{}' ]; do sleep 0.02; done\necho '{result}'", go.display());
+        (FakeCli::saying(&format!("brain-{name}"), &wait).bin, go)
     }
 
     async fn finished(events: &mut broadcast::Receiver<DaemonEvent>) -> (bool, String) {
@@ -3144,9 +3443,9 @@ mod tests {
         let (sock, _) = fake_comp("typed", "ok");
         let shared = acting(&sock);
         let (bin, go) = fake_brain("typed", "Escrevi no campo.");
-        shared.lock().await.config.agy_bin = Some(bin);
+        shared.lock().await.config.claude_bin = Some(bin);
         let mut events = shared.lock().await.events_tx.subscribe();
-        ask(&shared, "qual a capital da França, turno um?").await;
+        ask(&shared, "compara os dois projetos, turno um").await;
         // what the model asks through MCP meanwhile
         let steps = vec![json!({ "type": "type_text", "text": "s3gr3do-digitado" })];
         dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared).await;
@@ -3159,7 +3458,7 @@ mod tests {
         for _ in 0..100 {
             let all = traced_events();
             assert!(!all.iter().any(|e| e.to_string().contains("s3gr3do")), "typed text in the trace");
-            let id = all.iter().find(|e| e["text"] == "qual a capital da França, turno um?").map(|e| e["turn"].clone());
+            let id = all.iter().find(|e| e["text"] == "compara os dois projetos, turno um").map(|e| e["turn"].clone());
             turn = all.into_iter().filter(|e| Some(&e["turn"]) == id.as_ref()).collect();
             if turn.iter().any(|e| e["ev"] == "turn.summary") {
                 break;
@@ -3167,8 +3466,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let event = |ev: &str| turn.iter().find(|e| e["ev"] == ev).unwrap_or_else(|| panic!("no {ev}: {turn:?}"));
-        assert_eq!(event("turn.routed")["model"], "gemini-4-hydrogen-low");
-        assert_eq!(event("turn.routed")["tier"], "fast");
+        assert_eq!(event("turn.routed")["model"], json!(DiveConfig::default().claude_smart_model));
+        assert_eq!(event("turn.routed")["tier"], "deep");
         let calls: Vec<&Value> = turn.iter().filter(|e| e["ev"] == "tool.call").collect();
         assert!(calls.iter().any(|c| c["tool"] == "dive_act_batch" && c.to_string().contains("redacted")), "{calls:?}");
         let failed = turn.iter().find(|e| e["ev"] == "tool.result" && e["tool"] == "dive_open").unwrap();
@@ -3176,8 +3475,8 @@ mod tests {
         assert_eq!(event("assistant.reply")["text"], "Escrevi no campo.");
         let summary = event("turn.summary");
         assert_eq!(summary["outcome"], "completed");
-        assert_eq!(summary["heard"], "qual a capital da França, turno um?");
-        assert_eq!(summary["model"], "gemini-4-hydrogen-low");
+        assert_eq!(summary["heard"], "compara os dois projetos, turno um");
+        assert_eq!(summary["model"], json!(DiveConfig::default().claude_smart_model));
         assert_eq!(summary["reply"], "Escrevi no campo.");
         assert!(summary["total_ms"].is_u64() && summary["to_first_reply_ms"].is_u64());
     }
@@ -3190,11 +3489,11 @@ mod tests {
         let (bin, go) = fake_brain("notice", "Pronto, abri.");
         {
             let mut st = shared.lock().await;
-            st.config.agy_bin = Some(bin);
+            st.config.claude_bin = Some(bin);
             st.config.enabled = false;
         }
         let mut events = shared.lock().await.events_tx.subscribe();
-        ask(&shared, "que app você abre?").await;
+        ask(&shared, "compara os dois apps").await;
         let steps = vec![json!({ "type": "click", "target": "a button" })];
         let act = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
         assert_eq!(dispatch_request(act, &shared).await.error.as_deref(), Some(DIVE_OFF));
@@ -3204,7 +3503,7 @@ mod tests {
         assert!(answer.starts_with("Pronto, abri.") && answer.ends_with(OFF_NOTICE), "{answer}");
         assert!(!seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" || r["op"] == "dive_acquire"));
         // the next turn, without a refusal, has a plain answer
-        ask(&shared, "e agora, tudo bem?").await;
+        ask(&shared, "compara de novo").await;
         assert_eq!(finished(&mut events).await, (true, "Pronto, abri.".into()));
         assert_eq!(with_off_notice(DIVE_OFF), OFF_NOTICE);
     }
@@ -3215,14 +3514,217 @@ mod tests {
         let (sock, _) = fake_comp("newer", "ok");
         let shared = acting(&sock);
         let (bin, go) = fake_brain("newer", "A segunda.");
-        shared.lock().await.config.agy_bin = Some(bin);
+        shared.lock().await.config.claude_bin = Some(bin);
         let mut events = shared.lock().await.events_tx.subscribe();
-        ask(&shared, "pergunta um").await;
-        ask(&shared, "pergunta dois").await;
+        ask(&shared, "compara um").await;
+        ask(&shared, "compara dois").await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         fs::write(&go, "").unwrap();
         assert_eq!(finished(&mut events).await, (true, "A segunda.".into()));
         assert!(events.try_recv().is_err(), "the first one ended without a word");
+    #[tokio::test]
+    async fn the_dive_never_touches_a_terminal() {
+        // an old dive.json brings its own list of blocked apps, without terminals
+        let config = DiveConfig { blocked_app_ids: vec!["bitwarden".into()], ..DiveConfig::default() };
+        let mut hidden = window("30", "notes", (0, 900, 800, 100), false);
+        let mut other = std::process::Command::new("sleep").arg("20").spawn().unwrap();
+        hidden.pid = other.id();
+        let mut wm = WmState {
+            windows: vec![window("10", "firefox", (0, 0, 800, 600), true), window("20", "lume-term", (800, 0, 800, 600), false), hidden],
+            focused_window: Some("10".into()),
+            ..WmState::default()
+        };
+        let click = |x, y, button| DiveInputOp::PointerClick { x: Some(x), y: Some(y), button, count: 1 };
+        let (left, right) = (lume_wm::DiveMouseButton::Left, lume_wm::DiveMouseButton::Right);
+        let refused = |wm: &WmState, ops: &[DiveInputOp]| input_target(wm, &config, ops) == Err(TERMINALS_OFF.to_string());
+        assert!(refused(&wm, &[click(900.0, 100.0, left)]));
+        assert!(refused(&wm, &[click(900.0, 100.0, right)]));
+        assert!(refused(&wm, &[click(100.0, 100.0, left), click(900.0, 100.0, right)]), "the second point too");
+        assert!(refused(&wm, &[DiveInputOp::PointerMoveAbs { x: 900.0, y: 100.0 }]));
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 100.0, left)]), Ok(Some("10".into())), "the browser beside it");
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 950.0, left)]), Ok(Some("30".into())), "a program that is no terminal");
+
+        wm.focused_window = Some("20".into());
+        for op in [
+            DiveInputOp::TypeText { text: "id".into() },
+            DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "shift".into(), "v".into()] },
+            DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 },
+            DiveInputOp::PointerClick { x: None, y: None, button: right, count: 1 },
+        ] {
+            assert!(refused(&wm, &[op.clone()]), "{op:?}");
+        }
+        use lume_wm::WmAction as A;
+        assert_eq!(shows_a_terminal(&wm, &A::FocusWindow { id: "20".into() }), Some(TERMINALS_OFF));
+        assert_eq!(shows_a_terminal(&wm, &A::RestoreWindow { id: "20".into() }), Some(TERMINALS_OFF));
+        assert_eq!(shows_a_terminal(&wm, &A::FocusWindow { id: "10".into() }), None);
+        assert_eq!(shows_a_terminal(&wm, &A::MinimizeWindow { id: "20".into() }), None);
+
+        // a terminal that floats over the focused browser
+        wm.windows[1].x = 0;
+        wm.windows[1].floating = true;
+        wm.focused_window = Some("10".into());
+        assert!(refused(&wm, &[click(100.0, 100.0, left)]));
+        // and one that is behind it, when the browser floats too
+        wm.windows[0].floating = true;
+        assert_eq!(input_target(&wm, &config, &[click(100.0, 100.0, left)]), Ok(Some("10".into())));
+        let _ = other.kill();
+        let _ = other.wait();
+    }
+
+    #[test]
+    fn a_window_of_an_unknown_program_is_left_alone() {
+        use std::os::unix::process::CommandExt;
+        let held = |pid: u32, app: &str| {
+            let mut w = window("10", app, (0, 0, 800, 600), true);
+            w.pid = pid;
+            hands_off(&w)
+        };
+        // no process, a dead one, and one whose program this user may not read
+        assert_eq!(held(0, "notas"), Some(UNKNOWN_PROGRAM));
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let _ = dead.wait();
+        assert_eq!(held(dead.id(), "notas"), Some(UNKNOWN_PROGRAM));
+        if current_uid() != 0 {
+            assert_eq!(held(1, "notas"), Some(UNKNOWN_PROGRAM));
+        }
+        assert_eq!(held(0, "foot"), Some(TERMINALS_OFF), "a known name still gives the better reason");
+        assert_eq!(held(0, "code"), Some(UNKNOWN_PROGRAM), "the stricter of the two");
+        let wm = |pid: u32| {
+            let mut w = window("10", "notas", (0, 0, 800, 600), true);
+            w.pid = pid;
+            WmState { windows: vec![w], focused_window: Some("10".into()), ..WmState::default() }
+        };
+        // "abre o chrome" goes to the browser, not to what only says so
+        let mut both = wm(0);
+        both.windows[0].title = "chrome".into();
+        assert!(open_window(&both, &["chrome".into()]).is_none());
+        both.windows.push(window("11", "google-chrome", (0, 0, 800, 600), false));
+        both.windows.push(window("12", "asterly-pyxis", (0, 0, 800, 600), false));
+        assert_eq!(open_window(&both, &["chrome".into()]).unwrap().id, "11");
+        assert_eq!(open_window(&both, &["pyxis".into()]).unwrap().id, "12", "Pyxis still comes up");
+        let focus = lume_wm::WmAction::FocusWindow { id: "10".into() };
+        assert_eq!(shows_a_terminal(&wm(0), &focus), Some(UNKNOWN_PROGRAM));
+        assert_eq!(input_target(&wm(0), &DiveConfig::default(), &key()), Err(UNKNOWN_PROGRAM.to_string()));
+
+        // behind a runtime, what it runs decides
+        let dir = std::env::temp_dir().join(format!("lume-dived-wrap-{}", std::process::id()));
+        fs::create_dir_all(dir.join("code")).unwrap();
+        for (script, expected) in [("terminator", Some(TERMINALS_OFF)), ("code/main.js", Some(AGENTS_OFF)), ("slides.js", None)] {
+            let path = dir.join(script);
+            fs::write(&path, "sleep 20; :\n").unwrap();
+            let mut app = std::process::Command::new("sh").arg0("sh").arg(&path).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(held(app.id(), "notas"), expected, "{script}");
+            let _ = std::process::Command::new("pkill").args(["-P", &app.id().to_string()]).status();
+            let _ = app.kill();
+            let _ = app.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runtime_goes_by_what_it_runs_and_not_by_what_it_opens() {
+        let kind = |line: &str| {
+            let args: Vec<std::borrow::Cow<str>> = line.split(' ').map(Into::into).collect();
+            let runtime = args[0].rsplit('/').next().unwrap();
+            match names_in(runtime, &args) {
+                None => "unknown",
+                Some(names) if names.iter().any(|n| is_terminal(n)) => "terminal",
+                Some(names) if names.iter().any(|n| commands_agents(n)) => "agents",
+                Some(_) => "other",
+            }
+        };
+        for (line, expected) in [
+            ("python3 /usr/bin/terminator", "terminal"),
+            ("/usr/lib/electron37/electron /opt/tabby/resources/app.asar", "terminal"),
+            ("electron /home/g/.local/share/tabby/resources/app/out/main.js", "terminal"),
+            ("bwrap --args 41 -- foot", "terminal"),
+            ("electron /usr/lib/vscodium/resources/app/out/main.js", "agents"),
+            ("electron /srv/x/app.asar --class=code", "agents"),
+            ("electron /srv/x/app.asar --class code", "agents"),
+            ("java -cp /opt/idea-IU/lib/a.jar com.intellij.idea.Main", "agents"),
+            ("gjs /usr/bin/foliate /home/g/rio/viagem.epub", "other"),
+            ("python3 /usr/bin/leitor /home/g/jan/relatorio.pdf", "other"),
+            ("python3 /usr/bin/leitor -c /home/g/leitor.conf", "other"),
+            ("electron /usr/lib/mattermost-desktop/app.asar", "other"),
+            ("electron /usr/lib/obsidian/app.asar /home/g/code/notas.md", "other"),
+            ("python3 -c import(terminal)", "unknown"),
+            ("sh -c foot", "unknown"),
+        ] {
+            assert_eq!(kind(line), expected, "{line}");
+        }
+        assert!(names_in("electron", &[]).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
+        let (sock, seen) = fake_comp("late", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::mute("late");
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        // a tool call of the model, which holds the lease when the time runs out
+        let step = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let state = Arc::clone(&shared);
+                as_task(&shared, async move {
+                    let lease = take_lease(&state).await.unwrap();
+                    while state.lock().await.active_cancel.is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    return_lease(&state, Some(lease)).await;
+                    dispatch_ops(&state, &key()).await
+                })
+                .await
+            })
+        };
+        let summary = loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                assert!(!ok);
+                break summary;
+            }
+        };
+        assert_eq!(summary, crate::engine::NO_ANSWER);
+        assert!(step.await.unwrap().unwrap_err().contains("stopped by the user"));
+        let st = shared.lock().await;
+        assert!(st.lease.is_none() && !st.status.lease_active);
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[test]
+    fn the_dive_gives_no_orders_to_pyxis_or_an_editor() {
+        let config = DiveConfig { blocked_app_ids: vec![], ..DiveConfig::default() };
+        for app in ["asterly-pyxis", "code", "dev.zed.Zed", "jetbrains-idea"] {
+            let wm = WmState {
+                windows: vec![window("10", app, (0, 0, 800, 600), true)],
+                focused_window: Some("10".into()),
+                ..WmState::default()
+            };
+            let click = DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 };
+            let aim = DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 };
+            let scroll = DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 };
+            for ops in [vec![click], vec![DiveInputOp::TypeText { text: "x".into() }], key(), [vec![scroll.clone()], key()].concat()] {
+                assert_eq!(input_target(&wm, &config, &ops), Err(AGENTS_OFF.to_string()), "{app}: {ops:?}");
+            }
+            assert_eq!(input_target(&wm, &config, &[aim, scroll]), Ok(Some("10".into())), "{app} may scroll");
+            assert_eq!(shows_a_terminal(&wm, &lume_wm::WmAction::FocusWindow { id: "10".into() }), None, "{app} may come up");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_input_reaches_a_terminal_and_the_user_reads_why() {
+        let (sock, seen) = fake_comp("terminal", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.wm_state.windows[0].app_id = "foot".into();
+        assert_eq!(dispatch_ops(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
+        assert_eq!(inputs(&seen), 0);
+        let opened = execute_mcp_open(&shared, None, Some("terminal".into()), Vec::new()).await;
+        assert_eq!(opened.error.as_deref(), Some(TERMINALS_OFF));
     }
 
     #[test]

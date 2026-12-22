@@ -10,18 +10,18 @@
 //! hears and acts but takes no images, so `dive_look` asks Claude about the picture (`look.rs`).
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lume_dive_core::config::{DiveConfig, DiveEngine};
+use lume_dive_core::config::DiveConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
 use crate::capture::CapturedFrame;
+use crate::model_cli::{Reach, claude, claude_bin};
 
 const WARM_WORKERS: usize = 2;
 const SHOTS_PER_WORKER: u32 = 6;
@@ -79,19 +79,10 @@ struct Worker {
 impl Worker {
     fn spawn(key: &(String, String), instructions: &str) -> Result<Self, String> {
         let (bin, model) = key;
-        let mut child = Command::new(bin)
-            .args(["--print", "--verbose"])
-            .args(["--input-format", "stream-json", "--output-format", "stream-json"])
-            // No tools, MCP servers, hooks or project files: this worker only answers.
-            .args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
-            .args(["--tools", "", "--setting-sources", "", "--no-session-persistence"])
+        let mut child = claude(bin, Reach::Nothing)?
+            .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--system-prompt", instructions])
             .args(["--model", model, "--effort", "low"])
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot start {bin}: {e}"))?;
         let stdin = child.stdin.take().ok_or("aim worker has no stdin")?;
@@ -161,7 +152,7 @@ impl VisionAimer {
         } else {
             fast
         };
-        (config.resolved_bin(DiveEngine::Claude), model.unwrap_or_else(|| "haiku".into()))
+        (claude_bin(config), model.unwrap_or_else(|| "haiku".into()))
     }
 
     /// Tops the pool up so the next question never pays the CLI boot.
