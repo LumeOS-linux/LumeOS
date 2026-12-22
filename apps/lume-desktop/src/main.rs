@@ -402,10 +402,6 @@ struct Overlay {
     /// It takes the pointer (a notice only with an undo).
     input: bool,
     id: window::Id,
-    /// Its layer has its size (it is about to show): only then is it a hole
-    /// in a menu's net. Before, a press let go there (a quick right click,
-    /// a two-finger tap) would go through to the desk under it.
-    ready: bool,
 }
 
 struct Menu {
@@ -1002,9 +998,6 @@ impl Desktop {
                 }
                 if let Some(l) = self.lift.as_mut().filter(|l| l.id == id) {
                     l.ready = true;
-                }
-                if let Some(o) = self.overlays.iter_mut().find(|o| o.id == id) {
-                    o.ready = true;
                 }
                 Task::none()
             }
@@ -2131,15 +2124,6 @@ impl Desktop {
         }
     }
 
-    /// The holes in a menu's net: its cards, once their layers are there.
-    fn menu_holes(&self) -> Vec<bare::Rect> {
-        self.overlays
-            .iter()
-            .filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu) && o.ready)
-            .map(|o| bare::Rect::around(o.card.x, o.card.y, o.card.width, o.card.height))
-            .collect()
-    }
-
     /// Whether `at` of screen `i` is on one of its overlays that take the
     /// pointer, but a menu's.
     fn on_overlay(&self, i: usize, at: Point) -> bool {
@@ -2149,8 +2133,9 @@ impl Desktop {
 
     /// What the covers of the bare wallpaper should be: one on each screen
     /// shown, with holes where the desktop's other surfaces take the pointer;
-    /// a net on each while a menu is open, with holes for its cards; and the
-    /// rectangle of a drag that started on the files' strip.
+    /// a net on each while a menu is open (under its cards: see
+    /// [`overlay_layer`]); and the rectangle of a drag that started on the
+    /// files' strip.
     fn sync_bare(&self) {
         let mut wanted = bare::Wanted::default();
         if self.config.enabled {
@@ -2173,7 +2158,7 @@ impl Desktop {
             if let Some(m) = &self.menu
                 && let Some(name) = self.screen_of(m.surface).and_then(|i| self.screens[i].connector.clone())
             {
-                wanted.net = Some(bare::Net { screen: name, holes: self.menu_holes(), menu: self.menus });
+                wanted.net = Some(bare::Net { screen: name, menu: self.menus });
             }
         }
         (wanted.band, wanted.drag_band) = self.wanted_band();
@@ -3228,12 +3213,9 @@ impl Desktop {
             let id = window::Id::unique();
             tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
                 id,
-                // The menus above the windows, as any menu; their keys come
-                // through their nets (`bare`), which hold the keyboard. The
-                // widget taken from the gallery goes over the windows and the
-                // Dock too, as it is carried. The gallery's search takes the
-                // keyboard on a click.
-                layer: if matches!(kind, Over::Menu | Over::SubMenu | Over::Ghost) { Layer::Top } else { Layer::Bottom },
+                // The gallery's search takes the keyboard on a click; the
+                // menus' keys come through their nets (`bare`).
+                layer: overlay_layer(kind),
                 keyboard_interactivity: if kind == Over::Gallery {
                     KeyboardInteractivity::OnDemand
                 } else {
@@ -3256,7 +3238,7 @@ impl Desktop {
             if kind == Over::Ghost {
                 tasks.push(lens(id, material));
             }
-            self.overlays.push(Overlay { kind, owner, card, area, input, id, ready: false });
+            self.overlays.push(Overlay { kind, owner, card, area, input, id });
         }
         Task::batch(tasks)
     }
@@ -3797,6 +3779,21 @@ fn screen_under(screens: &[Option<(Point, Size, f32)>], i: usize, p: Point) -> (
 }
 
 /// Where the Dock is on a screen of `size` (its plate and the gap to the
+/// The layer of an overlay. The menus over everything, their nets too
+/// (`bare`, on `Layer::Top`): a press let go on a menu falls on it once it
+/// is drawn, and on its net before (a quick right click, a two-finger
+/// tap), never on what was pressed under it, which would take the
+/// keyboard from the net and so close the menu. The widget taken from the
+/// gallery goes over the windows and the Dock, as it is carried; the
+/// gallery and the notices stay with the desk.
+fn overlay_layer(kind: Over) -> Layer {
+    match kind {
+        Over::Menu | Over::SubMenu => Layer::Overlay,
+        Over::Ghost => Layer::Top,
+        Over::Gallery | Over::Notice => Layer::Bottom,
+    }
+}
+
 /// edge, along the whole side): no desk there, for a right click outside a menu.
 fn dock_strip(size: Size, d: &lume_shell_core::dock::DockConfig) -> Option<Rectangle> {
     use lume_shell_core::dock::{DockPosition, plate_depth};
@@ -4880,19 +4877,32 @@ mod tests {
         assert_ne!(old.position(), clock.position());
     }
 
-    /// A quick right click (a two-finger tap) lets go before the menu's
-    /// layer is there: no hole for it in the net yet, so the release falls
-    /// on the net and the menu stays.
+    /// A quick right click (a two-finger tap) on a widget lets go before its
+    /// menu is drawn, or just as it is: the release falls on the menu or on
+    /// its net, never through to the widget pressed (lume-comp gives the
+    /// keyboard to what is let go on, if it is what was pressed: the net
+    /// would lose it and the menu close).
     #[test]
-    fn a_menu_is_a_hole_in_its_net_only_once_its_layer_is_there() {
+    fn a_right_click_let_go_at_once_never_reaches_what_was_pressed() {
         let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut d = desk(true, true, &["A"], &[]);
-        d.right_press(0, Point::new(600.0, 400.0));
+        let mut d = desk(true, true, &["A"], &[(0, Kind::System, Span::S, 0, 0)]);
+        let at = d.widget_rects(0)[0].1.center();
+        d.right_press(0, at);
         let _ = d.sync_overlays();
-        let menu = d.overlays.iter().find(|o| o.kind == Over::Menu).map(|o| (o.id, o.area.size())).expect("a menu");
-        assert!(d.menu_holes().is_empty());
+        let menu = d.overlays.iter().find(|o| o.kind == Over::Menu).map(|o| (o.id, o.area.size(), o.card)).expect("a menu");
+        assert!(menu.2.contains(at) || menu.2.position() == at, "the menu opens at the pointer");
+        // Its layer configured, not yet drawn: what is under the pointer is the net, or the menu above it.
         let _ = d.on_message(Message::Resized(menu.0, menu.1));
-        assert_eq!(d.menu_holes().len(), 1);
+        let rank = |l: Layer| match l {
+            Layer::Background => 0,
+            Layer::Bottom => 1,
+            Layer::Top => 2,
+            Layer::Overlay => 3,
+            _ => unreachable!(),
+        };
+        assert!(rank(overlay_layer(Over::Menu)) > bare::NET_LAYER as u32, "the menu above its net");
+        assert!(rank(overlay_layer(Over::SubMenu)) > bare::NET_LAYER as u32, "the submenu above it too");
+        assert!(d.overlays.iter().filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu)).all(|o| o.owner == d.base_id(0).unwrap()));
     }
 
     #[test]

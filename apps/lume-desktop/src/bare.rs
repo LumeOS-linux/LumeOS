@@ -22,8 +22,11 @@
 //! the app says (`Wanted::band`).
 //!
 //! While a menu is open each screen also gets a net (`Wanted::net`): the same
-//! transparent pixel on `Layer::Top` over the whole output, the bar, the Dock
-//! and the windows too, with holes where the menu's cards are. A press on it
+//! transparent pixel on `Layer::Top` ([`NET_LAYER`]) over the whole output,
+//! the bar, the Dock and the windows too, under the menu's cards (which the
+//! app puts on `Layer::Overlay`, above it: a press let go on a card falls on
+//! the card once it is drawn, and on the net before, never on what was
+//! pressed under it, which would take the keyboard from the net). A press on it
 //! closes the menu and goes no further, as lume-comp's launcher does; a right
 //! press on the bare desk opens the menu again there (`Event::Outside::on_desk`):
 //! where the windows are comes from `zcosmic_toplevel_info_v1` (with
@@ -131,10 +134,6 @@ impl Rect {
     fn contains(&self, (x, y): (f64, f64)) -> bool {
         x >= f64::from(self.x) && y >= f64::from(self.y) && x < f64::from(self.x + self.w) && y < f64::from(self.y + self.h)
     }
-
-    fn down(self, by: i32) -> Rect {
-        Rect { y: self.y + by, ..self }
-    }
 }
 
 /// A colour, straight alpha, 0 to 1.
@@ -167,11 +166,13 @@ pub struct Screen {
     pub top: i32,
 }
 
-/// A menu open: the nets, with holes for its cards on its screen.
+/// The nets' layer: under the menus (`Layer::Overlay`), over the rest.
+pub const NET_LAYER: zwlr_layer_shell_v1::Layer = zwlr_layer_shell_v1::Layer::Top;
+
+/// A menu open: the nets, the one on its screen taking the keyboard.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Net {
     pub screen: String,
-    pub holes: Vec<Rect>,
     /// Which menu, counted up: one opened again where the last was is still
     /// a new one. Nets dismissed here are never made again for its number.
     pub menu: u64,
@@ -755,21 +756,18 @@ impl State {
             self.drop_nets();
             self.net_menu = net.menu;
         }
-        let screens: Vec<(String, i32)> = self.wanted.screens.iter().map(|s| (s.name.clone(), s.top)).collect();
-        let gone: Vec<Arc<str>> = self.nets.iter().filter(|n| !screens.iter().any(|(s, _)| **s == *n.screen)).map(|n| n.screen.clone()).collect();
+        let screens: Vec<String> = self.wanted.screens.iter().map(|s| s.name.clone()).collect();
+        let gone: Vec<Arc<str>> = self.nets.iter().filter(|n| !screens.iter().any(|s| **s == *n.screen)).map(|n| n.screen.clone()).collect();
         for screen in gone {
             self.drop_net(&screen);
         }
-        for (screen, top) in screens {
+        for screen in screens {
             if !self.nets.iter().any(|n| *n.screen == *screen)
-                && let Some(n) = self.sheet(&screen, qh, zwlr_layer_shell_v1::Layer::Top, Some(net.screen == screen))
+                && let Some(mut n) = self.sheet(&screen, qh, NET_LAYER, Some(net.screen == screen))
             {
+                // No holes: the whole output, the menus being above it.
+                set_holes(&self.g, &mut n, Vec::new(), qh);
                 self.nets.push(n);
-            }
-            // The menu's cards, in the output's coordinates (below the bar).
-            let holes = if net.screen == screen { net.holes.iter().map(|r| r.down(top)).collect() } else { Vec::new() };
-            if let Some(i) = self.nets.iter().position(|n| *n.screen == *screen) {
-                set_holes(&self.g, &mut self.nets[i], holes, qh);
             }
         }
     }
@@ -1588,7 +1586,7 @@ mod tests {
     /// net again; the next menu does.
     #[test]
     fn a_dismissed_menu_never_gets_its_nets_back() {
-        let net = |menu| Net { screen: "DP-1".into(), holes: Vec::new(), menu };
+        let net = |menu| Net { screen: "DP-1".into(), menu };
         assert_eq!(live_net(None, 0), None);
         assert_eq!(live_net(Some(&net(1)), 0), Some(&net(1)));
         assert_eq!(live_net(Some(&net(1)), 1), None, "dismissed");
