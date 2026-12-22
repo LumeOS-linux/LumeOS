@@ -30,6 +30,78 @@ pub fn title<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
     text(s.to_string()).size(lume_ui::text::px(14.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)).into()
 }
 
+/// A one-line title in `font` at `size` that steps down to `smaller` when it
+/// does not fit its width, and only then ends in an ellipsis: a Control
+/// Center tile's title in any language. Both lines are laid out by iced's
+/// own text (shaped once, kept in the tree); the smaller only when needed.
+pub fn fitted_title<'a, M: 'a>(s: impl Into<String>, size: f32, smaller: f32, font: cosmic::font::Font, color: Color) -> Element<'a, M> {
+    let s: String = s.into();
+    let line = |size: f32| {
+        text(s.clone())
+            .size(lume_ui::text::px(size))
+            .font(font)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(color))
+    };
+    let full = line(size).into();
+    let small = line(smaller)
+        .width(Length::Fill)
+        .ellipsize(cosmic::iced::core::text::Ellipsize::End(cosmic::iced::core::text::EllipsizeHeightLimit::Lines(1)))
+        .into();
+    Element::new(Fitted { lines: [full, small] })
+}
+
+/// See [`fitted_title`]: the title at its size, or the smaller one.
+struct Fitted<'a, M> {
+    lines: [Element<'a, M>; 2],
+}
+
+/// Whether the smaller line is the one laid out.
+#[derive(Default)]
+struct FittedState {
+    small: bool,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Fitted<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FittedState>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(FittedState::default())
+    }
+    fn children(&self) -> Vec<Tree> {
+        self.lines.iter().map(Tree::new).collect()
+    }
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(&mut self.lines);
+    }
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let max = limits.max();
+        // Measured on one unbounded line.
+        let free = layout::Limits::new(Size::ZERO, Size::new(1.0e5, max.height));
+        let full = self.lines[0].as_widget_mut().layout(&mut tree.children[0], renderer, &free);
+        let small = full.size().width > max.width + 0.01;
+        tree.state.downcast_mut::<FittedState>().small = small;
+        if small { self.lines[1].as_widget_mut().layout(&mut tree.children[1], renderer, limits) } else { full }
+    }
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let i = usize::from(tree.state.downcast_ref::<FittedState>().small);
+        self.lines[i].as_widget().draw(&tree.children[i], renderer, theme, style, layout, cursor, viewport);
+    }
+}
+
 pub fn section<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
     container(text(s.to_string()).size(lume_ui::text::px(11.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)))
         .height(18)
