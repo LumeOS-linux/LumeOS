@@ -45,6 +45,8 @@ pub struct Saving {
     pub next: Option<Save>,
     /// To close the tab once it is saved.
     pub close: bool,
+    /// It takes long enough to say so.
+    pub slow: bool,
 }
 
 /// What became of a text to be saved: where it is, and as what.

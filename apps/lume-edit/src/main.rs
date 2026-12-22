@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::cosmic_config;
 use cosmic::iced::advanced::graphics::text::font_system;
+use cosmic::iced::futures::{SinkExt, channel::mpsc::Sender};
 use cosmic::iced::keyboard::{Event as KeyEvent, Key, Modifiers, key::Named};
 use cosmic::iced::{self, Event, Length, Limits, Subscription, clipboard, event, window};
 use cosmic::widget;
@@ -190,6 +191,8 @@ pub enum Message {
     UnreadSeen,
     /// And the one of a file that could not be saved.
     UnsavedSeen,
+    /// The text of the tab of this id is not written yet.
+    SlowSave(String),
     /// Closing waits for a save since a while.
     StillSaving,
     /// The text of the tab of this id was written, or not.
@@ -460,12 +463,19 @@ impl App {
     fn write(&self, index: usize, save: Save) -> Task<Message> {
         let (doc, save) = (&self.docs[index], Arc::new(save));
         let id = doc.draft_id.clone();
-        cosmic::task::future(async move {
+        cosmic::task::stream(cosmic::iced::stream::channel(1, |mut tell: Sender<Message>| async move {
             let writing = save.clone();
-            let done = disk::away(move || doc::write(&writing)).await;
+            let mut writing = std::pin::pin!(disk::away(move || doc::write(&writing)));
+            let done = match tokio::time::timeout(SLOW, &mut writing).await {
+                Ok(done) => done,
+                Err(_) => {
+                    let _ = tell.send(Message::SlowSave(id.clone())).await;
+                    writing.await
+                }
+            };
             let done = done.unwrap_or_else(|| Err(Arc::new(std::io::Error::other("it stopped half way"))));
-            Message::Saved(id, save, done)
-        })
+            let _ = tell.send(Message::Saved(id, save, done)).await;
+        }))
     }
 
     fn saved(&mut self, id: &str, save: &Save, done: doc::Written) -> Task<Message> {
@@ -511,7 +521,7 @@ impl App {
             Some(next) if next.path != save.path || ok && !next.is(save) => {
                 let doc = &mut self.docs[index];
                 if doc.path() != Some(next.path.as_path()) || !doc.asks_to_save() {
-                    doc.saving = Some(Saving { path: next.path.clone(), next: None, close: saving.close });
+                    doc.saving = Some(Saving { path: next.path.clone(), close: saving.close, ..Saving::default() });
                     tasks.push(self.write(index, next));
                 }
             }
@@ -538,6 +548,8 @@ impl App {
             Banner::Unsaved(unsaved)
         } else if !self.unread.is_empty() {
             Banner::Unread
+        } else if doc.saving.as_ref().is_some_and(|saving| saving.slow) {
+            Banner::Slow
         } else if doc.kept.is_some() {
             Banner::Kept
         } else if doc.disk_changed {
@@ -694,10 +706,14 @@ enum Banner<'a> {
     SaveOver,
     Unsaved(&'a Unsaved),
     Unread,
+    Slow,
     Kept,
     DiskChanged,
     None,
 }
+
+/// How long a save, or typing the password for it, takes with nothing said.
+const SLOW: Duration = Duration::from_secs(10);
 
 /// A save that failed: of the tab of this id, to this file.
 struct Unsaved {
@@ -950,6 +966,7 @@ impl Application for App {
                 chrome::notice(unsaved_notice(path, why), buttons, &look)
             }
             Banner::Unread => chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look),
+            Banner::Slow => chrome::notice("Still saving. You can go on writing meanwhile.", Vec::new(), &look),
             Banner::Kept => {
                 let buttons = vec![("Discard Copy", Message::DiscardKept), ("Open Copy", Message::OpenKept)];
                 chrome::notice("Saving this file was cut short once. A copy of what it had was kept.", buttons, &look)
@@ -1381,6 +1398,12 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::SlowSave(id) => {
+                let doc = self.docs.iter_mut().find(|doc| doc.draft_id == id);
+                if let Some(saving) = doc.and_then(|doc| doc.saving.as_mut()) {
+                    saving.slow = true;
+                }
+            }
             Message::StillSaving => self.waited = self.closing_waits(),
             Message::UnsavedSeen => {
                 self.unsaved.pop();
