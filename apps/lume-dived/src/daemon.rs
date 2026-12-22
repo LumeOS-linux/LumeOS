@@ -25,7 +25,8 @@ use lume_dive_core::protocol::{
     CANCELLED, ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, OFF_NOTICE, StepEntry,
 };
 use lume_dive_core::safety::{
-    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+    AGENTS_OFF, EDITORS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_text_editor,
+    is_window_blocked,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -121,6 +122,8 @@ pub(crate) struct SharedState {
     /// that asked to only look, while it runs.
     turns: u64,
     only_looks: Option<u64>,
+    /// What the user asked for in their own words, while it is being done: see `address.rs`.
+    pub(crate) asked: String,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -187,6 +190,7 @@ impl SharedState {
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
+            asked: String::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -357,6 +361,7 @@ impl SharedState {
     }
 
     fn cancel_turn_and_drop_lease(&mut self, phase: DivePhase, message: Option<String>) {
+        self.asked.clear();
         self.halt_motion();
         self.stops += 1;
         if let Some(cancel) = self.active_cancel.take() {
@@ -1076,6 +1081,10 @@ async fn execute_mcp_open(
         if !st.may_act(epoch) {
             return DaemonReply::err(STOPPED);
         }
+        if let Some(Err(why)) = url.as_deref().map(|url| crate::address::check(url, &st.asked)) {
+            trace::emit("open.refused", json!({ "error": why }));
+            return DaemonReply::err(why);
+        }
         st.config.clone()
     };
 
@@ -1285,8 +1294,14 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
         // Before the next one, which still lets the Dive scroll and focus.
         Some(UNKNOWN_PROGRAM)
     } else {
-        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
+        let agent = known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF);
+        agent.or_else(|| known.iter().any(|n| is_text_editor(n)).then_some(EDITORS_OFF))
     }
+}
+
+/// Reasons that keep the clicks and the keys away, and still let the window come up and scroll.
+fn only_no_orders(why: &str) -> bool {
+    matches!(why, AGENTS_OFF | EDITORS_OFF)
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -1295,7 +1310,7 @@ fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmW
     wm.windows.iter().find(|w| {
         let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
         names.iter().any(|name| app.contains(name) || title.contains(name))
-            && hands_off(w).is_none_or(|why| why == AGENTS_OFF)
+            && hands_off(w).is_none_or(only_no_orders)
     })
 }
 
@@ -1311,7 +1326,7 @@ fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static
     else {
         return None;
     };
-    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| *why != AGENTS_OFF)
+    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| !only_no_orders(why))
 }
 
 /// The windows as they are now, and not as the last event left them.
@@ -1391,6 +1406,7 @@ fn end_text_turn(st: &mut SharedState, turn: u64, ok: bool, summary: String) -> 
         return None;
     }
     st.only_looks = None;
+    st.asked.clear();
     let refused = std::mem::take(&mut st.refused_off);
     let (ok, summary) = if refused { (false, with_off_notice(&summary)) } else { (ok, summary) };
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
@@ -1467,6 +1483,7 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.refused_off = false;
+        st.asked = prompt.clone();
         st.turn_guard = TurnGuard::default();
         // Under the lock, so what an older prompt still says never lands in this turn.
         trace::begin_turn("prompt");
@@ -2164,7 +2181,10 @@ async fn act_batch_now(
         st.broadcast_status();
     }
 
-    let result = dispatch_ops(shared, &ops).await;
+    let result = match crate::actions::guard_address(shared, &ops).await {
+        Ok(()) => dispatch_ops(shared, &ops).await,
+        Err(why) => Err(why),
+    };
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
     trace::emit(
@@ -2369,7 +2389,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
     let refused =
-        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && *why == AGENTS_OFF));
+        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && only_no_orders(why)));
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -2607,6 +2627,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     }
                     LiveVoiceEvent::Heard(text) => {
                         trace::heard(&text);
+                        shared_clone.lock().await.asked = text.clone();
                         if is_voice_stop_command(&text) {
                             let mut st = shared_clone.lock().await;
                             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
@@ -2712,6 +2733,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                         continue;
                     }
                     trace::heard(&text);
+                    shared_clone.lock().await.asked = text.clone();
                     if let Some(tts) = shared_clone.lock().await.tts_cancel.take() {
                         let _ = tts.send(true);
                     }
@@ -2758,6 +2780,7 @@ async fn heard_before_a_stop(shared: &Arc<Mutex<SharedState>>, stops: u64) -> bo
 
 async fn stop_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     let mut st = shared.lock().await;
+    st.asked.clear();
     if let Some(stop_tx) = st.voice_stop.take() {
         let _ = stop_tx.send(true);
     }
@@ -2840,6 +2863,7 @@ pub(crate) async fn finish_voice_reply(shared: &Arc<Mutex<SharedState>>, words: 
     trace::emit("assistant.reply", json!({ "text": words }));
     {
         let mut st = shared.lock().await;
+        st.asked.clear();
         st.status.phase = DivePhase::Idle;
         st.status.last_message = Some(words.clone());
         st.broadcast_status();
@@ -3509,6 +3533,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_the_user_wrote_counts_only_while_it_is_being_done() {
+        let _one = PROMPTS.lock().await;
+        let (sock, _) = fake_comp("asked", "ok");
+        let shared = acting(&sock);
+        let (bin, go) = fake_brain("asked", "Pronto.");
+        shared.lock().await.config.claude_bin = Some(bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        ask(&shared, "compara com o localhost:3000").await;
+        assert!(shared.lock().await.asked.contains("localhost:3000"));
+        fs::write(&go, "").unwrap();
+        assert!(finished(&mut events).await.0);
+        assert_eq!(shared.lock().await.asked, "", "after its answer");
+        // a shortcut ends without a model
+        ask(&shared, "rola pra baixo").await;
+        finished(&mut events).await;
+        assert_eq!(shared.lock().await.asked, "", "after a shortcut");
+        shared.lock().await.asked = "abre o localhost".into();
+        dispatch_request(ClientRequest::Stop, &shared).await;
+        assert_eq!(shared.lock().await.asked, "", "after a stop");
+    }
+
+    #[tokio::test]
     async fn an_older_prompt_does_not_end_the_newer_one() {
         let _one = PROMPTS.lock().await;
         let (sock, _) = fake_comp("newer", "ok");
@@ -3701,7 +3747,13 @@ mod tests {
     #[test]
     fn the_dive_gives_no_orders_to_pyxis_or_an_editor() {
         let config = DiveConfig { blocked_app_ids: vec![], ..DiveConfig::default() };
-        for app in ["asterly-pyxis", "code", "dev.zed.Zed", "jetbrains-idea"] {
+        for (app, why) in [
+            ("asterly-pyxis", AGENTS_OFF),
+            ("code", AGENTS_OFF),
+            ("dev.zed.Zed", AGENTS_OFF),
+            ("jetbrains-idea", AGENTS_OFF),
+            ("lume-edit", EDITORS_OFF),
+        ] {
             let wm = WmState {
                 windows: vec![window("10", app, (0, 0, 800, 600), true)],
                 focused_window: Some("10".into()),
@@ -3711,7 +3763,7 @@ mod tests {
             let aim = DiveInputOp::PointerMoveAbs { x: 5.0, y: 5.0 };
             let scroll = DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 };
             for ops in [vec![click], vec![DiveInputOp::TypeText { text: "x".into() }], key(), [vec![scroll.clone()], key()].concat()] {
-                assert_eq!(input_target(&wm, &config, &ops), Err(AGENTS_OFF.to_string()), "{app}: {ops:?}");
+                assert_eq!(input_target(&wm, &config, &ops), Err(why.to_string()), "{app}: {ops:?}");
             }
             assert_eq!(input_target(&wm, &config, &[aim, scroll]), Ok(Some("10".into())), "{app} may scroll");
             assert_eq!(shows_a_terminal(&wm, &lume_wm::WmAction::FocusWindow { id: "10".into() }), None, "{app} may come up");
@@ -3725,6 +3777,9 @@ mod tests {
         shared.lock().await.wm_state.windows[0].app_id = "foot".into();
         assert_eq!(dispatch_ops(&shared, &key()).await, Err(TERMINALS_OFF.to_string()));
         assert_eq!(inputs(&seen), 0);
+        let url = Some("http://192.168.0.1/".to_string());
+        let router = execute_mcp_open(&shared, url, Some("firefox".into()), Vec::new()).await;
+        assert_eq!(router.error.as_deref(), Some(crate::address::LOCAL_ONLY_IF_ASKED));
         let opened = execute_mcp_open(&shared, None, Some("terminal".into()), Vec::new()).await;
         assert_eq!(opened.error.as_deref(), Some(TERMINALS_OFF));
     }

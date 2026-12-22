@@ -23,11 +23,12 @@ use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::address;
 use crate::capture::{CapturedFrame, capture_screen};
 use crate::daemon::{SharedState, as_task, dispatch_ops, hands_off, native_input, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
-use crate::scene::{Element, Scene, scene_event};
+use crate::scene::{Element, STATE_FOCUSED, Scene, scene_event};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -769,6 +770,7 @@ async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label
 /// Sends input and traces it. Typed text never reaches the trace: a field that does not say it is
 /// a password (web apps, Electron, "show password") may still hold one.
 async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
+    guard_address(shared, ops).await?;
     let started = Instant::now();
     let outcome = dispatch_ops(shared, ops).await;
     trace::emit(
@@ -781,6 +783,81 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(
         }),
     );
     outcome.map(|_| ())
+}
+
+/// Why Enter was not pressed in a browser, for the model.
+const BAR_UNKNOWN: &str = "refused: Dive cannot tell what is in the address bar, so it does not press Enter in this browser. \
+     Click the field or the button itself first";
+
+fn is_enter(op: &DiveInputOp) -> bool {
+    let named = |key: &str| matches!(key.trim().to_lowercase().as_str(), "return" | "enter" | "kp_enter" | "iso_enter" | "linefeed");
+    match op {
+        DiveInputOp::KeyCombo { keys } => keys.iter().any(|k| k.split('+').any(named)),
+        DiveInputOp::KeySym { keysym, .. } => named(keysym),
+        DiveInputOp::TypeText { text } => text.contains(['\n', '\r']),
+        _ => false,
+    }
+}
+
+/// A field of the browser itself that takes addresses: not one of a page, nor the one of "find".
+fn is_address_bar(field: &Element) -> bool {
+    let name = field.name.to_lowercase();
+    field.is_editable()
+        && field.page.is_none()
+        && !["find in page", "find on page", "localizar", "encontrar"].iter().any(|find| name.contains(find))
+}
+
+/// The address bars Enter could go to, or why nobody can tell. None when the keyboard is in the
+/// page, or the browser describes itself and nothing of its own has the focus.
+fn bars_with_the_keyboard(scene: &Scene) -> Result<Vec<&Element>, String> {
+    if scene.elements.is_empty() {
+        return Err(BAR_UNKNOWN.into());
+    }
+    if let Some(field) = scene.focused_field() {
+        return Ok(if is_address_bar(field) { vec![field] } else { vec![] });
+    }
+    // The list of suggestions can hold the focus while the keys go to the bar.
+    let own = scene.elements.iter().any(|e| e.page.is_none() && e.has(STATE_FOCUSED));
+    Ok(if own { scene.elements.iter().filter(|e| is_address_bar(e)).collect() } else { vec![] })
+}
+
+/// The last look before a browser gets a text or an Enter: whatever way a text got into the address
+/// bar, one key at a time too, it must be the address of a site when Enter is pressed.
+pub(crate) async fn guard_address(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
+    let enter = ops.iter().any(is_enter);
+    let text: String = ops.iter().filter_map(|op| if let DiveInputOp::TypeText { text } = op { Some(text.as_str()) } else { None }).collect();
+    if !enter && text.is_empty() {
+        return Ok(());
+    }
+    let asked = { shared.lock().await.asked.clone() };
+    let doubt = address::check(&text, &asked);
+    if !enter && doubt.is_ok() {
+        return Ok(());
+    }
+    let wm = fresh_wm(shared).await;
+    if !focused_window(&wm).is_some_and(|w| is_browser(&w.app_id)) {
+        return Ok(());
+    }
+    let scene = read_scene(shared, &wm).await;
+    let bars = match bars_with_the_keyboard(&scene) {
+        Ok(bars) => bars,
+        Err(why) if enter => return Err(why),
+        Err(_) => return address::check_unsure(&text, &asked),
+    };
+    if bars.is_empty() {
+        let in_page = scene.focused_field().is_some();
+        return if in_page { Ok(()) } else { address::check_unsure(&text, &asked) };
+    }
+    doubt?;
+    if enter {
+        let client = { shared.lock().await.scene_client.clone() };
+        for bar in bars {
+            let shown = client.read_text(bar).await.ok_or(BAR_UNKNOWN)?;
+            address::check(&shown, &asked)?;
+            address::check(&format!("{shown}{text}"), &asked)?;
+        }
+    }
+    Ok(())
 }
 
 /// Clicks an aimed target, preferring the app's own action when there is no native input.
@@ -1246,6 +1323,40 @@ mod tests {
         let err = not_shown("Senha", "hunter2-and-more");
         assert!(!err.contains("hunter2") && err.contains("16 characters"), "{err}");
         assert!(!ADDRESS_BAR_ONLY.contains('{'));
+    }
+
+    #[test]
+    fn enter_in_a_browser_needs_to_know_where_the_keyboard_is() {
+        let on = |role: &'static str, name: &str, page: bool, focused: bool| Element {
+            role,
+            page: page.then_some(1.0),
+            states: u64::from(focused) << STATE_FOCUSED,
+            ..crate::scene::tests::element(name, 0.0, 0.0, false)
+        };
+        let bars = |elements: Vec<Element>| {
+            let mut scene = Scene::empty(1, None, "");
+            scene.elements = elements;
+            bars_with_the_keyboard(&scene).map(|b| b.iter().map(|e| e.name.clone()).collect::<Vec<_>>())
+        };
+        let bar = |focused| on("entry", "Address and search bar", false, focused);
+        let none: Result<Vec<String>, String> = Ok(vec![]);
+        assert_eq!(bars(vec![]), Err(BAR_UNKNOWN.into()), "a browser that says nothing gets no Enter");
+        assert_eq!(bars(vec![bar(true), on("entry", "Nome", true, false)]), Ok(vec!["Address and search bar".into()]));
+        assert_eq!(bars(vec![bar(false), on("entry", "Nome", true, true)]), none, "a field of the page");
+        assert_eq!(bars(vec![bar(false), on("button", "Enviar", true, true)]), none, "a button of the page");
+        assert_eq!(bars(vec![bar(false), on("entry", "Localizar na página", false, true)]), none);
+        // the suggestions under the bar hold the focus, and the keys go to the bar
+        assert_eq!(bars(vec![bar(false), on("list item", "file:///x", false, true)]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn enter_is_known_by_all_its_names() {
+        let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+        for op in [combo(&["Return"]), combo(&["ctrl", "enter"]), combo(&["ctrl+Enter"]), combo(&["KP_Enter"])] {
+            assert!(is_enter(&op), "{op:?}");
+        }
+        assert!(is_enter(&DiveInputOp::TypeText { text: "a\n".into() }));
+        assert!(!is_enter(&combo(&["Tab"])) && !is_enter(&DiveInputOp::TypeText { text: "enter".into() }));
     }
 
     #[test]

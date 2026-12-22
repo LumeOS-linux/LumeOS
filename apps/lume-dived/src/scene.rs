@@ -48,7 +48,7 @@ const STATE_CHECKED: u32 = 4;
 const STATE_DEFUNCT: u32 = 6;
 const STATE_EDITABLE: u32 = 7;
 const STATE_EXPANDED: u32 = 10;
-const STATE_FOCUSED: u32 = 12;
+pub const STATE_FOCUSED: u32 = 12;
 const STATE_SELECTED: u32 = 23;
 const STATE_SHOWING: u32 = 25;
 const STATE_VISIBLE: u32 = 30;
@@ -224,7 +224,7 @@ impl Element {
         self.page.unwrap_or(1.0)
     }
 
-    fn has(&self, bit: u32) -> bool {
+    pub fn has(&self, bit: u32) -> bool {
         self.states >> bit & 1 == 1
     }
 
@@ -1450,14 +1450,14 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }
     }
 
-    fn element(name: &str, x: f64, y: f64, offscreen: bool) -> Element {
+    pub(crate) fn element(name: &str, x: f64, y: f64, offscreen: bool) -> Element {
         Element {
             id: 0,
             role: "button",

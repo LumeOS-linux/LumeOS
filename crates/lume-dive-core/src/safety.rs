@@ -95,6 +95,22 @@ pub fn commands_agents(name: &str) -> bool {
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
 }
 
+/// Why the Dive does not write in text editors, for the user.
+pub const EDITORS_OFF: &str = "Dive does not click or type in text editors for now: a page could trick it into changing your files";
+
+/// Whether an `app_id`, an X11 class or a program name is a plain text editor's: it can write any
+/// file of the user, the ones that run at login included. The Dive may still open and focus it.
+pub fn is_text_editor(name: &str) -> bool {
+    const PARTS: [&str; 9] = [
+        "texteditor", "text-editor", "lume-edit", "cosmicedit", "cosmic-edit", "sublime", "notepad", "mousepad", "featherpad",
+    ];
+    const WORDS: [&str; 12] =
+        ["gedit", "xed", "pluma", "kwrite", "geany", "leafpad", "l3afpad", "gvim", "vim", "nvim", "micro", "xedit"];
+    let name = name.to_lowercase();
+    PARTS.iter().any(|part| name.contains(part))
+        || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +159,16 @@ mod tests {
         }
         for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"] {
             assert!(!commands_agents(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn knows_text_editors() {
+        for name in ["lume-edit", "org.gnome.TextEditor", "gedit", "org.kde.kwrite", "sublime_text", "Gvim", "org.xfce.mousepad"] {
+            assert!(is_text_editor(name), "{name}");
+        }
+        for name in ["", "firefox", "lume-files", "asterly-graphee", "libreoffice-writer", "obsidian"] {
+            assert!(!is_text_editor(name), "{name}");
         }
     }
 
