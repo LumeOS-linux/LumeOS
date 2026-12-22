@@ -5986,7 +5986,7 @@ dependencies = [
 name = "lume-tokens"
 version = "0.1.0"
 dependencies = [
- "toml 1.2.2+spec-1.1.0",
+ "toml 0.8.23",
 ]
 
 [[package]]

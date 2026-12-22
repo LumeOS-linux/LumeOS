@@ -22,7 +22,13 @@
 # arithmetic on these values. The motion is in `lume_ui::anim`; the popups'
 # material, in `lume_ui::palette::PopupGlass`.
 
-# The set of values in use; the variable LUME_VISUAL, when building, wins.
+# To try a value with the programs open, write it in `[tokens]` of
+# ~/.config/lumeos/tuning.toml, by the same names: `palette.danger.dark = ..`.
+# For now the screen follows `[palette]` and `[text.style]` that way; for the
+# rest, and where a part of them stays, the log says that it takes a build.
+
+# The set of values in use: `hoje`, this file's own, or one of the tables at
+# its end. The variable LUME_VISUAL, when building, wins.
 visual = "hoje"
 
 # GNOME (libadwaita) pieces, measured on Ptyxis
@@ -429,8 +435,6 @@ item = 24.0
 item_pad_x = 6.0
 # Between two controls of a group, on each side of the hairline.
 group_gap = 1.5
-# The hairline's height: the control's (`item`), less 5 above and below.
-divider_h = 14.0
 # Calm LumeOS `--float-shadow` (offset 2, blur 6).
 shadow_y = 2.0
 shadow_blur = 6.0
@@ -467,7 +471,7 @@ shadow = { color = "#0A1426", alpha = 0.08 }
 divider = 0.09
 hover = 0.05
 pressed = 0.10
-fg = "#14171F"
+fg = "ink-bar-light"
 
 # The unified toolbar (`unified`): LumeOS 52 px strip matching Settings & Files.
 [unified]
@@ -493,7 +497,7 @@ spacing = 10.0
 strip_dark = "#17191F"
 strip_light = "#F5F7FB"
 title_dark = "ink-dark"
-title_light = "#14171F"
+title_light = "ink-bar-light"
 subtitle = "#848C9B"
 
 # The window's traffic lights drawn by the app (`lights`).
@@ -530,6 +534,8 @@ ink-dark = "#F5F7FC"
 ink-2-dark = "#98A0B0"
 ink-light = "#1D1D1F"
 ink-2-light = "#636770"
+# On the toolbars, a step darker.
+ink-bar-light = "#14171F"
 # The line around a window in the compositor, as it shows on each theme
 # (`shadow.rs`'s `line_alpha`).
 line-dark = "#0D0E11"
@@ -652,3 +658,29 @@ key_digit = { size = 28.0, line = 34.0, weight = "regular", emphasized = "medium
 key_tool = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
 key_sign = { size = 33.0, line = 40.0, weight = "medium", emphasized = "semibold" }
 key_name = { size = 20.0, line = 24.0, weight = "regular", emphasized = "medium" }
+
+# ---------------------------------------------------------------------------
+# The set `nevoa`: only what differs from the values above, by the same
+# names; one that is not above stops the build. Not whole yet: the colours of
+# the glass come with its contract, those of the widgets with each widget.
+[nevoa.base]
+ink-dark = "#F4F4F2"
+ink-2-dark = "#C6C8CD"
+ink-light = "#1A1B1E"
+ink-2-light = "#4C4E54"
+ink-bar-light = "#1A1B1E"
+
+[nevoa.palette]
+danger = { dark = "#FFB4AC", light = "#A8201A" }
+success = { dark = "#8FE0A6", light = "#1A6530" }
+rule = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
+divider = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
+separator = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
+row_veil = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+row_veil_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+
+[nevoa.palette.card]
+divider = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
+row_hover = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+row_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
