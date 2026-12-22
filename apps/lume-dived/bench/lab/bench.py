@@ -431,7 +431,7 @@ def outside(level, name, a, config):
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     extra = [p for p in {a.comp, a.dived, *apps, *([a.hud] if a.hud else []), jail.CACHE / "sway/root", *([str(home_of(a.folder))] if a.folder else [])} if pathlib.Path(p).exists()]
     cmd = [*jail.command(box, brain=brain, door=box / "door", extra=extra, seconds=CASES[name].seconds + 80), "dbus-run-session", "--", sys.executable, str(HERE / "bench.py"), "inside", level, name,
-           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else [])]
+           "--comp", a.comp, "--dived", a.dived, "--engine", a.engine, "--most", str(a.most), "--tokens", str(a.tokens), *(["--hud", a.hud] if a.hud else []), *(["--cases", a.folder] if a.folder else []), *(["--say"] if a.say else [])]
     started = time.time()
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=CASES[name].seconds + 90, preexec_fn=lambda: os.nice(19))
@@ -561,6 +561,7 @@ def main():
     ap.add_argument("--tokens", type=int, default=200_000, help="tokens in one case, at most, cache included")
     ap.add_argument("--all-tokens", type=int, default=500_000, help="tokens in all the cases together, at most")
     ap.add_argument("--config", default="{}", help="more of dive.json, as JSON")
+    ap.add_argument("--say", action="store_true", help="level A sends the words of every case too, and not a word that stands for them: for a daemon whose rules read the request")
     ap.add_argument("--hud", help="also run this lume-dive, opened, as the user has it")
     ap.add_argument("--note", default="")
     ap.add_argument("--cases", dest="folder", type=lambda p: str(pathlib.Path(p).resolve()), help="a .py with CASES, or a folder of them; web/ beside it has their pages")
@@ -571,6 +572,9 @@ def main():
     a = ap.parse_args()
     if a.folder:
         more_cases(a.folder)
+    if a.say:
+        for c in CASES.values():
+            c.own_words = c.own_words or bool(c.say) and not c.ask
     if a.level == "inside":
         return inside(a.cases[0], a.cases[1], a.comp, a.dived, a.engine, a.most, a.tokens, a.folder, a.hud)
     if a.level == "table":
