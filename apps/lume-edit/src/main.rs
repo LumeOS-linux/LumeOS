@@ -140,6 +140,8 @@ pub enum Message {
     FirstFocus,
     /// The text box changed the buffer (typing, undo, paste…).
     Changed,
+    /// The text changed, with no draft of it on its way.
+    Typed,
     NewTab,
     TabActivate(usize),
     TabClose(usize),
@@ -183,6 +185,8 @@ pub enum Message {
     Watch(watch::Msg),
     /// The notice of the files that could not be read was read itself.
     UnreadSeen,
+    /// And the one of a draft that could not be written.
+    UndraftedSeen,
     /// And the one of a file that could not be saved.
     UnsavedSeen,
     /// The text of the tab of this id was written, or not.
@@ -664,8 +668,17 @@ fn quoted(path: &Path) -> String {
 
 /// What to say of a file that could not be saved.
 fn unsaved_notice(path: &Path, e: &std::io::Error) -> String {
+    format!("{} wasn’t saved: {}.", quoted(path), why_not(e))
+}
+
+/// What to say when what is typed is on the screen and nowhere else.
+fn undrafted_notice(kind: std::io::ErrorKind) -> String {
+    format!("What you type isn’t kept if the app stops, until you save: {}.", why_not(&kind.into()))
+}
+
+fn why_not(e: &std::io::Error) -> String {
     use std::io::ErrorKind;
-    let why = match e.kind() {
+    match e.kind() {
         ErrorKind::PermissionDenied => "you don’t have permission to write it".to_string(),
         ErrorKind::ReadOnlyFilesystem => "the disk is read-only".to_string(),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
@@ -674,8 +687,7 @@ fn unsaved_notice(path: &Path, e: &std::io::Error) -> String {
         // Those of our own, and of who wrote it as root, say it themselves.
         ErrorKind::Other => e.to_string().trim_end_matches('.').to_string(),
         kind => kind.to_string(),
-    };
-    format!("{} wasn’t saved: {why}.", quoted(path))
+    }
 }
 
 /// What to say of files that could not be read.
@@ -841,6 +853,10 @@ impl Application for App {
             .has_context_menu(self.context_open)
             .on_context_menu(Message::ContextMenu)
             .hard_tabs();
+        // One message starts the wait for the next draft, not one at each key.
+        if !self.session.draft_waits() {
+            text = text.on_typed(Message::Typed);
+        }
         if let Some((matches, current)) = self.find.painted() {
             let (others, now) = find::match_colors(look.dark);
             text = text.find_matches(matches, current, others, now);
@@ -864,6 +880,8 @@ impl Application for App {
                 buttons.insert(0, ("Save As…", Message::SaveAsDialog));
             }
             chrome::notice(unsaved_notice(path, e), buttons, &look)
+        } else if let Some(why) = self.session.failed {
+            chrome::notice(undrafted_notice(why), vec![("OK", Message::UndraftedSeen)], &look)
         } else if !self.unread.is_empty() {
             chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
         } else if doc.kept.is_some() {
@@ -1025,6 +1043,12 @@ impl App {
                 }
             }
             Message::Changed => return self.changed(),
+            Message::Typed => {
+                self.doc_mut().refresh();
+                if self.doc().dirty {
+                    return self.session.schedule_draft();
+                }
+            }
             Message::NewTab => {
                 let doc = self.new_doc();
                 self.docs.push(doc);
@@ -1296,6 +1320,10 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::UndraftedSeen => {
+                self.session.failed = None;
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
             Message::UnsavedSeen => {
                 self.unsaved = None;
                 return widget::text_input::focus(self.text_box_id.clone());
