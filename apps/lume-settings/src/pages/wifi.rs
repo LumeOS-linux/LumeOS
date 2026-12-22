@@ -21,6 +21,7 @@ use super::Ctx;
 use crate::look::{Look, mix};
 use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
 use lume_settings_core::clipboard;
+use lume_settings_core::wifi_connect;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
 const NM_BUS: &str = "org.freedesktop.NetworkManager";
@@ -416,11 +417,11 @@ impl Page {
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
-                    let ssid_run = ssid.clone();
-                    let ok = tokio::task::spawn_blocking(move || wifi::connect_with_password(&ssid_run, pw.as_str()))
-                        .await
-                        .unwrap_or(false);
-                    Msg::ConnectDone { generation, ssid, used_password: true, ok }
+                    let done = wifi_connect::connect(&ssid, pw.as_str()).await;
+                    if let Err(e) = &done {
+                        log::warn!("wifi: not connected: {e}");
+                    }
+                    Msg::ConnectDone { generation, ssid, used_password: true, ok: done.is_ok() }
                 });
             }
             Msg::CancelPassword => self.begin_modal_close(),
