@@ -1660,16 +1660,25 @@ impl Launchpad {
 
     /// Tells lume-comp the material region when it changed, with the frame
     /// that draws it: once when a folder comes to rest or a menu opens, once
-    /// when they go; nothing while the pointer moves.
+    /// when they go; nothing while the pointer moves. A part that goes (its
+    /// cards closed, or the Launchpad hidden: `Launchpad::finish_hide`) takes
+    /// its tone with it, as lume-comp's (`PartsState`): the next one opens in
+    /// the shell's tone, in step with lume-comp's glass.
     fn sync_material(&mut self) -> Task<Message> {
         let Some(id) = self.window else {
             // Gone with its surface.
-            self.material.clear();
+            if !self.material.is_empty() {
+                self.material.clear();
+                lume_ui::tone::forget(PART);
+            }
             return Task::none();
         };
         let now = self.material_region();
         if now == self.material {
             return Task::none();
+        }
+        if now.is_empty() {
+            lume_ui::tone::forget(PART);
         }
         self.material.clone_from(&now);
         surface::material_region(id, now).discard()
@@ -3405,11 +3414,26 @@ mod tests {
             assert_eq!(app.material, both, "the pointer on the menu sends nothing");
         }
 
+        // lume-comp told the part's tone; the cards go, and it goes with them.
+        lume_ui::tone::set(PART, true, Duration::ZERO);
         app.context_menu = None;
         app.open_folder = None;
         let _ = app.sync_material();
         assert!(app.material.is_empty(), "gone with them");
+        assert!(!lume_ui::tone::forget(PART), "and their tone: the next part opens in the shell's");
         assert_eq!(app.glass_region(), whole);
+
+        // Its surface gone with a part open (`Launchpad::finish_hide` takes
+        // it): the part and its tone go with it.
+        app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: Vec::new() });
+        let _ = app.sync_material();
+        assert!(!app.material.is_empty());
+        lume_ui::tone::set(PART, true, Duration::ZERO);
+        app.window = None;
+        let _ = app.sync_material();
+        assert!(app.material.is_empty());
+        assert!(!lume_ui::tone::forget(PART), "forgotten with the surface");
+        app.window = Some(window::Id::unique());
 
         // Without the material (an older lume-comp, or it off): as before.
         app.part = false;
