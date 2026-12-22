@@ -591,6 +591,11 @@ else
     chmod 644 -- "$t"
 fi
 sync -- "$t"
+# One at a time from here on: of two that wait for the same disk, each would
+# find the file as it was, and the last one would win unasked. The other may be
+# of an editor that was closed meanwhile.
+exec 9< "$d/"
+flock -w 60 -E 75 9 || [ $? != 75 ] || no 4 "another is being saved"
 # Once more: a long text takes a while to be on the disk.
 if [ -n "$was" ]; then
     [ ! -L "$f" ] && [ "$(stat -c '%i %s %.9Y' -- "$f" 2>/dev/null)" = "$was" ] || no 4 "changed"
