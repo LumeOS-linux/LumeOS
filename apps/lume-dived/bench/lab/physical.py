@@ -52,6 +52,17 @@ def once(name, dived):
     try:
         (root / "state").mkdir()
         bin = lab.programs(root, web, False)
+        # What a test VM lacks and the real session has: grim, and an accessibility bus that is on before the browser starts.
+        keep = pathlib.Path.home() / ".cache/f89-keep"
+        if not shutil.which("grim"):
+            (bin / "grim").write_text(f"#!/bin/sh\nLD_LIBRARY_PATH={keep / 'libs'} exec {keep / 'tools/bin/grim'} \"$@\"\n")
+            (bin / "grim").chmod(0o755)
+        env["PATH"] = f"{bin}:{env['PATH']}"
+        shot = subprocess.run(["grim", "-t", "jpeg", str(root / "shot.jpg")], env=env, capture_output=True, text=True, timeout=10)
+        if shot.returncode:
+            return {"why": f"LAB: grim does not work here: {shot.stderr[-200:]}"}
+        subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
+                        "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
         stub = bin / "stub"
         stub.write_text(f"#!/bin/sh\nexport BENCH_SCRIPT={root / 'script.json'}\nexec python3 {HERE / 'stub_claude.py'}\n")
         stub.chmod(0o755)
