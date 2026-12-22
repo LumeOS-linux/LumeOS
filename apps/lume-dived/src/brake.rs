@@ -19,7 +19,7 @@ use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, look_for_terminals, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::scene::Element;
 
@@ -71,6 +71,7 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
+        look_for_terminals(shared).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
         if !st.config.enabled {

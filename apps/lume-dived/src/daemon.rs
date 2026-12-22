@@ -8,7 +8,7 @@
 //! - Active click-through overlay items with automatic TTL expiration
 //! - Persistent subscription-backed AI turns (`agy` / `claude`)
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -1429,11 +1429,53 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else if why == Some(UNKNOWN_PROGRAM) {
         // Before the next ones, which still let the Dive scroll and focus.
         why
-    } else if names.iter().any(|n| commands_agents(n)) {
+    } else if names.iter().any(|n| commands_agents(n)) || has_a_terminal(w.pid) {
         Some(AGENTS_OFF)
     } else {
         why
     }
+}
+
+/// The programs with a window, when each was looked at, and whether it had a terminal open.
+static TERMINALS: std::sync::Mutex<BTreeMap<u32, (Instant, bool)>> = std::sync::Mutex::new(BTreeMap::new());
+/// How long what was seen of a program counts.
+const TERMINAL_LOOK: Duration = Duration::from_secs(1);
+/// The most open files looked at in one program. A terminal opens its own among the first.
+const MOST_FILES: usize = 4096;
+
+/// Whether the program had a terminal open when [`look_for_terminals`] last looked: there is always
+/// one that no list has the name of. `false` proves nothing, so this only makes the Dive stricter.
+/// What another process holds for it is not seen, as in Electron, which gets no clicks anyway. A
+/// program that opens its first terminal within [`TERMINAL_LOOK`] of a look may still get a step.
+pub(crate) fn has_a_terminal(pid: u32) -> bool {
+    TERMINALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&pid).is_some_and(|(_, open)| *open)
+}
+
+/// Looks for terminals among the programs with a window. It reads `/proc`, so nobody may hold the
+/// state meanwhile: Esc twice needs it.
+pub(crate) async fn look_for_terminals(shared: &Arc<Mutex<SharedState>>) {
+    let programs: BTreeSet<u32> = shared.lock().await.wm_state.windows.iter().map(|w| w.pid).filter(|pid| *pid != 0).collect();
+    let seen = || TERMINALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let old: Vec<u32> = {
+        let seen = seen();
+        programs.into_iter().filter(|pid| seen.get(pid).is_none_or(|(at, _)| at.elapsed() > TERMINAL_LOOK)).collect()
+    };
+    if old.is_empty() {
+        return;
+    }
+    let look = move || old.into_iter().map(|pid| (pid, (Instant::now(), holds_a_terminal(pid)))).collect::<Vec<_>>();
+    let found = tokio::task::spawn_blocking(look).await.unwrap_or_default();
+    let mut seen = seen();
+    // one that closed is not asked about again
+    seen.retain(|_, (at, _)| at.elapsed() < TERMINAL_LOOK * 60);
+    seen.extend(found);
+}
+
+/// Whether the process has open the side of a pseudoterminal that types into a shell.
+fn holds_a_terminal(pid: u32) -> bool {
+    let files = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten().take(MOST_FILES);
+    let mut opened = files.filter_map(|file| fs::read_link(file.path()).ok());
+    opened.any(|to| to == Path::new("/dev/ptmx") || to == Path::new("/dev/pts/ptmx"))
 }
 
 /// Whether a window that [`hands_off`] keeps from clicks and keys may still be focused and scrolled.
@@ -4076,13 +4118,18 @@ pub(crate) mod tests {
     }
 
     fn start(bin: &Path, args: &[&Path]) -> std::process::Child {
-        loop {
-            // another test may be starting a program with this file still open for writing
-            match std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()).spawn() {
+        spawn(std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()))
+    }
+
+    /// Another test may be starting a program while it still has this file open for writing.
+    fn spawn(cmd: &mut std::process::Command) -> std::process::Child {
+        for _ in 0..400 {
+            match cmd.spawn() {
                 Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
                 app => return app.unwrap(),
             }
         }
+        panic!("still busy after two seconds: {cmd:?}");
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
@@ -4424,14 +4471,9 @@ print(os.__file__, flush=True)
 sys.stdin.read()
 "#;
         fs::write(&script, code).unwrap();
-        let mut app = loop {
-            let mut cmd = std::process::Command::new(python);
-            cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
-            match cmd.spawn() {
-                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
-                app => break app.unwrap(),
-            }
-        };
+        let mut cmd = std::process::Command::new(python);
+        cmd.arg(&script).arg("x".repeat(300)).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+        let mut app = spawn(&mut cmd);
         let mut installed = String::new();
         std::io::BufReader::new(app.stdout.take().unwrap()).read_line(&mut installed).unwrap();
         let said = fs::read_to_string(format!("/proc/{}/cmdline", app.id())).unwrap();
@@ -4567,6 +4609,67 @@ sys.stdin.read()
         fs::write(&own, "").unwrap();
         assert_eq!(own_app("lume-files"), (Some(SHOWN_ONLY), SHOWS));
         let _ = (app.kill(), app.wait(), fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn a_program_with_a_terminal_open_is_one_whatever_its_name() {
+        let cat = fs::canonicalize("/usr/bin/cat").unwrap();
+        let dir = std::env::temp_dir().join(format!("lume-dived-pty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let named_alike = dir.join("ptmx");
+        fs::write(&named_alike, "").unwrap();
+        let run = |opened: &Path| {
+            let script = format!("exec 3<>{}; exec cat", opened.display());
+            let app = std::process::Command::new("/bin/sh").args(["-c", &script]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+            let became_cat = || fs::read_link(format!("/proc/{}/exe", app.id())).is_ok_and(|exe| exe == cat);
+            let there = (0..400).any(|_| became_cat() || { std::thread::sleep(Duration::from_millis(5)); false });
+            assert!(there, "the shell did not become cat");
+            app
+        };
+        let (mut term, mut plain) = (run(Path::new("/dev/ptmx")), run(&named_alike));
+        let (sock, seen) = fake_comp("pty", "ok");
+        let shared = acting(&sock);
+        let click = [DiveInputOp::PointerClick { x: Some(5.0), y: Some(5.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let wheel = [DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }];
+        for (pid, ops, refused) in [
+            (plain.id(), &click[..], None),
+            (plain.id(), &key()[..], None),
+            (term.id(), &click[..], Some(AGENTS_OFF)),
+            (term.id(), &key()[..], Some(AGENTS_OFF)),
+            (term.id(), &wheel[..], None),
+        ] {
+            shared.lock().await.wm_state.windows[0].pid = pid;
+            let before = inputs(&seen);
+            let said = as_task(&shared, dispatch_ops(&shared, ops)).await;
+            assert_eq!(said.err().as_deref(), refused, "{ops:?}");
+            assert_eq!(inputs(&seen) - before, usize::from(refused.is_none()), "{ops:?}");
+        }
+        for app in [&mut term, &mut plain] {
+            let _ = (app.kill(), app.wait());
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn the_look_for_terminals_waits_for_the_state_and_does_not_keep_it() {
+        let (sock, _) = fake_comp("pty-lock", "ok");
+        let shared = acting(&sock);
+        let taken = shared.lock().await;
+        let look = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move { look_for_terminals(&shared).await })
+        };
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!look.is_finished());
+        drop(taken);
+        look.await.unwrap();
+        assert!(shared.try_lock().is_ok());
+        // what is still fresh is not read again
+        let pid = installed_app();
+        let at = TERMINALS.lock().unwrap()[&pid].0;
+        look_for_terminals(&shared).await;
+        let again = TERMINALS.lock().unwrap()[&pid].0;
+        assert!(again == at || again.duration_since(at) > TERMINAL_LOOK);
     }
 
     #[test]
