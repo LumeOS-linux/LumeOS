@@ -8,6 +8,7 @@ use std::path::Path;
 use lume_wm::DiveMode;
 use serde::{Deserialize, Serialize};
 
+use crate::gemini::{self, GeminiModel};
 use crate::paths::config_path;
 use crate::safety::default_blocked_app_ids;
 
@@ -114,12 +115,15 @@ pub struct DiveConfig {
     pub engine: DiveEngine,
     #[serde(default = "default_mode")]
     pub default_mode: DiveMode,
-    /// Optional explicit fast model for Tier 1 direct actions on Gemini (`agy --model`).
+    /// The Gemini model for one look and one plan, see [`crate::gemini::named`].
     #[serde(default = "default_gemini_model", skip_serializing_if = "Option::is_none")]
     pub gemini_model: Option<String>,
-    /// Optional explicit smart model for Tier 2 complex planning on Gemini (`agy --model`).
+    /// The Gemini model for a task of many steps.
     #[serde(default = "default_gemini_smart_model", skip_serializing_if = "Option::is_none")]
     pub gemini_smart_model: Option<String>,
+    /// Dollars a month the Gemini API may cost by Dive's own estimate; `null` is no limit.
+    #[serde(default = "default_gemini_month_limit")]
+    pub gemini_month_limit: Option<u32>,
     /// Optional explicit fast model for Tier 1 direct actions on Claude (`claude --model`).
     #[serde(default = "default_claude_fast_model", skip_serializing_if = "Option::is_none")]
     pub claude_model: Option<String>,
@@ -210,11 +214,16 @@ fn default_effort() -> String {
 }
 
 fn default_gemini_model() -> Option<String> {
-    Some("gemini-4-hydrogen-low".to_string())
+    Some("gemini-helium:minimal".to_string())
+}
+
+#[allow(clippy::unnecessary_wraps)] // the type of the field
+const fn default_gemini_month_limit() -> Option<u32> {
+    Some(20)
 }
 
 fn default_gemini_smart_model() -> Option<String> {
-    Some("gemini-4-neon-medium".to_string())
+    Some("gemini-4-neon:medium".to_string())
 }
 
 fn default_claude_fast_model() -> Option<String> {
@@ -244,6 +253,7 @@ impl Default for DiveConfig {
             default_mode: default_mode(),
             gemini_model: default_gemini_model(),
             gemini_smart_model: default_gemini_smart_model(),
+            gemini_month_limit: default_gemini_month_limit(),
             claude_model: default_claude_fast_model(),
             claude_smart_model: default_claude_smart_model(),
             agy_bin: None,
@@ -269,6 +279,16 @@ impl Default for DiveConfig {
 }
 
 impl DiveConfig {
+    /// The Gemini model for a turn, or the saved name that Dive does not know.
+    pub fn gemini(&self, deep: bool) -> Result<GeminiModel, &str> {
+        let (saved, usual) =
+            if deep { (&self.gemini_smart_model, gemini::DEEP) } else { (&self.gemini_model, gemini::FAST) };
+        match saved.as_deref().filter(|name| !name.trim().is_empty()) {
+            Some(name) => gemini::named(name).ok_or(name),
+            None => Ok(usual),
+        }
+    }
+
     /// Resolves a spoken/written app name against user-defined `app_aliases`.
     pub fn resolve_alias(&self, raw: &str) -> Option<String> {
         let needle = raw.trim().to_ascii_lowercase();
@@ -397,6 +417,22 @@ mod tests {
         assert_eq!(serde_json::to_value(&old).unwrap()["enabled"], false);
         let on: DiveConfig = serde_json::from_str(r#"{"enabled": true}"#).unwrap();
         assert_eq!(serde_json::to_value(&on).unwrap()["enabled"], true);
+    }
+
+    #[test]
+    fn an_older_config_keeps_its_gemini_names_and_gets_a_limit() {
+        let text = r#"{"gemini_model":"gemini-4-hydrogen-low","gemini_smart_model":"gemini-9-high"}"#;
+        let old: DiveConfig = serde_json::from_str(text).unwrap();
+        assert_eq!(old.gemini(false), Ok(gemini::FAST));
+        assert_eq!(old.gemini(true), Err("gemini-9-high"));
+        assert_eq!(old.gemini_month_limit, Some(20));
+        let saved = serde_json::to_value(&old).unwrap();
+        assert_eq!(saved["gemini_model"], "gemini-4-hydrogen-low", "what the user has is not rewritten");
+        let new = DiveConfig::default();
+        assert_eq!((new.gemini(false), new.gemini(true)), (Ok(gemini::FAST), Ok(gemini::DEEP)));
+        let free = DiveConfig { gemini_month_limit: None, ..new };
+        let back: DiveConfig = serde_json::from_str(&serde_json::to_string(&free).unwrap()).unwrap();
+        assert_eq!(back.gemini_month_limit, None, "no limit stays no limit");
     }
 
     #[test]

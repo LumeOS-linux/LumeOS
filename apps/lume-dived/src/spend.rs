@@ -37,11 +37,6 @@ const DOLLAR: u64 = 1_000_000_000;
 /// The user is told from this part of the limit on.
 const NEAR_PERCENT: u64 = 80;
 
-/// The models Dive knows the price of, and so the only ones it asks.
-pub fn is_known(model: &str) -> bool {
-    PRICES.iter().any(|p| p.model == model)
-}
-
 /// Billionths of a dollar. A model without a price counts as the dearest.
 fn cost(model: &str, tokens: Tokens) -> u64 {
     let price = PRICES.iter().find(|p| p.model == model).unwrap_or(&PRICES[PRICES.len() - 1]);
@@ -178,7 +173,9 @@ mod tests {
         assert_eq!(cost("gemini-4-neon", Tokens { sent: 260_000, answer: 10_000, ..Tokens::default() }), 930_000_000);
         assert_eq!(cost("something new", SIMPLE), cost("gemini-4-carbon", SIMPLE), "never less than it may be");
         assert!(PRICES.iter().all(|p| cost(p.model, SIMPLE) <= cost("something new", SIMPLE)));
-        assert!(is_known("gemini-helium") && !is_known("gemini-4-hydrogen-low"));
+        for (id, ..) in lume_dive_core::gemini::MODELS {
+            assert!(PRICES.iter().any(|p| p.model == id), "{id} has a price");
+        }
     }
 
     #[test]

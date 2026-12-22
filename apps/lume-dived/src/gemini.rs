@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use lume_dive_core::Secret;
+use lume_dive_core::gemini::GeminiModel;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, redirect};
 use serde_json::{Value, json};
@@ -35,23 +36,6 @@ const LONGEST_ANSWER: usize = 1 << 20;
 const MOST_FOR_A_PICTURE: u64 = 2_240;
 const LONGEST_ERROR: usize = 64 << 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effort {
-    Minimal,
-    Low,
-    Medium,
-}
-
-impl Effort {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-        }
-    }
-}
-
 impl Took {
     fn sent(&mut self, most: Tokens) {
         self.sends += 1;
@@ -73,8 +57,7 @@ pub struct Picture<'a> {
 }
 
 pub struct Question<'a> {
-    pub model: &'a str,
-    pub effort: Effort,
+    pub model: GeminiModel,
     /// Rules that stay the same from one question to the next.
     pub rules: &'a str,
     pub text: &'a str,
@@ -101,7 +84,7 @@ impl Question<'_> {
         }
         input.push(json!({ "type": "text", "text": self.text }));
         json!({
-            "model": self.model,
+            "model": self.model.id,
             "store": false,
             "stream": true,
             // Each question has a new picture, so next to nothing would be read back, and from
@@ -110,7 +93,7 @@ impl Question<'_> {
             "system_instruction": self.rules,
             "input": input,
             "generation_config": {
-                "thinking_level": self.effort.name(),
+                "thinking_level": self.model.effort.name(),
                 "thinking_summaries": "none",
                 "max_output_tokens": self.most_tokens,
             },
@@ -601,8 +584,7 @@ pub(crate) mod tests {
     async fn ask_within(client: &Gemini, limit: Duration, took: &mut Took) -> Result<String, Fault> {
         let shape = json!({ "type": "object", "properties": { "say": { "type": "string" } }, "required": ["say"] });
         let question = Question {
-            model: "gemini-helium",
-            effort: Effort::Minimal,
+            model: lume_dive_core::gemini::FAST,
             rules: "the rules",
             text: "abre o site",
             picture: Some(Picture { mime: "image/jpeg", base64: "AAAA" }),

@@ -7,6 +7,7 @@
 //! - Sensitive-app blocklist and safety checks
 
 pub mod config;
+pub mod gemini;
 pub mod overlay;
 pub mod paths;
 pub mod protocol;
