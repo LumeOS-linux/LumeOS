@@ -51,9 +51,10 @@ pub struct DaemonState {
     pending_rpc: Arc<RwLock<HashMap<String, oneshot::Sender<Message>>>>,
     next_conn_id: Arc<AtomicU64>,
     clipboard: Arc<ClipboardManager>,
-    /// The last broadcast of where the Sidecar listens: a device that comes online later gets it
-    /// too, without waiting for the Sidecar to say it again.
-    sidecar_hosts: Arc<RwLock<Option<Message>>>,
+    /// The last word on where the Sidecar (to everyone) and Universal Control (to one device)
+    /// listen, by topic and device: one that comes online later gets it too, without waiting
+    /// for it to be said again.
+    hosts: Arc<RwLock<HashMap<(String, Option<String>), Message>>>,
 }
 
 impl DaemonState {
@@ -72,7 +73,7 @@ impl DaemonState {
             pending_rpc: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
-            sidecar_hosts: Arc::new(RwLock::new(None)),
+            hosts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -201,26 +202,25 @@ impl DaemonState {
         }
     }
 
-    /// Hands the last [`lume_protocol::SIDECAR_HOSTS_TOPIC`] broadcast to `device`, which just came
-    /// online.
-    async fn tell_sidecar_hosts(&self, device: &str) {
-        let Some(Message::Bus {
-            from,
-            topic,
-            payload,
-            ..
-        }) = self.sidecar_hosts.read().await.clone()
-        else {
-            return;
-        };
-        let msg = Message::Bus {
-            from,
-            to: Some(device.to_string()),
-            topic,
-            payload,
-        };
-        if let Err(e) = self.send_message(msg).await {
-            debug!(%device, error = %e, "could not tell where the Sidecar listens");
+    /// Hands `device`, which just came online, the last announcements meant for it.
+    async fn tell_hosts(&self, device: &str) {
+        let kept: Vec<Message> = self.hosts.read().await.values().cloned().collect();
+        for msg in kept {
+            let Message::Bus { from, to, topic, payload } = msg else {
+                continue;
+            };
+            if to.as_deref().is_some_and(|t| t != device) {
+                continue;
+            }
+            let msg = Message::Bus {
+                from,
+                to: Some(device.to_string()),
+                topic,
+                payload,
+            };
+            if let Err(e) = self.send_message(msg).await {
+                debug!(%device, error = %e, "could not tell where the Sidecar or Universal Control listens");
+            }
         }
     }
 
@@ -260,7 +260,7 @@ impl DaemonState {
                 drop(rp);
                 self.persist_state_file().await;
                 for device in arrived {
-                    self.tell_sidecar_hosts(&device).await;
+                    self.tell_hosts(&device).await;
                 }
             }
             Message::ClipIncoming {
@@ -590,10 +590,11 @@ impl DaemonState {
                     topic,
                     payload,
                 };
-                if let Message::Bus { topic, to: None, .. } = &msg
-                    && topic == lume_protocol::SIDECAR_HOSTS_TOPIC
+                if let Message::Bus { topic, to, .. } = &msg
+                    && ((topic == lume_protocol::SIDECAR_HOSTS_TOPIC && to.is_none())
+                        || (topic == lume_universal::net::HOSTS_TOPIC && to.is_some()))
                 {
-                    *self.sidecar_hosts.write().await = Some(msg.clone());
+                    self.hosts.write().await.insert((topic.clone(), to.clone()), msg.clone());
                 }
                 match self.send_message(msg).await {
                     Ok(()) => LocalResponse::ok(json!({ "published": true })),
@@ -773,7 +774,7 @@ async fn handle_direct_ws(
         online: state.online_devices().await,
     };
     let _ = tx.send(WsMessage::Text(serde_json::to_string(&welcome)?.into()));
-    state.tell_sidecar_hosts(&device_id).await;
+    state.tell_hosts(&device_id).await;
 
     let write_task = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(PING_INTERVAL_SECS));
@@ -888,7 +889,7 @@ async fn run_relay_uplink(url: String, state: DaemonState) {
                                 drop(rp);
                                 state.persist_state_file().await;
                                 for device in androids {
-                                    state.tell_sidecar_hosts(&device).await;
+                                    state.tell_hosts(&device).await;
                                 }
                             }
                             Ok(msg) => state.handle_incoming_message(msg).await,

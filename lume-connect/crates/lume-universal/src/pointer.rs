@@ -161,6 +161,18 @@ impl Estimator {
         over
     }
 
+    /// The pointer is put on `facing`, at `frac` of it, with no speed (a pointer of our own).
+    pub fn put(&mut self, facing: Edge, frac: f32) {
+        self.samples.clear();
+        let (w, h) = (self.width - 1.0, self.height - 1.0);
+        (self.x, self.y) = match facing {
+            Edge::Left => (0.0, frac * h),
+            Edge::Right => (w, frac * h),
+            Edge::Top => (frac * w, 0.0),
+            Edge::Bottom => (frac * w, h),
+        };
+    }
+
     /// Position along `facing`, in 0..1 (top to bottom, or left to right).
     pub fn frac_along(&self, facing: Edge) -> f32 {
         if facing.is_vertical() {
