@@ -58,6 +58,7 @@ use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
 use crate::titles::same_title;
+use crate::keyper;
 use crate::refusal::NO_ACCOUNT;
 use crate::switch::{self, Switch};
 use crate::voice::{
@@ -3325,7 +3326,7 @@ async fn start_prompt_turn(
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        tokio::spawn(switch.while_on(long_request(Arc::clone(&shared_clone), config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -3354,7 +3355,9 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        model_failure(&summary)
+                        // What was done before it stays done, and the user has to know.
+                        let done = st.proof.line().map(|line| format!(" {line}")).unwrap_or_default();
+                        model_failure(&summary) + &done
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3369,6 +3372,54 @@ async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// A request the model carries out with Dive's tools. When Keyper stumbles it begins once more, but only while
+/// nothing was done: after that a second model would do it again.
+#[allow(clippy::too_many_arguments)]
+async fn long_request(
+    shared: Arc<Mutex<SharedState>>,
+    config: DiveConfig,
+    mode: DiveMode,
+    wm_state: WmState,
+    prompt: String,
+    cancel_rx: watch::Receiver<bool>,
+    epoch: u64,
+    tx: mpsc::Sender<TurnEvent>,
+) {
+    let mut summary = keyper::is_there().await.err();
+    for last in [false, true] {
+        if summary.is_some() || *cancel_rx.borrow() {
+            break;
+        }
+        let (to, mut from) = mpsc::channel(64);
+        let run = run_subscription_turn(config.clone(), mode, ExecutionTier::Deep, wm_state.clone(), prompt.clone(), cancel_rx.clone(), epoch, to);
+        let pass_on = async {
+            while let Some(event) = from.recv().await {
+                match event {
+                    TurnEvent::Finished { ok: false, summary } => return Some(summary),
+                    event => {
+                        let over = matches!(event, TurnEvent::Finished { .. });
+                        let _ = tx.send(event).await;
+                        if over {
+                            break;
+                        }
+                    }
+                }
+            }
+            None
+        };
+        let ((), failed) = tokio::join!(run, pass_on);
+        let Some(why) = failed else { return };
+        let untouched = shared.lock().await.proof.acts().is_empty();
+        if last || !untouched || !crate::refusal::may_pass(&why) {
+            summary = Some(why);
+        } else {
+            log::warn!("lume-dived: the Deep turn stumbled before it did anything, once more: {why}");
+            summary = keyper::is_there_again().await.err();
+        }
+    }
+    let _ = tx.send(TurnEvent::Finished { ok: false, summary: summary.unwrap_or_else(|| "Cancelled by user.".into()) }).await;
 }
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
@@ -12954,6 +13005,59 @@ sys.stdin.read()
             let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
             assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
         }
+    }
+
+    /// A `claude` for long requests whose first answer broke off, and a request made to it.
+    async fn long_request_that_stumbles(name: &str, acted: bool) -> (usize, bool, String) {
+        let mark = std::env::temp_dir().join(format!("lume-dived-long-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&mark);
+        let line = |error: bool, said: &str| json!({ "type": "result", "is_error": error, "result": said }).to_string();
+        let (broke, fine) = (line(true, "API Error: Connection closed mid-response."), line(false, "Comparei os dois."));
+        let at = mark.display();
+        let claude = FakeCli::saying(name, &format!("read -r l; if [ -e '{at}' ]; then echo '{fine}'; else touch '{at}'; sleep 0.3; echo '{broke}'; fi"));
+        let (sock, _) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        if acted {
+            shared.lock().await.proof.add(Act::new(Kind::Click, "clicar em \"Enviar\"".into(), Some(Fate::Seen)));
+        }
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        let _ = fs::remove_file(&mark);
+        (claude.count(), ok, summary)
+    }
+
+    #[tokio::test]
+    async fn a_long_request_begins_again_only_while_nothing_was_done() {
+        assert_eq!(long_request_that_stumbles("long-again", false).await, (2, true, "Comparei os dois.".into()));
+        let (asked, ok, summary) = long_request_that_stumbles("long-acted", true).await;
+        assert_eq!((asked, ok), (1, false), "what was done would be done twice");
+        assert_eq!(summary, "Não consegui: a conexão com o Keyper caiu antes de a resposta chegar inteira. Peça de novo. Fiz: clicar em \"Enviar\".");
+    }
+
+    #[tokio::test]
+    async fn without_the_tunnel_both_models_say_so_and_none_starts() {
+        let claude = FakeCli::new("no-tunnel");
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+            let (sock, _) = fake_comp(&format!("no-tunnel-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            let began = Instant::now();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: o Keyper não respondeu"), "{path}: {summary}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{path}: {:?}", began.elapsed());
+        }
+        assert_eq!(claude.count(), 0);
     }
 
     #[tokio::test]

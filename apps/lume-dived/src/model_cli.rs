@@ -81,11 +81,11 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
         .env("ANTHROPIC_AUTH_TOKEN", key.reveal())
         // A folder with no login in it, so that there is none to go back to.
         .env("CLAUDE_CONFIG_DIR", own_dir("lume-dive-claude")?)
-        // It talks to Keyper and to nobody else, and a refusal is told at once: by itself it tries for minutes. What
-        // may pass is asked once more by who asked (`refusal::may_pass`), or by the CLI in a long task, where
-        // only the question that failed goes again and not what was done before it.
+        // It talks to Keyper and to nobody else, and a refusal is told at once: by itself it tries for minutes, and
+        // waits half of one when Keyper has no room. What may pass is asked once more by who asked, who
+        // knows what was done already (`refusal::may_pass`).
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .env("CLAUDE_CODE_MAX_RETRIES", if reach == Reach::Nothing { "0" } else { "1" })
+        .env("CLAUDE_CODE_MAX_RETRIES", "0")
         // The seven tools go to the model as they are, not behind a search it does not have.
         .env("ENABLE_TOOL_SEARCH", "false")
         .current_dir(empty_dir()?)
@@ -128,7 +128,7 @@ fn has_nothing(dir: &Path) -> std::io::Result<()> {
     if std::fs::read_dir(dir)?.next().is_some() { Err(std::io::Error::other("it must be empty")) } else { Ok(()) }
 }
 
-/// A folder that only the user can open, gone at the end of the session.
+/// A folder that only the user can open, in memory.
 fn own_dir(name: &str) -> Result<PathBuf, String> {
     let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
         Some(runtime) => PathBuf::from(runtime).join(name),
@@ -312,7 +312,7 @@ pub(crate) mod tests {
         assert_eq!(var("ANTHROPIC_AUTH_TOKEN"), Some("invented-keyper-key"));
         assert!(!call.args.iter().any(|arg| arg.contains("invented-keyper-key")), "never in an argument");
         assert!(var("CLAUDE_CONFIG_DIR").unwrap().contains("/lume-dive-claude"));
-        assert_eq!(var("CLAUDE_CODE_MAX_RETRIES"), Some(if reach == Reach::Nothing { "0" } else { "1" }));
+        assert_eq!(var("CLAUDE_CODE_MAX_RETRIES"), Some("0"));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
             assert!(name == MARK || OURS.contains(&name) || ENVIRONMENT.contains(&name), "the model got {name}");

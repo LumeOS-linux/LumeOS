@@ -23,7 +23,7 @@ use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
-use crate::keyper::Key;
+use crate::keyper::{self, Key};
 use crate::refusal;
 use crate::switch::Switch;
 use crate::times::Spent;
@@ -270,11 +270,13 @@ impl WarmWorkerPool {
         spent: &mut Spent,
     ) -> Result<FastVisionPlan, String> {
         let step = async {
+            keyper::is_there().await?;
             let first = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx.clone(), spent).await;
             match first {
                 // Nothing of a plan that did not come was done, so it can be asked for again.
                 Err(err) if refusal::may_pass(&err) => {
                     log::warn!("lume-dived: the Fast worker stumbled, once more: {err}");
+                    keyper::is_there_again().await?;
                     self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, so_far, step_index, cancel_rx, spent).await
                 }
                 other => other,

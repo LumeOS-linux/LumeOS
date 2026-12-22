@@ -10,9 +10,40 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::session;
 
 /// Keyper answers to this very name of the computer, and not to `localhost`.
 pub const ADDRESS: &str = "http://127.0.0.1:14746";
+pub const PORT: u16 = 14746;
+
+/// The tunnel to it may be starting again, which takes about two seconds.
+const COMES_BACK_IN: Duration = Duration::from_secs(3);
+const LOOKS_EVERY: Duration = Duration::from_millis(300);
+
+/// The error of a question that did not go out, for nobody was there to take it.
+pub const NOT_THERE: &str = "Keyper does not answer on this computer";
+
+/// Whether a question can go out: there is a key, and somebody at the port, now or in a moment. It costs a
+/// connection to this same computer.
+pub async fn is_there() -> Result<(), String> {
+    session::keyper_key().map_err(NoKey::error)?;
+    let until = Instant::now() + COMES_BACK_IN;
+    while !session::keyper_takes_calls().await {
+        if Instant::now() + LOOKS_EVERY > until {
+            return Err(NOT_THERE.into());
+        }
+        tokio::time::sleep(LOOKS_EVERY).await;
+    }
+    Ok(())
+}
+
+/// The same, before a question that stumbled goes out once more.
+pub async fn is_there_again() -> Result<(), String> {
+    tokio::time::sleep(LOOKS_EVERY).await;
+    is_there().await
+}
 
 const LONGEST: usize = 512;
 const SHORTEST: usize = 16;
@@ -93,6 +124,26 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const KEY: &str = "invented-key-0123456789";
+
+    #[tokio::test]
+    async fn a_tunnel_that_starts_again_is_waited_for_and_one_that_is_out_is_not() {
+        let missed = |times: usize| session::KEYPER_MISSES.with(|left| left.set(times));
+        let began = Instant::now();
+        assert_eq!(is_there().await, Ok(()));
+        assert!(began.elapsed() < Duration::from_millis(200), "it does not wait when it is there");
+        missed(7);
+        assert_eq!(is_there().await, Ok(()), "two seconds out");
+        missed(usize::MAX);
+        let began = Instant::now();
+        assert_eq!(is_there().await.unwrap_err(), NOT_THERE);
+        assert!(began.elapsed() < Duration::from_millis(3300), "{:?}", began.elapsed());
+        // what no waiting mends is told at once
+        session::KEYPER.with(|key| *key.borrow_mut() = Err(NoKey::Missing));
+        let began = Instant::now();
+        assert_eq!(is_there().await.unwrap_err(), NoKey::Missing.error());
+        assert!(began.elapsed() < Duration::from_millis(200));
+        missed(0);
+    }
 
     #[test]
     fn only_a_file_of_the_user_alone_with_one_key_is_used() {

@@ -12,47 +12,70 @@ pub const NO_ACCOUNT: &str = "Claude did not take the question: ";
 /// How a key is put in its file.
 const PUT_THE_KEY: &str = "Para gravar a chave, rode no terminal: lume-dive-key";
 const TUNNEL_OUT: &str = "o Keyper não respondeu, e é dele que vêm as contas do Claude. Veja se o túnel dele está no ar e peça de novo";
-const KEY_REFUSED: &str = "o Keyper recusou a chave do Dive";
+const BROKE_OFF: &str = "a conexão com o Keyper caiu antes de a resposta chegar inteira. Peça de novo";
+const STUMBLED: &str = "o Claude está com problemas ou sobrecarregado agora. Peça de novo daqui a pouco";
 const NO_ROOM: &str = "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde";
 const NO_LOGIN: &str = "a conta do Claude precisa entrar de novo no Keyper";
 
-/// `None` when it is not about the account, or about Keyper, which has it.
-pub fn of_the_account(error: &str) -> Option<String> {
-    if let Some(why) = NoKey::ALL.into_iter().find(|why| why.error() == error) {
-        let why = match why {
-            NoKey::Missing => "falta a chave do Keyper",
-            NoKey::Unsafe => "a chave do Keyper está num arquivo que não é só seu, então o Dive não a usou",
-            NoKey::Unreadable => "o arquivo da chave do Keyper não tem uma chave",
-        };
-        return Some(format!("{why}. {PUT_THE_KEY}"));
-    }
-    let lower = error.to_lowercase();
-    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
-    // The first two are what Keyper answers, word for word.
-    if says(&["local claude transport only"]) {
-        Some(format!("{KEY_REFUSED}. {PUT_THE_KEY}"))
-    } else if says(&["no account in the pool"]) {
-        Some(NO_ROOM.into())
-    } else if says(&["connectionrefused", "econnrefused", "unable to connect"]) {
-        Some(TUNNEL_OUT.into())
-    } else if says(&["limit"]) {
-        Some(back_at(error).map_or_else(
-            || "o limite de uso do Claude acabou por enquanto".into(),
-            |when| format!("o limite de uso do Claude acabou; volta {when}"),
-        ))
-    } else if says(&["login", "logged in", "api key", "authentic"]) {
-        Some(NO_LOGIN.into())
-    } else {
-        None
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    NoKey(NoKey),
+    BadKey,
+    NoRoom,
+    Limit,
+    NoLogin,
+    /// Nobody at the port.
+    Out,
+    /// The answer did not come, or not whole.
+    BrokeOff,
+    /// The service answered that it cannot now.
+    Stumbled,
 }
 
-/// Whether it is worth asking once more: the answer broke off, or the service was busy or stumbled.
-/// Never for the account, and never for one that took its time.
-pub fn may_pass(error: &str) -> bool {
+fn kind(error: &str) -> Option<Refusal> {
+    if let Some(why) = NoKey::ALL.into_iter().find(|why| why.error() == error) {
+        return Some(Refusal::NoKey(why));
+    }
     let lower = error.to_lowercase();
-    let stumbled = ["api error: 5", "overloaded", "econnreset", "connection closed", "connection error", "socket hang up", "mid-stream", "mid-response"];
-    of_the_account(error).is_none() && stumbled.iter().any(|word| lower.contains(word))
+    // By what Keyper and `claude` say, the first that fits.
+    const SAID: [(Refusal, &[&str]); 8] = [
+        (Refusal::BadKey, &["local claude transport only"]),
+        (Refusal::NoRoom, &["no account in the pool"]),
+        (Refusal::Out, &["keyper does not answer", "connectionrefused", "econnrefused", "connection refused", "unable to connect", "can't reach"]),
+        (Refusal::BrokeOff, &[
+            "econnreset", "connection closed", "connection lost", "connection error", "socket hang up", "mid-response", "mid-stream",
+            "response was produced", "never arrived", "stopped arriving", "malformed",
+        ]),
+        (Refusal::Stumbled, &["api error: 5", "overloaded", "not your usage limit"]),
+        (Refusal::Limit, &["limit"]),
+        (Refusal::NoLogin, &["login", "logged in", "api key", "authentic"]),
+        (Refusal::Stumbled, &["internal server error"]),
+    ];
+    SAID.iter().find(|(_, words)| words.iter().any(|word| lower.contains(word))).map(|(kind, _)| *kind)
+}
+
+/// `None` when it is not about the account, or about Keyper, which has it.
+pub fn of_the_account(error: &str) -> Option<String> {
+    Some(match kind(error)? {
+        Refusal::NoKey(NoKey::Missing) => format!("falta a chave do Keyper. {PUT_THE_KEY}"),
+        Refusal::NoKey(NoKey::Unsafe) => format!("a chave do Keyper está num arquivo que não é só seu, então o Dive não a usou. {PUT_THE_KEY}"),
+        Refusal::NoKey(NoKey::Unreadable) => format!("o arquivo da chave do Keyper não tem uma chave. {PUT_THE_KEY}"),
+        Refusal::BadKey => format!("o Keyper recusou a chave do Dive. {PUT_THE_KEY}"),
+        Refusal::NoRoom => NO_ROOM.into(),
+        Refusal::Limit => back_at(error).map_or_else(
+            || "o limite de uso do Claude acabou por enquanto".into(),
+            |when| format!("o limite de uso do Claude acabou; volta {when}"),
+        ),
+        Refusal::NoLogin => NO_LOGIN.into(),
+        Refusal::Out => TUNNEL_OUT.into(),
+        Refusal::BrokeOff => BROKE_OFF.into(),
+        Refusal::Stumbled => STUMBLED.into(),
+    })
+}
+
+/// Whether it is worth asking once more. Never for the account, and never for one that took its time.
+pub fn may_pass(error: &str) -> bool {
+    matches!(kind(error), Some(Refusal::Out | Refusal::BrokeOff | Refusal::Stumbled))
 }
 
 /// When the limit is over: "em 28/12, à 1h", or "à 1h" when it gives no day, for it is the next one.
@@ -174,15 +197,24 @@ mod tests {
             ("Not logged in · Please run /login", NO_LOGIN),
         ] {
             assert_eq!(of_the_account(said).as_deref(), Some(told), "{said}");
-            assert!(!may_pass(said), "{said}");
+            assert_eq!(may_pass(said), told == TUNNEL_OUT, "{said}");
         }
         assert_eq!(of_the_account("Claude worker exited unexpectedly"), None);
     }
 
     #[test]
-    fn what_may_pass_is_known() {
-        for said in ["API Error: 529 Overloaded", "API Error: 502 The model API did not respond.", "API Error: Connection closed mid-response. The response above may be incomplete."] {
-            assert!(may_pass(said) && of_the_account(said).is_none(), "{said}");
+    fn what_may_pass_is_known_and_has_its_words() {
+        for (said, told) in [
+            ("API Error: 529 Overloaded", STUMBLED),
+            ("API Error: 502 The model API did not respond.", STUMBLED),
+            ("API Error: Server is temporarily limiting requests (not your usage limit)", STUMBLED),
+            ("API Error: Connection closed mid-response. The response above may be incomplete.", BROKE_OFF),
+            ("Connection lost before a response was produced. Try again.", BROKE_OFF),
+            ("The response stalled before a response was produced", BROKE_OFF),
+            ("Part of the response never arrived", BROKE_OFF),
+            (crate::keyper::NOT_THERE, TUNNEL_OUT),
+        ] {
+            assert_eq!((may_pass(said), of_the_account(said).as_deref()), (true, Some(told)), "{said}");
         }
         for said in [crate::engine::NO_ANSWER, "Cancelled by user.", "API Error: 400 bad", "Claude worker exited unexpectedly", "You've hit your weekly limit"] {
             assert!(!may_pass(said), "{said}");

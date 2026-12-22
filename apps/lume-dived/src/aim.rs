@@ -21,7 +21,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
 use crate::refusal::{self, NO_ACCOUNT};
-use crate::keyper::Key;
+use crate::keyper::{self, Key};
 use crate::switch::Switch;
 use crate::capture::CapturedFrame;
 use crate::model_cli::{Reach, claude, claude_bin};
@@ -198,6 +198,17 @@ impl VisionAimer {
         question: &str,
         careful: bool,
     ) -> Result<String, String> {
+        keyper::is_there().await?;
+        match self.ask_once(config, frame, question, careful).await {
+            Err(err) if refusal::may_pass(&err) => {
+                keyper::is_there_again().await?;
+                self.ask_once(config, frame, question, careful).await
+            }
+            other => other,
+        }
+    }
+
+    async fn ask_once(&self, config: &DiveConfig, frame: &CapturedFrame, question: &str, careful: bool) -> Result<String, String> {
         let key = Self::key(config, careful);
         let taken = {
             let mut ready = self.ready.lock().await;
@@ -231,11 +242,7 @@ impl VisionAimer {
         let done = |point, model| Aim { point, model, ms: started.elapsed().as_millis() as u64 };
 
         let race = async {
-            let mut answer = self.ask(config, frame, &question, false).await;
-            if answer.as_ref().is_err_and(|said| refusal::may_pass(said)) {
-                answer = self.ask(config, frame, &question, false).await;
-            }
-            let answer = answer.map_err(|said| {
+            let answer = self.ask(config, frame, &question, false).await.map_err(|said| {
                 if refusal::of_the_account(&said).is_some() { format!("{NO_ACCOUNT}{said}") } else { said }
             })?;
             Ok(done(parse_answer(&answer, w, h)?, "haiku"))

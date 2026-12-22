@@ -84,6 +84,8 @@ pub(crate) fn voice_key() -> Option<String> {
 thread_local! {
     /// What a test finds where the key of Keyper is.
     pub(crate) static KEYPER: std::cell::RefCell<Result<Key, NoKey>> = std::cell::RefCell::new(Ok(Key::invented("invented-keyper-key")));
+    /// How many more calls find nobody at its port.
+    pub(crate) static KEYPER_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The key of Keyper, as it is now. A test never reads the one of the user.
@@ -92,6 +94,20 @@ pub(crate) fn keyper_key() -> Result<Key, NoKey> {
     return KEYPER.with(|key| key.borrow().clone());
     #[cfg(not(test))]
     crate::keyper::load(&lume_dive_core::paths::keyper_key_path())
+}
+
+/// Whether somebody takes calls at the port of Keyper. A test never calls the one of the user.
+pub(crate) async fn keyper_takes_calls() -> bool {
+    #[cfg(test)]
+    return KEYPER_MISSES.with(|left| {
+        let now = left.get();
+        left.set(now.saturating_sub(1));
+        now == 0
+    });
+    #[cfg(not(test))]
+    {
+        reach("Keyper").is_ok() && tokio::time::timeout(std::time::Duration::from_secs(1), tokio::net::TcpStream::connect(("127.0.0.1", crate::keyper::PORT))).await.is_ok_and(|call| call.is_ok())
+    }
 }
 
 #[cfg(test)]
