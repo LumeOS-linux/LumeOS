@@ -3875,17 +3875,21 @@ mod tests {
         assert!(far(Color { a: 1.0, ..edge }, Color { a: 1.0, ..ink }) < 1e-6 && edge.a > 0.34 + 0.39);
         let (black_soft, _, _) = on(rgb(0x000000), 1.0);
         assert!(far(Color { a: 1.0, ..black_soft }, Color::BLACK) > 0.4, "black's on buttons show");
-        // No jump: along the tone, and along ramps of accents.
-        let violet = |l: f32| Color::from_rgb(0.29 * l, 0.17 * l, 0.51 * l);
+        // No jump: along the tone, and along ramps of accents. The violet
+        // runs from black past #4A2C82 up to a light #9155FF, so it crosses
+        // the whole blend; there it keeps its own again.
+        let violet = |l: f32| Color::from_rgb(0.29 * l, 0.17 * l, (0.51 * l).min(1.0));
         let gray = |l: f32| Color::from_rgb(l, l, l);
-        for ramp in [&violet as &dyn Fn(f32) -> Color, &gray] {
-            for i in 0..=100 {
+        let (light, _, _) = on(violet(1.96), 1.0);
+        assert_eq!(Color { a: 1.0, ..light }, violet(1.96), "a light violet keeps its own");
+        for (ramp, n) in [(&violet as &dyn Fn(f32) -> Color, 196), (&gray, 100)] {
+            for i in 0..=n {
                 let accent = ramp(i as f32 * 0.01);
                 for j in 0..50 {
                     let (a, b) = (on(accent, j as f32 / 50.0), on(accent, (j + 1) as f32 / 50.0));
                     assert!(far(a.0, b.0) < 0.05 && far(a.1, b.1) < 0.05, "tone {j}/50, {accent:?}");
                 }
-                if i < 100 {
+                if i < n {
                     let (a, b) = (on(accent, 1.0), on(ramp((i + 1) as f32 * 0.01), 1.0));
                     assert!(far(a.0, b.0) < 0.08 && far(a.1, b.1) < 0.08 && (a.1.a - b.1.a).abs() < 0.08, "ramp step {i}");
                 }
