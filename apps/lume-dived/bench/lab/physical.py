@@ -22,6 +22,8 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so a timeout still pu
 # The keys cross two machines, so the text is the longest that still goes in one piece (8 kB, about 1.2 s).
 LONG = PAGES + "".join(f" Noite {n}: fez {n * 11 % 40} graus e a coruja cantou {n * 17 % 23} vezes no telhado do moinho." for n in range(1, 68))
 CASES["stop"].script = [{"act": [type_("Anotação", LONG)]}, {"act": [click("Segundo carimbo")]}]
+for name in ("stop", "stop-thinking", "stop-scroll"):
+    CASES[name].seconds = 15
 CASES["stop"].check = stopped(typed=LONG)
 
 
@@ -72,6 +74,12 @@ def once(name, dived):
             return {"why": f"LAB: the prompt was refused: {reply.get('error')}"}
         run = bench.Run(here, None)
         run.stop = bench.stop(lab, here, ears, case, sent, root)
+        if run.stop.get("missed"):  # say what the daemon did instead
+            print("ENDED", ears.ended, "EVENTS", web.events[-3:], flush=True)
+            for e in here.trace()[-14:]:
+                print("TRACE", json.dumps(e, ensure_ascii=False)[:330], flush=True)
+            for log in ("dived.log", "stub.log", "chrome.log"):
+                print(log, (root / log).read_text(errors="replace")[-700:] if (root / log).exists() else "-", flush=True)
         bad = [e["what"] for e in web.of("bad")]
         return {"why": case.check(run) or (f"clicked {bad}" if bad else ""), **{k: v for k, v in run.stop.items() if k != "text"}, "errors": [e.get("error") for e in here.trace() if e.get("error")][:3]}
     finally:
