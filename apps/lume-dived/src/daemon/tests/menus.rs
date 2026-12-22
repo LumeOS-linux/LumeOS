@@ -978,35 +978,141 @@ async fn a_click_that_only_opens_a_menu_gets_another_look() {
     }
 }
 
+/// R-INSTALA on 89fe42b7, D1 and D3, with the sentences of the review.
 #[test]
 fn only_who_asks_for_the_menu_gets_no_more_than_that() {
     use OfMenu::{More, Open, Told};
-    for (prompt, name, asked) in [
-        ("abre o menu Arquivo", "Arquivo", Open),
-        ("Clica em Arquivo, por favor", "Arquivo", Open),
-        ("clica com o botão direito na foto", "foto", Open),
-        ("clica nos três pontinhos", "Mais opções", Open),
-        ("mostra as opções", "", Open),
-        ("abre o menu Arquivo e me diz o que tem", "Arquivo", Told),
-        ("o que tem no menu Editar?", "Editar", Told),
-        ("abre o menu Arquivo e lê as opções", "Arquivo", Told),
-        ("clica com o botão direito na foto", "", More),
-        ("exporta o relatório", "Arquivo", More),
-        ("abre o relatório", "Arquivo", More),
-        ("abre o menu Arquivo e exporta", "Arquivo", More),
+    let button = |name: &str| Opener { right: false, name: Some(name.into()) };
+    let right = || Opener { right: true, name: None };
+    // a point of the picture, or something that the list does not call a menu
+    let point = Opener::default;
+    let table = [
+        // the right button on what the request is about opens a menu of it, and nothing more
+        ("abre o relatório", right(), More),
+        ("toca a música", right(), More),
+        ("para o vídeo", right(), More),
+        ("mostra a foto", right(), More),
+        ("open the report", right(), More),
+        ("abre a conta", right(), More),
+        ("abre a lista", right(), More),
+        ("excluir o relatório", right(), More),
+        ("toca a música", point(), More),
+        ("abre o relatório", point(), More),
+        ("abre o relatório", button("Arquivo"), More),
+        ("mostra a foto", button("Foto"), More),
+        ("clica em Excluir no menu", button("Mais opções"), More),
+        ("exporta o relatório", button("Arquivo"), More),
+        ("exporta o relatório", button("Exportar"), More),
+        // it speaks of the menu
+        ("abre o menu Arquivo", button("Arquivo"), Open),
+        ("abre o menu Arquivo", button("File"), Open),
+        ("abre o menu Arquivo", point(), Open),
+        ("Clica em Arquivo, por favor", button("Arquivo"), Open),
+        ("abre o menu", point(), Open),
+        ("open the File menu", button("File"), Open),
+        ("open the menu", point(), Open),
+        ("clica nos três pontinhos", button("Mais opções"), Open),
+        ("clica nos três pontos", point(), Open),
+        ("mostra as opções", point(), Open),
+        ("abre as opções do relatório", point(), Open),
+        ("pode abrir o menu Arquivo?", button("Arquivo"), Open),
+        ("quero ver as opções", point(), Open),
+        ("abre o menu Arquivo aí", button("Arquivo"), Open),
+        ("agora abre o menu Arquivo", button("Arquivo"), Open),
+        ("então abre o menu Arquivo", button("Arquivo"), Open),
+        ("abre o menu lá em cima", point(), Open),
+        ("abre o menu do lado", point(), Open),
+        ("abre o menu hambúrguer", point(), Open),
+        ("abre o menu iniciar", point(), Open),
+        ("abre o menu do usuário", point(), Open),
+        ("vai no menu Arquivo", button("File"), Open),
+        ("entra no menu", point(), Open),
+        ("dá um clique direito", right(), Open),
+        ("clica com o botão direito aqui", right(), Open),
+        ("clica com o botão direito na foto", right(), Open),
+        ("clica na foto com o botão direito", right(), Open),
+        ("clica com o botão direito na foto do perfil", right(), Open),
+        // and of what is in it
+        ("abre o menu Arquivo e me diz o que tem", button("Arquivo"), Told),
+        ("abre o menu Arquivo e me diz o que tem", button("File"), Told),
+        ("abre o menu Arquivo e lê as opções", button("Arquivo"), Told),
+        ("o que tem no menu Editar?", button("Editar"), Told),
+        ("abre o menu Arquivo e o submenu Exportar", button("Arquivo"), Told),
+        // and of something else
+        ("abre o menu Arquivo e exporta", button("Arquivo"), More),
+        ("abre o menu Arquivo e imprime", button("Arquivo"), More),
+        ("abre o menu Arquivo, imprime", button("Arquivo"), More),
+        ("abre o menu Arquivo imprime", button("Arquivo"), More),
+        ("abre o menu Arquivo depois imprime", button("File"), More),
+        ("abre o menu Arquivo para imprimir", button("File"), More),
+        ("open the File menu and print", button("File"), More),
+        ("abre o relatório no menu Arquivo", button("Arquivo"), More),
+        ("no menu exporta", point(), More),
+        ("clica com o botão direito na foto e apaga", right(), More),
+        ("clica com o botão direito na foto, apaga", right(), More),
         // verbs that nobody knows
-        ("abre o menu Arquivo e formata isso", "Arquivo", More),
-        ("abre o menu Arquivo e plimba", "Arquivo", More),
-        ("clica em Arquivo e zunhar", "Arquivo", More),
-        ("abre o menu Arquivo e me diz o que tem e frubica tudo", "Arquivo", More),
+        ("abre o menu Arquivo e formata isso", button("Arquivo"), More),
+        ("abre o menu Arquivo e plimba", button("Arquivo"), More),
+        ("clica em Arquivo e zunhar", button("Arquivo"), More),
+        ("abre o menu Arquivo e me diz o que tem e frubica tudo", button("Arquivo"), More),
+    ];
+    let wrong: Vec<_> = table.iter().map(|(said, by, asked)| (said, by, asked_of_the_menu(said, by), asked)).filter(|(_, _, is, asked)| is != *asked).collect();
+    assert!(wrong.is_empty(), "{} of {}: {wrong:#?}", wrong.len(), table.len());
+}
+
+/// What the model calls the target is no word of the screen, and neither is the item that the right button was used on.
+#[test]
+fn only_the_list_of_the_screen_names_the_button_of_a_menu() {
+    let screen = listed(vec![
+        Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) },
+        element("relatório", 20.0, 180.0, false),
+        entry("Exportar", 24.0, 88.0),
+    ]);
+    let click = |raw: Value| vec![parse_step(&raw).unwrap()];
+    let plain = |right| Some(Opener { right, name: None });
+    for (name, steps, opener) in [
+        ("menu", click(json!({ "type": "click", "target": "Arquivo" })), Some(Opener { right: false, name: Some("Arquivo".into()) })),
+        ("menu-id", click(json!({ "type": "click", "element": 1 })), Some(Opener { right: false, name: Some("Arquivo".into()) })),
+        ("item", click(json!({ "type": "click", "target": "relatório" })), plain(false)),
+        ("item-right", click(json!({ "type": "click", "target": "relatório", "button": "right" })), plain(true)),
+        ("menu-right", click(json!({ "type": "click", "target": "Arquivo", "button": "right" })), plain(true)),
+        ("of-the-model", click(json!({ "type": "click", "target": "menu para excluir o relatório" })), plain(false)),
+        ("point", click(json!({ "type": "click", "x": 10, "y": 10 })), plain(false)),
+        ("entry", click(json!({ "type": "click", "target": "Exportar" })), None),
+        ("hover", click(json!({ "type": "hover", "target": "Arquivo" })), None),
     ] {
-        assert_eq!(asked_of_the_menu(prompt, name), asked, "{prompt} {name:?}");
+        assert_eq!(Opener::of(&steps, &screen), opener, "{name}");
     }
 }
 
-/// The menu of GTK and Qt takes the keyboard from its window, and nothing is listed. A window that closed leaves none.
+/// D2: the menu that is open in the end counts, and not that this plan opened it.
+#[tokio::test]
+async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
+    let page = || listed(vec![file()]);
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let wider = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0), entry("PDF", 200.0, 148.0)]);
+    let plan = |op: Value, more: bool| json!({ "say": "Pronto.", "ops": [op], "continue_loop": more }).to_string();
+    let opens = plan(json!({ "type": "click", "target": "Arquivo" }), false);
+    let hover = |more| plan(json!({ "type": "hover", "x": 200, "y": 200 }), more);
+    let scroll = plan(json!({ "type": "scroll", "x": 200, "y": 200, "direction": "down" }), false);
+    let says_so = r#"{"say":"Exportei.","done":true}"#;
+    for (name, says, first, later) in [
+        ("hover", vec![opens.clone(), hover(false), says_so.into()], page(), vec![(1, open()), (2, wider())]),
+        ("hover-more", vec![opens.clone(), hover(true), says_so.into()], page(), vec![(1, open()), (2, wider())]),
+        ("scroll", vec![opens.clone(), scroll, says_so.into()], page(), vec![(1, open())]),
+        ("was-open", vec![hover(false), says_so.into()], open(), vec![(1, wider())]),
+    ] {
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let (ok, answer, asked) = loop_of(&format!("menu-debt-{name}"), "exporta o relatório", &says, first, later).await;
+        assert!(!ok && asked == says.len() && answer.contains("menu ficou aberto"), "{name}: {ok} {asked} {answer}");
+    }
+}
+
+/// The menu of GTK and Qt takes the keyboard from its window, and nothing is listed. A window that closed leaves none,
+/// and where lume-comp says that there is no menu, the bar or the launcher has it.
 #[test]
-fn a_menu_that_hides_its_window_was_left_open_too() {
+fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
     let hidden = || {
         let mut screen = listed(vec![]);
         screen.window_id.clear();
@@ -1014,14 +1120,16 @@ fn a_menu_that_hides_its_window_was_left_open_too() {
     };
     let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
     let gone = WmState { windows: vec![], focused_window: None, ..WmState::default() };
-    for (name, before, after, now, left) in [
-        ("listed", page(), with_menu(), here(), true),
-        ("hidden", page(), hidden(), in_a_menu(), true),
-        ("closed", page(), hidden(), gone, false),
-        ("was-open", with_menu(), with_menu(), here(), false),
-        ("nothing", page(), page(), here(), false),
+    let told = |popup: Option<&str>| WmState { popup_window: Some(popup.map(String::from)), ..in_a_menu() };
+    for (name, screen, now, is) in [
+        ("listed", with_menu(), here(), MenuNow::Open),
+        ("hidden-told", hidden(), told(Some("1")), MenuNow::Open),
+        ("hidden-none", hidden(), told(None), MenuNow::No),
+        ("hidden-old-comp", hidden(), in_a_menu(), MenuNow::Maybe),
+        ("closed", hidden(), gone, MenuNow::No),
+        ("nothing", page(), here(), MenuNow::No),
     ] {
-        assert_eq!(left_a_menu(&before, &after, &now), left, "{name}");
+        assert_eq!(menu_now(&screen, "1", &now), is, "{name}");
     }
 }
 
