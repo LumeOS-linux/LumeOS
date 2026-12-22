@@ -546,6 +546,11 @@ impl SharedState {
         self.unsure_text
     }
 
+    /// What counts what may have gone out, for who has the lease and waits for nothing.
+    pub(crate) fn way_out(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.sent)
+    }
+
     /// Something may have gone out from here on.
     pub(crate) fn went_out(&self) {
         self.sent.fetch_add(1, Ordering::AcqRel);
@@ -3979,12 +3984,35 @@ async fn run_claude_skydive_loop(
     let mut stopped = false;
     let mut end: Option<(bool, String)> = None;
     let epoch = task_gen(&shared).await;
+    // A stop and the next turn both move it on.
+    let halt = { Arc::clone(&shared.lock().await.halt) };
+    let goes_on = || halt.load(Ordering::Acquire) == epoch && !*cancel_rx.borrow();
 
     for step_idx in 0..MAX_LOOKS {
         // A stop during the last batch or before a new try: the model is not even asked.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
             break;
+        }
+
+        // What was not seen yet may be there by now, and then no picture is needed.
+        let mut looked: Option<Arc<Scene>> = None;
+        if waiting.is_some() {
+            let scene = {
+                let _time = times::part(&shared, Part::Tree).await;
+                refresh_scene(&shared, "claude_fast").await
+            };
+            let showed = settle(&shared, &mut waiting, &scene).await && log.showed();
+            if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+                stopped = true;
+                break;
+            }
+            if showed {
+                // It worked, only later than the look after it. That was the whole plan: nobody has to be asked.
+                end = Some((true, log.finished()));
+                break;
+            }
+            looked = Some(scene);
         }
 
         // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
@@ -4011,23 +4039,19 @@ async fn run_claude_skydive_loop(
             (wm_now, fr)
         };
 
-        let scene: Arc<Scene> = {
-            let _time = times::part(&shared, Part::Tree).await;
-            refresh_scene(&shared, "claude_fast").await
+        let scene: Arc<Scene> = match looked {
+            Some(scene) => scene,
+            None => {
+                let _time = times::part(&shared, Part::Tree).await;
+                refresh_scene(&shared, "claude_fast").await
+            }
         };
-        // The page may have been slower than the look after the press.
-        let showed = settle(&shared, &mut waiting, &scene).await && log.showed();
         let frame_res = frame_res.and_then(|f| {
             if private_tab(&scene, config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
         });
         // A stop makes the picture and the model fail too: it is told as a stop.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
             stopped = true;
-            break;
-        }
-        if showed {
-            // It worked, only later than the look after it. That was the whole plan: nobody has to be asked.
-            end = Some((true, log.finished()));
             break;
         }
         let frame = match frame_res {
@@ -4100,13 +4124,8 @@ async fn run_claude_skydive_loop(
             break;
         }
         if mode != DiveMode::Act && plan.acts() {
-            // What it says goes with an action that does not happen. The lock keeps a stop, and the
-            // next turn, from coming in between.
-            let st = shared.lock().await;
-            if still_on(&st, turn, epoch, &cancel_rx) {
-                worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
-            }
-            drop(st);
+            // What it says goes with an action that does not happen.
+            worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into(), goes_on).await;
             // A question is answered all the same, whatever the model planned with it.
             let answers = plan.say.as_deref().is_some_and(|say| !say.trim().is_empty()) && !crate::proof::asks_to_act(prompt);
             if !answers {
@@ -4149,7 +4168,8 @@ async fn run_claude_skydive_loop(
             // Whatever the answer says, the user reads that nothing was done, unless they only asked.
             if log.is_blank() && !(mode == DiveMode::Act && plan.continue_loop) && crate::proof::asks_to_act(&prompt) {
                 quiet = Some(if marked { crate::proof::ONLY_MARKED } else { crate::proof::UNTOUCHED });
-                worker_pool.remember("your last reply asked for NO action, so nothing was done".into()).await;
+                drop(st);
+                worker_pool.remember("your last reply asked for NO action, so nothing was done".into(), goes_on).await;
             }
         }
 
@@ -4215,12 +4235,7 @@ async fn run_claude_skydive_loop(
             Ok(Outcome { effect: Effect::Unseen, .. }) => format!("{RAN}, and nothing shows that they worked"),
             Ok(_) => RAN.into(),
         };
-        {
-            let st = shared.lock().await;
-            if still_on(&st, turn, epoch, &cancel_rx) {
-                worker_pool.remember(outcome).await;
-            }
-        }
+        worker_pool.remember(outcome, goes_on).await;
         // Something that did change, and not as expected, is an answer already.
         let changed = match &result {
             Err(Halted::Retry { changed, .. }) | Ok(Outcome { changed, .. }) => changed.as_deref(),
@@ -4781,6 +4796,7 @@ pub(crate) async fn dispatch_to(
     let Some(brake) = brake else { return Err(STOPPED.into()) };
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
+    let sent = shared.lock().await.way_out();
     let mut lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) => {
@@ -4796,7 +4812,6 @@ pub(crate) async fn dispatch_to(
             return Err(format!("lume-comp refused the input: {err}"));
         }
     };
-    let sent = Arc::clone(&shared.lock().await.sent);
     // The last look at a stop before it goes out: from here on, one may come too late.
     if let Err(stopped) = brake.check() {
         settle_lease(shared, lease, &Err(io::Error::other(stopped.clone()))).await;
@@ -10188,6 +10203,31 @@ sys.stdin.read()
     }
 
     mod typing_together;
+
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_a_page_that_loads() {
+        let (sock, seen) = fake_comp("stop-loading", "ok");
+        let shared = acting(&sock);
+        let mut page = Scene::empty(1, None, "");
+        page.loading = true;
+        crate::actions::tests::describe_screen(Some(page));
+        let steps = vec![json!({ "type": "key", "key": "Tab" })];
+        let asked = async {
+            let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared).await;
+            (reply, Instant::now())
+        };
+        let stop = async {
+            while inputs(&seen) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            shared.lock().await.halt_motion();
+            Instant::now()
+        };
+        let ((_, ended), stopped) = tokio::join!(Box::pin(asked), stop);
+        crate::actions::tests::describe_screen(None);
+        assert!(ended > stopped && ended - stopped < Duration::from_millis(500), "it looked on for {:?}", ended - stopped);
+    }
 
     /// Enter where nothing on the screen can be read, and what keeps it back.
     mod blind_enter {

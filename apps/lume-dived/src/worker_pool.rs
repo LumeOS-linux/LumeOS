@@ -206,9 +206,10 @@ impl WarmWorkerPool {
     }
 
     /// Writes down what became of the actions in the last reply, for the next question to begin with. The
-    /// words are the Dive's own, never of a page.
-    pub async fn remember(&self, outcome: String) {
-        if let Some(worker) = self.inner.lock().await.as_mut() {
+    /// words are the Dive's own, never of a page. Not when the turn is over by then: `goes_on` is asked under
+    /// the lock of the worker, which the next turn needs too.
+    pub async fn remember(&self, outcome: String, goes_on: impl Fn() -> bool) {
+        if let Some(worker) = self.inner.lock().await.as_mut().filter(|_| goes_on()) {
             worker.outcome = Some(outcome);
         }
     }

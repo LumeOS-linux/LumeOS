@@ -159,6 +159,8 @@ pub async fn scroll(
     let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
     let marks_of_time = times::mine(shared).await;
+    // Nobody waits for the state with the lease in hand.
+    let on_its_way = shared.lock().await.way_out();
     let lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
@@ -175,7 +177,7 @@ pub async fn scroll(
     // The task was stopped, or the compositor took the controls back.
     let refused = || if halt.load(Ordering::Acquire) == halted_before { Stop::Takeover } else { Stop::Halted };
     // From here on something may have moved.
-    shared.lock().await.went_out();
+    on_its_way.fetch_add(1, Ordering::AcqRel);
     let drive = async {
         let (mut lease, _turn) = (lease, turn);
         let mut motion = Motion::new(pace.cruise(), distance);

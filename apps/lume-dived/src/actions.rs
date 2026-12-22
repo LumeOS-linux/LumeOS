@@ -533,7 +533,7 @@ enum Expect {
 }
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
-pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Scene) -> String {
+pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>) -> String {
     let after = settle(shared, before, Expect::Window).await;
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
@@ -550,15 +550,21 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
+/// A stop ends the wait at once, with the last thing seen.
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect) -> Arc<Scene> {
     let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
-    let take = || async {
-        let wm = fresh_wm(shared).await;
-        read_scene(shared, &wm).await
+    let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
+    let stopped = || halt.load(Ordering::Acquire) != epoch;
+    let take = |wait: Duration| {
+        let look = async move {
+            tokio::time::sleep(wait).await;
+            let wm = fresh_wm(shared).await;
+            read_scene(shared, &wm).await
+        };
+        or_stopped(look, &stopped)
     };
-    tokio::time::sleep(FIRST_LOOK).await;
-    let mut scene = take().await;
+    let Some(mut scene) = take(FIRST_LOOK).await else { return Arc::clone(before) };
     let patience = Duration::from_millis(match expect {
         Expect::Little => 0,
         Expect::Link => 800,
@@ -573,8 +579,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect
             || now.appeared_since(before).len() > if expect == Expect::Page { 3 } else { 0 }
     };
     while !reacted(&scene) && started.elapsed() < patience {
-        tokio::time::sleep(LOOK_EVERY).await;
-        scene = take().await;
+        scene = match take(LOOK_EVERY).await { Some(scene) => scene, None => return scene };
     }
     if !scene.loading && scene.content() == before.content() {
         return scene;
@@ -583,8 +588,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect
     let give_up = started + Duration::from_secs(6);
     let mut calm_by = Instant::now() + Duration::from_millis(600);
     loop {
-        tokio::time::sleep(LOOK_EVERY).await;
-        let next = take().await;
+        let Some(next) = take(LOOK_EVERY).await else { return scene };
         let calm = next.content() == scene.content();
         let now = Instant::now();
         if next.loading {
@@ -993,6 +997,19 @@ enum Field {
     Stopped,
 }
 
+/// Waits for `work`, and no longer than until `stopped`.
+async fn or_stopped<T>(work: impl Future<Output = T>, stopped: &impl Fn() -> bool) -> Option<T> {
+    let stop = async {
+        while !stopped() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        done = work => Some(done),
+        () = stop => None,
+    }
+}
+
 async fn watch_field<F: Future<Output = Option<String>>>(
     read: &impl Fn() -> F,
     holds: &impl Fn(&String) -> bool,
@@ -1008,14 +1025,15 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         if stopped() {
             return Field::Stopped;
         }
-        let Some(shown) = read().await else {
+        let Some(read) = or_stopped(read(), stopped).await else { return Field::Stopped };
+        let Some(shown) = read else {
             if !reads && length.is_none() {
                 return Field::Unread;
             }
             if began.elapsed() >= patience.most {
                 return Field::Growing;
             }
-            tokio::time::sleep(patience.between).await;
+            or_stopped(tokio::time::sleep(patience.between), stopped).await;
             continue;
         };
         if holds(&shown) {
@@ -1034,7 +1052,7 @@ async fn watch_field<F: Future<Output = Option<String>>>(
         if began.elapsed() >= patience.most {
             return Field::Growing;
         }
-        tokio::time::sleep(patience.between).await;
+        or_stopped(tokio::time::sleep(patience.between), stopped).await;
     }
 }
 
@@ -1590,6 +1608,17 @@ pub(crate) mod tests {
         assert!(!may(Typed { no_tree: false, ..blind }), "an app that has a tree and did not answer");
         // the other side of the rule: one line changes it
         assert!(!enter_may_follow(blind, false) && enter_may_follow(Typed { read: true, ..blind }, false));
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_pause_and_a_reading_short() {
+        let began = Instant::now();
+        let stopped = || began.elapsed() > Duration::from_millis(50);
+        let patience = Patience { still: Duration::from_secs(9), most: Duration::from_secs(9), between: Duration::from_secs(5) };
+        // between two readings, and in one that does not come back
+        assert_eq!(watch_field(&|| async { Some(String::new()) }, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
+        assert_eq!(watch_field(&std::future::pending, &|_: &String| false, &stopped, &patience, true).await, Field::Stopped);
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
     #[tokio::test]
