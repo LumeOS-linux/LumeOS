@@ -136,7 +136,7 @@ pub fn parse_display_size(text: &str) -> Option<(u32, u32)> {
 
 /// Asked with `adb`, for at most `wait`.
 pub async fn display_size(adb: &str, serial: &str, wait: Duration) -> Option<(u32, u32)> {
-    let out = output_in(wait, Command::new(adb).args(["-s", serial, "shell", "dumpsys", "display"])).await?;
+    let out = output_in(wait, Command::new(adb).args(["-s", serial, "shell", "dumpsys", "display"])).await.filter(answered)?;
     parse_display_size(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -152,7 +152,7 @@ pub fn parse_pointer_speed(text: &str) -> Option<i32> {
 /// Asked with `adb`, for at most `wait`.
 pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> Option<i32> {
     let args = ["-s", serial, "shell", "settings", "get", "system", "pointer_speed"];
-    let out = output_in(wait, Command::new(adb).args(args)).await?;
+    let out = output_in(wait, Command::new(adb).args(args)).await.filter(answered)?;
     parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -163,6 +163,11 @@ pub const QUERY_WAIT: Duration = Duration::from_secs(3);
 /// `cmd`'s output, or nothing after [`QUERY_WAIT`] (the child is killed).
 async fn output_within(cmd: &mut Command) -> Option<std::process::Output> {
     output_in(QUERY_WAIT, cmd).await
+}
+
+/// What a command that failed left on its output is no answer.
+fn answered(out: &std::process::Output) -> bool {
+    out.status.success()
 }
 
 async fn output_in(wait: Duration, cmd: &mut Command) -> Option<std::process::Output> {

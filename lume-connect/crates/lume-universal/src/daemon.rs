@@ -134,6 +134,8 @@ enum Internal {
     },
     Size {
         serial: String,
+        /// The [`Dev::life`] that asked.
+        life: u64,
         size: Option<(u32, u32)>,
         /// Android's pointer speed setting, when it was asked for.
         speed: Option<i32>,
@@ -342,6 +344,9 @@ enum Path {
 }
 
 struct Dev {
+    /// Which linking of this serial it is: an answer to an earlier one, over
+    /// another cable or way, is stale.
+    life: u64,
     via: Via,
     /// Its end of the sealed channel, when it is on that.
     net: Option<mpsc::Sender<ToDevice>>,
@@ -364,6 +369,8 @@ struct Dev {
     speed_check: Option<Instant>,
     /// Its screen and speed are being asked with `adb`.
     asking: Asking,
+    /// That question, ended with the device.
+    question: Option<tokio::task::AbortHandle>,
     failed: bool,
     /// Paths of the drag the pointer carried, while the list comes in.
     carry_paths: Vec<String>,
@@ -402,6 +409,7 @@ struct Daemon {
     comp_retry: Option<Instant>,
     comp_lost: bool,
     devs: HashMap<String, Dev>,
+    lives: u64,
     on_cable: Vec<UsbDevice>,
     /// Paired devices on the sealed channel, by pairing id.
     nets: HashMap<String, NetDev>,
@@ -564,6 +572,7 @@ impl Daemon {
             comp_retry: None,
             comp_lost: false,
             devs: HashMap::new(),
+            lives: 0,
             on_cable: Vec::new(),
             nets: HashMap::new(),
             cable_rtt: None,
@@ -924,9 +933,11 @@ impl Daemon {
             if matches!(via, Via::Wifi { touch: true, .. }) {
                 self.query_layout();
             }
+            self.lives += 1;
             self.devs.insert(
                 serial.clone(),
                 Dev {
+                    life: self.lives,
                     via,
                     net,
                     typist: None,
@@ -942,6 +953,7 @@ impl Daemon {
                     device_speed: None,
                     speed_check: None,
                     asking: Asking::No,
+                    question: None,
                     failed: false,
                     carry_paths: Vec::new(),
                     carry_files: Vec::new(),
@@ -986,6 +998,7 @@ impl Daemon {
             if let Some(s) = d.cfg.peer().and_then(|p| self.nets.get(p)).and_then(|n| n.status) {
                 let _ = self.tx.try_send(Internal::Size {
                     serial: serial.to_string(),
+                    life: d.life,
                     size: Some((s.width as u32, s.height as u32)),
                     speed: s.speed.map(i32::from),
                 });
@@ -1004,13 +1017,15 @@ impl Daemon {
         }
         d.asking = Asking::Out;
         // Not linked yet, nothing else asks again: one just plugged in may be slow.
-        let wait = if d.ctl.is_some() { adb::QUERY_WAIT } else { FIRST_QUERY_WAIT };
-        let (tx, adb, serial) = (self.tx.clone(), self.adb.clone(), serial.to_string());
-        tokio::spawn(async move {
+        let wait = if d.ctl.is_some() || d.starting.is_some() { adb::QUERY_WAIT } else { FIRST_QUERY_WAIT };
+        let (tx, adb, serial, life) = (self.tx.clone(), self.adb.clone(), serial.to_string(), d.life);
+        let task = tokio::spawn(async move {
             let size = adb::display_size(&adb, &serial, wait).await;
-            let speed = if speed { adb::pointer_speed(&adb, &serial, wait).await } else { None };
-            let _ = tx.send(Internal::Size { serial, size, speed }).await;
+            // One that did not answer is not waited for twice.
+            let speed = if speed && size.is_some() { adb::pointer_speed(&adb, &serial, wait).await } else { None };
+            let _ = tx.send(Internal::Size { serial, life, size, speed }).await;
         });
+        d.question = Some(task.abort_handle());
     }
 
     /// The way `cfg`'s device is reached now: the cable first.
@@ -1227,6 +1242,9 @@ impl Daemon {
             return;
         };
         info!(%serial, "device unlinked");
+        if let Some(q) = d.question.take() {
+            q.abort();
+        }
         self.cable_rtt.take_if(|(s, _)| s == serial);
         self.state_dirty = true;
         if d.ctl.as_ref().is_some_and(Controller::visiting)
@@ -1361,12 +1379,15 @@ impl Daemon {
         match ev {
             Internal::Size {
                 serial,
+                life,
                 size,
                 speed,
             } => {
-                let again = self.devs.get_mut(&serial).is_some_and(|d| {
-                    std::mem::replace(&mut d.asking, Asking::No) == Asking::OutAndAgain
-                });
+                // Asked by a linking that is over: it says nothing of this one.
+                let Some(d) = self.devs.get_mut(&serial).filter(|d| d.life == life) else {
+                    return;
+                };
+                let again = std::mem::replace(&mut d.asking, Asking::No) == Asking::OutAndAgain;
                 self.size_known(&serial, size, speed).await;
                 // Not at once: a visit may have just begun.
                 if again && let Some(d) = self.devs.get_mut(&serial) {
@@ -1842,7 +1863,11 @@ impl Daemon {
             }
         }
         let Some((w, h)) = size else {
-            warn!(%serial, "screen size unknown: device not linked");
+            if d.ctl.is_some() || d.starting.is_some() {
+                warn!(%serial, "screen size not read: the last one stays");
+            } else {
+                warn!(%serial, "screen size unknown: device not linked");
+            }
             return;
         };
         if let Some(c) = d.ctl.as_mut() {
@@ -2909,7 +2934,7 @@ mod tests {
     async fn size_asked(rx: &mut mpsc::Receiver<Internal>) -> (String, Option<(u32, u32)>, Option<i32>) {
         loop {
             match rx.recv().await {
-                Some(Internal::Size { serial, size, speed }) => return (serial, size, speed),
+                Some(Internal::Size { serial, size, speed, .. }) => return (serial, size, speed),
                 Some(Internal::Layout(_)) => {}
                 _ => panic!("no size"),
             }
@@ -3013,6 +3038,23 @@ mod tests {
         assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), told);
     }
 
+    /// From here on `d` asks an `adb` that never answers; the file has the pid
+    /// of each one started.
+    fn hung_adb(d: &mut Daemon, path: &std::path::Path) -> PathBuf {
+        let (hung, pids) = (path.with_file_name("adb"), path.with_file_name("pids"));
+        let _ = std::fs::remove_file(&pids);
+        let script = format!("#!/bin/sh\n[ \"$1\" = ready ] && exit 0\necho $$ >> '{}'\nexec sleep 1000\n", pids.display());
+        std::fs::write(&hung, script).unwrap();
+        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A process another test starts now may still hold the file open for
+        // writing, and it does not run until that is over (ETXTBSY).
+        let runs = || std::process::Command::new(&hung).arg("ready").status().is_ok_and(|s| s.success());
+        assert!((0..200).any(|_| runs() || { std::thread::sleep(Duration::from_millis(10)); false }), "the fake adb does not run");
+        d.adb = hung.display().to_string();
+        d.ask_adb = true;
+        pids
+    }
+
     /// An `adb` that never answers: one question at a time, given up and its
     /// processes ended, whatever is asked meanwhile.
     #[tokio::test]
@@ -3021,13 +3063,7 @@ mod tests {
         d.devices_changed(cable(&["RXCT"])).await;
         mice_up(&mut d);
         d.size_known("RXCT", Some((2560, 1600)), Some(-7)).await;
-        let (dir, pids) = (path.parent().unwrap(), path.with_file_name("pids"));
-        let _ = std::fs::remove_file(&pids);
-        let hung = dir.join("adb");
-        std::fs::write(&hung, format!("#!/bin/sh\necho $$ >> '{}'\nexec sleep 1000\n", pids.display())).unwrap();
-        std::fs::set_permissions(&hung, std::fs::Permissions::from_mode(0o755)).unwrap();
-        d.adb = hung.display().to_string();
-        d.ask_adb = true;
+        let pids = hung_adb(&mut d, &path);
         let started = || std::fs::read_to_string(&pids).map_or(0, |t| t.lines().count());
         // What is asked while one is out makes one more of them, not one each.
         for _ in 0..10 {
@@ -3045,7 +3081,7 @@ mod tests {
             });
             let ev = answer.await.expect("given up");
             assert!(matches!(ev, Internal::Size { size: None, speed: None, .. }));
-            assert_eq!(started(), 2 * round, "the screen and the speed, once");
+            assert_eq!(started(), round, "the screen, once; the speed not after it failed");
             d.internal(ev).await;
             assert_eq!(d.devs["RXCT"].asking, Asking::No);
             assert_eq!(d.devs["RXCT"].speed_check.is_some(), again);
@@ -3066,6 +3102,63 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(gone(), "{pid} still there");
+        }
+    }
+
+    /// Out of the cable and in again with a question out: the answer to the
+    /// old linking neither sets the speed nor passes for the new one's.
+    #[tokio::test]
+    async fn an_answer_to_an_earlier_linking_is_not_this_ones() {
+        let (mut d, path, mut rx) = unit_daemon("relinked", PHONE);
+        let pids = hung_adb(&mut d, &path);
+        d.devices_changed(cable(&["RXCT"])).await;
+        let old = d.devs["RXCT"].life;
+        let first = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pids).ok().and_then(|t| t.lines().next().map(str::to_string)) {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let pid = tokio::time::timeout(Duration::from_secs(10), first).await.expect("asked");
+
+        d.devices_changed(Vec::new()).await;
+        // Its question ends with it, long before the 30 s it had.
+        let running = || std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| !c.is_empty());
+        for _ in 0..200 {
+            if !running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!running(), "the old question still runs");
+
+        d.devices_changed(cable(&["RXCT"])).await;
+        let new = d.devs["RXCT"].life;
+        assert_ne!(old, new);
+        mice_up(&mut d);
+        d.size_known("RXCT", Some((2560, 1600)), Some(3)).await;
+        let accel = d.devs["RXCT"].ctl.as_ref().unwrap().accel();
+        // One that was already on its way to the loop when the cable went.
+        let answer = |life, v| Internal::Size { serial: "RXCT".into(), life, size: Some((2560, 1600)), speed: Some(v) };
+        d.internal(answer(old, -7)).await;
+        assert_eq!(d.devs["RXCT"].device_speed, Some(3));
+        assert_eq!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), accel);
+        assert_eq!(d.devs["RXCT"].asking, Asking::Out, "the new question is still out");
+        d.query_size("RXCT");
+        assert_eq!(d.devs["RXCT"].asking, Asking::OutAndAgain);
+        d.internal(answer(old, -7)).await;
+        assert_eq!(d.devs["RXCT"].asking, Asking::OutAndAgain);
+        assert!(d.devs["RXCT"].speed_check.is_none());
+        // The same answer, to this linking, counts.
+        d.internal(answer(new, -7)).await;
+        assert_eq!(d.devs["RXCT"].device_speed, Some(-7));
+        assert_ne!(d.devs["RXCT"].ctl.as_ref().unwrap().accel(), accel);
+        assert_eq!(d.devs["RXCT"].asking, Asking::No);
+        assert!(d.devs["RXCT"].speed_check.is_some());
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, Internal::Size { .. }), "an ended question answered");
         }
     }
 
