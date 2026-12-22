@@ -158,6 +158,7 @@ pub async fn scroll(
     let turn = gate.lock_owned().await;
     let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
+    let marks_of_time = times::mine(shared).await;
     let lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
@@ -193,6 +194,7 @@ pub async fn scroll(
                 "error": stop.map(|_| "the compositor refused the input"),
             }),
         );
+        // One scroll is one act.
         let mut acted = false;
         while stop.is_none() {
             clock.tick().await;
@@ -214,7 +216,7 @@ pub async fn scroll(
                     let sent_at = Instant::now();
                     answer = lease.send(vec![op], target.clone()).await;
                     if answer.is_ok() && !std::mem::replace(&mut acted, true) {
-                        times::acted(shared, sent_at).await;
+                        marks_of_time.acted(sent_at);
                     }
                 }
                 answer.is_err().then(refused)

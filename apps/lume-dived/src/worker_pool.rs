@@ -23,6 +23,7 @@ use crate::capture::CapturedFrame;
 use crate::engine::NO_ANSWER;
 use crate::model_cli::{Reach, claude, claude_bin};
 use crate::scene::Scene;
+use crate::times::Spent;
 
 /// A step takes about 2 s, plus the boot of the CLI when no worker is warm.
 const STEP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
@@ -57,9 +58,6 @@ pub struct FastVisionPlan {
     pub guide: Vec<OverlayItem>,
     #[serde(default)]
     pub continue_loop: bool,
-    /// What the answer took to write.
-    #[serde(skip)]
-    pub tokens_out: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -175,7 +173,7 @@ impl WarmWorkerPool {
 
     /// Runs a **single-roundtrip inline-vision Fast turn** on the warm Claude worker (~1.5–2.0 s!).
     ///
-    /// Returns `(plan, raw_text)`. If the worker was cancelled or died, automatically respawns a
+    /// `spent` gets what it took, also when it fails. If the worker was cancelled or died, automatically respawns a
     /// fresh warm worker in the background so the next turn stays instant.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_claude_inline_vision_step(
@@ -188,8 +186,9 @@ impl WarmWorkerPool {
         user_prompt: &str,
         step_index: usize,
         cancel_rx: watch::Receiver<bool>,
+        spent: &mut Spent,
     ) -> Result<FastVisionPlan, String> {
-        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, step_index, cancel_rx);
+        let step = self.ask_the_worker(config, mode, wm_state, scene, frame, user_prompt, step_index, cancel_rx, spent);
         match tokio::time::timeout(STEP_LIMIT, step).await {
             Ok(plan) => plan,
             Err(_) => {
@@ -211,7 +210,12 @@ impl WarmWorkerPool {
         user_prompt: &str,
         step_index: usize,
         mut cancel_rx: watch::Receiver<bool>,
+        spent: &mut Spent,
     ) -> Result<FastVisionPlan, String> {
+        if *cancel_rx.borrow() {
+            // Stopped while the screen was read: the model is not even asked.
+            return Err("Cancelled by user.".into());
+        }
         let spec = WorkerSpec::for_fast(config);
         let mut worker = self.take_or_spawn(&spec).await?;
 
@@ -255,9 +259,9 @@ impl WarmWorkerPool {
             return Err(format!("warm Claude stdin write failed: {err}"));
         }
         let _ = worker.stdin.flush().await;
+        spent.sent();
 
         let mut final_text = String::new();
-        let mut tokens_out = 0;
         let mut stream_err: Option<String> = None;
         let mut healthy = false;
 
@@ -280,6 +284,7 @@ impl WarmWorkerPool {
                             let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                                 continue;
                             };
+                            spent.read(&val);
                             match val.get("type").and_then(Value::as_str).unwrap_or("") {
                                 "assistant" => {
                                     if let Some(blocks) = val
@@ -306,7 +311,6 @@ impl WarmWorkerPool {
                                     }
                                 }
                                 "result" => {
-                                    tokens_out = val["usage"]["output_tokens"].as_u64().unwrap_or(0);
                                     if val.get("is_error").and_then(Value::as_bool) == Some(true) {
                                         stream_err = val
                                             .get("result")
@@ -349,7 +353,7 @@ impl WarmWorkerPool {
             return Err(err);
         }
 
-        Ok(FastVisionPlan { tokens_out, ..parse_fast_vision_plan(&final_text) })
+        Ok(parse_fast_vision_plan(&final_text))
     }
 }
 
@@ -490,10 +494,12 @@ mod tests {
             logical_height: 1,
             target: String::new(),
         };
+        let mut spent = Spent::default();
         let step = pool
-            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel)
+            .run_claude_inline_vision_step(&config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &frame, "x", 0, cancel, &mut spent)
             .await;
         assert_eq!(step.unwrap_err(), NO_ANSWER);
+        assert_eq!((spent.trips, spent.tokens_out, spent.untold), (0, None, 1), "it was asked and never answered");
         assert!(cli.all_gone().await);
     }
 
