@@ -129,6 +129,52 @@ def window_only(here):
     opens(here)
 
 
+def quits(here):
+    """As a person ends it when it stays in the background: Exit, by its keys. Then it is opened again."""
+    closes(here)
+    opens(here, "--keep-alive-for-test")
+    switch(here)
+    here.keyboard.combo("ctrl", "shift", "q")
+    if not lab.until(lambda: not processes(), 12):
+        raise RuntimeError(f"Exit left {len(processes())} processes")
+    notes.append("Exit left no process of the browser")
+    opens(here)
+
+
+def with_extension(here):
+    """The browser stays in the background by an extension that asks for it, as a real one does. For Chromium: Google Chrome loads none
+    from the command line."""
+    folder = here.root / "stays"
+    folder.mkdir()
+    (folder / "manifest.json").write_text('{"manifest_version": 3, "name": "Fica", "version": "1", "permissions": ["background"], "background": {"service_worker": "w.js"}}')
+    (folder / "w.js").write_text("")
+    closes(here)
+    opens(here, f"--load-extension={folder}")
+    switch(here)
+    time.sleep(3)
+
+
+def ext_window(here):
+    with_extension(here)
+    for w in here.state()["windows"]:
+        here.action(type="close_window", id=w["id"])
+    time.sleep(5)
+    notes.append(f"processes of the browser 5 s after its last window closed: {len(processes())}")
+    if not processes():
+        raise RuntimeError("the browser did not stay in the background")
+    opens(here)
+
+
+def ext_quit(here):
+    with_extension(here)
+    here.keyboard.combo("ctrl", "shift", "q")
+    gone = lab.until(lambda: not processes(), 12)
+    notes.append(f"12 s after Exit: {len(processes())} processes")
+    if not gone:
+        raise RuntimeError(notes[-1])
+    opens(here)
+
+
 def login_first(here):
     note(here, "before the Dive")
     off = dive(here)
@@ -168,6 +214,9 @@ CASES = {
     "wake-off-on": tree(5, off_and_on),
     "wake-reload": tree(5, reload),
     "order-window-only": tree(0, window_only),
+    "order-quit": tree(0, quits),
+    "ext-window": tree(0, ext_window),
+    "ext-quit": tree(0, ext_quit),
     "wake-screen-reader": tree(5, screen_reader),
     "order-dive-first": tree(0, login_first, empty=True),
     "order-browser-first": tree(0, lambda here: None),
