@@ -48,6 +48,8 @@ mod search;
 mod starred;
 mod tab;
 mod target;
+#[cfg(test)]
+mod test_home;
 mod thumbs;
 mod units;
 mod view;
