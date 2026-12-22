@@ -560,7 +560,7 @@ async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
 #[tokio::test]
 async fn a_field_that_turns_a_text_into_a_tag_did_not_send_it() {
     let plan = |text: &str| line_of(json!({ "ops": [{ "type": "type_text", "text": text, "submit": true }] }));
-    for (i, (prompt, text)) in [("põe urgente nas etiquetas", "urgente"), ("manda o relatório pra ana", "ana@loja.test")].into_iter().enumerate() {
+    for (i, (prompt, text)) in [("põe urgente nas etiquetas", "urgente"), ("manda oi pra ana", "ana@loja.test")].into_iter().enumerate() {
         let typing = Typing::into_an(App { after: AfterEnter::Leaves, ..SLOW }, &format!("tag-field-{i}"));
         let name = format!("tag-{i}");
         let claude = FakeCli::saying(&name, &format!("while read -r l; do {}done", plan(text)));
@@ -596,4 +596,48 @@ async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
     assert_eq!(typing.enters(), 1);
     assert_eq!((ok, said.as_str()), (false, "Perdi o controle da tela antes de confirmar isto: apertar Enter. Confira na tela antes de pedir de novo."));
     assert!(typing.shared.lock().await.unsettled.is_some(), "the next request knows");
+}
+
+/// Pointing at something is for what it shows: a tip, which is no control, or a menu.
+#[tokio::test]
+async fn pointing_at_something_says_whether_anything_came_up() {
+    let tip = || WORDS.set(Some(Box::new(|| vec![says("Bom dia!", false), says("Salva o rascunho", false)])));
+    let menu = || {
+        let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+        scene.elements = vec![element("Salvar", 80.0, 200.0, false), Element { id: 9, ..element("Salvar como", 80.0, 230.0, false) }];
+        describe_screen(Some(scene));
+    };
+    let nothing = || ();
+    let shows: [(&str, &(dyn Fn() + Sync), &str); 3] = [
+        ("tip", &tip, "Apontei para \"Salvar\"."),
+        ("menu", &menu, "Apontei para \"Salvar\". Algo novo apareceu na tela."),
+        ("nothing", &nothing, "Apontei para \"Salvar\", mas não vi nada aparecer."),
+    ];
+    for (name, comes, told) in shows {
+        let typing = Typing::into_an(SLOW, &format!("points-{name}"));
+        FIELD.set(None);
+        let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+        scene.elements = vec![Element { id: 8, ..element("Salvar", 80.0, 200.0, false) }];
+        describe_screen(Some(scene));
+        let claude = FakeCli::saying(&format!("points-{name}"), &format!("while read -r l; do {}done", line_of(json!({ "ops": [{ "type": "hover", "target": "Salvar" }] }))));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, "aponta para Salvar".into(), None, None).await.ok);
+        let end = async {
+            while batches(&typing.seen).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // half a second, as most of them take
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            comes();
+        };
+        let ((ok, said), ()) = tokio::join!(finished(&mut events), end);
+        WORDS.set(None);
+        describe_screen(None);
+        assert_eq!((ok, said.as_str()), (true, told), "{name}");
+    }
 }

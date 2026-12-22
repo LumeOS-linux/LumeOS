@@ -4015,6 +4015,7 @@ async fn run_plan(
             log.done.push(match (nowhere, sent && message) {
                 (true, _) => format!("mandei o texto, mas {NOWHERE}"),
                 (_, true) => "enviei o texto".into(),
+                _ if report.saw.get(i).is_some_and(|saw| saw.idle) => format!("{}, mas não vi nada aparecer", told(line, read, prompt)),
                 _ => told(line, read, prompt),
             });
             log.done_raw.push(line.clone());

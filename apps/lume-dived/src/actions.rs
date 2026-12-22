@@ -359,6 +359,8 @@ pub struct Saw {
     pub clicked: bool,
     /// The whole text went out, and only its Enter is missing.
     pub typed: bool,
+    /// The pointer was the last thing to move, and nothing came up for it.
+    pub idle: bool,
     /// The app says what has the keyboard, and that takes no text: a button, a link, a tab. Saying nothing
     /// is another thing, as a page that draws itself does.
     pub nowhere: bool,
@@ -1760,6 +1762,8 @@ async fn steps_now(
     }
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
+    // What the window said before the last step, when that only points at something.
+    let mut tips: Option<Option<WordsShown>> = None;
     for (i, step) in steps.iter().enumerate() {
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
@@ -1771,6 +1775,12 @@ async fn steps_now(
         hand.sent = shared.lock().await.sent();
         hand.saw = Saw::default();
         hand.entered = None;
+        // A tip is no control: only the texts of the window tell of it.
+        let points = matches!(step, Step::Hover { .. }) && i + 1 == steps.len() && actor == Actor::Voice;
+        let words = if points { shown_now(shared).await } else { None };
+        if points {
+            tips = Some(words);
+        }
         let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
         match ran {
             Ok(line) => {
@@ -1808,6 +1818,11 @@ async fn steps_now(
     cache.invalidate().await;
 
     let entered = hand.entered.take().filter(|_| report.ok());
+    let tips = tips.filter(|_| report.ok());
+    if tips.is_some() {
+        // A tip takes a moment to come.
+        expect = Expect::Link;
+    }
     let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
@@ -1822,6 +1837,17 @@ async fn steps_now(
             Given::Told => proof::GIVEN_AND_TOLD.into(),
             Given::No => changed,
         };
+    }
+    if let Some(words) = tips {
+        let client = { shared.lock().await.scene_client.clone() };
+        let new = match &words {
+            Some(words) => client.words_since(&after, words).await,
+            None => None,
+        };
+        let came = proof::fate_of_change(&after.change_since(&now)) == Fate::Seen || new.is_some_and(|new| new.iter().any(|words| !words.old && !words.said.trim().is_empty()));
+        if let Some(saw) = report.saw.last_mut() {
+            saw.idle = !came;
+        }
     }
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
@@ -1912,6 +1938,16 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
         Step::Type { at, submit, .. } => format!("type submit={submit} {}", name(at).await),
         Step::Keys { keys } => format!("keys {}", keys.join("+")),
     }
+}
+
+/// What the window in front says besides its controls.
+async fn shown_now(shared: &Arc<Mutex<SharedState>>) -> Option<WordsShown> {
+    let wm = fresh_wm(shared).await;
+    let scene = scene_for_lookup(shared, &wm).await;
+    #[cfg(test)]
+    let scene = tests::screen().unwrap_or(scene);
+    let client = { shared.lock().await.scene_client.clone() };
+    client.words_shown(&scene).await
 }
 
 async fn run_step(
