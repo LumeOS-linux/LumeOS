@@ -10,12 +10,17 @@
 //! Gemini stays off: `agy` 1.6.1 has no option that lists the tools a session may use, so nothing
 //! guarantees it stays away from the shell and from the user's own MCP servers.
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
 
 use lume_dive_core::config::{DiveConfig, DiveEngine};
 use serde_json::json;
-use tokio::process::Command;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::{oneshot, watch};
 
 /// What a model may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +108,152 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     Ok(cmd)
 }
 
+/// Why nothing more goes to a model, or no model starts.
+pub(crate) const OVER: &str = "the list of private apps changed";
+
+/// Holds every model that knows one version of the user's list of private apps. When the list changes it
+/// is over: nothing more is written to them, no other starts, and [`Leash::end`] returns when all are gone.
+#[derive(Clone)]
+pub(crate) struct Leash(Arc<watch::Sender<Held>>);
+
+#[derive(Default)]
+struct Held {
+    over: bool,
+    alive: usize,
+}
+
+/// Something that is alive under a [`Leash`], until it is dropped.
+pub(crate) struct Hold(Leash);
+
+impl Default for Leash {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(Held::default())))
+    }
+}
+
+impl Leash {
+    pub(crate) fn is_over(&self) -> bool {
+        self.0.borrow().over
+    }
+
+    /// Returns when it is over.
+    pub(crate) async fn over(&self) {
+        let _ = self.0.subscribe().wait_for(|held| held.over).await;
+    }
+
+    /// `None` once it is over.
+    pub(crate) fn hold(&self) -> Option<Hold> {
+        self.0.send_if_modified(|held| {
+            held.alive += usize::from(!held.over);
+            !held.over
+        })
+        .then(|| Hold(self.clone()))
+    }
+
+    /// From this call on nothing is written to a model.
+    pub(crate) fn cut(&self) {
+        self.0.send_modify(|held| held.over = true);
+    }
+
+    /// Ends all of them and waits until they are gone. `false` when one is still there after a while.
+    pub(crate) async fn end(&self) -> bool {
+        const PATIENCE: Duration = Duration::from_secs(5);
+        self.cut();
+        let mut held = self.0.subscribe();
+        tokio::time::timeout(PATIENCE, held.wait_for(|held| held.alive == 0)).await.is_ok()
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.0.send_modify(|held| held.alive -= 1);
+    }
+}
+
+/// A model that runs. It is killed when this is dropped, and when its [`Leash`] is over.
+pub(crate) struct Model {
+    stdin: Option<ChildStdin>,
+    leash: Leash,
+    kill: Option<oneshot::Sender<()>>,
+    /// How it left, until somebody asked.
+    left: Option<oneshot::Receiver<io::Result<ExitStatus>>>,
+}
+
+/// Starts under `leash` what `spawn` spawns, a command of [`claude`]. Once the leash is over `spawn` is not called.
+pub(crate) fn start(spawn: impl FnOnce() -> io::Result<Child>, leash: &Leash) -> Result<(Model, ChildStdout, Option<ChildStderr>), String> {
+    let hold = leash.hold().ok_or(OVER)?;
+    let mut child = spawn().map_err(|e| format!("cannot start claude: {e}"))?;
+    let stdin = Some(child.stdin.take().ok_or("claude has no stdin")?);
+    let stdout = child.stdout.take().ok_or("claude has no stdout")?;
+    let stderr = child.stderr.take();
+    let (kill, killed) = oneshot::channel::<()>();
+    let (gone, left) = oneshot::channel();
+    let end = leash.clone();
+    tokio::spawn(async move {
+        let _hold = hold;
+        let status = tokio::select! {
+            status = child.wait() => status,
+            // asked for, or its owner is gone
+            _ = killed => stop(&mut child).await,
+            () = end.over() => stop(&mut child).await,
+        };
+        let _ = gone.send(status);
+    });
+    Ok((Model { stdin, leash: leash.clone(), kill: Some(kill), left: Some(left) }, stdout, stderr))
+}
+
+async fn stop(child: &mut Child) -> io::Result<ExitStatus> {
+    let _ = child.start_kill();
+    child.wait().await
+}
+
+impl Model {
+    /// The one way anything is written to a model: a line, unless the list of private apps changed. That is
+    /// looked at right before each write of it, so a long one (a picture) stops in the middle.
+    pub(crate) async fn say(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("nothing more goes to this model")?;
+        let write = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await
+        };
+        tokio::select! {
+            biased;
+            () = self.leash.over() => Err(OVER.into()),
+            sent = write => sent.map_err(|e| e.to_string()),
+        }
+    }
+
+    /// The same for a request the user may stop: `None` when it was, and then nothing goes.
+    pub(crate) async fn say_unless(&mut self, line: &str, stopped: &mut watch::Receiver<bool>) -> Option<Result<(), String>> {
+        tokio::select! {
+            biased;
+            Ok(_) = stopped.wait_for(|stopped| *stopped) => None,
+            sent = self.say(line) => Some(sent),
+        }
+    }
+
+    /// It was told all: its input ends.
+    pub(crate) fn no_more(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Kills it and returns when it is gone.
+    pub(crate) async fn kill(mut self) {
+        self.kill = None;
+        if let Some(left) = self.left.take() {
+            let _ = left.await;
+        }
+    }
+
+    /// Returns when it leaves by itself.
+    pub(crate) async fn left(&mut self) -> Option<ExitStatus> {
+        let status = self.left.as_mut()?.await;
+        self.left = None;
+        status.ok()?.ok()
+    }
+}
+
 fn mark(reach: Reach) -> String {
     match reach {
         Reach::Nothing => "none".into(),
@@ -155,7 +306,6 @@ fn empty_dir_at(dir: &Path) -> std::io::Result<()> {
 pub(crate) mod tests {
     use super::*;
     use crate::sources::{code_in, without_tests};
-    use std::time::Duration;
 
     /// A CLI that writes down how it was started and answers "ok".
     pub(crate) struct FakeCli {
@@ -207,6 +357,12 @@ pub(crate) mod tests {
             std::fs::write(&bin, script).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
             Self { bin: bin.to_string_lossy().into_owned(), calls }
+        }
+
+        /// How many of the processes it started are there now.
+        pub(crate) fn alive(&self) -> usize {
+            let calls = std::fs::read_dir(&self.calls).unwrap().flatten();
+            calls.filter(|e| Path::new("/proc").join(e.file_name()).exists()).count()
         }
 
         pub(crate) fn count(&self) -> usize {
@@ -302,7 +458,7 @@ pub(crate) mod tests {
         aim.calls(2).await.iter().for_each(|c| check(c, Reach::Nothing));
 
         let (brain, config) = cli("brain");
-        let _session = crate::brain::Session::spawn(&config).unwrap();
+        let _session = crate::brain::Session::spawn(&config, &Leash::default()).unwrap();
         brain.calls(1).await.iter().for_each(|c| check(c, Reach::Nothing));
 
         let (review, config) = cli("review");
@@ -326,6 +482,7 @@ pub(crate) mod tests {
             cancelled,
             7,
             tx,
+            Leash::default(),
         )
         .await;
         deep.calls(1).await.iter().for_each(|c| check(c, Reach::DiveTools { turn: 7 }));
@@ -334,6 +491,48 @@ pub(crate) mod tests {
             done |= matches!(event, crate::engine::TurnEvent::Finished { ok: true, .. });
         }
         assert!(done, "the turn ends by itself");
+    }
+
+    /// A CLI that keeps each line it reads in the file, and answers it.
+    pub(crate) fn listening(name: &str) -> (FakeCli, PathBuf) {
+        let told = std::env::temp_dir().join(format!("lume-dived-told-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&told);
+        let answer = json!({ "type": "result", "result": json!({ "say": "ok" }).to_string() });
+        let script = format!("while read -r line; do printf '%s\\n' \"$line\" >> {}; echo '{answer}'; done", told.display());
+        (FakeCli::saying(name, &script), told)
+    }
+
+    #[tokio::test]
+    async fn when_the_list_changes_every_model_is_gone_and_none_starts() {
+        let (cli, told) = listening("leash");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let leash = Leash::default();
+        let new = || start(|| claude(&claude_bin(&config), Reach::Nothing).unwrap().args(["--effort", "low"]).spawn(), &leash);
+        let (mut busy, ..) = new().unwrap();
+        let (_idle, ..) = new().unwrap();
+        let said = tokio::time::timeout(Duration::from_secs(10), async {
+            busy.say("before").await.unwrap();
+            while std::fs::read_to_string(&told).unwrap_or_default() != "before\n" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            cli.calls(2).await;
+            assert!(leash.end().await);
+            busy.say("after").await
+        });
+        assert_eq!(said.await.unwrap(), Err(OVER.to_string()));
+        // gone when `end` returned, not some time later
+        assert_eq!(cli.alive(), 0);
+        assert_eq!(new().err().as_deref(), Some(OVER));
+        assert_eq!(std::fs::read_to_string(&told).unwrap(), "before\n");
+    }
+
+    #[test]
+    fn a_model_is_written_to_in_one_place() {
+        for (name, code) in code_in("src") {
+            let writes = code.contains("ChildStdin") || code.contains("stdin.write") || code.contains(".stdin.take()");
+            // the speaker writes sound to pw-play
+            assert_eq!(writes, matches!(name.as_str(), "model_cli.rs" | "speaker.rs"), "{name}: write through Model::say");
+        }
     }
 
     /// Every program Dive starts, by file; a new one must be looked at before it is added here.

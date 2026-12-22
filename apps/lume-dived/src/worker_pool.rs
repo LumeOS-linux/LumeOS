@@ -15,13 +15,13 @@ use lume_dive_core::overlay::OverlayItem;
 use lume_wm::{DiveMode, WmState};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::ChildStdout;
 use tokio::sync::{Mutex, watch};
 
 use crate::capture::CapturedFrame;
-use crate::engine::NO_ANSWER;
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::engine::{CANCELLED, NO_ANSWER};
+use crate::model_cli::{Leash, Model, Reach, claude, claude_bin, start};
 use crate::privacy::{NO_PICTURE, NO_TITLES, screen};
 use crate::scene::Scene;
 
@@ -72,16 +72,9 @@ pub struct FastOpenSpec {
 
 struct LiveWorker {
     spec: WorkerSpec,
-    child: Child,
-    stdin: ChildStdin,
+    model: Model,
     stdout_lines: Lines<BufReader<ChildStdout>>,
     turns_completed: u32,
-}
-
-impl LiveWorker {
-    async fn kill(mut self) {
-        let _ = self.child.kill().await;
-    }
 }
 
 /// Thread-safe persistent warm worker manager for Fast-tier turns.
@@ -89,6 +82,7 @@ impl LiveWorker {
 pub struct WarmWorkerPool {
     inner: Arc<Mutex<Option<LiveWorker>>>,
     warming: Arc<AtomicBool>,
+    leash: Leash,
 }
 
 impl WarmWorkerPool {
@@ -96,7 +90,13 @@ impl WarmWorkerPool {
         Self {
             inner: Arc::new(Mutex::new(None)),
             warming: Arc::new(AtomicBool::new(false)),
+            leash: Leash::default(),
         }
+    }
+
+    /// The same, with its workers under `leash`.
+    pub(crate) fn on(self, leash: &Leash) -> Self {
+        Self { leash: leash.clone(), ..self }
     }
 
     /// Spawns a background pre-warm task (non-blocking) so the Fast worker is hot before you speak.
@@ -113,11 +113,11 @@ impl WarmWorkerPool {
             };
             if !already_ready {
                 let t0 = Instant::now();
-                match spawn_live_worker(&spec) {
+                match spawn_live_worker(&spec, &pool.leash) {
                     Ok(worker) => {
                         let mut guard = pool.inner.lock().await;
                         if let Some(old) = guard.replace(worker) {
-                            tokio::spawn(old.kill());
+                            tokio::spawn(old.model.kill());
                         }
                         log::info!(
                             "lume-dived: pre-warmed the Fast worker in {} ms",
@@ -140,7 +140,7 @@ impl WarmWorkerPool {
             {
                 let mut guard = pool.inner.lock().await;
                 if let Some(old) = guard.take() {
-                    tokio::spawn(old.kill());
+                    tokio::spawn(old.model.kill());
                 }
             }
             pool.prewarm_in_background(config);
@@ -155,10 +155,10 @@ impl WarmWorkerPool {
                 if w.spec == *spec && w.turns_completed < 24 {
                     return Ok(w);
                 }
-                tokio::spawn(w.kill());
+                tokio::spawn(w.model.kill());
             }
         }
-        spawn_live_worker(spec)
+        spawn_live_worker(spec, &self.leash)
     }
 
     /// Returns a healthy worker back to the warm slot after a completed turn.
@@ -167,7 +167,7 @@ impl WarmWorkerPool {
         if guard.is_none() {
             *guard = Some(worker);
         } else {
-            tokio::spawn(worker.kill());
+            tokio::spawn(worker.model.kill());
         }
     }
 
@@ -237,14 +237,12 @@ impl WarmWorkerPool {
             }
         });
 
-        let mut line_out = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        line_out.push('\n');
-        if let Err(err) = worker.stdin.write_all(line_out.as_bytes()).await {
-            tokio::spawn(worker.kill());
+        let sent = worker.model.say_unless(&payload.to_string(), &mut cancel_rx).await;
+        if !matches!(sent, Some(Ok(()))) {
+            tokio::spawn(worker.model.kill());
             self.prewarm_in_background(config.clone());
-            return Err(format!("warm Claude stdin write failed: {err}"));
+            return Err(sent.map_or(CANCELLED.into(), |sent| format!("warm Claude stdin write failed: {}", sent.unwrap_err())));
         }
-        let _ = worker.stdin.flush().await;
 
         let mut final_text = String::new();
         let mut stream_err: Option<String> = None;
@@ -254,9 +252,9 @@ impl WarmWorkerPool {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        tokio::spawn(worker.kill());
+                        tokio::spawn(worker.model.kill());
                         self.prewarm_in_background(config.clone());
-                        return Err("Cancelled by user.".into());
+                        return Err(CANCELLED.into());
                     }
                 }
                 next = worker.stdout_lines.next_line() => {
@@ -329,7 +327,7 @@ impl WarmWorkerPool {
             worker.turns_completed += 1;
             self.return_worker(worker).await;
         } else {
-            tokio::spawn(worker.kill());
+            tokio::spawn(worker.model.kill());
             self.prewarm_in_background(config.clone());
         }
 
@@ -341,22 +339,17 @@ impl WarmWorkerPool {
     }
 }
 
-fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
+fn spawn_live_worker(spec: &WorkerSpec, leash: &Leash) -> Result<LiveWorker, String> {
     let mut cmd = claude(&spec.bin, Reach::Nothing)?;
     cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"]);
     if let Some(m) = spec.model.as_deref().filter(|s| !s.trim().is_empty()) {
         cmd.args(["--model", m]);
     }
     cmd.args(["--effort", "low"]);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start the warm Claude worker ({}): {e}", spec.bin))?;
-    let stdin = child.stdin.take().ok_or("warm worker missing stdin")?;
-    let stdout = child.stdout.take().ok_or("warm worker missing stdout")?;
+    let (model, stdout, _) = start(|| cmd.spawn(), leash).map_err(|e| format!("the warm Claude worker ({}): {e}", spec.bin))?;
     Ok(LiveWorker {
         spec: spec.clone(),
-        child,
-        stdin,
+        model,
         stdout_lines: BufReader::new(stdout).lines(),
         turns_completed: 0,
     })
@@ -460,7 +453,7 @@ pub fn parse_fast_vision_plan(raw: &str) -> FastVisionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_cli::tests::FakeCli;
+    use crate::model_cli::tests::{FakeCli, listening};
 
     #[tokio::test]
     async fn a_worker_that_hangs_is_killed_and_the_step_ends() {
@@ -487,6 +480,21 @@ mod tests {
             .await;
         assert_eq!(step.unwrap_err(), NO_ANSWER);
         assert!(cli.all_gone().await);
+    }
+
+    #[tokio::test]
+    async fn a_step_stopped_before_it_was_asked_tells_the_worker_nothing() {
+        // R-SAIDAS2 S3
+        let (cli, told) = listening("stopped-fast");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool::new();
+        let (_keep, cancel) = watch::channel(true);
+        let frame = CapturedFrame { base64: "segredo".into(), ..CapturedFrame::default() };
+        let (wm, scene) = (WmState::default(), Scene::empty(1, None, ""));
+        let step = pool.run_claude_inline_vision_step(&config, DiveMode::Act, &wm, &scene, &frame, "x", 0, cancel);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(10), step).await.unwrap().unwrap_err(), CANCELLED);
+        assert!(pool.leash.end().await);
+        assert!(!told.exists(), "{:?}", std::fs::read_to_string(&told));
     }
 
     #[test]

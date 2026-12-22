@@ -10,11 +10,10 @@ use lume_dive_core::config::DiveConfig;
 use lume_dive_core::protocol::StepEntry;
 use lume_wm::{DiveMode, WmState};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Child;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::model_cli::{Leash, Reach, claude, claude_bin, start};
 use crate::privacy::{NO_TITLES, screen};
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
@@ -23,6 +22,7 @@ const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 const LONGEST: Duration = Duration::from_secs(600);
 const LEAVE: Duration = Duration::from_secs(5);
 pub const NO_ANSWER: &str = "Parei: o modelo demorou demais para responder.";
+pub const CANCELLED: &str = "Cancelled by user.";
 
 /// Execution tier selected by the complexity router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,7 @@ pub async fn run_subscription_turn(
     mut cancel_rx: watch::Receiver<bool>,
     turn: u64,
     tx: mpsc::Sender<TurnEvent>,
+    leash: Leash,
 ) {
     let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state);
     let bin = claude_bin(&config);
@@ -172,30 +173,13 @@ pub async fn run_subscription_turn(
     }
     cmd.args(["--effort", effort]);
 
-    let mut child: Child = match cmd.spawn() {
-        Ok(c) => c,
+    let (mut child, stdout, stderr) = match start(|| cmd.spawn(), &leash) {
+        Ok(started) => started,
         Err(err) => {
-            let _ = tx
-                .send(TurnEvent::Finished {
-                    ok: false,
-                    summary: format!(
-                        "Failed to start Claude ({bin}): {err}. Make sure you are signed in with your subscription CLI."
-                    ),
-                })
-                .await;
+            let summary = format!("Failed to start Claude ({bin}): {err}. Make sure you are signed in with your subscription CLI.");
+            let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;
             return;
         }
-    };
-
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill().await;
-        let _ = tx
-            .send(TurnEvent::Finished {
-                ok: false,
-                summary: "Failed to open CLI stdin".to_string(),
-            })
-            .await;
-        return;
     };
     let input_msg = json!({
         "type": "user",
@@ -204,42 +188,23 @@ pub async fn run_subscription_turn(
             "content": full_prompt
         }
     });
-    let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
-    payload.push('\n');
     let ends_at = tokio::time::Instant::now() + LONGEST;
-    let sent = tokio::time::timeout(SILENCE, async {
-        stdin.write_all(payload.as_bytes()).await?;
-        stdin.flush().await
-    })
-    .await;
-    if let Err(err) = sent.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
-        let _ = child.kill().await;
-        let _ = tx
-            .send(TurnEvent::Finished {
-                ok: false,
-                summary: format!("Failed to send prompt to Claude: {err}"),
-            })
-            .await;
+    let sent = tokio::time::timeout(SILENCE, child.say_unless(&input_msg.to_string(), &mut cancel_rx)).await;
+    let failed = match sent {
+        Ok(Some(Ok(()))) => None,
+        Ok(Some(Err(err))) => Some(format!("Failed to send prompt to Claude: {err}")),
+        Ok(None) => Some(CANCELLED.into()),
+        Err(_) => Some("Failed to send prompt to Claude: timed out".into()),
+    };
+    if let Some(summary) = failed {
+        child.kill().await;
+        let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;
         return;
     }
-    drop(stdin);
-
-    let stdout = match child.stdout.take() {
-        Some(s) => s,
-        None => {
-            let _ = child.kill().await;
-            let _ = tx
-                .send(TurnEvent::Finished {
-                    ok: false,
-                    summary: "Failed to open CLI stdout".to_string(),
-                })
-                .await;
-            return;
-        }
-    };
+    child.no_more();
 
     // Drain stderr concurrently so error details are surfaced cleanly and buffers never block.
-    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+    let stderr_handle = stderr.map(|mut err_pipe| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = err_pipe.read_to_end(&mut buf).await;
@@ -251,19 +216,19 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
+    let mut broken = false;
 
     loop {
         let quiet_until = tokio::time::Instant::now() + SILENCE;
         tokio::select! {
             () = tokio::time::sleep_until(quiet_until.min(ends_at)) => {
                 stream_error = Some(NO_ANSWER.into());
-                let _ = child.kill().await;
+                broken = true;
                 break;
             }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     aborted = true;
-                    let _ = child.kill().await;
                     break;
                 }
             }
@@ -285,7 +250,7 @@ pub async fn run_subscription_turn(
                             detail: format!("stream read error: {err}"),
                         })).await;
                         stream_error = Some(format!("lost the answer of Claude: {err}"));
-                        let _ = child.kill().await;
+                        broken = true;
                         break;
                     }
                 }
@@ -294,30 +259,23 @@ pub async fn run_subscription_turn(
     }
 
     if aborted {
-        let _ = tx
-            .send(TurnEvent::Finished {
-                ok: false,
-                summary: "Cancelled by user.".to_string(),
-            })
-            .await;
+        child.kill().await;
+        let _ = tx.send(TurnEvent::Finished { ok: false, summary: CANCELLED.into() }).await;
         return;
     }
 
     // The answer is complete here: a process that will not leave, or one that kept its stderr open,
     // must not hold the turn.
-    let status = match tokio::time::timeout(LEAVE, child.wait()).await {
-        Ok(status) => status,
-        Err(_) => {
-            let _ = child.kill().await;
-            child.wait().await
-        }
-    };
+    let status = if broken { None } else { tokio::time::timeout(LEAVE, child.left()).await.ok().flatten() };
+    if status.is_none() {
+        child.kill().await;
+    }
     let stderr_text = match stderr_handle {
         Some(h) => tokio::time::timeout(LEAVE, h).await.ok().and_then(Result::ok).unwrap_or_default(),
         None => String::new(),
     };
 
-    let cli_ok = status.as_ref().is_ok_and(|s| s.success());
+    let cli_ok = status.is_some_and(|s| s.success());
     let ok = cli_ok && stream_error.is_none();
     let summary = if let Some(err_msg) = stream_error {
         err_msg
@@ -336,7 +294,7 @@ pub async fn run_subscription_turn(
     } else {
         format!(
             "Claude exited with code {:?}",
-            status.ok().and_then(|s| s.code())
+            status.and_then(|s| s.code())
         )
     };
 
@@ -431,7 +389,7 @@ async fn process_stream_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model_cli::tests::FakeCli;
+    use crate::model_cli::tests::{FakeCli, listening};
 
     #[tokio::test]
     async fn a_model_that_hangs_is_killed_and_the_turn_ends() {
@@ -439,7 +397,7 @@ mod tests {
         let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let (tx, mut rx) = mpsc::channel(8);
         let (_keep, cancel) = watch::channel(false);
-        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, 7, tx).await;
+        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, 7, tx, Leash::default()).await;
         let mut end = None;
         while let Some(event) = rx.recv().await {
             if let TurnEvent::Finished { ok, summary } = event {
@@ -448,6 +406,19 @@ mod tests {
         }
         assert_eq!(end, Some((false, NO_ANSWER.to_string())));
         assert!(cli.all_gone().await);
+    }
+
+    #[tokio::test]
+    async fn a_turn_stopped_while_its_model_starts_tells_it_nothing() {
+        // R-SAIDAS2 S3
+        let (cli, told) = listening("stopped-deep");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let (tx, mut rx) = mpsc::channel(8);
+        let (_keep, cancel) = watch::channel(true);
+        let turn = run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "segredo".into(), cancel, 7, tx, Leash::default());
+        tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, summary }) if summary == CANCELLED));
+        assert!(!told.exists(), "{:?}", std::fs::read_to_string(&told));
     }
 
     #[tokio::test]
