@@ -755,6 +755,46 @@ async fn the_enter_of_the_next_step_waits_for_the_text_to_stay() {
     }
 }
 
+/// A field that has something already. One line of a program of its own that says nothing of its lines, as Qt does, gets the
+/// new value alone. A document, a field of a page and a draft are never emptied, and what stuck to them is told so.
+#[tokio::test]
+async fn a_text_that_was_added_is_not_told_as_the_only_one() {
+    const LINE: u64 = 1 << 26;
+    const LINES: u64 = 1 << 17;
+    for (name, lines, high, page, old, replaced) in [
+        ("fill-line", LINE, 20.0, Some(1.0), "Toninho", true), ("fill-qt", 0, 24.0, None, "Toninho", true),
+        ("fill-draft", LINES, 24.0, None, "oi, tudo bem?", false), ("fill-both", LINES | LINE, 24.0, None, "oi", false), ("fill-document", 0, 300.0, None, "Querida Ana", false),
+        ("fill-chat-page", 0, 24.0, Some(1.0), "oi, tudo bem?", false), ("fill-rows", 0, 24.0, None, "a\nb", false), ("fill-sheet", 0, 24.0, None, "1200", false),
+    ] {
+        let typing = Typing::into_an(SLOW, name);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        let role = if name == "fill-sheet" { "cell" } else { "entry" };
+        let mut field = Element { id: 8, role, states: 1 << 7 | 1 << 12 | lines, page, ..element("Apelido", 80.0, 200.0, false) };
+        field.rect.h = high;
+        scene.elements = vec![field];
+        describe_screen(Some(scene));
+        let sent = Arc::clone(&typing.seen);
+        let selects = |seen: &std::sync::Mutex<Vec<Value>>| batches(seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        FIELD.set(Some(Box::new(move || {
+            let new = typed(&sent).concat();
+            Some(if new.is_empty() { old.to_string() } else if selects(&sent) { new } else { format!("{old}{new}") })
+        })));
+        let claude = FakeCli::saying(name, &format!("while read -r l; do {}done", line_of(json!({ "ops": [{ "type": "type_text", "text": "Vô Tonho" }] }))));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, "troca o apelido pra Vô Tonho".into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        FIELD.set(None);
+        describe_screen(None);
+        let added = said.to_lowercase().contains("acrescentei o texto ao que já estava escrito");
+        assert_eq!((typed(&typing.seen).len(), selects(&typing.seen), added), (1, replaced, !replaced), "{name}: {said}");
+    }
+}
+
 /// What is left is the first box of a code, a mask, or a word that the text also begins with.
 #[tokio::test]
 async fn what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() {
