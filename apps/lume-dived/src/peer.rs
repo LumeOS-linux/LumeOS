@@ -369,11 +369,9 @@ mod tests {
     /// As the real one starts its tools: node, with a server that it starts with an environment of its own, maybe in a
     /// session of its own and through a shell.
     #[test]
+    #[ignore = "needs node: run it by name with --ignored, where there is one"]
     fn the_tools_of_a_model_that_is_node_act_however_deep_they_are() {
-        if std::process::Command::new("node").arg("--version").output().is_err() {
-            println!("no node here: only the shells of the other tests");
-            return;
-        }
+        assert!(std::process::Command::new("node").arg("--version").output().is_ok(), "no node here, so this proves nothing");
         for (detached, tool) in [(false, "sleep 20 & echo $!; wait"), (true, "sleep 20 & echo $!; wait"), (true, "sh -c 'sleep 20 & echo $!; wait' & wait")] {
             let start = format!("require('child_process').spawn('sh',['-c',{tool:?}],{{detached:{detached},env:{{PATH:process.env.PATH}},stdio:['ignore','inherit','ignore']}});setTimeout(()=>{{}},20000)");
             use std::io::{BufRead, BufReader};
