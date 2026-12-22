@@ -16,6 +16,7 @@ mod look;
 mod mcp_server;
 mod model_cli;
 mod open;
+mod parts;
 mod peer;
 mod proof;
 mod review;

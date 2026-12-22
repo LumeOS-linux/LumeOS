@@ -32,7 +32,7 @@ use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::protocol::{Accessibility, ClientRequest, DaemonEvent, DivePhase, DiveStatus};
+use lume_dive_core::protocol::{Accessibility, ClientRequest, DaemonEvent, DivePhase, DiveStatus, Hold};
 use lume_ui::palette::Palette;
 use lume_wm::DiveMode;
 
@@ -168,6 +168,9 @@ fn ensure_systemd_services_started() -> bool {
     }
     runs
 }
+
+// Beside the button that turns the Dive on it says what else that does, and it shows what keeps it on hold.
+lume_wm::mark_part!(b"dive-parts");
 
 fn main() -> cosmic::iced::Result {
     let _ = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -312,6 +315,8 @@ struct DiveApp {
     /// Which output currently hosts the floating Skydive orb + capsule + Settings card.
     hud_output: Option<String>,
     daemon_connected: bool,
+    /// The daemon of this connection said how it is.
+    status_heard: bool,
     status: DiveStatus,
     config: DiveConfig,
     overlays: Vec<OverlayItem>,
@@ -759,8 +764,11 @@ impl DiveApp {
         if !self.daemon_connected {
             return "Offline".into();
         }
+        if self.daemon_is_old() {
+            return "Dive is not up to date".into();
+        }
         if !self.config.enabled {
-            return "Dive is off".into();
+            return if self.status.held.is_some() { "Dive is on hold" } else { "Dive is off" }.into();
         }
         "Lume Dive".into()
     }
@@ -793,8 +801,21 @@ impl DiveApp {
         let off = self.daemon_connected && !self.config.enabled;
         off.then(|| {
             let why = self.status.off_notice.as_deref();
+            if self.daemon_is_old() {
+                return OLD_DAEMON.into();
+            }
+            match self.status.held {
+                Some(Hold::Waits) => return WAITS.into(),
+                Some(Hold::Old) => return [Some(ON_HOLD), why].into_iter().flatten().collect::<Vec<_>>().join("\n"),
+                None => {}
+            }
             [Some(DIVE_OFF), why, self.offers_a11y_off().then_some(A11Y_STILL_ON)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
+    }
+
+    /// An older service of the Dive looks at no other part of LumeOS, so its window does not offer to turn it on.
+    fn daemon_is_old(&self) -> bool {
+        self.daemon_connected && self.status_heard && !self.status.tells_parts.0
     }
 
     /// Whether the user may take back the accessibility that the Dive turned on.
@@ -818,7 +839,7 @@ impl DiveApp {
 
     /// Whatever the bubble says while the Dive is off, the button that turns it on is under it.
     fn offers_control(&self) -> bool {
-        self.off_text().is_some() && self.current_bubble().is_some()
+        self.off_text().is_some() && self.status.held.is_none() && !self.daemon_is_old() && self.current_bubble().is_some()
     }
 
     fn tell_off(&mut self) {
@@ -858,6 +879,12 @@ const A11Y_STILL_ON: &str = "Accessibility is still on. It was off before Dive t
 /// `Accessibility::NoWayBack`, while the Dive is on.
 const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not write down how it was before (~/.config/lumeos), so it cannot offer \
      to turn it off later. By hand: gsettings set org.gnome.desktop.interface toolkit-accessibility false, and sign in again.";
+
+const ON_HOLD: &str = "Dive is on hold and goes on by itself. Until then nothing on your screen is read or sent.";
+
+const WAITS: &str = "Dive waits for the top bar and goes on in a moment.";
+
+const OLD_DAEMON: &str = "The service of Dive (lume-dived) is older than this window. Sign out and sign in again. If this stays, reinstall LumeOS.";
 
 const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";
 
@@ -973,6 +1000,7 @@ impl Application for DiveApp {
             outputs: Vec::new(),
             hud_output: initial_output,
             daemon_connected: false,
+            status_heard: false,
             status: DiveStatus::default(),
             config,
             overlays,
@@ -1007,6 +1035,7 @@ impl Application for DiveApp {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
                 self.daemon_connected = true;
+                self.status_heard = false;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
@@ -1017,10 +1046,11 @@ impl Application for DiveApp {
                 DaemonEvent::Status { status } => {
                     let was_busy = self.is_busy();
                     let was = std::mem::replace(&mut self.status, status);
+                    let first = !std::mem::replace(&mut self.status_heard, true);
                     // An offer waits in the bubble that is there, and opens none at every login.
                     let a11y = self.status.accessibility != was.accessibility
                         && (self.status.accessibility == Some(Accessibility::NoWayBack) || self.off_text().is_some() && self.current_bubble().is_some());
-                    if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y {
+                    if self.status.off_notice != was.off_notice || self.status.outside_shut && !was.outside_shut || a11y || first && self.daemon_is_old() {
                         self.tell_off();
                     }
                     if !self.is_busy() && was_busy {
@@ -1340,7 +1370,7 @@ impl Application for DiveApp {
             }
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
-                let on = !self.config.enabled;
+                let on = !self.config.enabled && self.status.held.is_none();
                 return cosmic::task::future(async move {
                     Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
                 });
@@ -1939,7 +1969,12 @@ impl DiveApp {
         // Only the user turns it on: the Dive comes off, and nothing the model can call writes
         // `enabled`. Off is the daemon's to keep; here it is only shown.
         // Without the daemon a button would turn nothing on.
-        let control: Element<'_, Msg> = if self.daemon_connected {
+        let control: Element<'_, Msg> = if self.daemon_is_old() {
+            text(OLD_DAEMON).size(12.0).class(cosmic::theme::Text::Color(muted)).into()
+        } else if self.status.held.is_some() && self.daemon_connected {
+            // It is on as far as the user goes, and the click turns it off.
+            chip("On hold", true, Msg::ToggleEnabled)
+        } else if self.daemon_connected {
             chip(if self.config.enabled { "On" } else { self.turn_on_label() }, self.config.enabled, Msg::ToggleEnabled)
         } else {
             text(NOT_RUNNING).size(12.0).class(cosmic::theme::Text::Color(muted)).into()
@@ -2347,6 +2382,24 @@ mod tests {
         let _ = hud.update(event(a11y(Some(Accessibility::NoWayBack))));
         assert_eq!((hud.current_bubble().as_deref(), hud.offers_control()), (Some(A11Y_NO_WAY_BACK), false));
         let _ = hud.update(event(config(false)));
+        // on hold: which part it is, and no button that would not help
+        let on_hold = |held, why: Option<&str>| DaemonEvent::Status {
+            status: DiveStatus { held: Some(held), off_notice: why.map(Into::into), ..DiveStatus::default() },
+        };
+        let _ = hud.update(event(on_hold(Hold::Old, Some("The top bar is older"))));
+        assert_eq!(hud.current_bubble(), Some(format!("{ON_HOLD}\nThe top bar is older")));
+        assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Dive is on hold", false));
+        let _ = hud.update(event(on_hold(Hold::Waits, None)));
+        assert_eq!((hud.off_text().as_deref(), hud.offers_control()), (Some(WAITS), false));
+        // an older service does not say that it looks at the other parts
+        let old: DiveStatus = serde_json::from_value(serde_json::json!({
+            "phase": "idle", "engine": "claude", "mode": "act", "compositor_connected": true, "lease_active": false
+        })).unwrap();
+        assert!(!old.tells_parts.0 && DiveStatus::default().tells_parts.0);
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Connected));
+        assert!(!hud.daemon_is_old(), "it has said nothing yet");
+        let _ = hud.update(event(DaemonEvent::Status { status: old }));
+        assert_eq!((hud.current_bubble().as_deref(), hud.offers_control()), (Some(OLD_DAEMON), false));
         // with the service gone or locked there is nothing to offer
         let _ = hud.update(Msg::Daemon(DaemonSignal::Disconnected));
         assert_eq!((hud.capsule_label().as_str(), hud.offers_control()), ("Offline", false));

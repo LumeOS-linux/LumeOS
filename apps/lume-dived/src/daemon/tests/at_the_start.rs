@@ -100,14 +100,43 @@ async fn a_daemon_that_starts_before_lume_comp_stays_on_and_needs_no_click_once_
 }
 
 #[tokio::test]
-async fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_turned_off_and_says_why() {
+async fn a_file_that_says_on_with_an_older_lume_comp_there_already_is_on_hold_and_says_why() {
     for (name, features) in [("start-comp26", &["pinned_target", "dive_turn"][..]), ("start-comp25", &[][..])] {
         let (shared, file, socket) = start(name, &on_now()).await;
         comp_at(&socket, features);
         go(&shared, &socket).await;
         assert!(in_time(&shared, |st| !st.config.enabled).await, "{name}");
         let st = shared.lock().await;
-        assert_eq!((st.switch.is_on(), st.deaf, st.status.off_notice.as_deref()), (false, true, Some(NEEDS_UPDATE)), "{name}");
-        assert_eq!(saved(&file)["enabled"], false, "{name}: and so does the next start");
+        let held = Held::Old(LumePart::Compositor);
+        assert_eq!((st.switch.is_on(), st.deaf, st.held, st.status.off_notice.as_deref()), (false, true, Some(held), held.notice()), "{name}");
+        assert_eq!(saved(&file)["enabled"], true, "{name}: it is still what the user chose");
+    }
+}
+
+/// The first start of this version: whatever the file says from before, only the hand of the user turns the Dive on.
+#[tokio::test]
+async fn only_a_yes_given_to_these_rules_brings_the_dive_up_on() {
+    // 1 was given out before the other parts were looked at
+    assert_ne!(SAFETY_VERSION, 1);
+    for (version, counts) in [(None, false), (Some(SAFETY_VERSION - 1), false), (Some(SAFETY_VERSION), true)] {
+        for (comp, features) in [("new", &lume_wm::lume_comp::NEEDED[..]), ("old", &["pinned_target", "dive_turn"][..])] {
+            let name = format!("rules-{version:?}-{comp}").replace(['(', ')'], "-");
+            let mut text = json!({ "enabled": true, "default_mode": "act" });
+            if let Some(version) = version {
+                text["enabled_for"] = json!(version);
+            }
+            let (shared, file, socket) = start(&name, &text.to_string()).await;
+            comp_at(&socket, features);
+            go(&shared, &socket).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let st = shared.lock().await;
+            assert_eq!(st.config.enabled, counts && comp == "new", "{name}");
+            assert_eq!(st.held.is_some(), counts && comp == "old", "{name}: what was never on is not on hold");
+            assert_eq!(saved(&file)["enabled"], counts, "{name}");
+            if !counts {
+                assert_eq!((st.status.off_notice.as_deref(), A11Y_ASKED.get()), (Some(OFF_SINCE_UPDATE), 0), "{name}");
+                assert!(OFF_SINCE_UPDATE.contains("Click Turn on once"));
+            }
+        }
     }
 }

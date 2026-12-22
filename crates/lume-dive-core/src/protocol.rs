@@ -62,6 +62,36 @@ pub struct DiveStatus {
     /// What there is to say about the accessibility of the session, if anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accessibility: Option<Accessibility>,
+    /// The user turned the Dive on, and another part of LumeOS keeps it from working. `off_notice` says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Hold>,
+    /// An older `lume-dived` does not look at the other parts, and does not say so either.
+    #[serde(default = "TellsParts::by_an_older_one")]
+    pub tells_parts: TellsParts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// Something that comes up with the session is not there yet.
+    Waits,
+    /// It is older than the Dive.
+    Old,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TellsParts(pub bool);
+
+impl Default for TellsParts {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+impl TellsParts {
+    const fn by_an_older_one() -> Self {
+        Self(false)
+    }
 }
 
 /// The Dive turns it on, and it stays on without it.

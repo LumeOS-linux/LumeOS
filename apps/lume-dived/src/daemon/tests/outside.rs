@@ -38,7 +38,7 @@ async fn no_program_outside_acts_and_it_reads_why() {
 async fn nothing_in_the_settings_lets_a_program_act() {
     let (shared, seen) = begins("outside-settings");
     // whatever is in the file, and whoever writes there
-    let written = json!({ "enabled": true, "enabled_for": 1, "default_mode": "act", "outside_may_act": true, "allow_outside": true });
+    let written = json!({ "enabled": true, "enabled_for": SAFETY_VERSION, "default_mode": "act", "outside_may_act": true, "allow_outside": true });
     shared.lock().await.config = serde_json::from_value(written).unwrap();
     let on = ClientRequest::SetControl { on: true };
     for req in [on.clone(), ClientRequest::SetMode { mode: DiveMode::Act }] {

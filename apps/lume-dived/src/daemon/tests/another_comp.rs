@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! A lume-comp that cannot do what the Dive needs: it does not turn on there, and it turns off when one takes the
+//! A lume-comp that cannot do what the Dive needs: it does not turn on there, and it is on hold when one takes the
 //! place of the one it was turned on with. And a click that lume-comp turns down because the pointer is elsewhere.
 
 use super::*;
@@ -86,7 +86,7 @@ async fn the_last_click_counts_when_lume_comp_takes_its_time() {
 }
 
 #[tokio::test]
-async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off() {
+async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_puts_it_on_hold() {
     let state = || DiveStreamEvent::State(alone("1", "firefox", PLACE));
     for (after, stays) in [("ok", true), ("comp26", false), ("comp25", false)] {
         let name = format!("swapped-{after}");
@@ -127,9 +127,15 @@ async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_
         assert!(in_time(&shared, |st| !st.config.enabled).await, "{after}");
         assert!(tokio::time::timeout(Duration::from_secs(5), listens).await.expect("nobody listens any more").unwrap().is_none());
         let st = shared.lock().await;
-        assert_eq!((st.switch.is_on(), st.deaf, st.status.off_notice.as_deref()), (false, true, Some(NEEDS_UPDATE)));
-        assert_eq!(saved(&file)["enabled"], false, "and the next start knows");
+        let held = Held::Old(LumePart::Compositor);
+        assert_eq!((st.switch.is_on(), st.deaf, st.held, st.status.off_notice.as_deref()), (false, true, Some(held), held.notice()));
+        assert_eq!(saved(&file)["enabled"], true, "what the user chose stays");
         assert_eq!(asked_to_act(&seen), Vec::<Value>::new());
+        drop(st);
+        // the right one is there: it goes on, with no click
+        let _ = fake_comp(&name, "ok");
+        assert!(in_time(&shared, |st| st.config.enabled && st.held.is_none()).await, "{after}");
+        assert_eq!((shared.lock().await.status.off_notice.clone(), saved(&file)["enabled"].clone()), (None, json!(true)));
     }
 }
 

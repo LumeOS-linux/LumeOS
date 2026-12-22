@@ -111,7 +111,7 @@ pub fn default_app_aliases() -> Vec<AppAlias> {
 /// The version of what keeps the Dive safe: what it may do, and what stops it. Raise it by hand when
 /// that changes, never with the version of the package: the user's yes is to one of these, so after
 /// a raise the Dive comes up off and they decide again.
-pub const SAFETY_VERSION: u32 = 1;
+pub const SAFETY_VERSION: u32 = 2;
 
 /// User configuration stored at `~/.config/lumeos/dive.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,8 +558,8 @@ mod tests {
             "[true]",
             r#"{"blocked_app_ids": "signal"}"#,
             // these say on, and a part of them could be read
-            r#"{"enabled": true, "enabled_for": "1"}"#,
-            r#"{"enabled": true, "enabled_for": 1, "max_capture_dim": "x"}"#,
+            r#"{"enabled": true, "enabled_for": "2"}"#,
+            r#"{"enabled": true, "enabled_for": 2, "max_capture_dim": "x"}"#,
         ] {
             assert_left_alone(&file("broken", text), text);
         }
@@ -573,7 +573,7 @@ mod tests {
         std::os::unix::fs::symlink("/nowhere/dive.json", &path).unwrap();
         assert_left_alone(&path, "a link that leads nowhere");
         assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
-        let path = file("locked", r#"{"enabled": true, "enabled_for": 1}"#);
+        let path = file("locked", r#"{"enabled": true, "enabled_for": 2}"#);
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0)).unwrap();
         if fs::read(&path).is_err() {
             // root reads it all the same

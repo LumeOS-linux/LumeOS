@@ -158,7 +158,7 @@ pub(crate) async fn offer(shared: &Arc<Mutex<SharedState>>) {
     let _turn = gate.lock().await;
     let ours = is_noted(&note) && State::now().await.is_ok_and(|now| !now.is_off()) && !reader().await;
     let mut st = shared.lock().await;
-    if st.config.enabled {
+    if st.config.enabled || st.held.is_some() {
         return;
     }
     let what = ours.then_some(Accessibility::StillOn);
@@ -173,7 +173,8 @@ pub(crate) async fn give_back(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     let (gate, note) = { let st = shared.lock().await; (Arc::clone(&st.a11y_gate), st.a11y_note()) };
     // Whoever turns the Dive on meanwhile waits here, and then turns it on again.
     let _turn = gate.lock().await;
-    if shared.lock().await.config.enabled {
+    let on = { let st = shared.lock().await; st.config.enabled || st.held.is_some() };
+    if on {
         return DaemonReply::err(DIVE_IS_ON);
     }
     if is_noted(&note) {
