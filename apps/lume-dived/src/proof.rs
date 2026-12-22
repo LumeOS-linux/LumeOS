@@ -323,7 +323,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 43] = [
+    const ABOUT_THE_WAY: [&str; 44] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -365,6 +365,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "the windows are not the ones of the picture",
         "the window changed its size since",
         "the click was done, but another window came in front",
+        "the pointer was over something else than the window of this step",
         // a menu that is open: the point of the entry is another way
         "the click opened a menu, and what comes next",
         "a menu is open over the window",
