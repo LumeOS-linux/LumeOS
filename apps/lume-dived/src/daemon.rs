@@ -169,6 +169,8 @@ pub(crate) struct SharedState {
     ran_once: Vec<Once>,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
+    /// What may have happened in the request before, which lost the controls. The next one begins with it.
+    unsettled: Option<(String, Instant)>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -271,6 +273,7 @@ impl SharedState {
             sent: Arc::default(),
             ran_once: Vec::new(),
             unsure_text: false,
+            unsettled: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -2181,7 +2184,19 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     // as if all went well, before it hears of it.
     let cut = ok && st.mode() == DiveMode::Act && !st.may_act(st.turn_gen);
     let stopped = st.stopped_by.take().or(cut.then_some(LOST));
-    let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
+    // A press that was on its way when lume-comp stopped answering: the user would ask for it again.
+    let doubt = if stopped == Some(LOST) { st.proof.lost_in_doubt() } else { None };
+    if let (Some(_), Some(what)) = (&doubt, st.proof.what_is_in_doubt()) {
+        st.unsettled = Some((
+            format!(
+                "BEFORE THIS (written by Lume Dive): the request before this one lost the controls in its last action ({what}). It is \
+                 UNKNOWN: it may have happened. Do not finish or repeat that request on your own. What the user asks for now is \
+                 another request, and you may do it, also when it is alike or the same.\n"
+            ),
+            Instant::now(),
+        ));
+    }
+    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -2198,6 +2213,14 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
         trace::end_turn(if ok { "completed" } else { "failed" });
     }
     Some(ok)
+}
+
+/// What the questions of a request begin with until a model has answered one: see `SharedState::unsettled`. Nothing
+/// after a while, for by then the user has seen it.
+async fn unsettled(shared: &Arc<Mutex<SharedState>>) -> String {
+    const KEPT: Duration = Duration::from_secs(600);
+    let st = shared.lock().await;
+    st.unsettled.as_ref().filter(|(_, at)| at.elapsed() < KEPT).map(|(words, _)| words.clone()).unwrap_or_default()
 }
 
 /// Writes down where the time of the typed request went. `false` when there is none.
@@ -2608,6 +2631,7 @@ async fn start_prompt_turn(
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
+        let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
         tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
@@ -2630,6 +2654,9 @@ async fn start_prompt_turn(
                     drop(at_work.take());
                     let on = still_on(&st, turn, epoch, &cancel_rx);
                     let ok = ok && on;
+                    if ok {
+                        st.unsettled = None;
+                    }
                     let summary = if ok {
                         summary
                     } else if on {
@@ -2675,6 +2702,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no known element is at that point", "o Dive não reconheceu nada naquele ponto da tela"),
     ("refused: the target changed or went away since the screen was read", "o alvo mudou ou sumiu antes do clique"),
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
+    ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
     (PICTURE_OLD, ALWAYS_ANOTHER),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
@@ -2731,6 +2759,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
+const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
+const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
@@ -2769,7 +2799,7 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if quoted("\" lost the keyboard while the text was typed") {
         "o campo perdeu o teclado no meio da digitação, e parte do texto pode ter ido para outro lugar"
     } else if quoted("\" does not show the requested text (") {
-        "o texto não ficou como pedido no campo"
+        if error.ends_with("Enter was not pressed") { NOT_WHOLE } else { WRITTEN_IN_PART }
     } else if ["element ", "the target window was closed", "window geometry changed"].iter().any(|b| error.starts_with(b)) {
         "o alvo não está mais na tela, ou não foi encontrado"
     } else if error == TERMINALS_OFF {
@@ -2825,9 +2855,12 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
     }
-    if why == LEFT_WRITTEN {
+    if [LEFT_WRITTEN, NOT_WHOLE].contains(&why) {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
+    }
+    if why == WRITTEN_IN_PART {
+        return format!("{}. Confira na tela.", first_up(why));
     }
     match (is_for_the_user(error), what) {
         (true, Some(what)) => format!("O Dive não fez isto: {what}. Motivo: {why}. {BY_HAND}"),
@@ -2935,7 +2968,7 @@ fn open_words(open: &FastOpenSpec, prompt: &str) -> String {
     // An address may carry a password or a path: it is never repeated.
     match open.app.as_deref().filter(|app| was_said(app, prompt)) {
         Some(app) => format!("abrir {}", quoted(app)),
-        None if open.app.is_none() && open.url.is_some() => "abrir esse endereço".into(),
+        None if open.url.is_some() => "abrir esse endereço".into(),
         None => "abrir o app".into(),
     }
 }
@@ -3018,6 +3051,7 @@ pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read bac
 /// A text that went out while no text field had the keyboard, in an app that says which one has it.
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
 const NO_WINDOW: &str = ", mas não vi a janela";
+const NO_PAGE: &str = ", mas não vi a página";
 const NO_REACTION: &str = ", mas não vi a janela responder";
 /// After a scroll nobody could follow: the page may be where it was.
 const UNMEASURED: &str = ", mas não deu para medir se a página andou";
@@ -3251,7 +3285,12 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     let changed = report.changed.as_deref().unwrap_or_default();
     let after = report.scene.as_deref();
     let title = after.map(|s| s.title.as_str()).filter(|t| !t.trim().is_empty());
-    let seen = if changed.starts_with("the page changed") {
+    let seen = if changed == proof::GIVEN {
+        // The text is not in the list of the screen, so what was expected there says nothing against it.
+        Some("O campo ficou vazio depois do Enter.".into())
+    } else if changed == proof::GIVEN_AND_TOLD {
+        None
+    } else if changed.starts_with("the page changed") {
         title.map(|_| "A página mudou.".into())
     } else if changed.starts_with("another window") {
         title.map(|_| "Outra janela veio para a frente.".into())
@@ -3338,7 +3377,7 @@ impl TurnLog {
     /// The effect of the last press showed later. Says whether that was all there was to know.
     fn showed(&mut self) -> bool {
         if let Some(last) = self.done.last_mut() {
-            *last = last.replace(NO_REACTION, "").replace(NO_WINDOW, "");
+            *last = last.replace(NO_REACTION, "").replace(NO_WINDOW, "").replace(NO_PAGE, "");
         }
         let settled = std::mem::take(&mut self.only_last);
         if settled {
@@ -3564,11 +3603,11 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         let st = &mut *shared.lock().await;
         is_as_asked(&st.wm_state, action, was) && st.proof.came()
     } else {
-        if app.as_ref().is_some_and(|bin| !may_be_of(&now.app_id, bin)) {
+        if app.as_ref().is_some_and(|bin| if *site { !may_show_site(&now.app_id, bin) } else { !may_be_of(&now.app_id, bin) }) {
             return false;
         }
         let changed = now.change_since(before);
-        let page = *site && changed.starts_with("the page changed from ") && crate::actions::is_browser(&now.app_id);
+        let page = *site && changed.starts_with("the page changed from ") && is_another_page(&before.title, &now.title);
         let proof = &mut shared.lock().await.proof;
         if page { proof.came() } else { proof.settle(&changed) }
     };
@@ -3683,8 +3722,13 @@ async fn run_plan(
             });
             log.done_raw.push("open: its window is in front".into());
         } else {
-            log.done.push(format!("mandei {what}{NO_WINDOW}"));
-            log.done_raw.push("open: started, but no window of it came up yet".into());
+            let (unseen, raw) = if open.url.is_some() {
+                (NO_PAGE, "open: asked for, but no page of it came up yet")
+            } else {
+                (NO_WINDOW, "open: started, but no window of it came up yet")
+            };
+            log.done.push(format!("mandei {what}{unseen}"));
+            log.done_raw.push(raw.into());
             effect = Effect::Unseen;
             if !steps.is_empty() {
                 // They were meant for that app, not for the window in front now.
@@ -3747,7 +3791,12 @@ async fn run_plan(
             let read = is_read(&steps[steps_behind(i, &steps)], report.saw.get(i), scene, report.scene.as_deref());
             let nowhere = report.saw.get(i).is_some_and(|saw| saw.nowhere) && line.starts_with("typed ");
             astray |= nowhere;
-            log.done.push(if nowhere { format!("mandei o texto, mas {NOWHERE}") } else { told(line, read, prompt) });
+            let sent = i + 1 == report.done.len() && line.starts_with("typed the text and pressed Enter") && report.changed.as_deref() == Some(proof::GIVEN);
+            log.done.push(match (nowhere, sent) {
+                (true, _) => format!("mandei o texto, mas {NOWHERE}"),
+                (_, true) => "enviei o texto".into(),
+                _ => told(line, read, prompt),
+            });
             log.done_raw.push(line.clone());
         }
         let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
@@ -3841,10 +3890,28 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
     let face = |wm: &WmState| front(wm).map(|w| (w.id, w.title));
     let bin = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists).map(|launch| launch.bin).unwrap_or_default();
     // Without an address there is nothing more to wait for than the window it has.
+    let program = bin.clone();
     let there = open.url.is_none() && front(before).is_some_and(|w| is_window_of(&w.app_id, &bin));
     if there && alone {
         return Some(Came::Before);
     }
+    let site = open.url.is_some();
+    // The window had an empty tab since: whatever fills it is the page, also the same one again.
+    let mut emptied = false;
+    let mut shows = move |now: &WmState, was: &WmState| {
+        let own = front(now).map(|w| w.id);
+        let mut pages = now.windows.iter().filter_map(|w| was.windows.iter().find(|b| b.id == w.id).map(|b| (w, b)));
+        pages.any(|(w, b)| {
+            // With steps to come, only the one in front will do.
+            let in_front = own.as_ref() == Some(&w.id);
+            if !may_show_site(&w.app_id, &bin) || !in_front && !alone {
+                return false;
+            }
+            let blank = page_of(&w.title).is_empty();
+            emptied |= in_front && blank && !page_of(&b.title).is_empty();
+            !blank && (in_front && (emptied || front(was).map(|f| f.id) != own) || is_another_page(&b.title, &w.title))
+        })
+    };
     let epoch = task_gen(shared).await;
     let halt = { Arc::clone(&shared.lock().await.halt) };
     let deadline = Instant::now() + if there { WINDOW_PATIENCE } else { APP_PATIENCE };
@@ -3856,14 +3923,40 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
         }
         refresh_windows(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
-        let in_front = front(&now).is_some_and(|w| may_be_of(&w.app_id, &bin)) && face(&now) != face(before);
-        if in_front || now.windows.iter().any(|w| may_be_of(&w.app_id, &bin) && !before.windows.iter().any(|b| b.id == w.id)) {
+        let shown = if site { shows(&now, before) } else { front(&now).is_some_and(|w| may_be_of(&w.app_id, &program)) && face(&now) != face(before) };
+        if shown || now.windows.iter().any(|w| (if site && crate::actions::is_browser(&w.app_id) { may_show_site(&w.app_id, &program) && !page_of(&w.title).is_empty() } else { may_be_of(&w.app_id, &program) }) && !before.windows.iter().any(|b| b.id == w.id)) {
             return Some(Came::Now);
         }
         if Instant::now() >= deadline {
             return there.then_some(Came::Before);
         }
     }
+}
+
+/// The page that the title of a browser window names. Empty while there is none, as in a tab that was just opened.
+/// Without counters and clocks, which change by themselves.
+fn page_of(title: &str) -> String {
+    const NONE: &[&str] = &["untitled", "sem título", "new tab", "nova guia", "nova aba", "novo separador", "about:blank", "loading", "loading…", "loading...", "carregando", "carregando…", "carregando..."];
+    const BROWSERS: &[&str] = &[
+        "mozilla firefox", "firefox", "firefox nightly", "firefox developer edition", "google chrome", "chrome", "chromium", "brave", "microsoft edge", "vivaldi",
+        "librewolf", "opera", "zen browser",
+    ];
+    let title = [" - ", " — ", " – "].iter().find_map(|dash| title.rsplit_once(dash).filter(|(_, app)| crate::actions::is_browser(app))).map_or(title, |(page, _)| page);
+    let words = title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic));
+    let page = words.collect::<Vec<_>>().join(" ").to_lowercase();
+    if NONE.iter().chain(BROWSERS).any(|name| *name == page) { String::new() } else { page }
+}
+
+fn is_another_page(before: &str, now: &str) -> bool {
+    let now = page_of(now);
+    !now.is_empty() && now != page_of(before)
+}
+
+/// Whether a window may be the one where `bin` shows an address: of a browser, and of that one when it has a name.
+/// A Chromium goes by the name of Chrome on some systems, and tells its own.
+fn may_show_site(app_id: &str, bin: &str) -> bool {
+    let chrome = |name: &str| name.to_lowercase().contains("chrom");
+    crate::actions::is_browser(app_id) && (may_be_of(app_id, bin) || chrome(app_id) && chrome(bin))
 }
 
 /// The same where nobody knows how the windows of the program are called: an alias of the user, or an
@@ -4100,7 +4193,7 @@ async fn run_claude_skydive_loop(
     turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) -> Option<Climb> {
-    let mut log = TurnLog::default();
+    let mut log = TurnLog { note: unsettled(&shared).await, ..TurnLog::default() };
     // The tries the Fast loop has for an action that failed are gone, or its looks are with more to do.
     let mut gave_up = false;
     let mut shown = false;
@@ -4233,6 +4326,9 @@ async fn run_claude_skydive_loop(
             }
         };
         drop(time);
+        if answer.is_ok() {
+            shared.lock().await.unsettled = None;
+        }
         shared.lock().await.times.model(epoch, spent);
         // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -5707,6 +5803,9 @@ pub(crate) mod tests {
 
     mod typing_together;
 
+    /// The sockets of compositors that press an Enter and never answer to it.
+    static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
     fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -5770,6 +5869,10 @@ pub(crate) mod tests {
                             if let Some(wait) = wait {
                                 tokio::time::sleep(wait).await;
                             }
+                        }
+                        let enter = || req["ops"].as_array().is_some_and(|ops| ops.iter().any(|op| op["keys"][0] == "Return"));
+                        if req["op"] == "dive_input" && enter() && SILENT_ENTER.lock().unwrap().contains(&socket) {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
                         }
                         let reply = match req["op"].as_str() {
                             Some("snapshot") => match screen {
@@ -12173,7 +12276,7 @@ sys.stdin.read()
         for (i, (action, what)) in [
             (json!({ "open": { "url": secret } }), "abrir esse endereço"),
             (json!({ "open": { "url": "file:///home/ana/.ssh/id_rsa" } }), "abrir esse endereço"),
-            (json!({ "open": { "app": "some-tool", "url": secret } }), "abrir o app"),
+            (json!({ "open": { "app": "some-tool", "url": secret } }), "abrir esse endereço"),
             (json!({ "window": { "type": "focus_window", "id": "2" } }), "trazer a janela para a frente"),
             (json!({ "window": { "type": "restore_window", "id": "2" } }), "restaurar a janela"),
             (json!({ "ops": [{ "type": "key", "key": "bad senha" }] }), "apertar uma tecla"),
@@ -13269,6 +13372,77 @@ sys.stdin.read()
                     }
                 }
             }
+        }
+
+        /// What is seen of `open` when the windows go from the first of `states` through the others.
+        async fn comes(name: &str, open: Value, alone: bool, states: &[&[(&str, &str, &str)]]) -> (Option<Came>, Duration) {
+            let all: Vec<WmState> = states
+                .iter()
+                .map(|windows| {
+                    let at = |(i, (id, app, title)): (usize, &(&str, &str, &str))| WmWindow { title: (*title).into(), ..window(id, app, (0, 0, 800, 600), i == 0) };
+                    WmState { windows: windows.iter().enumerate().map(at).collect(), focused_window: windows.first().map(|w| w.0.into()), ..WmState::default() }
+                })
+                .collect();
+            let (sock, _) = fake_comp_showing(&format!("comes-{name}"), "ok", all.iter().skip(1).cloned().map(Some).collect());
+            let shared = acting(&sock);
+            let open: FastOpenSpec = serde_json::from_value(open).unwrap();
+            let began = Instant::now();
+            (came_up(&shared, &all[0], &open, &DiveConfig::default(), alone).await, began.elapsed())
+        }
+
+        #[tokio::test]
+        async fn a_site_is_open_when_its_page_shows_in_the_browser_that_was_there() {
+            let site = || json!({ "app": "chrome", "url": "https://loja.test/" });
+            let any = || json!({ "url": "https://loja.test/" });
+            let here = ("1", "google-chrome", "Diário - Google Chrome");
+            let same = |title: &'static str| ("1", "google-chrome", title);
+            let editor = ("2", "org.gnome.TextEditor", "Notas");
+            let seen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 8] = [
+                ("tab", site(), false, &[&[here], &[same("Untitled - Google Chrome")], &[same("Loja - Google Chrome")]]),
+                ("chromium", site(), false, &[&[("1", "chromium", "Diário - Chromium")], &[("1", "chromium", "Loja - Chromium")]]),
+                ("default", any(), false, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Loja — Mozilla Firefox")]]),
+                // the page it was on already, once more
+                ("again", site(), false, &[&[here], &[same("Untitled - Google Chrome")], &[here]]),
+                ("front", site(), false, &[&[editor, here], &[here, editor]]),
+                // asked for alone, it may stay behind
+                ("behind", site(), true, &[&[editor, here], &[editor, same("Loja - Google Chrome")]]),
+                ("window", site(), false, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor], &[("3", "google-chrome", "Loja - Google Chrome"), editor]]),
+                ("window-chromium", site(), false, &[&[editor], &[("3", "chromium", "Loja - Chromium"), editor]]),
+            ];
+            for (name, open, alone, states) in seen {
+                let (came, took) = comes(name, open, alone, states).await;
+                assert_eq!(came, Some(Came::Now), "{name}");
+                assert!(took < Duration::from_millis(600), "{name}: the wait ends with it: {took:?}");
+            }
+            let unseen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 11] = [
+                // a window of its own, for an address that hangs
+                ("window-blank", site(), true, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor]]),
+                ("firefox-blank", any(), true, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Mozilla Firefox")]]),
+                ("chrome-blank", site(), true, &[&[here], &[same("Google Chrome")]]),
+                ("nothing", site(), true, &[&[here], &[here]]),
+                // an address that hangs
+                ("blank", site(), true, &[&[here], &[same("Untitled - Google Chrome")]]),
+                ("counter", site(), true, &[&[same("(1) Correio - Google Chrome")], &[same("(2) Correio - Google Chrome")]]),
+                ("clock", site(), true, &[&[same("Ponto 10:31:07 - Google Chrome")], &[same("Ponto 10:31:08 - Google Chrome")]]),
+                // the steps are for the page in front
+                ("steps", site(), false, &[&[editor, here], &[editor, same("Loja - Google Chrome")]]),
+                ("other-browser", site(), true, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Loja — Mozilla Firefox")]]),
+                ("other-app", any(), true, &[&[editor], &[("2", "org.gnome.TextEditor", "Notas novas")]]),
+                // no address, so nothing of this counts
+                ("app", json!({ "app": "firefox" }), false, &[&[here], &[same("Loja - Google Chrome")]]),
+            ];
+            for (name, open, alone, states) in unseen {
+                assert_eq!(comes(name, open, alone, states).await.0, None, "{name}");
+            }
+        }
+
+        #[test]
+        fn an_address_is_told_as_one() {
+            let open = |raw: Value| serde_json::from_value::<FastOpenSpec>(raw).unwrap();
+            // the name of the browser is of the model
+            assert_eq!(open_words(&open(json!({ "app": "chrome", "url": "https://loja.test/" })), "abre a loja"), "abrir esse endereço");
+            assert_eq!(open_words(&open(json!({ "app": "chrome", "url": "https://loja.test/" })), "abre a loja no chrome"), "abrir \"chrome\"");
+            assert_eq!(open_words(&open(json!({ "app": "notas" })), "abre aquilo"), "abrir o app");
         }
 
         #[tokio::test]

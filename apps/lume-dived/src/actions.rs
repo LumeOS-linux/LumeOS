@@ -30,7 +30,8 @@ use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANG
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
-use crate::scene::{Element, Rect, Scene, scene_event};
+use crate::router::normalize_pt;
+use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -53,6 +54,8 @@ const PICTURE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Time an app gets to react before the first look.
 const FIRST_LOOK: Duration = Duration::from_millis(220);
 const LOOK_EVERY: Duration = Duration::from_millis(90);
+/// Looks in a row that have to find a field empty after its Enter.
+const EMPTY_LOOKS: u32 = 3;
 /// Failures in a row after which the assistant must stop and tell the user.
 const MAX_FAILURES: usize = 3;
 
@@ -385,6 +388,8 @@ struct Hand {
     typed: bool,
     /// The windows that were there before the last click or key, and their processes.
     known: Vec<(String, u32)>,
+    /// This step ended with an Enter whose field says what became of the text.
+    entered: Option<Entered>,
 }
 
 #[derive(Debug)]
@@ -583,7 +588,7 @@ enum Expect {
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>) -> String {
-    let after = settle(shared, before, Expect::Window).await;
+    let after = settle(shared, before, Expect::Window, None).await;
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -597,10 +602,118 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
     read_scene(shared, &wm).await
 }
 
+/// An Enter that ended a text, which its field held whole right before.
+struct Entered {
+    field: Element,
+    text: String,
+    window: String,
+    title: String,
+    /// `SharedState::sent` with this Enter as the last thing that went out.
+    sent: u64,
+    /// The texts and notices from before the Enter. `None` when the app does not tell.
+    words: Option<WordsShown>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Given {
+    /// Nothing to go by: the screen decides as for any other Enter.
+    No,
+    /// The field gave the text away, and nothing came up that may be a refusal.
+    Sent,
+    /// It did, and something came up that has to be read.
+    Told,
+}
+
+impl Entered {
+    /// Whether the same field, in the same window and page, is there and empty, with nothing sent since.
+    async fn is_empty(&self, shared: &Arc<Mutex<SharedState>>, now: &Scene) -> bool {
+        let same = now.window_id == self.window
+            && now.title == self.title
+            && !now.loading
+            && now.elements.iter().any(|e| e.obj == self.field.obj && e.is_editable() && !e.is_password());
+        if !same {
+            return false;
+        }
+        let client = { shared.lock().await.scene_client.clone() };
+        client.read_text(&self.field).await.is_some_and(|text| text.trim().is_empty())
+            // Another batch may have emptied it.
+            && shared.lock().await.sent() == self.sent
+    }
+
+    async fn given(&self, shared: &Arc<Mutex<SharedState>>, before: &Scene, now: &Scene) -> Given {
+        if !self.is_empty(shared, now).await {
+            return Given::No;
+        }
+        let client = { shared.lock().await.scene_client.clone() };
+        let new = match &self.words {
+            Some(words) => client.words_since(now, words).await,
+            None => None,
+        };
+        let asks_to_sign_in = |scene: &Scene| scene.elements.iter().any(|e| e.is_password() && !e.offscreen);
+        let given = match new {
+            _ if asks_to_sign_in(now) && !asks_to_sign_in(before) => Given::Told,
+            _ if now.appeared_since(before).iter().any(|e| e.obj != self.field.obj && may_refuse(&e.name, &self.text)) => Given::Told,
+            Some(new) if new.iter().any(|words| stands_in_the_way(words, &self.text)) => Given::Told,
+            Some(_) => Given::Sent,
+            None => Given::No,
+        };
+        trace::emit("enter.given", json!({ "given": format!("{given:?}"), "words": self.words.is_some() }));
+        given
+    }
+}
+
+/// What an app says of a text that it does not take, in whole words without accents. With `*` it is only the beginning
+/// of a word. One that is common in a conversation stands with the words around it.
+const REFUSALS: &[&str] = &[
+    "erro", "erros", "errad*", "falh*", "problema*", "invalid*", "recus*", "rejeit*", "negad*", "bloquead*", "expirou", "expirad*", "excedeu", "excedid*",
+    "obrigatori*", "preencha", "indisponivel", "desconectad*", "offline", "captcha", "robo", "reenviar", "reenvie", "aguarde", "espere", "permissao", "autorizad*",
+    "administrador*", "nao envi*", "nao foi envi*", "nao foi entreg*", "nao entreg*", "nao foi possivel", "nao e possivel", "nao pode ser", "nao pode envi*",
+    "nao conseguimos", "nao encontrad*", "muito long*", "muito grande", "rapido demais", "muitas mensagens", "limite de", "atingiu o limite", "sem internet",
+    "sem conexao", "sem sinal", "tente novamente", "tente de novo", "tentar novamente", "tentar de novo", "tente mais tarde", "faca login", "fazer login",
+    "entre na sua conta", "entrar na conta", "entrar com", "iniciar sessao", "sessao terminou",
+    "error", "errors", "fail*", "invalid", "wrong", "problem", "unable", "couldn t", "could not", "can t", "cannot", "not sent", "not deliver*", "not allowed",
+    "not found", "not authorized", "no permission", "too many", "too long", "too fast", "slow down", "try again", "try later", "retry", "resend", "required",
+    "denied", "rejected", "blocked", "expired", "exceeded", "unavailable", "disconnected", "no connection", "no internet", "please wait", "sign in", "log in", "robot",
+];
+
+/// What a notice says when all went well.
+const TAKEN: &[&str] = &["enviad*", "entregue", "recebid*", "recebemos", "sent", "delivered", "received"];
+
+/// Whether `said` has one of `signs`. Both are normalized, and what counts is a whole word, or its beginning.
+fn has_sign(said: &str, signs: &[&str]) -> bool {
+    let said = format!(" {said} ");
+    signs.iter().any(|sign| match sign.strip_suffix('*') {
+        Some(begins) => said.contains(&format!(" {begins}")),
+        None => said.contains(&format!(" {sign} ")),
+    })
+}
+
+/// Whether a page that says this after an Enter may be refusing the text. In doubt it does: that costs a look,
+/// and the other mistake is telling the user that something went out. The text itself, now in the
+/// conversation, says nothing, and neither does a piece of it.
+fn may_refuse(said: &str, text: &str) -> bool {
+    let (said, text) = (normalize_pt(said), normalize_pt(text));
+    let refuses = |said: &str| has_sign(said, REFUSALS);
+    if !refuses(&said) {
+        return false;
+    }
+    let (padded, whole) = (format!(" {said} "), format!(" {text} "));
+    let piece = said == text || said.contains(' ') && whole.contains(&padded);
+    !piece && !(refuses(&text) && !refuses(&padded.replace(&whole, " ")))
+}
+
+/// Whether something that is there after the Enter has to be read before anybody says that the text was sent.
+fn stands_in_the_way(words: &Words, text: &str) -> bool {
+    let told = normalize_pt(&words.said);
+    // A notice that was there and has not changed may still say why: "Sem conexão".
+    may_refuse(&words.said, text) || words.notice && !words.old && told != normalize_pt(text) && !has_sign(&told, TAKEN)
+}
+
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
 /// A stop ends the wait at once, with the last thing seen.
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect) -> Arc<Scene> {
+/// An Enter that emptied its field ends it too: a chat may show nothing else.
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect, entered: Option<&Entered>) -> Arc<Scene> {
     let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
     let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
@@ -627,7 +740,16 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
             // Suggestions below a field come and go by themselves.
             || now.appeared_since(before).len() > if expect == Expect::Page { 3 } else { 0 }
     };
+    let mut empty = 0;
     while !reacted(&scene) && started.elapsed() < patience {
+        if let Some(entered) = entered {
+            // Again and again: a page that refuses the text may put it back.
+            let looked = or_stopped(entered.is_empty(shared, &scene), &stopped).await;
+            empty = if looked == Some(true) { empty + 1 } else { 0 };
+            if empty == EMPTY_LOOKS {
+                return scene;
+            }
+        }
         scene = match take(LOOK_EVERY).await { Some(scene) => scene, None => return scene };
     }
     if !scene.loading && scene.content() == before.content() {
@@ -1085,7 +1207,7 @@ struct Patience {
 const LONG: usize = 500;
 
 /// Turned down before any of the text is typed.
-const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here cannot be read back, so nothing was typed. \
+const LINE_BREAK: &str = "a line break here is an Enter, which sends the text up to there in a conversation, so nothing was typed. \
      If the user asked for lines, a list or paragraphs, do NOT put it all in one line: answer that it could not be written \
      here. Only when they did not, write it without line breaks";
 
@@ -1126,8 +1248,11 @@ impl Patience {
         if length < LONG {
             return Self { still: TEXT_TIMEOUT, most: TEXT_TIMEOUT, between: Duration::from_millis(15) };
         }
-        let still = TEXT_TIMEOUT * 3;
-        Self { still, most: (still + Duration::from_micros(600) * u32::try_from(length).unwrap_or(u32::MAX)).min(AT_MOST), between: Duration::from_millis(100) }
+        let letters = u32::try_from(length).unwrap_or(u32::MAX);
+        // A page that is busy with its keys says nothing new of the field until it is through with them: 5000
+        // letters, and 5 s of the same 8 on the screen.
+        let still = (TEXT_TIMEOUT * 3 + Duration::from_millis(1).saturating_mul(letters)).min(Duration::from_secs(10));
+        Self { still, most: (TEXT_TIMEOUT * 3 + Duration::from_micros(600).saturating_mul(letters)).max(still + TEXT_TIMEOUT).min(AT_MOST), between: Duration::from_millis(100) }
     }
 }
 
@@ -1305,7 +1430,8 @@ async fn type_into(
     let replace = replaces(element);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
 
-    let before = client.read_text(element).await;
+    // A password is not read before either.
+    let before = if secret { None } else { client.read_text(element).await };
     let empty = before.as_ref().is_some_and(String::is_empty);
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
@@ -1377,11 +1503,26 @@ fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
 }
 
+fn has_lines(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+/// Whether nothing of `text` was sent when its step failed with `err`. With lines nobody knows: each of them may
+/// have been an Enter.
+fn only_enter_is_missing(err: &str, text: &str) -> bool {
+    let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && (err.ends_with(NOT_PRESSED) || err.ends_with(THERE));
+    left && !has_lines(text)
+}
+
+/// The end of an error after which nobody has to ask whether the Enter went out.
+const NOT_PRESSED: &str = "; Enter was not pressed";
+const THERE: &str = " characters there)";
+
 /// The error when a field does not hold what was typed. What it shows is not repeated: it may be
 /// what was typed, or a secret of its own, and the error goes to the model and the trace.
 fn not_shown(field: &str, shown: &str) -> String {
     format!(
-        "\"{field}\" does not show the requested text ({} characters there); Enter was not pressed",
+        "\"{field}\" does not show the requested text ({}{THERE}{NOT_PRESSED}",
         shown.chars().count()
     )
 }
@@ -1602,6 +1743,7 @@ async fn steps_now(
         }
         hand.sent = shared.lock().await.sent();
         hand.saw = Saw::default();
+        hand.entered = None;
         let ran = run_step(shared, step, reason.as_deref(), space, actor, &mut hand, began.take()).await;
         match ran {
             Ok(line) => {
@@ -1616,7 +1758,7 @@ async fn steps_now(
             }
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
-                let typed = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) && matches!(step, Step::Type { .. });
+                let typed = matches!(step, Step::Type { text, .. } if only_enter_is_missing(&err, text));
                 hand.saw.typed = typed;
                 let sent = !typed && shared.lock().await.sent() != hand.sent;
                 // The windows are not the ones it saw: another look is all it takes.
@@ -1631,17 +1773,26 @@ async fn steps_now(
         expect = expectation(step, hand.last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            now = settle(shared, &now, expect).await;
+            // Its target would be looked for on a page that is about to leave.
+            now = settle(shared, &now, expect, None).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect).await;
+    let entered = hand.entered.take().filter(|_| report.ok());
+    let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
+    }
+    if let Some(entered) = &entered {
+        changed = match entered.given(shared, &now, &after).await {
+            Given::Sent => proof::GIVEN.into(),
+            Given::Told => proof::GIVEN_AND_TOLD.into(),
+            Given::No => changed,
+        };
     }
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
@@ -1790,6 +1941,10 @@ async fn run_step(
             glide::scroll(shared, (x, y), &window, *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
+            if has_lines(text) {
+                // In a conversation it would send the text up to there, and in a field too.
+                return Err(LINE_BREAK.into());
+            }
             // Of a step that says where, the text goes there. Without one, to the window that is in front now.
             let mut own = None;
             if !at.is_empty() {
@@ -1848,10 +2003,6 @@ async fn run_step(
                 let latest = { shared.lock().await.scene_client.clone() }.latest().await;
                 #[cfg(test)]
                 let latest = tests::screen().or(latest);
-                if text.contains(['\n', '\r']) {
-                    // It would send the text up to there, and nobody could look before.
-                    return Err(LINE_BREAK.into());
-                }
                 hand.saw.nowhere = latest.as_ref().is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
                 type_all(shared, None, text, &window).await.map_err(said)?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
@@ -1866,11 +2017,35 @@ async fn run_step(
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
             ensure_focus(shared, &window, &element).await.map_err(said)?;
-            let shown = type_into(shared, &window, &element, text).await.map_err(said)?;
+            // Meanwhile, so that the Enter waits for nothing more.
+            let words = async {
+                let client = { shared.lock().await.scene_client.clone() };
+                let scene = client.latest().await;
+                #[cfg(test)]
+                let scene = tests::screen().or(scene);
+                let scene = scene.filter(|scene| *submit && !element.is_password() && scene.window_id == window.id)?;
+                client.words_shown(&scene).await
+            };
+            let (shown, words) = tokio::join!(type_into(shared, &window, &element, text), words);
+            // Nobody asked for an Enter: that it was not pressed is no news.
+            let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
             let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
             let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
+            let whole = typed.read && !text.trim().is_empty();
+            let (sent, title) = {
+                let st = shared.lock().await;
+                (st.sent() + 1, st.wm_state.windows.iter().find(|w| w.id == window.id).map(|w| w.title.clone()))
+            };
             enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
+            hand.entered = title.filter(|_| *submit && whole).map(|title| Entered {
+                field: element,
+                text: text.clone(),
+                window: window.id.clone(),
+                title,
+                sent,
+                words,
+            });
             Ok(typed_line(*submit))
         }
         Step::Keys { keys } => {
@@ -2042,6 +2217,52 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[test]
+    fn what_a_page_says_when_it_takes_no_text_is_known() {
+        for said in [
+            "Algo deu errado.", "Ocorreu um problema", "Aguarde 30 segundos", "Você está enviando mensagens rápido demais", "Você não tem permissão", "Não autorizado",
+            "Somente administradores podem enviar mensagens", "Usuário não encontrado", "Mensagem muito longa", "Sem internet", "Too many messages", "Slow down!", "Not allowed",
+            "Message is too long", "Something went wrong", "Couldn't send", "Não foi possível enviar", "Sua mensagem não foi enviada: faltou o número do pedido.", "Faça login para continuar",
+        ] {
+            assert!(may_refuse(said, "bom dia"), "{said}");
+        }
+        for said in ["encerrou", "vou entrar agora", "tente chegar cedo", "de novo não", "no limite", "Lida às 10:32", "Digitando…", "Hoje", "bom dia"] {
+            assert!(!may_refuse(said, "bom dia"), "{said}");
+        }
+        // the text itself, a piece of it, and a refusal that repeats it
+        assert!(!may_refuse("deu erro", "olha, deu erro aí") && !may_refuse("Ana: deu erro, 10:32", "deu erro"));
+        assert!(may_refuse("Erro ao enviar: deu erro", "deu erro") && may_refuse("Erro", "deu erro"));
+    }
+
+    #[test]
+    fn a_text_with_lines_may_have_been_sent_in_part() {
+        for err in [not_shown("Mensagem", "café"), CHECK_BEFORE_ENTER.into(), format!("{ENTER_LEFT}: busy")] {
+            assert!(only_enter_is_missing(&err, "arroz"), "{err}");
+            assert!(!only_enter_is_missing(&err, "arroz\ncafé") && !only_enter_is_missing(&err, "arroz\rcafé"), "{err}");
+        }
+        assert!(!only_enter_is_missing("\"Mensagem\" did not receive keyboard focus", "arroz"));
+    }
+
+    #[tokio::test]
+    async fn a_page_busy_with_a_long_text_is_waited_for() {
+        // measured on Chromium: 5000 letters, and the field said 8 of them for 5 s. Here fewer, at the same pace
+        let text = "x".repeat(1500);
+        let field = |ready: u64| {
+            let began = Instant::now();
+            let text = text.clone();
+            move || {
+                let shown = if began.elapsed() < Duration::from_millis(ready) { text[..8].to_string() } else { text.clone() };
+                async move { Some(shown) }
+            }
+        };
+        let patience = Patience::of(&text);
+        assert!(matches!(watch_field(&field(2200), &|s: &String| *s == text, &|| false, &patience, true).await, Field::Holds(_)));
+        for letters in [500, 5000, 20_000, 1_000_000] {
+            let patience = Patience::of(&"x".repeat(letters));
+            assert!(patience.still <= Duration::from_secs(10) && patience.most > patience.still, "{letters}");
+        }
     }
 
     #[test]

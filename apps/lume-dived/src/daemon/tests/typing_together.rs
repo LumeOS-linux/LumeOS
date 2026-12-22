@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::actions::tests::describe_screen;
-use crate::scene::tests::{FIELD, element};
+use crate::proof::{GIVEN, GIVEN_AND_TOLD};
+use crate::scene::tests::{FIELD, WORDS, element, says};
 use crate::scene::{Element, Scene};
 
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
@@ -27,6 +28,7 @@ struct App {
     moves: Option<Moves>,
     /// Each text finds the field empty, as in a chat that was just opened.
     empties: bool,
+    after: AfterEnter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,7 +41,34 @@ enum Moves {
     BeforeTheEnter,
 }
 
-const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false };
+/// What becomes of a text once Enter went out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum AfterEnter {
+    Stays,
+    Leaves,
+    /// The page puts it back a moment later.
+    ComesBack,
+    /// Another batch went out, and it may be what emptied the field.
+    AnotherBatch,
+    /// The field goes too, and the window has the same title.
+    FieldLeaves,
+    /// Another window takes the front.
+    OtherWindow,
+    /// The page asks to sign in.
+    SignIn,
+    /// This comes up, as a notice or in the page.
+    Says(&'static str, bool),
+    /// The status bar, which was there, said the first and now says the second.
+    Status(&'static str, &'static str),
+    /// A button of this name comes up.
+    Button(&'static str),
+}
+
+const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false, after: AfterEnter::Stays };
+
+fn status(said: &str) -> crate::scene::Words {
+    crate::scene::Words { said: said.into(), ..says("status", true) }
+}
 
 struct Typing {
     shared: Arc<Mutex<SharedState>>,
@@ -55,14 +84,38 @@ impl Typing {
         // an editor that has the keyboard, or a field of one line, which is typed again when it shows something else
         let line = if app.moves == Some(Moves::BeforeTheSecondTry) { 1 << 26 } else { 1 << 17 };
         scene.elements = vec![Element { id: 8, role: "text", states: 1 << 7 | 1 << 12 | line, ..element("Mensagem", 80.0, 200.0, false) }];
-        describe_screen(Some(scene));
+        describe_screen(Some(scene.clone()));
+        let way_out = shared.try_lock().unwrap().way_out();
+        let mut entered: Option<Instant> = None;
         if app.moves == Some(Moves::AfterTheClick) {
             after_inputs(&sock, 1, in_front_is("2"));
         }
         let (sent, mut began, socket) = (Arc::clone(&seen), None, sock.clone());
         let moves_at = move |when| if app.moves == Some(when) { after_inputs(&socket, 0, in_front_is("2")) };
+        WORDS.set(Some(Box::new(move || match app.after {
+            AfterEnter::Status(before, _) => vec![says("Bom dia!", false), status(before)],
+            _ => vec![says("Bom dia!", false)],
+        })));
         FIELD.set(Some(Box::new(move || {
             let all = typed(&sent).concat();
+            if app.after != AfterEnter::Stays && enters(&sent) > 0 {
+                let first = entered.is_none();
+                let since = entered.get_or_insert_with(Instant::now).elapsed();
+                let mut now = scene.clone();
+                match app.after {
+                    AfterEnter::ComesBack if since > Duration::from_millis(100) => return Some(all),
+                    AfterEnter::AnotherBatch if first => _ = way_out.fetch_add(1, Ordering::AcqRel),
+                    AfterEnter::FieldLeaves => now.elements.clear(),
+                    AfterEnter::OtherWindow => now.window_id = "2".into(),
+                    AfterEnter::SignIn => now.elements.push(Element { id: 9, role: "password", ..element("Senha", 80.0, 300.0, false) }),
+                    AfterEnter::Status(_, now) if first => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), status(now)]))),
+                    AfterEnter::Button(name) => now.elements.push(Element { id: 9, ..element(name, 80.0, 300.0, false) }),
+                    AfterEnter::Says(said, notice) if first => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), says(said, notice)]))),
+                    _ => {}
+                }
+                describe_screen(Some(now));
+                return Some(String::new());
+            }
             if all.is_empty() {
                 moves_at(Moves::BeforeTheText);
                 return Some(String::new());
@@ -93,12 +146,13 @@ impl Typing {
         let ask = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
         let reply = tokio::time::timeout(Duration::from_secs(60), dispatch_request(ask, &self.shared)).await.expect("it ends");
         FIELD.set(None);
+        WORDS.set(None);
         describe_screen(None);
         reply
     }
 
     fn enters(&self) -> usize {
-        self.sent().iter().flat_map(|r| r["ops"].as_array().unwrap().clone()).filter(|op| op["keys"][0] == "Return").count()
+        enters(&self.seen)
     }
 
     fn sent(&self) -> Vec<Value> {
@@ -108,6 +162,10 @@ impl Typing {
 
 fn batches(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
     seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_input").cloned().collect()
+}
+
+fn enters(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+    batches(seen).iter().flat_map(|r| r["ops"].as_array().unwrap().clone()).filter(|op| op["keys"][0] == "Return").count()
 }
 
 /// The pieces of text that went out, in order.
@@ -228,4 +286,223 @@ async fn a_stop_while_it_comes_in_leaves_the_enter_out() {
     let (reply, stopped) = tokio::join!(Box::pin(typing.types(&text)), stop);
     assert!(!reply.ok && typing.enters() == 0, "{:?}", reply.error);
     assert!(stopped.elapsed() < Duration::from_secs(2), "it does not go on looking: {:?}", stopped.elapsed());
+}
+
+/// What the steps say of a text whose field did `after` once Enter went out, and how long all of it took.
+async fn after_enter(after: AfterEnter, text: &str) -> (String, Duration) {
+    // a name of its own, for a socket has room for few letters
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let typing = Typing::into_an(App { after, ..SLOW }, &format!("enter-{}", NEXT.fetch_add(1, Ordering::SeqCst)));
+    let began = Instant::now();
+    let reply = typing.types(text).await;
+    assert!(reply.ok && typing.enters() == 1, "{after:?}: {:?}", reply.error);
+    (reply.payload.unwrap()["changed"].as_str().unwrap().to_string(), began.elapsed())
+}
+
+#[tokio::test]
+async fn a_field_that_gave_the_text_away_says_that_it_was_sent() {
+    let (changed, took) = after_enter(AfterEnter::Leaves, "bom dia").await;
+    assert_eq!(changed, GIVEN);
+    assert!(took < Duration::from_millis(1500), "the wait ends with it: {took:?}");
+    // the message is now in the conversation, whatever it is about
+    for said in ["bom dia", "Lida às 10:32"] {
+        assert_eq!(after_enter(AfterEnter::Says(said, false), "bom dia").await.0, GIVEN, "{said}");
+    }
+    assert_eq!(after_enter(AfterEnter::Says("deu erro aqui", false), "deu erro aqui").await.0, GIVEN);
+    // a piece of it, words that only look like a refusal, a notice that says that it went, and the status of always
+    let fine = [
+        (AfterEnter::Says("deu erro aqui", false), "olha, deu erro aqui de novo"),
+        (AfterEnter::Says("A loja encerrou às 18h, vou entrar agora", false), "bom dia"),
+        (AfterEnter::Says("Mensagem enviada", true), "bom dia"),
+        (AfterEnter::Status("Pronto", "Pronto"), "bom dia"),
+        (AfterEnter::Status("Pronto", "Mensagem enviada"), "bom dia"),
+        (AfterEnter::Button("Reagir"), "bom dia"),
+    ];
+    for (after, text) in fine {
+        assert_eq!(after_enter(after, text).await.0, GIVEN, "{after:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_field_beside_a_refusal_is_not_a_text_that_was_sent() {
+    let refusals = [("Não foi possível enviar", false), ("Mensagem inválida: tente de novo", false), ("Message not sent", false), ("Erro", false), ("Confira os dados", true)];
+    for (said, notice) in refusals {
+        let (changed, _) = after_enter(AfterEnter::Says(said, notice), "bom dia").await;
+        assert_eq!(changed, GIVEN_AND_TOLD, "{said}");
+    }
+    assert_eq!(after_enter(AfterEnter::Says("Erro ao enviar: deu erro aqui", false), "deu erro aqui").await.0, GIVEN_AND_TOLD);
+    assert_eq!(after_enter(AfterEnter::SignIn, "bom dia").await.0, GIVEN_AND_TOLD);
+    // in the status bar that was there, or there since before the Enter, and a button for another try
+    for after in [
+        AfterEnter::Status("Pronto", "Falha ao enviar"),
+        AfterEnter::Status("Pronto", "Somente leitura"),
+        AfterEnter::Status("Sem conexão", "Sem conexão"),
+        AfterEnter::Says("Mensagem não enviada", true),
+        AfterEnter::Button("Reenviar"),
+    ] {
+        assert_eq!(after_enter(after, "bom dia").await.0, GIVEN_AND_TOLD, "{after:?}");
+    }
+    assert_eq!(crate::proof::fate_of_change(GIVEN_AND_TOLD), Fate::Ran, "nobody saw it work");
+}
+
+#[tokio::test]
+async fn a_field_that_this_enter_did_not_empty_says_nothing() {
+    for after in [AfterEnter::Stays, AfterEnter::ComesBack, AfterEnter::AnotherBatch, AfterEnter::FieldLeaves, AfterEnter::OtherWindow] {
+        let (changed, _) = after_enter(after, "bom dia").await;
+        assert!(!changed.starts_with(GIVEN) && !changed.starts_with(GIVEN_AND_TOLD), "{after:?}: {changed}");
+    }
+    // nothing was in it, so nothing left it
+    let (changed, _) = after_enter(AfterEnter::Leaves, " ").await;
+    assert!(!changed.starts_with(GIVEN), "{changed}");
+}
+
+#[tokio::test]
+async fn a_password_is_never_read_and_its_empty_field_says_nothing() {
+    let typing = Typing::into_an(SLOW, "password");
+    let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+    scene.elements = vec![Element { id: 8, role: "password", states: 1 << 7 | 1 << 12 | 1 << 26, ..element("Senha", 80.0, 200.0, false) }];
+    describe_screen(Some(scene));
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&reads);
+    FIELD.set(Some(Box::new(move || {
+        count.set(count.get() + 1);
+        Some(String::new())
+    })));
+    let reply = typing.types("segredo").await;
+    assert_eq!(reads.get(), 0, "{:?}", reply.error);
+    assert!(reply.payload.is_none_or(|p| !p["changed"].as_str().unwrap_or_default().starts_with(GIVEN)));
+}
+
+/// How often the model was asked, and what the user read, when the field did `after`.
+async fn request(name: &str, after: AfterEnter) -> (usize, bool, String) {
+    let typing = Typing::into_an(App { after, ..SLOW }, name);
+    let asked = typing.sock.with_file_name("asked");
+    let _ = fs::remove_file(&asked);
+    let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+    let act = line(json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }));
+    let model = format!(
+        "while IFS= read -r l; do\necho >> '{0}'\nif [ $(wc -l < '{0}') = 1 ]; then {act}else {1}fi\ndone",
+        asked.display(),
+        line(json!({ "done": true }))
+    );
+    let claude = FakeCli::saying(name, &model);
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
+        st.events_tx.subscribe()
+    };
+    picture_taken(&typing.shared).await;
+    assert!(start_prompt_turn(&typing.shared, "manda bom dia na conversa".into(), None, None).await.ok);
+    let (ok, summary) = finished(&mut events).await;
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    assert_eq!(typing.enters(), 1, "{summary}");
+    (fs::read_to_string(&asked).unwrap().lines().count(), ok, summary)
+}
+
+#[tokio::test]
+async fn a_message_that_left_its_field_takes_one_question() {
+    let (asked, ok, said) = request("sent-once", AfterEnter::Leaves).await;
+    assert_eq!((asked, ok, said.as_str()), (1, true, "Enviei o texto. O campo ficou vazio depois do Enter."));
+    // the other way round nobody says that it was sent
+    for (name, after) in [("sent-refused", AfterEnter::Says("Não foi possível enviar", false)), ("sent-stays", AfterEnter::Stays)] {
+        let (asked, ok, said) = request(name, after).await;
+        assert_eq!((asked, ok), (2, false), "{name}: {said}");
+        assert!(!said.contains("nviei"), "{name}: {said}");
+    }
+}
+
+/// A compositor that carries out the Enter and never says so, and the request after it.
+#[tokio::test]
+async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request() {
+    let typing = Typing::into_an(SLOW, "enter-lost");
+    SILENT_ENTER.lock().unwrap().push(typing.sock.clone());
+    let asked = typing.sock.with_file_name("asked");
+    let _ = fs::remove_file(&asked);
+    let line = |plan: Value| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan.to_string() }));
+    let act = line(json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }));
+    let model = format!(
+        "while IFS= read -r l; do\nprintf '%s\\n' \"$l\" >> '{0}'\nn=$(wc -l < '{0}')\nif [ $n = 1 ]; then {act}elif [ $n = 2 ]; then sleep 5; else {1}fi\ndone",
+        asked.display(),
+        line(json!({ "say": "Não sei." }))
+    );
+    let claude = FakeCli::saying("enter-lost", &model);
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx = broadcast::channel(4096).0;
+        st.events_tx.subscribe()
+    };
+    let mut said = Vec::new();
+    for prompt in ["manda bom dia na conversa", "manda boa tarde pro Pedro", "manda boa noite pro Pedro", "e agora?"] {
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        if prompt.contains("boa tarde") {
+            // before the model has answered: the next one still has to know
+            while fs::read_to_string(&asked).unwrap().lines().count() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(dispatch_request(ClientRequest::Stop, &typing.shared).await.ok);
+        }
+        said.push(finished(&mut events).await);
+    }
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    assert_eq!(typing.enters(), 1);
+    assert_eq!(said[0], (false, "Mandei o Enter e perdi o controle antes de confirmar: confira na tela antes de pedir de novo.".into()));
+    let asked = fs::read_to_string(&asked).unwrap();
+    let asked: Vec<&str> = asked.lines().collect();
+    assert_eq!(asked.len(), 4, "{said:?}");
+    let knows = |question: &str| question.contains("lost the controls in its last action (digitar o texto e apertar Enter). It is UNKNOWN: it may have happened");
+    assert_eq!(asked.iter().map(|question| knows(question)).collect::<Vec<_>>(), [false, true, true, false], "until one was answered");
+    // another message is not held back for the one that was lost
+    assert!(asked[1].contains("you may do it, also when it is alike or the same") && !asked[1].contains("Do NOT do it again"), "{}", asked[1]);
+}
+
+#[tokio::test]
+async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
+    for (submit, told) in [
+        (true, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo."),
+        // nobody asked to send it
+        (false, "Escrevi o texto, mas o campo não mostra tudo o que escrevi. Confira na tela."),
+    ] {
+        let name = format!("part-{submit}");
+        let typing = Typing::into_an(App { most: 3, ..SLOW }, &name);
+        let plan = json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": submit }] }).to_string();
+        let claude = FakeCli::saying(&name, &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": plan })));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, "escreve bom dia na conversa".into(), None, None).await.ok);
+        let (ok, said) = finished(&mut events).await;
+        FIELD.set(None);
+        WORDS.set(None);
+        describe_screen(None);
+        assert_eq!((typing.enters(), typed(&typing.seen).len(), ok, said.as_str()), (0, 1, false, told), "typed once");
+    }
+}
+
+#[tokio::test]
+async fn a_text_of_many_lines_is_not_sent_in_pieces() {
+    let at = |target: Option<&str>, submit: bool| {
+        let mut step = json!({ "type": "type_text", "text": "arroz\nfeijão\ncafé", "submit": submit });
+        if let Some(target) = target {
+            step["target"] = json!(target);
+        }
+        vec![step]
+    };
+    for (i, steps) in [at(None, true), at(None, false), at(Some("Mensagem"), true)].into_iter().enumerate() {
+        let typing = Typing::into_an(SLOW, &format!("lines-{i}"));
+        let reply = typing.does(steps).await;
+        let error = reply.error.unwrap();
+        assert!(error.starts_with("a line break here is an Enter"), "{error}");
+        assert!(typing.sent().is_empty(), "{i}: not a letter and not a click");
+        assert_eq!(crate::proof::fate_of_failure(&error, false), Fate::Nothing, "the model may say it in one line, or that it cannot");
+    }
 }
