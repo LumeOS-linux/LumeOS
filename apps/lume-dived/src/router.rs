@@ -3,7 +3,7 @@
 //! - **Tier 0 (Reflex, <30 ms, zero LLM):** unambiguous direct physical desktop commands:
 //!   - Instant open/focus app (using user's spoken `app_aliases` like `graphee, grafi -> asterly-graphee`)
 //!   - Scroll down/up/top/bottom
-//!   - Browser & window shortcuts (back, forward, reload, new tab, close tab, fullscreen, minimize,
+//!   - Browser & window shortcuts (back, reload, new tab, close tab, fullscreen, minimize,
 //!     close window, enter, copy, paste, undo)
 //!   - Only when the whole request is one of these: any word left over goes to the model, which can ask.
 //! - **Tier 1 (Fast Vision/Action):** pre-warmed worker (~1.9s on Claude Haiku inline vision) for
@@ -358,7 +358,8 @@ fn strip_slowly<'a>(words: &[&'a str]) -> (Vec<&'a str>, bool) {
 
 /// Browser, keyboard and window shortcuts. They hit whatever has the focus, so the phrase names the thing it
 /// acts on whenever the verb alone has another reading: "volta", "avança", "confirma" and "atualiza" do not
-/// say what, and "maximiza" is not fullscreen (the daemon has no maximize yet). All of those go to the model.
+/// say what, "próxima página" may be the next page of a search or of a PDF, and "maximiza" is not fullscreen
+/// (the daemon has no maximize yet). All of those go to the model.
 fn match_shortcut_reflex(words: &[&str]) -> Option<ReflexAction> {
     struct Shortcut {
         phrases: &'static [&'static str],
@@ -369,19 +370,12 @@ fn match_shortcut_reflex(words: &[&str]) -> Option<ReflexAction> {
     const SHORTCUTS: &[Shortcut] = &[
         Shortcut {
             phrases: &[
-                "pagina anterior",
                 "volta|volte|voltar [uma] pagina",
                 "volta|volte|voltar pra|para|a [a] pagina anterior",
             ],
             keys: &["alt", "Left"],
             badge: "Back",
             reply: "Voltei.",
-        },
-        Shortcut {
-            phrases: &["proxima pagina", "avanca|avance|avancar pra|para|a [a] proxima pagina"],
-            keys: &["alt", "Right"],
-            badge: "Forward",
-            reply: "Avancei.",
         },
         Shortcut {
             phrases: &[
@@ -914,6 +908,7 @@ mod tests {
         ("atualize a página", "reflex:reload"),
         ("abra uma aba nova", "reflex:new_tab"),
         ("volta uma página", "reflex:back"),
+        ("volte para a página anterior", "reflex:back"),
         ("aperte o enter", "reflex:enter"),
         ("copie isso", "reflex:copy"),
         ("cole aqui", "reflex:paste"),
@@ -998,8 +993,9 @@ mod tests {
     #[test]
     fn words_with_more_than_one_reading_go_to_the_model() {
         for said in [
-            "volte", "go back", "avançar", "go forward", "confirmar", "confirme", "atualizar", "abre o navegador",
-            "abre o console", "aba", "janela", "pode", "por favor", "obrigado", "", "...",
+            "volte", "go back", "avançar", "go forward", "próxima página", "página anterior",
+            "avança para a próxima página", "pode avançar para a próxima página", "confirmar", "confirme",
+            "atualizar", "abre o navegador", "abre o console", "aba", "janela", "pode", "por favor", "obrigado", "", "...",
         ] {
             assert_no_reflex(said);
         }
