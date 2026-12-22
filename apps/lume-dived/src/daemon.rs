@@ -6050,6 +6050,8 @@ pub(crate) mod tests {
 
     mod typing_together;
 
+    mod after_a_step;
+
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
