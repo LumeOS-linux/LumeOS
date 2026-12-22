@@ -71,12 +71,20 @@ fn accents(settings: &serde_json::Value) -> [lume_tokens::Color; 2] {
     [true, false].map(|dark| lume_tokens::accent(settings["accent"].as_str(), dark))
 }
 
-fn read_inputs() -> Inputs {
-    let settings: serde_json::Value = std::fs::read_to_string(format!("{}/.config/lumeos/settings.json", home()))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let accents = accents(&settings);
+/// settings.json; an empty one when there is none. One that is there and
+/// cannot be read says nothing of what was chosen: an error, and the themes
+/// stay as they are.
+fn read_settings() -> Result<serde_json::Value, String> {
+    let path = format!("{}/.config/lumeos/settings.json", home());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{path}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+fn read_inputs(settings: &serde_json::Value) -> Inputs {
+    let accents = accents(settings);
     // settings.json writes ui_font (uiFont was the QML property name).
     let ui_font = settings["ui_font"].as_str().or(settings["uiFont"].as_str()).filter(|s| !s.is_empty()).unwrap_or(lume::UI_FONT).to_string();
     // Authoritative color-scheme order: gsettings (driven by toggle-theme and
@@ -316,7 +324,13 @@ fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<(), String> {
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
-    let inp = read_inputs();
+    let inp = match read_settings() {
+        Ok(settings) => read_inputs(&settings),
+        Err(e) => {
+            eprintln!("lume-cosmic-theme: {e}: nothing changed");
+            std::process::exit(1);
+        }
+    };
     if arg == "--print" {
         println!("accent {}  dark {}  font {:?}", inp.accent(inp.dark).hex(), inp.dark, inp.ui_font);
         return;
