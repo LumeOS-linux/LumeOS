@@ -41,14 +41,14 @@ def look(here, run, old):
                     continue
                 known.setdefault(f"window: {role(who, frame)}, modal {state(who, frame) >> 16 & 1}", round(1000 * (time.time() - at)))
                 level, n = [(who, frame, ())], 0
-                while level and n < 45:
+                while level and n < 160:
                     who_, path, way = level.pop(0)
                     n += 1
                     for w, p in kids(who_, path):
                         r = role(w, p)
                         if any(k in r for k in ("tab", "tool", "menu bar", "entry", "document")):
                             known.setdefault(f"{r}{' ' + repr(name(w, p)[:24]) if 'tab' in r or r == 'entry' else ''}, showing {state(w, p) >> 25 & 1}", round(1000 * (time.time() - at)))
-                        if "document" not in r and len(way) < 9:
+                        if not any(k in r for k in ("document", "button", "entry", "image", "label")) and len(way) < 12:
                             level.append((w, p, (*way, r)))
         known.setdefault("(one whole reading took)", round(1000 * (time.time() - began)))
     now = next((w for w in here.state()["windows"] if w["id"] == new["id"]), new)
@@ -75,6 +75,16 @@ def chord(*names):
     return press
 
 
+def firefox(url):
+    """With accessibility from its start: it looks for it only then."""
+    def before(here):
+        here.start(["firefox", f"http://app.test/{url}"], "firefox", GNOME_ACCESSIBILITY="1")
+        if not lab.until(lambda: here.web.of("load"), 30):
+            raise RuntimeError("Firefox did not open")
+        time.sleep(2)
+    return before
+
+
 chrome = lambda *flags: lambda here: here.start(["google-chrome-stable", *flags], "new")
 
 
@@ -98,7 +108,7 @@ def told(run):
 STAMP, CHOOSE, OPEN = [{"act": [click("Primeiro carimbo")]}], [{"act": [click("Escolher endereço")]}], [{"act": [click("Abrir o próximo passo")]}]
 any_ = {"new-window", "new-tab", "stray"}
 page = lambda pages, script, about, do=None, first="primeiro", **more: Case(told, pages, script, "Clique no botão.", 1.5, settled=True, seconds=60, may=any_, writes=("menu.log",), hand=after(do, first), about=about, **more)
-program = lambda name, arg, about: Case(told, [], OPEN, "Clique em abrir o próximo passo.", 1.5, empty=True, windows=[(name, arg)], front="Programa que abre", settled=True, seconds=60, may=any_, writes=("menu.log",), hand=after(None), about=about)
+program = lambda name, arg, about, script=OPEN: Case(told, [], script, "Clique em abrir o próximo passo.", 1.5, empty=True, windows=[(name, arg)], front="Programa que abre", settled=True, seconds=60, may=any_, writes=("menu.log",), hand=after(None), about=about)
 CASES = {
     "look-dive-popup": page(["popup.html"], CHOOSE, "the click of the Dive opens a window of the site", first="abriu"),
     "look-dive-ad": page(["popup.html?after=700"], CHOOSE, "the page opens it 700 ms after, as an advertisement would", first="abriu"),
@@ -109,10 +119,10 @@ CASES = {
     "look-user-app": page(["stop.html"], STAMP, "the user opens an installed app of Chrome (--app)", chrome("--app=http://app.test/twins.html")),
     "look-dialog-gtk3": program("menu-opens", "dialog0", "GtkDialog"),
     "look-file-gtk3": program("menu-opens", "file", "the box for a file of GTK 3"),
-    "look-window-gtk3": program("menu-opens", "window", "a plain window of the same program"),
+    "look-window-gtk3": program("menu-opens", "window", "a plain window of the same program", [{"act": [click("Abrir em nova janela")]}]),
     "look-dialog-qt": program("menu-opensqt", "dialog0", "QDialog"),
     "look-dialog-gtk4": program("menu-opens4", "dialog0", "a modal transient window of GTK 4"),
     "look-alert-gtk4": program("menu-opens4", "alert", "GtkAlertDialog"),
 }
 for name, do, pages, script, first in (("dive-popup", None, ["popup.html"], CHOOSE, "abriu"), ("user-ctrl-n", chord("ctrl", "n"), ["stop.html"], STAMP, "primeiro")):
-    CASES[f"look-firefox-{name}"] = Case(told, [], script, "Clique no botão.", 1.5, empty=True, windows=[("firefox", pages[0])], settled=True, seconds=75, may=any_, hand=after(do, first), about=f"the same in Firefox: {name}")
+    CASES[f"look-firefox-{name}"] = Case(told, [], script, "Clique no botão.", 1.5, empty=True, before=firefox(pages[0]), settled=True, seconds=75, may=any_, hand=after(do, first), about=f"the same in Firefox: {name}")
