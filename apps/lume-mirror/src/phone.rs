@@ -1,13 +1,17 @@
-//! Which phone, and how to run something on it: through Lume Connect
-//! (`lumed`, which reaches it over the network or its relay, with Shizuku at
-//! the other end), or through adb when asked for one or when there is no
-//! Lume Connect.
+//! Which phone, and how to run something on it: through adb. The way through
+//! Lume Connect (`lumed`, which reaches it over the network or its relay, with
+//! Shizuku at the other end) waits for [`CONNECT`].
+//!
+//! A phone is opened if it is the one the person picked, or goes by the name
+//! the settings have for it. In doubt the person is asked ([`Trouble::Choose`]).
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::channel;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -26,6 +30,8 @@ pub enum Trouble {
     Away,
     /// It is there, but Shizuku is not running on it.
     Shizuku,
+    /// There are some, but which it is only the person knows.
+    Choose(Vec<There>),
     /// Closed by the person, here.
     Stopped,
     /// Anything else, for the log.
@@ -65,18 +71,26 @@ fn setting(settings: &Value, key: &str) -> Option<String> {
     settings.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// What to call the phone before it answers.
+/// What to call the phone before it answers, and to nobody but the person.
 pub fn expected_name(wanted: &Wanted) -> String {
-    let settings = lume_ui::theme::settings().unwrap_or_default();
-    let known = match wanted {
-        Wanted::Any => setting(&settings, "phone_name"),
-        Wanted::Device(id) => ["phone", "tablet"]
-            .iter()
-            .find(|kind| setting(&settings, &format!("{kind}_device_id")).as_ref() == Some(id))
-            .and_then(|kind| setting(&settings, &format!("{kind}_name"))),
+    known_name(wanted).unwrap_or_else(|| "phone".to_string())
+}
+
+/// The name the settings have for it.
+fn known_name(wanted: &Wanted) -> Option<String> {
+    name_in(&lume_ui::theme::settings()?, wanted)
+}
+
+fn name_in(settings: &Value, wanted: &Wanted) -> Option<String> {
+    match wanted {
+        Wanted::Any => setting(settings, "phone_name"),
+        Wanted::Device(id) => {
+            let mut kinds = ["phone", "tablet"].into_iter();
+            let kind = kinds.find(|kind| setting(settings, &format!("{kind}_device_id")).as_ref() == Some(id))?;
+            setting(settings, &format!("{kind}_name"))
+        }
         Wanted::Serial(_) => None,
-    };
-    known.unwrap_or_else(|| "phone".to_string())
+    }
 }
 
 /// The phone of the settings when none was named.
@@ -89,12 +103,12 @@ pub fn meant(wanted: &Wanted) -> Wanted {
 }
 
 /// Who is meant, if it is there.
-pub fn find(wanted: &Wanted) -> Result<Phone, Trouble> {
+pub fn find(wanted: &Wanted, how: &Pick) -> Result<Phone, Trouble> {
     if let Wanted::Serial(serial) = wanted {
         return adb_phone(Some(serial));
     }
     if !CONNECT {
-        return by_name(wanted);
+        return by_adb(wanted, how);
     }
     let status = match ask(json!({"cmd": "status"}), Duration::from_secs(2)) {
         Ok(status) => status,
@@ -133,32 +147,207 @@ fn choose(status: &Value, id: Option<&str>) -> Option<Phone> {
 }
 
 fn adb_phone(serial: Option<&str>) -> Result<Phone, Trouble> {
-    let out = Command::new("adb").args(["devices", "-l"]).stdin(Stdio::null()).output();
-    let out = out.map_err(|_| Trouble::Away)?;
-    adb_choose(&String::from_utf8_lossy(&out.stdout), serial).ok_or(Trouble::Away)
+    let list = adb(&["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
+    adb_choose(&list, serial).ok_or(Trouble::Away)
 }
 
-/// The one that was asked for, among those of adb: by the name it goes by in
-/// the settings, which is what it calls itself.
-fn by_name(wanted: &Wanted) -> Result<Phone, Trouble> {
-    let out = Command::new("adb").args(["devices", "-l"]).stdin(Stdio::null()).output();
-    let list = out.map_err(|_| Trouble::Away)?;
-    let mut there = Vec::new();
-    for serial in ready(&String::from_utf8_lossy(&list.stdout)) {
-        let Ok(phone) = adb_phone(Some(&serial)) else { continue };
-        let own = phone.run("settings get global device_name", Duration::from_secs(5)).unwrap_or_default();
-        let own = own.trim();
-        there.push(if own.is_empty() || own == "null" { phone } else { Phone { name: own.to_string(), ..phone } });
+/// One of those of adb. Its serial is no one's to read: it is in no log.
+#[derive(Clone, PartialEq, Eq)]
+pub struct There {
+    pub name: String,
+    pub model: String,
+    /// The phone's own, which is the same over the cable and the network.
+    pub id: String,
+    way: Way,
+}
+
+#[cfg(test)]
+impl There {
+    pub fn new(name: &str, model: &str) -> There {
+        There { name: name.into(), model: model.into(), id: "R9".into(), way: Way::Adb("R9".into()) }
     }
-    let known = match meant(wanted) {
-        Wanted::Any => None,
-        wanted => Some(expected_name(&wanted)),
+}
+
+impl std::fmt::Debug for There {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.name, self.model)
+    }
+}
+
+/// How to come by the phone.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Pick {
+    /// The one that was picked before, or the only one that goes by its name.
+    Usual,
+    /// None, but say which there are.
+    Ask,
+    /// This one, by [`There::id`].
+    This(String),
+}
+
+/// One of adb's, or [`Trouble::Choose`]: never one that only may be it.
+fn by_adb(wanted: &Wanted, how: &Pick) -> Result<Phone, Trouble> {
+    let list = adb(&["devices", "-l"], LISTS).map_err(|_| Trouble::Away)?;
+    let mut there: Vec<There> = Vec::new();
+    for serial in ready(&list) {
+        const WHO: &str = "getprop ro.serialno; getprop ro.product.model; settings get global device_name";
+        match adb(&["-s", &serial, "shell", WHO], ANSWERS) {
+            Ok(said) => there.push(who(&serial, &said)),
+            Err(_) => log::warn!("a phone on adb does not say who it is"),
+        }
+    }
+    let kept = match how {
+        Pick::This(id) => Some(id.clone()),
+        _ => kept(wanted),
     };
-    let names = there.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
-    called(there, known.as_deref()).ok_or_else(|| {
-        log::info!("no {} by adb, only: {names}", known.as_deref().unwrap_or("phone"));
-        Trouble::Away
-    })
+    choose_there(there, *how == Pick::Ask, kept.as_deref(), known_name(wanted).as_deref())
+}
+
+/// What it says of itself, a line each: its serial, its model and its name.
+fn who(serial: &str, said: &str) -> There {
+    let mut lines = said.lines().map(str::trim);
+    let mut line = || lines.next().filter(|l| !l.is_empty() && *l != "null").map(str::to_string);
+    let (id, model, name) = (line(), line(), line());
+    let model = model.unwrap_or_else(|| "Android".into());
+    There {
+        name: name.unwrap_or_else(|| model.clone()),
+        model,
+        id: id.unwrap_or_else(|| serial.into()),
+        way: Way::Adb(serial.into()),
+    }
+}
+
+/// `kept` is the one that was picked before: then no other one. Else the only
+/// one that goes by `name`, all of it: "Galaxy S22" is no "Galaxy S22 Ultra".
+fn choose_there(mut there: Vec<There>, ask: bool, kept: Option<&str>, name: Option<&str>) -> Result<Phone, Trouble> {
+    // The same one on the network, too: the cable is before it.
+    let mut seen = std::collections::HashSet::new();
+    there.retain(|t| seen.insert(t.id.clone()));
+    if there.is_empty() {
+        return Err(Trouble::Away);
+    }
+    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let name = name.map(plain).filter(|name| !name.is_empty());
+    let is_it = |t: &&There| match kept {
+        Some(kept) => t.id == kept,
+        None => name.as_ref().is_some_and(|name| plain(&t.name) == *name || plain(&t.model) == *name),
+    };
+    let mut found = there.iter().filter(|t| !ask && is_it(t));
+    if let (Some(it), None) = (found.next(), found.next()) {
+        return Ok(Phone { name: it.name.clone(), way: it.way.clone() });
+    }
+    Err(Trouble::Choose(there))
+}
+
+// ---- The one that was picked --------------------------------------------------
+
+/// Where it is kept, by what was asked for.
+fn kept_path() -> Option<PathBuf> {
+    let state = std::env::var_os("XDG_STATE_HOME").filter(|dir| !dir.is_empty()).map(PathBuf::from);
+    let state = state.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/state")))?;
+    Some(state.join("lumeos/phone-mirror.json"))
+}
+
+fn key(wanted: &Wanted) -> Option<String> {
+    match meant(wanted) {
+        Wanted::Any => Some("phone".into()),
+        Wanted::Device(id) => Some(format!("device {id}")),
+        Wanted::Serial(_) => None,
+    }
+}
+
+fn all_kept(path: &Path) -> serde_json::Map<String, Value> {
+    let read = || serde_json::from_slice(&std::fs::read(path).ok()?).ok();
+    read().unwrap_or_default()
+}
+
+/// The one that was picked for `wanted`.
+pub fn kept(wanted: &Wanted) -> Option<String> {
+    all_kept(&kept_path()?).get(&key(wanted)?)?.as_str().map(str::to_string)
+}
+
+/// Picked by the person: from here on it is the one, and no other.
+pub fn keep(wanted: &Wanted, id: &str) {
+    let (Some(path), Some(key)) = (kept_path(), key(wanted)) else { return };
+    if let Err(e) = keep_at(&path, key, id) {
+        log::warn!("{}: {e}", path.display());
+    }
+}
+
+fn keep_at(path: &Path, key: String, id: &str) -> std::io::Result<()> {
+    let mut all = all_kept(path);
+    all.insert(key, id.into());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let new = path.with_extension(format!("{}.new", std::process::id()));
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?;
+    file.write_all(Value::from(all).to_string().as_bytes())?;
+    std::fs::rename(&new, path)
+}
+
+// ---- adb ----------------------------------------------------------------------
+
+/// How long adb may take to list the phones: it may have to start its server.
+const LISTS: Duration = Duration::from_secs(10);
+/// And one of them to say who it is.
+const ANSWERS: Duration = Duration::from_secs(5);
+
+/// What adb printed. One that hangs is given up after `patience`.
+pub fn adb(args: &[&str], patience: Duration) -> Result<String, Trouble> {
+    let out = output("adb", args, patience).map_err(|e| Trouble::Failed(format!("adb: {e}")))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let mut why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    // It is read in the log.
+    if let ["-s", serial, ..] = args {
+        why = why.replace(serial, "the phone");
+    }
+    Err(Trouble::Failed(why))
+}
+
+fn output(program: &str, args: &[&str], patience: Duration) -> std::io::Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let until = Instant::now() + patience;
+    // On threads of their own: who writes much waits for its reader, and a
+    // server it left behind may hold on to both.
+    let read = |from: Option<Box<dyn Read + Send>>| {
+        let (tell, told) = channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let read = from.map_or(Ok(0), |mut from| from.read_to_end(&mut all));
+            // Nobody waits for it anymore.
+            let _ = tell.send(read.map(|_| all));
+        });
+        told
+    };
+    let (out, err) = (read(child.stdout.take().map(|p| Box::new(p) as _)), read(child.stderr.take().map(|p| Box::new(p) as _)));
+    let left = || until.saturating_duration_since(Instant::now());
+    let late = |_| std::io::Error::from(std::io::ErrorKind::TimedOut);
+    let mut finish = || {
+        let stdout = out.recv_timeout(left()).map_err(late)??;
+        let stderr = err.recv_timeout(left()).map_err(late)??;
+        while child.try_wait()?.is_none() {
+            if left().is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok((stdout, stderr))
+    };
+    let done = finish();
+    if done.is_err() {
+        // It may have ended meanwhile.
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    done.map(|(stdout, stderr)| Output { status, stdout, stderr })
 }
 
 /// Those that let us in, one on the cable before one on the network.
@@ -174,17 +363,6 @@ fn ready(devices: &str) -> Vec<String> {
         .collect();
     all.sort_by_key(|serial| serial.contains([':', '_']));
     all
-}
-
-/// Never another one than `known`: "Galaxy S22 Ultra" is "Galaxy S22 Ultra of
-/// Ana", too, but no tablet.
-fn called(there: Vec<Phone>, known: Option<&str>) -> Option<Phone> {
-    let plain = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-    let known = known.map(plain);
-    there.into_iter().find(|phone| {
-        let own = plain(&phone.name);
-        known.as_ref().is_none_or(|known| !known.is_empty() && own.contains(known.as_str()))
-    })
 }
 
 fn adb_choose(devices: &str, serial: Option<&str>) -> Option<Phone> {
@@ -211,16 +389,7 @@ impl Phone {
                 let data = ask(request, patience + Duration::from_secs(5)).map_err(Trouble::Failed)?;
                 printed(&data)
             }
-            Way::Adb(serial) => {
-                let out = Command::new("adb")
-                    .args(["-s", serial, "shell", command])
-                    .stdin(Stdio::null())
-                    .output()?;
-                if !out.status.success() {
-                    return Err(Trouble::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string()));
-                }
-                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-            }
+            Way::Adb(serial) => adb(&["-s", serial, "shell", command], patience),
         }
     }
 }
@@ -338,18 +507,85 @@ mod tests {
         assert_eq!(ready(list), ["R9", "192.168.0.7:5555"]);
         assert!(ready("List of devices attached\n\n").is_empty());
 
-        let there = || {
-            [("T1", "Tab S7 Lite"), ("R9", "Galaxy S22 Ultra of Ana")]
-                .map(|(serial, name)| Phone { name: name.into(), way: Way::Adb(serial.into()) })
-                .to_vec()
+        let two = who("R9", "R9\nSM-S908E\nGalaxy S22 Ultra\n");
+        assert_eq!((two.id.as_str(), two.model.as_str(), two.name.as_str()), ("R9", "SM-S908E", "Galaxy S22 Ultra"));
+        // One that says nothing is no "phone".
+        let mute = who("X", "\nnull\n");
+        assert_eq!((mute.id.as_str(), mute.name.as_str()), ("X", "Android"));
+    }
+
+    #[test]
+    fn only_the_one_that_is_it_is_opened() {
+        let one = |serial: &str, id: &str, model: &str, name: &str| who(serial, &format!("{id}\n{model}\n{name}\n"));
+        let ultra = one("R9", "R9", "SM-S908E", "Galaxy S22 Ultra");
+        let air = one("192.168.0.7:5555", "R9", "SM-S908E", "Galaxy S22 Ultra");
+        let twin = one("T7", "T7", "SM-S908E", "Galaxy S22 Ultra");
+        let small = one("Z3", "Z3", "SM-S901E", "Galaxy S22");
+        let emulator = one("emulator-5554", "EMU", "sdk_gphone64_x86_64", "null");
+        let open = |there: &[&There], ask, kept, name| {
+            choose_there(there.iter().map(|t| (*t).clone()).collect(), ask, kept, name).map(|p| p.way)
         };
-        let serial = |known| called(there(), known).map(|p| p.way);
-        assert_eq!(serial(Some("Galaxy S22 Ultra")), Some(Way::Adb("R9".into())));
-        assert_eq!(serial(Some("Tab-S7-Lite")), Some(Way::Adb("T1".into())));
-        assert_eq!(serial(Some("moto g")), None);
-        assert_eq!(serial(Some("")), None);
-        // Nobody said which.
-        assert_eq!(serial(None), Some(Way::Adb("T1".into())));
+        let adb = |serial: &str| Ok(Way::Adb(serial.into()));
+        let choose = |there: &[&There]| Err(Trouble::Choose(there.iter().map(|t| (*t).clone()).collect()));
+
+        // All of its name, or of its model.
+        assert_eq!(open(&[&ultra, &small], false, None, Some("Galaxy S22")), adb("Z3"));
+        assert_eq!(open(&[&ultra, &small], false, None, Some("galaxy-s22 ultra")), adb("R9"));
+        assert_eq!(open(&[&ultra, &small], false, None, Some("SM-S901E")), adb("Z3"));
+        assert_eq!(open(&[&ultra], false, None, Some("Galaxy S22")), choose(&[&ultra]));
+        // Two of a name; the same one twice is one, on the cable.
+        assert_eq!(open(&[&ultra, &twin], false, None, Some("Galaxy S22 Ultra")), choose(&[&ultra, &twin]));
+        assert_eq!(open(&[&ultra, &air], false, None, Some("Galaxy S22 Ultra")), adb("R9"));
+        // Nobody knows its name: no other one instead, whatever it is called.
+        for name in [None, Some(""), Some("phone")] {
+            assert_eq!(open(&[&emulator], false, None, name), choose(&[&emulator]));
+        }
+        // The one that was picked, whatever its name is, and no other.
+        assert_eq!(open(&[&ultra, &twin], false, Some("T7"), None), adb("T7"));
+        assert_eq!(open(&[&ultra], false, Some("T7"), Some("Galaxy S22 Ultra")), choose(&[&ultra]));
+        assert_eq!(open(&[&ultra], true, Some("R9"), None), choose(&[&ultra]));
+        assert_eq!(open(&[], false, Some("R9"), None), Err(Trouble::Away));
+        assert_eq!(open(&[], true, None, None), Err(Trouble::Away));
+
+        // Its serial is told to nobody.
+        assert_eq!(format!("{:?}", Trouble::Choose(vec![ultra])), "Choose([Galaxy S22 Ultra (SM-S908E)])");
+    }
+
+    #[test]
+    fn a_device_without_a_name_has_none() {
+        let settings = json!({"phone_device_id": "s22", "phone_name": "", "tablet_device_id": "tab", "tablet_name": "Tab S7"});
+        let name = |id: &str| name_in(&settings, &Wanted::Device(id.into()));
+        assert_eq!(name("tab").as_deref(), Some("Tab S7"));
+        assert_eq!((name("s22"), name("moto"), name_in(&settings, &Wanted::Any)), (None, None, None));
+    }
+
+    #[test]
+    fn the_one_that_was_picked_is_kept_for_what_was_asked_for() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-mirror-kept-{}", std::process::id()));
+        let path = dir.join("lumeos/phone-mirror.json");
+        keep_at(&path, "device s22".into(), "R9").unwrap();
+        keep_at(&path, "device tab".into(), "T1").unwrap();
+        keep_at(&path, "device s22".into(), "Z3").unwrap();
+        let all = all_kept(&path);
+        assert_eq!((all["device s22"].as_str(), all["device tab"].as_str(), all.len()), (Some("Z3"), Some("T1"), 2));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&path, "no json").unwrap();
+        assert!(all_kept(&path).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_given_up() {
+        let since = Instant::now();
+        let late = output("sleep", &["20"], Duration::from_millis(150)).unwrap_err();
+        assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+        // One that left another behind, which holds on to what it prints to.
+        let late = output("sh", &["-c", "sleep 20 & echo there"], Duration::from_millis(150)).unwrap_err();
+        assert_eq!(late.kind(), std::io::ErrorKind::TimedOut);
+        assert!(since.elapsed() < Duration::from_secs(5));
+        let much = output("sh", &["-c", "head -c 300000 /dev/zero; echo no >&2; exit 3"], Duration::from_secs(20)).unwrap();
+        assert_eq!((much.stdout.len(), much.stderr.as_slice(), much.status.code()), (300_000, &b"no\n"[..], Some(3)));
     }
 
     #[test]

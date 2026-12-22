@@ -191,5 +191,5 @@ LumeOS detects optional tools at runtime and hides controls when a backend is no
 | **Screen Recording HUD** | `wf-recorder` or `gpu-screen-recorder` | Install either tool; the record mode unlocks inside the Screenshot/Capture HUD. |
 | **VPN / Tailscale Indicator** | NetworkManager VPN plugins / `tailscale` | Appears automatically when a VPN profile or `tailscaled` is active. |
 | **Wireless Screen Cast** | `gnome-network-displays` | Optional tool surfaced only when present in `$PATH`. |
-| **Phone Mirroring** | `adb` | Install the Android platform tools and connect the phone with USB debugging; `lume-mirror --serial <serial>` picks one. |
+| **Phone Mirroring** | `adb` | Install the Android platform tools and connect the phone with USB debugging; the one that goes by the name in Settings > Devices opens by itself. Otherwise the window lists those connected, and the one you pick is kept in `~/.local/state/lumeos/phone-mirror.json`; with it unplugged, **Use Another Phone** picks a different one. `lume-mirror --serial <serial>` opens one without asking. |
 | **Voice Dictation Overlay** | Local Whisper / speech-to-text helper | Bound to `Super + ,` (`lume:voice-toggle`) when a configured speech backend is installed. |

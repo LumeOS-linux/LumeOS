@@ -13,6 +13,8 @@ use lume_ui::lights::{self, Light};
 use lume_ui::palette::{Palette, PopupGlass};
 use lume_ui::relief::{Lens, Relief, relief};
 
+use crate::phone::There;
+
 /// The border around the screen, and the corners outside of it.
 pub const BORDER: f32 = 5.0;
 pub const RADIUS: f32 = 46.0;
@@ -44,6 +46,8 @@ macro_rules! icon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
     Off(Why),
+    /// Some are there, and which it is has to be said.
+    Choose,
     Connecting,
     Locked,
 }
@@ -61,11 +65,25 @@ pub enum Press {
     Connect,
     Disconnect,
     Settings,
+    /// Another one than the one that was picked.
+    Other,
+    /// The one with this number.
+    Pick(usize),
+}
+
+/// The phone, as far as it is known.
+#[derive(Clone, Copy)]
+pub struct Who<'a> {
+    pub name: &'a str,
+    /// It was picked before.
+    pub is_kept: bool,
+    /// Those there are to choose from.
+    pub others: &'a [There],
 }
 
 impl Notice {
-    fn words(self, phone: &str) -> (&'static str, String) {
-        let phone = keep(phone);
+    fn words(self, who: Who) -> (&'static str, String) {
+        let phone = keep(who.name);
         match self {
             Notice::Off(why) => (
                 "Phone Disconnected",
@@ -75,18 +93,42 @@ impl Notice {
                     Why::Failed => format!("Your {phone} answered, but its screen did not come."),
                 },
             ),
+            Notice::Choose if who.others.len() == 1 => {
+                ("Choose Your Phone", format!("Is this your {phone}? It will be remembered."))
+            }
+            Notice::Choose => ("Choose Your Phone", format!("Which one is your {phone}? It will be remembered.")),
             Notice::Connecting => ("Connecting…", phone),
             Notice::Locked => ("Phone Locked", format!("Unlock your {phone} to see its screen here.")),
         }
     }
 
-    fn buttons(self) -> &'static [(&'static str, bool, Press)] {
+    fn buttons(self, who: Who) -> Vec<(String, bool, Press)> {
+        let button = |label: &str, main, press| (label.to_string(), main, press);
         match self {
-            Notice::Off(_) => &[("Device Settings", false, Press::Settings), ("Connect", true, Press::Connect)],
-            Notice::Connecting => &[("Cancel", false, Press::Disconnect)],
-            Notice::Locked => &[("Disconnect", false, Press::Disconnect)],
+            Notice::Off(_) => {
+                let other = if who.is_kept { ("Use Another Phone", Press::Other) } else { ("Device Settings", Press::Settings) };
+                vec![button(other.0, false, other.1), button("Connect", true, Press::Connect)]
+            }
+            Notice::Choose => {
+                let others = who.others.iter().enumerate();
+                let mut all: Vec<_> = others.map(|(i, other)| (named(other), false, Press::Pick(i))).collect();
+                all.push(button("Try Again", false, Press::Connect));
+                all
+            }
+            Notice::Connecting => vec![button("Cancel", false, Press::Disconnect)],
+            Notice::Locked => vec![button("Disconnect", false, Press::Disconnect)],
         }
     }
+}
+
+/// Its name and its model: two may have the same one of either.
+fn named(phone: &There) -> String {
+    let (name, model) = (phone.name.as_str(), phone.model.as_str());
+    if name == model { short(name, 28) } else { format!("{} · {}", short(name, 18), short(model, 12)) }
+}
+
+fn short(s: &str, most: usize) -> String {
+    if s.chars().count() <= most { s.to_string() } else { s.chars().take(most - 1).chain(['…']).collect() }
 }
 
 /// A name is not broken over two lines.
@@ -145,7 +187,7 @@ fn glass_of(look: &Palette) -> PopupGlass {
 /// `notice`, `alpha` opaque. `time` turns the arc.
 pub fn notice<'a, M: Clone + 'a>(
     notice: Notice,
-    phone: &str,
+    who: Who<'a>,
     look: &Palette,
     alpha: f32,
     time: Duration,
@@ -154,7 +196,7 @@ pub fn notice<'a, M: Clone + 'a>(
     let glass = glass_of(look);
     let ink = |a: f32| faded(glass.fg, a * alpha);
     let icon: Element<'a, M> = match notice {
-        Notice::Off(_) => svg(icon!("phone-off"), ICON, ink(0.64), 0.0),
+        Notice::Off(_) | Notice::Choose => svg(icon!("phone-off"), ICON, ink(0.64), 0.0),
         Notice::Locked => svg(icon!("lock"), ICON, ink(0.64), 0.0),
         Notice::Connecting => {
             let turn = time.as_secs_f32() / TURN.as_secs_f32() % 1.0 * std::f32::consts::TAU;
@@ -166,8 +208,11 @@ pub fn notice<'a, M: Clone + 'a>(
             .into()
         }
     };
-    let (title, text) = notice.words(phone);
-    let buttons = notice.buttons().iter().map(|&(label, main, press)| {
+    let (title, text) = notice.words(who);
+    let buttons = notice.buttons(who);
+    // With more than two, it grows.
+    let block = BLOCK_H + (BUTTON_H + 10.0) * buttons.len().saturating_sub(2) as f32;
+    let buttons = buttons.into_iter().map(|(label, main, press)| {
         let (plate, color) = if main {
             let fill = [look.accent; 3];
             (Relief { fill, ..glass.bubble }, look.fg_on_accent)
@@ -188,7 +233,7 @@ pub fn notice<'a, M: Clone + 'a>(
         widget::column::with_children(buttons).spacing(10).into(),
     ])
     .width(BLOCK_W)
-    .height(BLOCK_H)
+    .height(block)
     .apply(container)
     .padding([0.0, 16.0])
     .center(Length::Fill)
@@ -314,10 +359,27 @@ mod tests {
     #[test]
     fn every_notice_says_what_to_do_and_names_the_phone() {
         let all = [Why::Away, Why::Shizuku, Why::Failed, Why::Stopped].map(Notice::Off);
-        for notice in all.into_iter().chain([Notice::Connecting, Notice::Locked]) {
-            let (title, text) = notice.words("Galaxy S22 Ultra");
+        let who = Who { name: "Galaxy S22 Ultra", is_kept: false, others: &[] };
+        for notice in all.into_iter().chain([Notice::Choose, Notice::Connecting, Notice::Locked]) {
+            let (title, text) = notice.words(who);
             assert!(!title.is_empty() && text.contains("Galaxy\u{a0}S22\u{a0}Ultra"), "{notice:?}: {text}");
-            assert!(!notice.buttons().is_empty());
+            assert!(!notice.buttons(who).is_empty());
         }
+    }
+
+    #[test]
+    fn each_phone_there_is_has_a_button_with_its_name_and_model() {
+        let others = [
+            There::new("Galaxy S22 Ultra", "SM-S908E"),
+            There::new("sdk_gphone64_x86_64", "sdk_gphone64_x86_64"),
+            There::new("The phone of somebody else", "SM-S908E"),
+        ];
+        let who = Who { name: "phone", is_kept: false, others: &others };
+        let all = Notice::Choose.buttons(who);
+        let labels: Vec<_> = all.iter().map(|(label, ..)| label.as_str()).collect();
+        assert_eq!(labels, ["Galaxy S22 Ultra · SM-S908E", "sdk_gphone64_x86_64", "The phone of some… · SM-S908E", "Try Again"]);
+        assert_eq!((all[1].2, all[3].2), (Press::Pick(1), Press::Connect));
+        // Who has picked one can pick another.
+        assert_eq!(Notice::Off(Why::Away).buttons(Who { is_kept: true, ..who })[0].2, Press::Other);
     }
 }

@@ -20,7 +20,7 @@ use cosmic::iced::futures::channel::mpsc::UnboundedSender;
 use crate::decoder::{self, Decoder};
 use crate::input::Message;
 use crate::link::{self, Codec, Control, Hangup, Quality, Seen, Video};
-use crate::phone::{self, Trouble, Wanted};
+use crate::phone::{self, Pick, Trouble, Wanted};
 use crate::screen::Screen;
 
 /// The phone's side ends when it hears nothing for 35 s.
@@ -54,6 +54,8 @@ struct Shared {
     on_cpu: AtomicBool,
     /// Nothing here reads H.265: the phone was asked for H.264.
     plain: AtomicBool,
+    /// Its screen was here at least once.
+    seen: AtomicBool,
     /// What ended it, if not the connection.
     failure: Mutex<Option<String>>,
 }
@@ -69,6 +71,7 @@ impl Shared {
             tell: Mutex::new(tell),
             on_cpu: AtomicBool::new(false),
             plain: AtomicBool::new(false),
+            seen: AtomicBool::new(false),
             failure: Mutex::new(None),
         }
     }
@@ -147,12 +150,12 @@ impl Drop for Session {
 }
 
 impl Session {
-    pub fn start(wanted: Wanted, quality: Quality, screen: Screen, events: UnboundedSender<Event>) -> Session {
+    pub fn start(wanted: Wanted, how: Pick, quality: Quality, screen: Screen, events: UnboundedSender<Event>) -> Session {
         let (tell, told) = channel();
         let shared = Arc::new(Shared::new(tell));
         let (ours, on) = (shared.clone(), screen.clone());
         let started = std::thread::Builder::new().name("lume-mirror-link".into()).spawn(move || {
-            let trouble = run(&wanted, quality, &on, &events, &ours, told).err().unwrap_or(Trouble::Away);
+            let trouble = run(&wanted, &how, quality, &on, &events, &ours, told).err().unwrap_or(Trouble::Away);
             ours.hang_up();
             ours.decoder().take();
             log::info!("session over: {trouble:?}");
@@ -197,6 +200,7 @@ impl Session {
 
 fn run(
     wanted: &Wanted,
+    how: &Pick,
     quality: Quality,
     screen: &Screen,
     events: &UnboundedSender<Event>,
@@ -204,7 +208,7 @@ fn run(
     told: Receiver<Message>,
 ) -> Result<(), Trouble> {
     let stopped = || shared.leaving.load(Ordering::Relaxed);
-    let phone = phone::find(wanted)?;
+    let phone = phone::find(wanted, how)?;
     let _ = events.unbounded_send(Event::Found(phone.name.clone()));
     if stopped() {
         return Err(Trouble::Stopped);
@@ -224,9 +228,21 @@ fn run(
     if stopped() {
         return Err(Trouble::Stopped);
     }
-    match shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take() {
-        Some(why) => Err(Trouble::Failed(why)),
-        None => ended,
+    let failure = shared.failure.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Err(trouble) = ended else { return Ok(()) };
+    Err(ended_by(failure, trouble, shared.seen.load(Ordering::Relaxed)))
+}
+
+/// What to say about the end of a connection. One that worked was cut: the
+/// cable is out, or the phone went.
+fn ended_by(failure: Option<String>, trouble: Trouble, seen: bool) -> Trouble {
+    match (failure, trouble) {
+        (Some(why), _) => Trouble::Failed(why),
+        (None, Trouble::Failed(why)) if seen => {
+            log::info!("the phone is gone: {why}");
+            Trouble::Away
+        }
+        (None, trouble) => trouble,
     }
 }
 
@@ -284,7 +300,13 @@ fn watch(
                 decoder.take();
                 made += 1;
                 let (tell, fails, id) = (events.clone(), Arc::downgrade(shared), made);
-                let showing = move || drop(tell.unbounded_send(Event::Showing));
+                let shows = Arc::downgrade(shared);
+                let showing = move || {
+                    if let Some(shared) = shows.upgrade() {
+                        shared.seen.store(true, Ordering::Relaxed);
+                    }
+                    let _ = tell.unbounded_send(Event::Showing);
+                };
                 let failed = move |why| {
                     // Said on a thread of its own, which would wait for itself.
                     if let Some(shared) = fails.upgrade() {
@@ -340,6 +362,16 @@ mod tests {
         let shared = Shared::new(tell);
         shared.decoder_failed(1, "late".into());
         assert!(told.try_recv().is_err() && !shared.on_cpu.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_cable_that_is_pulled_out_is_no_failure_of_the_screen() {
+        let cut = || Trouble::Failed("end of file".into());
+        assert_eq!(ended_by(None, cut(), true), Trouble::Away);
+        // It came, and went before there was a picture.
+        assert_eq!(ended_by(None, cut(), false), cut());
+        assert_eq!(ended_by(Some("no decoder".into()), cut(), true), Trouble::Failed("no decoder".into()));
+        assert_eq!(ended_by(None, Trouble::Shizuku, true), Trouble::Shizuku);
     }
 
     #[test]

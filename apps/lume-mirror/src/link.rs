@@ -6,7 +6,6 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use ring::digest;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
-use crate::phone::{Phone, Trouble, Way, relay};
+use crate::phone::{Phone, Trouble, Way, adb, relay};
 use crate::seal::{Keys, Offer, Opener, Sealer};
 
 const SERVER: &[u8] = include_bytes!("../assets/lume-mirror-server.dex");
@@ -132,16 +131,15 @@ struct Forward {
 impl Drop for Forward {
     fn drop(&mut self) {
         let port = format!("tcp:{}", self.port);
-        let _ = adb(&self.serial, &["forward", "--remove", &port]);
+        let _ = forward(&self.serial, &["--remove", &port]);
     }
 }
 
-fn adb(serial: &str, args: &[&str]) -> Result<String, Trouble> {
-    let out = Command::new("adb").args(["-s", serial]).args(args).stdin(Stdio::null()).output()?;
-    if !out.status.success() {
-        return Err(Trouble::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+/// How long adb may take to open a way to the phone, or to close it.
+const FORWARDS: Duration = Duration::from_secs(5);
+
+fn forward(serial: &str, what: &[&str]) -> Result<String, Trouble> {
+    adb(&[&["-s", serial, "forward"], what].concat(), FORWARDS)
 }
 
 /// Something the phone sent.
@@ -229,7 +227,7 @@ pub fn connect(phone: &Phone, quality: Quality) -> Result<Link, Trouble> {
     let addresses = match &phone.way {
         Way::Adb(serial) => {
             let to = format!("tcp:{port}");
-            let local = adb(serial, &["forward", "tcp:0", &to])?.trim().parse()?;
+            let local = self::forward(serial, &["tcp:0", &to])?.trim().parse()?;
             forward = Some(Forward { serial: serial.clone(), port: local });
             vec![SocketAddr::new(IpAddr::from([127, 0, 0, 1]), local)]
         }
@@ -463,6 +461,7 @@ async fn carry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::{Command, Stdio};
 
     const QUALITY: Quality = Quality { codec: Codec::H264, size: 1600, fps: 60, mbps: 14 };
 
@@ -540,6 +539,11 @@ mod tests {
         assert!(!here.starts());
         here.run(&send_command());
         assert!(here.starts() && file.is_file());
+    }
+
+    #[test]
+    fn the_servers_sum_is_the_one_written_beside_it() {
+        assert!(include_str!("../assets/README.md").contains(&server_sum()));
     }
 
     #[test]

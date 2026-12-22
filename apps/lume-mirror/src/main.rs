@@ -52,10 +52,10 @@ use lume_ui::sidebar;
 
 use input::Message as Told;
 use link::{Codec, Quality};
-use phone::{Trouble, Wanted};
+use phone::{Pick, There, Trouble, Wanted};
 use screen::Screen;
 use session::Session;
-use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Notice, Press, RADIUS, Tool, Why};
+use view::{BAR_GAP, BAR_H, BAR_MIN_W, BORDER, Notice, Press, RADIUS, Tool, Who, Why};
 
 const APP_ID: &str = "org.lumeos.Mirror";
 /// The longest side of the phone's screen, at size 1.
@@ -224,10 +224,25 @@ struct App {
     lights: lume_ui::lights::State,
     over: Option<u8>,
     keys_down: HashSet<i32>,
+    /// Those there are to choose from.
+    others: Vec<There>,
+    /// The phone was picked before.
+    is_kept: bool,
 }
 
 impl App {
     fn connect(&mut self) -> Task<Message> {
+        self.connect_to(Pick::Usual)
+    }
+
+    /// Nothing is kept unless the person picked it.
+    fn pick(&mut self, number: usize) -> Task<Message> {
+        let Some(id) = self.others.get(number).map(|other| other.id.clone()) else { return Task::none() };
+        phone::keep(&self.options.wanted, &id);
+        self.connect_to(Pick::This(id))
+    }
+
+    fn connect_to(&mut self, how: Pick) -> Task<Message> {
         let Some(screen) = self.screen.clone() else {
             return self.go(Phase::Notice(Notice::Off(Why::Failed)));
         };
@@ -240,18 +255,23 @@ impl App {
             mbps: self.options.mbps,
         };
         let (say, hear) = mpsc::unbounded();
-        self.session = Some(Session::start(self.options.wanted.clone(), quality, screen, say));
+        self.session = Some(Session::start(self.options.wanted.clone(), how, quality, screen, say));
         self.connecting_since = Instant::now();
         let events = hear.map(move |e| cosmic::Action::App(Message::Session(number, e)));
         Task::batch([self.go(Phase::Notice(Notice::Connecting)), Task::stream(events)])
     }
 
     fn disconnect(&mut self, why: Why) -> Task<Message> {
+        self.is_kept = phone::kept(&self.options.wanted).is_some();
+        self.leave(Notice::Off(why))
+    }
+
+    fn leave(&mut self, notice: Notice) -> Task<Message> {
         self.let_go();
         self.number += 1;
         self.session = None;
         self.resume = false;
-        self.go(Phase::Notice(Notice::Off(why)))
+        self.go(Phase::Notice(notice))
     }
 
     fn go(&mut self, phase: Phase) -> Task<Message> {
@@ -431,6 +451,11 @@ impl App {
                     return Task::none();
                 }
                 self.disconnect(match trouble {
+                    Trouble::Choose(others) => {
+                        self.others = others;
+                        self.name = phone::expected_name(&self.options.wanted);
+                        return self.leave(Notice::Choose);
+                    }
                     Trouble::Away => Why::Away,
                     Trouble::Shizuku => Why::Shizuku,
                     Trouble::Stopped => Why::Stopped,
@@ -553,6 +578,8 @@ impl cosmic::Application for App {
             screen: None,
             session: None,
             number: 0,
+            others: Vec::new(),
+            is_kept: false,
             phase: Phase::Notice(Notice::Connecting),
             before: None,
             connecting_since: Instant::now(),
@@ -613,6 +640,8 @@ impl cosmic::Application for App {
             Message::Press(Press::Connect) => return self.connect(),
             Message::Press(Press::Disconnect) => return self.disconnect(Why::Stopped),
             Message::Press(Press::Settings) => open_settings(),
+            Message::Press(Press::Other) => return self.connect_to(Pick::Ask),
+            Message::Press(Press::Pick(number)) => return self.pick(number),
             Message::Pad(pad::Done::Told(told)) => self.tell(told),
             Message::Pad(pad::Done::Drag) | Message::Drag => return self.drag(),
             Message::Pad(pad::Done::Size(at)) => {
@@ -678,7 +707,8 @@ impl cosmic::Application for App {
         let mut layers: Vec<Element<'_, Message>> = Vec::with_capacity(6);
         let mut show = |phase: Phase, alpha: f32| match phase {
             Phase::Notice(notice) => {
-                layers.push(view::notice(notice, &self.name, &self.look, alpha, time, Message::Press));
+                let who = Who { name: &self.name, is_kept: self.is_kept, others: &self.others };
+                layers.push(view::notice(notice, who, &self.look, alpha, time, Message::Press));
             }
             Phase::Live => {}
         };
