@@ -909,6 +909,11 @@ impl Application for DiveApp {
         (app, Task::none())
     }
 
+    /// One Esc on the HUD is a no. Two stop everything, and lume-comp sees to that.
+    fn on_escape(&mut self) -> Task<Msg> {
+        self.answer(false)
+    }
+
     fn update(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
@@ -2135,6 +2140,10 @@ mod tests {
             let _ = hud.update(open);
             assert!(hud.question.is_none() && hud.settings_open);
         }
+        hud.settings_open = false;
+        let _ = hud.update(asked(5));
+        let _ = hud.on_escape();
+        assert!(hud.question.is_none());
         // the word on the keyboard ends it, and other words are a new request
         for (words, task) in [("sim", None), ("abre o firefox", Some("abre o firefox"))] {
             hud.active_task = None;

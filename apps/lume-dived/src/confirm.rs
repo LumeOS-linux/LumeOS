@@ -850,11 +850,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn no_input_and_no_label_of_dive_comes_with_the_card_up() {
         let mut room = room("injected").await;
-        let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
+        let shared = Arc::clone(&room.shared);
         let label = OverlayItem::ClickPulse { id: "x".into(), x: 1.0, y: 1.0, color: OverlayColor::Cyan, ttl_ms: 5000 };
         shared.lock().await.push_overlays(vec![label.clone()]);
         let injected = async {
-            let (ask, answer) = room.asked().await;
+            let (_, answer) = room.asked().await;
             // a click right where the card is, from another task
             let click = lume_wm::DiveInputOp::PointerClick {
                 x: Some(400.0),
@@ -910,10 +910,10 @@ pub(crate) mod tests {
             ] {
                 let gone = screens[1].is_none();
                 let mut room = room(&format!("changed-{i}-{}-{goes}", screens.len())).await;
-                let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
+                let shared = Arc::clone(&room.shared);
                 let user = async {
                     for _ in 0..if gone { 1 } else { questions } {
-                        let (ask, answer) = room.asked().await;
+                        let (_, answer) = room.asked().await;
                         assert_eq!(room.sent(), 0, "{i}: not with the old yes");
                         answer.send(true).unwrap();
                     }
@@ -931,7 +931,7 @@ pub(crate) mod tests {
             let mut room = room(case).await;
             let (shared, desk) = (Arc::clone(&room.shared), room.desk.clone());
             let user = async {
-                let (ask, answer) = room.asked().await;
+                let (_, answer) = room.asked().await;
                 {
                     let mut st = shared.lock().await;
                     match case {

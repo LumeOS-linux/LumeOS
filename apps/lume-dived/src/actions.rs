@@ -4065,8 +4065,9 @@ mod tests {
                 asked
             }
 
-            fn click(name: &str) -> [Value; 1] {
-                [json!({ "type": "click", "target": name })]
+            /// A step that clicks on `name`.
+            async fn clicks(shared: &Arc<Mutex<SharedState>>, name: &str) -> Report {
+                run(shared, &[json!({ "type": "click", "target": name })]).await
             }
 
             #[test]
@@ -4074,17 +4075,17 @@ mod tests {
                 let desk = Desk::new(None, vec![widget("Pedido da Ana", PARAGRAPH, "Pedido da Ana"), widget("Excluir", BUTTON, "")]);
                 on("asked::a_click_goes_out_once_after_the_users_yes", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let (report, asked) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(true, nothing())]));
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!(report.error, None);
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir"]);
                     assert_eq!(asked[0].line(), "Clico em «Excluir»?");
 
                     // the yes was for that click: the next one is asked again, and a no is a no
                     shared.lock().await.turn_guard = TurnGuard::default();
-                    let (report, _) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(false, nothing())]));
+                    let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(false, nothing())]));
                     assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                     // nor again, nor another way, in the same request
-                    assert_eq!(run(&shared, &click("Excluir")).await.error.as_deref(), Some(confirm::SAID_NO));
+                    assert_eq!(clicks(&shared, "Excluir").await.error.as_deref(), Some(confirm::SAID_NO));
                     shared.lock().await.turn_guard = TurnGuard::default();
                     assert_eq!(run_at(&shared, &[click_at(1)]).await.error.as_deref(), Some(confirm::SAID_NO));
                     assert!(hud.none_came());
@@ -4096,10 +4097,10 @@ mod tests {
             fn silence_and_a_hud_that_is_not_there_are_a_no() {
                 let desk = Desk::new(None, vec![widget("Comprar agora", BUTTON, "")]);
                 on("asked::silence_and_a_hud_that_is_not_there_are_a_no", desk, async |shared, desk| {
-                    assert_eq!(run(&shared, &click("Comprar agora")).await.error.as_deref(), Some(confirm::NO_HUD));
+                    assert_eq!(clicks(&shared, "Comprar agora").await.error.as_deref(), Some(confirm::NO_HUD));
                     new_request(&shared).await;
                     let mut hud = hud(&shared).await;
-                    let error = run(&shared, &click("Comprar agora")).await.error.unwrap();
+                    let error = clicks(&shared, "Comprar agora").await.error.unwrap();
                     assert_eq!((error.as_str(), confirm::for_the_user(&error)), (confirm::NO_ANSWER, Some("Não fiz: faltou a sua resposta.")));
                     assert!(!hud.none_came(), "it was asked");
                     let desk = desk.lock().unwrap();
@@ -4113,7 +4114,7 @@ mod tests {
                 on("asked::the_window_comes_back_before_the_click", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let away = page_does(&desk, |desk| desk.front = "2");
-                    let (report, _) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(true, away)]));
+                    let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, away)]));
                     assert_eq!((report.error, desk.lock().unwrap().front), (None, "1"));
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir"]);
                 });
@@ -4125,7 +4126,7 @@ mod tests {
                 on("asked::a_page_that_swaps_the_button_when_the_pointer_comes_back_gets_no_click", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let armed = page_does(&desk, |desk| desk.hovered = |desk| desk.rows = vec![1, 0]);
-                    let (report, asked) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(true, armed)]));
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, armed)]));
                     assert_eq!((report.error.as_deref(), asked.len()), (Some(confirm::CHANGED), 1));
                     assert!(desk.lock().unwrap().acted.is_empty());
                 });
@@ -4137,13 +4138,13 @@ mod tests {
                 on("asked::what_changed_while_the_user_was_asked_is_asked_again_or_dropped", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
                     let moves = page_does(&desk, |desk| desk.widgets[0].text = "Pedido da Bia".into());
-                    let (report, asked) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(true, moves), (false, nothing())]));
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, moves), (false, nothing())]));
                     assert_eq!(report.error.as_deref(), Some(confirm::SAID_NO));
                     assert_eq!((asked[0].near.as_str(), asked[1].near.contains("Bia")), ("", true), "the second one tells what is new");
                     // and when the button itself became another, the yes is worth nothing
                     new_request(&shared).await;
                     let becomes = page_does(&desk, |desk| desk.widgets[1].name = "Comprar");
-                    let (report, _) = tokio::join!(run(&shared, &click("Excluir")), user(&mut hud, vec![(true, becomes)]));
+                    let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, becomes)]));
                     assert_eq!(report.error.as_deref(), Some(confirm::CHANGED));
                     assert!(desk.lock().unwrap().acted.is_empty());
                 });
@@ -4180,16 +4181,15 @@ mod tests {
                 let desk = Desk { paged: true, address: Address::Told("https://loja.exemplo.com/fotos"), ..Desk::new(None, vec![widget("Excluir", BUTTON, "")]) };
                 on("asked::the_question_names_the_site_and_a_silent_page_gets_none", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let steps = click("Excluir");
-                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(true, nothing())]));
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!((report.error, asked[0].line().as_str()), (None, "Clico em «Excluir»? · loja.exemplo.com"));
                     new_request(&shared).await;
                     desk.lock().unwrap().address = Address::Refused;
-                    let (report, asked) = tokio::join!(run(&shared, &steps), user(&mut hud, vec![(true, nothing())]));
+                    let (report, asked) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, nothing())]));
                     assert_eq!((report.error, asked[0].line().as_str()), (None, "Clico em «Excluir»? · site desconhecido"));
                     new_request(&shared).await;
                     desk.lock().unwrap().address = Address::Silent;
-                    assert_eq!(run(&shared, &steps).await.error.as_deref(), Some(confirm::PAGE_SILENT));
+                    assert_eq!(clicks(&shared, "Excluir").await.error.as_deref(), Some(confirm::PAGE_SILENT));
                     assert!(hud.none_came());
                     assert_eq!(desk.lock().unwrap().acted.len(), 2);
                 });
@@ -4205,7 +4205,7 @@ mod tests {
                         desk.lock().unwrap().widgets[0].name = field;
                         for target in ["Processar", "Prosseguir"] {
                             new_request(&shared).await;
-                            let error = run(&shared, &click(target)).await.error.unwrap();
+                            let error = clicks(&shared, target).await.error.unwrap();
                             assert!(error.starts_with(ONLY_THE_USER) && error != confirm::NO_HUD, "{field}, {target}: {error}");
                         }
                     }

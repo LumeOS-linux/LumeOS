@@ -1473,7 +1473,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 }
 
 /// The windows as they are now, and not as the last event left them.
-async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     let comp = { shared.lock().await.comp.clone() };
     if let Ok(now) = comp.snapshot().await {
         update_wm_state(&mut *shared.lock().await, now);
@@ -3677,6 +3677,50 @@ pub(crate) mod tests {
         assert!(dispatch_request(ClientRequest::SetMode { mode: DiveMode::Guide }, &shared).await.ok);
         assert_eq!(brake.check(), Err(STOPPED.into()));
         assert!(admitted().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_not_the_hud_hears_no_words_and_gives_no_answer() {
+        let (sock, seen) = fake_comp("socket-answer", "ok");
+        let shared = acting(&sock);
+        let mut hud = confirm::tests::cards(&*shared.lock().await);
+        // this test is a process of the user like any other
+        let connect = || {
+            let (client, server) = UnixStream::pair().unwrap();
+            tokio::spawn(handle_client(server, Arc::clone(&shared)));
+            let (read, write) = client.into_split();
+            (BufReader::new(read).lines(), write)
+        };
+        let (mut heard, mut listens) = connect();
+        listens.write_all(b"{\"op\":\"subscribe\"}\n").await.unwrap();
+        for _ in 0..4 {
+            heard.next_line().await.unwrap().unwrap();
+        }
+        let comp = shared.lock().await.comp.clone();
+        let close = lume_wm::WmAction::CloseWindow { id: "1".into() };
+        refresh_windows(&shared).await;
+        let epoch = task_gen(&shared).await;
+        let others = async {
+            let (question, answer) = hud.recv().await.unwrap();
+            assert!(!question.what.is_empty());
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let told = loop {
+                let line = heard.next_line().await.unwrap().unwrap();
+                if line.contains("\"asked\"") {
+                    break line;
+                }
+            };
+            assert!(!told.contains(&question.what), "{told}");
+            let (mut replies, mut asks) = connect();
+            let forged = serde_json::to_string(&ClientRequest::Answer { id: question.id, go: true }).unwrap();
+            asks.write_all(format!("{forged}\n").as_bytes()).await.unwrap();
+            let reply = replies.next_line().await.unwrap().unwrap();
+            assert!(reply.contains("only the user answers"), "{reply}");
+            answer.send(false).unwrap();
+        };
+        let (done, ()) = tokio::join!(window_action(&shared, epoch, &comp, &close, false), others);
+        assert_eq!(done, Err(confirm::SAID_NO.into()));
+        assert_eq!(seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count(), 0);
     }
 
     #[tokio::test]
