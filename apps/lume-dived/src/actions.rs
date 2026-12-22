@@ -72,6 +72,9 @@ pub struct TurnGuard {
     /// Batches in a row of which nothing went out because the windows had changed, and how many there may be.
     held: usize,
     may_hold: usize,
+    /// Clicks and scrolls with something else under the pointer, in the whole request: neither a look nor another
+    /// step that works gives more of them.
+    missed: usize,
     last: Option<LastBatch>,
     /// The one Escape that goes out after the last try, so that no menu stays open.
     escape: Escape,
@@ -128,10 +131,16 @@ impl TurnGuard {
         }
         // A model that changes the target a little each time never repeats itself exactly (traced
         // live: 11 failed clicks in 18 s, each announced out loud).
-        if self.failures >= MAX_FAILURES {
+        if self.failures >= MAX_FAILURES || self.missed >= MAX_FAILURES {
             if closes_menu && self.escape == Escape::Left {
                 self.escape = Escape::Going;
                 return Ok(());
+            }
+            if self.missed >= MAX_FAILURES {
+                return Err(format!(
+                    "stopped: {MAX_FAILURES} times in this request something else was under the pointer. \
+                     Do not act again; tell the user in one sentence what did not work"
+                ));
             }
             let why = self.last.as_ref().and_then(|l| l.error.as_deref()).unwrap_or("unknown reason");
             return Err(format!(
@@ -510,6 +519,12 @@ impl Report {
     /// try like any other: its click went out, and a menu that never shows that it closed would be clicked for ever.
     pub(crate) fn held_back(&self) -> bool {
         self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
+    }
+
+    /// Its first step was turned down for what was under the pointer, and lume-comp said that nothing of that step went
+    /// out. Only then is the same one again no second click.
+    pub(crate) fn missed_whole(&self) -> bool {
+        self.error.as_deref() == Some(POINTER_ELSEWHERE) && self.fates == [Fate::Nothing]
     }
 
     pub fn ok(&self) -> bool {
@@ -2118,6 +2133,9 @@ async fn steps_now(
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
+    if report.error.as_deref() == Some(POINTER_ELSEWHERE) {
+        st.guard(actor).missed += 1;
+    }
     // A step held back for another window in front is no failed try: the same one may be right after a look. But
     // that has an end as well.
     if report.held_back() {
@@ -2125,7 +2143,7 @@ async fn steps_now(
         guard.held += 1;
         // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
         guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
-    } else {
+    } else if !report.missed_whole() {
         st.guard(actor).record(LastBatch {
             intent,
             screen: after.signature(),
@@ -2771,6 +2789,22 @@ pub(crate) mod tests {
         // One success in between means it is getting somewhere.
         guard.record(failed(9, None));
         assert!(guard.admit(&["click something else".to_string()], 7).is_ok());
+    }
+
+    #[test]
+    fn the_tries_with_something_else_under_the_pointer_are_counted_for_the_whole_request() {
+        let mut guard = TurnGuard::default();
+        let click = ["click Enviar".to_string()];
+        for screen in 0..MAX_FAILURES as u64 {
+            // another step works meanwhile, and the screen is another
+            assert!(guard.admit(&["hover".to_string()], 10 + screen).is_ok());
+            guard.record(LastBatch { intent: vec!["hover".into()], screen: 10 + screen, error: None });
+            assert!(guard.admit(&click, 7).is_ok(), "the same one, on the same screen");
+            guard.missed += 1;
+        }
+        for screen in [7, 9] {
+            assert!(guard.admit(&click, screen).unwrap_err().starts_with("stopped: "));
+        }
     }
 
     #[test]
