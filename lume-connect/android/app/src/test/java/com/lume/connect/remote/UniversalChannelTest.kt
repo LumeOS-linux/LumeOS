@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
@@ -103,5 +104,27 @@ class UniversalChannelTest {
         assertEquals(0, UniversalHosts.parse("""{"host_ips":[],"port":4786,"protocol":1}""")!!.hosts.size)
         assertNull(UniversalHosts.parse("""{"host_ips":["192.168.0.102"],"port":4786,"protocol":2}"""))
         assertNull(UniversalHosts.parse("x"))
+    }
+
+    @Test
+    fun nothingIsDialledWithoutAKeyOfThePair() {
+        // What a relay taken over can say: all of it well formed.
+        val said = """{"host_ips":["192.168.0.102"],"port":4786,"protocol":1}"""
+        assertNull(PairKey.load())
+        assertNull(UniversalHosts.Target.of(said, PairKey.load()))
+        assertNull(UniversalHosts.Target.of(said, ""))
+        assertEquals(listOf("192.168.0.102"), UniversalHosts.Target.of(said, "k")!!.hosts)
+    }
+
+    @Test
+    fun onlyPrivateIpv4AddressesAreDialled() {
+        for (a in listOf("10.0.0.1", "172.16.0.1", "172.31.255.254", "192.168.0.102")) assertTrue(a, UniversalHosts.isHomeAddress(a))
+        for (a in listOf(
+            "8.8.8.8", "203.0.113.7", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "100.85.137.118",
+            "169.254.1.1", "127.0.0.1", "0.0.0.0", "224.0.0.1", "10.0.0.256", "10.0.0", "fd00::1", "fe80::1",
+            "::ffff:10.0.0.1", "2001:db8::1", "evil.example", "10.0.0.1.evil.example", " 10.0.0.1", "",
+        )) assertFalse(a, UniversalHosts.isHomeAddress(a))
+        val mixed = """{"host_ips":["203.0.113.7","100.64.0.1","fd00::1"],"port":4786,"protocol":1}"""
+        assertNull(UniversalHosts.Target.of(mixed, "k"))
     }
 }

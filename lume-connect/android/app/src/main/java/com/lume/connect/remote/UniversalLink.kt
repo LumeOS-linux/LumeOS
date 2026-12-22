@@ -38,6 +38,8 @@ import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
 data class UniversalState(
+    /** There is a key to do it with ([PairKey]). Without it, the cable only. */
+    val possible: Boolean = false,
     /** The desktop waits for this device: it sits beyond an edge there. */
     val wanted: Boolean = false,
     val connected: Boolean = false,
@@ -138,6 +140,7 @@ class UniversalLink(
 
     /** What the desktop said on [UniversalHosts.TOPIC]. */
     fun announced(payload: String) {
+        if (PairKey.load() == null) return
         val hosts = UniversalHosts.parse(payload) ?: return
         UniversalHosts.keep(context, payload)
         if (hosts.hosts.isEmpty()) session?.close()
@@ -165,10 +168,11 @@ class UniversalLink(
     private suspend fun dialForever() {
         val redial = Redial()
         while (currentCoroutineContext().isActive) {
-            val target = UniversalHosts.load(context)?.takeIf { it.hosts.isNotEmpty() }
+            val key = PairKey.load()
+            val target = UniversalHosts.target(context, key)
             val cfg = settings.load()
-            _state.value = _state.value.copy(wanted = target != null)
-            if (target == null || cfg.token.isBlank()) {
+            _state.value = _state.value.copy(possible = key != null, wanted = target != null)
+            if (target == null) {
                 kick.receive()
                 continue
             }
@@ -176,7 +180,7 @@ class UniversalLink(
             var upMs: Long? = null
             for (host in target.hosts) {
                 val s = Session(host, target.port)
-                val why = runCatching { s.run(cfg.token, cfg.deviceId, cfg.deviceName) }.exceptionOrNull()
+                val why = runCatching { s.run(target.key, cfg.deviceId, cfg.deviceName) }.exceptionOrNull()
                 s.close()
                 if (s.wasUp) {
                     upMs = SystemClock.elapsedRealtime() - s.upSince
@@ -206,7 +210,7 @@ class UniversalLink(
         var upSince = 0L
             private set
 
-        fun run(token: String, id: String, name: String) {
+        fun run(key: String, id: String, name: String) {
             val before = Process.getThreadPriority(Process.myTid())
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             try {
@@ -217,7 +221,7 @@ class UniversalLink(
                 sock.soTimeout = HANDSHAKE_MS
                 val input = DataInputStream(sock.getInputStream().buffered(8192))
                 val output = sock.getOutputStream()
-                val keys = UniversalChannel.dial(input, output, token, id, name)
+                val keys = UniversalChannel.dial(input, output, key, id, name)
                 synchronized(this) {
                     sealer = UniversalChannel.Sealer(keys.device)
                     out = output
