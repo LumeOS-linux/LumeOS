@@ -27,6 +27,10 @@ pub enum Done {
 
 #[derive(Default)]
 struct State {
+    /// Where the pointer is as of the event at hand. Events come in batches,
+    /// and the cursor that comes with them is where it was after the last one:
+    /// a press there is somewhere else.
+    pointer: Option<Point>,
     pressed: bool,
     sizing: bool,
     /// The fingers on the screen, by the number the phone knows them by.
@@ -67,45 +71,23 @@ impl<M> Pad<M> {
         let edge = self.border * 1.5;
         (x <= edge && y <= CORNER) || (y <= edge && x <= CORNER) || (x + y <= CORNER * 0.45)
     }
-}
 
-impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<State>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(State::default())
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
-    }
-
-    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        layout::Node::new(limits.max())
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
+    fn hear(
+        &self,
+        state: &mut State,
         event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        _: &cosmic::Renderer,
-        _: &mut dyn Clipboard,
-        shell: &mut Shell<'_, M>,
-        _: &Rectangle,
+        bounds: Rectangle,
+        cursor: Option<Point>,
+        done: &mut dyn FnMut(Done),
     ) {
-        let state = tree.state.downcast_mut::<State>();
-        let bounds = layout.bounds();
         let screen = bounds.shrink(self.border);
         let at = |p: Point| input::fraction(Point::new(p.x - screen.x, p.y - screen.y), screen.size());
-        let mut done = |done| shell.publish((self.on)(done));
         let touches = |what, id, p| Done::Told(Told::Touch { what, id, at: at(p) });
+        // Not known yet: we have just come under it.
+        let pointer = state.pointer.or(cursor);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
-                let Some(p) = cursor.position_over(bounds) else { return };
+                let Some(p) = pointer.filter(|p| bounds.contains(*p)) else { return };
                 match button {
                     mouse::Button::Left if self.is_corner(bounds, p) => state.sizing = true,
                     mouse::Button::Left if !screen.contains(p) => done(Done::Drag),
@@ -123,6 +105,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                state.pointer = Some(*position);
                 if state.sizing {
                     done(Done::Size(*position));
                 } else if state.pressed {
@@ -132,11 +115,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 state.sizing = false;
                 if std::mem::take(&mut state.pressed) {
-                    let p = cursor.position().unwrap_or(screen.center());
-                    done(touches(Touch::Up, MOUSE, p));
+                    done(touches(Touch::Up, MOUSE, pointer.unwrap_or(screen.center())));
                 }
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
+                state.pointer = None;
                 state.sizing = false;
                 if std::mem::take(&mut state.pressed) {
                     // The phone lets go of all of them.
@@ -145,9 +128,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
                 }
             }
             // The window tells the phone.
-            Event::Window(cosmic::iced::window::Event::Unfocused) => *state = State::default(),
+            Event::Window(cosmic::iced::window::Event::Unfocused) => {
+                *state = State { pointer: state.pointer, ..State::default() };
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let Some(p) = cursor.position_over(screen) else { return };
+                let Some(p) = pointer.filter(|p| screen.contains(*p)) else { return };
                 let (x, y) = match *delta {
                     mouse::ScrollDelta::Lines { x, y } => (x, y),
                     mouse::ScrollDelta::Pixels { x, y } => (x / STEP, y / STEP),
@@ -181,6 +166,39 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
             }
             _ => {}
         }
+    }
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Pad<M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _: &cosmic::Renderer,
+        _: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        _: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        self.hear(state, event, layout.bounds(), cursor.position(), &mut |done| shell.publish((self.on)(done)));
     }
 
     fn mouse_interaction(
@@ -232,6 +250,47 @@ mod tests {
         assert_eq!(state.finger(finger(92), false), None);
         state.fingers[0] = None;
         assert_eq!(state.finger(finger(93), true), Some(0));
+    }
+
+    /// What came of `events`, all handed over at once: the pointer is at the
+    /// last place already when the first of them is looked at.
+    fn batch(events: &[mouse::Event]) -> Vec<Done> {
+        let (pad, mut state, mut all) = (pad(5.0, |_| ()), State::default(), Vec::new());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(374.0, 790.0));
+        let last = events.iter().rev().find_map(|e| match e {
+            mouse::Event::CursorMoved { position } => Some(*position),
+            _ => None,
+        });
+        for event in events {
+            pad.hear(&mut state, &Event::Mouse(*event), bounds, last, &mut |done| all.push(done));
+        }
+        all
+    }
+
+    fn moved(x: f32, y: f32) -> mouse::Event {
+        mouse::Event::CursorMoved { position: Point::new(x, y) }
+    }
+
+    const PRESS: mouse::Event = mouse::Event::ButtonPressed(mouse::Button::Left);
+    const RELEASE: mouse::Event = mouse::Event::ButtonReleased(mouse::Button::Left);
+
+    #[test]
+    fn a_quick_pull_at_the_corner_is_one() {
+        let all = batch(&[moved(370.0, 778.0), PRESS, moved(340.0, 720.0), moved(310.0, 660.0), RELEASE]);
+        assert!(matches!(all[..], [Done::Size(_), Done::Size(at)] if at == Point::new(310.0, 660.0)), "{all:?}");
+    }
+
+    #[test]
+    fn a_quick_swipe_begins_where_the_finger_did() {
+        let all = batch(&[moved(187.0, 700.0), PRESS, moved(187.0, 100.0), RELEASE]);
+        let places: Vec<_> = all
+            .iter()
+            .map(|done| match done {
+                Done::Told(Told::Touch { what, at, .. }) => (*what, (at.y * 780.0).round()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(places, [(Touch::Down, 695.0), (Touch::Move, 95.0), (Touch::Up, 95.0)]);
     }
 
     #[test]
