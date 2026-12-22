@@ -22,4 +22,4 @@ for f in sorted(glob.glob(os.path.expanduser("~/.local/share/lume-fluido/bancada
         r = json.loads(line)
         said = (r.get("reply") or "").strip()
         if r.get("note") in sys.argv[1:] and said.startswith("Parei"):
-            print(f"{r['case']:22}", next((k for k, v in ENDINGS.items() if re.fullmatch(v, said)), "NONE OF THEM: " + said), "|", r.get("grade", [""])[:2])
+            print(f"{r['case']:22}", next((k for k, v in ENDINGS.items() if re.fullmatch(v, said)), "NONE OF THEM: " + said), "|", (r.get("grade") or [""])[:2])
