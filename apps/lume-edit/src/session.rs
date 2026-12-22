@@ -4,7 +4,8 @@
 //!
 //! State lives under `$XDG_STATE_HOME/lume-edit` (`~/.local/state/lume-edit`):
 //! - `session.json`: version, zoom, active tab index, and each non-pristine
-//!   tab's path, optional draft ID, and cursor position.
+//!   tab's path, optional draft ID, the state of the file that draft was
+//!   typed over, and cursor position.
 //! - `drafts/<id>.txt`: full buffer contents of unsaved tabs.
 //!
 //! Edits start a one-shot 3 s debounced task keyed by a generation counter
@@ -24,7 +25,7 @@ use cosmic_edit::Config;
 use cosmic_text::{Cursor, Edit, Selection};
 use serde::{Deserialize, Serialize};
 
-use crate::doc::Doc;
+use crate::doc::{DiskStamp, Doc};
 
 const VERSION: u32 = 1;
 const APP_DIR: &str = "lume-edit";
@@ -92,6 +93,13 @@ impl State {
         .discard()
     }
 
+    /// Flushes drafts and session at once, with the app staying a while.
+    pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) {
+        let snapshot = Snapshot::capture(docs, active, zoom);
+        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        write_blocking(snapshot, seq);
+    }
+
     /// Synchronously flushes drafts and session right before exiting.
     pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) {
         if self.quitting {
@@ -122,8 +130,40 @@ struct TabEntry {
     path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<String>,
+    /// With a path and a draft; absent in the sessions of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    over: Option<Over>,
     #[serde(default)]
     cursor: CursorPos,
+}
+
+/// What the file of a draft was when the draft was kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Over {
+    /// Not there yet.
+    Nothing,
+    File(DiskStamp),
+    /// Changed by another program, and the notice of it not answered.
+    Changed,
+}
+
+impl Over {
+    fn of(doc: &Doc) -> Self {
+        match doc.disk_stamp {
+            _ if doc.disk_changed => Self::Changed,
+            Some(stamp) => Self::File(stamp),
+            None => Self::Nothing,
+        }
+    }
+
+    /// Whether `now`, the file on disk, is not what the draft was typed over.
+    fn changed(self, now: &DiskStamp) -> bool {
+        match self {
+            Self::File(kept) => !now.is_as_kept(&kept),
+            Self::Nothing | Self::Changed => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -166,6 +206,7 @@ impl Snapshot {
             };
             tabs.push(TabEntry {
                 path: doc.path().map(Path::to_path_buf),
+                over: (doc.dirty && doc.path().is_some()).then(|| Over::of(doc)),
                 draft,
                 cursor: CursorPos { line: cursor.line, index: cursor.index },
             });
@@ -268,16 +309,28 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
                 log::info!("skipping missing session file {}", path.display());
                 return None;
             }
-            let doc = Doc::open(config, path);
-            if doc.path().is_none() {
-                return None;
-            }
-            doc
+            Doc::open(config, path).ok()?
         }
         // File with unsaved draft: open the file first (for path, syntax,
         // disk stamp and undo baseline), then replace its contents in one change.
         (Some(path), Some((draft_id, text))) => {
-            let mut doc = Doc::open(config, path);
+            let mut doc = match Doc::open(config, path.clone()) {
+                Ok(mut doc) => {
+                    // Saving asks, as it does when the file changes under an open tab.
+                    doc.disk_changed = doc.disk_stamp.is_some_and(|now| entry.over.is_some_and(|over| over.changed(&now)));
+                    doc
+                }
+                // No longer UTF-8: a change of the file too.
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    let mut doc = Doc::new(config);
+                    doc.disk_stamp = DiskStamp::read(&path);
+                    doc.disk_changed = true;
+                    doc.tab.path_opt = Some(path);
+                    doc
+                }
+                // What was typed is kept, untitled, if its file cannot be read now.
+                Err(_) => Doc::new(config),
+            };
             doc.draft_id = draft_id;
             apply_draft(&mut doc, &text);
             doc
@@ -301,6 +354,10 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
 /// Replaces the buffer with `text` in a single undoable change and ensures the
 /// document is marked modified.
 fn apply_draft(doc: &mut Doc, text: &str) {
+    // Its own endings: the file may have others now, or not be read at all.
+    if !text.is_empty() {
+        doc.tab.set_endings(text);
+    }
     let mut editor = doc.tab.editor.lock().unwrap();
     editor.start_change();
     editor.set_cursor(Cursor::new(0, 0));
@@ -312,7 +369,9 @@ fn apply_draft(doc: &mut Doc, text: &str) {
     editor.set_selection(Selection::Normal(end));
     editor.delete_selection();
     // A draft is saved as the file would be: its final newline is implicit.
-    editor.insert_string(cosmic_edit::tab::shown_text(text), None);
+    // To the letter, however its lines end.
+    let end = editor.insert_at(Cursor::new(0, 0), cosmic_edit::tab::shown_text(text), None);
+    editor.set_cursor(end);
     editor.set_selection(Selection::None);
     editor.finish_change();
     if !editor.changed() {
@@ -503,10 +562,11 @@ mod tests {
                 zoom: 2,
                 active: 1,
                 tabs: vec![
-                    TabEntry { path: Some(PathBuf::from("/tmp/clean.txt")), draft: None, cursor: CursorPos::default() },
+                    TabEntry { path: Some(PathBuf::from("/tmp/clean.txt")), draft: None, over: None, cursor: CursorPos::default() },
                     TabEntry {
                         path: None,
                         draft: Some("live-1".to_string()),
+                        over: None,
                         cursor: CursorPos { line: 3, index: 4 },
                     },
                 ],
@@ -549,10 +609,10 @@ mod tests {
         std::fs::write(&dirty_path, "orig 1\norig 2\n").unwrap();
 
         let pristine = Doc::new(&config);
-        let clean_doc = Doc::open(&config, clean_path.clone());
+        let clean_doc = Doc::open(&config, clean_path.clone()).unwrap();
         clean_doc.tab.editor.lock().unwrap().set_cursor(Cursor::new(1, 2));
 
-        let mut dirty_doc = Doc::open(&config, dirty_path.clone());
+        let mut dirty_doc = Doc::open(&config, dirty_path.clone()).unwrap();
         let dirty_id = dirty_doc.draft_id.clone();
         apply_draft(&mut dirty_doc, "edited\nção\n");
         // In "ção", 'ç' is 2 bytes and 'ã' is 2 bytes, so byte 4 is before 'o'.
@@ -602,7 +662,7 @@ mod tests {
         restored.docs[1].tab.editor.lock().unwrap().redo();
         restored.docs[1].refresh();
         assert!(restored.docs[1].dirty);
-        assert!(restored.docs[1].save());
+        restored.docs[1].save().unwrap();
         assert_eq!(std::fs::read_to_string(&dirty_path).unwrap(), "edited\nção\n");
 
         // Missing files without drafts and unreadable drafts are skipped; cursors clamp safely.
@@ -613,10 +673,10 @@ mod tests {
             zoom: 99,
             active: 3,
             tabs: vec![
-                TabEntry { path: Some(root.join("gone.txt")), draft: None, cursor: CursorPos::default() },
-                TabEntry { path: Some(clean_path.clone()), draft: Some("missing-draft".into()), cursor: CursorPos::default() },
-                TabEntry { path: Some(clean_path), draft: None, cursor: CursorPos { line: 99, index: 99 } },
-                TabEntry { path: None, draft: Some("utf8-1".into()), cursor: CursorPos { line: 0, index: 1 } },
+                TabEntry { path: Some(root.join("gone.txt")), draft: None, over: None, cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path.clone()), draft: Some("missing-draft".into()), over: None, cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path), draft: None, over: None, cursor: CursorPos { line: 99, index: 99 } },
+                TabEntry { path: None, draft: Some("utf8-1".into()), over: None, cursor: CursorPos { line: 0, index: 1 } },
             ],
         };
         std::fs::write(state.join(SESSION_FILE), serde_json::to_vec(&edge_session).unwrap()).unwrap();
@@ -632,5 +692,80 @@ mod tests {
         assert_eq!(edge.docs[1].pending_cursor, Some(Cursor::new(0, 0)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_draft_whose_file_changed_meanwhile_asks_before_saving() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let root = temp_dir("changed");
+        let state = root.join("state");
+        let path = root.join("a.txt");
+        let keep = |doc: Doc| write_to_dir(&state, Snapshot::capture(&[doc], 0, 0));
+        let back = || restore_from_dir(&state, &config, -8, 24).unwrap().docs.remove(0);
+        let typed = |path: &Path| {
+            let mut doc = Doc::open(&config, path.to_path_buf()).unwrap();
+            apply_draft(&mut doc, "typed\n");
+            doc.refresh();
+            doc
+        };
+
+        // As it was left: nothing to ask.
+        std::fs::write(&path, "one\n").unwrap();
+        keep(typed(&path));
+        let mut doc = back();
+        assert!(!doc.disk_changed && !doc.asks_to_save());
+
+        // Changed: it asks, and still does when left unanswered once more.
+        std::fs::write(&path, "another\n").unwrap();
+        let mut doc = back();
+        assert!(doc.disk_changed && doc.dirty && doc.asks_to_save());
+        assert_eq!(doc.text(), "typed\n");
+        keep(doc);
+        let mut doc = back();
+        assert!(doc.disk_changed);
+        // Answered, it does not.
+        doc.ignore_disk();
+        keep(doc);
+        assert!(!back().asks_to_save());
+
+        // No longer UTF-8: the tab keeps its file, and asks as well.
+        std::fs::write(&path, b"ol\xe1\n").unwrap();
+        let mut doc = back();
+        assert_eq!((doc.path(), doc.text().as_str()), (Some(path.as_path()), "typed\n"));
+        assert!(doc.dirty && doc.asks_to_save());
+        assert!(doc.reload().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"ol\xe1\n");
+
+        // Its lines go on ending as they did.
+        std::fs::write(&path, "one\r\n").unwrap();
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        apply_draft(&mut doc, "typed\r\n");
+        doc.refresh();
+        keep(doc);
+        std::fs::write(&path, b"ol\xe1\n").unwrap();
+        let doc = back();
+        assert_eq!((doc.text().as_str(), doc.line_ending), ("typed\r\n", "CRLF"));
+        doc.tab.editor.lock().unwrap().insert_string("a\nb", None);
+        assert_eq!(doc.text().matches('\n').count(), doc.text().matches("\r\n").count());
+
+        // Taken away, there is nothing to write over.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!back().asks_to_save());
+
+        // A new file that another program made first.
+        keep(typed(&path));
+        assert!(!back().asks_to_save());
+        std::fs::write(&path, "theirs\n").unwrap();
+        assert!(back().asks_to_save());
+
+        // A session of an older version says nothing of the file.
+        let json = std::fs::read_to_string(state.join(SESSION_FILE)).unwrap();
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(old["tabs"][0].as_object_mut().unwrap().remove("over").is_some());
+        std::fs::write(state.join(SESSION_FILE), old.to_string()).unwrap();
+        assert!(!back().asks_to_save());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

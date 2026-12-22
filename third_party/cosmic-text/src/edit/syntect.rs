@@ -17,7 +17,7 @@ use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, Buffer, BufferLine, BufferRef, Change, Color, Cursor, Edit, Editor,
-    FontSystem, Renderer, Scroll, Selection, Shaping, Style, UnderlineStyle, Weight,
+    FontSystem, LineEnding, Renderer, Scroll, Selection, Shaping, Style, UnderlineStyle, Weight,
 };
 
 pub use syntect::highlighting::Theme as SyntaxTheme;
@@ -367,6 +367,11 @@ impl<'syntax_system, 'buffer> SyntaxEditor<'syntax_system, 'buffer> {
         self.theme
     }
 
+    /// The name of the language the text is highlighted as.
+    pub fn syntax_name(&self) -> &str {
+        &self.syntax.name
+    }
+
     /// Number of highlighted lines held, those since edited or removed and
     /// not yet let go of included.
     pub fn syntax_cache_len(&self) -> usize {
@@ -705,6 +710,14 @@ impl<'buffer> Edit<'buffer> for SyntaxEditor<'_, 'buffer> {
 
     fn auto_indent(&self) -> bool {
         self.editor.auto_indent()
+    }
+
+    fn new_line(&self) -> LineEnding {
+        self.editor.new_line()
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.editor.set_new_line(new_line);
     }
 
     fn set_auto_indent(&mut self, auto_indent: bool) {
