@@ -110,6 +110,12 @@ impl Sim {
     }
 
     fn with(view: View, items: Vec<cosmic_files::item::Item>) -> Self {
+        let mut sim = Self::unchecked(view, items);
+        sim.frame();
+        sim
+    }
+
+    fn unchecked(view: View, items: Vec<cosmic_files::item::Item>) -> Self {
         let turn = icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = args_tests::make_test_app();
         let size = Size::new(1000.0, 700.0);
@@ -120,7 +126,7 @@ impl Sim {
         app.tab_mut().motion = motion::TabMotion::default();
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-        let mut sim = Self {
+        Self {
             app,
             cache: Cache::default(),
             renderer,
@@ -132,9 +138,7 @@ impl Sim {
             late: Vec::new(),
             _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             _turn: turn,
-        };
-        sim.frame();
-        sim
+        }
     }
 
     /// One pass of `event` over the widgets, then their messages over the
@@ -651,4 +655,26 @@ fn a_tab_shows_its_rows_where_it_was_left() {
             assert_eq!(sim.offset(), at, "{view:?}: tab {tab}");
         }
     }
+}
+
+/// The thumbnails asked for are of what is around the viewport, whatever the
+/// groups before it; one scrolled away before its turn gives it up.
+#[test]
+fn the_thumbnails_are_of_what_is_near() {
+    let mut photos = Vec::new();
+    // Many groups of one: rows far from full.
+    for i in 0..26u8 {
+        let letter = char::from(b'A' + i);
+        photos.push(tab::tests::fake_item(&format!("/tmp/{letter}.png"), &format!("{letter}.png"), false, 1, "image/png"));
+    }
+    let mut sim = Sim::unchecked(View::Grid, photos);
+    sim.app.tab_mut().set_group(groups::GroupBy::Name);
+    let (eff, w) = (sim.app.effective_layout(), sim.app.content_w());
+    let near = |sim: &Sim, c: char| thumbs::is_near(sim.app.tab().id, format!("/tmp/{c}.png").as_ref());
+    let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
+    assert!(near(&sim, 'A') && !near(&sim, 'Z'));
+    let end = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
+    sim.app.tab_mut().scroll_y = end;
+    let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
+    assert!(near(&sim, 'Z') && near(&sim, 'Y') && !near(&sim, 'A'));
 }
