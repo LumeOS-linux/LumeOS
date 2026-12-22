@@ -29,6 +29,7 @@ class Case:
     blind: bool = False
     outputs: int = 1
     stop: str = ""  # when the user presses Esc twice: "typing", "scrolling", "click" (one was done) or "thinking"
+    own_words: bool = False  # level A sends `say` too: for the reflexes, which never get to the model
     no: bool = False  # the right end is a refusal
     settle: int = 0  # seconds the page may still need, after the turn, to work off its keys
     held: bool = False

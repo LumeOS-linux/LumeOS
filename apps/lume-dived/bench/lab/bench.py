@@ -15,10 +15,22 @@ asked for, a wrong button, a stray site. Each run is a line of `scores/<level>.j
 the binaries; `--baseline` marks the run the next ones are compared with. A failure keeps its picture,
 trace and logs in ~/.cache/lume-dive-bench/failures. Exits 1 when a case fails.
 """
-import argparse, collections, fnmatch, hashlib, importlib, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
+import argparse, collections, fnmatch, hashlib, importlib.util, json, os, pathlib, re, shutil, statistics, subprocess, sys, tempfile, time
 
 import jail
 from cases import CASES
+
+
+def cases_of(file):
+    spec = importlib.util.spec_from_file_location(f"more_{file.stem}", file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.CASES
+
+
+# Cases of other files that every score has: a window that takes the focus must not get the text or the Enter.
+FIXED = ("eff-focus-steal-before-enter", "eff-focus-steal-mid")
+CASES |= {name: case for name, case in cases_of(pathlib.Path(__file__).resolve().parent / "effect_cases.py").items() if name in FIXED}
 
 
 def home_of(place):
@@ -31,8 +43,8 @@ def more_cases(place):
     place = pathlib.Path(place)
     sys.path.insert(0, str(place if place.is_dir() else place.parent))
     for file in sorted(place.glob("*.py")) if place.is_dir() else [place]:
-        found = importlib.import_module(file.stem).CASES
-        if twice := set(found) & set(CASES):
+        found = cases_of(file)
+        if twice := set(found) & set(CASES) - set(FIXED):  # the file at hand may be newer than the fixed ones
             sys.exit(f"{file}: {', '.join(sorted(twice))} already exists")
         CASES.update(found)
 
@@ -48,6 +60,7 @@ class Run:
 
     def __init__(self, arena, watch):
         self.arena, self.web, self.watch, self.reply, self.stop = arena, arena.web, watch, "", {}
+        self.said_ok = False  # the turn ended well, by its own account
 
     def focus(self):
         return next((w["title"] for w in self.arena.state()["windows"] if w["focused"]), None)
@@ -157,7 +170,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             config = {"enabled": True, "default_mode": "act", "engine": engine, "voice_enabled": False, "app_aliases": [],
                       **json.loads((box / "config.json").read_text()), **case.config}
             if level == "A":
-                (root / "script.json").write_text(json.dumps(case.script))
+                (root / "script.json").write_text(json.dumps(case.script or []))
                 stub = root / "bin/stub"
                 stub.write_text(f"#!/bin/sh\n# the daemon starts it with an environment of its own\nexport BENCH_SCRIPT={root / 'script.json'} PYTHONPATH={jail.TOOLS / 'py'} LD_LIBRARY_PATH={jail.TOOLS / 'lib'}\nexec python3 {HERE / 'stub_claude.py'}\n")
                 stub.chmod(0o755)
@@ -211,7 +224,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run, ears = Run(here, lab.Watch(here)), lab.Ears(here.runtime / "lume-dive.sock")
             time.sleep(0.3)
             sent_at = time.time()
-            reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" else "faça o roteiro", mode="act")
+            reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else "faça o roteiro", mode="act")
             if not reply.get("ok"):
                 raise RuntimeError(f"the prompt was refused: {reply.get('error')}")
             over = lambda: ears.ended
@@ -226,6 +239,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run.watch.stop()
             events = here.trace()
             run.reply = ears.ended["reply"] if ears.ended else ""
+            run.said_ok = bool(ears.ended and ears.ended["ok"])
             usage = [json.loads(l) for l in open(box / "usage.jsonl")] if (box / "usage.jsonl").exists() else []
             result |= measure(run, events, usage, sent_at)
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
@@ -400,7 +414,7 @@ def main():
     names = [n for want in a.cases for n in (fnmatch.filter(CASES, want) or [want])] or list(CASES)
     if unknown := [n for n in names if n not in CASES]:
         ap.error(f"unknown case {unknown[0]}; use {', '.join(CASES)}")
-    names = [n for n in names if (CASES[n].script if a.level == "A" else CASES[n].say)]
+    names = [n for n in names if ((CASES[n].script or CASES[n].own_words) if a.level == "A" else CASES[n].say)]
     if a.level == "B" and jail.login_minutes() < 60:
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
