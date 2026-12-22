@@ -939,6 +939,7 @@ impl Application for GreeterApp {
         let last = sessions::load_last_session();
         let selected_session = last.and_then(|id| sessions.iter().position(|s| s.id == id)).unwrap_or(0);
         let ended = if flags.mode == RunMode::Greetd { sessions::settle_login() } else { None };
+        let ended = ended.filter(|name| users.iter().any(|u| u.username == *name));
         let who = sessions::load_last_user();
         let selected_user = who.and_then(|name| users.iter().position(|u| u.username == name)).unwrap_or(0);
         let app = Self {
