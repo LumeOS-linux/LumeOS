@@ -657,6 +657,16 @@ pub(crate) fn at_rest(
     )
 }
 
+/// lume: whether a surface draws now. Never before its first configure: a
+/// buffer then is a protocol error, which ends the whole program. What let it
+/// draw meanwhile (a new size, whose wait has an end) holds until then.
+pub(crate) fn may_draw(
+    status: Option<&FrameStatus>,
+    configured: bool,
+) -> bool {
+    configured && matches!(status, Some(FrameStatus::Ready))
+}
+
 /// lume: as if the frame callback had come, for who waits for one.
 pub(crate) fn draw_now(
     frame_status: &mut HashMap<ObjectId, FrameStatus>,
@@ -2601,6 +2611,29 @@ mod tests {
             attempt: 0,
             parent,
         }
+    }
+
+    /// A new size for a layer just made: its wait ends before the compositor
+    /// says anything, and the frame waits for the first configure all the same.
+    #[test]
+    fn nothing_is_drawn_before_the_first_configure() {
+        let surface = ObjectId::null();
+        let mut frame_status = HashMap::new();
+        let mut waits = HashMap::from([(surface.clone(), 1)]);
+        redraw_asked(&mut frame_status, surface.clone());
+        assert!(bounded_wait_over(
+            &mut waits,
+            &mut frame_status,
+            &surface,
+            1
+        ));
+        assert!(!may_draw(frame_status.get(&surface), false));
+        // The configure comes, and asks for a redraw.
+        redraw_asked(&mut frame_status, surface.clone());
+        assert!(may_draw(frame_status.get(&surface), true));
+        // Configured, it still waits for the callback of its last frame.
+        assert!(!may_draw(None, true));
+        assert!(!may_draw(Some(&FrameStatus::RequestedRedraw), true));
     }
 
     #[test]
