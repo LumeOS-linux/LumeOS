@@ -114,6 +114,7 @@ fn main() {
     drop(whole);
     each(&tab, "frame, nothing changed (top)", 200, |_| {});
     each(&tab, "wheel, 72 px a frame (top)", 300, |_| act(&tab, Action::Scroll { pixels: 72.0 }));
+    each(&tab, "  back up over the same lines", 300, |_| act(&tab, Action::Scroll { pixels: -72.0 }));
     each(&tab, "type a letter (line 200)", 1, |_| go(&tab, Cursor::new(200, 0)));
     each(&tab, "  the next letters", 100, |_| act(&tab, Action::Insert('x')));
 
