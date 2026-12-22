@@ -219,6 +219,9 @@ pub struct TextInput<'a, Message> {
     manage_value: bool,
     drag_threshold: f32,
     window_id: window::Id,
+    align_right: bool,
+    steady_caret: bool,
+    caret_color: Option<Color>,
 }
 
 impl<'a, Message> TextInput<'a, Message>
@@ -270,6 +273,9 @@ where
             manage_value: false,
             drag_threshold: 20.0,
             window_id: crate::widget::text_context_menu::current_window_id(),
+            align_right: false,
+            steady_caret: false,
+            caret_color: None,
         }
     }
 
@@ -288,6 +294,29 @@ where
     #[inline]
     pub const fn always_active(mut self) -> Self {
         self.always_active = true;
+        self
+    }
+
+    /// Keeps the text (and the placeholder) at the right end, whatever its
+    /// direction: a calculator's display.
+    #[inline]
+    pub const fn align_right(mut self) -> Self {
+        self.align_right = true;
+        self
+    }
+
+    /// A caret that does not blink: a focused input asks for no frame of its
+    /// own.
+    #[inline]
+    pub const fn steady_caret(mut self) -> Self {
+        self.steady_caret = true;
+        self
+    }
+
+    /// The caret's color, instead of the text's.
+    #[inline]
+    pub const fn caret_color(mut self, color: Color) -> Self {
+        self.caret_color = Some(color);
         self
     }
 
@@ -818,8 +847,13 @@ where
             let size = self.size.unwrap_or_else(|| renderer.default_size().0);
             let line_height = self.line_height;
             let state = tree.state.downcast_mut::<State>();
-            if state.dirty {
+            state.align_right = self.align_right;
+            state.steady_caret = self.steady_caret;
+            state.caret_color = self.caret_color;
+            // The same text at another size is measured again.
+            if state.dirty || state.laid_size != size {
                 state.dirty = false;
+                state.laid_size = size;
                 let value = if self.is_secure {
                     &self.value.secure()
                 } else {
@@ -1705,7 +1739,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     let alignment_offset = alignment_offset(
                         text_bounds.width,
                         state.value.raw().min_width(),
-                        effective_alignment(state.value.raw()),
+                        state.alignment(),
                     );
 
                     cursor_position.x - text_bounds.x - alignment_offset
@@ -1747,7 +1781,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         let alignment_offset = alignment_offset(
                             text_layout.bounds().width,
                             state.value.raw().min_width(),
-                            effective_alignment(state.value.raw()),
+                            state.alignment(),
                         );
                         let selection_bounds = Rectangle {
                             x: text_layout.bounds().x + alignment_offset + selection_start
@@ -1870,7 +1904,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         let alignment_offset = alignment_offset(
                             text_bounds.width,
                             state.value.raw().min_width(),
-                            effective_alignment(state.value.raw()),
+                            state.alignment(),
                         );
 
                         position.x - text_bounds.x - alignment_offset
@@ -1892,7 +1926,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     let alignment_offset = alignment_offset(
                         text_bounds.width,
                         state.value.raw().min_width(),
-                        effective_alignment(state.value.raw()),
+                        state.alignment(),
                     );
 
                     position.x - text_bounds.x - alignment_offset
@@ -2346,12 +2380,14 @@ pub fn update<'a, Message: Clone + 'static>(
             if let Some(focus) = state.is_focused.as_mut().filter(|f| f.focused) {
                 focus.now = *now;
 
-                let millis_until_redraw = CURSOR_BLINK_INTERVAL_MILLIS
-                    - (*now - focus.updated_at).as_millis() % CURSOR_BLINK_INTERVAL_MILLIS;
-                shell.request_redraw_at(window::RedrawRequest::At(
-                    now.checked_add(Duration::from_millis(millis_until_redraw as u64))
-                        .unwrap_or(*now),
-                ));
+                if !state.steady_caret {
+                    let millis_until_redraw = CURSOR_BLINK_INTERVAL_MILLIS
+                        - (*now - focus.updated_at).as_millis() % CURSOR_BLINK_INTERVAL_MILLIS;
+                    shell.request_redraw_at(window::RedrawRequest::At(
+                        now.checked_add(Duration::from_millis(millis_until_redraw as u64))
+                            .unwrap_or(*now),
+                    ));
+                }
 
                 shell.request_input_method(&input_method(state, text_layout, unsecured_value));
             } else if always_active {
@@ -2397,7 +2433,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     let alignment_offset = alignment_offset(
                         text_bounds.width,
                         state.value.raw().min_width(),
-                        effective_alignment(state.value.raw()),
+                        state.alignment(),
                     );
 
                     *x as f32 - text_bounds.x - alignment_offset
@@ -2425,7 +2461,7 @@ pub fn update<'a, Message: Clone + 'static>(
                 let alignment_offset = alignment_offset(
                     text_bounds.width,
                     state.value.raw().min_width(),
-                    effective_alignment(state.value.raw()),
+                    state.alignment(),
                 );
 
                 *x as f32 - text_bounds.x - alignment_offset
@@ -2778,6 +2814,7 @@ pub fn draw<'a, Message>(
                     state.scroll_offset,
                 );
                 let is_cursor_visible = handling_dnd_offer
+                    || state.steady_caret
                     || ((focus.now - focus.updated_at).as_millis() / CURSOR_BLINK_INTERVAL_MILLIS)
                         .is_multiple_of(2);
 
@@ -2803,7 +2840,7 @@ pub fn draw<'a, Message>(
                                 },
                                 snap: true,
                             },
-                            text_color,
+                            state.caret_color.unwrap_or(text_color),
                         )],
                         state.scroll_offset,
                         false,
@@ -2865,7 +2902,7 @@ pub fn draw<'a, Message>(
             }
         }
     } else {
-        let unfocused_offset = match effective_alignment(state.value.raw()) {
+        let unfocused_offset = match state.alignment() {
             alignment::Horizontal::Right => {
                 (state.value.raw().min_width() - text_bounds.width).max(0.0)
             }
@@ -2883,7 +2920,7 @@ pub fn draw<'a, Message>(
         let alignment_offset = alignment_offset(
             text_bounds.width,
             state.value.raw().min_width(),
-            effective_alignment(state.value.raw()),
+            state.alignment(),
         );
 
         let shift = Vector::new(alignment_offset - offset, 0.0);
@@ -2899,6 +2936,8 @@ pub fn draw<'a, Message>(
             fill_cursors(renderer);
         }
 
+        // Nothing typed is no width: the placeholder is set back from the end.
+        let placeholder_right = state.align_right && text.is_empty();
         let bounds = Rectangle {
             x: text_bounds.x + alignment_offset - offset,
             y: text_bounds.center_y(),
@@ -2920,7 +2959,11 @@ pub fn draw<'a, Message>(
             font,
             bounds: bounds.size(),
             size: iced::Pixels(size),
-            align_x: text::Alignment::Default,
+            align_x: if placeholder_right {
+                text::Alignment::Right
+            } else {
+                text::Alignment::Default
+            },
             align_y: alignment::Vertical::Center,
             line_height: text::LineHeight::default(),
             shaping: text::Shaping::Advanced,
@@ -2948,7 +2991,12 @@ pub fn draw<'a, Message>(
 
     // FIXME: we always must clip with a layer because of what appears to be a tiny-skia text clipping issue.
     // Otherwise overflowing text escapes the bounds of the input.
-    renderer.with_layer(text_bounds, render);
+    // Right-aligned, the caret after the last character is on the edge: it has its room.
+    let clip = Rectangle {
+        width: text_bounds.width + if state.align_right { 2.0 } else { 0.0 },
+        ..text_bounds
+    };
+    renderer.with_layer(clip, render);
 
     let trailing_icon_tree = children.get(child_index);
 
@@ -3086,6 +3134,11 @@ pub struct State {
     preedit: Option<Preedit>,
     keyboard_modifiers: keyboard::Modifiers,
     scroll_offset: f32,
+    align_right: bool,
+    steady_caret: bool,
+    caret_color: Option<Color>,
+    /// The size `value` was last measured at.
+    laid_size: f32,
     context_menu_position: Option<iced_core::Point>,
     clipboard_has_text: bool,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
@@ -3181,11 +3234,23 @@ impl State {
             preedit: None,
             keyboard_modifiers: keyboard::Modifiers::default(),
             scroll_offset: 0.0,
+            align_right: false,
+            steady_caret: false,
+            caret_color: None,
+            laid_size: 0.0,
             dirty: false,
             context_menu_position: None,
             clipboard_has_text: false,
             menu_bar_state: crate::widget::menu::MenuBarState::default(),
             pending_action: crate::widget::text_context_menu::pending_action(),
+        }
+    }
+
+    fn alignment(&self) -> alignment::Horizontal {
+        if self.align_right {
+            alignment::Horizontal::Right
+        } else {
+            effective_alignment(self.value.raw())
         }
     }
 
@@ -3492,7 +3557,7 @@ fn offset(text_bounds: Rectangle, value: &Value, state: &State) -> f32 {
 
         offset
     } else {
-        match effective_alignment(state.value.raw()) {
+        match state.alignment() {
             alignment::Horizontal::Right => {
                 (state.value.raw().min_width() - text_bounds.width).max(0.0)
             }

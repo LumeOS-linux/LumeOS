@@ -1,6 +1,6 @@
 [package]
 name = "lume-calc"
-description = "lume Calculator: GNOME Calculator's basic and advanced modes on libcosmic, over the COSMIC community calculator's qalc engine"
+description = "lume Calculator: GNOME Calculator's keyboard and settings in macOS Tahoe's look, on libcosmic, over the COSMIC community calculator's qalc engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

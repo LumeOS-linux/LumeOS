@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! lume Calculator: GNOME Calculator's basic and advanced modes as a lume
+//! lume Calculator: macOS Tahoe's Calculator, basic and scientific, as a lume
 //! app. The arithmetic is qalc's (libqalculate, arbitrary precision, as
 //! GNOME's own engine), driven through the COSMIC community calculator's
 //! wrapper (engine.rs); GNOME Calculator's settings (accuracy, angle unit,
@@ -15,22 +15,28 @@
 //!   the entry shows: the result, right after one.
 //! - Ctrl+Z and Ctrl+Shift+Z (or Ctrl+Y) undo and redo, results included.
 //! - `5 km to mi` converts (units.rs); no keys for it, it is typed.
-//! - The history tape sits above the entry; a line puts its result back.
+//! - The expression a result came from stays above it, smaller. The history is
+//!   a column at the right, off until asked for; a line puts its result back.
 //! - `lume-calc <expression>` opens with it computed.
 
 mod engine;
 mod entry;
+mod plate;
 mod units;
 
 use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::scrollable::{self, RelativeOffset};
-use cosmic::iced::{self, Alignment, Background, Border, Color, Event as IcedEvent, Length, Padding, Size, Subscription, clipboard, event};
-use cosmic::widget::{self, container, mouse_area, text_input};
+use cosmic::iced::{self, Alignment, Background, Color, Event as IcedEvent, Length, Padding, Size, Subscription, clipboard, event};
+use cosmic::widget::{self, container, text_input};
 use cosmic::{Element, executor};
 use lume_ui::palette::Palette;
 use lume_ui::shell::edge_fade::{self, edge_fade};
 use lume_ui::shell::fast_wheel::fast_wheel;
+use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text;
+use lume_ui::{framed, glass, unified};
 
 use entry::Shortcut;
 use engine::{Answer, Entry, Outcome, Prefs};
@@ -38,34 +44,61 @@ use engine::{Answer, Entry, Outcome, Prefs};
 const APP_ID: &str = "org.lumeos.Calc";
 const ENTRY_ID: &str = "lume-calc-entry";
 const HISTORY_ID: &str = "lume-calc-history";
-/// GNOME Calculator's window is 360 px wide (window-size); 30 more for the
-/// window's lights at the header's left end, so Basic | Advanced keeps its
-/// room in the window's middle.
-const WIDTH: f32 = 390.0;
-/// Clear and copy, side by side at the header's right end.
-const HEADER_END_W: f32 = 2.0 * lume_ui::tokens::header::BUTTON + HEADER_END_GAP;
-const HEADER_END_GAP: f32 = 2.0;
-/// Before the modes: as much as the right end is wider than the lights'
-/// side, so the modes sit in the window's middle.
-const HEADER_BALANCE: f32 =
-    HEADER_END_W + lume_ui::framed::WINDOW_MENU_W + lume_ui::framed::END - lume_ui::framed::LEFT - lume_ui::framed::LIGHTS_SLOT;
-/// The heights with a plain 40 header, plus the framed header's extra, so
-/// the history, display and keypad keep their room.
-const HEIGHT_BASIC: f32 = 560.0 + lume_ui::framed::EXTRA_H;
-const HEIGHT_ADVANCED: f32 = 716.0 + lume_ui::framed::EXTRA_H;
-const PAD: f32 = 12.0;
-const GAP: f32 = 6.0;
-const KEY_H: f32 = 46.0;
+/// A key is a circle 65 across, 10 from the next and 15 from the window: whole
+/// physical pixels at 1.6 (104, 16 and 24), as every size here is.
+const KEY: f32 = 65.0;
+/// Its largest, in a window made larger.
+const KEY_MAX: f32 = 90.0;
+const KEY_MIN: f32 = 40.0;
+const GAP: f32 = 10.0;
+const PAD: f32 = 15.0;
+const ROWS: usize = 5;
+const BASIC_COLS: usize = 4;
+const SCIENTIFIC_COLS: usize = 8;
+/// The display between the toolbar and the keys: what was computed (or an
+/// error), then the figures.
+const DISPLAY_TOP: f32 = 8.0;
+const LINE_H: f32 = 25.0;
+const FIGURES_H: f32 = 65.0;
+const DISPLAY_H: f32 = DISPLAY_TOP + LINE_H + FIGURES_H + 10.0;
+/// The figures' sizes: the largest that fits, then the field scrolls.
+const FIGURES: [f32; 4] = [52.0, 42.0, 34.0, 28.0];
+/// The display's text, in from the keys' edges.
+const TEXT_IN: f32 = 5.0;
+const HEIGHT: f32 = framed::STRIP_H + DISPLAY_H + keys_across(ROWS, KEY) + PAD;
+const HISTORY_W: f32 = 240.0;
+
+/// `n` keys of `d` and the gaps between them.
+const fn keys_across(n: usize, d: f32) -> f32 {
+    n as f32 * d + (n as f32 - 1.0) * GAP
+}
+
+const fn cols(scientific: bool) -> usize {
+    if scientific { SCIENTIFIC_COLS } else { BASIC_COLS }
+}
+
+/// The window's width in a mode, with the history or not.
+const fn width(scientific: bool, history: bool) -> f32 {
+    keys_across(cols(scientific), KEY) + 2.0 * PAD + if history { HISTORY_W } else { 0.0 }
+}
+
+/// A key's diameter where the keys have `room`: in the window's own size,
+/// [`KEY`]; they grow and shrink with it.
+fn key_size(room: Size, cols: usize) -> f32 {
+    let fit = |room: f32, n: usize| (room - (n as f32 - 1.0) * GAP) / n as f32;
+    let d = fit(room.width, cols).min(fit(room.height, ROWS)).clamp(KEY_MIN, KEY_MAX);
+    // Steps of 5: whole physical pixels at 1.6 and at every quarter.
+    if (d - KEY).abs() < 0.5 { KEY } else { (d / 5.0).floor() * 5.0 }
+}
 
 fn main() -> cosmic::iced::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let prefs = Prefs::read();
     // `lume-calc 12×(3+4)`: opens with that expression computed.
     let expression = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let height = if prefs.advanced { HEIGHT_ADVANCED } else { HEIGHT_BASIC };
-    let settings = Settings::default().size(Size::new(WIDTH, height)).size_limits(
-        iced::Limits::NONE.min_width(WIDTH).min_height(HEIGHT_BASIC - 120.0),
-    );
+    let settings = Settings::default()
+        .size(Size::new(width(prefs.advanced, false), HEIGHT))
+        .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(HEIGHT - 5.0 * (KEY - KEY_MIN)));
     cosmic::app::run::<App>(lume_ui::settings(settings), (prefs, expression))
 }
 
@@ -77,8 +110,6 @@ enum Key_ {
     /// Goes on from a result (binary and postfix operators).
     Continue(&'static str),
     Point,
-    /// ( or ), whichever fits (GNOME's "( )" key).
-    Paren,
     Negate,
     Back,
     Clear,
@@ -89,9 +120,10 @@ enum Key_ {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Role {
     Digit,
+    /// ⌫, AC, %.
+    Tool,
     Operator,
     Function,
-    Equals,
 }
 
 struct Pad {
@@ -104,85 +136,123 @@ const fn k(label: &'static str, key: Key_, role: Role) -> Pad {
     Pad { label, key, role }
 }
 
-/// The basic keypad on GNOME Calculator's grid: its digits, operators, C,
-/// mod, %, ( ) and the two-row = are where the hand knows them. Its
-/// superscript, subscript, variable and function-menu keys give way to xʸ,
-/// √, ± and ⌫ (in GNOME, ⌫ is inside the entry).
-fn basic_rows() -> Vec<Vec<Pad>> {
-    use Key_::{Back, Clear, Continue, Negate, Paren, Point, Start};
-    use Role::{Digit, Operator};
-    vec![
-        vec![
-            k("C", Clear, Operator),
-            k("xʸ", Continue("^"), Operator),
-            k("√", Start("√("), Operator),
-            k("÷", Continue("÷"), Operator),
-            k("mod", Continue(" mod "), Operator),
-        ],
-        vec![
-            k("7", Start("7"), Digit),
-            k("8", Start("8"), Digit),
-            k("9", Start("9"), Digit),
-            k("×", Continue("×"), Operator),
-            k("%", Continue("%"), Operator),
-        ],
-        vec![
-            k("4", Start("4"), Digit),
-            k("5", Start("5"), Digit),
-            k("6", Start("6"), Digit),
-            k("−", Continue("−"), Operator),
-            k("( )", Paren, Operator),
-        ],
-        vec![
-            k("1", Start("1"), Digit),
-            k("2", Start("2"), Digit),
-            k("3", Start("3"), Digit),
-            k("+", Continue("+"), Operator),
-            // Two rows tall: the last row has no fifth key.
-            k("=", Key_::Equals, Role::Equals),
-        ],
-        vec![
-            k("0", Start("0"), Digit),
-            k("", Point, Operator),
-            k("±", Negate, Operator),
-            k("⌫", Back, Operator),
-        ],
+/// The basic keys, macOS's. Four to a row.
+const BASIC: [Pad; BASIC_COLS * ROWS] = {
+    use Key_::{Back, Clear, Continue, Equals, Negate, Point, Start};
+    use Role::{Digit, Operator, Tool};
+    [
+        k("⌫", Back, Tool),
+        k("AC", Clear, Tool),
+        k("%", Continue("%"), Tool),
+        k("÷", Continue("÷"), Operator),
+        k("7", Start("7"), Digit),
+        k("8", Start("8"), Digit),
+        k("9", Start("9"), Digit),
+        k("×", Continue("×"), Operator),
+        k("4", Start("4"), Digit),
+        k("5", Start("5"), Digit),
+        k("6", Start("6"), Digit),
+        k("−", Continue("−"), Operator),
+        k("1", Start("1"), Digit),
+        k("2", Start("2"), Digit),
+        k("3", Start("3"), Digit),
+        k("+", Continue("+"), Operator),
+        k("±", Negate, Digit),
+        k("0", Start("0"), Digit),
+        // The locale's separator.
+        k("", Point, Digit),
+        k("=", Equals, Operator),
     ]
-}
+};
 
-/// The advanced mode's functions, above the basic keypad.
-fn advanced_rows() -> Vec<Vec<Pad>> {
+/// The scientific mode's functions, left of the basic keys. Four to a row.
+const FUNCTIONS: [Pad; (SCIENTIFIC_COLS - BASIC_COLS) * ROWS] = {
     use Key_::{Continue, Start};
     use Role::Function;
-    vec![
-        vec![
-            k("sin", Start("sin("), Function),
-            k("cos", Start("cos("), Function),
-            k("tan", Start("tan("), Function),
-            k("ln", Start("ln("), Function),
-            k("log", Start("log("), Function),
-        ],
-        vec![
-            k("sin⁻¹", Start("asin("), Function),
-            k("cos⁻¹", Start("acos("), Function),
-            k("tan⁻¹", Start("atan("), Function),
-            k("π", Start("π"), Function),
-            k("e", Start("e"), Function),
-        ],
-        vec![
-            k("x²", Continue("^2"), Function),
-            k("x⁻¹", Continue("^−1"), Function),
-            k("n!", Continue("!"), Function),
-            k("|x|", Start("abs("), Function),
-            k("eˣ", Start("exp("), Function),
-        ],
+    [
+        k("(", Start("("), Function),
+        k(")", Continue(")"), Function),
+        k("mod", Continue(" mod "), Function),
+        k("n!", Continue("!"), Function),
+        k("x²", Continue("^2"), Function),
+        k("xʸ", Continue("^"), Function),
+        k("x⁻¹", Continue("^−1"), Function),
+        k("eˣ", Start("exp("), Function),
+        k("√", Start("√("), Function),
+        k("|x|", Start("abs("), Function),
+        k("ln", Start("ln("), Function),
+        k("log", Start("log("), Function),
+        k("sin", Start("sin("), Function),
+        k("cos", Start("cos("), Function),
+        k("tan", Start("tan("), Function),
+        k("π", Start("π"), Function),
+        k("sin⁻¹", Start("asin("), Function),
+        k("cos⁻¹", Start("acos("), Function),
+        k("tan⁻¹", Start("atan("), Function),
+        k("e", Start("e"), Function),
     ]
+};
+
+/// The calculator's colours, on light and on dark (approved 21/12).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Colors {
+    ground: Color,
+    fg: Color,
+    subtle: Color,
+    danger: Color,
+    digit: plate::Shades,
+    tool: plate::Shades,
+    operator: plate::Shades,
+    function: plate::Shades,
+    /// The mode raised on its track.
+    chip: Color,
 }
 
-/// Whether the ( ) key closes: something is open and complete so far.
-fn closes(expression: &str) -> bool {
-    let open = expression.matches('(').count() > expression.matches(')').count();
-    open && expression.trim_end().ends_with(|c: char| c.is_alphanumeric() || ")!%".contains(c))
+impl Colors {
+    fn new(dark: bool) -> Colors {
+        let c = |rgb: u32| Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+        let s = |rest, hover, pressed| [c(rest), c(hover), c(pressed)];
+        let bar = unified::Colors::new(dark);
+        if dark {
+            Colors {
+                ground: bar.strip,
+                fg: bar.title,
+                subtle: lume_ui::palette::DARK_FG_SUBTLE,
+                danger: c(0xFF6A5F),
+                digit: s(0x343741, 0x3D404B, 0x5B5F6D),
+                tool: s(0x565A67, 0x606472, 0x7F8494),
+                operator: s(0xFF9F0A, 0xFFA820, 0xFFC565),
+                function: s(0x24272F, 0x2D3039, 0x494D59),
+                chip: c(0x3B3F4B),
+            }
+        } else {
+            Colors {
+                ground: bar.strip,
+                fg: bar.title,
+                subtle: lume_ui::palette::LIGHT_FG_SUBTLE,
+                danger: c(0xC9291F),
+                digit: s(0xFFFFFF, 0xF0F2F6, 0xD3D7DF),
+                tool: s(0xD5D9E1, 0xCBD0D9, 0xB1B7C3),
+                operator: s(0xFF9500, 0xF68E00, 0xD97B00),
+                function: s(0xE7EAF0, 0xDEE2E9, 0xC6CBD6),
+                chip: Color::WHITE,
+            }
+        }
+    }
+
+    fn shades(&self, role: Role) -> plate::Shades {
+        match role {
+            Role::Digit => self.digit,
+            Role::Tool => self.tool,
+            Role::Operator => self.operator,
+            Role::Function => self.function,
+        }
+    }
+
+    /// `fg` at `a` on the ground.
+    fn ink(&self, a: f32) -> Color {
+        lume_ui::palette::over(self.ground, self.fg, a)
+    }
 }
 
 /// What ⌫ leaves: a function the keypad wrote (`sin(`, ` mod `) goes whole.
@@ -211,6 +281,8 @@ enum Message {
     Copy,
     Pick(usize),
     ClearHistory,
+    /// The history's column, shown or not.
+    ToggleHistory,
     Advanced(bool),
     /// Esc anywhere.
     Escape,
@@ -234,6 +306,7 @@ struct Step {
     expression: String,
     fresh: bool,
     last: Option<Answer>,
+    asked: String,
 }
 
 const UNDO_MAX: usize = 200;
@@ -271,11 +344,6 @@ impl Undo {
     }
 }
 
-/// The window's one colour, header to keypad: the header bar's.
-fn ground() -> Color {
-    cosmic::theme::active().cosmic().bg_color().into()
-}
-
 struct App {
     core: Core,
     look: Palette,
@@ -286,11 +354,14 @@ struct App {
     expression: String,
     /// The entry shows the last result: a digit starts over.
     fresh: bool,
+    /// What gave the result shown (`fresh`).
+    asked: String,
     /// The result the expression started from, to go on from its exact value.
     last: Option<Answer>,
     undo: Undo,
     error: Option<String>,
     history: Vec<Entry>,
+    history_open: bool,
     /// The history is scrolled: lines hidden above, below.
     hidden: (bool, bool),
     /// Go to the newest line as soon as the list is laid out (it opened, or
@@ -299,6 +370,9 @@ struct App {
     /// Bumped per evaluation: a late answer for an older one is dropped.
     epoch: u64,
     busy: bool,
+    size: Size,
+    /// A size was asked for and is not here yet: the keys keep theirs.
+    resizing: bool,
 }
 
 impl App {
@@ -324,7 +398,7 @@ impl App {
     }
 
     fn record(&mut self) {
-        self.undo.record(Step { expression: self.expression.clone(), fresh: self.fresh, last: self.last.clone() });
+        self.undo.record(Step { expression: self.expression.clone(), fresh: self.fresh, last: self.last.clone(), asked: self.asked.clone() });
     }
 
     fn press(&mut self, key: Key_) -> Task<Message> {
@@ -349,12 +423,6 @@ impl App {
                 calc.expression = self.expression.replace('−', "-");
                 calc.toggle_sign();
                 self.expression = self.normalize(&calc.expression);
-            }
-            Key_::Paren => {
-                if self.fresh {
-                    self.expression.clear();
-                }
-                self.expression.push(if closes(&self.expression) { ')' } else { '(' });
             }
             Key_::Back => self.expression.truncate(erased(&self.expression).len()),
             Key_::Clear => self.expression.clear(),
@@ -399,142 +467,280 @@ impl App {
         units::slashes(&input)
     }
 
-    fn header(&self) -> Element<'_, Message> {
-        let modes = lume_ui::segmented(vec![
-            ("Basic", !self.advanced, Message::Advanced(false)),
-            ("Advanced", self.advanced, Message::Advanced(true)),
-        ]);
-        let center = container(modes).center_x(Length::Fill).center_y(Length::Fill);
-        // The lights take the left end: clear sits by copy, both about the
-        // results, its slot kept while there is nothing to clear.
-        let clear: Element<'_, Message> = if self.history.is_empty() {
-            lume_ui::header_slot()
-        } else {
-            lume_ui::header_button(lume_ui::icons::trash(), false, Message::ClearHistory)
+    fn colors(&self) -> Colors {
+        Colors::new(self.look.dark)
+    }
+
+    /// The history's width, when it is shown and the window has the room.
+    fn history_w(&self) -> f32 {
+        let w = if self.history_open { HISTORY_W } else { 0.0 };
+        if self.resizing || self.size.width - w >= width(false, false) - 1.0 { w } else { 0.0 }
+    }
+
+    fn key_size(&self) -> f32 {
+        if self.resizing {
+            return KEY;
+        }
+        let room = Size::new(
+            self.size.width - self.history_w() - 2.0 * PAD,
+            self.size.height - framed::STRIP_H - DISPLAY_H - PAD,
+        );
+        key_size(room, cols(self.advanced))
+    }
+
+    /// The window at the width its mode and its history take, as tall as it is.
+    fn fit_window(&mut self) -> Task<Message> {
+        let Some(id) = self.core.main_window_id() else { return Self::focus() };
+        let to = Size::new(width(self.advanced, self.history_open), self.size.height);
+        // Maximized or tiled, it keeps its size: nothing to wait for.
+        self.resizing = !self.core.window.is_maximized && (to.width - self.size.width).abs() > 1.0;
+        Task::batch([iced::window::resize(id, to), Self::focus()])
+    }
+
+    fn capsule(&self, icon: Symbol, on: bool, message: Message) -> Element<'_, Message> {
+        let look = glass::Look::current();
+        let icon = symbol(icon, 14.0, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(look.fg));
+        glass::capsule(glass::toggle_button(icon, on, Some(message), look), look).into()
+    }
+
+    /// The window menu's `⌄`, at the window's right end.
+    fn window_menu(&self) -> Element<'_, Message> {
+        lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu)
+    }
+
+    /// An empty part of it moves the window.
+    fn strip<'a>(&self, content: impl Into<Element<'a, Message>>, left: f32) -> Element<'a, Message> {
+        let content = container(content)
+            .padding(Padding { left, right: framed::END, ..Default::default() })
+            .width(Length::Fill)
+            .height(framed::STRIP_H)
+            .align_y(Alignment::Center);
+        unified::strip(content, Message::Drag, Message::ToggleMaximize)
+    }
+
+    fn toolbar(&self) -> Element<'_, Message> {
+        let colors = self.colors();
+        let mode = |label: &'static str, on: bool, advanced: bool| {
+            let style = text::Style::Control;
+            let ink = if on { colors.fg } else { colors.subtle };
+            let label_w = text::width(label, style.font_emphasized(), style.size()).ceil();
+            plate::segment(text::styled(label, style, on), label_w + 20.0, ink, Message::Advanced(advanced))
         };
-        let end = widget::row::with_children(vec![
-            clear,
-            lume_ui::header_button(lume_ui::icons::copy(), false, Message::Copy),
-        ])
-        .spacing(HEADER_END_GAP)
-        .align_y(Alignment::Center);
-        lume_ui::header_bar_framed(
+        let modes = plate::segmented(
+            vec![mode("Basic", !self.advanced, false), mode("Scientific", self.advanced, true)],
+            usize::from(self.advanced),
+            plate::Track { well: colors.ink(0.065), chip: colors.chip, dark: self.look.dark },
+        );
+        // The `⌄` goes to the history's end when it is shown; the clock stays.
+        let menu = if self.history_w() > 0.0 {
+            widget::Space::new().width(framed::WINDOW_MENU_W).into()
+        } else {
+            self.window_menu()
+        };
+        let ends = widget::row::with_children(vec![
             lume_ui::lights::view(self.lights, self.look.dark, Message::Lights),
-            widget::Space::new().width(HEADER_BALANCE).into(),
-            center.into(),
-            end.into(),
-            lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu),
-            Message::Drag,
-            Message::ToggleMaximize,
-        )
+            widget::Space::new().width(Length::Fill).into(),
+            self.capsule(sym::CLOCK, self.history_open, Message::ToggleHistory),
+            menu,
+        ])
+        .spacing(lume_ui::tokens::header::SPACING)
+        .align_y(Alignment::Center);
+        let ends = self.strip(ends, framed::LEFT);
+        let modes = container(modes).center_x(Length::Fill).center_y(framed::STRIP_H);
+        iced::widget::stack![ends, modes].into()
     }
 
     fn history_view(&self) -> Element<'_, Message> {
-        let look = self.look;
+        let colors = self.colors();
+        let ground = colors.ink(0.03);
+        let clear = if self.history.is_empty() {
+            widget::Space::new().into()
+        } else {
+            self.capsule(sym::TRASH, false, Message::ClearHistory)
+        };
+        let bar = widget::row::with_children(vec![
+            text::headline("History").class(cosmic::theme::Text::Color(colors.fg)).into(),
+            widget::Space::new().width(Length::Fill).into(),
+            clear,
+            self.window_menu(),
+        ])
+        .spacing(lume_ui::tokens::header::SPACING)
+        .align_y(Alignment::Center);
+        let list: Element<'_, Message> = if self.history.is_empty() {
+            let none = text::body("No History").class(cosmic::theme::Text::Color(colors.subtle));
+            container(none).center(Length::Fill).into()
+        } else {
+            self.tape(colors, ground)
+        };
+        let column = widget::column::with_children(vec![self.strip(bar, 20.0), list]).width(Length::Fill).height(Length::Fill);
+        let column = container(column).width(HISTORY_W).height(Length::Fill).class(cosmic::theme::Container::custom(move |_| {
+            iced::widget::container::Style { background: Some(Background::Color(ground)), ..Default::default() }
+        }));
+        iced::widget::stack![column, plate::rule(colors.ink(0.12))].width(HISTORY_W).into()
+    }
+
+    fn tape(&self, colors: Colors, ground: Color) -> Element<'_, Message> {
+        let line = |s: String, style, color| {
+            text::text(s, style)
+                .class(cosmic::theme::Text::Color(color))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+                .width(Length::Fill)
+                .align_x(Alignment::End)
+                .into()
+        };
         let rows = self.history.iter().enumerate().map(|(i, entry)| {
-            let line = widget::column::with_children(vec![
-                lume_ui::text::body(entry.expression.as_str())
-                    .class(cosmic::theme::Text::Color(look.fg_subtle))
-                    .width(Length::Fill)
-                    .align_x(Alignment::End)
-                    .into(),
-                lume_ui::text::emphasized(format!("= {}", entry.result), lume_ui::text::Style::Title2).width(Length::Fill).align_x(Alignment::End).into(),
-            ])
-            .spacing(2);
-            let row = container(line).padding([6, 10]).width(Length::Fill).class(cosmic::theme::Container::custom(
-                move |_| iced::widget::container::Style {
-                    border: Border { radius: lume_ui::tokens::RADIUS_SELECTION.into(), ..Default::default() },
-                    ..Default::default()
-                },
-            ));
-            mouse_area(row).on_press(Message::Pick(i)).interaction(cosmic::iced::mouse::Interaction::Pointer).into()
+            let lines = widget::column::with_children(vec![
+                line(entry.expression.clone(), text::Style::Body, colors.subtle),
+                line(entry.result.clone(), text::Style::Title2, colors.fg),
+            ]);
+            widget::button::custom(lines)
+                .on_press(Message::Pick(i))
+                .padding([7.5, 10.0])
+                .width(Length::Fill)
+                .class(flat(colors.ink(0.08), colors.ink(0.14), lume_ui::tokens::RADIUS_CTL))
+                .into()
         });
-        let column = widget::column::with_children(rows.collect::<Vec<_>>()).spacing(2).width(Length::Fill);
-        let column = container(column).height(Length::Shrink).align_bottom(Length::Shrink);
+        let column = widget::column::with_children(rows.collect::<Vec<_>>())
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 10.0, left: 10.0 })
+            .width(Length::Fill);
+        // The newest at the bottom, by the keys, from the first line on.
         let list = fast_wheel(column)
             .id(widget::Id::new(HISTORY_ID))
             .on_scroll(|view| Message::Scrolled(view.can_scroll_up(), view.can_scroll_down()))
-            .height(Length::Fill)
             .width(Length::Fill);
+        let list = container(list).height(Length::Fill).align_y(Alignment::End);
         let (above, below) = self.hidden;
-        edge_fade(list, ground(), above, below, edge_fade::DEFAULT_HEIGHT)
+        edge_fade(list, ground, above, below, edge_fade::DEFAULT_HEIGHT)
     }
 
-    fn display(&self) -> Element<'_, Message> {
-        let look = self.look;
-        let entry = widget::text_input::text_input("0", self.expression.as_str())
+    /// The figures' size: the largest of [`FIGURES`] that `room` holds.
+    fn figures_size(&self, room: f32) -> f32 {
+        let widest = text::width(&self.expression, text::figures(), text::px(FIGURES[0]));
+        let fits = |size: &&f32| widest * **size / FIGURES[0] <= room;
+        text::px(*FIGURES.iter().find(fits).unwrap_or(&FIGURES[FIGURES.len() - 1]))
+    }
+
+    fn display(&self, room: f32) -> Element<'_, Message> {
+        let colors = self.colors();
+        let field = widget::text_input::text_input("0", self.expression.as_str())
             .id(Self::entry_id())
             .on_input(Message::Input)
             .on_submit(|_| Message::Evaluate)
-            .size(30)
-            .padding([8, 10])
-            .style(entry_style(look))
-            .width(Length::Fill);
-        let entry = entry::entry(entry, self.expression.as_str(), Message::Shortcut);
-        let status: Element<'_, Message> = match &self.error {
-            Some(error) => lume_ui::text::body(error.as_str()).class(cosmic::theme::Text::Color(look.danger)).into(),
-            None if self.busy => lume_ui::text::body("…").class(cosmic::theme::Text::Color(look.fg_subtle)).into(),
-            None => lume_ui::text::body(" ").into(),
-        };
-        widget::column::with_children(vec![
-            entry,
-            container(status).padding([0, 12]).width(Length::Fill).align_x(Alignment::End).into(),
-        ])
-        .spacing(4)
-        .into()
-    }
-
-    fn key_view(&self, pad: &Pad) -> Element<'_, Message> {
-        let look = self.look;
-        let point = self.prefs.point().to_string();
-        let label = if pad.key == Key_::Point { point } else { pad.label.to_string() };
-        // A digit or an operator in Title 1 (SF Pro Display); a word (sin, eˣ) in Title 3.
-        let style = if label.chars().count() > 1 { lume_ui::text::Style::Title3 } else { lume_ui::text::Style::Title1 };
-        let height = if pad.role == Role::Equals { 2.0 * KEY_H + GAP } else { KEY_H };
-        let role = pad.role;
-        let face = lume_ui::text::text(label, style).width(Length::Fill).height(Length::Fill).align_x(Alignment::Center).align_y(Alignment::Center);
-        widget::button::custom(face)
-            .on_press(Message::Press(pad.key))
-            .width(Length::Fill)
-            .height(height)
+            .font(text::figures())
+            .size(self.figures_size(room))
+            .line_height(LineHeight::Absolute(FIGURES_H.into()))
+            .align_right()
+            .steady_caret()
+            .caret_color(colors.operator[0])
             .padding(0)
-            .class(cosmic::theme::Button::Custom {
-                active: Box::new(move |_, _| key_style(&look, role, 0)),
-                disabled: Box::new(move |_| key_style(&look, role, 0)),
-                hovered: Box::new(move |_, _| key_style(&look, role, 1)),
-                pressed: Box::new(move |_, _| key_style(&look, role, 2)),
-            })
+            .style(entry_style(self.look))
+            .width(Length::Fill);
+        let field = entry::entry(field, self.expression.as_str(), Message::Shortcut);
+
+        let (above, ink) = match &self.error {
+            Some(error) => (error.as_str(), colors.danger),
+            None if self.busy => ("…", colors.subtle),
+            None if self.fresh => (self.asked.as_str(), colors.subtle),
+            None => ("", colors.subtle),
+        };
+        let above = text::title3(above)
+            .class(cosmic::theme::Text::Color(ink))
+            .wrapping(iced::widget::text::Wrapping::None)
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+            .width(Length::Fill)
+            .align_x(Alignment::End);
+        let mut line: Vec<Element<'_, Message>> = Vec::new();
+        if !self.expression.is_empty() {
+            let icon = symbol(sym::DOC_ON_DOC, 13.0, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(colors.subtle));
+            line.push(
+                widget::button::custom(container(icon).center(Length::Fill))
+                    .on_press(Message::Copy)
+                    .width(LINE_H)
+                    .height(LINE_H)
+                    .padding(0)
+                    .class(flat(colors.ink(0.08), colors.ink(0.16), LINE_H / 2.0))
+                    .into(),
+            );
+        }
+        if self.advanced {
+            let unit = if self.prefs.degrees { "Deg" } else { "Rad" };
+            line.push(text::emphasized(unit, text::Style::Subheadline).class(cosmic::theme::Text::Color(colors.subtle)).into());
+        }
+        line.push(above.into());
+        let line = widget::row::with_children(line).spacing(6).height(LINE_H).align_y(Alignment::Center);
+        widget::column::with_children(vec![line.into(), field])
+            .padding(Padding { top: DISPLAY_TOP, right: TEXT_IN, bottom: 0.0, left: TEXT_IN })
+            .height(DISPLAY_H)
+            .width(Length::Fill)
             .into()
     }
 
-    fn keypad(&self) -> Element<'_, Message> {
-        let mut rows = Vec::new();
-        if self.advanced {
-            rows.extend(advanced_rows());
-        }
-        rows.extend(basic_rows());
-        // Five columns rather than rows: = is two rows tall.
-        let columns = (0..5).map(|i| {
-            let keys = rows.iter().filter_map(|row| row.get(i)).map(|pad| self.key_view(pad)).collect::<Vec<_>>();
-            widget::column::with_children(keys).spacing(GAP).width(Length::Fill).into()
+    fn key_view(&self, pad: &Pad, d: f32, colors: &Colors) -> Element<'_, Message> {
+        let ink = if pad.role == Role::Operator { Color::WHITE } else { colors.fg };
+        let label: Element<'_, Message> = match pad.key {
+            Key_::Back => symbol(sym::DELETE_LEFT, 22.0, text::WEIGHT_ROW).into(),
+            Key_::Point => text::text(self.prefs.point().to_string(), text::Style::KeyDigit).into(),
+            _ => {
+                let style = match pad.role {
+                    Role::Digit => text::Style::KeyDigit,
+                    Role::Tool => text::Style::KeyTool,
+                    Role::Operator => text::Style::KeySign,
+                    Role::Function => text::Style::KeyName,
+                };
+                text::text(pad.label, style).wrapping(iced::widget::text::Wrapping::None).into()
+            }
+        };
+        let button = widget::button::custom(container(label).center(Length::Fill))
+            .on_press(Message::Press(pad.key))
+            .width(d)
+            .height(d)
+            .padding(0)
+            .class(plate::face(ink));
+        plate::key(button, colors.shades(pad.role), plate::Relief::raised(self.look.dark))
+    }
+
+    fn keypad(&self, d: f32) -> Element<'_, Message> {
+        let colors = self.colors();
+        let rows = (0..ROWS).map(|row| {
+            let functions = FUNCTIONS.chunks(SCIENTIFIC_COLS - BASIC_COLS).nth(row).filter(|_| self.advanced);
+            let basic = BASIC.chunks(BASIC_COLS).nth(row);
+            let keys = functions.into_iter().chain(basic).flatten().map(|pad| self.key_view(pad, d, &colors));
+            widget::row::with_children(keys.collect::<Vec<_>>()).spacing(GAP).into()
         });
-        widget::row::with_children(columns.collect::<Vec<Element<'_, Message>>>()).spacing(GAP).width(Length::Fill).into()
+        widget::column::with_children(rows.collect::<Vec<_>>()).spacing(GAP).into()
+    }
+}
+
+/// A plate that shows under the pointer and deepens under a press.
+fn flat(hover: Color, pressed: Color, radius: f32) -> cosmic::theme::Button {
+    let style = move |fill: Option<Color>| cosmic::widget::button::Style {
+        background: fill.map(Background::Color),
+        border_radius: radius.into(),
+        ..Default::default()
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| style(None)),
+        disabled: Box::new(move |_| style(None)),
+        hovered: Box::new(move |_, _| style(Some(hover))),
+        pressed: Box::new(move |_, _| style(Some(pressed))),
     }
 }
 
 /// The entry: flat on the window, as GNOME's; the caret shows the focus.
 fn entry_style(look: Palette) -> cosmic::theme::TextInput {
+    let fg = Colors::new(look.dark).fg;
     let face = move |_: &cosmic::Theme| text_input::Appearance {
         background: Background::Color(Color::TRANSPARENT),
         border_radius: lume_ui::tokens::RADIUS_CTL.into(),
         border_offset: None,
         border_width: 0.0,
         border_color: Color::TRANSPARENT,
-        label_color: look.fg,
-        placeholder_color: look.fg_subtle,
-        selected_text_color: look.fg,
-        icon_color: Some(look.fg),
-        text_color: Some(look.fg),
+        label_color: fg,
+        placeholder_color: fg,
+        selected_text_color: fg,
+        icon_color: Some(fg),
+        text_color: Some(fg),
         selected_fill: look.selection,
     };
     cosmic::theme::TextInput::Custom {
@@ -543,35 +749,6 @@ fn entry_style(look: Palette) -> cosmic::theme::TextInput {
         hovered: Box::new(face),
         focused: Box::new(face),
         disabled: Box::new(face),
-    }
-}
-
-/// `over` at `amount` on `base`, opaque.
-fn mix(base: Color, over: Color, amount: f32) -> Color {
-    let at = |b: f32, o: f32| b + (o - b) * amount;
-    Color { r: at(base.r, over.r), g: at(base.g, over.g), b: at(base.b, over.b), a: base.a }
-}
-
-/// A keypad key: a pill. Digits stand out from operators and functions, as
-/// in GNOME (text colour at 17 % and 8 % on the window); = is the accent.
-/// `state`: 0 rest, 1 hover, 2 pressed.
-fn key_style(look: &Palette, role: Role, state: u8) -> cosmic::widget::button::Style {
-    let pick = |rest: f32, hover: f32, pressed: f32| match state {
-        1 => hover,
-        2 => pressed,
-        _ => rest,
-    };
-    let (bg, fg) = match role {
-        Role::Digit => (mix(ground(), look.fg, pick(0.17, 0.22, 0.30)), look.fg),
-        Role::Operator | Role::Function => (mix(ground(), look.fg, pick(0.08, 0.13, 0.21)), look.fg),
-        Role::Equals => (mix(look.accent, Color::BLACK, pick(0.0, 0.1, 0.2)), look.fg_on_accent),
-    };
-    cosmic::widget::button::Style {
-        background: Some(Background::Color(bg)),
-        border_radius: (KEY_H / 2.0).into(),
-        text_color: Some(fg),
-        icon_color: Some(fg),
-        ..Default::default()
     }
 }
 
@@ -600,9 +777,13 @@ impl cosmic::Application for App {
             look: lume_ui::theme::current(),
             lights: lume_ui::lights::State::default(),
             advanced: prefs.advanced,
+            size: Size::new(width(prefs.advanced, false), HEIGHT),
+            resizing: false,
+            history_open: false,
             prefs,
             expression: String::new(),
             fresh: false,
+            asked: String::new(),
             last: None,
             undo: Undo::default(),
             error: None,
@@ -620,6 +801,11 @@ impl cosmic::Application for App {
             app.evaluate()
         };
         (app, Task::batch([Self::focus(), start]))
+    }
+
+    fn on_window_resize(&mut self, _: iced::window::Id, width: f32, height: f32) {
+        self.size = Size::new(width, height);
+        self.resizing = false;
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -654,6 +840,7 @@ impl cosmic::Application for App {
                 self.busy = false;
                 match outcome {
                     Outcome::Value(answer) => {
+                        self.asked = expression.clone();
                         self.history.push(Entry {
                             expression,
                             result: answer.shown.clone(),
@@ -691,6 +878,7 @@ impl cosmic::Application for App {
                         self.last = Some(Answer { shown: entry.result, exact: entry.exact });
                     }
                     self.fresh = true;
+                    self.asked = entry.expression;
                 } else {
                     self.expression.push_str(&entry.result);
                     self.edited();
@@ -702,17 +890,15 @@ impl cosmic::Application for App {
                 engine::save_history(&self.history);
                 return Self::focus();
             }
+            Message::ToggleHistory => {
+                self.history_open = !self.history_open;
+                self.follow = true;
+                return self.fit_window();
+            }
             Message::Advanced(advanced) => {
                 if self.advanced != advanced {
                     self.advanced = advanced;
-                    self.follow = true;
-                    let height = if advanced { HEIGHT_ADVANCED } else { HEIGHT_BASIC };
-                    if let Some(id) = self.core.main_window_id() {
-                        return Task::batch([
-                            cosmic::iced::window::resize(id, Size::new(WIDTH, height)),
-                            Self::focus(),
-                        ]);
-                    }
+                    return self.fit_window();
                 }
                 return Self::focus();
             }
@@ -736,6 +922,7 @@ impl cosmic::Application for App {
                     self.expression = step.expression;
                     self.fresh = step.fresh;
                     self.last = step.last;
+                    self.asked = step.asked;
                 }
                 return Self::focus();
             }
@@ -764,19 +951,24 @@ impl cosmic::Application for App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let look = self.look;
-        let body = widget::column::with_children(vec![self.history_view(), self.display(), self.keypad()])
-            .spacing(10)
-            .padding(Padding { top: 4.0, right: PAD, bottom: PAD, left: PAD })
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let page = widget::column::with_children(vec![self.header(), body.into()]).width(Length::Fill).height(Length::Fill);
-        container(page)
+        let colors = self.colors();
+        let d = self.key_size();
+        let keys_w = keys_across(cols(self.advanced), d);
+        // The display is as wide as the keys, both in the middle of a larger window.
+        let body = widget::column::with_children(vec![self.display(keys_w - 2.0 * TEXT_IN), self.keypad(d)]).width(keys_w);
+        let body = container(body).center_x(Length::Fill).align_y(Alignment::End).height(Length::Fill);
+        let body = body.padding(Padding { bottom: PAD, ..Default::default() });
+        let mut page = vec![widget::column::with_children(vec![self.toolbar(), body.into()]).width(Length::Fill).into()];
+        if self.history_w() > 0.0 {
+            page.push(self.history_view());
+        }
+        container(widget::row::with_children(page))
             .width(Length::Fill)
             .height(Length::Fill)
             .class(cosmic::theme::Container::custom(move |_| iced::widget::container::Style {
-                background: Some(Background::Color(ground())),
-                text_color: Some(look.fg),
+                background: Some(Background::Color(colors.ground)),
+                text_color: Some(colors.fg),
+                icon_color: Some(colors.fg),
                 ..Default::default()
             }))
             .into()
@@ -818,27 +1010,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modes_fit_in_the_window_middle_between_the_lights_and_the_buttons() {
-        use lume_ui::framed;
-        use lume_ui::tokens::header::SPACING;
-        // Left of the modes: the lights' side, the balance and two gaps.
-        let left = framed::LEFT + framed::LIGHTS_SLOT + SPACING + HEADER_BALANCE + SPACING;
-        // Right of them: clear and copy, the `⌄` and its end, and two gaps.
-        let right = SPACING + HEADER_END_W + SPACING + framed::WINDOW_MENU_W + framed::END;
-        let room = WIDTH - left - right;
-        // Basic | Advanced was 149 wide on the VM3 photo; room to spare for
-        // a wider face.
-        assert!(room >= 170.0, "room for the modes: {room}");
-        assert!((left - right).abs() < 0.5, "the modes sit {} off the window's middle", (left - right) / 2.0);
+    fn the_window_is_the_keys_and_the_display() {
+        // The sizes of the approved preview, whole physical pixels at 1.6.
+        assert_eq!((width(false, false), width(true, false)), (320.0, 620.0));
+        assert_eq!(width(true, true), 860.0);
+        assert_eq!(HEIGHT, 540.0);
+        for v in [KEY, GAP, PAD, HEIGHT, width(false, false), width(true, false), HISTORY_W] {
+            assert_eq!((v * 1.6).fract(), 0.0, "{v}");
+        }
     }
 
     #[test]
-    fn the_paren_key() {
-        for open in ["", "5+", "sin(", "(1+2)", "(1+"] {
-            assert!(!closes(open), "{open}");
-        }
-        for close in ["(1", "sin(30", "((1+2)", "(5!", "(π"] {
-            assert!(closes(close), "{close}");
+    fn keys_follow_the_window() {
+        let room = |w: f32, h: f32| Size::new(w - 2.0 * PAD, h - framed::STRIP_H - DISPLAY_H - PAD);
+        assert_eq!(key_size(room(320.0, HEIGHT), BASIC_COLS), KEY);
+        assert_eq!(key_size(room(620.0, HEIGHT), SCIENTIFIC_COLS), KEY);
+        // A larger window: as large as both sides allow, no more than KEY_MAX.
+        assert_eq!(key_size(room(2400.0, HEIGHT), BASIC_COLS), KEY);
+        assert_eq!(key_size(room(2400.0, 1350.0), SCIENTIFIC_COLS), KEY_MAX);
+        // A narrower one than the functions take: smaller, all in it.
+        let d = key_size(room(480.0, HEIGHT), SCIENTIFIC_COLS);
+        assert!(d < KEY && keys_across(SCIENTIFIC_COLS, d) <= 450.0);
+    }
+
+    #[test]
+    fn every_key_once() {
+        let keys: Vec<Key_> = FUNCTIONS.iter().chain(&BASIC).map(|p| p.key).collect();
+        for (i, k) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(k), "{k:?}");
         }
     }
 
