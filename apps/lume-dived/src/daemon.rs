@@ -2111,7 +2111,7 @@ async fn carry_out(
     if let Some(open) = &plan.open {
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
         if let Some(err) = opened.error {
-            log.left.extend(steps.iter().map(|s| untold(s, scene)));
+            log.left = steps.iter().map(|s| untold(s, scene)).collect();
             return Err(Halted::End(err));
         }
         let what = open.app.as_deref().or(open.url.as_deref()).unwrap_or("o app");
@@ -2127,7 +2127,7 @@ async fn carry_out(
             return Err(Halted::before_anything(format!("{NO_SUCH_WINDOW}{id:?}: choose one from WINDOWS"), plan));
         }
         if let Some(err) = execute_window_action(shared, action.clone()).await.error {
-            log.left.extend(steps.iter().map(|s| untold(s, scene)));
+            log.left = steps.iter().map(|s| untold(s, scene)).collect();
             return Err(Halted::End(err));
         }
         let (asked, verb) = window_words(&action);
