@@ -451,6 +451,8 @@ pub struct Report {
     pub scene: Option<Arc<Scene>>,
     /// A click in a menu, and nothing on the screen that says it was chosen.
     pub(crate) unseen: bool,
+    /// A click went to an open menu.
+    pub(crate) in_menu: bool,
 }
 
 /// What a step was aimed at and how far it got.
@@ -2250,6 +2252,7 @@ async fn steps_now(
     let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
+    report.in_menu = in_menu;
     // The menu closes for a click beside it too.
     report.unseen = in_menu && only_the_menu(&before, &after, &hand.known);
     if report.unseen {

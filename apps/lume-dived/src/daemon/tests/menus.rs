@@ -961,156 +961,79 @@ async fn a_menu_that_is_still_open_ends_no_request_as_done() {
     }
 }
 
-/// R-INSTALA, A1: opening the menu is no more than the way to what was asked, unless that is what was asked.
+const OURS: &str = "Abri o menu e não escolhi nenhuma opção. Ele está aberto; o Esc o fecha.";
+
+/// An open menu that nobody lists: that of GTK and Qt, which takes the keyboard from its window.
+fn hidden() -> Scene {
+    let mut screen = listed(vec![]);
+    (screen.window_id, screen.title) = Default::default();
+    screen
+}
+
+/// The windows with that menu open, as lume-comp tells them.
+fn gtk() -> WmState {
+    WmState { popup_window: Some(Some("1".into())), ..in_a_menu() }
+}
+
+/// What the Dive opened is told of as it is, after one more look, and never as the request carried out. What was asked
+/// does not count: the sentences are those of the reviews, and all of them get the same.
 #[tokio::test]
-async fn a_click_that_only_opens_a_menu_gets_another_look() {
+async fn an_open_menu_ends_every_request_in_the_same_way() {
     let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
-    let page = || listed(vec![file()]);
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
+    for (i, prompt) in [
+        "abre o menu Arquivo",
+        "clica em Opções no menu Ferramentas",
+        "clica em Abrir no menu Arquivo",
+        "abre o menu Arquivo e me diz o que tem",
+        "abre o menu Arquivo e plimba",
+        "no menu exporta",
+        "clica com o botão direito no relatório",
+        "mostra as opções",
+        "exporta o relatório",
+        "open the File menu",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, screen, turns) in [("listed", open(), None), ("gtk", hidden(), Some((1, gtk())))] {
+            let name = format!("menu-same-{i}-{kind}");
+            let (ok, answer, asked) = loop_over(&name, prompt, &[&opens, r#"{"say":"Exportei.","done":true}"#], listed(vec![file()]), vec![(1, screen)], turns).await;
+            assert_eq!((ok, asked, answer), (true, 2, format!("{OURS} O modelo respondeu: Exportei.")), "{kind}: {prompt}");
+        }
+    }
+}
+
+/// The other ways that a request ends with a menu that came up.
+#[tokio::test]
+async fn the_look_at_an_open_menu_may_choose_in_it() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
     let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
     let done = || listed(vec![file(), element("Relatório exportado", 300.0, 300.0, false)]);
     let click = |target: &str| json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": target }], "continue_loop": false }).to_string();
     let (opens, chooses) = (click("Arquivo"), click("Exportar"));
     let found = r#"{"found":true,"x":200,"y":200}"#;
-    let (says_so, forgets) = (r#"{"say":"Exportei.","done":true}"#, r#"{"say":"Exportei."}"#);
-    for (name, prompt, says, later, works, looks) in [
-        ("done", "exporta o relatório", vec![&opens[..], says_so], vec![(1, open())], false, 2),
-        ("no-verdict", "exporta o relatório", vec![&opens[..], forgets], vec![(1, open())], false, 2),
-        ("unknown-verb", "abre o menu Arquivo e plimba", vec![&opens[..], says_so], vec![(1, open())], false, 2),
-        ("goes-on", "exporta o relatório", vec![&opens[..], &chooses[..], found], vec![(1, open()), (2, done())], true, 3),
-        ("asked-for", "abre o menu Arquivo", vec![&opens[..], says_so], vec![(1, open())], true, 1),
-        ("asked-what", "abre o menu Arquivo e me diz o que tem", vec![&opens[..], r#"{"say":"Tem Abrir e Exportar.","done":true}"#], vec![(1, open())], true, 2),
+    for (name, says, later, works, told, looks) in [
+        ("chooses", vec![&opens[..], &chooses[..], found], vec![(1, open()), (2, done())], true, false, 3),
+        ("no-verdict", vec![&opens[..], r#"{"say":"Exportei."}"#], vec![(1, open())], true, true, 2),
+        ("cannot", vec![&opens[..], r#"{"say":"Está cinza.","done":false}"#], vec![(1, open())], false, true, 2),
     ] {
-        let (ok, answer, asked) = loop_of(&format!("menu-opens-{name}"), prompt, &says, page(), later).await;
-        assert_eq!((ok, asked), (works, looks), "{name}: {answer}");
-        assert_eq!(answer.contains("menu ficou aberto"), !works, "{name}: {answer}");
+        let (ok, answer, asked) = loop_of(&format!("menu-look-{name}"), "exporta o relatório", &says, listed(vec![file()]), later).await;
+        assert_eq!((ok, asked, answer.starts_with(OURS)), (works, looks, told), "{name}: {answer}");
     }
 }
 
-/// R-INSTALA on 89fe42b7, D1 and D3, with the sentences of the review.
-#[test]
-fn only_who_asks_for_the_menu_gets_no_more_than_that() {
-    use OfMenu::{More, Open, Told};
-    let button = |name: &str| Opener { typed: false, right: false, name: Some(name.into()) };
-    let right = || Opener { typed: false, right: true, name: None };
-    // a point of the picture, or something that the list does not call a menu
-    let point = Opener::default;
-    let table = [
-        // the right button on what the request is about opens a menu of it, and nothing more
-        ("abre o relatório", right(), More),
-        ("toca a música", right(), More),
-        ("para o vídeo", right(), More),
-        ("mostra a foto", right(), More),
-        ("open the report", right(), More),
-        ("abre a conta", right(), More),
-        ("abre a lista", right(), More),
-        ("excluir o relatório", right(), More),
-        ("toca a música", point(), More),
-        ("abre o relatório", point(), More),
-        ("abre o relatório", button("Arquivo"), More),
-        ("mostra a foto", button("Foto"), More),
-        ("clica em Excluir no menu", button("Mais opções"), More),
-        ("exporta o relatório", button("Arquivo"), More),
-        ("exporta o relatório", button("Exportar"), More),
-        // it speaks of the menu
-        ("abre o menu Arquivo", button("Arquivo"), Open),
-        ("abre o menu Arquivo", button("File"), Open),
-        ("abre o menu Arquivo", point(), Open),
-        ("Clica em Arquivo, por favor", button("Arquivo"), Open),
-        ("abre o menu", point(), Open),
-        ("open the File menu", button("File"), Open),
-        ("open the menu", point(), Open),
-        ("clica nos três pontinhos", button("Mais opções"), Open),
-        ("clica nos três pontos", point(), Open),
-        ("mostra as opções", point(), Open),
-        ("abre as opções do relatório", point(), Open),
-        ("pode abrir o menu Arquivo?", button("Arquivo"), Open),
-        ("quero ver as opções", point(), Open),
-        ("abre o menu Arquivo aí", button("Arquivo"), Open),
-        ("agora abre o menu Arquivo", button("Arquivo"), Open),
-        ("então abre o menu Arquivo", button("Arquivo"), Open),
-        ("abre o menu lá em cima", point(), Open),
-        ("abre o menu do lado", point(), Open),
-        ("abre o menu hambúrguer", point(), Open),
-        ("abre o menu iniciar", point(), Open),
-        ("abre o menu do usuário", point(), Open),
-        ("vai no menu Arquivo", button("File"), Open),
-        ("entra no menu", point(), Open),
-        ("dá um clique direito", right(), Open),
-        ("clica com o botão direito aqui", right(), Open),
-        ("clica com o botão direito na foto", right(), Open),
-        ("clica na foto com o botão direito", right(), Open),
-        ("clica com o botão direito na foto do perfil", right(), Open),
-        // and of what is in it
-        ("abre o menu Arquivo e me diz o que tem", button("Arquivo"), Told),
-        ("abre o menu Arquivo e me diz o que tem", button("File"), Told),
-        ("abre o menu Arquivo e lê as opções", button("Arquivo"), Told),
-        ("o que tem no menu Editar?", button("Editar"), Told),
-        ("abre o menu Arquivo e o submenu Exportar", button("Arquivo"), Told),
-        // and of something else
-        ("abre o menu Arquivo e exporta", button("Arquivo"), More),
-        ("abre o menu Arquivo e imprime", button("Arquivo"), More),
-        ("abre o menu Arquivo, imprime", button("Arquivo"), More),
-        ("abre o menu Arquivo imprime", button("Arquivo"), More),
-        ("abre o menu Arquivo depois imprime", button("File"), More),
-        ("abre o menu Arquivo para imprimir", button("File"), More),
-        ("open the File menu and print", button("File"), More),
-        ("abre o relatório no menu Arquivo", button("Arquivo"), More),
-        ("no menu exporta", point(), More),
-        ("clica com o botão direito na foto e apaga", right(), More),
-        ("clica com o botão direito na foto, apaga", right(), More),
-        // an entry that is called like a verb of the menu
-        ("clica em Abrir no menu Arquivo", button("Arquivo"), More),
-        ("clica em Abrir no menu Arquivo", point(), More),
-        ("abre o menu Arquivo, clica em Abrir", button("Arquivo"), More),
-        ("abre o menu Arquivo e clica em Abrir", button("Arquivo"), More),
-        ("clica com o botão direito no relatório, abre", right(), More),
-        ("clica com o botão direito no relatório e abre", right(), More),
-        ("clica com o botão direito no arquivo, mostra na pasta", right(), More),
-        ("clica com o botão direito no arquivo e mostra na pasta", right(), More),
-        ("vai no menu Arquivo e abre ele", button("Arquivo"), More),
-        ("abre o menu e mostra as opções", point(), Told),
-        ("abre o menu Arquivo e mostra o que tem", button("Arquivo"), Told),
-        // the name of a button that is a verb
-        ("share this", button("Share"), More),
-        ("download it", button("Download"), More),
-        ("pode baixar?", button("Baixar"), More),
-        ("quero compartilhar", button("Compartilhar"), More),
-        ("clica em Compartilhar", button("Compartilhar"), Open),
-        ("clica em Abrir", button("Abrir"), Open),
-        ("open Share", button("Share"), Open),
-        // verbs that nobody knows
-        ("abre o menu Arquivo e formata isso", button("Arquivo"), More),
-        ("abre o menu Arquivo e plimba", button("Arquivo"), More),
-        ("clica em Arquivo e zunhar", button("Arquivo"), More),
-        ("abre o menu Arquivo e me diz o que tem e frubica tudo", button("Arquivo"), More),
-    ];
-    let wrong: Vec<_> = table.iter().map(|(said, by, asked)| (said, by, asked_of_the_menu(said, by), asked)).filter(|(_, _, is, asked)| is != *asked).collect();
-    assert!(wrong.is_empty(), "{} of {}: {wrong:#?}", wrong.len(), table.len());
-}
-
-/// What the model calls the target is no word of the screen, and neither is the item that the right button was used on.
-#[test]
-fn only_the_list_of_the_screen_names_the_button_of_a_menu() {
-    let screen = listed(vec![
-        Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) },
-        element("relatório", 20.0, 180.0, false),
-        entry("Exportar", 24.0, 88.0),
-    ]);
-    let click = |raw: Value| vec![parse_step(&raw).unwrap()];
-    let plain = |right| Some(Opener { typed: false, right, name: None });
-    for (name, steps, opener) in [
-        ("menu", click(json!({ "type": "click", "target": "Arquivo" })), Some(Opener { typed: false, right: false, name: Some("Arquivo".into()) })),
-        ("menu-id", click(json!({ "type": "click", "element": 1 })), Some(Opener { typed: false, right: false, name: Some("Arquivo".into()) })),
-        ("item", click(json!({ "type": "click", "target": "relatório" })), plain(false)),
-        ("item-right", click(json!({ "type": "click", "target": "relatório", "button": "right" })), plain(true)),
-        ("menu-right", click(json!({ "type": "click", "target": "Arquivo", "button": "right" })), plain(true)),
-        ("of-the-model", click(json!({ "type": "click", "target": "menu para excluir o relatório" })), plain(false)),
-        ("point", click(json!({ "type": "click", "x": 10, "y": 10 })), plain(false)),
-        ("entry", click(json!({ "type": "click", "target": "Exportar" })), None),
-        ("hover", click(json!({ "type": "hover", "target": "Arquivo" })), None),
-        ("text", click(json!({ "type": "type_text", "text": "sapato", "target": "Arquivo" })), Some(Opener { typed: true, right: false, name: None })),
-    ] {
-        assert_eq!(Opener::of(&steps, &screen), opener, "{name}");
+/// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.
+#[tokio::test]
+async fn suggestions_under_a_field_are_no_menu() {
+    let page = || listed(vec![element("Buscar", 20.0, 80.0, true)]);
+    for (name, op) in [("types", json!({ "type": "type_text", "text": "sapato", "target": "Buscar" })), ("clicks", json!({ "type": "click", "target": "Buscar" }))] {
+        let plan = json!({ "say": "Pronto.", "ops": [op], "continue_loop": false }).to_string();
+        let sent = if name == "types" { 2 } else { 1 };
+        let name = format!("menu-suggests-{name}");
+        let (_, answer, _) = loop_over(&name, "busca sapato", &[&plan, r#"{"say":"Busquei.","done":true}"#], page(), vec![(sent, hidden())], Some((sent, gtk()))).await;
+        assert!(!answer.contains("menu"), "{name}: {answer}");
     }
 }
 
@@ -1126,15 +1049,17 @@ async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
     let hover = |more| plan(json!({ "type": "hover", "x": 200, "y": 200 }), more);
     let scroll = plan(json!({ "type": "scroll", "x": 200, "y": 200, "direction": "down" }), false);
     let says_so = r#"{"say":"Exportei.","done":true}"#;
-    for (name, says, first, later) in [
-        ("hover", vec![opens.clone(), hover(false), says_so.into()], page(), vec![(1, open()), (2, wider())]),
-        ("hover-more", vec![opens.clone(), hover(true), says_so.into()], page(), vec![(1, open()), (2, wider())]),
-        ("scroll", vec![opens.clone(), scroll, says_so.into()], page(), vec![(1, open())]),
-        ("was-open", vec![hover(false), says_so.into()], open(), vec![(1, wider())]),
+    for (name, says, first, later, looks) in [
+        ("hover", vec![opens.clone(), hover(false), says_so.into()], page(), vec![(1, open()), (2, wider())], 2),
+        ("hover-more", vec![opens.clone(), hover(true), says_so.into()], page(), vec![(1, open()), (2, wider())], 3),
+        ("scroll", vec![opens.clone(), scroll, says_so.into()], page(), vec![(1, open())], 2),
+        ("was-open", vec![hover(false), says_so.into()], open(), vec![(1, wider())], 2),
     ] {
         let says: Vec<&str> = says.iter().map(String::as_str).collect();
         let (ok, answer, asked) = loop_of(&format!("menu-debt-{name}"), "exporta o relatório", &says, first, later).await;
-        assert!(!ok && asked == says.len() && answer.contains("menu ficou aberto"), "{name}: {ok} {asked} {answer}");
+        let fact = if name == "was-open" { "Há um menu aberto na tela, e não escolhi nenhuma opção" } else { OURS };
+        assert!(ok && asked == looks && answer.contains(fact), "{name}: {ok} {asked} {answer}");
+        assert!(name != "was-open" || !answer.contains("Abri o menu"), "{name}: {answer}");
     }
 }
 
@@ -1142,12 +1067,9 @@ async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
 /// and where lume-comp says that there is no menu, the bar or the launcher has it.
 #[test]
 fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
-    let hidden = || {
-        let mut screen = listed(vec![]);
-        screen.window_id.clear();
-        screen
-    };
     let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let mut titled = hidden();
+    titled.title = "Notas".into();
     let gone = WmState { windows: vec![], focused_window: None, ..WmState::default() };
     let told = |popup: Option<&str>| WmState { popup_window: Some(popup.map(String::from)), ..in_a_menu() };
     for (name, screen, now, is) in [
@@ -1157,6 +1079,7 @@ fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
         ("hidden-old-comp", hidden(), in_a_menu(), MenuNow::Maybe),
         ("closed", hidden(), gone, MenuNow::No),
         ("nothing", page(), here(), MenuNow::No),
+        ("no-id", titled, gtk(), MenuNow::No),
         // lume-comp tells of no menu that leaves the keyboard to its window
         ("listed-untold", with_menu(), WmState { popup_window: Some(None), ..here() }, MenuNow::Open),
     ] {
@@ -1164,28 +1087,10 @@ fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
         // a menu that was open before the request began: nobody saw the window under it
         assert_eq!(menu_now(&screen, "", &now), if is == MenuNow::Maybe { MenuNow::No } else { is }, "{name}, from before");
         // what comes up while the Dive types are suggestions, unless the app lists a menu
-        let by = |typed| Opener { typed, ..Opener::default() };
-        assert_eq!(leaves_a_menu(&screen, "1", &now, &by(false)), is != MenuNow::No, "{name}");
-        assert_eq!(leaves_a_menu(&screen, "1", &now, &by(true)), screen.menu_open(), "{name}, typed");
-    }
-}
-
-/// R-INSTALA on 866c3580, J1: lume-comp tells of the menu of GTK, and that it opened is not that "Abrir" was chosen.
-#[tokio::test]
-async fn an_entry_of_a_menu_that_nobody_lists_is_still_to_be_chosen() {
-    let page = || listed(vec![element("Arquivo", 20.0, 80.0, false)]);
-    let hidden = || {
-        let mut screen = listed(vec![]);
-        screen.window_id.clear();
-        screen
-    };
-    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
-    for (name, prompt, works, looks) in [("entry", "clica em Abrir no menu Arquivo", false, 2), ("menu", "abre o menu Arquivo", true, 1)] {
-        let name = format!("menu-gtk-{name}");
-        let menu = WmState { popup_window: Some(Some("1".into())), ..in_a_menu() };
-        let (ok, answer, asked) = loop_over(&name, prompt, &[&opens, r#"{"say":"Abri.","done":true}"#], page(), vec![(1, hidden())], Some((1, menu))).await;
-        assert_eq!((ok, asked), (works, looks), "{name}: {answer}");
-        assert_eq!(answer.contains("menu ficou aberto"), !works, "{name}: {answer}");
+        for writes in [false, true] {
+            let log = TurnLog { writes, under: "1".into(), ..TurnLog::default() };
+            assert_eq!(log.menu_on(&screen, &now), if writes && !screen.menu_open() { MenuNow::No } else { is }, "{name}, {writes}");
+        }
     }
 }
 
