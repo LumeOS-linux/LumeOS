@@ -9,6 +9,8 @@ import android.util.Base64
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.lume.connect.sidecar.SidecarTargets
+import com.lume.connect.LumeApp
 import com.lume.connect.remote.UniversalHosts
 import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ClipLimits
@@ -409,8 +411,8 @@ class LumeConnectionManager(
                     // Where the desktop's Sidecar listens (F49): no address to type for Wi-Fi.
                     val announced = SidecarHosts.parse(payload, from)
                     if (announced != null) {
-                        SidecarHosts.accept(context, announced)
-                        Log.i("LumeConnection", "Sidecar of $from listens on ${announced.hosts.joinToString()} :${announced.port}")
+                        val new = SidecarHosts.hear(context, announced)
+                        if (new != null) (context.applicationContext as LumeApp).sidecarAsk.hosts(new)
                     } else {
                         Log.w("LumeConnection", "Sidecar of $from announced nothing this app can use (another protocol, or no address)")
                     }
@@ -436,7 +438,9 @@ class LumeConnectionManager(
             if (ipsArr != null) {
                 for (i in 0 until ipsArr.length()) {
                     val ip = ipsArr.optString(i, "")
-                    if (ip.isNotBlank() && ip !in this) add(ip)
+                    // Whoever has the relay can send this, with a token of its own making.
+                    val home = ip == SidecarTargets.USB_HOST || HomeAddress.of(ip, tailnet = true) != null
+                    if (home && ip !in this && size < SidecarHosts.MAX_HOSTS) add(ip)
                 }
             }
         }
@@ -446,19 +450,28 @@ class LumeConnectionManager(
         val height = (dm.heightPixels and 1.inv()).coerceAtLeast(480)
         val fps = 60
 
-        val answer = JSONObject()
-            .put("t", "sidecar_answer")
-            .put("rid", rid)
-            .put("to", from)
-            .put("session_id", sessionId)
-            .put("accepted", true)
-            .put("width", width)
-            .put("height", height)
-            .put("fps", fps)
-            .put("dpi", dm.densityDpi)
-        sendRaw(answer.toString())
+        fun answer(accepted: Boolean, error: String?) {
+            val answer = JSONObject()
+                .put("t", "sidecar_answer")
+                .put("rid", rid)
+                .put("to", from)
+                .put("session_id", sessionId)
+                .put("accepted", accepted)
+                .put("width", width)
+                .put("height", height)
+                .put("fps", fps)
+                .put("dpi", dm.densityDpi)
+            if (error != null) answer.put("error", error)
+            sendRaw(answer.toString())
+        }
 
-        SidecarActivity.launch(
+        // Without a token, the paired one would be used.
+        if (hostIps.isEmpty() || authToken.isBlank() || port !in 1..65535) {
+            Log.w("LumeConnection", "Sidecar offer refused: no address of the home network, or incomplete")
+            answer(false, "no address of the home network, or incomplete")
+            return
+        }
+        val open = SidecarActivity.intent(
             context = context,
             hostIps = hostIps,
             port = port,
@@ -469,6 +482,8 @@ class LumeConnectionManager(
             fps = fps,
             bitrateKbps = bitrateKbps
         )
+        // Through the relay or straight from the desktop's port, it proves the token at most.
+        (context.applicationContext as LumeApp).sidecarAsk.offer(from, hostIps, open, ::answer)
     }
 
     /** A clip from the computer: checked ([RemoteClip.parse]) before anything is decoded or set. */
