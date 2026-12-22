@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
@@ -134,8 +133,8 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
             let wm = &st.wm_state;
             let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
             let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
-            if front.is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
-                return Err("refused: the window that has the focus is on the sensitive-app blocklist".into());
+            if let Some(why) = front.and_then(|w| privacy::why_private(w, &st.config)) {
+                return Err(why.into());
             }
             // An app that only takes no orders may still scroll.
             let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));

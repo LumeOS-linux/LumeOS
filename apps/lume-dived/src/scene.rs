@@ -252,6 +252,9 @@ pub struct Scene {
     pub note: Option<String>,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
+    /// The names of its pages, side bars and popups: an extension has no tab of its own.
+    #[serde(skip)]
+    pub(crate) documents: Vec<String>,
     /// A tab or side bar of the window holds something private, so nothing of it is here.
     pub private_tab: bool,
     pub build_ms: u64,
@@ -300,6 +303,7 @@ impl Scene {
             elements: Vec::new(),
             note: Some(note.into()),
             loading: false,
+            documents: Vec::new(),
             private_tab: false,
             build_ms: 0,
             frame: None,
@@ -429,7 +433,8 @@ impl Scene {
     /// Takes out what is private: a tab nobody looks at loses its place in the list, and with one
     /// that is open nothing of the window is left.
     pub(crate) fn hide_private(&mut self, config: &DiveConfig) {
-        if self.shows_tab(|name| privacy::is_private_name(name, config)) {
+        let private = |name: &str| privacy::is_private_name(name, config);
+        if self.shows_tab(private) || self.documents.iter().any(|name| private(name)) {
             *self = Self { private_tab: true, ..Self::empty(self.rev, None, "no focused window") };
         }
         self.elements.retain(|e| e.role != "tab" || !privacy::is_private_name(&e.name, config));
@@ -506,7 +511,7 @@ impl Scene {
             let (px, py) = area.map_or((0.0, 0.0), |a| {
                 ((cx - a.x) / a.w * 100.0, (cy - a.y) / a.h * 100.0)
             });
-            out.push_str(&format!("{} {} {:?} @{px:.0},{py:.0}", e.id, e.role, e.name));
+            out.push_str(&format!("{} {} {:?} @{px:.0},{py:.0}", e.id, e.role, privacy::without_addresses(&e.name)));
             for (bit, label) in [
                 (STATE_FOCUSED, " [foco]"),
                 (STATE_CHECKED, " [marcado]"),
@@ -533,7 +538,7 @@ fn names(elements: &[&Element], with_ids: bool) -> String {
         .iter()
         .take(MAX_NEWS)
         .map(|e| {
-            let name: String = e.name.chars().take(50).collect();
+            let name: String = privacy::without_addresses(&e.name).chars().take(50).collect();
             if with_ids { format!("{} {} {name:?}", e.id, e.role) } else { format!("{name:?}") }
         })
         .collect();
@@ -651,11 +656,26 @@ impl SceneClient {
             // Reconnect next time: the accessibility bus may have restarted.
             st.conn = None;
         }
+        // What was read of a window that is private now, or gone, is forgotten.
+        let told = |s: &Arc<Scene>| wm.windows.iter().any(|w| w.id == s.window_id && !privacy::is_private(w, config));
+        st.recent.retain(told);
         st.recent.push(Arc::clone(&scene));
         if st.recent.len() > RECENT_SCENES {
             st.recent.remove(0);
         }
         scene
+    }
+
+    /// Tells new browser windows from incognito ones, which only the accessibility tree does.
+    pub async fn learn_browsers(&self, wm: &WmState) {
+        if !privacy::has_new_browser(wm) {
+            return;
+        }
+        let Ok(conn) = self.connection().await else { return };
+        if let Ok(Ok(frames)) = tokio::time::timeout(BUILD_TIMEOUT, frames_of(&conn)).await {
+            let names: Vec<&str> = frames.iter().map(|(_, name)| name.as_str()).collect();
+            privacy::learn(wm, &names);
+        }
     }
 
     pub async fn latest(&self) -> Option<Arc<Scene>> {
@@ -673,8 +693,8 @@ impl SceneClient {
 
     async fn build_for(&self, rev: u32, win: &WmWindow, output_scale: f64, hidden: &[&str]) -> Result<Scene, String> {
         let conn = self.connection().await?;
-        let frame = find_frame(&conn, win, hidden)
-            .await?
+        let frames = frames_of(&conn).await?;
+        let frame = find_frame(&frames, win, hidden)
             .ok_or_else(|| format!("'{}' exposes no accessibility tree", win.app_id))?;
         let outer = extents(&conn, &frame)
             .await
@@ -697,6 +717,9 @@ impl SceneClient {
             .collect()
             .await;
         let elements = arrange(found, rev);
+        let mut documents: Vec<String> = join_all(pages.iter().map(|page| property(&conn, page, "Name"))).await.into_iter().flatten().collect();
+        // The popup of an extension is one more window for the accessibility tree, and none for the compositor.
+        documents.extend(frames.iter().filter(|(f, name)| f.bus == frame.bus && !hidden.contains(&name.as_str())).map(|(_, name)| name.clone()));
         let note = elements.is_empty().then(|| "tree has no interactive elements".to_string());
         let browser = chromium || toolkit.as_deref() == Some("Gecko");
         let busy = join_all(pages.iter().map(|page| read_states(&conn, page))).await;
@@ -711,6 +734,7 @@ impl SceneClient {
             elements,
             note,
             loading,
+            documents,
             private_tab: false,
             build_ms: 0,
             frame: Some(frame),
@@ -986,14 +1010,30 @@ async fn read_role(conn: &zbus::Connection, obj: &ObjRef) -> Option<u32> {
 
 /// Finds the toplevel whose title is the compositor's window title. One called like a private window
 /// (`hidden`) may be that window, so it is not taken.
-async fn find_frame(conn: &zbus::Connection, win: &WmWindow, hidden: &[&str]) -> Result<Option<ObjRef>, String> {
+fn find_frame(frames: &[(ObjRef, String)], win: &WmWindow, hidden: &[&str]) -> Option<ObjRef> {
+    let wanted = win.title.trim().to_string();
+    let frames: Vec<&(ObjRef, String)> = frames.iter().filter(|(_, n)| !hidden.contains(&n.as_str())).collect();
+    if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && *n == wanted) {
+        return Some(f.clone());
+    }
+    // Titles update a beat apart on each side (`Loading…`), so accept a single containment match.
+    let mut close = frames
+        .iter()
+        .filter(|(_, n)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(&wanted)));
+    match (close.next(), close.next()) {
+        (Some((f, _)), None) if !wanted.is_empty() => Some(f.clone()),
+        _ => None,
+    }
+}
+
+/// The toplevels of every app, with their names.
+async fn frames_of(conn: &zbus::Connection) -> Result<Vec<(ObjRef, String)>, String> {
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
         return Err("no application is exposing accessibility yet".into());
     }
-    let wanted = win.title.trim().to_string();
-    let mut frames: Vec<(ObjRef, String)> = stream::iter(apps)
+    Ok(stream::iter(apps)
         .map(|app| async move {
             let frames = children(conn, &app).await;
             stream::iter(frames)
@@ -1008,19 +1048,7 @@ async fn find_frame(conn: &zbus::Connection, win: &WmWindow, hidden: &[&str]) ->
         .buffer_unordered(16)
         .flat_map(stream::iter)
         .collect()
-        .await;
-    frames.retain(|(_, n)| !hidden.contains(&n.as_str()));
-    if let Some((f, _)) = frames.iter().find(|(_, n)| !n.is_empty() && *n == wanted) {
-        return Ok(Some(f.clone()));
-    }
-    // Titles update a beat apart on each side (`Loading…`), so accept a single containment match.
-    let mut close = frames
-        .iter()
-        .filter(|(_, n)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(&wanted)));
-    Ok(match (close.next(), close.next()) {
-        (Some((f, _)), None) if !wanted.is_empty() => Some(f.clone()),
-        _ => None,
-    })
+        .await)
 }
 
 type MatchRule<'a> = (
@@ -1450,6 +1478,17 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_side_bar_or_popup_of_a_password_manager_hides_its_window() {
+        let config = DiveConfig::default();
+        for (name, private) in [("Bitwarden", true), ("Loja de webcams", false)] {
+            let mut scene = Scene { title: "Loja".into(), documents: vec!["Loja".into(), name.into()], ..Scene::empty(1, None, "") };
+            scene.elements = vec![element("Comprar", 0.0, 0.0, false)];
+            scene.hide_private(&config);
+            assert_eq!((scene.private_tab, scene.elements.is_empty()), (private, private), "{name}");
+        }
+    }
 
     #[test]
     fn a_private_tab_leaves_nothing_of_its_window() {

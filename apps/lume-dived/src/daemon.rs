@@ -26,7 +26,7 @@ use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
-    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -638,6 +638,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     let mut lines = BufReader::new(read_half).lines();
     // What the client sent while its last request was carried out.
     let mut waiting = VecDeque::new();
+    let hud = peer == Peer::Hud;
 
     while let Some(line) = match waiting.pop_front() {
         Some(line) => Some(line),
@@ -650,7 +651,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         let req: ClientRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(err) => {
-                send_reply(&mut write_half, &DaemonReply::err(format!("invalid request: {err}"))).await?;
+                send_reply(&mut write_half, &DaemonReply::err(format!("invalid request: {err}")), hud).await?;
                 continue;
             }
         };
@@ -659,7 +660,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             log::warn!("lume-dived: {why}");
             let op = serde_json::to_value(&req).map(|v| v["op"].clone()).unwrap_or_default();
             trace::emit("client.refused", json!({ "op": op, "peer": format!("{peer:?}"), "why": why }));
-            send_reply(&mut write_half, &DaemonReply::err(why)).await?;
+            send_reply(&mut write_half, &DaemonReply::err(why), hud).await?;
             continue;
         }
 
@@ -671,7 +672,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                 st.active_cancel.is_none() || turn != Some(st.turn_gen)
             }
         {
-            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over")).await?;
+            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over"), hud).await?;
             continue;
         }
 
@@ -688,21 +689,22 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                     st.hud_visible,
                 )
             };
-            send_event(&mut write_half, &DaemonEvent::Status { status: initial_status }).await?;
-            send_event(&mut write_half, &DaemonEvent::ConfigUpdated { config: initial_config }).await?;
-            send_event(&mut write_half, &DaemonEvent::HudVisibility { visible: hud_visible }).await?;
+            send_event(&mut write_half, &DaemonEvent::Status { status: initial_status }, hud).await?;
+            send_event(&mut write_half, &DaemonEvent::ConfigUpdated { config: initial_config }, hud).await?;
+            send_event(&mut write_half, &DaemonEvent::HudVisibility { visible: hud_visible }, hud).await?;
             send_event(
                 &mut write_half,
                 &DaemonEvent::OverlayUpdated {
                     items: initial_overlays,
                 },
+                hud,
             )
             .await?;
 
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
-                        if send_event(&mut write_half, &ev).await.is_err() {
+                        if send_event(&mut write_half, &ev, hud).await.is_err() {
                             return Ok(());
                         }
                     }
@@ -712,6 +714,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             }
         }
 
+        let settings = matches!(req, ClientRequest::GetConfig | ClientRequest::UpdateConfig { .. });
         let takes_controls = matches!(req, ClientRequest::McpCapture { .. } | ClientRequest::McpSteps { .. });
         let owned = Arc::clone(&shared);
         let work = async move {
@@ -729,7 +732,12 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         } else {
             work.await
         };
-        send_reply(&mut write_half, &reply).await?;
+        if settings {
+            // They come back from the HUD to be saved, so they go as they are.
+            send_line(&mut write_half, &serde_json::to_value(&reply).map_err(io::Error::other)?).await?;
+        } else {
+            send_reply(&mut write_half, &reply, hud).await?;
+        }
     }
 
     Ok(())
@@ -891,14 +899,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             start_prompt_turn(shared, prompt, mode, engine).await
         }
         ClientRequest::McpContext { include_a11y } => {
-            let wm_state = {
-                let comp = { shared.lock().await.comp.clone() };
-                let fresh = comp.snapshot().await;
-                let mut st = shared.lock().await;
-                // What cannot be read is not told from memory.
-                let read = fresh.map(|snap| update_wm_state(&mut st, snap)).is_ok();
-                if read { st.wm_state.clone() } else { WmState::default() }
-            };
+            let wm_state = refresh_windows(shared).await.unwrap_or_default();
 
             let a11y = if include_a11y {
                 let scene = refresh_scene(shared, "mcp_context").await;
@@ -927,12 +928,8 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             // An agent that looks is about to act: Esc twice must already stop it (R2-B5a).
             arm_kill_switch(shared).await;
             let (wm_state, config, screen_cache) = {
-                let comp = { shared.lock().await.comp.clone() };
-                let fresh = comp.snapshot().await;
+                refresh_windows(shared).await;
                 let mut st = shared.lock().await;
-                if let Ok(snap) = fresh {
-                    update_wm_state(&mut st, snap);
-                }
                 let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
                 st.agent_cursor_pos = (cx, cy);
                 st.push_overlays(vec![OverlayItem::GhostCursor {
@@ -973,7 +970,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 Ok(frame) => {
                     let scene = scene_for_lookup(shared, &wm_state).await;
                     if private_tab(&scene, &config) {
-                        Err("a private tab is open, so Dive does not look".to_string())
+                        Err(privacy::PRIVATE.to_string())
                     } else {
                         Ok(frame)
                     }
@@ -1027,7 +1024,7 @@ async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm
     if !is_allowed_window_action(&action) {
         trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
     }
-    if !refresh_windows(shared).await && privacy::window_of(&action).is_some() {
+    if refresh_windows(shared).await.is_none() && privacy::window_of(&action).is_some() {
         // What is behind the id now cannot be told.
         let why = in_task(epoch, Brake::admit(shared, &Action::Lease)).await.err();
         return DaemonReply::err(why.unwrap_or_else(|| privacy::NO_SUCH_WINDOW.into()));
@@ -1479,12 +1476,23 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
     wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| !may_be_shown(why))
 }
 
-/// The windows as they are now, and not as the last event left them. `false` when they cannot be read.
-async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> bool {
-    let comp = { shared.lock().await.comp.clone() };
-    let Ok(now) = comp.snapshot().await else { return false };
-    update_wm_state(&mut *shared.lock().await, now);
-    true
+/// The windows as they are now, and not as the last event left them. When they cannot be read there are
+/// none, here and in the state: what was there before may be hidden behind something private by now.
+pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> Option<WmState> {
+    let (comp, scenes) = {
+        let st = shared.lock().await;
+        (st.comp.clone(), st.scene_client.clone())
+    };
+    let now = comp.snapshot().await.ok();
+    if let Some(now) = &now {
+        scenes.learn_browsers(now).await;
+    }
+    let mut st = shared.lock().await;
+    match &now {
+        Some(now) => update_wm_state(&mut st, now.clone()),
+        None => st.wm_state = WmState::default(),
+    }
+    now
 }
 
 fn command_exists(name: &str) -> bool {
@@ -1519,7 +1527,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
 /// user's settings say. Whoever checks first that nothing was stopped does both under one lock: a stop then
 /// comes before the check, or finds the voice in `tts_cancel` and cuts it.
 fn speak(st: &mut SharedState, text: &str) {
-    let clean = text.trim();
+    let clean = privacy::without_addresses(text.trim());
     if !st.voice_ready || !st.status.voice_reply || clean.is_empty() {
         return;
     }
@@ -1660,13 +1668,8 @@ async fn start_prompt_turn(
     };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
-        let comp = { shared.lock().await.comp.clone() };
-        let fresh = comp.snapshot().await;
-        let focus_read = fresh.is_ok();
+        let focus_read = refresh_windows(shared).await.is_some();
         let mut st = shared.lock().await;
-        if let Ok(snap) = fresh {
-            update_wm_state(&mut st, snap);
-        }
         if st.turns != turn {
             // Another prompt took over while the windows were read.
             return DaemonReply::ok_status(st.status.clone());
@@ -1956,20 +1959,12 @@ async fn run_claude_skydive_loop(
 
         // Parallel refresh of WmState + screenshot (cache hit <2 ms on step 0!).
         let (wm_state, frame_res): (WmState, Result<CapturedFrame, String>) = {
-            let comp = { shared.lock().await.comp.clone() };
             let cached = if step_idx == 0 {
                 screen_cache.get_fresh(Duration::from_millis(1800)).await
             } else {
                 None
             };
-            let wm_snap = comp.snapshot().await;
-            let wm_now = {
-                let mut st = shared.lock().await;
-                if let Ok(snap) = wm_snap {
-                    update_wm_state(&mut st, snap);
-                }
-                st.wm_state.clone()
-            };
+            let wm_now = refresh_windows(&shared).await.unwrap_or_default();
             let fr = match cached {
                 Some(f) => still_shareable(&wm_now, &config, &f).map(|()| f),
                 None => capture_screen(&wm_now, &config, None, Some(AIM_CAPTURE_DIM)).await,
@@ -1979,7 +1974,7 @@ async fn run_claude_skydive_loop(
 
         let scene: Arc<Scene> = refresh_scene(&shared, "claude_fast").await;
         let frame_res = frame_res.and_then(|f| {
-            if private_tab(&scene, &config) { Err("a private tab is open, so Dive does not look".to_string()) } else { Ok(f) }
+            if private_tab(&scene, &config) { Err(privacy::PRIVATE.to_string()) } else { Ok(f) }
         });
         let frame = match frame_res {
             Ok(f) => {
@@ -2147,13 +2142,8 @@ async fn act_batch_now(
     let epoch = task_gen(shared).await;
     // 1. Verify Act mode, refresh WmState, and check sensitive-window blocklist.
     let last_capture = {
-        let comp = { shared.lock().await.comp.clone() };
-        let fresh = comp.snapshot().await;
-        let read = fresh.is_ok();
-        let mut st = shared.lock().await;
-        if let Ok(snap) = fresh {
-            update_wm_state(&mut st, snap);
-        }
+        let read = refresh_windows(shared).await.is_some();
+        let st = shared.lock().await;
         if !st.config.enabled {
             return DaemonReply::err(DIVE_OFF);
         }
@@ -2172,8 +2162,8 @@ async fn act_batch_now(
         if front.is_none_or(|w| w.id != window) {
             return DaemonReply::err(FRONT_CHANGED);
         }
-        if front.is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
-            return DaemonReply::err("dive_act_batch blocked: the focused window is on the sensitive-app blocklist");
+        if let Some(why) = front.and_then(|w| privacy::why_private(w, &st.config)) {
+            return DaemonReply::err(why);
         }
         st.last_capture
     };
@@ -2528,7 +2518,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
-    let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
+    let private = |w: &lume_wm::WmWindow| privacy::why_private(w, config);
     // Looking further down in Pyxis gives no order; in a terminal nothing is harmless enough.
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
@@ -2555,8 +2545,8 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
                 && point.0 < f64::from(w.x) + f64::from(w.width)
                 && point.1 < f64::from(w.y) + f64::from(w.height)
         };
-        if wm.windows.iter().filter(shown).filter(inside).any(blocked) {
-            return Err("refused: a window at that point is on the sensitive-app blocklist".into());
+        if let Some(why) = wm.windows.iter().filter(shown).filter(inside).find_map(private) {
+            return Err(why.into());
         }
         let under = focused
             .filter(|w| shown(w) && inside(w))
@@ -2578,8 +2568,8 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         let Some(win) = focused else {
             return Err("refused: no focused window to send this input to".into());
         };
-        if blocked(win) {
-            return Err("refused: the window that has the focus is on the sensitive-app blocklist".into());
+        if let Some(why) = private(win) {
+            return Err(why.into());
         }
         if let Some(why) = refused(win) {
             return Err(why.into());
@@ -2603,29 +2593,22 @@ fn report_payload(report: &Report, with_scene: bool) -> serde_json::Value {
     out
 }
 
-async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &DaemonReply) -> io::Result<()> {
-    let mut reply = std::borrow::Cow::Borrowed(reply);
-    if reply.status.as_ref().is_some_and(|s| s.last_message.is_some()) {
-        let last = reply.to_mut().status.as_mut().and_then(|s| s.last_message.as_mut());
-        last.map(|said| *said = privacy::without_addresses(said));
-    }
-    let mut line = serde_json::to_string(&*reply).map_err(io::Error::other)?;
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
+async fn send_line(writer: &mut tokio::net::unix::OwnedWriteHalf, told: &serde_json::Value) -> io::Result<()> {
+    writer.write_all(format!("{told}\n").as_bytes()).await?;
     writer.flush().await
 }
 
-/// Every client of the socket gets these, so an address in them is cut to its domain. The settings
-/// go as they are: they come back from the HUD to be saved.
-async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent) -> io::Result<()> {
-    let mut told = serde_json::to_value(event).map_err(io::Error::other)?;
-    if !matches!(event, DaemonEvent::ConfigUpdated { .. }) {
-        told = privacy::in_json(told);
-    }
-    let mut line = told.to_string();
-    line.push('\n');
-    writer.write_all(line.as_bytes()).await?;
-    writer.flush().await
+/// Answers a client. `hud` is the window of the Dive itself: see [`privacy::outside`].
+async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &DaemonReply, hud: bool) -> io::Result<()> {
+    let reply = serde_json::to_value(reply).map_err(io::Error::other)?;
+    send_line(writer, &privacy::outside(reply, hud)).await
+}
+
+/// Tells a client what happened. The settings go as they are: they come back from the HUD to be saved.
+async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent, hud: bool) -> io::Result<()> {
+    let told = serde_json::to_value(event).map_err(io::Error::other)?;
+    let settings = matches!(event, DaemonEvent::ConfigUpdated { .. });
+    send_line(writer, &if settings { told } else { privacy::outside(told, hud) }).await
 }
 
 /// The voice neither listens nor speaks for now: the Dive works by text until all of this is checked for it too.
@@ -2960,7 +2943,7 @@ pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str,
     // Esc twice must stop the task during a look as well (R2-B5a).
     arm_kill_switch(shared).await;
     let shared = Arc::clone(shared);
-    let result = match name {
+    let mut result = match name {
         "dive_act" => {
             let reason = arguments["reason"].as_str().map(str::to_string);
             let steps = arguments["ops"].as_array().cloned().unwrap_or_default();
@@ -3002,6 +2985,9 @@ pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str,
         }
         other => RealtimeToolResult::text(json!({ "ok": false, "error": format!("unknown step {other}") })),
     };
+    // The model hears it.
+    let output = serde_json::from_str(&result.output).unwrap_or_default();
+    result.output = privacy::outside(output, false).to_string();
     trace::emit(
         "tool.result",
         json!({
@@ -3070,8 +3056,22 @@ pub(crate) mod tests {
         fake_comp_showing(name, acquire, Vec::new())
     }
 
+    /// The state of each Dive in a test by its socket: a fake compositor shows the windows that are in it.
+    static SCREENS: std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Weak<Mutex<SharedState>>)>> = std::sync::Mutex::new(Vec::new());
+
+    async fn on_screen(socket: &Path) -> Option<WmState> {
+        let shared = SCREENS.lock().unwrap().iter().rev().find(|(at, _)| at == socket)?.1.upgrade()?;
+        let st = shared.lock().await;
+        Some(st.wm_state.clone())
+    }
+
+    /// From here on nobody can read the windows of the compositor at `socket`.
+    fn hide_the_screen(socket: &Path) {
+        SCREENS.lock().unwrap().retain(|(at, _)| at != socket);
+    }
+
     /// The same, with an answer to `snapshot`: each state once, in order, and then the last one. It does not
-    /// answer to a `None`.
+    /// answer to a `None`; with no states it shows the windows of its Dive.
     fn fake_comp_showing(
         name: &str,
         acquire: &'static str,
@@ -3085,20 +3085,23 @@ pub(crate) mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
+        let socket = path.clone();
         tokio::spawn(async move {
             let mut next_id = 0u64;
             while let Ok((stream, _)) = listener.accept().await {
                 next_id += 1;
                 let (id, log, states) = (next_id, Arc::clone(&log), Arc::clone(&states));
+                let socket = socket.clone();
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         log.lock().unwrap().push(req.clone());
+                        let own = on_screen(&socket).await;
                         let shown = || {
                             let mut states = states.lock().unwrap();
-                            if states.len() > 1 { states.pop_front().flatten() } else { states.front().cloned().flatten() }
+                            if states.len() > 1 { states.pop_front().flatten() } else { states.front().cloned().unwrap_or(own) }
                         };
                         let reply = match req["op"].as_str() {
                             Some("snapshot") => match shown() {
@@ -3142,7 +3145,9 @@ pub(crate) mod tests {
             focused_window: Some("1".into()),
             ..WmState::default()
         };
-        Arc::new(Mutex::new(st))
+        let shared = Arc::new(Mutex::new(st));
+        SCREENS.lock().unwrap().push((socket.to_path_buf(), Arc::downgrade(&shared)));
+        shared
     }
 
     #[tokio::test]
@@ -3490,7 +3495,7 @@ pub(crate) mod tests {
         })
         .await;
         assert_eq!((first, inputs(&seen)), (Ok("lume-comp"), 1));
-        assert!(second.iter().all(|why| why.contains("sensitive-app blocklist")), "{second:?}");
+        assert!(second.iter().all(|why| why == privacy::PRIVATE), "{second:?}");
     }
 
     #[tokio::test]
@@ -3556,8 +3561,7 @@ pub(crate) mod tests {
 
     /// A quick answer of the model that closes a window. Returns what the user reads.
     async fn plan_that_closes_a_window(name: &str, enabled: bool) -> (bool, String, usize) {
-        let wm = WmState { windows: vec![window("1", "firefox", (0, 0, 800, 600), true)], ..WmState::default() };
-        let (sock, seen) = fake_comp_showing(name, "ok", Some(wm));
+        let (sock, seen) = fake_comp(name, "ok");
         let shared = acting(&sock);
         let plan = json!({ "say": "Fechei.", "window": { "type": "close_window", "id": "1" } }).to_string();
         let answer = format!("echo '{}'", json!({ "type": "result", "result": plan }));
@@ -4140,12 +4144,12 @@ pub(crate) mod tests {
         };
         let click = |x: f64, y: f64| vec![DiveInputOp::PointerClick { x: Some(x), y: Some(y), button: lume_wm::DiveMouseButton::Left, count: 1 }];
         assert_eq!(input_target(&wm, &config, &click(500.0, 400.0)), Ok(Some("10".into())));
-        assert!(input_target(&wm, &config, &click(1200.0, 400.0)).unwrap_err().contains("blocklist"));
+        assert!(input_target(&wm, &config, &click(1200.0, 400.0)).unwrap_err() == privacy::PRIVATE);
         let typing = vec![DiveInputOp::TypeText { text: "x".into() }];
         assert_eq!(input_target(&wm, &config, &typing), Ok(Some("10".into())));
         // the private window takes the focus between two steps: the keys are refused
         wm.focused_window = Some("20".into());
-        assert!(input_target(&wm, &config, &typing).unwrap_err().contains("blocklist"));
+        assert!(input_target(&wm, &config, &typing).unwrap_err() == privacy::PRIVATE);
         // minimized or on another workspace it is not on screen: the point is on no window, so the
         // batch goes to the focused one (lume-comp refuses it if the pointer is elsewhere)
         wm.focused_window = Some("10".into());
@@ -4162,7 +4166,7 @@ pub(crate) mod tests {
         wm.windows[1].minimized = false;
         wm.focused_window = Some("20".into());
         for ops in &bare {
-            assert!(input_target(&wm, &config, ops).unwrap_err().contains("blocklist"), "{ops:?}");
+            assert!(input_target(&wm, &config, ops).unwrap_err() == privacy::PRIVATE, "{ops:?}");
         }
         wm.focused_window = None;
         wm.windows.iter_mut().for_each(|w| w.focused = false);
@@ -5154,7 +5158,8 @@ sys.stdin.read()
         }
 
         // a shortcut, whose refusal the user reads
-        let batch = act_batch_now(&shared, key(), None, None).await;
+        let front = wm.focused_window.clone().unwrap_or_default();
+        let batch = act_batch_now(&shared, &front, key(), None, None).await;
         out.push(("shortcut".to_string(), serde_json::to_string(&batch).unwrap()));
         assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
 
@@ -5225,7 +5230,7 @@ sys.stdin.read()
             assert!(found.is_empty(), "window {focused} in front: {found:#?}");
             if focused == "1" {
                 // what is public is still told, and the count of the workspace is of it alone
-                for (way, needed) in [("quick prompt", "Relatorio de vendas"), ("deep prompt", "firefox"), ("McpContext { include_a11y: false }", "Relatorio de vendas")] {
+                for (way, needed) in [("quick prompt", "Relatorio de vendas"), ("deep prompt", "firefox"), ("McpContext { include_a11y: false }", "firefox")] {
                     let text = &told.iter().find(|(name, _)| name == way).unwrap().1;
                     assert!(text.contains(needed), "{way}: {text}");
                 }
@@ -5254,7 +5259,7 @@ sys.stdin.read()
 
     #[tokio::test]
     async fn an_action_on_a_private_window_is_answered_as_if_it_were_not_there() {
-        let (sock, seen) = fake_comp_showing("told-of", "ok", Some(private_screen("2")));
+        let (sock, seen) = fake_comp_showing("told-of", "ok", vec![Some(private_screen("2"))]);
         let shared = acting(&sock);
         let acted = || seen.lock().unwrap().iter().filter(|r| r["op"] == "action").count();
         // blocked, blocked and minimized, unknown program, no app, a password manager in a browser
@@ -5276,15 +5281,105 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn windows_that_cannot_be_read_are_told_to_nobody() {
+        let (sock, _) = fake_comp("unread-list", "ok");
+        let shared = acting(&sock);
+        let (claude, told) = recorder("unread-list");
+        {
+            let mut st = shared.lock().await;
+            st.wm_state.windows[0].title = "lontra-lista-velha".into();
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.config.voice_reply = false;
+        }
+        // the last event left a public window, and nobody knows what is there now
+        hide_the_screen(&sock);
+        let mut ended = shared.lock().await.events_tx.subscribe();
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        finished(&mut ended).await;
+        let prompt = fs::read_to_string(&told).unwrap();
+        assert!(prompt.contains("compara os dois") && !prompt.contains("app=firefox"), "{prompt}");
+        shared.lock().await.wm_state = private_screen("1");
+        let requests = [
+            ClientRequest::McpContext { include_a11y: false },
+            ClientRequest::McpContext { include_a11y: true },
+            ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None },
+        ];
+        for reply in on_the_socket(&shared, &requests).await {
+            assert!(!reply.contains("firefox") && !reply.contains("Relatorio"), "{reply}");
+        }
+        assert!(scene_now(&shared).await.window_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_is_hidden_is_neither_clicked_nor_typed_in() {
+        // R-F87 B2: a password manager in a browser was left out of the list, and took the keys
+        for front in ["2", "4", "5", "6"] {
+            let (sock, seen) = fake_comp_showing(&format!("hands-{front}"), "ok", vec![Some(private_screen(front))]);
+            let shared = acting(&sock);
+            shared.lock().await.wm_state = private_screen(front);
+            let click = |x: i32| json!({ "type": "click", "x": x, "y": 100 });
+            for step in [json!({ "type": "key", "key": "Tab" }), json!({ "type": "type_text", "text": "x" }), click(1000)] {
+                let global = Some("global".to_string());
+                let reply = dispatch_request(ClientRequest::McpSteps { steps: vec![step.clone()], reason: None, coord_space: global }, &shared).await;
+                let why = reply.error.unwrap();
+                assert!([privacy::PRIVATE, UNKNOWN_PROGRAM].contains(&why.as_str()), "{front} {step}: {why}");
+            }
+            assert!(act_batch_now(&shared, front, key(), None, None).await.error.is_some());
+            let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
+            for touch in [Touch::Focus, Touch::Reveal] {
+                assert!(Brake::admit(&shared, &Action::Element { element: &field, touch }).await.is_err(), "{front} {touch:?}");
+            }
+            assert_eq!(inputs(&seen), 0, "{front}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_says_to_nobody_but_the_user_that_something_is_hidden() {
+        let (sock, _) = fake_comp_showing("neutral", "ok", vec![Some(private_screen("6"))]);
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        // a shortcut of the user, who reads the reason in the HUD
+        assert!(start_prompt_turn(&shared, "copia".into(), None, None).await.ok);
+        assert_eq!(finished(&mut events).await, (false, privacy::PRIVATE.to_string()));
+        let steps = vec![json!({ "type": "key", "key": "Tab" })];
+        let requests = [ClientRequest::GetStatus, ClientRequest::McpSteps { steps, reason: None, coord_space: None }];
+        for reply in on_the_socket(&shared, &requests).await {
+            let reply = reply.to_lowercase();
+            assert!(reply.contains(&privacy::NEUTRAL.to_lowercase()), "{reply}");
+            assert!(!reply.contains("private") && !reply.contains("blocklist"), "{reply}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_in_a_reply_or_in_the_name_of_a_button_is_cut() {
+        const SECRET: &str = "girafa-nome-3";
+        let (sock, _) = fake_comp("named-address", "ok");
+        let shared = acting(&sock);
+        let address = format!("https://ana:{SECRET}@{SECRET}.banco.com.br/{SECRET}?token={SECRET}");
+        let steps = vec![json!({ "type": address })];
+        let reply = on_the_socket(&shared, &[ClientRequest::McpSteps { steps, reason: None, coord_space: None }]).await;
+        assert!(!reply[0].contains(SECRET) && reply[0].contains("banco.com.br"), "{reply:?}");
+        let mut scene = Scene::empty(1, None, "");
+        scene.elements = vec![crate::scene::tests::element(&address, 0.0, 0.0, false)];
+        let list = scene.to_prompt() + &scene.to_prompt_after(Some(&Scene::empty(2, None, ""))) + &scene.change_since(&Scene::empty(2, None, ""));
+        assert!(!list.contains(SECRET) && list.contains("banco.com.br"), "{list}");
+        let payload = DaemonReply::ok_payload(json!({ "a11y": { "elements": scene.elements } }));
+        assert!(!privacy::outside(serde_json::to_value(payload).unwrap(), false).to_string().contains(SECRET));
+        assert!(scene.elements[0].name.contains(SECRET), "aiming still has the whole name");
+    }
+
+    #[tokio::test]
     async fn an_action_goes_by_the_windows_of_now() {
         // the last event showed a public window, and by now its tab is a password manager
         let mut now = private_screen("1");
         now.windows[0].title = "Bitwarden".into();
-        let (sock, seen) = fake_comp_showing("of-now", "ok", Some(now));
+        let (sock, seen) = fake_comp_showing("of-now", "ok", vec![Some(now)]);
         let shared = acting(&sock);
         // and here nobody answers what is there now
         let (silent, unread) = fake_comp("unread", "ok");
-        for (shared, seen) in [(shared, seen), (acting(&silent), unread)] {
+        let blind = acting(&silent);
+        hide_the_screen(&silent);
+        for (shared, seen) in [(shared, seen), (blind, unread)] {
             for action in on_window("1") {
                 let reply = execute_window_action(&shared, action).await;
                 assert_eq!(reply.error.as_deref(), Some(privacy::NO_SUCH_WINDOW));

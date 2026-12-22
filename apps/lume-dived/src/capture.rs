@@ -21,7 +21,7 @@ use serde::Serialize;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
-use crate::privacy::is_private;
+use crate::privacy::{PRIVATE, is_private};
 
 /// Resolution of the capture shared by the voice model and the fast vision worker.
 pub const SHARED_CAPTURE_DIM: u32 = 1536;
@@ -91,9 +91,6 @@ impl ScreenCache {
     }
 }
 
-/// Why there is no picture. It says neither which window nor what it is.
-pub const PRIVATE_IN_PICTURE: &str = "capture blocked: a private window would be in the picture";
-
 /// A window the user keeps private that would be in a picture of `region` (x, y, width, height):
 /// shown on an active workspace and overlapping it, floating above the target or beside it.
 pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i32, i32)) -> Option<&'a WmWindow> {
@@ -118,7 +115,7 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame)
     }
     let region = (frame.logical_x, frame.logical_y, frame.logical_width, frame.logical_height);
     match private_in(wm, config, region) {
-        Some(_) => Err(PRIVATE_IN_PICTURE.into()),
+        Some(_) => Err(PRIVATE.into()),
         None => Ok(()),
     }
 }
@@ -171,7 +168,7 @@ async fn take_picture(
     if let Some(win) = target_window
         && is_private(win, config)
     {
-        return Err(PRIVATE_IN_PICTURE.into());
+        return Err(PRIVATE.into());
     }
 
     let (logical_x, logical_y, logical_width, logical_height, target_desc, geom_or_out) =
@@ -206,7 +203,7 @@ async fn take_picture(
         };
 
     if private_in(wm_state, config, (logical_x, logical_y, logical_width, logical_height)).is_some() {
-        return Err(PRIVATE_IN_PICTURE.into());
+        return Err(PRIVATE.into());
     }
 
     // Fast path: ask `grim` to downscale and emit JPEG directly in native libjpeg-turbo,

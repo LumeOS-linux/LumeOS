@@ -219,6 +219,7 @@ async fn print_scene(check: bool) {
         }
     };
     let client = scene::SceneClient::default();
+    client.learn_browsers(&wm).await;
     let scene = client.build(&wm, &session::config()).await;
     print!("{}", scene.to_prompt());
     println!("{}", scene::scene_event(&scene, "cli"));

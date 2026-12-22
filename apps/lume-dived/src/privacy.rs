@@ -7,12 +7,23 @@
 //! `titles_only_leave_through_privacy` fails when new code reads a title by itself. What the Dive
 //! may *do* to a window is for `brake.rs`.
 
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{UNKNOWN_PROGRAM, is_window_blocked};
 use lume_wm::{WmAction, WmState, WmWindow};
 use serde_json::Value;
 
 use crate::daemon::names_of;
+
+/// Why there is no looking, clicking or typing, for the user. It does not say which window.
+pub(crate) const PRIVATE: &str = "A private window is on screen";
+/// The same for a window of a browser that nobody could tell from an incognito one.
+pub(crate) const NOT_SURE: &str = "Dive cannot tell yet whether a browser window on screen is private";
+/// What everybody but the user is told in their place: that something private is there is told to no
+/// model and no other program.
+pub(crate) const NEUTRAL: &str = "refused: this cannot be done with the screen as it is";
 
 /// The names `w` goes by, or `None` when nobody can tell its program. One that is told, though anybody
 /// could have changed it (an app in the folder of the user), is not that: it gets no clicks, and it
@@ -22,11 +33,107 @@ fn names(w: &WmWindow) -> Option<Vec<String>> {
     (why != Some(UNKNOWN_PROGRAM)).then_some(names)
 }
 
-/// Whether nothing of `w` may be shown. What cannot be told counts as private.
+/// Why `w` is private, if it is. This is the one answer for the lists, the pictures, what is read, and
+/// what is clicked, typed or focused. What cannot be told counts as private.
+pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static str> {
+    if is_window_blocked(&w.app_id, &w.title, config) || is_private_name(&w.title, config) {
+        return Some(PRIVATE);
+    }
+    let Some(names) = names(w).filter(|_| !w.app_id.trim().is_empty()) else { return Some(UNKNOWN_PROGRAM) };
+    if names.iter().any(|name| is_window_blocked(name, &w.title, config)) {
+        return Some(PRIVATE);
+    }
+    let is_one_of = |list: &[&str]| names.iter().any(|n| list.iter().any(|b| n.to_ascii_lowercase().contains(b)));
+    let chromium = is_one_of(&CHROMIUM);
+    if (chromium || is_one_of(&GECKO)) && (says_private(&w.title) || started_private(w.pid)) {
+        return Some(PRIVATE);
+    }
+    match browser_window(w) {
+        _ if !chromium => None,
+        Some(incognito) => incognito.then_some(PRIVATE),
+        None => Some(NOT_SURE),
+    }
+}
+
+/// Whether nothing of `w` may be shown.
 pub(crate) fn is_private(w: &WmWindow, config: &DiveConfig) -> bool {
-    let known = names(w).filter(|_| !w.app_id.trim().is_empty());
-    known.is_none_or(|names| names.iter().any(|name| is_window_blocked(name, &w.title, config)))
-        || is_private_name(&w.title, config)
+    why_private(w, config).is_some()
+}
+
+const CHROMIUM: [&str; 8] = ["chrome", "chromium", "brave", "vivaldi", "msedge", "microsoft-edge", "opera", "thorium"];
+const GECKO: [&str; 6] = ["firefox", "librewolf", "waterfox", "zen-browser", "floorp", "mullvad"];
+
+/// Whether the title of a browser window says that it is a private one. The browser ends the title
+/// with its own words, so what a page writes before them does not count. Firefox adds the mode to its
+/// name, in any language: `Mozilla Firefox Private Browsing`. Chromium does not say it here at all.
+fn says_private(title: &str) -> bool {
+    const FIREFOX: [&str; 4] = ["mozilla firefox", "firefox developer edition", "firefox nightly", "firefox"];
+    const MODES: [&str; 11] = [
+        "incognito", "inprivate", "private browsing", "private window", "anônim", "anonim", "anónim", "privativ", "navegação privada",
+        "navegacao privada", "navegación privada",
+    ];
+    let title = title.to_lowercase();
+    let own = title.rsplit(['—', '–', '-']).next().unwrap_or_default().trim();
+    let named = FIREFOX.iter().find(|name| own.contains(*name));
+    named.is_some_and(|name| own.len() > name.len()) || MODES.iter().any(|mode| own.contains(mode)) || title.contains("[inprivate]")
+}
+
+/// A browser that was started for private windows only.
+fn started_private(pid: u32) -> bool {
+    let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let line = String::from_utf8_lossy(&line);
+    ["--incognito", "-private-window", "-private ", "-private\0", "--inprivate"].iter().any(|flag| line.contains(flag))
+}
+
+/// The windows of Chromium browsers that were told apart: whether each one, by its process and id, is
+/// incognito. That never changes while the window lives.
+static BROWSER_WINDOWS: Mutex<BTreeMap<(u32, String), bool>> = Mutex::new(BTreeMap::new());
+
+fn browser_window(w: &WmWindow) -> Option<bool> {
+    BROWSER_WINDOWS.lock().ok()?.get(&(w.pid, w.id.clone())).copied()
+}
+
+/// Whether a window of `wm` still has to be told apart from an incognito one.
+pub(crate) fn has_new_browser(wm: &WmState) -> bool {
+    wm.windows.iter().any(|w| is_chromium(w) && browser_window(w).is_none())
+}
+
+fn is_chromium(w: &WmWindow) -> bool {
+    let app = w.app_id.to_ascii_lowercase();
+    CHROMIUM.iter().any(|name| app.contains(name))
+        || names(w).is_some_and(|names| names.iter().any(|n| CHROMIUM.iter().any(|name| n.to_ascii_lowercase().contains(name))))
+}
+
+/// Tells the browser windows of `wm` apart by the names the accessibility tree has for the windows.
+pub(crate) fn learn(wm: &WmState, frames: &[&str]) {
+    let browsers: Vec<&WmWindow> = wm.windows.iter().filter(|w| is_chromium(w)).collect();
+    for w in &browsers {
+        let same = browsers.iter().filter(|other| other.title == w.title).count();
+        if let Some(incognito) = is_incognito(&w.title, same, frames)
+            && let Ok(mut known) = BROWSER_WINDOWS.lock()
+        {
+            known.insert((w.pid, w.id.clone()), incognito);
+        }
+    }
+}
+
+/// Whether the window called `title` is incognito. Its title is that of any other, and only the name
+/// it has for a screen reader ends with the mode, in the language of the browser: `Page - Chromium
+/// (Incognito)`. `None` when no name is of this window, or when there are fewer than the `same`
+/// windows of that title: one that is not told yet may be the private one.
+fn is_incognito(title: &str, same: usize, frames: &[&str]) -> Option<bool> {
+    let mode = |name: &str| {
+        let name = name.trim();
+        let from = name.ends_with([')', '）']).then(|| name.rfind(['(', '（'])).flatten()?;
+        Some(name[from..].to_string())
+    };
+    // The browser may write more in the middle, as that the page plays a sound.
+    let page = title.rsplit_once(" - ").map_or(title, |(page, _)| page).trim();
+    let named: Vec<&&str> = frames.iter().filter(|name| !page.is_empty() && name.contains(page)).collect();
+    if named.iter().any(|name| mode(name).is_some_and(|mode| !title.trim().ends_with(&mode))) {
+        return Some(true);
+    }
+    (named.len() >= same).then_some(false)
 }
 
 /// Whether the name of a tab, or a title, is of something private, as a password manager in a browser.
@@ -34,13 +141,18 @@ pub(crate) fn is_private_name(name: &str, config: &DiveConfig) -> bool {
     is_window_blocked(name, name, config)
 }
 
-/// The windows as anybody outside may know them: the private ones were never there.
+/// What a model is told below a list of windows.
+pub(crate) const NO_TITLES: &str = "(Titles are not listed. If you cannot tell which window is meant, ask the user.)\n";
+
+/// The windows as anybody outside may know them: the private ones were never there, and no title is
+/// told, for it says what a mail is about or who one talks to. The one in front is told with its
+/// screen (`scene.rs`).
 pub(crate) fn screen(wm: &WmState, config: &DiveConfig) -> WmState {
     let windows: Vec<WmWindow> = wm
         .windows
         .iter()
         .filter(|w| !is_private(w, config))
-        .map(|w| WmWindow { title: title(w), ..w.clone() })
+        .map(|w| WmWindow { title: String::new(), ..w.clone() })
         .collect();
     let mut workspaces = wm.workspaces.clone();
     for ws in &mut workspaces {
@@ -115,23 +227,43 @@ pub(crate) fn without_addresses(text: &str) -> String {
                 let from = scheme.map_or(0, |i| i + word[i..].chars().next().map_or(1, char::len_utf8));
                 return format!("{}{}{end}", &word[..from], site(&word[from..]));
             }
-            // Written without a scheme: `site.com/reset?token=...`
-            let host = word.split(['/', '?', '#']).next().unwrap_or_default();
-            let bare = host.rsplit('@').next().unwrap_or_default().split(':').next().unwrap_or_default();
+            // Written without a scheme: `site.com/reset?token=...`, maybe right after `url:`.
+            let authority = word.split(['/', '?', '#']).next().unwrap_or_default();
+            let port = authority.rfind(':').filter(|at| authority[at + 1..].chars().all(|c| c.is_ascii_digit()));
+            let host = &authority[..port.unwrap_or(authority.len())];
+            let from = host.rfind([':', '@', '(', '[', '=', ',', ';', '\'']).map_or(0, |at| at + 1);
+            let bare = &host[from..];
             let is_host = bare == "localhost" || bare.contains('.') && bare.chars().any(|c| c.is_ascii_alphabetic());
-            if is_host && host.len() < word.len() { format!("{}{end}", site(word)) } else { format!("{word}{end}") }
+            // A user and a password stand before the host.
+            let keep = if authority[..from].contains('@') { 0 } else { from };
+            if is_host && authority.len() < word.len() { format!("{}{}{end}", &word[..keep], site(&word[from..])) } else { format!("{word}{end}") }
         })
         .collect()
 }
 
-/// [`without_addresses`] for every text in `v`.
-pub(crate) fn in_json(v: Value) -> Value {
+/// Every text in `v`, as `told` writes it.
+fn texts(v: Value, told: &dyn Fn(&str) -> String) -> Value {
     match v {
-        Value::String(text) => Value::String(without_addresses(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(in_json).collect()),
-        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, in_json(v))).collect()),
+        Value::String(text) => Value::String(told(&text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|v| texts(v, told)).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, texts(v, told))).collect()),
         other => other,
     }
+}
+
+/// [`without_addresses`] for every text in `v`.
+pub(crate) fn in_json(v: Value) -> Value {
+    texts(v, &without_addresses)
+}
+
+/// What leaves the daemon on its socket or for a model. Only the user, in the HUD, reads that
+/// something private is on the screen.
+pub(crate) fn outside(v: Value, to_the_user: bool) -> Value {
+    let v = in_json(v);
+    if to_the_user {
+        return v;
+    }
+    texts(v, &|text| [PRIVATE, NOT_SURE, UNKNOWN_PROGRAM].iter().fold(text.to_string(), |text, why| text.replace(why, NEUTRAL)))
 }
 
 #[cfg(test)]
@@ -150,6 +282,7 @@ mod tests {
         for (app, title) in [("org.keepassxc.KeePassXC", "x"), ("firefox", "Bitwarden Web Vault"), ("", "x"), (" ", "x"), ("x", "pinentry")] {
             assert!(is_private(&window(app, title), &config), "{app:?} {title:?}");
         }
+        assert_eq!(why_private(&window("firefox", "Bitwarden Web Vault"), &config), Some(PRIVATE));
         for pid in [0, u32::MAX] {
             assert!(is_private(&WmWindow { pid, ..window("firefox", "x") }, &config), "nobody knows what {pid} is");
         }
@@ -161,7 +294,7 @@ mod tests {
     #[test]
     fn an_app_of_the_users_folder_is_not_an_unknown_one() {
         // no clicks there may be decided elsewhere; to call it private would blind the Dive with Pyxis open
-        let dir = std::env::temp_dir().join(format!("lume-dived-own-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("lume-dived-seen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("notas");
         std::fs::copy("/bin/bash", &bin).unwrap();
@@ -177,6 +310,7 @@ mod tests {
         assert_eq!((told, unknown), (true, true));
     }
 
+    #[test]
     fn an_address_is_told_by_its_domain() {
         for (address, told) in [
             ("https://ana:senha@conta.banco.com.br:8443/x?token=1#y", "banco.com.br"),
@@ -195,23 +329,74 @@ mod tests {
         }
         assert_eq!(without_addresses("vê loja.com/a?chave=1\ne x@loja.com e/ou 22/12, 3.5/2"), "vê loja.com\ne x@loja.com e/ou 22/12, 3.5/2");
         assert_eq!(without_addresses("é:https://a.com/x"), "é:a.com");
+        for (text, told) in [
+            ("url:segredo.banco.com.br/extrato?token=1", "url:banco.com.br"),
+            ("Abrir:loja.com/reset?token=1", "Abrir:loja.com"),
+            ("url:a.b.com:8080/x?token=1", "url:b.com"),
+            ("(conta.loja.com/x?t=1,2;3)", "(loja.com"),
+            ("ana:senha@conta.loja.com/x", "loja.com"),
+            ("u=conta.loja.com/x", "u=loja.com"),
+        ] {
+            assert_eq!(without_addresses(text), told, "{text}");
+        }
         assert_eq!(without_addresses("localhost:3000/x?token=1"), "localhost");
     }
 
+    #[test]
+    fn a_private_window_of_a_browser_is_private_in_any_language() {
+        let config = DiveConfig::default();
+        // seen in a VM: Firefox says it in the title
+        for title in [
+            "Mozilla Firefox Private Browsing", "Exame — Mozilla Firefox Private Browsing", "Exame — Mozilla Firefox Navegação privativa",
+            "Exame — Navigation privée de Mozilla Firefox", "Exame - [InPrivate] - Microsoft Edge",
+        ] {
+            assert_eq!(why_private(&window("firefox", title), &config), Some(PRIVATE), "{title}");
+        }
+        for title in ["Mozilla Firefox", "How private browsing works — Mozilla Firefox", "Modo anônimo - Wikipédia — Firefox Nightly", "x - y"] {
+            assert_eq!(why_private(&window("firefox", title), &config), None, "{title}");
+        }
+        // and Chromium only to a screen reader
+        let normal = "Pagina7 - Chromium";
+        for frame in ["Pagina7 - Chromium (Incognito)", "Pagina7 - Chromium (Modo anônimo)", "Pagina7 - Chromium（シークレット モード）", "Pagina7 - Playing audio - Chromium (Incognito)"] {
+            assert_eq!(is_incognito(normal, 1, &[frame]), Some(true), "{frame}");
+            assert_eq!(is_incognito(normal, 2, &[normal, frame]), Some(true), "nobody knows which of the two is which");
+        }
+        assert_eq!(is_incognito(normal, 1, &["Outra - Chromium (Incognito)", normal]), Some(false));
+        assert_eq!(is_incognito("Lista (3)", 1, &["Lista (3)"]), Some(false), "an app of a site");
+        assert_eq!(is_incognito(normal, 2, &[normal]), None, "one of the two is not told yet");
+        assert_eq!(is_incognito(normal, 1, &["Outra - Chromium"]), None);
+    }
+
+    #[test]
+    fn a_chromium_window_is_private_until_it_is_told_apart() {
+        let config = DiveConfig::default();
+        let w = |id: &str, title: &str| WmWindow { id: id.into(), ..window("chromium", title) };
+        let wm = WmState { windows: vec![w("told-1", "Loja - Chromium"), w("told-2", "Exame - Chromium")], ..WmState::default() };
+        assert!(has_new_browser(&wm) && screen(&wm, &config).windows.is_empty());
+        assert_eq!(why_private(&wm.windows[0], &config), Some(NOT_SURE));
+        learn(&wm, &["Loja - Chromium", "Exame - Chromium (Incognito)"]);
+        assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [None, Some(PRIVATE)]);
+        assert!(!has_new_browser(&wm));
+        // it goes on to another page, whose name nobody read yet
+        assert_eq!(why_private(&w("told-2", "Outra - Chromium"), &config), Some(PRIVATE));
+    }
+
+    #[test]
+    fn only_the_user_reads_that_something_private_is_there() {
+        let reply = serde_json::json!({ "error": format!("no picture: {PRIVATE}"), "payload": [NOT_SURE, UNKNOWN_PROGRAM, "https://a.b.com/x"] });
+        let (user, others) = (outside(reply.clone(), true), outside(reply, false));
+        assert_eq!(user["error"], format!("no picture: {PRIVATE}"));
+        assert_eq!(others, serde_json::json!({ "error": format!("no picture: {NEUTRAL}"), "payload": [NEUTRAL, NEUTRAL, "b.com"] }));
+    }
+
     /// Who reads a title outside this file, and how many times. None of them tells it as it is:
-    const TITLES: [(&str, usize); 6] = [
-        // compares scenes, whose titles come from `title`; the blocklist; the trace of a scene
-        ("actions.rs", 7),
-        // the blocklist
-        ("brake.rs", 1),
-        // the blocklist, and the app a shortcut names
-        ("daemon.rs", 3),
-        // from `screen`
-        ("engine.rs", 1),
+    const TITLES: [(&str, usize); 3] = [
+        // compares scenes, whose titles come from `title`; the trace of a scene
+        ("actions.rs", 6),
+        // the app a shortcut names
+        ("daemon.rs", 1),
         // scenes, and looking for the window of a title
         ("scene.rs", 13),
-        // from `screen`
-        ("worker_pool.rs", 1),
     ];
 
     /// What in `code` reads a title, or hands over whole windows.

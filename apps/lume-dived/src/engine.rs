@@ -15,7 +15,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use crate::model_cli::{Reach, claude, claude_bin};
-use crate::privacy::screen;
+use crate::privacy::{NO_TITLES, screen};
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
 /// A batch on the screen counts as silence, and one scroll alone may take two minutes.
@@ -68,10 +68,11 @@ fn format_desktop_summary(wm: &WmState) -> String {
         for w in wm.windows.iter().take(15) {
             let focus_tag = if w.focused { " [FOCUSED]" } else { "" };
             out.push_str(&format!(
-                "- id={} app={} title={:?} rect=({},{},{}x{}) ws={}{}\n",
-                w.id, w.app_id, w.title, w.x, w.y, w.width, w.height, w.workspace_id, focus_tag
+                "- id={} app={} rect=({},{},{}x{}) ws={}{}\n",
+                w.id, w.app_id, w.x, w.y, w.width, w.height, w.workspace_id, focus_tag
             ));
         }
+        out.push_str(NO_TITLES);
     }
     out
 }

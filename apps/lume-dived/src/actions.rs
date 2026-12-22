@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
@@ -25,7 +24,7 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::privacy::{self, is_private};
@@ -342,14 +341,9 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
         .or_else(|| wm.windows.iter().find(|w| w.focused))
 }
 
+/// The windows as they are now. None at all when they cannot be read.
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
-    let comp = { shared.lock().await.comp.clone() };
-    let snap = comp.snapshot().await;
-    let mut st = shared.lock().await;
-    if let Ok(snap) = snap {
-        update_wm_state(&mut st, snap);
-    }
-    st.wm_state.clone()
+    refresh_windows(shared).await.unwrap_or_default()
 }
 
 /// Rebuilds the scene of the focused window and traces it.
@@ -380,7 +374,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
     if is_private(win, &config) || covers_private(&wm, win, &config) {
-        return Err("a private window is on screen, so Dive does not look".into());
+        return Err(privacy::PRIVATE.into());
     }
     let started = Instant::now();
     let capture = capture_screen(&wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
@@ -396,7 +390,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
             return Err("no picture: timed out".into());
         }
     };
-    let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or("a private tab is open, so Dive does not look")?;
+    let frame = keep_public(shared, &scene, Some(frame), "look").await.ok_or(privacy::PRIVATE)?;
     Ok((frame, win.id.clone()))
 }
 
@@ -566,7 +560,7 @@ async fn aim_visually(
     let started = Instant::now();
     let window_id = focused_window(wm).map(|w| w.id.clone());
     if private_tab(scene, &config) {
-        return Err("a private tab is open, so Dive does not look".into());
+        return Err(privacy::PRIVATE.into());
     }
     let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
@@ -993,10 +987,8 @@ async fn steps_now(
         if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
-        if let Some(win) = focused_window(&wm)
-            && is_window_blocked(&win.app_id, &win.title, &st.config)
-        {
-            return Report::fail("the focused window is on the sensitive-app blocklist");
+        if let Some(why) = focused_window(&wm).and_then(|w| privacy::why_private(w, &st.config)) {
+            return Report::fail(why);
         }
         if st.halt.load(Ordering::Acquire) != halted_before {
             return Report::fail(STOPPED);
