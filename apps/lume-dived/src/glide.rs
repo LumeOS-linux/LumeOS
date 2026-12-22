@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{OLD_SESSION, SharedState, return_lease, take_lease, task_gen};
+use crate::daemon::{OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::trace;
@@ -183,10 +183,8 @@ pub async fn scroll(
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = Instant::now();
         let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
-        let mut stop = match lease.send(vec![aim], target.clone()).await {
-            Ok(()) => None,
-            Err(_) => Some(refused()),
-        };
+        let mut answer = lease.send(vec![aim], target.clone()).await;
+        let mut stop = answer.is_err().then(refused);
         trace::emit(
             "input.sent",
             json!({
@@ -211,16 +209,17 @@ pub async fn scroll(
                 let op = DiveInputOp::PointerScroll { dx: direction.0 * units, dy: direction.1 * units };
                 sent += pixels;
                 ticks += 1;
-                let ok = units == 0.0 || lease.send(vec![op], target.clone()).await.is_ok();
-                (!ok).then(refused)
+                if units != 0.0 {
+                    answer = lease.send(vec![op], target.clone()).await;
+                }
+                answer.is_err().then(refused)
             } else {
                 Some(Stop::Arrived)
             };
         }
         let stop = stop.unwrap_or(Stop::Arrived);
-        // The controls go back at once, before anybody looks at how far it went. Halted means the
-        // user spoke or stopped: the lease does not outlive that.
-        return_lease(shared, matches!(stop, Stop::Arrived | Stop::Edge | Stop::TooLong).then_some(lease)).await;
+        // The controls go back at once, before anybody looks at how far it went.
+        settle_lease(shared, lease, &answer).await;
         view.finished.store(true, Ordering::Release);
         (stop, ticks, sent)
     };

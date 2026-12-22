@@ -2188,6 +2188,20 @@ pub(crate) async fn return_lease(shared: &Arc<Mutex<SharedState>>, lease: Option
 }
 
 /// Sends raw input through the `lume-comp` lease. A refusal is final. Returns the backend.
+/// Gives the lease back after a batch. When lume-comp turned the batch down it is the same lease,
+/// and Esc twice is watched for all along: no op of ours can fail with a key or a button down.
+/// Stopped in the middle of a batch, what comes next on that socket is the answer to it, so the
+/// lease goes. And once it is lost nobody watches for Esc: nothing more of the task goes out.
+pub(crate) async fn settle_lease(shared: &Arc<Mutex<SharedState>>, lease: HeldLease, sent: &io::Result<()>) {
+    let keep = sent.as_ref().err().is_none_or(|err| lease_survives(err) && err.to_string() != STOPPED);
+    return_lease(shared, keep.then_some(lease)).await;
+    let epoch = task_gen(shared).await;
+    let st = shared.lock().await;
+    if !keep && st.may_act(epoch) {
+        st.halt_motion();
+    }
+}
+
 pub(crate) async fn dispatch_ops(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
@@ -2211,12 +2225,7 @@ pub(crate) async fn dispatch_ops(
         }
     };
     let result = lease.send(ops.to_vec(), target).await;
-    let keep = match &result {
-        Ok(()) => true,
-        // Cut in the middle of a batch: what comes next on that socket is the answer to it.
-        Err(err) => lease_survives(err) && err.to_string() != STOPPED,
-    };
-    return_lease(shared, keep.then_some(lease)).await;
+    settle_lease(shared, lease, &result).await;
     result.map(|()| "lume-comp").map_err(|err| match err.to_string() {
         own if own == STOPPED => own,
         err => format!("lume-comp input batch rejected: {err}"),
@@ -2794,6 +2803,9 @@ mod tests {
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id }),
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
+                            }
+                            Some("dive_input") if req["ops"][0]["keys"][0].as_str().is_some_and(|k| k.starts_with("fails: ")) => {
+                                json!({ "ok": false, "error": req["ops"][0]["keys"][0].as_str().unwrap().replacen("fails: ", "", 1) })
                             }
                             _ => json!({ "ok": true }),
                         };
@@ -3381,6 +3393,71 @@ mod tests {
         let reply = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
         assert!(reply.contains("invalid request: unknown variant"), "{reply}");
         assert_eq!(inputs(&seen), 0);
+    }
+
+    /// A batch that `fake_comp` answers with `error`.
+    fn fails(error: &str) -> Vec<DiveInputOp> {
+        vec![DiveInputOp::KeyCombo { keys: vec![format!("fails: {error}")] }]
+    }
+
+    /// What lume-comp says of a batch it turned down, or broke off between two ops: an unknown key
+    /// after a good Ctrl, a window that is gone, a text whose window lost the keyboard.
+    const TURNED_DOWN: [&str; 3] = [
+        "unknown keysym 'NoSuchKey'",
+        "refused: target window mismatch",
+        "refused: pointer grabbed by the user",
+    ];
+
+    fn acquired(seen: &std::sync::Mutex<Vec<Value>>) -> usize {
+        seen.lock().unwrap().iter().filter(|r| r["op"] == "dive_acquire").count()
+    }
+
+    #[tokio::test]
+    async fn after_a_batch_that_fails_esc_twice_finds_the_task_at_any_moment() {
+        for (at, wait) in [0, 1, 5, 20, 80].into_iter().enumerate() {
+            let error = TURNED_DOWN[at % TURNED_DOWN.len()];
+            let (sock, seen) = fake_comp(&format!("gap-{wait}"), "ok");
+            let shared = acting(&sock);
+            let after = as_task(&shared, async {
+                arm_kill_switch(&shared).await;
+                let armed = shared.lock().await.lease.as_ref().unwrap().lease_id();
+                assert!(dispatch_ops(&shared, &fails(error)).await.unwrap_err().contains(error));
+                let until = Instant::now() + Duration::from_millis(wait);
+                loop {
+                    // the one lume-comp watches for Esc under, and never none
+                    let st = shared.lock().await;
+                    assert_eq!(st.lease.as_ref().map(DiveLeaseClient::lease_id), Some(armed));
+                    drop(st);
+                    if Instant::now() >= until {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                assert_eq!(acquired(&seen), 1, "it was not even asked for again");
+                on_lease_aborted(&mut *shared.lock().await, armed, DiveAbortReason::DoubleEscape);
+                dispatch_ops(&shared, &key()).await
+            })
+            .await;
+            assert_eq!(after, Err(STOPPED.into()));
+            assert_eq!(inputs(&seen), 1, "only the one that failed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_lease_ends_what_the_task_may_do() {
+        let (sock, seen) = fake_comp("lost", "ok");
+        let shared = acting(&sock);
+        let after = as_task(&shared, async {
+            assert!(dispatch_ops(&shared, &fails("refused: the dive lease was lost")).await.is_err());
+            assert!(shared.lock().await.lease.is_none());
+            // nobody watches for Esc now, so the task gets no other lease
+            arm_kill_switch(&shared).await;
+            dispatch_ops(&shared, &key()).await
+        })
+        .await;
+        assert_eq!(after, Err(STOPPED.into()));
+        assert_eq!((acquired(&seen), inputs(&seen)), (1, 1));
+        assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"), "what is asked next acts again");
     }
 
     #[tokio::test]
