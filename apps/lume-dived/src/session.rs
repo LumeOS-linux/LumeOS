@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
 use lume_wm::lume_comp::LumeCompBackend;
 
+use crate::keyper::{Key, NoKey};
+
 /// Whether the session may be used for `what`.
 pub(crate) fn reach(what: &str) -> Result<(), String> {
     if cfg!(test) { Err(format!("no {what} in tests")) } else { Ok(()) }
@@ -76,6 +78,20 @@ pub(crate) fn save_switch(config: &DiveConfig, file: &Path) -> std::io::Result<(
 /// The key of the voice service, which costs the user money.
 pub(crate) fn voice_key() -> Option<String> {
     reach("voice key").ok().and_then(|()| resolve_elevenlabs_key())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test finds where the key of Keyper is.
+    pub(crate) static KEYPER: std::cell::RefCell<Result<Key, NoKey>> = std::cell::RefCell::new(Ok(Key::invented("invented-keyper-key")));
+}
+
+/// The key of Keyper, as it is now. A test never reads the one of the user.
+pub(crate) fn keyper_key() -> Result<Key, NoKey> {
+    #[cfg(test)]
+    return KEYPER.with(|key| key.borrow().clone());
+    #[cfg(not(test))]
+    crate::keyper::load(&lume_dive_core::paths::keyper_key_path())
 }
 
 #[cfg(test)]
@@ -159,7 +175,7 @@ mod tests {
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 10] = [
+    const ONLY_HERE: [&str; 11] = [
         "LumeCompBackend::new(",
         "LumeCompBackend::default(",
         "lume_comp::socket_path",
@@ -170,6 +186,7 @@ mod tests {
         ".save_switch_to(",
         "paths::config_path",
         "resolve_elevenlabs_key",
+        "keyper_key_path",
     ];
 
     /// What opens a way out: the function it stands in must refuse in a test before it.

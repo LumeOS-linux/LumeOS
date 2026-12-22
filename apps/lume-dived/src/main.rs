@@ -12,6 +12,7 @@ mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
+mod keyper;
 mod look;
 mod mcp_server;
 mod model_cli;

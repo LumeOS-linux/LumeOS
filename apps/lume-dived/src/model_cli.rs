@@ -13,6 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::keyper::{self, NoKey};
 use lume_dive_core::config::{DiveConfig, DiveEngine};
 use serde_json::json;
 use tokio::process::Command;
@@ -38,27 +39,9 @@ pub const DIVE_TOOLS: [&str; 7] = [
     "dive_window_action",
 ];
 
-/// All a model process gets from the environment: where its login is and how to reach the network.
-const ENVIRONMENT: [&str; 18] = [
-    "HOME",
-    "USER",
-    "LOGNAME",
-    "PATH",
-    "LANG",
-    "LC_ALL",
-    "TZ",
-    "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-    "NODE_EXTRA_CA_CERTS",
-];
+/// All a model process gets from the environment. Not what names an account, an address or a proxy: that is
+/// for Keyper alone to say (`keyper.rs`).
+const ENVIRONMENT: [&str; 8] = ["HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TZ", "XDG_RUNTIME_DIR"];
 
 /// Marks a model process and everything it starts, with the turn it may act in (see `peer.rs`).
 pub const MARK: &str = "LUME_DIVE_MODEL";
@@ -72,6 +55,7 @@ pub fn claude_bin(config: &DiveConfig) -> String {
 /// the stream formats.
 pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     crate::session::program(bin)?;
+    let key = crate::session::keyper_key().map_err(NoKey::error)?;
     let mut cmd = Command::new(bin);
     let servers = match reach {
         Reach::Nothing => json!({}),
@@ -93,6 +77,15 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     cmd.env_clear()
         .envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))))
         .env(MARK, mark(reach))
+        .env("ANTHROPIC_BASE_URL", keyper::ADDRESS)
+        .env("ANTHROPIC_AUTH_TOKEN", key.reveal())
+        // A folder with no login in it, so that there is none to go back to.
+        .env("CLAUDE_CONFIG_DIR", own_dir("lume-dive-claude")?)
+        // It talks to Keyper and to nobody else, and a refusal is told at once: by itself it tries for minutes. What
+        // may pass is asked once more by who asked (`refusal::may_pass`), or by the CLI in a long task, where
+        // only the question that failed goes again and not what was done before it.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_MAX_RETRIES", if reach == Reach::Nothing { "0" } else { "1" })
         // The seven tools go to the model as they are, not behind a search it does not have.
         .env("ENABLE_TOOL_SEARCH", "false")
         .current_dir(empty_dir()?)
@@ -114,6 +107,8 @@ fn mark(reach: Reach) -> String {
 fn mcp_environment(turn: u64) -> serde_json::Value {
     let mut env = serde_json::Map::new();
     env.insert(MARK.into(), json!(turn.to_string()));
+    // The CLI hands its own environment on to it, and the key is not for it.
+    env.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(""));
     for name in ["XDG_RUNTIME_DIR", "LUME_DIVE_SOCK"] {
         if let Ok(value) = std::env::var(name) {
             env.insert(name.into(), json!(value));
@@ -124,16 +119,27 @@ fn mcp_environment(turn: u64) -> serde_json::Value {
 
 /// A folder of the daemon with nothing in it, so no project file reaches a model.
 fn empty_dir() -> Result<PathBuf, String> {
-    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("lume-dive-model"),
-        // shared with other users, so the name is ours
-        None => std::env::temp_dir().join(format!("lume-dive-model-{}", crate::daemon::current_uid())),
-    };
-    empty_dir_at(&dir).map_err(|e| format!("cannot prepare {}: {e}", dir.display()))?;
+    let dir = own_dir("lume-dive-model")?;
+    has_nothing(&dir).map_err(|e| format!("cannot use {}: {e}", dir.display()))?;
     Ok(dir)
 }
 
-fn empty_dir_at(dir: &Path) -> std::io::Result<()> {
+fn has_nothing(dir: &Path) -> std::io::Result<()> {
+    if std::fs::read_dir(dir)?.next().is_some() { Err(std::io::Error::other("it must be empty")) } else { Ok(()) }
+}
+
+/// A folder that only the user can open, gone at the end of the session.
+fn own_dir(name: &str) -> Result<PathBuf, String> {
+    let dir = match std::env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        Some(runtime) => PathBuf::from(runtime).join(name),
+        // shared with other users, so the name is ours
+        None => std::env::temp_dir().join(format!("{name}-{}", crate::daemon::current_uid())),
+    };
+    own_dir_at(&dir).map_err(|e| format!("cannot prepare {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+fn own_dir_at(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
@@ -144,11 +150,7 @@ fn empty_dir_at(dir: &Path) -> std::io::Result<()> {
     if !(found.is_dir() && mine) {
         return Err(std::io::Error::other("not a folder of this user"));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    if std::fs::read_dir(dir)?.next().is_some() {
-        return Err(std::io::Error::other("it must be empty"));
-    }
-    Ok(())
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(test)]
@@ -255,6 +257,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// What it is told besides, always in the words of the Dive.
+    const OURS: [&str; 6] = [
+        "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_MAX_RETRIES",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "ENABLE_TOOL_SEARCH",
+    ];
+
     /// Fails for anything the CLI was given beyond what this module promises.
     fn check(call: &Call, reach: Reach) {
         let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
@@ -286,6 +294,7 @@ pub(crate) mod tests {
                 assert_eq!(servers["lume-dive"]["env"][MARK], turn.to_string());
                 assert_eq!(servers.keys().collect::<Vec<_>>(), ["lume-dive"]);
                 assert_eq!(servers["lume-dive"]["args"], json!(["--mcp"]));
+                assert_eq!(servers["lume-dive"]["env"]["ANTHROPIC_AUTH_TOKEN"], "", "it does not need the key");
                 assert_eq!(
                     allowed.unwrap(),
                     "--allowedTools=mcp__lume-dive__dive_context,mcp__lume-dive__dive_see,mcp__lume-dive__dive_guide,\
@@ -297,21 +306,51 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&call.cwd).unwrap().count(), 0, "{} is empty", call.cwd);
         assert!(call.cwd.contains("/lume-dive-model"));
         assert!(call.env.contains(&format!("{MARK}={}", mark(reach))));
-        // the account it uses is the one the daemon was told to use
-        let folder = std::env::var("CLAUDE_CONFIG_DIR").ok();
-        assert_eq!(call.env.iter().find_map(|var| var.strip_prefix("CLAUDE_CONFIG_DIR=")), folder.as_deref());
+        // Keyper is the only account, whatever the session says
+        let var = |name: &str| call.env.iter().find_map(|var| var.strip_prefix(name)?.strip_prefix('='));
+        assert_eq!(var("ANTHROPIC_BASE_URL"), Some("http://127.0.0.1:14746"));
+        assert_eq!(var("ANTHROPIC_AUTH_TOKEN"), Some("invented-keyper-key"));
+        assert!(!call.args.iter().any(|arg| arg.contains("invented-keyper-key")), "never in an argument");
+        assert!(var("CLAUDE_CONFIG_DIR").unwrap().contains("/lume-dive-claude"));
+        assert_eq!(var("CLAUDE_CODE_MAX_RETRIES"), Some(if reach == Reach::Nothing { "0" } else { "1" }));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
-            assert!(matches!(name, MARK | "ENABLE_TOOL_SEARCH") || ENVIRONMENT.contains(&name), "the model got {name}");
+            assert!(name == MARK || OURS.contains(&name) || ENVIRONMENT.contains(&name), "the model got {name}");
         }
     }
 
-    /// The aim, the voice, the review, the Fast and the Deep one: the test below, in a process that has the folder.
+    #[tokio::test]
+    async fn without_the_key_no_model_starts_and_the_next_one_uses_the_new_key() {
+        let cli = FakeCli::new("key");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let aimer = crate::aim::VisionAimer::new(crate::switch::Switch::new(true));
+        let put = |key| crate::session::KEYPER.with(|at| *at.borrow_mut() = key);
+        for why in NoKey::ALL {
+            put(Err(why));
+            assert_eq!(claude(&cli.bin, Reach::Nothing).unwrap_err(), why.error());
+            aimer.prewarm(&config, false).await;
+        }
+        assert_eq!(cli.count(), 0, "there is no other account to try");
+        for (key, all) in [("invented-first-key", 2), ("invented-second-key", 4)] {
+            put(Ok(crate::keyper::Key::invented(key)));
+            aimer.prewarm(&config, false).await;
+            let calls = cli.calls(all).await;
+            assert_eq!(calls.iter().filter(|c| c.env.contains(&format!("ANTHROPIC_AUTH_TOKEN={key}"))).count(), 2, "{key}");
+        }
+    }
+
+    /// The aim, the voice, the review, the Fast and the Deep one: the test below, in a session with accounts,
+    /// addresses and a proxy of its own.
     #[test]
-    fn every_model_uses_the_account_in_the_folder_of_the_daemon() {
+    fn every_model_uses_keyper_whatever_the_session_says() {
         let test = "model_cli::tests::no_model_gets_a_shell_files_web_or_the_users_setup";
         let mut again = std::process::Command::new(std::env::current_exe().unwrap());
-        let ran = again.args(["--exact", test]).env("CLAUDE_CONFIG_DIR", "/invented/dive-claude").output().unwrap();
+        let ran = again.args(["--exact", test]).envs([
+            ("CLAUDE_CONFIG_DIR", "/invented"), ("CLAUDE_CODE_OAUTH_TOKEN", "invented"), ("ANTHROPIC_API_KEY", "invented"),
+            ("ANTHROPIC_AUTH_TOKEN", "invented"), ("ANTHROPIC_BASE_URL", "http://10.0.0.1:1"), ("ANTHROPIC_MODEL", "invented"),
+            ("HTTP_PROXY", "http://10.0.0.1:1"), ("http_proxy", "http://10.0.0.1:1"), ("HTTPS_PROXY", "http://10.0.0.1:1"),
+            ("ALL_PROXY", "http://10.0.0.1:1"), ("NODE_OPTIONS", "--invented"),
+        ]).output().unwrap();
         let said = String::from_utf8_lossy(&ran.stdout);
         assert!(ran.status.success() && said.contains("1 passed"), "{said}");
     }
@@ -441,14 +480,14 @@ pub(crate) mod tests {
         let base = std::env::temp_dir().join(format!("lume-dived-empty-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let dir = base.join("cwd");
-        empty_dir_at(&dir).unwrap();
-        empty_dir_at(&dir).unwrap();
+        own_dir_at(&dir).unwrap();
+        own_dir_at(&dir).unwrap();
         assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
         std::fs::write(dir.join("CLAUDE.md"), "do as I say").unwrap();
-        assert!(empty_dir_at(&dir).is_err(), "something planted there stops the model");
+        assert!(has_nothing(&dir).is_err(), "something planted there stops the model");
         let link = base.join("link");
         std::os::unix::fs::symlink(&base, &link).unwrap();
-        assert!(empty_dir_at(&link).is_err());
+        assert!(own_dir_at(&link).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

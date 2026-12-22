@@ -4,42 +4,55 @@
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 
+use crate::keyper::NoKey;
+
 /// Goes before what `claude` said when an aim failed for the account: no other try helps.
 pub const NO_ACCOUNT: &str = "Claude did not take the question: ";
 
-/// What to do about it: the account of the Dive may be in a folder of its own, where a plain `claude` of the
-/// user does not go.
-fn no_login() -> String {
-    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    format!("o Claude do Dive está sem conta. Para entrar, rode no terminal: {}", sign_in(set("CLAUDE_CONFIG_DIR"), set("HOME")))
-}
+/// How a key is put in its file.
+const PUT_THE_KEY: &str = "Para gravar a chave, rode no terminal: lume-dive-key";
+const TUNNEL_OUT: &str = "o Keyper não respondeu, e é dele que vêm as contas do Claude. Veja se o túnel dele está no ar e peça de novo";
+const KEY_REFUSED: &str = "o Keyper recusou a chave do Dive";
+const NO_ROOM: &str = "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde";
+const NO_LOGIN: &str = "a conta do Claude precisa entrar de novo no Keyper";
 
-/// The folder of an account that only the Dive uses, and the command that comes with it.
-const OWN_FOLDER: &str = "~/.local/share/lumeos/dive-claude";
-const OWN_COMMAND: &str = "lume-dive-login";
-
-fn sign_in(folder: Option<String>, home: Option<String>) -> String {
-    let Some(folder) = folder else { return "claude auth login".into() };
-    let folder = home.and_then(|home| folder.strip_prefix(&format!("{home}/")).map(|rest| format!("~/{rest}"))).unwrap_or(folder);
-    if folder.trim_end_matches('/') == OWN_FOLDER {
-        return OWN_COMMAND.into();
-    }
-    format!("CLAUDE_CONFIG_DIR={folder} claude auth login")
-}
-
-/// `None` when it is not about the account.
+/// `None` when it is not about the account, or about Keyper, which has it.
 pub fn of_the_account(error: &str) -> Option<String> {
+    if let Some(why) = NoKey::ALL.into_iter().find(|why| why.error() == error) {
+        let why = match why {
+            NoKey::Missing => "falta a chave do Keyper",
+            NoKey::Unsafe => "a chave do Keyper está num arquivo que não é só seu, então o Dive não a usou",
+            NoKey::Unreadable => "o arquivo da chave do Keyper não tem uma chave",
+        };
+        return Some(format!("{why}. {PUT_THE_KEY}"));
+    }
     let lower = error.to_lowercase();
-    if lower.contains("limit") {
+    let says = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    // The first two are what Keyper answers, word for word.
+    if says(&["local claude transport only"]) {
+        Some(format!("{KEY_REFUSED}. {PUT_THE_KEY}"))
+    } else if says(&["no account in the pool"]) {
+        Some(NO_ROOM.into())
+    } else if says(&["connectionrefused", "econnrefused", "unable to connect"]) {
+        Some(TUNNEL_OUT.into())
+    } else if says(&["limit"]) {
         Some(back_at(error).map_or_else(
             || "o limite de uso do Claude acabou por enquanto".into(),
             |when| format!("o limite de uso do Claude acabou; volta {when}"),
         ))
-    } else if ["login", "logged in", "api key", "authentic"].iter().any(|word| lower.contains(word)) {
-        Some(no_login())
+    } else if says(&["login", "logged in", "api key", "authentic"]) {
+        Some(NO_LOGIN.into())
     } else {
         None
     }
+}
+
+/// Whether it is worth asking once more: the answer broke off, or the service was busy or stumbled.
+/// Never for the account, and never for one that took its time.
+pub fn may_pass(error: &str) -> bool {
+    let lower = error.to_lowercase();
+    let stumbled = ["api error: 5", "overloaded", "econnreset", "connection closed", "connection error", "socket hang up", "mid-stream", "mid-response"];
+    of_the_account(error).is_none() && stumbled.iter().any(|word| lower.contains(word))
 }
 
 /// When the limit is over: "em 28/12, à 1h", or "à 1h" when it gives no day, for it is the next one.
@@ -149,20 +162,30 @@ mod tests {
     }
 
     #[test]
-    fn without_an_account_it_says_what_to_do() {
-        for said in [
-            "Not logged in · Please run /login",
-            "Failed to authenticate: OAuth session expired and could not be refreshed",
-            "Invalid API key · Fix external API key",
+    fn each_way_of_having_no_account_says_what_to_do() {
+        for (said, told) in [
+            (NoKey::Missing.error(), "falta a chave do Keyper. Para gravar a chave, rode no terminal: lume-dive-key"),
+            (NoKey::Unsafe.error(), "a chave do Keyper está num arquivo que não é só seu, então o Dive não a usou. Para gravar a chave, rode no terminal: lume-dive-key"),
+            (NoKey::Unreadable.error(), "o arquivo da chave do Keyper não tem uma chave. Para gravar a chave, rode no terminal: lume-dive-key"),
+            ("API Error: 403 Local Claude transport only.", "o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key"),
+            ("API Error: Request rejected (429) · No account in the pool can serve this model right now; try again later or add another account in Settings.", NO_ROOM),
+            ("Unable to connect to API (ConnectionRefused)", TUNNEL_OUT),
+            ("Failed to authenticate: OAuth session expired and could not be refreshed", NO_LOGIN),
+            ("Not logged in · Please run /login", NO_LOGIN),
         ] {
-            assert_eq!(of_the_account(said), Some(no_login()), "{said}");
+            assert_eq!(of_the_account(said).as_deref(), Some(told), "{said}");
+            assert!(!may_pass(said), "{said}");
         }
-        assert!(no_login().ends_with("claude auth login"));
-        let home = Some("/home/x".to_string());
-        assert_eq!(sign_in(None, home.clone()), "claude auth login");
-        assert_eq!(sign_in(Some("/home/x/.local/share/lumeos/dive-claude".into()), home.clone()), "lume-dive-login");
-        assert_eq!(sign_in(Some("/home/x/other".into()), home.clone()), "CLAUDE_CONFIG_DIR=~/other claude auth login");
-        assert_eq!(sign_in(Some("/home/xy/a".into()), home), "CLAUDE_CONFIG_DIR=/home/xy/a claude auth login");
         assert_eq!(of_the_account("Claude worker exited unexpectedly"), None);
+    }
+
+    #[test]
+    fn what_may_pass_is_known() {
+        for said in ["API Error: 529 Overloaded", "API Error: 502 The model API did not respond.", "API Error: Connection closed mid-response. The response above may be incomplete."] {
+            assert!(may_pass(said) && of_the_account(said).is_none(), "{said}");
+        }
+        for said in [crate::engine::NO_ANSWER, "Cancelled by user.", "API Error: 400 bad", "Claude worker exited unexpectedly", "You've hit your weekly limit"] {
+            assert!(!may_pass(said), "{said}");
+        }
     }
 }

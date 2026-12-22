@@ -12929,7 +12929,8 @@ sys.stdin.read()
         let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
         let cases = [
             ("limit", limit, "o limite de uso do Claude acabou; volta em 28/12, à 1h."),
-            ("login", "Not logged in · Please run /login", "o Claude do Dive está sem conta. Para entrar, rode no terminal: "),
+            ("key", "API Error: 403 Local Claude transport only.", "o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."),
+            ("room", "API Error: Request rejected (429) · No account in the pool can serve this model right now", "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde."),
         ];
         for (name, said, told) in cases {
             let refusal = json!({ "type": "result", "subtype": "success", "is_error": true, "result": said });
@@ -12945,7 +12946,7 @@ sys.stdin.read()
                 assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
                 let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
                 assert!(!ok && summary.starts_with(&format!("Não consegui: {told}")), "{path}: {summary}");
-                assert!(!summary.contains("resets") && !summary.contains("Please run"), "{path}: {summary}");
+                assert!(!summary.contains("resets") && !summary.contains("API Error"), "{path}: {summary}");
             }
             let config = DiveConfig { claude_bin: Some(claude.bin.clone()), ..DiveConfig::default() };
             let aimer = VisionAimer::new(Switch::new(true));
@@ -12953,6 +12954,25 @@ sys.stdin.read()
             let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
             assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
         }
+    }
+
+    #[tokio::test]
+    async fn without_the_key_of_keyper_both_models_refuse_at_once() {
+        let claude = FakeCli::new("no-key");
+        crate::session::KEYPER.with(|key| *key.borrow_mut() = Err(crate::keyper::NoKey::Missing));
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            let (sock, _) = fake_comp(&format!("no-key-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: falta a chave do Keyper. Para gravar a chave, rode no terminal: lume-dive-key."), "{path}: {summary}");
+        }
+        assert_eq!(claude.count(), 0);
     }
 
     #[tokio::test]
@@ -14826,9 +14846,9 @@ sys.stdin.read()
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h."), "{}", turn.answer);
             assert!(!turn.answer.contains("Dec") && !turn.answer.contains("resets"), "{}", turn.answer);
-            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("Not logged in · Please run /login"))]).await;
+            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
-            assert!(turn.answer.starts_with("Não consegui: o Claude do Dive está sem conta. Para entrar, rode no terminal: "), "{}", turn.answer);
+            assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
         }
 
         #[tokio::test]
