@@ -1001,9 +1001,17 @@ impl SceneClient {
             let frame = scene.frame.clone()?;
             // The page itself, and not what is framed in it.
             let page = matches(&conn, &frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?.into_iter().next()?;
+            // Firefox and Chromium call it by names of their own.
+            let called = |name: &'static str| {
+                let (conn, page) = (&conn, &page);
+                async move {
+                    let reply = call(conn, page, "org.a11y.atspi.Document", "GetAttributeValue", &(name,)).await?;
+                    reply.body().deserialize::<String>().ok().filter(|address| !address.is_empty())
+                }
+            };
             let address = async {
-                let reply = call(&conn, &page, "org.a11y.atspi.Document", "GetAttributeValue", &("DocURL",)).await?;
-                reply.body().deserialize::<String>().ok().filter(|address| !address.is_empty())
+                let (firefox, chromium) = tokio::join!(called("DocURL"), called("URI"));
+                firefox.or(chromium)
             };
             let headings = async {
                 let found = matches(&conn, &page, HEADING.iter().copied(), STATE_SHOWING).await.unwrap_or_default();
