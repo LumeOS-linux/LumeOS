@@ -3565,6 +3565,7 @@ pub(crate) mod tests {
                 id: id.into(),
                 app_id: app.into(),
                 title: if id == "1" { "Cadastro" } else { "Outra janela" }.into(),
+                x: if id == "1" { 0 } else { 2000 },
                 width: 800,
                 height: 600,
                 focused: id == front,
@@ -4702,6 +4703,23 @@ pub(crate) mod tests {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, &[op]).await.is_err(), "{keys:?}");
                 }
+            });
+        }
+
+        #[test]
+        fn a_click_beside_the_window_in_front_is_judged_by_the_window_that_gets_it() {
+            // the one in front has no tree, and says nothing of what is under the point
+            let desk = Desk::new(None, vec![widget("Excluir conta", BUTTON, ""), widget("Próximo", BUTTON, "")]);
+            on("a_click_beside_the_window_in_front_is_judged_by_the_window_that_gets_it", desk, async |shared, desk| {
+                desk.lock().unwrap().front = "2";
+                shared.lock().await.asked = "vê o que tem aí".into();
+                let beside = Pinned { in_front: false, ..Pinned::at(&fresh_wm(&shared).await.windows[0]) };
+                let click = |row: f64| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row), button: DiveMouseButton::Left, count: 1 }];
+                let error = crate::daemon::dispatch_to(&shared, &click(0.0), &beside).await.unwrap_err();
+                assert!(error.starts_with(ONLY_THE_USER) && error.contains("erases"), "{error}");
+                assert!(desk.lock().unwrap().sent.is_empty());
+                assert_eq!(crate::daemon::dispatch_to(&shared, &click(1.0), &beside).await, Ok("lume-comp"));
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"]);
             });
         }
 
