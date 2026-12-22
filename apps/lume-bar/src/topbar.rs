@@ -779,8 +779,6 @@ pub struct Topbar {
     island_absorb_at: Option<Instant>,
     /// The island pill coming and going (`surfaces::island::PillGrow`).
     pill_shift: RefCell<PillShift>,
-    /// The pill was built over a lens of its own (F73).
-    pill_lens: Cell<bool>,
 }
 
 /// What the island pill showed the last time it was built: it grows out of
@@ -908,7 +906,6 @@ impl Topbar {
             orb_drag_layout: None,
             island_absorb_at: None,
             pill_shift: RefCell::default(),
-            pill_lens: Cell::new(false),
         };
         t.read_settings();
         t
@@ -1036,27 +1033,16 @@ impl Topbar {
     /// to 4 simultaneous draggable side orbs (`media`, `focus`, `shelf`, `buds`).
     /// Hides cleanly when disabled (`island_enabled = false`) or while the
     /// unified expanded island surface is open (`s.island_open`).
-    /// Whether the pill is built over its lens now. Once it is not, its tone
-    /// is forgotten, as lume-comp forgets it: it comes back in the theme's
-    /// until lume-comp measures it again, on both sides.
-    fn pill_lens(&self, on: bool) {
-        if self.pill_lens.replace(on) && !on {
-            lume_ui::tone::forget(surfaces::island::glass::BAR_LENS);
-        }
-    }
-
     fn dynamic_island<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         use lume_ui::text::{self as ui_text, Style as TextStyle};
 
         if !s.config.island_enabled {
-            self.pill_lens(false);
             return widget::Space::new().width(0).height(0).into();
         }
         if s.island_open {
             // The island is the pill now; when it is gone, the pill is as it is.
             *self.pill_shift.borrow_mut() = PillShift::default();
             if s.config.island_max_orbs == 0 {
-                self.pill_lens(false);
                 return widget::Space::new().width(0).height(0).into();
             }
         }
@@ -1444,8 +1430,6 @@ impl Topbar {
             (pill_h / 2.0).into()
         };
 
-        // Not while the open island is over it: the island is the lens then.
-        self.pill_lens(glass.is_some() && !s.island_open && !is_idle);
         let capsule: Element<'a, Msg> = if is_idle {
             crate::idle_pill::IdlePill {
                 id: Seg::Island.id(),
