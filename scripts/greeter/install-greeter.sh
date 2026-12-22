@@ -236,6 +236,10 @@ sync_from_user() {
     rm -rf "$ETC"; mv "$ETC.new" "$ETC"
     install -d -m 0755 -o root -g root "$VAR"
     install -d -m 0755 -o greeter -g greeter "$VAR/_state"
+    # With several accounts the first start opens on the one that installs; after that, on the last one
+    # used. Written as greeter, who owns the directory: root would follow a link in there.
+    runuser -u greeter -- sh -c '[ -s "$2" ] || printf "%s\n" "$1" > "$2"' sh "$U" "$VAR/_state/last-user" \
+        || note "with more than one account, pick yours on the first login"
     install -d -m 0755 -o "$U" -g "$(id -gn "$U")" "$VAR/$U"
     as_user env HOME="$H" "$LIB/lume-greeter" --sync "$VAR/$U" || note "the wallpaper was not copied: the login screen will use its own"
 }
