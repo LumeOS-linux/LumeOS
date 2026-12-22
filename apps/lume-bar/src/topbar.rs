@@ -1129,7 +1129,7 @@ impl Topbar {
                 g.rim(),
                 g.fg(),
                 g.fg_muted(),
-                g.mix(Color::from_rgb8(0xC9, 0x36, 0x2C), Color::from_rgb8(0xFF, 0x6B, 0x63)),
+                surfaces::island::media_ink(&pill_look, s.config.island_skin, true),
             ),
             None => (bg, edge, fg, fg_muted, eq_color),
         };

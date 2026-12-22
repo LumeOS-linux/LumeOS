@@ -641,6 +641,20 @@ enum BtnKind {
     Danger,
 }
 
+/// The ink of the island's media and activity marks: the equalizer, the media
+/// orb and the activity's logo, on the pill, its orbs and the island morphing
+/// between them. The glass is no skin: on it, in either tone, they are the
+/// user's accent, as everything the island accents. Opaque, the obsidian skin
+/// and the dark frosted one keep the skin's coral; the light frosted one has
+/// the accent.
+pub(crate) fn media_ink(look: &Look, skin: IslandSkin, glass: bool) -> Color {
+    if !glass && (skin == IslandSkin::Obsidian || look.dark) {
+        Color::from_rgb8(0xFF, 0x6B, 0x63)
+    } else {
+        look.accent
+    }
+}
+
 fn inline_svg<'a>(bytes: &'static [u8], size: f32, color: Color) -> Element<'a, Msg> {
     static CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<(usize, usize), svg::Handle>>> =
         std::sync::LazyLock::new(Default::default);
@@ -1372,7 +1386,6 @@ impl Island {
             Some(g) => (g.dark(), g.fg(), g.fg_muted()),
             None => (dark, fg, fg_muted),
         };
-        let obsidian = obsidian && glass.is_none();
         let red = if glass.is_some() {
             if dark { Color::from_rgb(1.0, 0.271, 0.227) } else { Color::from_rgb(0.898, 0.224, 0.208) }
         } else {
@@ -1436,11 +1449,7 @@ impl Island {
                         .into(),
                 );
             }
-            let eq_color = if obsidian || dark {
-                Color::from_rgb(1.0, 0.420, 0.388)
-            } else {
-                shared.look.accent
-            };
+            let eq_color = media_ink(&shared.look, shared.config.island_skin, glass.is_some());
             // Same phase-locked 60fps GPU Equalizer widget as `topbar.rs` — zero cut/jump!
             let eq = crate::topbar::equalizer_bars(p.playing, shared.animations, eq_color, 11.0);
             row![art, row(parts).spacing(5).align_y(Alignment::Center), eq]
@@ -2263,9 +2272,9 @@ impl Island {
                         };
                         widget::button::custom(
                             container(
-                                ui_text::footnote(label)
-                                    .wrapping(Wrapping::None)
-                                    .class(cosmic::style::Text::Color(t.fg)),
+                                // No color of its own: it is the button's, white on the
+                                // accent under the pointer.
+                                ui_text::footnote(label).wrapping(Wrapping::None),
                             )
                             .height(22)
                             .width(Length::Fill)
@@ -3741,6 +3750,40 @@ mod tests {
         let look = Look::new(false, accent, 0.84);
         let opaque = Tokens::new(&look, IslandSkin::Obsidian);
         assert_ne!(opaque.accent, look.accent, "the obsidian skin's own, opaque");
+    }
+
+    /// The island's media and activity ink (equalizer, media orb, activity logo)
+    /// is the user's accent on the glass, in either skin and theme; opaque, the
+    /// obsidian skin and the dark frosted one keep the coral. The glass island's
+    /// danger red and good green are the opaque skin's under its tone, and no
+    /// accent's.
+    #[test]
+    fn the_glass_island_s_media_ink_is_the_accent_and_its_red_and_green_its_own() {
+        let coral = Color::from_rgb8(0xFF, 0x6B, 0x63);
+        let signals = |t: &Tokens| (t.red, t.red_soft, t.red_edge, t.good, t.good_soft, t.good_edge);
+        for theme_dark in [false, true] {
+            let mut by_accent = Vec::new();
+            for accent in [Color::from_rgb8(0x07, 0x7E, 0xE4), Color::from_rgb8(0xFF, 0xD6, 0x0A)] {
+                let look = Look::new(theme_dark, accent, 0.84);
+                for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
+                    assert_eq!(media_ink(&look, skin, true), look.accent, "{skin:?}, theme dark {theme_dark}");
+                    let opaque = if skin == IslandSkin::Obsidian || theme_dark { coral } else { look.accent };
+                    assert_eq!(media_ink(&look, skin, false), opaque, "{skin:?} opaque, theme dark {theme_dark}");
+                }
+                for tone in [0.0, 1.0] {
+                    let g = glass::IslandGlass { opacity: 0.71, tone };
+                    let t = Tokens::glass(&look, g);
+                    let skin = if g.dark() {
+                        Tokens::new(&look, IslandSkin::Obsidian)
+                    } else {
+                        Tokens::new(&Look { dark: false, ..look }, IslandSkin::Frosted)
+                    };
+                    assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
+                    by_accent.push(signals(&t));
+                }
+            }
+            assert_eq!(by_accent[..2], by_accent[2..], "the accent is not the red nor the green");
+        }
     }
 
     fn glass_coat(live: bool) -> Coat {
