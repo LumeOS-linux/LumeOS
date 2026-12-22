@@ -649,27 +649,21 @@ struct Sought {
     element: Option<Element>,
 }
 
-/// What a list that is read again must show.
+/// What a list that is read again must show. Never something with a similar name: the picture decides
+/// about a name the model did not give in full.
 #[derive(Clone, Copy)]
 enum Wanted<'a> {
     /// An element that was already listed: the same thing on a page that was drawn again.
     Again(&'a Element),
-    /// The name the model gave to an id of an older list.
+    /// What the model says it is called.
     Named(&'a str),
-    /// What the model says it is called, maybe not in full.
-    Described(&'a str),
 }
 
 impl Wanted<'_> {
-    /// `still`: the list is the same as a look ago. A part of a name counts only then, because while
-    /// a page comes in, "Código promocional" may be there before "Código".
-    fn on(self, scene: &Scene, still: bool) -> Option<&Element> {
+    fn on(self, scene: &Scene) -> Option<&Element> {
         match self {
             Self::Again(old) => scene.find_exact(&old.name, Some(old.role)),
             Self::Named(name) => scene.find_exact(name, None),
-            Self::Described(name) => {
-                scene.find_exact(name, None).or_else(|| still.then(|| scene.find_by_name(name)).flatten())
-            }
         }
     }
 }
@@ -701,15 +695,14 @@ async fn seek(
         loop {
             let (wm, scene) = glance(shared).await;
             looks += 1;
-            let still = scene.content() == content;
-            if !still {
+            if scene.content() != content {
                 content = scene.content();
                 patience.moved = Some(Instant::now());
             }
             let meant = is_meant(&scene.window_id, &seen.window_id, before, acted)
                 // Nothing of this batch asked for another page, unless one was already coming.
                 && (acted || seen.loading || scene.is_page_of(seen));
-            let found = meant && wanted.on(&scene, still && !scene.loading).is_some();
+            let found = meant && wanted.on(&scene).is_some();
             let leaving = match &trail.leaving {
                 Some(link) if !found => client.still_leaving(&scene, link).await,
                 _ => false,
@@ -722,7 +715,7 @@ async fn seek(
                     return Err(ELSEWHERE.to_string());
                 }
                 let scene = keep(shared, scene).await;
-                let element = found.then(|| wanted.on(&scene, true).cloned()).flatten();
+                let element = found.then(|| wanted.on(&scene).cloned()).flatten();
                 return Ok(Sought { wm, scene, element });
             }
             tokio::time::sleep(LOOK_EVERY).await;
@@ -1048,7 +1041,7 @@ async fn resolve_inner(
             }
         }
         // The list may be older than the page: it is read again before a picture is asked for.
-        let first = seek(shared, Wanted::Described(text), &scene, wm, trail, true).await?;
+        let first = seek(shared, Wanted::Named(text), &scene, wm, trail, true).await?;
         if let Some(element) = &first.element {
             match aim_at_element(shared, &first.scene, element, &first.wm, "name+reread").await {
                 Err(err) if !err.contains("covered") => {
@@ -1061,7 +1054,7 @@ async fn resolve_inner(
             Err(err) if !err.contains("covered") => err,
             other => return other,
         };
-        let last = seek(shared, Wanted::Described(text), &first.scene, &first.wm, trail, false).await?;
+        let last = seek(shared, Wanted::Named(text), &first.scene, &first.wm, trail, false).await?;
         if let Some(element) = &last.element {
             return aim_at_element(shared, &last.scene, element, &last.wm, "name+waited").await;
         }
@@ -1881,7 +1874,7 @@ mod tests {
         let found = as_task(&shared, async {
             shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
             let trail = Trail { acted: Some(Instant::now()), ..Trail::default() };
-            seek(&shared, Wanted::Described("Pegar cupom"), &Scene::blank(""), &WmState::default(), &trail, false).await.map(|_| ())
+            seek(&shared, Wanted::Named("Pegar cupom"), &Scene::blank(""), &WmState::default(), &trail, false).await.map(|_| ())
         })
         .await;
         assert_eq!(found, Err(STOPPED_WAITING.to_string()));
