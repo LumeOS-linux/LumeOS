@@ -284,7 +284,7 @@ impl Palette {
     /// The menu bar on the main screen, in the top bar's own material
     /// (`lume_ui::palette::PopupGlass`: a 246 gray, 34 in the dark), more
     /// opaque than the bar's card since the thumbnail has no blur under it.
-    fn menu_bar(&self) -> Color {
+    pub fn menu_bar(&self) -> Color {
         let v = if self.dark { 34 } else { 246 };
         Color::from_rgba8(v, v, v, 0.82)
     }
