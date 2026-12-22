@@ -67,9 +67,9 @@ pub struct Doc {
     /// Saving was asked for with the file changed on disk: nothing is written
     /// until the notice is told to.
     pub save_over: bool,
-    /// A cursor from the saved session, set on the tab's first frame: the
-    /// text box shapes once before it knows its width, and a cursor set
-    /// then scrolls the text sideways.
+    /// A cursor from the saved session, set once the tab was drawn: only then
+    /// is it known what the window holds, and the frame it asks for goes on
+    /// with the highlighting of what is above.
     pub pending_cursor: Option<cosmic_text::Cursor>,
 }
 
@@ -121,23 +121,46 @@ impl Doc {
         self.save_over = false;
     }
 
-    /// Saves to `tab.path_opt`, updating the disk stamp if the write succeeded.
-    /// Returns true when the buffer is now clean.
-    pub fn save(&mut self) -> bool {
-        self.tab.save();
-        if !self.tab.changed() {
-            if let Some(path) = self.tab.path_opt.as_ref()
-                && let Ok(canon) = std::fs::canonicalize(path)
-            {
-                self.tab.path_opt = Some(canon);
+    /// Saves to `tab.path_opt`. On an error the text is not on the disk.
+    pub fn save(&mut self) -> io::Result<()> {
+        if let Err(e) = self.tab.save() {
+            // The file may have been cut short: what is here is all there is of
+            // it then, not to be taken for saved nor read again over.
+            let now = self.path().and_then(DiskStamp::read);
+            if now != self.disk_stamp {
+                self.disk_stamp = now;
+                self.tab.editor.lock().unwrap().set_changed(true);
             }
-            self.disk_stamp = self.path().and_then(DiskStamp::read);
-            self.disk_changed = false;
-            self.save_over = false;
-            true
-        } else {
-            false
+            return Err(e);
         }
+        self.saved();
+        Ok(())
+    }
+
+    fn saved(&mut self) {
+        if let Some(path) = self.tab.path_opt.as_ref()
+            && let Ok(canon) = std::fs::canonicalize(path)
+        {
+            self.tab.path_opt = Some(canon);
+        }
+        self.disk_stamp = self.path().and_then(DiskStamp::read);
+        self.disk_changed = false;
+        self.save_over = false;
+    }
+
+    /// Saves to `path`, the file of this tab from then on; on an error it
+    /// stays with the one it had, as it was.
+    pub fn save_as(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.path() == Some(path.as_path()) {
+            return self.save();
+        }
+        let before = self.tab.path_opt.replace(path);
+        if let Err(e) = self.tab.save() {
+            self.tab.path_opt = before;
+            return Err(e);
+        }
+        self.saved();
+        Ok(())
     }
 
     /// Reloads from disk (preserving cursor and scroll) and clears the disk
@@ -281,7 +304,7 @@ mod tests {
         }
         doc.refresh();
         assert!(doc.dirty);
-        assert!(doc.save());
+        doc.save().unwrap();
         doc.refresh();
         assert!(!doc.dirty);
 
@@ -614,7 +637,7 @@ mod tests {
         // Told to keep the text here, it is saved.
         doc.ignore_disk();
         assert!(!doc.asks_to_save());
-        assert!(doc.save());
+        doc.save().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"xola\n");
         // Taken away, there is nothing to write over.
         std::fs::remove_file(&path).unwrap();
@@ -624,6 +647,52 @@ mod tests {
         assert_eq!(Doc::open(&config, path.clone()).err().unwrap().kind(), io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read(&path).unwrap(), latin1);
         assert_eq!(Doc::open(&config, dir.join("new.txt")).unwrap().path(), Some(dir.join("new.txt").as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_not_saved_is_told_and_the_tab_keeps_its_file() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("unsaved", "one\n");
+        // A folder is there, no folder is there: neither asks for a password.
+        for (to, kind) in [(dir.clone(), io::ErrorKind::IsADirectory), (dir.join("no/a.txt"), io::ErrorKind::NotFound)] {
+            // With nothing changed too: it was taken for saved then.
+            for typed in [false, true] {
+                let mut doc = Doc::open(&config, path.clone()).unwrap();
+                if typed {
+                    doc.tab.editor.lock().unwrap().insert_string("x", None);
+                    doc.tab.editor.lock().unwrap().set_changed(true);
+                }
+                doc.refresh();
+                let stamp = doc.disk_stamp;
+                assert_eq!(doc.save_as(to.clone()).unwrap_err().kind(), kind);
+                doc.refresh();
+                assert_eq!((doc.path(), doc.disk_stamp, doc.dirty), (Some(path.as_path()), stamp, typed));
+                assert_eq!(std::fs::read(&path).unwrap(), b"one\n");
+            }
+            let mut doc = Doc::new(&config);
+            assert!(doc.save_as(to).is_err());
+            assert_eq!(doc.path(), None);
+        }
+
+        // Saved elsewhere, that is its file.
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        doc.save_as(dir.join("b.txt")).unwrap();
+        assert_eq!(doc.path(), Some(dir.join("b.txt").as_path()));
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"one\n");
+
+        // Its folder taken away: closing the tab with Save keeps it open.
+        std::fs::create_dir(dir.join("gone")).unwrap();
+        doc.save_as(dir.join("gone/c.txt")).unwrap();
+        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        let mut close = close::State::default();
+        assert!(close.request_tab(std::slice::from_ref(&doc), 0));
+        let outcome = close.update(close::Msg::Save, std::slice::from_mut(&mut doc), None);
+        assert!(matches!(outcome, close::Outcome::NotSaved(0, io::ErrorKind::NotFound)));
+        assert!(doc.dirty);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -32,8 +32,10 @@ pub enum Outcome {
     CloseTab(usize),
     /// Open Save As for this untitled tab before finishing the close/quit.
     SaveAs(usize),
-    /// Refresh the window title after a partial/failed save.
+    /// Nothing was written: the tab stays, with a notice that asks.
     UpdateTitle,
+    /// Tell why this tab could not be saved; it stays.
+    NotSaved(usize, std::io::ErrorKind),
     /// Exit the application immediately.
     Exit,
 }
@@ -123,7 +125,10 @@ impl State {
                 } else if doc.path().is_some() {
                     let saved = doc.save();
                     doc.refresh();
-                    if saved { Outcome::CloseTab(index) } else { Outcome::UpdateTitle }
+                    match saved {
+                        Ok(()) => Outcome::CloseTab(index),
+                        Err(e) => Outcome::NotSaved(index, e.kind()),
+                    }
                 } else {
                     self.pending = Some(index);
                     Outcome::SaveAs(index)

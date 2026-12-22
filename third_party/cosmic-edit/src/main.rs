@@ -2611,7 +2611,7 @@ impl Application for App {
                     match tab.path_opt.clone() {
                         Some(path) => {
                             title_opt = Some(tab.title());
-                            tab.save();
+                            let _ = tab.save();
                             if let Ok(canonical) = fs::canonicalize(&path) {
                                 self.add_to_recents(&canonical);
                             }
@@ -2632,7 +2632,7 @@ impl Application for App {
                     if let Some(Tab::Editor(tab)) = self.tab_model.data_mut::<Tab>(entity) {
                         match tab.path_opt.clone() {
                             Some(path) => {
-                                tab.save();
+                                let _ = tab.save();
                                 if let Ok(canonical) = fs::canonicalize(&path) {
                                     self.add_to_recents(&canonical);
                                 }
@@ -2683,7 +2683,7 @@ impl Application for App {
                             if let Some(Tab::Editor(tab)) = self.tab_model.data_mut::<Tab>(entity) {
                                 tab.path_opt = Some(paths.remove(0));
                                 title_opt = Some(tab.title());
-                                tab.save();
+                                let _ = tab.save();
                                 if let Some(path) = tab.path_opt.clone()
                                     && let Ok(canonical) = fs::canonicalize(&path)
                                 {

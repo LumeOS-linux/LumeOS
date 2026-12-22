@@ -41,7 +41,7 @@ mod watch;
 
 use std::any::TypeId;
 use std::hash::Hash;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
@@ -180,6 +180,8 @@ pub enum Message {
     Watch(watch::Msg),
     /// The notice of the files that could not be read was read itself.
     UnreadSeen,
+    /// And the one of a file that could not be saved.
+    UnsavedSeen,
     Drag,
     /// The window's traffic lights (`lume_ui::lights`): the pointer over
     /// them, the window's focus, a light pressed.
@@ -242,6 +244,8 @@ pub struct App {
     /// The files last asked for that could not be read, and why, until OK is
     /// pressed or others are asked for.
     unread: Vec<(PathBuf, std::io::ErrorKind)>,
+    /// What could not be saved, until the notice of it is closed.
+    unsaved: Option<(PathBuf, std::io::ErrorKind)>,
     /// Something is on its way, as of the last message: the frame that shows
     /// it where it stops is asked for by the one before.
     moving: bool,
@@ -413,10 +417,14 @@ impl App {
             return Task::none();
         }
         let was = self.doc().dirty;
-        let ok = self.doc_mut().save();
-        let mut tasks = vec![self.changed(), recent::record(path)];
-        if ok && !was {
-            tasks.push(self.save_session());
+        let done = self.doc_mut().save();
+        let mut tasks = vec![self.changed()];
+        self.unsaved = done.err().map(|e| (path.clone(), e.kind()));
+        if self.unsaved.is_none() {
+            tasks.push(recent::record(path));
+            if !was {
+                tasks.push(self.save_session());
+            }
         }
         Task::batch(tasks)
     }
@@ -448,6 +456,10 @@ impl App {
                 }
             }
             close::Outcome::UpdateTitle => self.update_title(),
+            close::Outcome::NotSaved(index, kind) => {
+                self.unsaved = self.docs.get(index).and_then(Doc::path).map(|path| (path.to_path_buf(), kind));
+                self.update_title()
+            }
             close::Outcome::Exit => {
                 self.session.save_sync(&self.docs, self.active, self.zoom);
                 iced::exit()
@@ -549,13 +561,29 @@ impl App {
     }
 }
 
+fn quoted(path: &Path) -> String {
+    let name = path.file_name().map_or(path.to_string_lossy(), |n| n.to_string_lossy());
+    format!("“{name}”")
+}
+
+/// What to say of a file that could not be saved.
+fn unsaved_notice(path: &Path, kind: std::io::ErrorKind) -> String {
+    use std::io::ErrorKind;
+    let why = match kind {
+        ErrorKind::PermissionDenied => "you don’t have permission to write it".to_string(),
+        ErrorKind::ReadOnlyFilesystem => "the disk is read-only".to_string(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
+        ErrorKind::NotFound => "its folder isn’t there".to_string(),
+        ErrorKind::IsADirectory => "a folder has that name".to_string(),
+        kind => kind.to_string(),
+    };
+    format!("{} wasn’t saved: {why}.", quoted(path))
+}
+
 /// What to say of files that could not be read.
 fn unread_notice(files: &[(PathBuf, std::io::ErrorKind)]) -> String {
     use std::io::ErrorKind;
-    let name = |path: &PathBuf| {
-        let name = path.file_name().map_or(path.to_string_lossy(), |n| n.to_string_lossy());
-        format!("“{name}”")
-    };
+    let name = |path: &PathBuf| quoted(path);
     match files {
         [(path, kind)] => {
             let name = name(path);
@@ -621,6 +649,7 @@ impl Application for App {
             recent: recent::State::default(),
             sidebar,
             unread: Vec::new(),
+            unsaved: None,
             moving: false,
             auto_scroll: None,
             find: find::Find::new(),
@@ -730,6 +759,8 @@ impl Application for App {
                 ("Save Anyway", Message::Watch(watch::Msg::SaveOver)),
             ];
             chrome::notice("The file has changed on disk. Save over it?", buttons, &look)
+        } else if let Some((path, kind)) = &self.unsaved {
+            chrome::notice(unsaved_notice(path, *kind), vec![("OK", Message::UnsavedSeen)], &look)
         } else if !self.unread.is_empty() {
             chrome::notice(unread_notice(&self.unread), vec![("OK", Message::UnreadSeen)], &look)
         } else if doc.disk_changed {
@@ -918,13 +949,10 @@ impl App {
                 let saved = if let Some(path) = path
                     && let Some(doc) = self.docs.get_mut(index)
                 {
-                    let prev = doc.tab.path_opt.replace(path.clone());
-                    let ok = doc.save();
-                    if ok {
-                        recorded = Some(path);
-                    } else {
-                        doc.tab.path_opt = prev;
-                    }
+                    let done = doc.save_as(path.clone());
+                    let ok = done.is_ok();
+                    self.unsaved = done.err().map(|e| (path.clone(), e.kind()));
+                    recorded = ok.then_some(path);
                     doc.refresh();
                     self.watcher.sync(&self.docs);
                     ok
@@ -1157,6 +1185,10 @@ impl App {
                 }
             }
             Message::Nop => {}
+            Message::UnsavedSeen => {
+                self.unsaved = None;
+                return widget::text_input::focus(self.text_box_id.clone());
+            }
             Message::UnreadSeen => {
                 self.unread.clear();
                 return widget::text_input::focus(self.text_box_id.clone());
@@ -1211,5 +1243,8 @@ mod tests {
         assert_eq!(unread_notice(&one), "“a.png” can’t be opened: it isn’t UTF-8 text.");
         let five: Vec<_> = ["a", "b", "c", "d", "e"].map(|n| file(n, ErrorKind::InvalidData)).into();
         assert_eq!(unread_notice(&five), "5 files can’t be opened: “a”, “b”, “c” and 2 more.");
+        let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), kind);
+        assert_eq!(unsaved(ErrorKind::PermissionDenied), "“hosts” wasn’t saved: you don’t have permission to write it.");
+        assert_eq!(unsaved(ErrorKind::StorageFull), "“hosts” wasn’t saved: there’s no space left on the disk.");
     }
 }

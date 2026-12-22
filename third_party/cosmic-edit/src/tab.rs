@@ -10,7 +10,7 @@ use regex::Regex;
 use std::{
     fs,
     io::{self, Write},
-    path::{self, PathBuf},
+    path::{self, Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
@@ -53,6 +53,23 @@ fn new_line(text: &str) -> LineEnding {
         Some((_, LineEnding::None)) | None => LineEnding::Lf,
         Some((_, ending)) => ending,
     }
+}
+
+fn write_with_pkexec(path: &Path, text: &str) -> io::Result<()> {
+    let mut tee = Command::new("pkexec")
+        .arg("tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()?;
+    // Closed when written; the process is waited for either way.
+    let written = tee.stdin.take().map_or(Ok(()), |mut stdin| stdin.write_all(text.as_bytes()));
+    let status = tee.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("pkexec: {status}")));
+    }
+    written
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -261,64 +278,32 @@ impl EditorTab {
         Ok(())
     }
 
-    pub fn save(&mut self) {
-        if let Some(path) = &self.path_opt {
-            let mut editor = self.editor.lock().unwrap();
-            let text = editor_text(&editor, self.last_ending);
-            match fs::write(path, &text) {
-                Ok(()) => {
-                    editor.save_point();
-                    log::info!("saved {:?}", path);
-                }
-                Err(err) => {
-                    if err.kind() == std::io::ErrorKind::PermissionDenied {
-                        log::warn!("Permission denied. Attempting to save with pkexec.");
-
-                        if let Ok(mut output) = Command::new("pkexec")
-                            .arg("tee")
-                            .arg(path)
-                            .stdin(Stdio::piped())
-                            .stdout(Stdio::null()) // Redirect stdout to /dev/null
-                            .stderr(Stdio::inherit()) // Retain stderr for error visibility
-                            .spawn()
-                        {
-                            if let Some(mut stdin) = output.stdin.take() {
-                                if let Err(e) = stdin.write_all(text.as_bytes()) {
-                                    log::error!("Failed to write to stdin: {}", e);
-                                }
-                            } else {
-                                log::error!("Failed to access stdin of pkexec process.");
-                            }
-
-                            // Ensure the child process is reaped
-                            match output.wait() {
-                                Ok(status) => {
-                                    if status.success() {
-                                        // Mark the editor's state as saved if the process succeeds
-                                        editor.save_point();
-                                        log::info!("File saved successfully with pkexec.");
-                                    } else {
-                                        log::error!(
-                                            "pkexec process exited with a non-zero status: {:?}",
-                                            status
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to wait on pkexec process: {}", e);
-                                }
-                            }
-                        } else {
-                            log::error!(
-                                "Failed to spawn pkexec process. Check permissions or path."
-                            );
-                        }
-                    }
-                }
-            }
-        } else {
+    /// On an error the text is not on the disk, whether it was changed or not.
+    pub fn save(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path_opt else {
             log::warn!("tab has no path yet");
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        let mut editor = self.editor.lock().unwrap();
+        let text = editor_text(&editor, self.last_ending);
+        let done = match fs::write(path, &text) {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                log::warn!("Permission denied. Attempting to save with pkexec.");
+                write_with_pkexec(path, &text).map_err(|e| {
+                    log::error!("failed to save {:?} with pkexec: {}", path, e);
+                    err
+                })
+            }
+            done => done,
+        };
+        match &done {
+            Ok(()) => {
+                editor.save_point();
+                log::info!("saved {:?}", path);
+            }
+            Err(err) => log::error!("failed to save {:?}: {}", path, err),
         }
+        done
     }
 
     pub fn changed(&self) -> bool {

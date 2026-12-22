@@ -651,7 +651,7 @@ mod tests {
         restored.docs[1].tab.editor.lock().unwrap().redo();
         restored.docs[1].refresh();
         assert!(restored.docs[1].dirty);
-        assert!(restored.docs[1].save());
+        restored.docs[1].save().unwrap();
         assert_eq!(std::fs::read_to_string(&dirty_path).unwrap(), "edited\nção\n");
 
         // Missing files without drafts and unreadable drafts are skipped; cursors clamp safely.
