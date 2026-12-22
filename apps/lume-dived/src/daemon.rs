@@ -6993,7 +6993,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_window_being_dragged_does_not_end_the_turn_and_esc_after_it_does() {
-        // lume-comp says where the windows are at every frame: here 10 s of a 144 Hz screen in 2 s
+        // lume-comp says where the windows are at every frame: here 5 s of a 144 Hz screen in 1 s, far from
+        // the 3 s that a silent model has in the tests
         let (sock, _seen) = fake_comp("drag", "ok");
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("drag").bin);
@@ -7005,7 +7006,7 @@ pub(crate) mod tests {
         let (mut stream, _) = listener.accept().await.unwrap();
         let id = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
-        for frame in 0..1440 {
+        for frame in 0..720 {
             let windows: Vec<_> = (1..=12).map(|i| window(&i.to_string(), "firefox", (frame, i, 800, 600), i == 1)).collect();
             let state = WmState { windows, focused_window: Some("1".into()), ..WmState::default() };
             stream.write_all(format!("{}\n", json!({ "event": "state", "state": state })).as_bytes()).await.unwrap();
@@ -7015,7 +7016,11 @@ pub(crate) mod tests {
         }
         {
             let st = shared.lock().await;
-            assert!(st.wm_state.windows[0].x > 1000 && st.may_act(epoch) && st.lease.is_some() && st.active_cancel.is_some());
+            let now = format!("{:?}, {:?}, {} missed", st.status.phase, st.status.last_message, st.misses);
+            assert!(st.wm_state.windows[0].x > 500, "it is behind the windows: x={}, {now}", st.wm_state.windows[0].x);
+            assert!(st.may_act(epoch), "the turn was stopped: {now}");
+            assert!(st.lease.is_some(), "it has no controls: {now}");
+            assert!(st.active_cancel.is_some(), "the turn is over: {now}");
         }
         let esc = json!({ "event": "dive_aborted", "lease_id": id, "reason": "double_escape" });
         stream.write_all(format!("{esc}\n").as_bytes()).await.unwrap();
@@ -8271,12 +8276,19 @@ pub(crate) mod tests {
         spawn(std::process::Command::new(bin).args(args).stdin(std::process::Stdio::piped()))
     }
 
-    /// Another test may be starting a program while it still has this file open for writing.
+    /// Another test may be starting a program while it still has this file open for writing. For a moment the
+    /// new process still runs the file of this test, which is nobody's app, or none: it is waited for.
     fn spawn(cmd: &mut std::process::Command) -> std::process::Child {
+        let ours = fs::read_link("/proc/self/exe").unwrap();
+        let is_itself = |pid: u32| fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe != ours);
         for _ in 0..400 {
             match cmd.spawn() {
                 Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => std::thread::sleep(Duration::from_millis(5)),
-                app => return app.unwrap(),
+                Ok(app) => {
+                    let _ = (0..400).any(|_| is_itself(app.id()) || { std::thread::sleep(Duration::from_millis(1)); false });
+                    return app;
+                }
+                failed => return failed.unwrap(),
             }
         }
         panic!("still busy after two seconds: {cmd:?}");
