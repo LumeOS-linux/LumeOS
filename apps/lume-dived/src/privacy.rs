@@ -13,6 +13,7 @@ use lume_wm::{WmState, WmWindow};
 use serde_json::Value;
 
 use crate::daemon::names_of;
+use crate::router::normalize_pt;
 
 /// Whether nothing of `w` may be shown. What cannot be told counts as private.
 pub(crate) fn is_private(w: &WmWindow, config: &DiveConfig) -> bool {
@@ -26,13 +27,15 @@ pub(crate) fn is_private_name(name: &str, config: &DiveConfig) -> bool {
     is_window_blocked(name, name, config)
 }
 
-/// The windows as anybody outside may know them: the private ones were never there.
-pub(crate) fn screen(wm: &WmState, config: &DiveConfig) -> WmState {
+/// The windows as anybody outside may know them: the private ones were never there. The title of a
+/// tab tells things too (the subject of a mail, who one talks to), so it only goes when `asked`, the
+/// words of the user, names it. The one in front is told with its screen (`scene.rs`).
+pub(crate) fn screen(wm: &WmState, config: &DiveConfig, asked: &str) -> WmState {
     let windows: Vec<WmWindow> = wm
         .windows
         .iter()
         .filter(|w| !is_private(w, config))
-        .map(|w| WmWindow { title: title(w), ..w.clone() })
+        .map(|w| WmWindow { title: if names(asked, w) { title(w) } else { String::new() }, ..w.clone() })
         .collect();
     let mut workspaces = wm.workspaces.clone();
     for ws in &mut workspaces {
@@ -41,6 +44,24 @@ pub(crate) fn screen(wm: &WmState, config: &DiveConfig) -> WmState {
     let focused_window = wm.focused_window.clone().filter(|id| windows.iter().any(|w| w.id == *id));
     WmState { windows, workspaces, focused_window, ..wm.clone() }
 }
+
+/// Whether `asked` has a word of the title of `w`, other than the name of its app.
+fn names(asked: &str, w: &WmWindow) -> bool {
+    const COMMON: [&str; 14] =
+        ["para", "como", "esse", "essa", "este", "esta", "isso", "aqui", "mais", "minha", "with", "from", "this", "that"];
+    let (asked, title, app) = (normalize_pt(asked), normalize_pt(&w.title), normalize_pt(&w.app_id));
+    let telling = |word: &&str| word.chars().count() > 3 && !COMMON.contains(word) && !app.split(' ').any(|a| a == *word);
+    title.split(' ').filter(telling).any(|word| asked.split(' ').any(|said| said == word))
+}
+
+/// ` title="..."` for a list of windows, or nothing when it is not told.
+pub(crate) fn title_field(w: &WmWindow) -> String {
+    if w.title.is_empty() { String::new() } else { format!(" title={:?}", w.title) }
+}
+
+/// What a model is told below a list of windows.
+pub(crate) const TITLES_LEFT_OUT: &str =
+    "(A title is only listed when the request names it. If you cannot tell which window is meant, ask the user.)\n";
 
 /// The title of a window that is not private. While a page loads it is often the whole address.
 pub(crate) fn title(w: &WmWindow) -> String {
@@ -127,6 +148,22 @@ mod tests {
     }
 
     #[test]
+    fn a_title_is_told_when_the_request_names_it() {
+        let config = DiveConfig::default();
+        let told = |asked: &str, title: &str| {
+            let wm = WmState { windows: vec![window("google-chrome", title)], ..WmState::default() };
+            screen(&wm, &config, asked).windows[0].title.clone()
+        };
+        let mail = "Demissão da Ana - Gmail - Google Chrome";
+        assert_eq!(told("volta pro gmail", mail), mail);
+        assert_eq!(told("vai na janela da DEMISSAO", mail), mail);
+        for asked in ["rola pra baixo", "abre o google chrome", "o que tem aqui?", ""] {
+            assert_eq!(told(asked, mail), "", "{asked}");
+        }
+        assert_eq!(told("lê isso para mim", "Como sair para sempre"), "", "a word everybody uses names nothing");
+    }
+
+    #[test]
     fn an_address_is_told_by_its_domain() {
         for (address, told) in [
             ("https://ana:senha@conta.banco.com.br:8443/x?token=1#y", "banco.com.br"),
@@ -149,19 +186,15 @@ mod tests {
     }
 
     /// Who reads a title outside this file, and how many times. None of them tells it as it is:
-    const TITLES: [(&str, usize); 6] = [
+    const TITLES: [(&str, usize); 4] = [
         // compares scenes, whose titles come from `title`; the blocklist; the trace of a scene
         ("actions.rs", 7),
         // the blocklist
         ("brake.rs", 1),
         // the blocklist, and the app a shortcut names
         ("daemon.rs", 3),
-        // from `screen`
-        ("engine.rs", 1),
         // scenes, and looking for the window of a title
         ("scene.rs", 13),
-        // from `screen`
-        ("worker_pool.rs", 1),
     ];
 
     /// What in `code` reads a title, or hands over whole windows.

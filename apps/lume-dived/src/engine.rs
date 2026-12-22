@@ -15,7 +15,7 @@ use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
 use crate::model_cli::{Reach, claude, claude_bin};
-use crate::privacy::screen;
+use crate::privacy::{TITLES_LEFT_OUT, screen, title_field};
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
 /// A batch on the screen counts as silence, and one scroll alone may take two minutes.
@@ -68,10 +68,11 @@ fn format_desktop_summary(wm: &WmState) -> String {
         for w in wm.windows.iter().take(15) {
             let focus_tag = if w.focused { " [FOCUSED]" } else { "" };
             out.push_str(&format!(
-                "- id={} app={} title={:?} rect=({},{},{}x{}) ws={}{}\n",
-                w.id, w.app_id, w.title, w.x, w.y, w.width, w.height, w.workspace_id, focus_tag
+                "- id={} app={}{} rect=({},{},{}x{}) ws={}{}\n",
+                w.id, w.app_id, title_field(w), w.x, w.y, w.width, w.height, w.workspace_id, focus_tag
             ));
         }
+        out.push_str(TITLES_LEFT_OUT);
     }
     out
 }
@@ -83,7 +84,7 @@ fn build_prompt_envelope(
     config: &DiveConfig,
     wm: &WmState,
 ) -> String {
-    let desktop = format_desktop_summary(&screen(wm, config));
+    let desktop = format_desktop_summary(&screen(wm, config, user_prompt));
 
     let mode_rules = match mode {
         DiveMode::Guide => {

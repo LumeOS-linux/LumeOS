@@ -120,6 +120,8 @@ pub(crate) struct SharedState {
     turn_gen: u64,
     /// The end of the turn was not said yet.
     turn_open: bool,
+    /// What the user last asked for, while it is being done.
+    pub(crate) asked: String,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -190,6 +192,7 @@ impl SharedState {
             only_looks: None,
             turn_gen: 0,
             turn_open: false,
+            asked: String::new(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -903,11 +906,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 None
             };
 
-            let (mode, config) = {
+            let (mode, config, asked) = {
                 let st = shared.lock().await;
-                (st.mode(), st.config.clone())
+                (st.mode(), st.config.clone(), st.asked.clone())
             };
-            let public = privacy::screen(&wm_state, &config);
+            let public = privacy::screen(&wm_state, &config, &asked);
             DaemonReply::ok_payload(json!({
                 "mode": mode,
                 "compositor": public.compositor,
@@ -1491,6 +1494,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.active_cancel = None;
     st.lease = None;
     st.only_looks = None;
+    st.asked.clear();
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
@@ -1558,6 +1562,7 @@ async fn start_prompt_turn(
         st.lease = None;
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
+        st.asked = prompt.clone();
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -4579,7 +4584,7 @@ mod tests {
     async fn nothing_of_a_private_window_leaves_the_daemon() {
         keep_the_journal();
         for focused in ["1", "2", "3", "4", "5", "6"] {
-            let mut told = everything_told(&format!("private-{focused}"), private_screen(focused), |_| {}).await;
+            let mut told = everything_told(&format!("private-{focused}"), private_screen(focused), |st| st.asked = "abre o relatório".into()).await;
             assert!(told.len() > 15, "{told:#?}");
             assert!(told.iter().any(|(way, text)| way == "voice mind" && text.contains("[TELA]")), "the mind was asked");
             told.extend(written(MARK));
@@ -4602,6 +4607,25 @@ mod tests {
                 assert_eq!(context["payload"]["focused_window"], "1");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_title_of_another_window_only_goes_when_it_is_asked_for() {
+        const OTHER: &str = "lontra-assunto-5";
+        let screen = || WmState {
+            windows: vec![
+                window("1", "firefox", (0, 0, 800, 600), true),
+                WmWindow { title: format!("{OTHER} - Gmail"), ..window("2", "google-chrome", (900, 0, 300, 300), false) },
+            ],
+            focused_window: Some("1".into()),
+            ..WmState::default()
+        };
+        let shows = |told: &[(String, String)]| -> Vec<String> { told.iter().filter(|(_, t)| t.contains(OTHER)).map(|(way, _)| way.clone()).collect() };
+        let told = everything_told("other-title", screen(), |_| {}).await;
+        assert_eq!(shows(&told), Vec::<String>::new());
+        assert!(told.iter().any(|(way, text)| way == "quick prompt" && text.contains("google-chrome")), "the window itself is still listed");
+        let told = everything_told("named-title", screen(), |st| st.asked = "volta pro gmail".into()).await;
+        assert_eq!(shows(&told)[0], "McpContext { include_a11y: false }", "a model asked for that window finds it");
     }
 
     #[tokio::test]

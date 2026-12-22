@@ -601,7 +601,7 @@ fn app_named(target: &str, opens: bool, aliases: &[AppAlias]) -> Option<ReflexAc
 }
 
 /// Lowercases and strips Portuguese accents + punctuation for reliable keyword matching.
-fn normalize_pt(input: &str) -> String {
+pub(crate) fn normalize_pt(input: &str) -> String {
     let is_mark = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
     let spaced: String =
         input.chars().filter(|c| !is_mark(c)).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
