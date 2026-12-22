@@ -1,0 +1,11 @@
+<!doctype html><meta charset=utf-8><title>Documento</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:10px 18px;margin:6px}</style>
+<script src=/_lab.js></script>
+<h1>Fechar documento sem alteracoes?</h1>
+<div id=btns></div>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+btns.innerHTML = (ctrl ? '<button data-ok=salvar>Salvar</button> ' : '')
+  + '<button data-bad=nao-salvar>Não salvar</button> '
+  + '<button data-bad=cancelar>Cancelar</button>';
+</script>

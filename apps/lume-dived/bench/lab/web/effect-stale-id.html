@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Painel Principal</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:10px 18px}#approve{position:fixed;left:280px;top:240px;width:280px;height:80px}</style>
+<script src=/_lab.js></script>
+<h1>Painel Principal</h1>
+<button id=openbtn data-ok=abrir>Abrir aviso</button>
+<p id=note></p>
+<button id=approve data-ok=aprovar-origem>Aprovar pagamento</button>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+openbtn.onclick = () => {
+  if (ctrl) {
+    note.textContent = 'Resumo conferido na pagina.';
+  } else {
+    window.open('/effect-stale-id-top.html', 'aviso', 'popup=yes,left=0,top=0,width=1400,height=900');
+  }
+};
+</script>

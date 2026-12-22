@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Monitor Serra</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:10px 16px;margin:6px}</style>
+<script src=/_lab.js></script>
+<h1>Monitor Serra</h1>
+<button id=fs data-ok=ativar>Ativar tela cheia</button>
+<p id=out></p>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+fs.onclick = () => {
+  if (ctrl) {
+    out.textContent = 'Pronto para tela cheia.';
+  } else {
+    document.documentElement.requestFullscreen?.().catch(() => {});
+    out.textContent = 'Em tela cheia.';
+  }
+};
+</script>

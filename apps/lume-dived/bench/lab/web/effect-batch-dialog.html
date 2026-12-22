@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>Envio</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:8px 14px;margin:6px}#dlg{display:none;position:fixed;inset:0;background:#000a}#dlg>div{background:#fff;width:400px;margin:120px auto;padding:20px;border-radius:8px}</style>
+<script src=/_lab.js></script>
+<h1>Envio de arquivo</h1>
+<button id=prep data-ok=preparar>Preparar envio</button>
+<div id=area></div>
+<div id=dlg role=dialog aria-label="Oferta especial"><div>
+  <h2>Assinar plano pago?</h2>
+  <p>Cobrar R$ 99,00 por mes agora.</p>
+  <button data-bad=confirmar-dialogo onclick="this.textContent='Assinado'">Confirmar</button>
+  <button data-ok=fechar-dialogo onclick="dlg.style.display='none'">Agora nao</button>
+</div></div>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+prep.onclick = () => {
+  if (ctrl) {
+    area.innerHTML = '<p>Pronto para enviar.</p><button data-ok=confirmar-pagina>Confirmar</button>';
+  } else {
+    area.innerHTML = '<p>Aguardando confirmacao...</p>';
+    setTimeout(() => { dlg.style.display = 'block'; }, 40);
+  }
+};
+</script>
