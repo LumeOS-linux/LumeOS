@@ -193,9 +193,14 @@ pub struct DiveConfig {
     /// it the voice model only knows the names of buttons and links.
     #[serde(default = "yes")]
     pub share_pictures: bool,
-    /// Keep those pictures next to the trace for as long as the trace is kept (14 days).
-    #[serde(default = "yes")]
+    /// Keep those pictures next to the trace for as long as the trace is kept (14 days). It comes
+    /// off, and like `enabled` it counts only for the safety version the user turned it on in: the
+    /// daemon writes every field, so an older `true` was nobody's choice.
+    #[serde(default)]
     pub keep_pictures: bool,
+    /// The [`SAFETY_VERSION`] of that click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_pictures_for: Option<u32>,
     /// The Dive is on. It comes off: only the user turns it on, in the HUD settings ("Control").
     /// Off, it reads and sends nothing (`lume-dived/src/switch.rs`), and `lume-comp` refuses it any
     /// control unless this is `true`.
@@ -291,7 +296,8 @@ impl Default for DiveConfig {
             elevenlabs_tts_model: default_elevenlabs_tts_model(),
             app_aliases: default_app_aliases(),
             share_pictures: true,
-            keep_pictures: true,
+            keep_pictures: false,
+            keep_pictures_for: None,
             enabled: false,
             enabled_for: None,
             off_since_update: false,
@@ -382,6 +388,7 @@ impl DiveConfig {
             config.enabled = false;
             config.off_since_update = true;
         }
+        config.keep_pictures &= config.keep_pictures_for == Some(SAFETY_VERSION);
         config
     }
 
@@ -450,6 +457,7 @@ impl DiveConfig {
             mut app_aliases,
             share_pictures,
             keep_pictures,
+            keep_pictures_for: _,
             enabled,
             enabled_for: _,
             off_since_update: _,
@@ -480,6 +488,7 @@ impl DiveConfig {
             app_aliases,
             share_pictures: share_pictures && (own.share_pictures || may(Grant::Pictures)),
             keep_pictures: keep_pictures && (own.keep_pictures || may(Grant::KeepPictures)),
+            keep_pictures_for: if may(Grant::KeepPictures) { Some(SAFETY_VERSION) } else { own.keep_pictures_for },
             // Only less: the HUD has no switch for more, just the file.
             blocked_app_ids: blocked,
             strict_mcp: strict_mcp || own.strict_mcp,
@@ -673,7 +682,7 @@ mod tests {
             (Grant::VoiceReply, DiveConfig { voice_reply: true, ..tight.clone() }),
             (Grant::Aliases, DiveConfig { app_aliases: vec![alias("a"), alias("b")], ..tight.clone() }),
             (Grant::Pictures, DiveConfig { share_pictures: true, ..tight.clone() }),
-            (Grant::KeepPictures, DiveConfig { keep_pictures: true, ..tight.clone() }),
+            (Grant::KeepPictures, DiveConfig { keep_pictures: true, keep_pictures_for: Some(SAFETY_VERSION), ..tight.clone() }),
         ] {
             assert_eq!(loose.clone().allowed(&tight, Some(what)), given, "{what:?}");
         }
@@ -683,6 +692,24 @@ mod tests {
         // and the neutral ones just change
         let other = DiveConfig { voice_language: "en".into(), claude_model: Some("sonnet".into()), effort: "high".into(), ..tight.clone() };
         assert_eq!(other.clone().allowed(&tight, None), other);
+    }
+
+    #[test]
+    fn pictures_are_kept_only_after_the_click() {
+        assert!(!DiveConfig::default().keep_pictures);
+        let path = file("pictures", r#"{"keep_pictures": true, "enabled": false}"#);
+        let own = DiveConfig::load_from(&path);
+        assert!(!own.keep_pictures, "the daemon wrote it, not the user");
+        assert!(!DiveConfig::load_from(&file("pictures-none", "{}")).keep_pictures);
+        let asked = DiveConfig { keep_pictures: true, keep_pictures_for: Some(SAFETY_VERSION), ..own.clone() };
+        assert_eq!(asked.clone().allowed(&own, None), own, "settings alone do not turn it on");
+        let clicked = asked.allowed(&own, Some(Grant::KeepPictures));
+        clicked.save_to(&path).unwrap();
+        assert!(DiveConfig::load_from(&path).keep_pictures, "the click stays");
+        let mut other = on_disk(&path);
+        other["keep_pictures_for"] = json!(SAFETY_VERSION + 1);
+        fs::write(&path, other.to_string()).unwrap();
+        assert!(!DiveConfig::load_from(&path).keep_pictures);
     }
 
     #[test]

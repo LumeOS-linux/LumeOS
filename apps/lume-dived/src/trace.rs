@@ -290,6 +290,30 @@ pub fn answer_without_typing(text: &str) -> String {
     }
 }
 
+/// Writes `frame` to `dir` if the user wants it kept: its name, and the thread that writes.
+fn keep_picture(dir: &Path, frame: &CapturedFrame, keep: bool) -> Option<(String, std::thread::JoinHandle<()>)> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if !keep {
+        return None;
+    }
+    let name = format!(
+        "{}-{:03}.jpg",
+        chrono::Local::now().format("%Y-%m-%d-%H%M%S"),
+        COUNT.fetch_add(1, Ordering::Relaxed) % 1000
+    );
+    let (dir, encoded, file) = (dir.to_path_buf(), frame.base64.clone(), name.clone());
+    let writes = std::thread::spawn(move || {
+        let saved = BASE64.decode(encoded).map_err(std::io::Error::other).and_then(|jpeg| {
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+            OpenOptions::new().create_new(true).write(true).mode(0o600).open(dir.join(file))?.write_all(&jpeg)
+        });
+        if let Err(err) = saved {
+            log::warn!("could not keep the picture: {err}");
+        }
+    });
+    Some((name, writes))
+}
+
 /// Files a picture the voice model is about to see, so a wrong decision can be understood later.
 pub fn picture(frame: &CapturedFrame, trigger: &str, keep: bool) {
     let mut event = json!({
@@ -297,25 +321,8 @@ pub fn picture(frame: &CapturedFrame, trigger: &str, keep: bool) {
         "size": [frame.width, frame.height],
         "kb": frame.base64.len() * 3 / 4 / 1024,
     });
-    if keep && TRACER.get().is_some() {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let name = format!(
-            "{}-{:03}.jpg",
-            chrono::Local::now().format("%Y-%m-%d-%H%M%S"),
-            COUNT.fetch_add(1, Ordering::Relaxed) % 1000
-        );
+    if let Some((name, _)) = keep_picture(&trace_dir().join(PICTURES), frame, keep && TRACER.get().is_some()) {
         event["file"] = json!(format!("{PICTURES}/{name}"));
-        let (dir, encoded) = (trace_dir().join(PICTURES), frame.base64.clone());
-        std::thread::spawn(move || {
-            let saved = BASE64.decode(encoded).map_err(std::io::Error::other).and_then(|jpeg| {
-                fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
-                let path = dir.join(name);
-                OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?.write_all(&jpeg)
-            });
-            if let Err(err) = saved {
-                log::warn!("could not keep the picture: {err}");
-            }
-        });
     }
     emit("picture.taken", event);
 }
@@ -526,6 +533,8 @@ pub fn print_stats(days: usize) {
 
 #[cfg(test)]
 mod tests {
+    use lume_dive_core::config::DiveConfig;
+
     use super::*;
 
     #[test]
@@ -533,6 +542,19 @@ mod tests {
         assert!(is_negative_feedback("Você está errando."));
         assert!(is_negative_feedback("Não, você abriu no lugar errado"));
         assert!(!is_negative_feedback("Consegue abrir o Mercado Livre?"));
+    }
+
+    #[test]
+    fn no_picture_is_written_unless_the_user_wants_them_kept() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-pictures-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let frame = CapturedFrame { base64: BASE64.encode(b"jpeg"), ..CapturedFrame::default() };
+        assert!(keep_picture(&dir, &frame, DiveConfig::default().keep_pictures).is_none());
+        assert!(!dir.exists());
+        let (name, writes) = keep_picture(&dir, &frame, true).unwrap();
+        writes.join().unwrap();
+        assert_eq!(fs::read(dir.join(name)).unwrap(), b"jpeg", "and the test would see one");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
