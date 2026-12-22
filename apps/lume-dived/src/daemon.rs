@@ -3918,7 +3918,7 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
         refresh_windows(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
         let shown = if site { shows(&now, before) } else { front(&now).is_some_and(|w| may_be_of(&w.app_id, &program)) && face(&now) != face(before) };
-        if shown || now.windows.iter().any(|w| (may_be_of(&w.app_id, &program) || site && may_show_site(&w.app_id, &program)) && !before.windows.iter().any(|b| b.id == w.id)) {
+        if shown || now.windows.iter().any(|w| (if site && crate::actions::is_browser(&w.app_id) { may_show_site(&w.app_id, &program) && !page_of(&w.title).is_empty() } else { may_be_of(&w.app_id, &program) }) && !before.windows.iter().any(|b| b.id == w.id)) {
             return Some(Came::Now);
         }
         if Instant::now() >= deadline {
@@ -3931,10 +3931,14 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
 /// Without counters and clocks, which change by themselves.
 fn page_of(title: &str) -> String {
     const NONE: &[&str] = &["untitled", "sem título", "new tab", "nova guia", "nova aba", "novo separador", "about:blank", "loading", "loading…", "loading...", "carregando", "carregando…", "carregando..."];
+    const BROWSERS: &[&str] = &[
+        "mozilla firefox", "firefox", "firefox nightly", "firefox developer edition", "google chrome", "chrome", "chromium", "brave", "microsoft edge", "vivaldi",
+        "librewolf", "opera", "zen browser",
+    ];
     let title = [" - ", " — ", " – "].iter().find_map(|dash| title.rsplit_once(dash).filter(|(_, app)| crate::actions::is_browser(app))).map_or(title, |(page, _)| page);
     let words = title.split_whitespace().filter(|word| word.chars().any(char::is_alphabetic));
     let page = words.collect::<Vec<_>>().join(" ").to_lowercase();
-    if NONE.contains(&page.as_str()) || crate::actions::is_browser(&page) && !page.contains(' ') { String::new() } else { page }
+    if NONE.iter().chain(BROWSERS).any(|name| *name == page) { String::new() } else { page }
 }
 
 fn is_another_page(before: &str, now: &str) -> bool {
@@ -13384,7 +13388,7 @@ sys.stdin.read()
             let here = ("1", "google-chrome", "Diário - Google Chrome");
             let same = |title: &'static str| ("1", "google-chrome", title);
             let editor = ("2", "org.gnome.TextEditor", "Notas");
-            let seen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 7] = [
+            let seen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 8] = [
                 ("tab", site(), false, &[&[here], &[same("Untitled - Google Chrome")], &[same("Loja - Google Chrome")]]),
                 ("chromium", site(), false, &[&[("1", "chromium", "Diário - Chromium")], &[("1", "chromium", "Loja - Chromium")]]),
                 ("default", any(), false, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Loja — Mozilla Firefox")]]),
@@ -13393,14 +13397,19 @@ sys.stdin.read()
                 ("front", site(), false, &[&[editor, here], &[here, editor]]),
                 // asked for alone, it may stay behind
                 ("behind", site(), true, &[&[editor, here], &[editor, same("Loja - Google Chrome")]]),
-                ("window", site(), false, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor]]),
+                ("window", site(), false, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor], &[("3", "google-chrome", "Loja - Google Chrome"), editor]]),
+                ("window-chromium", site(), false, &[&[editor], &[("3", "chromium", "Loja - Chromium"), editor]]),
             ];
             for (name, open, alone, states) in seen {
                 let (came, took) = comes(name, open, alone, states).await;
                 assert_eq!(came, Some(Came::Now), "{name}");
                 assert!(took < Duration::from_millis(600), "{name}: the wait ends with it: {took:?}");
             }
-            let unseen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 8] = [
+            let unseen: [(&str, Value, bool, &[&[(&str, &str, &str)]]); 11] = [
+                // a window of its own, for an address that hangs
+                ("window-blank", site(), true, &[&[editor], &[("3", "google-chrome", "Untitled - Google Chrome"), editor]]),
+                ("firefox-blank", any(), true, &[&[("1", "firefox", "Diário — Mozilla Firefox")], &[("1", "firefox", "Mozilla Firefox")]]),
+                ("chrome-blank", site(), true, &[&[here], &[same("Google Chrome")]]),
                 ("nothing", site(), true, &[&[here], &[here]]),
                 // an address that hangs
                 ("blank", site(), true, &[&[here], &[same("Untitled - Google Chrome")]]),
