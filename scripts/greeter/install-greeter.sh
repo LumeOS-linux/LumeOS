@@ -178,6 +178,8 @@ check() {
     if [[ -x /usr/bin/sddm ]]; then ok "SDDM is installed and stays: it is the way back"; else bad "SDDM is not installed: there would be no graphical way back"; fi
     if command -v xkbcli >/dev/null; then ok "xkbcli is there"; else bad "xkbcli is missing (package libxkbcommon)"; fi
     if systemctl cat autovt@tty3.service >/dev/null 2>&1; then ok "text login on Ctrl+Alt+F3"; else bad "no text login on Ctrl+Alt+F3"; fi
+    local vt; vt="$(cat /sys/class/tty/tty0/active 2>/dev/null || true)"
+    [[ ! "$vt" =~ ^tty[0-9]+$ ]] || ok "the screen you are looking at is on Ctrl+Alt+F${vt#tty} (write it down: it is the way back from F3)"
     if [[ -f /usr/lib/security/pam_gnome_keyring.so ]]; then ok "the keyring opens at login"; else note "no pam_gnome_keyring: nothing opens the keyring (nor does it today)"; fi
     if [[ -f /usr/share/wayland-sessions/lumeos-comp.desktop ]]; then
         b="$(sed -n 's/^Exec=//p' /usr/share/wayland-sessions/lumeos-comp.desktop | head -n1)"
