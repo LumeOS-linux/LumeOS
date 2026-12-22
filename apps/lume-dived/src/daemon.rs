@@ -62,6 +62,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
+use crate::outlet::{self, Told, Way};
 use crate::privacy;
 use crate::model_cli::Leash;
 use crate::worker_pool::WarmWorkerPool;
@@ -369,7 +370,7 @@ impl SharedState {
         trace::list_changed();
         self.stop_all(LIST_CHANGED);
         self.forgot_at = self.halt.load(Ordering::Acquire);
-        privacy::forget_windows();
+        privacy::list_changed();
         self.scene_client = self.scene_client.forgetting().await;
         self.scene_built_at = None;
         // Whoever still has the old one writes to no model.
@@ -550,15 +551,15 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>) {
 }
 
 /// What the user reads after the Dive stopped.
-const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
-const LOCKED: &str = "Parei: a tela foi bloqueada.";
-const ASKED: &str = "Parei, como você pediu.";
-const LIST_CHANGED: &str = "Parei: a lista de apps privados mudou.";
-const LOST: &str = "Parei: perdi o controle da tela.";
-const HIDDEN: &str = "Parei: você fechou o Dive.";
-const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
-const LOOKS_ONLY: &str = "Parei: agora o Dive só olha.";
-const BROKE_OFF: &str = "Parei: a tarefa falhou no meio.";
+pub(crate) const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
+pub(crate) const LOCKED: &str = "Parei: a tela foi bloqueada.";
+pub(crate) const ASKED: &str = "Parei, como você pediu.";
+pub(crate) const LIST_CHANGED: &str = "Parei: a lista de apps privados mudou.";
+pub(crate) const LOST: &str = "Parei: perdi o controle da tela.";
+pub(crate) const HIDDEN: &str = "Parei: você fechou o Dive.";
+pub(crate) const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
+pub(crate) const LOOKS_ONLY: &str = "Parei: agora o Dive só olha.";
+pub(crate) const BROKE_OFF: &str = "Parei: a tarefa falhou no meio.";
 
 /// The compositor ended a lease. The user taking the controls back (Esc twice, the lock screen) stops
 /// whatever runs. The other reasons are bookkeeping, unless it is the lease the daemon holds now.
@@ -715,7 +716,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         let req: ClientRequest = match serde_json::from_str(trimmed) {
             Ok(r) => r,
             Err(err) => {
-                send_reply(&mut write_half, &DaemonReply::err(format!("invalid request: {err}")), hud).await?;
+                send_reply(&mut write_half, &DaemonReply::err(format!("invalid request: {err}")), hud, false).await?;
                 continue;
             }
         };
@@ -724,7 +725,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             log::warn!("lume-dived: {why}");
             let op = serde_json::to_value(&req).map(|v| v["op"].clone()).unwrap_or_default();
             trace::emit("client.refused", json!({ "op": op, "peer": format!("{peer:?}"), "why": why }));
-            send_reply(&mut write_half, &DaemonReply::err(why), hud).await?;
+            send_reply(&mut write_half, &DaemonReply::err(why), hud, false).await?;
             continue;
         }
 
@@ -736,7 +737,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                 st.active_cancel.is_none() || turn != Some(st.turn_gen)
             }
         {
-            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over"), hud).await?;
+            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over"), hud, false).await?;
             continue;
         }
 
@@ -799,12 +800,12 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         };
         if settings {
             // They come back from the HUD to be saved, so they go as they are.
-            send_line(&mut write_half, &serde_json::to_value(&reply).map_err(io::Error::other)?).await?;
+            send_reply(&mut write_half, &reply, hud, true).await?;
         } else if shared.lock().await.lists != lists {
             // It was read under another list of private apps.
-            send_reply(&mut write_half, &DaemonReply::err(privacy::NEUTRAL), hud).await?;
+            send_reply(&mut write_half, &DaemonReply::err(privacy::NEUTRAL), hud, false).await?;
         } else {
-            send_reply(&mut write_half, &reply, hud).await?;
+            send_reply(&mut write_half, &reply, hud, false).await?;
         }
     }
 
@@ -1657,7 +1658,8 @@ fn speak(st: &mut SharedState, text: &str) {
 
 /// `text` as the voice service may have it. It is somebody else, so it never reads why the Dive looked away.
 fn to_the_voice(text: &str) -> String {
-    privacy::outside(json!(text.trim()), false).as_str().unwrap_or_default().to_string()
+    let told = outlet::tell(Way::Voice, "speech", json!({ "text": text.trim() }));
+    told.now().and_then(|told| told["text"].as_str()).unwrap_or_default().to_string()
 }
 
 /// Ends the turn, unless it ended already or another prompt took its place: then the controls and the HUD are of that
@@ -2283,18 +2285,14 @@ async fn act_batch_now(
         for op in &mut ops {
             match op {
                 DiveInputOp::PointerMoveAbs { x, y } => {
-                    let (ox, oy) = (*x, *y);
                     remap_point(&cap, space.as_deref(), x, y);
-                    log::info!("dive_act_batch move ({:?}): ({ox:.1},{oy:.1}) -> global ({:.1},{:.1})", space, *x, *y);
                 }
                 DiveInputOp::PointerClick {
                     x: Some(x),
                     y: Some(y),
                     ..
                 } => {
-                    let (ox, oy) = (*x, *y);
                     remap_point(&cap, space.as_deref(), x, y);
-                    log::info!("dive_act_batch click ({:?}): ({ox:.1},{oy:.1}) -> global ({:.1},{:.1})", space, *x, *y);
                 }
                 _ => {}
             }
@@ -2650,7 +2648,7 @@ pub(crate) async fn dispatch_to(
 
 /// Why a key or a button that only goes down, or only up, is refused. It would stay down until
 /// something else let go of it; a click and a shortcut press and let go by themselves.
-const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
+pub(crate) const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
 
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
 /// sensitive window, or keys while one has the focus, refuse the whole batch. The window under the
@@ -2742,27 +2740,40 @@ fn report_payload(report: &Report, with_scene: bool) -> serde_json::Value {
     out
 }
 
-async fn send_line(writer: &mut tokio::net::unix::OwnedWriteHalf, told: &serde_json::Value) -> io::Result<()> {
-    writer.write_all(format!("{told}\n").as_bytes()).await?;
-    writer.flush().await
+async fn send_line(writer: &mut tokio::net::unix::OwnedWriteHalf, told: &Told) -> io::Result<bool> {
+    let Some(line) = told.line() else { return Ok(false) };
+    writer.write_all(format!("{line}\n").as_bytes()).await?;
+    writer.flush().await?;
+    Ok(true)
 }
 
-/// Answers a client. `hud` is the window of the Dive itself: see [`privacy::outside`].
-async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &DaemonReply, hud: bool) -> io::Result<()> {
-    let reply = serde_json::to_value(reply).map_err(io::Error::other)?;
-    send_line(writer, &privacy::outside(reply, hud)).await
+fn way_of(hud: bool) -> Way {
+    if hud { Way::Hud } else { Way::Client }
 }
 
-/// Tells a client what happened. The settings go as they are: they come back from the HUD to be saved.
+/// Answers a client. `hud` is the window of the Dive itself: only there the user reads why. The `settings` go as they
+/// are: they come back from the HUD to be saved.
+async fn send_reply(writer: &mut tokio::net::unix::OwnedWriteHalf, reply: &DaemonReply, hud: bool, settings: bool) -> io::Result<()> {
+    let what = if settings { "settings" } else { "reply" };
+    let told = outlet::tell(way_of(hud), what, serde_json::to_value(reply).map_err(io::Error::other)?);
+    if !send_line(writer, &told).await? {
+        // It was read under another list of private apps, and the client still waits for an answer.
+        let instead = serde_json::to_value(DaemonReply::err(privacy::NEUTRAL)).map_err(io::Error::other)?;
+        send_line(writer, &outlet::tell(way_of(hud), "reply", instead)).await?;
+    }
+    Ok(())
+}
+
+/// Tells a client what happened.
 async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &DaemonEvent, hud: bool) -> io::Result<()> {
-    let told = serde_json::to_value(event).map_err(io::Error::other)?;
-    let settings = matches!(event, DaemonEvent::ConfigUpdated { .. });
-    send_line(writer, &if settings { told } else { privacy::outside(told, hud) }).await
+    let event = serde_json::to_value(event).map_err(io::Error::other)?;
+    let what = event["event"].as_str().unwrap_or_default().to_string();
+    send_line(writer, &outlet::tell(way_of(hud), &what, event)).await.map(drop)
 }
 
 /// The voice neither listens nor speaks for now: the Dive works by text until all of this is checked for it too.
 const VOICE_READY: bool = false;
-const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
+pub(crate) const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
 
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     if !VOICE_READY {
@@ -3140,7 +3151,7 @@ pub(crate) async fn run_voice_tool(shared: &Arc<Mutex<SharedState>>, name: &str,
     }
     // The model hears it.
     let output = serde_json::from_str(&result.output).unwrap_or_default();
-    result.output = privacy::outside(output, false).to_string();
+    result.output = outlet::tell(Way::Voice, "tool", output).line().unwrap_or_default();
     trace::emit(
         "tool.result",
         json!({
@@ -5529,7 +5540,7 @@ sys.stdin.read()
         let list = scene.to_prompt() + &scene.to_prompt_after(Some(&Scene::empty(2, None, ""))) + &scene.change_since(&Scene::empty(2, None, ""));
         assert!(!list.contains(SECRET) && list.contains("banco.com.br"), "{list}");
         let payload = DaemonReply::ok_payload(json!({ "a11y": { "elements": scene.elements } }));
-        assert!(!privacy::outside(serde_json::to_value(payload).unwrap(), false).to_string().contains(SECRET));
+        assert!(!outlet::tell(Way::Client, "reply", serde_json::to_value(payload).unwrap()).text().contains(SECRET));
         assert!(scene.elements[0].name.contains(SECRET), "aiming still has the whole name");
     }
 

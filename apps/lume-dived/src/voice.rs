@@ -160,6 +160,8 @@ pub async fn speak_reply_elevenlabs(
     if crate::session::reach("voice service").is_err() {
         return;
     }
+    let told = crate::outlet::tell(crate::outlet::Way::Voice, "speech", body);
+    let Some(body) = told.now() else { return };
     // Shared client: reusing the connection saves a TLS handshake before every reply.
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let requested = std::time::Instant::now();
@@ -169,7 +171,7 @@ pub async fn speak_reply_elevenlabs(
         .header("xi-api-key", &api_key)
         .header("content-type", "application/json")
         .timeout(Duration::from_secs(30))
-        .json(&body)
+        .json(body)
         .send()
         .await
     {

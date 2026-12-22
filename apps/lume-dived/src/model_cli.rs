@@ -22,6 +22,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 
+use crate::outlet::Told;
+
 /// What a model may reach.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
@@ -210,8 +212,9 @@ async fn stop(child: &mut Child) -> io::Result<ExitStatus> {
 impl Model {
     /// The one way anything is written to a model: a line, unless the list of private apps changed. That is
     /// looked at right before each write of it, so a long one (a picture) stops in the middle.
-    pub(crate) async fn say(&mut self, line: &str) -> Result<(), String> {
+    pub(crate) async fn say(&mut self, told: &Told) -> Result<(), String> {
         let stdin = self.stdin.as_mut().ok_or("nothing more goes to this model")?;
+        let line = told.line().ok_or(OVER)?;
         let write = async {
             stdin.write_all(line.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
@@ -225,11 +228,11 @@ impl Model {
     }
 
     /// The same for a request the user may stop: `None` when it was, and then nothing goes.
-    pub(crate) async fn say_unless(&mut self, line: &str, stopped: &mut watch::Receiver<bool>) -> Option<Result<(), String>> {
+    pub(crate) async fn say_unless(&mut self, told: &Told, stopped: &mut watch::Receiver<bool>) -> Option<Result<(), String>> {
         tokio::select! {
             biased;
             Ok(_) = stopped.wait_for(|stopped| *stopped) => None,
-            sent = self.say(line) => Some(sent),
+            sent = self.say(told) => Some(sent),
         }
     }
 
@@ -511,13 +514,13 @@ pub(crate) mod tests {
         let (mut busy, ..) = new().unwrap();
         let (_idle, ..) = new().unwrap();
         let said = tokio::time::timeout(Duration::from_secs(10), async {
-            busy.say("before").await.unwrap();
+            busy.say(&Told::made_up("before")).await.unwrap();
             while std::fs::read_to_string(&told).unwrap_or_default() != "before\n" {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             cli.calls(2).await;
             assert!(leash.end().await);
-            busy.say("after").await
+            busy.say(&Told::made_up("after")).await
         });
         assert_eq!(said.await.unwrap(), Err(OVER.to_string()));
         // gone when `end` returned, not some time later

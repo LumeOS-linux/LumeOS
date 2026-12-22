@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::model_cli::{Leash, Reach, claude, claude_bin, start};
+use crate::outlet::{self, Told, Way};
 use crate::trace::{for_a_model, read_events, trace_dir, turn_ids};
 
 /// Keep in sync with the enum in [`INSTRUCTIONS`]; these are the buckets `--review` ranks.
@@ -43,19 +44,19 @@ fn reviewed_turns() -> HashSet<String> {
 }
 
 /// Events of one turn without envelope noise, one JSON object per line.
-fn turn_text(events: &[Value], id: &str) -> String {
-    events
-        .iter()
-        .filter(|e| e["turn"] == json!(id))
-        .filter_map(|e| {
+fn turn_text(events: &[Value], id: &str) -> Told {
+    let of_it: Vec<&Value> = events.iter().filter(|e| e["turn"] == json!(id)).collect();
+    let lines = |v: &Value| {
+        let line = |e: &Value| {
             let mut fields = e.as_object()?.clone();
             for key in ["v", "ts", "boot", "seq", "turn"] {
                 fields.remove(key);
             }
             Some(Value::Object(fields).to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        };
+        v["events"].as_array().into_iter().flatten().filter_map(line).collect::<Vec<_>>().join("\n").into()
+    };
+    outlet::tell(Way::Model, "turn", json!({ "events": of_it })).written(lines)
 }
 
 fn parse_verdict(raw: &str) -> Result<Value, String> {
@@ -70,7 +71,7 @@ fn parse_verdict(raw: &str) -> Result<Value, String> {
     Ok(verdict)
 }
 
-pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
+pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &Told) -> Result<Value, String> {
     let mut cmd = claude(&claude_bin(config), Reach::Nothing)?;
     cmd.args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"]);
     let (mut child, mut stdout, _) = start(|| cmd.spawn(), &Leash::default())?;
@@ -100,7 +101,7 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
     let pending: Vec<String> = turn_ids(&events)
         .into_iter()
         .filter(|id| !done.contains(id))
-        .filter(|id| summaries.get(id.as_str()).is_some_and(|s| s["heard"] != ""))
+        .filter(|id| summaries.get(id.as_str()).is_some_and(|s| s["heard"].as_u64().is_some_and(|letters| letters > 0)))
         .collect();
     let batch = &pending[pending.len().saturating_sub(count)..];
     if batch.is_empty() {
@@ -128,7 +129,7 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
         .await;
         for (id, verdict) in verdicts {
             let mut verdict = match verdict {
-                Ok(v) => crate::privacy::in_json(v),
+                Ok(v) => outlet::tell(Way::Terminal, "verdict", v).now().cloned().unwrap_or_default(),
                 Err(err) => {
                     eprintln!("{id}: {err}");
                     continue;
@@ -138,8 +139,8 @@ pub async fn review_recent(count: usize) -> Result<(), String> {
             met += usize::from(verdict["intent_met"] == "yes");
             let summary = summaries[id.as_str()];
             println!(
-                "\n{id}  \"{}\"\n  intent: {} -> {}\n  path: {} step(s), ideal {}; action after {} ms; slowest: {} ({} ms)\n  cause: {}\n  fix: {}",
-                summary["heard"].as_str().unwrap_or(""),
+                "\n{id}  {} letters\n  intent: {} -> {}\n  path: {} step(s), ideal {}; action after {} ms; slowest: {} ({} ms)\n  cause: {}\n  fix: {}",
+                summary["heard"],
                 verdict["intent"].as_str().unwrap_or(""),
                 verdict["intent_met"].as_str().unwrap_or(""),
                 verdict["actual_steps"],

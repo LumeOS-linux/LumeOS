@@ -30,7 +30,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Map, Value, json};
 
 use crate::capture::CapturedFrame;
-use crate::privacy::{NEUTRAL, in_json};
+use crate::outlet::{self, Way};
 
 /// 2: written by a Dive that tells nothing of a private window. Only these may go to a model, so it goes
 /// up again whenever what an event may have gets stricter.
@@ -54,14 +54,15 @@ struct TurnState {
     open: bool,
     started: Option<Instant>,
     origin: String,
-    heard: String,
+    /// How long it was.
+    heard: u64,
     speech_stopped: Option<Instant>,
     first_tool: Option<Instant>,
     first_input: Option<Instant>,
     first_reply: Option<Instant>,
     tools: Vec<String>,
     aims: Vec<Value>,
-    errors: Vec<String>,
+    errors: Vec<Value>,
     input_tokens: u64,
     output_tokens: u64,
     cost_usd: f64,
@@ -223,9 +224,10 @@ pub fn end_turn(outcome: &str) {
 }
 
 /// Writes one event. `fields` must be a JSON object; its keys are merged into the envelope.
-/// Addresses in them are cut to their domain.
+/// Of the fields only what `outlet.rs` lists for `ev` is written.
 pub fn emit(ev: &str, fields: Value) {
-    let fields = in_json(fields);
+    let told = outlet::tell(Way::Record, ev, fields);
+    let Some(fields) = told.now().cloned() else { return };
     #[cfg(test)]
     tests::KEPT.lock().unwrap().push(format!("{ev} {fields}"));
     let Some(tracer) = TRACER.get() else { return };
@@ -314,6 +316,8 @@ pub fn picture(frame: &CapturedFrame, trigger: &str, keep: bool) {
         event["file"] = json!(format!("{PICTURES}/{name}"));
         let (dir, encoded) = (trace_dir().join(PICTURES), frame.base64.clone());
         std::thread::spawn(move || {
+            // Asked again here: the list may have changed since it was taken.
+            let Some(encoded) = outlet::picture_now(&encoded) else { return };
             let saved = BASE64.decode(encoded).map_err(std::io::Error::other).and_then(|jpeg| {
                 fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
                 let path = dir.join(name);
@@ -332,7 +336,7 @@ fn note_event(turn: &mut TurnState, ev: &str, f: &Value) {
     match ev {
         "speech.stopped" => turn.speech_stopped = Some(now),
         "speech.heard" | "prompt.received" => {
-            turn.heard = f["text"].as_str().unwrap_or_default().to_string();
+            turn.heard = f["text"].as_u64().unwrap_or(0);
         }
         "tool.call" => {
             turn.first_tool.get_or_insert(now);
@@ -361,7 +365,7 @@ fn note_event(turn: &mut TurnState, ev: &str, f: &Value) {
         _ => {}
     }
     if let Some(err) = f["error"].as_str().filter(|e| !e.is_empty()) {
-        turn.errors.push(format!("{ev}: {err}"));
+        turn.errors.push(json!({ "ev": ev, "error": err }));
     }
 }
 
@@ -411,19 +415,7 @@ pub fn for_a_model(events: Vec<Value>) -> Vec<Value> {
     ours.into_iter().skip(after).filter(|e| !e["turn"].as_str().is_some_and(|turn| old.contains(turn))).collect()
 }
 
-/// Traces of before `privacy.rs` have the title of a private window in these two refusals. For the
-/// user's own terminal; to a model goes only what [`for_a_model`] lets.
-fn without_old_titles(v: Value) -> Value {
-    match v {
-        Value::String(s) if s.contains("blocked: sensitive window '") || s.contains("blocked: focused window '") => {
-            json!(NEUTRAL)
-        }
-        Value::Array(items) => Value::Array(items.into_iter().map(without_old_titles).collect()),
-        Value::Object(map) => Value::Object(map.into_iter().map(|(k, v)| (k, without_old_titles(v))).collect()),
-        other => other,
-    }
-}
-
+/// The events of the last days as this version would write them: what an older Dive wrote may have titles.
 pub fn read_events(days: usize) -> Vec<Value> {
     let Ok(entries) = fs::read_dir(trace_dir()) else { return Vec::new() };
     let mut files: Vec<PathBuf> = entries
@@ -443,7 +435,7 @@ pub fn read_events(days: usize) -> Vec<Value> {
         .filter_map(|p| File::open(p).ok())
         .flat_map(|f| BufReader::new(f).lines().map_while(Result::ok))
         .filter_map(|l| serde_json::from_str(&l).ok())
-        .map(|event| without_old_titles(in_json(event)))
+        .filter_map(|event: Value| outlet::as_recorded(&event))
         .collect()
 }
 
@@ -512,7 +504,7 @@ fn print_costs(events: &[Value]) {
             }
             "model.response" => day.answers += 1,
             "look" => day.looks += 1,
-            "assistant.reply" => day.spoken += e["text"].as_str().unwrap_or_default().chars().count(),
+            "assistant.reply" => day.spoken += e["text"].as_u64().unwrap_or(0) as usize,
             _ => {}
         }
     }
@@ -595,7 +587,7 @@ pub(crate) mod tests {
         note_event(&mut turn, "aim.failed", &json!({ "target": "Buscar", "error": "not found" }));
         assert!(turn.first_tool >= turn.speech_stopped);
         assert_eq!(turn.aims.len(), 1);
-        assert_eq!(turn.errors, ["aim.failed: not found"]);
+        assert_eq!(turn.errors, [json!({ "ev": "aim.failed", "error": "not found" })]);
     }
 
     #[test]
@@ -604,9 +596,9 @@ pub(crate) mod tests {
             json!({ "turn": "a", "ev": "tool.result", "output": { "error": "capture blocked: sensitive window 'conta-secreta' (x) is on the privacy blocklist" } }),
             json!({ "turn": "a", "ev": "turn.summary", "errors": ["input: dive_act_batch blocked: focused window 'conta-secreta' (x) is on it"], "heard": "abre https://a.com/conta-secreta" }),
         ];
-        let text = json!(events.map(|e| without_old_titles(in_json(e)))).to_string();
-        assert!(!text.contains("conta-secreta") && text.contains("a.com") && text.contains("tool.result"), "{text}");
-        assert!(text.contains(NEUTRAL) && !text.contains("private window"), "{text}");
+        let text = json!(events.map(|e| outlet::as_recorded(&e))).to_string();
+        assert!(!text.contains("conta-secreta") && !text.contains("a.com") && text.contains("tool.result"), "{text}");
+        assert!(!text.contains("private") && !text.contains("blocked"), "{text}");
     }
 
     #[test]

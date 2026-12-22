@@ -299,13 +299,6 @@ fn is_address(text: &str) -> bool {
         && (text.contains("://") || bare.contains('.') || bare.starts_with("localhost"))
 }
 
-fn is_browser(app_id: &str) -> bool {
-    let app = app_id.to_lowercase();
-    ["firefox", "chrom", "brave", "vivaldi", "edge", "librewolf", "zen", "opera", "epiphany"]
-        .iter()
-        .any(|b| app.contains(b))
-}
-
 /// A target resolved to one global point, with the evidence for it.
 #[derive(Debug, Clone)]
 struct Aimed {
@@ -393,6 +386,7 @@ pub async fn picture(
         let st = shared.lock().await;
         (st.comp.clone(), st.config.clone(), st.lists)
     };
+    let version = privacy::list_version();
     let brake = Brake::of_now(shared).await;
     let taken = match brake.or_stopped(capture_screen(&comp, wm, &config, window_id, max_dim)).await.and_then(|taken| taken) {
         Ok(frame) => {
@@ -400,8 +394,12 @@ pub async fn picture(
             let scene = read_scene(shared, &now).await;
             let front = focused_window(&now).filter(|w| w.id == frame.window && privacy::why_unseen(w, &config).is_none());
             let unread = |w: &WmWindow| privacy::is_browser(w) && (scene.mapping.is_none() || scene.unsure);
-            let shown = front.is_some_and(|w| !unread(w)) && !private_tab(&scene, &config) && shared.lock().await.lists == lists;
-            if shown { Ok((frame, scene)) } else { Err(privacy::NO_PICTURE.to_string()) }
+            let secret = scene.asks_for_a_secret();
+            let shown = !secret && front.is_some_and(|w| !unread(w)) && !private_tab(&scene, &config) && shared.lock().await.lists == lists;
+            if shown {
+                crate::outlet::approve(&frame.base64, &frame.window, version);
+                Ok((frame, scene))
+            } else { Err(privacy::NO_PICTURE.to_string()) }
         }
         Err(err) => Err(err),
     };
@@ -984,7 +982,7 @@ fn not_shown(field: &str, shown: &str) -> String {
 }
 
 /// The address bar takes only addresses. The text is not repeated (R2-B7).
-const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
+pub(crate) const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site, like mercadolivre.com.br, \
      and that text is not one. To search, use the search field of the site";
 
 /// The text field that got the keyboard after a click on something that is not one: the label of a
@@ -1151,7 +1149,7 @@ async fn steps_now(
 /// Whether a click landed on the address bar of a browser: a field of the window, not of the page.
 async fn in_address_bar(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed) -> bool {
     let app = { focused_window(&shared.lock().await.wm_state).map(|w| w.app_id.clone()).unwrap_or_default() };
-    is_browser(&app) && aimed.element.as_ref().is_some_and(|e| e.is_editable() && e.page.is_none())
+    privacy::is_a_browser(&app) && aimed.element.as_ref().is_some_and(|e| e.is_editable() && e.page.is_none())
 }
 
 fn expectation(step: &Step, clicked: Option<&Aimed>) -> Expect {
@@ -1423,7 +1421,7 @@ mod tests {
         for no in ["sudo", "webcam full hd", "mercadolivre.com.br/busca?q=webcam", "google.com/search?q=x", ""] {
             assert!(!is_address(no), "{no}");
         }
-        assert!(is_browser("org.mozilla.firefox") && is_browser("google-chrome") && !is_browser("lume-term"));
+        assert!(privacy::is_a_browser("org.mozilla.firefox") && privacy::is_a_browser("google-chrome") && !privacy::is_a_browser("lume-term"));
     }
 
     #[test]

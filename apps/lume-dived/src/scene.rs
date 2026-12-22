@@ -452,6 +452,17 @@ impl Scene {
         self.elements.iter().any(|e| e.has(STATE_SELECTED) && matches(&e.name))
     }
 
+    /// Whether a field for a password or for a code that is good once is on the screen: a picture would have what is
+    /// in it. A code in the middle of a text, as in a mail, is not noticed.
+    pub(crate) fn asks_for_a_secret(&self) -> bool {
+        const CODES: [&str; 14] = [
+            "one-time", "one time", "otp", "2fa", "verification code", "security code", "código de verificação", "codigo de verificacao", "código de segurança",
+            "codigo de seguranca", "código de acesso", "cvv", "cvc", "token",
+        ];
+        let is_a_code = |e: &Element| e.is_editable() && CODES.iter().any(|code| e.name.to_lowercase().contains(code));
+        self.elements.iter().any(|e| !e.offscreen && (e.is_password() || is_a_code(e)))
+    }
+
     /// Of a browser only the page in front is told, and of its own controls only what a tab behind it has no
     /// name on. A second page on the screen, next to the one the title is of, hides both when it runs commands.
     pub(crate) fn only_the_page_in_front(&mut self, config: &DiveConfig) {
@@ -1186,8 +1197,8 @@ fn may_be_of(hidden: &[&WmWindow], pid: u32, name: &str) -> bool {
     })
 }
 
-const MOVED: &str = "the page or its window moved before the click: look again";
-const NOT_PROVEN: &str = "this window cannot be told from another one of its app, so nothing was clicked by its list";
+pub(crate) const MOVED: &str = "the page or its window moved before the click: look again";
+pub(crate) const NOT_PROVEN: &str = "this window cannot be told from another one of its app, so nothing was clicked by its list";
 
 /// The window `id`, which has to be in front and in sight for a click.
 fn window_in_sight<'a>(wm: &'a WmState, id: &str) -> Result<&'a WmWindow, String> {
@@ -1763,6 +1774,16 @@ pub(crate) mod tests {
             scene.hide_private(&config);
             assert_eq!((scene.private_tab, scene.elements.is_empty()), (private, private), "{name}");
         }
+    }
+
+    #[test]
+    fn a_field_for_a_secret_on_the_screen_is_noticed() {
+        let shows = |role: &'static str, name: &str, offscreen: bool| {
+            let field = Element { role, offscreen, ..element(name, 0.0, 0.0, false) };
+            Scene { elements: vec![field], ..Scene::empty(1, None, "") }.asks_for_a_secret()
+        };
+        assert!(shows("password", "Senha", false) && shows("entry", "Código de verificação", false) && shows("entry", "CVV", false));
+        assert!(!shows("password", "Senha", true) && !shows("button", "Enviar código de verificação", false) && !shows("entry", "Buscar", false));
     }
 
     #[test]

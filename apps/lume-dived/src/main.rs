@@ -15,6 +15,7 @@ mod look;
 mod mcp_server;
 mod model_cli;
 mod open;
+mod outlet;
 mod peer;
 mod privacy;
 mod review;
@@ -221,8 +222,9 @@ async fn print_scene(check: bool) {
     let client = scene::SceneClient::default();
     client.learn(&wm).await;
     let scene = client.build(&wm, &session::config()).await;
-    print!("{}", scene.to_prompt());
-    println!("{}", scene::scene_event(&scene, "cli"));
+    let mut event = scene::scene_event(&scene, "cli");
+    event["ev"] = "scene.built".into();
+    outlet::print(&outlet::tell(outlet::Way::Terminal, "scene", serde_json::json!({ "text": scene.to_prompt(), "event": event })).written(scene_lines));
     if !check {
         return;
     }
@@ -231,12 +233,12 @@ async fn print_scene(check: bool) {
         let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
-                    println!("{}", check_line(live.hit_test, &e.role, &e.name, live.covered_by.is_some()));
+                    outlet::print(&check_line(live.hit_test, e.role, &e.name, live.covered_by.is_some()));
                 }
                 live.hit_test
             }
             Err(_) => {
-                println!("{}", check_line("error", &e.role, &e.name, false));
+                outlet::print(&check_line("error", e.role, &e.name, false));
                 "error"
             }
         };
@@ -246,9 +248,17 @@ async fn print_scene(check: bool) {
 }
 
 /// One element of `--check`. Of what is over it only that it is there: it may be of a private window.
-fn check_line(verdict: &str, role: &str, name: &str, covered: bool) -> String {
-    let under = if covered { " under something else" } else { "" };
-    format!("{verdict:<8} {role} {:?}{under}", privacy::without_addresses(name))
+fn check_line(verdict: &str, role: &str, name: &str, covered: bool) -> outlet::Told {
+    let line = |v: &serde_json::Value| {
+        let under = if v["covered"] == true { " under something else" } else { "" };
+        format!("{:<8} {} {}{under}", v["verdict"].as_str().unwrap_or_default(), v["role"].as_str().unwrap_or_default(), v["name"]).into()
+    };
+    let told = serde_json::json!({ "verdict": verdict, "role": role, "name": name, "covered": covered });
+    outlet::tell(outlet::Way::Terminal, "check", told).written(line)
+}
+
+fn scene_lines(v: &serde_json::Value) -> serde_json::Value {
+    format!("{}{}", v["text"].as_str().unwrap_or_default(), v["event"]).into()
 }
 
 #[cfg(test)]

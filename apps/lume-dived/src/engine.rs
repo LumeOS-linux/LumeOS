@@ -8,12 +8,13 @@ use std::time::Duration;
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::protocol::StepEntry;
-use lume_wm::{DiveMode, WmState};
+use lume_wm::{DiveMode, WmState, WmWindow};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use crate::model_cli::{Leash, Reach, claude, claude_bin, start};
+use crate::outlet::{self, Told, Way};
 use crate::privacy::{NO_TITLES, screen};
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
@@ -48,50 +49,60 @@ pub enum TurnEvent {
     Finished { ok: bool, summary: String },
 }
 
-fn format_desktop_summary(wm: &WmState) -> String {
+/// The windows of what was told to a model, one on each line.
+pub(crate) fn window_lines(windows: &Value, most: usize, places: bool) -> String {
     let mut out = String::new();
-    if let Some(mon) = wm.focused_output_ref() {
-        let (lw, lh) = mon.logical_size();
-        out.push_str(&format!(
-            "Focused monitor: {} ({}x{} at {},{})\n",
-            mon.name,
-            lw.round() as i32,
-            lh.round() as i32,
-            mon.x,
-            mon.y
-        ));
-    }
-    if wm.windows.is_empty() {
-        out.push_str("Open windows: none\n");
-    } else {
-        out.push_str("Open windows:\n");
-        for w in wm.windows.iter().take(15) {
-            let focus_tag = if w.focused { " [FOCUSED]" } else { "" };
-            out.push_str(&format!(
-                "- id={} app={} rect=({},{},{}x{}) ws={}{}\n",
-                w.id, w.app_id, w.x, w.y, w.width, w.height, w.workspace_id, focus_tag
-            ));
+    for w in windows.as_array().into_iter().flatten().take(most) {
+        out.push_str(&format!("- id={} app={}", w["id"].as_str().unwrap_or_default(), w["app_id"].as_str().unwrap_or_default()));
+        if places {
+            out.push_str(&format!(" rect=({},{},{}x{}) ws={}", w["x"], w["y"], w["width"], w["height"], w["workspace_id"]));
         }
-        out.push_str(NO_TITLES);
+        out.push_str(if w["focused"] == true { " [FOCUSED]\n" } else { "\n" });
     }
-    out
+    out + NO_TITLES
 }
 
-fn build_prompt_envelope(
-    user_prompt: &str,
-    mode: DiveMode,
-    tier: ExecutionTier,
-    config: &DiveConfig,
-    wm: &WmState,
-) -> String {
-    let desktop = format_desktop_summary(&screen(wm, config));
+pub(crate) fn alias_list(v: &Value) -> String {
+    let pair = |a: &Value| format!("{} -> {}", a["spoken"].as_str().unwrap_or_default(), a["command"].as_str().unwrap_or_default());
+    v["aliases"].as_array().into_iter().flatten().map(pair).collect::<Vec<_>>().join("; ")
+}
 
-    let mode_rules = match mode {
-        DiveMode::Guide => {
+/// The windows a model may know of, without the size that is nobody's business.
+pub(crate) fn told_windows(wm: &WmState, config: &DiveConfig) -> Value {
+    let field = |w: &WmWindow| json!({ "id": w.id, "app_id": w.app_id, "x": w.x, "y": w.y, "width": w.width, "height": w.height, "workspace_id": w.workspace_id, "focused": w.focused });
+    let public = screen(wm, config);
+    public.windows.iter().map(field).collect()
+}
+
+fn request(user_prompt: &str, mode: DiveMode, tier: ExecutionTier, config: &DiveConfig, wm: &WmState) -> Told {
+    let monitor = wm.focused_output_ref().map(|mon| {
+        let (width, height) = mon.logical_size();
+        json!([{ "name": mon.name, "width": width.round() as i32, "height": height.round() as i32, "x": mon.x, "y": mon.y }])
+    });
+    let request = json!({
+        "user": user_prompt, "mode": format!("{mode:?}"), "tier": format!("{tier:?}"), "aliases": config.app_aliases,
+        "windows": told_windows(wm, config), "monitor": monitor,
+    });
+    outlet::tell(Way::Model, "request", request).written(envelope)
+}
+
+fn envelope(v: &Value) -> Value {
+    let monitor = &v["monitor"][0];
+    let mut desktop = if monitor.is_null() {
+        String::new()
+    } else {
+        format!("Focused monitor: {} ({}x{} at {},{})\n", monitor["name"].as_str().unwrap_or_default(), monitor["width"], monitor["height"], monitor["x"], monitor["y"])
+    };
+    if v["windows"].as_array().is_none_or(Vec::is_empty) {
+        desktop.push_str("Open windows: none\n");
+    } else {
+        desktop.push_str("Open windows:\n");
+        desktop.push_str(&window_lines(&v["windows"], 15, true));
+    }
+    let mode_rules = if v["mode"] == "Guide" {
             "CURRENT MODE: GUIDE (read-only). Do NOT call `dive_act_batch` or `dive_open`. \
              Use `dive_see` + `dive_guide` to highlight targets on screen, or briefly ask the user to toggle Act mode."
-        }
-        DiveMode::Act => {
+    } else {
             "CURRENT MODE: ACT (live desktop control with visible Skydive agent cursor + hardware kill-switch).\n\
              RULES FOR SPEED & VISUAL PRECISION:\n\
              1. Launching a new app or opening a brand-new URL -> call `dive_open` (e.g. {\"app\":\"chrome\",\"url\":\"https://...\"}).\n\
@@ -104,28 +115,17 @@ fn build_prompt_envelope(
                 - {\"type\":\"scroll\",\"dy\":600}  (pixels, positive = down; one step, it glides by itself)  |  {\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}  (to: start|end, speed: slow|normal|fast)  |  {\"type\":\"key_combo\",\"keys\":[\"ctrl\",\"t\"]}\n\
              4. Batch steps that do not depend on each other's result. The reply says what was done, what failed and lists the screen afterwards.\n\
              5. You have only these Dive tools: no shell, files or web search. When a task needs one of those, say so."
-        }
     };
 
-    let tier_note = match tier {
-        ExecutionTier::Fast => "TIER: FAST — act immediately with minimal tool calls.",
-        ExecutionTier::Deep => {
-            "TIER: DEEP — think through the structure first, then execute cleanly."
-        }
-    };
-
-    let aliases_note = if config.app_aliases.is_empty() {
-        String::new()
+    let tier_note = if v["tier"] == "Fast" {
+        "TIER: FAST — act immediately with minimal tool calls."
     } else {
-        let pairs: Vec<String> = config
-            .app_aliases
-            .iter()
-            .map(|a| format!("{} -> {}", a.spoken, a.command))
-            .collect();
-        format!("\nUser app pronunciation aliases: {}\n", pairs.join("; "))
+        "TIER: DEEP — think through the structure first, then execute cleanly."
     };
-
-    format!(
+    let aliases = alias_list(v);
+    let aliases_note = if aliases.is_empty() { String::new() } else { format!("\nUser app pronunciation aliases: {aliases}\n") };
+    let user_prompt = v["user"].as_str().unwrap_or_default();
+    let text = format!(
         "<lume_dive_system>\n\
          You are Lume Dive, LumeOS's real-time native desktop co-pilot.\n\
          {tier_note}\n\
@@ -136,7 +136,8 @@ fn build_prompt_envelope(
          {desktop}\
          </desktop_state>\n\n\
          {user_prompt}"
-    )
+    );
+    json!({ "type": "user", "message": { "role": "user", "content": text } })
 }
 
 /// Runs one turn on `claude`,
@@ -153,7 +154,7 @@ pub async fn run_subscription_turn(
     tx: mpsc::Sender<TurnEvent>,
     leash: Leash,
 ) {
-    let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state);
+    let told = request(&user_prompt, mode, tier, &config, &wm_state);
     let bin = claude_bin(&config);
     let mut cmd = match claude(&bin, Reach::DiveTools { turn }) {
         Ok(cmd) => cmd,
@@ -181,15 +182,8 @@ pub async fn run_subscription_turn(
             return;
         }
     };
-    let input_msg = json!({
-        "type": "user",
-        "message": {
-            "role": "user",
-            "content": full_prompt
-        }
-    });
     let ends_at = tokio::time::Instant::now() + LONGEST;
-    let sent = tokio::time::timeout(SILENCE, child.say_unless(&input_msg.to_string(), &mut cancel_rx)).await;
+    let sent = tokio::time::timeout(SILENCE, child.say_unless(&told, &mut cancel_rx)).await;
     let failed = match sent {
         Ok(Some(Ok(()))) => None,
         Ok(Some(Err(err))) => Some(format!("Failed to send prompt to Claude: {err}")),

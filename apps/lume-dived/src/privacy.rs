@@ -18,7 +18,6 @@ use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{AGENTS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
 use lume_wm::{WmAction, WmState, WmWindow};
 use reqwest::Url;
-use serde_json::Value;
 
 use crate::daemon::{hands_off, names_of};
 use crate::peer::{comes_from, same_app};
@@ -81,7 +80,7 @@ pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static 
     // Only a proof makes it a common one. What says nothing, as a window without a title yet, may be any.
     match browser {
         Browser::Untried => Some(UNTRIED_BROWSER),
-        Browser::Gecko => (!is_common_gecko(w)).then_some(NOT_SURE),
+        Browser::Firefox => (!is_common_firefox(w)).then_some(NOT_SURE),
         Browser::Chromium => kept(|k| match k.windows.get(&key(w)) {
             Some(seen) if seen.private => Some(PRIVATE),
             Some(seen) if seen.common && seen.title == w.title => None,
@@ -214,29 +213,42 @@ fn is_of_the_portal(pid: u32, portals: Option<&[u32]>) -> bool {
     pid == 0 || portals.is_none_or(|programs| comes_from(pid, programs))
 }
 
-/// The browsers whose windows say to a screen reader that they are incognito, each one tried in a VM.
-const CHROMIUM: [&str; 2] = ["chrome", "chromium"];
-/// More of that family. What their private windows say nobody tried yet, so every window may be one.
-const UNTRIED: [&str; 6] = ["brave", "vivaldi", "msedge", "microsoft-edge", "opera", "thorium"];
-const GECKO: [&str; 9] = ["firefox", "librewolf", "waterfox", "zen-browser", "zen_browser", "zen-bin", "floorp", "mullvad", "torbrowser"];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Browser {
+    /// Chromium and Google Chrome, whose windows say to a screen reader that they are incognito.
     Chromium,
+    /// Firefox, whose titles say that they are private.
+    Firefox,
+    /// Known to be a browser. What its private windows say nobody tried yet, so every window may be one.
     Untried,
-    Gecko,
+}
+
+/// Which browser goes by this name of an app or a program: this is the one list of them. Only two were tried in a
+/// VM, and to be in the list lets no other one be read.
+fn browser_called(name: &str) -> Option<Browser> {
+    const UNTRIED: [&str; 27] = [
+        "brave", "vivaldi", "msedge", "microsoft-edge", "microsoft.edge", "opera", "thorium", "helium", "yandex", "ungoogled", "librewolf", "waterfox", "zen-browser",
+        "zen_browser", "zen-bin", "floorp", "mullvad", "torbrowser", "tor-browser", "firefoxpwa", "falkon", "qutebrowser", "epiphany", "konqueror", "midori", "servo", "ladybird",
+    ];
+    let name = name.to_ascii_lowercase();
+    let is = |known: &[&str]| known.iter().any(|known| name.contains(known));
+    if is(&UNTRIED) || name == "zen" {
+        Some(Browser::Untried)
+    } else if is(&["chrome", "chromium"]) {
+        Some(Browser::Chromium)
+    } else {
+        is(&["firefox"]).then_some(Browser::Firefox)
+    }
+}
+
+/// Whether an app or a program called `name` is a browser.
+pub(crate) fn is_a_browser(name: &str) -> bool {
+    browser_called(name).is_some()
 }
 
 fn browser_of(names: &[String]) -> Option<Browser> {
-    let names: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
-    let is_one_of = |list: &[&str]| names.iter().any(|n| list.iter().any(|b| n.contains(b)));
-    if is_one_of(&UNTRIED) {
-        Some(Browser::Untried)
-    } else if is_one_of(&CHROMIUM) {
-        Some(Browser::Chromium)
-    } else {
-        (is_one_of(&GECKO) || names.iter().any(|n| n == "zen" || n == "tor-browser")).then_some(Browser::Gecko)
-    }
+    let found: Vec<Browser> = names.iter().filter_map(|name| browser_called(name)).collect();
+    if found.contains(&Browser::Untried) { Some(Browser::Untried) } else { found.first().copied() }
 }
 
 /// Whether the title of a browser window says that it is a private one. The browser ends the title
@@ -248,29 +260,28 @@ fn says_private(title: &str, browser: Browser) -> bool {
         "navegacao privada", "navegación privada",
     ];
     let own = own_words(title);
-    let longer = browser == Browser::Gecko && GECKO_NAMES.iter().any(|name| own.contains(name)) && !GECKO_NAMES.contains(&own.as_str());
+    let longer = browser == Browser::Firefox && FIREFOX.iter().any(|name| own.contains(name)) && !FIREFOX.contains(&own.as_str());
     longer || MODES.iter().any(|mode| own.contains(mode)) || title.to_lowercase().contains("[inprivate]")
 }
 
-/// How the common windows of Firefox and what is made of it end their titles. Tor and Mullvad are not
-/// here: all their windows are private.
-const GECKO_NAMES: [&str; 14] = [
-    "mozilla firefox", "firefox", "firefox developer edition", "firefox nightly", "nightly", "firefox beta", "mozilla firefox beta",
-    "firefox esr", "mozilla firefox esr", "librewolf", "waterfox", "zen browser", "floorp", "ablaze floorp",
+/// How the common windows of Firefox end their titles.
+const FIREFOX: [&str; 9] = [
+    "mozilla firefox", "firefox", "firefox developer edition", "firefox nightly", "nightly", "firefox beta", "mozilla firefox beta", "firefox esr",
+    "mozilla firefox esr",
 ];
 
-/// The last part of a title, which a browser of the Firefox family writes itself.
+/// The last part of a title, which Firefox writes itself.
 fn own_words(title: &str) -> String {
     title.to_lowercase().rsplit(['—', '–', '-']).next().unwrap_or_default().trim().to_string()
 }
 
-/// Whether the window `w` of the Firefox family says that it is a common one: it ends with the plain name of
+/// Whether the window `w` of Firefox says that it is a common one: it ends with the plain name of
 /// the browser. A new private window has that name alone for a moment, before it knows what it is.
-fn is_common_gecko(w: &WmWindow) -> bool {
+fn is_common_firefox(w: &WmWindow) -> bool {
     const NEWBORN: Duration = Duration::from_millis(500);
     let own = own_words(&w.title);
     let bare = w.title.trim().to_lowercase() == own;
-    GECKO_NAMES.contains(&own.as_str())
+    FIREFOX.contains(&own.as_str())
         && (!bare || kept(|k| k.windows.get(&key(w)).is_some_and(|seen| seen.since.elapsed() >= NEWBORN)))
 }
 
@@ -310,6 +321,8 @@ struct Kept {
     /// The windows that a request waited for: each one only once, for one that never says what it is would
     /// slow down every request.
     waited: Vec<Key>,
+    /// How many times the user changed the list of private apps.
+    list: u64,
     /// The compositor tells the process of no window: it is one from before that was possible.
     old_session: bool,
 }
@@ -356,7 +369,23 @@ pub(crate) fn note(wm: &WmState) {
 
 /// Forgets every window: the list of private apps changed, or the compositor went away.
 pub(crate) fn forget_windows() {
-    kept(|k| *k = Kept { past: std::mem::take(&mut k.past), ..Kept::default() });
+    kept(|k| *k = Kept { past: std::mem::take(&mut k.past), list: k.list, ..Kept::default() });
+}
+
+/// The user changed the list of private apps: nothing that was told before is written any more.
+pub(crate) fn list_changed() {
+    forget_windows();
+    kept(|k| k.list += 1);
+}
+
+/// Which list of private apps this is, counted from the start.
+pub(crate) fn list_version() -> u64 {
+    kept(|k| k.list)
+}
+
+/// Whether the window `id` turned out to be a private one.
+pub(crate) fn is_known_private(id: &str) -> bool {
+    kept(|k| k.windows.iter().any(|((_, known), seen)| known == id && seen.private))
 }
 
 fn is_untold(w: &WmWindow, config: &DiveConfig) -> bool {
@@ -771,32 +800,6 @@ fn what_is_left(word: &str) -> String {
     only.and_then(site).unwrap_or_else(|| NO_DOMAIN.into())
 }
 
-/// Every text in `v`, as `told` writes it.
-fn texts(v: Value, told: &dyn Fn(&str) -> String) -> Value {
-    match v {
-        Value::String(text) => Value::String(told(&text)),
-        Value::Array(items) => Value::Array(items.into_iter().map(|v| texts(v, told)).collect()),
-        Value::Object(map) => {
-            // a picture is no text
-            Value::Object(map.into_iter().map(|(k, v)| if k == "base64" { (k, v) } else { let v = texts(v, told); (k, v) }).collect())
-        }
-        other => other,
-    }
-}
-
-/// Every text in `v` as anybody but the user may read it, in the trace too, which a model reviews: no
-/// address, and nothing that says that a private window is there.
-pub(crate) fn in_json(v: Value) -> Value {
-    const REASONS: [&str; 9] = [NO_SUCH_WINDOW, PRIVATE, NOT_SURE, OPEN_AGAIN, UNTRIED_BROWSER, OLD_COMPOSITOR, STILL_READING, NO_WINDOW, UNKNOWN_PROGRAM];
-    texts(v, &|text| REASONS.iter().fold(without_addresses(text), |text, why| text.replace(why, NEUTRAL)))
-}
-
-/// What leaves the daemon on its socket or for a model. Only the user, in the HUD, reads that
-/// something private is on the screen.
-pub(crate) fn outside(v: Value, to_the_user: bool) -> Value {
-    if to_the_user { texts(v, &without_addresses) } else { in_json(v) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,8 +1118,8 @@ mod tests {
         ] {
             assert!(is_private(&window(app, title), &config), "{app} {title:?}");
         }
-        for (app, title) in [("librewolf", "x — LibreWolf"), ("app.zen_browser.zen", "x — Zen Browser")] {
-            assert_eq!(why_private(&window(app, title), &config), None, "{title}");
+        for app in ["Waterfox", "one.ablaze.floorp", "librewolf", "org.torproject.torbrowser-launcher", "org.kde.falkon", "org.qutebrowser.qutebrowser", "zen"] {
+            assert!(is_a_browser(app) && why_private(&window(app, "x — Mozilla Firefox"), &config) == Some(UNTRIED_BROWSER), "{app}");
         }
         for app in ["brave-browser", "vivaldi-stable", "com.opera.Opera", "microsoft-edge", "thorium-browser"] {
             let w = window(app, "x - Google Chrome");
@@ -1264,8 +1267,6 @@ mod tests {
         assert_eq!(why_private(&wm.windows[0], &config), Some(OPEN_AGAIN), "these are of another program: it shows nothing at all");
         learn(&wm, Some(&[(me, "Outra - Chromium")]));
         assert_eq!(why_private(&wm.windows[1], &config), Some(NOT_SURE));
-        // what goes to a model or the trace is the same for both
-        assert_eq!(outside(OPEN_AGAIN.into(), false), outside(NOT_SURE.into(), false));
         let proof = [(me, "Loja - Chromium"), (me, "Exame - Chromium (Incognito)")];
         learn(&wm, Some(&proof));
         assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [None, Some(PRIVATE)]);
@@ -1301,14 +1302,6 @@ mod tests {
         let one = WmState { windows: vec![old.windows[0].clone(), WmWindow { id: "2".into(), ..window("foot", "y") }], ..WmState::default() };
         note(&one);
         assert_eq!(why_private(&one.windows[0], &DiveConfig::default()), Some(UNKNOWN_PROGRAM), "only that one");
-    }
-
-    #[test]
-    fn only_the_user_reads_that_something_private_is_there() {
-        let reply = serde_json::json!({ "error": format!("no picture: {PRIVATE}"), "payload": [NOT_SURE, OPEN_AGAIN, UNKNOWN_PROGRAM, "https://a.b.com/x"] });
-        let (user, others) = (outside(reply.clone(), true), outside(reply, false));
-        assert_eq!(user["error"], format!("no picture: {PRIVATE}"));
-        assert_eq!(others, serde_json::json!({ "error": format!("no picture: {NEUTRAL}"), "payload": [NEUTRAL, NEUTRAL, NEUTRAL, "b.com"] }));
     }
 
     /// Who reads a title outside this file, and how many times. None of them tells it as it is:

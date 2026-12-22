@@ -104,6 +104,8 @@ impl Wire {
     async fn send(&mut self, item: String) {
         match self.write.as_mut() {
             Some(write) => {
+                let told = crate::outlet::tell(crate::outlet::Way::Voice, "line", serde_json::from_str(&item).unwrap_or_default());
+                let Some(item) = told.line() else { return };
                 if write.send(Message::Text(item.into())).await.is_err() {
                     self.write = None;
                     self.read = None;

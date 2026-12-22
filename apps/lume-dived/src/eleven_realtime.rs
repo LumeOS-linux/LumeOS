@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::outlet::{self, Way};
 use crate::ears::{Heard, Microphone};
 use crate::model_cli::Leash;
 use crate::speaker;
@@ -589,6 +590,8 @@ impl Wire {
             return;
         };
         for item in items {
+            let told = outlet::tell(Way::Voice, "line", serde_json::from_str(&item).unwrap_or_default());
+            let Some(item) = told.line() else { continue };
             let sent = tokio::select! {
                 biased;
                 () = self.leash.over() => false,
@@ -657,14 +660,17 @@ impl Memory {
 /// arguments may have what was typed.
 pub(crate) fn remembered(name: &str, output: &str) -> String {
     let out: Value = serde_json::from_str(output).unwrap_or_default();
-    let what = out["done"]
+    let field = |name: &str| (name.to_string(), out[name].clone());
+    let told = outlet::tell(Way::Voice, "memory", ["done", "answer", "error"].map(field).into_iter().collect::<serde_json::Map<_, _>>().into());
+    let said = told.now().cloned().unwrap_or_default();
+    let what = said["done"]
         .as_array()
         .map(|d| d.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
         .filter(|s| !s.is_empty())
-        .or_else(|| out["answer"].as_str().map(String::from))
-        .or_else(|| out["error"].as_str().map(|e| format!("falhou: {e}")))
+        .or_else(|| said["answer"].as_str().map(String::from))
+        .or_else(|| said["error"].as_str().map(|e| format!("falhou: {e}")))
         .unwrap_or_else(|| if out["ok"] == json!(true) { "feito".into() } else { "sem resultado".into() });
-    let what: String = crate::privacy::outside(json!(what), false).as_str().unwrap_or_default().chars().take(240).collect();
+    let what: String = what.chars().take(240).collect();
     format!("Dive ({name}): {what}")
 }
 
@@ -1389,12 +1395,12 @@ mod tests {
             let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/")).await.unwrap();
             let (write, read) = ws.split();
             let mut wire = Wire { write: Some(write), read: Some(read), ..Wire::default() };
-            wire.send(vec!["before".into()]).await;
+            wire.send(vec![json!({ "type": "response.create" }).to_string()]).await;
             wire.leash.cut();
-            wire.send(vec!["segredo".into()]).await;
+            wire.send(vec![json!({ "type": "response.cancel" }).to_string()]).await;
             assert!(!wire.is_open());
             drop(wire);
-            assert_eq!(service.await.unwrap(), ["before"]);
+            assert_eq!(service.await.unwrap(), [json!({ "type": "response.create" }).to_string()]);
         };
         tokio::time::timeout(Duration::from_secs(10), test).await.unwrap();
     }

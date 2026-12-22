@@ -21,6 +21,7 @@ use tokio::process::ChildStdout;
 use tokio::sync::Mutex;
 
 use crate::capture::CapturedFrame;
+use crate::outlet::{self, Way};
 use crate::model_cli::{Leash, Model, Reach, claude, claude_bin, start};
 
 const WARM_WORKERS: usize = 2;
@@ -92,17 +93,12 @@ impl Worker {
     }
 
     async fn ask(&mut self, frame: &CapturedFrame, question: &str) -> Result<String, String> {
-        let line = json!({
-            "type": "user",
-            "message": { "role": "user", "content": [
-                { "type": "image", "source": {
-                    "type": "base64", "media_type": frame.mime_type, "data": frame.base64
-                }},
-                { "type": "text", "text": question }
-            ]}
-        })
-        .to_string();
-        self.model.say(&line).await?;
+        let line = |v: &Value| {
+            let source = json!({ "type": "base64", "media_type": v["picture"]["mime_type"], "data": v["picture"]["base64"] });
+            let content = json!([{ "type": "image", "source": source }, { "type": "text", "text": v["question"] }]);
+            json!({ "type": "user", "message": { "role": "user", "content": content } })
+        };
+        self.model.say(&outlet::tell(Way::Model, "look", json!({ "question": question, "picture": frame })).written(line)).await?;
         self.shots += 1;
         loop {
             let raw = self

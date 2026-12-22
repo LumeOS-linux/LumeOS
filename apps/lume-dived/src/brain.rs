@@ -150,7 +150,8 @@ impl Session {
     }
 
     async fn send(&mut self, text: &str) -> Result<(), String> {
-        self.model.say(&json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()).await?;
+        let line = |v: &Value| json!({ "type": "user", "message": { "role": "user", "content": v["text"] } });
+        self.model.say(&crate::outlet::tell(crate::outlet::Way::Model, "voice", json!({ "text": text })).written(line)).await?;
         self.sent += 1;
         Ok(())
     }
