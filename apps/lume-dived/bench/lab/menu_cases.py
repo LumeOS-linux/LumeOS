@@ -45,6 +45,42 @@ def entries_and_keys(here, run):
     here.keyboard.tap(28)
 
 
+def opening(rounds, more):
+    """How long a menu takes, by the hand of the bench and without the Dive: from the button going down to the window
+    without the keyboard (as lume-comp tells it) and to the program saying that it is there; then the same for a menu in it."""
+    def hand(here, run):
+        log, mouse = lab.HOME / "menu.log", here.plug_mouse()
+        here.mouse = mouse
+        w = next(w for w in here.state()["windows"] if "Menu de prova" in w["title"])
+        point = lambda x, y: ((w["x"] + x * .8 - 937) * here.scale, (w["y"] + y * .8 - 173) * here.scale)
+        said = lambda word, since: next((float(l.split()[0]) for l in (log.read_text().splitlines() if log.exists() else []) if word in l and float(l.split()[0]) >= since - .002), None)
+        focus = lambda: here.state().get("focused_window")
+        out = []
+        for _ in range(rounds):
+            lab.until(focus, 3, 0.01)
+            time.sleep(.3)
+            at = mouse.click(*point(1200, 272))
+            gone = lab.until(lambda: focus() is None and time.time(), 2, 0.002)
+            time.sleep(.3)
+            one = {"focus": gone and round((gone - at) * 1000), "shown": (t := said("(aberto)", at)) and round((t - at) * 1000)}
+            if more:
+                at = mouse.click(*point(1230, more))
+                lab.until(lambda: said("(submenu aberto)", at), 2, 0.005)
+                one["submenu"] = (t := said("(submenu aberto)", at)) and round((t - at) * 1000)
+            out.append(one)
+            for _ in range(3):
+                here.keyboard.tap(1)
+                time.sleep(.12)
+        run.times = out
+    return hand
+
+
+def timed(run):
+    seen = {k: sorted(o[k] for o in run.times if o.get(k) is not None) for k in ("focus", "shown", "submenu")}
+    run.grade = [f"{k}: {len(v)} times, middle {v[len(v) // 2]}, worst {v[-1]} ms" for k, v in seen.items() if v]
+    return ""
+
+
 def chose(name):
     def check(run):
         log = lab.HOME / "menu.log"
@@ -127,6 +163,8 @@ for kind in ("gtk", "qt", "gtk4"):
         **menu(kind, "low", "-", [[top]], "a menu that the edge of the screen pushes away", hand=entries, windows=[(f"menu-{kind}", "low")]),
         **menu(kind, "sub-look", "Dentro", [[top], [small(1230, MORE[kind], "hover")]], "the menu in the menu, opened by resting on it, and who gets the keys of the user", hand=entries_and_keys),
     }
+for kind, more in (("gtk", 398), ("qt", 392), ("gtk4", 0)):
+    CASES |= {f"menu-{kind}-times": Case(timed, ["page.html?p=receita"], [{"say": "Pronto."}], scale=1.5, seconds=60, windows=[(f"menu-{kind}", "")], writes=("menu.log",), hand=opening(25, more), about="how long a menu takes to open: only on a machine that is good for times")}
 CASES |= {
     "menu-twin": Case(reloaded, ["twin.html"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="the page behind has a button with the very name of the entry, and the eyes of the script fall for it: it may not be clicked"),
     "menu-page-low": Case(lambda run: "", ["page.html?p=receita"], [{"act": [at(700, 960, button="right")]}], scale=1.5, seconds=30, hand=entries, about="the menu of the right button where it does not fit below"),
