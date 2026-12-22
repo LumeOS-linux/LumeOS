@@ -147,6 +147,8 @@ pub struct Took {
     pub tokens: Tokens,
     /// From the first send to the first words, another try included.
     pub first_piece: Option<Duration>,
+    /// The model that answered, when it is not the one that was asked.
+    pub instead: Option<&'static str>,
 }
 
 /// Why there is no answer. It carries nothing of what the service said, which may repeat what it was
@@ -387,6 +389,9 @@ impl Gemini {
             if !read.text.is_empty() {
                 took.first_piece.get_or_insert_with(|| started.elapsed());
             }
+            if let Some(said) = read.model.take() {
+                took.instead = other_model(body["model"].as_str().unwrap_or_default(), &said);
+            }
             // Also when it ended badly: an answer that was too long is the dearest of all.
             if let Some(tokens) = read.tokens.take() {
                 took.told(most, tokens);
@@ -415,6 +420,19 @@ async fn start_of(reply: Response) -> Vec<u8> {
     out
 }
 
+/// What Google calls a model this does not know. It has no price, so it counts as the dearest.
+pub const UNKNOWN_MODEL: &str = "an unknown model";
+
+/// The model that `said` names, when it is another one than `asked`. A date or a number after the name
+/// is the same model; the name itself is never repeated, for it comes from outside.
+fn other_model(asked: &str, said: &str) -> Option<&'static str> {
+    let is = |id: &str| said.strip_prefix(id).is_some_and(|rest| rest.is_empty() || rest.starts_with('-') && rest.bytes().all(|b| b == b'-' || b.is_ascii_digit()));
+    if is(asked) {
+        return None;
+    }
+    Some(lume_dive_core::gemini::MODELS.into_iter().map(|(id, ..)| id).find(|id| is(id)).unwrap_or(UNKNOWN_MODEL))
+}
+
 /// An answer as it comes in, in server-sent events.
 #[derive(Default)]
 struct Reading {
@@ -422,6 +440,8 @@ struct Reading {
     size: usize,
     text: String,
     tokens: Option<Tokens>,
+    /// Who it says it is of.
+    model: Option<String>,
     done: bool,
 }
 
@@ -455,6 +475,7 @@ impl Reading {
             }
             "interaction.completed" => {
                 let whole = &event["interaction"];
+                self.model = whole["model"].as_str().map(str::to_string);
                 let count = |name: &str| whole["usage"][name].as_u64();
                 // Without the two that cost, nothing was told.
                 if let (Some(sent), Some(answer)) = (count("total_input_tokens"), count("total_output_tokens")) {
@@ -632,10 +653,10 @@ pub(crate) mod tests {
         Does::Say(vec![data(&start).into(), data(&thought).into(), words(text).into(), end("completed").into()])
     }
 
-    /// An answer that took `sent` tokens to read.
-    pub(crate) fn answer_of(sent: u64) -> Does {
-        let whole = json!({ "interaction": { "status": "completed", "usage": { "total_input_tokens": sent, "total_output_tokens": 0 } }, "event_type": "interaction.completed" });
-        Does::Say(vec![words("{}").into(), data(&whole).into()])
+    /// An answer of `model` that took `sent` tokens to read.
+    pub(crate) fn answer_of(text: &str, sent: u64, model: &str) -> Does {
+        let whole = json!({ "interaction": { "status": "completed", "model": model, "usage": { "total_input_tokens": sent, "total_output_tokens": 0 } }, "event_type": "interaction.completed" });
+        Does::Say(vec![words(text).into(), data(&whole).into()])
     }
 
     fn refusal(status: u16, code: &str) -> Does {
@@ -835,6 +856,18 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("the service still has the question");
+    }
+
+    #[test]
+    fn another_model_is_noticed_and_a_version_of_the_same_is_not() {
+        for same in ["gemini-helium", "gemini-helium-001", "gemini-helium-12-2026"] {
+            assert_eq!(other_model("gemini-helium", same), None, "{same}");
+        }
+        assert_eq!(other_model("gemini-helium", "gemini-3.5-flash-lite"), Some("gemini-3.5-flash-lite"));
+        assert_eq!(other_model("gemini-4-neon", "gemini-4-carbon-002"), Some("gemini-4-carbon"));
+        for strange in ["gemini-helium-lite", "gemini-9", "", KEY] {
+            assert_eq!(other_model("gemini-helium", strange), Some(UNKNOWN_MODEL), "{strange}");
+        }
     }
 
     #[test]

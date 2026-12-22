@@ -189,6 +189,7 @@ impl SharedState {
             gemini_spent_cents: spent.cents(),
             gemini_uncounted: spent.uncounted(),
             gemini_count_lost: gemini.count_is_lost(),
+            gemini_instead: None,
             active_window_title: None,
             last_message: None,
         };
@@ -243,6 +244,7 @@ impl SharedState {
         let spent = self.gemini.month();
         (self.status.gemini_spent_cents, self.status.gemini_uncounted) = (spent.cents(), spent.uncounted());
         self.status.gemini_count_lost = self.gemini.count_is_lost();
+        self.status.gemini_instead = self.gemini.instead().map(str::to_string);
         let _ = self.events_tx.send(DaemonEvent::Status {
             status: self.status.clone(),
         });
@@ -1548,6 +1550,14 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> bool {
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
     st.status.last_message = Some(summary.to_string());
     st.broadcast_status();
+    if let Some(model) = st.gemini.news_of_another_model() {
+        let detail = if model == crate::gemini::UNKNOWN_MODEL {
+            "O Google respondeu com outro modelo do Gemini.".to_string()
+        } else {
+            format!("O Google respondeu com outro modelo do Gemini: {model}.")
+        };
+        let _ = st.events_tx.send(DaemonEvent::StepLog { step: StepEntry { kind: "engine".into(), detail } });
+    }
     let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.to_string() });
     true
 }

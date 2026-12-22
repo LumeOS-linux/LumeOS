@@ -53,7 +53,7 @@ fn called(model: GeminiModel) -> String {
 }
 
 /// What runs, and where the file says something else.
-fn models_line(config: &DiveConfig) -> String {
+fn models_line(config: &DiveConfig, status: &DiveStatus) -> String {
     let (fast, deep) = (config.gemini(false), config.gemini(true));
     let shown = |model: Result<GeminiModel, &str>| match model {
         Ok(model) => called(model),
@@ -66,6 +66,9 @@ fn models_line(config: &DiveConfig) -> String {
         {
             line.push_str(&format!(" dive.json says {}; {} took its place.", saved.trim(), called(model)));
         }
+    }
+    if let Some(model) = &status.gemini_instead {
+        line.push_str(&format!(" Google last answered with {model}."));
     }
     line
 }
@@ -121,7 +124,7 @@ pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str, note: 
         limits = limits.push(chip(label, config.gemini_month_limit == limit, Msg::SelectGeminiLimit(limit)));
     }
     let start_over = status.gemini_count_lost.then(|| chip("Start over", false, Msg::RestartGeminiCount));
-    column![small(models_line(config)), key]
+    column![small(models_line(config, status)), key]
         .push_maybe(note.map(|note| small(note.to_string())))
         .push(limits)
         .push(small(spent_line(status, config)))
@@ -143,15 +146,21 @@ mod tests {
     fn the_model_that_runs_is_shown_and_a_replaced_one_is_told() {
         let old = with("gemini-4-hydrogen-low");
         assert_eq!(
-            models_line(&old),
+            models_line(&old, &DiveStatus::default()),
             "In use: Helium Minimal (fast), Neon Medium (deep). dive.json says gemini-4-hydrogen-low; Helium Minimal took its place."
         );
         assert!(runs("gemini-helium:minimal", old.gemini(false)), "the one that runs is the one that is lit");
         assert!(!runs("gemini-4-hydrogen:low", old.gemini(false)));
-        assert_eq!(models_line(&DiveConfig::default()), "In use: Helium Minimal (fast), Neon Medium (deep).");
+        assert_eq!(models_line(&DiveConfig::default(), &DiveStatus::default()), "In use: Helium Minimal (fast), Neon Medium (deep).");
         let unknown = with("gemini-9:low");
-        assert!(models_line(&unknown).contains("\"gemini-9:low\" is unknown, choose one"));
+        assert!(models_line(&unknown, &DiveStatus::default()).contains("\"gemini-9:low\" is unknown, choose one"));
         assert!(!FAST_MODELS.iter().any(|(_, id)| runs(id, unknown.gemini(false))));
+    }
+
+    #[test]
+    fn a_model_google_put_in_place_is_shown() {
+        let status = DiveStatus { gemini_instead: Some("gemini-4-neon".into()), ..DiveStatus::default() };
+        assert!(models_line(&DiveConfig::default(), &status).ends_with(" Google last answered with gemini-4-neon."));
     }
 
     #[test]
@@ -159,7 +168,7 @@ mod tests {
         let (_, id) = FAST_MODELS.iter().find(|(label, _)| label.starts_with("Hydrogen")).unwrap();
         let chosen = with(id);
         let again: DiveConfig = serde_json::from_str(&serde_json::to_string(&chosen).unwrap()).unwrap();
-        assert_eq!(models_line(&again), "In use: Hydrogen Low (fast), Neon Medium (deep).");
+        assert_eq!(models_line(&again, &DiveStatus::default()), "In use: Hydrogen Low (fast), Neon Medium (deep).");
         assert!(runs(id, again.gemini(false)));
     }
 

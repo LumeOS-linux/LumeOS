@@ -8,10 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use lume_dive_core::Secret;
+use serde_json::json;
 
 use crate::gemini::{Fault, Gemini, Question, Took};
 use crate::spend::{Lost, Month, Spend, this_month};
-use crate::{gemini_key, session};
+use crate::{gemini_key, session, trace};
 
 /// Tokens one request of the user may take, all its looks and aims together: 25 cents or so on the
 /// fast model. It bounds what a request that goes round in circles can cost.
@@ -25,6 +26,8 @@ pub struct Engine {
     spend: Arc<Mutex<Spend>>,
     /// Tokens of the request that is going on.
     taken: Arc<AtomicU64>,
+    /// The model that answered last, when it was not the one asked, and whether the user was told.
+    instead: Arc<Mutex<(Option<&'static str>, bool)>>,
 }
 
 impl Engine {
@@ -34,7 +37,7 @@ impl Engine {
     }
 
     fn with(gemini: Result<Gemini, Fault>, key_at: PathBuf, spend: Spend) -> Self {
-        Self { gemini, key_at, spend: Arc::new(Mutex::new(spend)), taken: Arc::default() }
+        Self { gemini, key_at, spend: Arc::new(Mutex::new(spend)), taken: Arc::default(), instead: Arc::default() }
     }
 
     fn spend(&self) -> MutexGuard<'_, Spend> {
@@ -60,6 +63,30 @@ impl Engine {
     /// A request begins: it may take as much as any other.
     pub fn begin_request(&self) {
         self.taken.store(0, Ordering::Release);
+    }
+
+    /// The model that answers in place of the one that is asked.
+    pub fn instead(&self) -> Option<&'static str> {
+        self.instead.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    /// The same, once for each time it changes.
+    pub fn news_of_another_model(&self) -> Option<&'static str> {
+        let mut instead = self.instead.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(model), false) = *instead else { return None };
+        instead.1 = true;
+        Some(model)
+    }
+
+    fn answered_by(&self, asked: &'static str, instead: Option<&'static str>) {
+        let mut last = self.instead.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.0 != instead {
+            *last = (instead, false);
+            if let Some(model) = instead {
+                log::warn!("lume-dived: {asked} was asked and {model} answered");
+                trace::emit("gemini.other_model", json!({ "asked": asked, "answered": model }));
+            }
+        }
     }
 
     pub fn count_is_lost(&self) -> bool {
@@ -101,6 +128,9 @@ impl Engine {
         let reserved = reserved.map_err(|Lost| none(Fault::CountLost))?.ok_or(none(Fault::MonthSpent))?;
         let mut count = Count { engine: self, model, reserved, took: Took::default() };
         let answer = gemini.ask(&key, question, time, &mut count.took).await;
+        if answer.is_ok() {
+            self.answered_by(model, count.took.instead);
+        }
         answer.map(|text| (text, count.took)).map_err(|fault| (fault, count.took))
     }
 }
@@ -119,7 +149,8 @@ impl Drop for Count<'_> {
         let mut spend = self.engine.spend();
         spend.release(self.reserved);
         if self.took.sends > 0 {
-            spend.add(this_month(), self.model, &self.took);
+            // Google charges for the one that answered.
+            spend.add(this_month(), self.took.instead.unwrap_or(self.model), &self.took);
         }
     }
 }
@@ -131,7 +162,6 @@ pub(crate) mod tests {
     use crate::gemini_key::NoKey;
     use crate::spend::Room;
     use lume_dive_core::gemini::FAST;
-    use serde_json::json;
 
     const TIME: Duration = Duration::from_secs(5);
 
@@ -195,8 +225,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn another_model_answers_is_charged_and_is_told_once() {
+        let by = |model: &str| answer_of("{}", 1_000_000, model);
+        let fake = FakeGemini::that(vec![by("gemini-helium"), by("gemini-4-neon"), by("gemini-4-neon"), by("gemini-helium-001")]).await;
+        let (engine, dir) = engine("instead", &fake);
+        let mut told = Vec::new();
+        for _ in 0..4 {
+            engine.begin_request();
+            ask_for(&engine, None, 4_096).await.unwrap();
+            told.push((engine.instead(), engine.news_of_another_model()));
+        }
+        let neon = Some("gemini-4-neon");
+        assert_eq!(told, [(None, None), (neon, neon), (neon, None), (None, None)]);
+        // $1.50 + $3 + $3 + $1.50 for a million tokens each
+        assert_eq!(engine.month().cents(), 900);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn one_request_has_a_limit_and_the_next_begins_from_nothing() {
-        let fake = FakeGemini::that(vec![answer_of(100_000), answer_of(60_000), answer("{}")]).await;
+        let fake = FakeGemini::that(vec![answer_of("{}", 100_000, "gemini-helium"), answer_of("{}", 60_000, "gemini-helium"), answer("{}")]).await;
         let (engine, dir) = engine("budget", &fake);
         for _ in 0..2 {
             ask_for(&engine, None, 4_096).await.unwrap();

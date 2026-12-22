@@ -62,6 +62,9 @@ pub struct DiveStatus {
     /// The count was lost, and Gemini is not asked until the user starts it over.
     #[serde(default)]
     pub gemini_count_lost: bool,
+    /// The model that answers, when Google puts another one in the place of the one asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_instead: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
