@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -169,6 +169,10 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
+        if matches!(action, Action::Input { .. }) && st.looks_first() {
+            // It was decided on a window that closed since.
+            return Err(LOOK_AGAIN.into());
+        }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
         //
@@ -182,7 +186,7 @@ impl Brake {
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
             Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
-            Action::Open => st.acts(Brings::Opened),
+            Action::Open => st.acts(Brings::Opened(Vec::new())),
         }
         Ok(Admitted { brake: self.clone(), ops })
     }
