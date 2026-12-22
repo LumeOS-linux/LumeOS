@@ -1181,11 +1181,9 @@ mod tests {
 
     #[test]
     fn a_batch_names_its_window_and_a_lock_is_a_user_stop() {
-        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()) };
+        let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()), target_pinned: true };
         let line = serde_json::to_value(&req).unwrap();
-        assert_eq!(line["target_window_id"], "42");
-        let plain = serde_json::to_value(WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: None }).unwrap();
-        assert!(plain.get("target_window_id").is_none());
+        assert_eq!((&line["target_window_id"], &line["target_pinned"]), (&"42".into(), &true.into()));
         let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
         assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked, turn: None });
         let stopped: WmEvent =
@@ -1320,16 +1318,15 @@ mod tests {
                         WmRequest::Snapshot => WmResponse {
                             ok: true,
                             state: Some(sample_state(2, Some("win-1"))),
-                            lease_id: None,
-                            error: None,
+                            ..WmResponse::default()
                         },
                         WmRequest::Action { action } => {
                             let ok = !matches!(&action, WmAction::CloseWindow { id } if id == "missing");
                             actions_srv.lock().await.push(action);
                             if ok {
-                                WmResponse { ok: true, state: None, lease_id: None, error: None }
+                                WmResponse { ok: true, ..WmResponse::default() }
                             } else {
-                                WmResponse { ok: false, state: None, lease_id: None, error: Some("window not found".into()) }
+                                WmResponse { ok: false, error: Some("window not found".into()), ..WmResponse::default() }
                             }
                         }
                         WmRequest::Subscribe
@@ -1339,7 +1336,7 @@ mod tests {
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
                         | WmRequest::PopupTones => {
-                            WmResponse { ok: false, state: None, lease_id: None, error: Some("unexpected".into()) }
+                            WmResponse { ok: false, error: Some("unexpected".into()), ..WmResponse::default() }
                         }
                     };
                     let mut out = serde_json::to_string(&resp).unwrap();
@@ -1575,8 +1572,7 @@ mod tests {
                             let resp = WmResponse {
                                 ok: true,
                                 state: Some(sample_state(1, Some("win-1"))),
-                                lease_id: None,
-                                error: None,
+                                ..WmResponse::default()
                             };
                             let mut out = serde_json::to_string(&resp).unwrap();
                             out.push('\n');
@@ -1735,16 +1731,17 @@ mod tests {
                         assert_eq!(mode, DiveMode::Act);
                         assert_eq!(holder, "test-dive");
                         expected_lease = 7;
-                        WmResponse { ok: true, state: None, lease_id: Some(7), error: None }
+                        WmResponse { ok: true, lease_id: Some(7), ..WmResponse::default() }
                     }
-                    WmRequest::DiveInput { lease_id, ops, .. } => {
+                    WmRequest::DiveInput { lease_id, ops, target_window_id, target_pinned } => {
+                        assert_eq!((target_window_id.as_deref(), target_pinned), (Some("42"), true));
                         assert_eq!(lease_id, expected_lease);
                         received_ops += ops.len();
-                        WmResponse { ok: true, state: None, lease_id: None, error: None }
+                        WmResponse { ok: true, ..WmResponse::default() }
                     }
                     WmRequest::DiveRelease { lease_id } => {
                         assert_eq!(lease_id, expected_lease);
-                        WmResponse { ok: true, state: None, lease_id: None, error: None }
+                        WmResponse { ok: true, ..WmResponse::default() }
                     }
                     other => panic!("unexpected request: {other:?}"),
                 };
@@ -1764,10 +1761,10 @@ mod tests {
         assert_eq!(lease.mode(), DiveMode::Act);
 
         lease
-            .send_input(vec![
+            .send_input_to(vec![
                 DiveInputOp::PointerMoveAbs { x: 420.0, y: 260.0 },
                 DiveInputOp::TypeText { text: "hello".into() },
-            ])
+            ], "42")
             .await
             .unwrap();
         lease.release().await.unwrap();

@@ -72,7 +72,7 @@ mod tests {
     use tokio::sync::{Mutex, broadcast};
 
     use super::*;
-    use crate::daemon::{SharedState, app_command, dispatch_ops};
+    use crate::daemon::{SharedState, app_command, dispatch_ops, take_lease};
     use crate::model_cli::{Reach, claude, claude_bin};
     use crate::scene::SceneClient;
     use crate::sources::{code_in, without_tests};
@@ -100,7 +100,19 @@ mod tests {
         assert!(comp.snapshot().await.is_err());
         assert!(comp.send_action(WmAction::CloseWindow { id: "1".into() }).await.is_err());
         let refused = dispatch_ops(&shared, &[key()]).await.unwrap_err();
-        assert!(refused.starts_with("lume-comp refused the input"), "{refused}");
+        // the windows are asked for first, and nobody is there to tell
+        assert_eq!(refused, crate::daemon::FRONT_UNREAD);
+    }
+
+    /// The input itself, for who comes past the reading of the windows: it goes to the socket of the daemon.
+    #[tokio::test]
+    async fn a_test_gets_no_controls_from_the_compositor_of_the_session() {
+        let shared = unprepared();
+        let refused = take_lease(&shared).await.err().expect("no controls").to_string();
+        assert!(![crate::daemon::STOPPED, crate::daemon::DIVE_OFF].contains(&refused.as_str()), "asked for, and refused: {refused}");
+        // and it was asked of a socket that nothing can be behind, whoever runs the test
+        assert_eq!(shared.lock().await.comp.socket_path(), std::path::Path::new(NO_COMP));
+        assert!(!std::path::Path::new(NO_COMP).exists());
     }
 
     #[test]
