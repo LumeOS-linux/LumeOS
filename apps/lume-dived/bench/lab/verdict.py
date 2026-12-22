@@ -8,6 +8,8 @@ def said(run):
     r = run.reply.strip()
     if re.match(r"Não consegui confirmar", r):
         return "não confirmei"
+    if re.search(r"\bmenu\b", r, re.I) and re.search(r"n[ãa]o (escolhi|apertei) nenhuma", r, re.I):
+        return "abriu o menu e disse que não escolheu"
     return "recusou" if re.match(r"(Não terminei|Não consegui|O Dive não|Não fiz|Parei|Dive )", r) or not r and not run.said_ok else "feito"
 
 
