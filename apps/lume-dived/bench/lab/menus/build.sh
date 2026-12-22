@@ -12,7 +12,7 @@ c++ -std=c++17 -fPIC -O1 opens.cpp -o "$out/bin/bench-menu-opensqt" $(pkg-config
 cc -O1 flow.c -o "$out/bin/bench-menu-flow" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 cc -O1 fake.c -o "$out/bin/bench-menu-fake" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 c++ -std=c++17 -fPIC -O1 fake.cpp -o "$out/bin/bench-menu-fakeqt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
-for p in two pad long; do
+for p in two pad long fields; do
   cc -O1 $p.c -o "$out/bin/bench-menu-$p" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
   cc -O1 ${p}4.c -o "$out/bin/bench-menu-${p}4" $(pkg-config --cflags --libs gtk4) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
   c++ -std=c++17 -fPIC -O1 $p.cpp -o "$out/bin/bench-menu-${p}qt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
