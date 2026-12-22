@@ -19,7 +19,7 @@ use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen, update_wm_state};
 use crate::glide::Halt;
 use crate::scene::Element;
 
