@@ -24,8 +24,9 @@ pub struct Engine {
     gemini: Result<Gemini, Fault>,
     key_at: PathBuf,
     spend: Arc<Mutex<Spend>>,
-    /// Tokens of the request that is going on.
-    taken: Arc<AtomicU64>,
+    /// Tokens of the request that is going on. Each has its own count, for a question of the one before may
+    /// end after this one began.
+    taken: Arc<Mutex<Arc<AtomicU64>>>,
     /// The model that answered last, when it was not the one asked, and whether the user was told.
     instead: Arc<Mutex<(Option<&'static str>, bool)>>,
 }
@@ -62,7 +63,11 @@ impl Engine {
 
     /// A request begins: it may take as much as any other.
     pub fn begin_request(&self) {
-        self.taken.store(0, Ordering::Release);
+        *self.taken.lock().unwrap_or_else(PoisonError::into_inner) = Arc::default();
+    }
+
+    fn taken(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.taken.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The model that answers in place of the one that is asked.
@@ -116,7 +121,8 @@ impl Engine {
         time: Duration,
     ) -> Result<(String, Took), (Fault, Took)> {
         let none = |fault| (fault, Took::default());
-        if self.taken.load(Ordering::Acquire) >= MOST_FOR_A_REQUEST {
+        let taken = self.taken();
+        if taken.load(Ordering::Acquire) >= MOST_FOR_A_REQUEST {
             return Err(none(Fault::TooMuch));
         }
         let gemini = self.gemini.as_ref().map_err(|fault| none(*fault))?;
@@ -126,7 +132,7 @@ impl Engine {
         let most = question.most().twice();
         let reserved = self.spend().reserve(this_month(), model, most, month_limit);
         let reserved = reserved.map_err(|Lost| none(Fault::CountLost))?.ok_or(none(Fault::MonthSpent))?;
-        let mut count = Count { engine: self, model, reserved, took: Took::default() };
+        let mut count = Count { engine: self, taken, model, reserved, took: Took::default() };
         let answer = gemini.ask(&key, question, time, &mut count.took).await;
         if answer.is_ok() {
             self.answered_by(model, count.took.instead);
@@ -138,6 +144,7 @@ impl Engine {
 /// Adds a question to the month when it is over, however it ended.
 struct Count<'a> {
     engine: &'a Engine,
+    taken: Arc<AtomicU64>,
     model: &'static str,
     reserved: u64,
     took: Took,
@@ -145,7 +152,7 @@ struct Count<'a> {
 
 impl Drop for Count<'_> {
     fn drop(&mut self) {
-        self.engine.taken.fetch_add(self.took.most(), Ordering::AcqRel);
+        self.taken.fetch_add(self.took.most(), Ordering::AcqRel);
         let mut spend = self.engine.spend();
         spend.release(self.reserved);
         if self.took.sends > 0 {
@@ -252,6 +259,29 @@ pub(crate) mod tests {
         assert_eq!(ask(&engine, None).await.unwrap_err(), (Fault::TooMuch, Took::default()));
         assert_eq!(fake.questions(), 2);
         engine.begin_request();
+        ask(&engine, None).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_question_of_the_request_before_takes_nothing_from_this_one() {
+        let fake = FakeGemini::that(vec![Does::Nothing, answer("{}")]).await;
+        let (engine, dir) = engine("late", &fake);
+        engine.begin_request();
+        let asking = {
+            let engine = engine.clone();
+            // room for an answer that alone would fill a request
+            tokio::spawn(async move { ask_for(&engine, None, 200_000).await })
+        };
+        while fake.questions() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let before = engine.taken();
+        engine.begin_request();
+        asking.abort();
+        let _ = asking.await;
+        assert!(before.load(Ordering::Acquire) > MOST_FOR_A_REQUEST, "it counts, in its own request");
+        assert_eq!(engine.taken().load(Ordering::Acquire), 0);
         ask(&engine, None).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
