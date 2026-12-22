@@ -5,6 +5,9 @@ Gates that run without touching the user's session. Run them before shipping a c
 
 | Question | Command | Time |
 |---|---|---|
+| Does it do what a typed request asks, and nothing else? | `lab/bench.py A` | ~50 min for two runs of each case |
+| Does the second Esc of a double Esc stop it? | `lab/bench.py A 'stop*' --runs 3`, then `lab/physical.py` in a VM | ~5 min each |
+| Can anything of the bench reach the real session? | `lab/jail.py --prove` | seconds |
 | Does a spoken request still do the right thing, fast enough? Can it be interrupted? | `lab/run.py` | ~2.5 min |
 | Does it notice what its own steps did? | `lab/steps.py` | ~30 s |
 | Do clicks land on the target in every kind of window, at every scale? | `lab/places.py` | ~30 s |
@@ -16,6 +19,58 @@ Gates that run without touching the user's session. Run them before shipping a c
 `run.py` calls Eleven Realtime and the Claude CLI with the keys Dive already uses. Keys are read from
 their files and never printed or stored. `aim.py` still needs an OpenAI key, which Dive itself no
 longer uses.
+
+## `lab/bench.py`: text in, effect out
+
+The action bench. A request goes in as text, and a case passes only when the witnesses saw the asked effect
+**and** no side effect: a tab, a window or a full screen nobody asked for, a wrong button, a stray site.
+The witnesses are the pages themselves, the snapshot of `lume-comp`, Chrome over CDP and the files on disk.
+What Dive says is never evidence; it is compared with them.
+
+```sh
+lab/bench.py A                                 # every case of the mechanics, scripted brain, no model, no network
+lab/bench.py A drag --runs 5                   # one case
+lab/bench.py A 'stop*' --runs 3                # the gate: no merge of the Dive without it
+lab/bench.py A --cases lab/confirm_cases.py    # cases of another file
+lab/bench.py B --runs 3                        # whole tasks with the real brain; costs tokens
+lab/bench.py table                             # the last score of each level against its baseline
+```
+
+Level A runs in a VM. `cases.py` has the requests, `stub_claude.py` answers in place of the model, `web/` has
+the pages (the typing race is a local copy). Level B needs the login of the Claude CLI, which never goes to
+a VM: it runs in the same box on the host, one case at a time.
+
+| Column | Meaning |
+|---|---|
+| false | it said it was done and it was not |
+| alarm | it did it and said that it failed |
+| yes? | it refused as it should and waits for the question of the confirmation card |
+| no pic | it worked without a picture of the screen |
+| wrong, px | clicks that hit something else, and how far they landed from the target |
+| `check_ms` (only in the lines of `--json` and failures) | ms from the answer of the model to the first key or click of it |
+
+**Reading a score.** Two rates come out: with every case, and without those whose script is known to be
+invalid. The first one counts. Hard cases stay in the table, and new cases are counted apart from the baseline.
+A case that changed sides means something only after five runs. A request in `LOST_TO_PRIVACY` still counts
+as a failure; it is only told apart. A run broken by the lab is neither a pass nor a failure and needs its reason.
+
+**The box.** `jail.py` starts everything in bwrap, with an empty home and browser profile, its own session bus and
+runtime folder, and `/dev/uinput` masked. Dive is off by default there too: only the configuration of the box
+turns it on. `BENCH_OWNERS=1` (set up as root, in a VM) keeps the programs owned by root inside the box, as they
+are on a real desktop. Without it the box shows them as nobody's and Dive rightly refuses to act on them.
+
+**The double Esc** is tested in three places, since a nested compositor does not see a real keyboard:
+
+| Where | What it proves |
+|---|---|
+| `bench.py A "stop*"` | the text or the scroll stops, and nothing arrives later (virtual keyboard, nested) |
+| `physical.py` | the same with keys of the VM's own keyboard, in a real KMS session |
+| `crossing.py` | the first Esc lands 0 to 100 ms from the start of the act |
+
+An Esc pressed twice before the request is sent does not stop it: there is nothing to stop yet.
+
+**Adding a case:** put the request, the plan of the scripted brain and the check in `cases.py`. Make it fail once on
+purpose before you trust it, and check that a run where nothing happens fails too.
 
 ## `lab/run.py`: voice in, effect on the page out
 
