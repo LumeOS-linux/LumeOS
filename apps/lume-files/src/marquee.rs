@@ -7,6 +7,7 @@
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +58,15 @@ pub struct ScrollFilter {
     has_sent: bool,
     pending: Option<(u64, f32, f32)>,
     last_change: Option<Instant>,
+}
+
+/// How far a tab scrolled past the offset `App` has for it (`from`): `App` is
+/// told once it rests, and takes it from here when it leaves the tab before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parked {
+    pub from: f32,
+    pub y: f32,
+    pub viewport_h: f32,
 }
 
 impl ScrollFilter {
@@ -151,6 +161,11 @@ impl ScrollFilter {
             self.last_change = None;
             None
         }
+    }
+
+    /// Where the listing is while `App` was not told, if anywhere.
+    pub fn parked(&self) -> Option<Parked> {
+        self.pending.map(|(_, y, viewport_h)| Parked { from: self.last_app_y, y, viewport_h })
     }
 
     /// Instant at which a pending offset should be flushed if no new scroll
@@ -262,6 +277,7 @@ pub struct Marquee<'a, M> {
     on_end: Box<dyn Fn() -> M + 'a>,
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
+    parked: Option<&'a Cell<Option<Parked>>>,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
@@ -309,6 +325,12 @@ impl<'a, M> Marquee<'a, M> {
 
     /// Two fingers pinch on the touchpad: the change of scale, the pointer in
     /// the pane and the live scroll offset.
+    /// Where the tab keeps what it scrolled and `App` was not told yet.
+    pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
+        self.parked = Some(parked);
+        self
+    }
+
     pub fn on_pinch(mut self, on_pinch: Option<impl Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>) -> Self {
         self.on_pinch = on_pinch.map(|f| Box::new(f) as _);
         self
@@ -369,6 +391,7 @@ pub fn marquee<'a, M: 'a>(
         drop: None,
         on_zoom: None,
         on_pinch: None,
+        parked: None,
     }
 }
 
@@ -457,10 +480,17 @@ impl<M> Marquee<'_, M> {
         } else if let Some(deadline) = state.scroll.settle_deadline() {
             shell.request_redraw_at(window::RedrawRequest::At(deadline));
         }
+        self.park(state);
     }
 }
 
 impl<M> Marquee<'_, M> {
+    fn park(&self, state: &State) {
+        if let Some(parked) = self.parked {
+            parked.set(state.scroll.parked());
+        }
+    }
+
     /// Whether our own drag left the folder shown: dropped here it does
     /// nothing.
     fn from_here(&self, state: &State) -> bool {
@@ -721,6 +751,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
+        self.park(state);
 
         if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
             && let Some(on_zoom) = &self.on_zoom

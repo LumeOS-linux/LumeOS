@@ -603,10 +603,11 @@ pub struct Tab {
     /// The selection a rubber band started over (Ctrl and Shift add to it,
     /// Esc brings it back).
     marquee_base: Option<MarqueeBase>,
-    pub scroll_id: widget::Id,
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
     pub viewport_h: f32,
+    /// Scrolled since, not told yet (`land`).
+    pub parked: std::cell::Cell<Option<crate::marquee::Parked>>,
     /// Item currently being renamed inline, if any.
     pub rename: Option<Rename>,
     /// Currently expanded folders in this tab (keyed by logical folder path).
@@ -672,9 +673,9 @@ impl Tab {
             showing_search: false,
             select_after_scan: Vec::new(),
             marquee_base: None,
-            scroll_id: widget::Id::unique(),
             scroll_y: 0.0,
             viewport_h: 0.0,
+            parked: std::cell::Cell::new(None),
             rename: None,
             expanded: HashMap::new(),
             expanded_memory: HashMap::new(),
@@ -756,6 +757,16 @@ impl Tab {
             }
         }
         self.refilter();
+    }
+
+    /// The tab is left: it is where it was scrolled to, told or not. Not when
+    /// it was put elsewhere since.
+    pub fn land(&mut self) {
+        if let Some(parked) = self.parked.take()
+            && (parked.from - self.scroll_y).abs() < 0.01
+        {
+            (self.scroll_y, self.viewport_h) = (parked.y, parked.viewport_h);
+        }
     }
 
     /// True when this tab's location supports expandable folders in list view
@@ -1129,6 +1140,7 @@ impl Tab {
         self.collapsing.clear();
         self.pending_thumbs.clear();
         self.scroll_y = 0.0;
+        self.parked.set(None);
         if self.is_virtual() {
             self.free = None;
         }
@@ -1183,6 +1195,7 @@ impl Tab {
         self.pending_thumbs.clear();
         self.free = None;
         self.scroll_y = 0.0;
+        self.parked.set(None);
         let scan_gen = self.bump_scan_gen();
         self.loading = true;
         self.showing_search = true;
@@ -2065,14 +2078,15 @@ impl Tab {
         }
     }
 
-    /// The scroll offset that brings row `row` of height `h` (the rows
-    /// starting `pad` px down) into view, if it is not.
-    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows) -> Option<f32> {
+    /// The scroll offset that brings row `row` into view, if it is not.
+    /// `inset`: what the toolbar (and the list's header) covers of the pane;
+    /// the rows start under it.
+    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows, inset: f32) -> Option<f32> {
         if self.viewport_h <= 0.0 {
             return None;
         }
         let top = rows.top(row);
-        let bottom = rows.top(row + 1);
+        let bottom = inset + rows.top(row + 1);
         if top < self.scroll_y {
             Some(top)
         } else if bottom > self.scroll_y + self.viewport_h {

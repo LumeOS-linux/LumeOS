@@ -1249,7 +1249,7 @@ fn tahoe_top_fade<'a>(fade_h: f32, hold: f32) -> Element<'a, Message> {
 
 /// Above the first row of the scrolled content, `rows`' own pads aside: the
 /// toolbar and, in the list, its header.
-fn rows_inset(view: View, top_inset: f32) -> f32 {
+pub fn rows_inset(view: View, top_inset: f32) -> f32 {
     match view {
         View::List => top_inset + HEADER_ROW_H,
         View::Grid => top_inset,
@@ -1608,6 +1608,13 @@ fn file_drag<'a>(
     }
 }
 
+/// The scrolled listing: one for all the tabs. (Under an id of its own each,
+/// the widget kept the first one's, and what was asked of the others was lost.)
+pub fn listing_id() -> widget::Id {
+    static ID: std::sync::LazyLock<widget::Id> = std::sync::LazyLock::new(widget::Id::unique);
+    ID.clone()
+}
+
 /// The items of `tab`, scrolling; list or grid. A press on the empty space
 /// clears the selection, dragging draws a rubber-band selection box, a right
 /// press opens the folder's menu, and Ctrl+wheel zooms in/out without scrolling.
@@ -1692,7 +1699,7 @@ pub fn items<'a>(
     };
     let tab_id = tab.id;
     let scroll = lume_ui::shell::fast_wheel::fast_wheel(body)
-        .id(tab.scroll_id.clone())
+        .id(listing_id())
         .locked(locked)
         .pin(pin)
         .on_scroll(move |v: lume_ui::shell::fast_wheel::Viewport| Message::Scrolled(tab_id, v.absolute_offset().y, v.bounds().height))
@@ -1725,7 +1732,8 @@ pub fn items<'a>(
     )
     // Before the scrollable has the wheel.
     .on_zoom(ctrl.then_some(|delta, at, scroll_y| Message::ZoomWheel(delta, Some((at, scroll_y)))))
-    .on_pinch((!locked).then_some(Message::ZoomPinch));
+    .on_pinch((!locked).then_some(Message::ZoomPinch))
+    .parked(&tab.parked);
     // Drags out and drops in: not in a file chooser (no window given).
     let wrapped: Element<'a, Message> = match window {
         Some(window) => {
@@ -1982,8 +1990,9 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
         .into()
 }
 
-pub fn scroll_task(tab: &Tab, y: f32) -> cosmic::app::Task<Message> {
-    cosmic::iced::widget::scrollable::scroll_to(tab.scroll_id.clone(), AbsoluteOffset { x: None, y: Some(y) })
+/// Scrolls the tab shown to `y`.
+pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
+    cosmic::iced::widget::scrollable::scroll_to(listing_id(), AbsoluteOffset { x: None, y: Some(y) })
 }
 
 /// The breadcrumb: one flat button per folder from home (or /) down to the

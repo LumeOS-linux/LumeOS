@@ -12,6 +12,7 @@
 //! - `ev`   dotted event name (`speech.stopped`, `scene.built`, `aim.resolved`, `input.sent`, ...)
 //! - every other key belongs to the event itself
 //!
+//! `turn.times` says where the time of a typed request went, in numbers only (see `times.rs`).
 //! `turn.summary` condenses a whole turn (latencies, aims, outcome) so most analysis only needs
 //! `jq 'select(.ev=="turn.summary")'`. Never pass secrets here: typed text into password fields
 //! is redacted by the caller, and API keys are never part of any event.
@@ -185,8 +186,16 @@ pub fn begin_turn(origin: &str) -> String {
     id
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How the turns of this test were closed: nothing is written in a test.
+    pub(crate) static CLOSED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Closes the current turn with a `turn.summary`. No-op when no turn is open.
 pub fn end_turn(outcome: &str) {
+    #[cfg(test)]
+    CLOSED.with_borrow_mut(|closed| closed.push(outcome.to_string()));
     let Some(tracer) = TRACER.get() else { return };
     let summary = {
         let Ok(mut turn) = tracer.turn.lock() else { return };

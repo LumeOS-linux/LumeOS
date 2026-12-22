@@ -210,7 +210,7 @@ impl Sim {
     }
 
     fn look(&mut self) -> Look {
-        let (mut look, id) = (Look::default(), self.app.tab().scroll_id.clone());
+        let (mut look, id) = (Look::default(), view::listing_id());
         self.ui(|ui, renderer, _| ui.operate(renderer, &mut Reader(&mut look, id)));
         look
     }
