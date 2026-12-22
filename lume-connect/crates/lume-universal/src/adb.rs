@@ -6,6 +6,7 @@
 //! and Wi-Fi waits for pairing with encryption.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -133,14 +134,9 @@ pub fn parse_display_size(text: &str) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-pub async fn display_size(serial: &str) -> Option<(u32, u32)> {
-    let out = Command::new(adb())
-        .args(["-s", serial, "shell", "dumpsys", "display"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+/// Asked with `adb`, for at most `wait`.
+pub async fn display_size(adb: &str, serial: &str, wait: Duration) -> Option<(u32, u32)> {
+    let out = output_in(wait, Command::new(adb).args(["-s", serial, "shell", "dumpsys", "display"])).await?;
     parse_display_size(&String::from_utf8_lossy(&out.stdout))
 }
 
@@ -153,25 +149,25 @@ pub fn parse_pointer_speed(text: &str) -> Option<i32> {
     }
 }
 
-pub async fn pointer_speed(serial: &str) -> Option<i32> {
-    let out = Command::new(adb())
-        .args(["-s", serial, "shell", "settings", "get", "system", "pointer_speed"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+/// Asked with `adb`, for at most `wait`.
+pub async fn pointer_speed(adb: &str, serial: &str, wait: Duration) -> Option<i32> {
+    let args = ["-s", serial, "shell", "settings", "get", "system", "pointer_speed"];
+    let out = output_in(wait, Command::new(adb).args(args)).await?;
     parse_pointer_speed(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// How long a read-only query that a decision waits on may take (a device
 /// that hangs must not hold the Sidecar check up).
-const QUERY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const QUERY_WAIT: Duration = Duration::from_secs(3);
 
 /// `cmd`'s output, or nothing after [`QUERY_WAIT`] (the child is killed).
 async fn output_within(cmd: &mut Command) -> Option<std::process::Output> {
+    output_in(QUERY_WAIT, cmd).await
+}
+
+async fn output_in(wait: Duration, cmd: &mut Command) -> Option<std::process::Output> {
     cmd.stdin(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
-    tokio::time::timeout(QUERY_WAIT, cmd.output()).await.ok()?.ok()
+    tokio::time::timeout(wait, cmd.output()).await.ok()?.ok()
 }
 
 /// The name Android gives the device (Settings > About), if any.
