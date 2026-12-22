@@ -90,4 +90,26 @@ class FingerTest {
         checkChain()
         assertFalse(sent.drop(1).any { it.first })
     }
+
+    @Test
+    fun nothingWaitingGoesOnAfterTheVisit() {
+        // Two quick clicks: the button is up already, the second tap not sent yet.
+        f.press(3f, 3f); f.release(3f, 3f); f.press(4f, 3f); f.release(4f, 3f)
+        f.lift()
+        drain()
+        assertEquals(1, sent.count { it.first })
+        assertTrue(sent.last().last)
+        // A scroll with more to go: it only stops and comes up.
+        sent.clear()
+        f.wheel(50f, 50f, 0f, 60f); f.wheel(50f, 50f, 0f, 60f)
+        f.lift()
+        drain()
+        assertTrue(sent.none { it.y1 > 52f })
+        assertTrue(sent.last().last)
+        checkChain()
+        // And nothing at all when nothing was going on.
+        sent.clear()
+        f.lift()
+        assertTrue(sent.isEmpty())
+    }
 }

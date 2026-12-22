@@ -5,11 +5,14 @@ import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
@@ -21,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,6 +35,7 @@ import java.io.DataInputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 
 data class UniversalState(
     /** The desktop waits for this device: it sits beyond an edge there. */
@@ -53,6 +58,27 @@ class UniversalLink(
     private val main = Handler(Looper.getMainLooper())
     private val kick = Channel<Unit>(Channel.CONFLATED)
     private var job: Job? = null
+    private var watching: Job? = null
+    /** The Wi-Fi and cabled networks up: the desktop is on none of the others. */
+    private val lan: MutableSet<Network> = ConcurrentHashMap.newKeySet()
+
+    private val onDisplay = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {}
+        override fun onDisplayRemoved(id: Int) {}
+        override fun onDisplayChanged(id: Int) {
+            if (id == Display.DEFAULT_DISPLAY) scope.launch { session?.tellStatus() }
+        }
+    }
+    private val onNetwork = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            lan += network
+            kick.trySend(Unit)
+        }
+
+        override fun onLost(network: Network) {
+            lan -= network
+        }
+    }
 
     private val _state = MutableStateFlow(UniversalState(inject = inject()))
     val state: StateFlow<UniversalState> = _state.asStateFlow()
@@ -73,23 +99,17 @@ class UniversalLink(
 
     fun start() {
         if (job?.isActive == true) return
-        (context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager)
-            .registerDisplayListener(object : DisplayManager.DisplayListener {
-                override fun onDisplayAdded(id: Int) {}
-                override fun onDisplayRemoved(id: Int) {}
-                override fun onDisplayChanged(id: Int) {
-                    if (id == Display.DEFAULT_DISPLAY) scope.launch { session?.tellStatus() }
-                }
-            }, main)
+        displays().registerDisplayListener(onDisplay, main)
         runCatching {
-            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                .registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
-                    override fun onAvailable(network: Network) {
-                        kick.trySend(Unit)
-                    }
-                })
+            networks().registerNetworkCallback(
+                NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build(),
+                onNetwork,
+            )
         }
-        scope.launch {
+        watching = scope.launch {
             shizuku.status.collect {
                 if (it == ShizukuStatus.READY) hidBroken = false
                 changed()
@@ -97,6 +117,24 @@ class UniversalLink(
         }
         job = scope.launch { dialForever() }
     }
+
+    /** With the service that started it: nothing is dialled or listened to any more. */
+    fun stop() {
+        if (job == null) return
+        job?.cancel()
+        watching?.cancel()
+        job = null
+        watching = null
+        displays().unregisterDisplayListener(onDisplay)
+        runCatching { networks().unregisterNetworkCallback(onNetwork) }
+        lan.clear()
+        // Ends the read under way, and with it whatever was held.
+        session?.close()
+    }
+
+    private fun displays() = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+
+    private fun networks() = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
     /** What the desktop said on [UniversalHosts.TOPIC]. */
     fun announced(payload: String) {
@@ -125,8 +163,8 @@ class UniversalLink(
     }
 
     private suspend fun dialForever() {
-        var tries = 0
-        while (scope.isActive) {
+        val redial = Redial()
+        while (currentCoroutineContext().isActive) {
             val target = UniversalHosts.load(context)?.takeIf { it.hosts.isNotEmpty() }
             val cfg = settings.load()
             _state.value = _state.value.copy(wanted = target != null)
@@ -135,22 +173,24 @@ class UniversalLink(
                 continue
             }
             var refused = false
+            var upMs: Long? = null
             for (host in target.hosts) {
                 val s = Session(host, target.port)
                 val why = runCatching { s.run(cfg.token, cfg.deviceId, cfg.deviceName) }.exceptionOrNull()
                 s.close()
                 if (s.wasUp) {
-                    tries = 0
+                    upMs = SystemClock.elapsedRealtime() - s.upSince
                     Log.i(TAG, "sealed channel over: ${why?.message}")
                     break
                 }
                 Log.d(TAG, "$host: ${why?.message}")
                 refused = refused || why is UniversalChannel.Refused
             }
-            // A refusal does not mend itself; the network may, and says so ([kick]).
-            val wait = if (refused) RETRY_S.last() else RETRY_S[minOf(tries, RETRY_S.size - 1)]
-            tries++
-            if (withTimeoutOrNull(wait * 1000L) { kick.receive() } != null) tries = 0
+            // The network and the desktop say when they change ([kick]). Away from any Wi-Fi
+            // there is nothing to find by trying again.
+            val wait = redial.after(refused, upMs)
+            val kicked = if (lan.isEmpty()) kick.receive() else withTimeoutOrNull(wait) { kick.receive() }
+            if (kicked != null) redial.reset()
         }
     }
 
@@ -160,10 +200,14 @@ class UniversalLink(
         private var out: OutputStream? = null
         private val hid = arrayOfNulls<OutputStream>(Which.entries.size)
         private var visiting = false
+        private var resting = false
         var wasUp = false
+            private set
+        var upSince = 0L
             private set
 
         fun run(token: String, id: String, name: String) {
+            val before = Process.getThreadPriority(Process.myTid())
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
             try {
                 sock.tcpNoDelay = true
@@ -179,17 +223,24 @@ class UniversalLink(
                     out = output
                 }
                 wasUp = true
+                upSince = SystemClock.elapsedRealtime()
                 session = this
+                // Stopped meanwhile: nobody would close it.
+                if (job == null) return
                 _state.value = _state.value.copy(connected = true)
                 Log.i(TAG, "sealed channel to $host")
                 tellStatus()
                 val reader = UniversalChannel.Reader(keys.desktop, input)
-                sock.soTimeout = IDLE_SILENCE_MS
+                sock.soTimeout = idleSilence()
                 while (true) take(FromDesktop.decode(reader.next()) ?: continue)
             } finally {
                 over()
+                // The thread is of a pool.
+                Process.setThreadPriority(before)
             }
         }
+
+        private fun idleSilence() = if (resting) REST_SILENCE_MS else IDLE_SILENCE_MS
 
         private fun take(m: FromDesktop) {
             when (m) {
@@ -203,7 +254,11 @@ class UniversalLink(
                 }
                 FromDesktop.Leave -> {
                     leave()
-                    sock.soTimeout = IDLE_SILENCE_MS
+                    sock.soTimeout = idleSilence()
+                }
+                is FromDesktop.Rest -> {
+                    resting = m.on
+                    if (!visiting) sock.soTimeout = idleSilence()
                 }
                 is FromDesktop.HidOpen -> open(m)
                 is FromDesktop.HidLine -> write(m.which, m.line)
@@ -293,9 +348,10 @@ class UniversalLink(
         private const val HANDSHAKE_MS = 2_000
         /** The desktop pings every 25 s, and four times a second during a visit. */
         private const val IDLE_SILENCE_MS = 60_000
+        /** On the cable it pings every 10 min. */
+        private const val REST_SILENCE_MS = 660_000
         private const val VISIT_SILENCE_MS = 1_500
         private const val HID_CHECK_MS = 900L
-        private val RETRY_S = longArrayOf(1, 2, 5, 15, 60, 300)
 
         /** The built-in screen in px, as it is turned now. */
         @Suppress("DEPRECATION")

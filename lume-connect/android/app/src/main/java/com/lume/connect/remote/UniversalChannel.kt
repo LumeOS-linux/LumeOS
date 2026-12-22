@@ -177,6 +177,8 @@ sealed interface FromDesktop {
     class HidLine(val which: Which, val line: ByteArray) : FromDesktop
     data class HidClose(val which: Which) : FromDesktop
     data class Ping(val n: Int) : FromDesktop
+    /** On the cable, which is what the desktop uses: next to no signs of life meanwhile. */
+    data class Rest(val on: Boolean) : FromDesktop
 
     companion object {
         const val SHIFT = 1
@@ -200,6 +202,7 @@ sealed interface FromDesktop {
                 0x07 -> if (size < 1) null else which()?.let { HidLine(it, rest()) }
                 0x08 -> if (size != 1) null else which()?.let(::HidClose)
                 0x09 -> if (size != 4) null else Ping(p.int)
+                0x0a -> if (size != 1) null else Rest(p.get().toInt() != 0)
                 else -> null
             }
         }

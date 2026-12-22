@@ -64,6 +64,7 @@ class LumeForegroundService : Service() {
 
     override fun onDestroy() {
         (application as LumeApp).routines.engine.stop()
+        (application as LumeApp).universal.stop()
         scope.cancel()
         super.onDestroy()
     }

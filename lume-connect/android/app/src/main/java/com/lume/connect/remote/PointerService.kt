@@ -38,6 +38,8 @@ class PointerService : AccessibilityService() {
     private val main = Handler.createAsync(Looper.getMainLooper())
     private var cursor: Cursor? = null
     private var buttons = 0
+    /** Keys down in a field, as the desktop names them. */
+    private val held = mutableSetOf<Int>()
     private var stroke: GestureDescription.StrokeDescription? = null
     private val finger = Finger(::perform)
 
@@ -59,8 +61,7 @@ class PointerService : AccessibilityService() {
     private fun gone() {
         if (instance !== this) return
         instance = null
-        cursor?.remove()
-        cursor = null
+        over()
         (application as LumeApp).universal.changed()
     }
 
@@ -76,17 +77,23 @@ class PointerService : AccessibilityService() {
     private fun handle(m: FromDesktop) {
         when (m) {
             FromDesktop.Enter -> if (cursor == null) cursor = Cursor(this).takeIf(Cursor::show)
-            FromDesktop.Leave -> {
-                if (buttons != 0) finger.lift()
-                buttons = 0
-                cursor?.remove()
-                cursor = null
-            }
+            FromDesktop.Leave -> over()
             is FromDesktop.Pointer -> pointer(m)
             is FromDesktop.Text -> type(m.text)
             is FromDesktop.Key -> key(m)
             else -> {}
         }
+    }
+
+    /** The visit is over, however: nothing of it is still down or to come. */
+    private fun over() {
+        // Also with no button down: a second tap or a scroll may be waiting its turn.
+        finger.lift()
+        buttons = 0
+        held.toList().forEach { key(FromDesktop.Key(it, 0, false)) }
+        held.clear()
+        cursor?.remove()
+        cursor = null
     }
 
     private fun pointer(m: FromDesktop.Pointer) {
@@ -172,6 +179,7 @@ class PointerService : AccessibilityService() {
                 return
             }
         }
+        if (k.pressed) held += k.code else held -= k.code
         val t = SystemClock.uptimeMillis()
         val action = if (k.pressed) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP
         field.sendKeyEvent(
