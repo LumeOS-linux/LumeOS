@@ -95,6 +95,38 @@ pub fn commands_agents(name: &str) -> bool {
         || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
 }
 
+/// Why the Dive keeps its hands off file managers and file dialogs, for the user and for the model:
+/// there it would reach any file, the one with its own permissions too.
+pub const FILES_OFF: &str = "Ainda não mexo no gerenciador de arquivos nem na janela de salvar. Posso abrir e rolar.";
+
+/// The same for its own window and settings.
+pub const SETTINGS_OFF: &str = "Não mexo nas minhas próprias configurações: só você muda isso, na minha janela.";
+
+/// Whether an `app_id`, an X11 class or a program name is the Dive's own window.
+pub fn is_own_window(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("lume-dive") || name.contains("lumeos.dive")
+}
+
+/// Whether an `app_id`, an X11 class or a program name is a file manager or a file dialog. Where it
+/// will be after the next key cannot be told, so it is all of it and not only some folders. Fixed
+/// for the same reason as [`is_terminal`]; the Dive may still open, focus and scroll these.
+pub fn manages_files(name: &str) -> bool {
+    const PARTS: [&str; 16] = [
+        "lume-files", "lumeos.files", "xdg-desktop-portal", "nautilus", "gnome.files", "kde.dolphin",
+        "thunar", "pcmanfm", "cosmic-files", "cosmicfiles", "doublecmd", "krusader", "spacefm", "worker-fm", "filezilla", "zenity",
+    ];
+    const WORDS: [&str; 6] = ["nemo", "caja", "dolphin", "kdialog", "peony", "xfe"];
+    let name = name.to_lowercase();
+    PARTS.iter().any(|part| name.contains(part)) || name.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
+/// Whether a title or a text to type names the settings file of the Dive or its folder.
+pub fn names_settings(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("dive.json") || text.contains(".config/lumeos")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +176,28 @@ mod tests {
         for name in ["", "firefox", "google-chrome", "asterly-graphee", "lume-files", "lume-edit", "steam", "org.gnome.TextEditor", "zoom", "app.drey.Warp"] {
             assert!(!commands_agents(name), "{name}");
         }
+    }
+
+    #[test]
+    fn knows_where_it_could_reach_its_own_settings() {
+        for name in [
+            "org.lumeos.Files", "org.lumeos.Files.Chooser", "lume-files", "org.gnome.Nautilus", "org.kde.dolphin",
+            "dolphin", "Thunar", "nemo", "pcmanfm-qt", "com.system76.CosmicFiles", "xdg-desktop-portal-gtk", "caja",
+        ] {
+            assert!(manages_files(name), "{name}");
+        }
+        for name in ["", "firefox", "lume-edit", "org.lumeos.Edit", "org.lumeos.Settings", "lume-settings", "steam", "asterly-graphee", "profiles"] {
+            assert!(!manages_files(name), "{name}");
+        }
+        assert!(is_own_window("org.lumeos.Dive") && is_own_window("lume-dived") && !is_own_window("org.lumeos.Files"));
+        // what the user reads names no file and no folder
+        for said in [FILES_OFF, SETTINGS_OFF] {
+            assert!(!["/", ".json", "config", "lumeos"].iter().any(|part| said.contains(part)), "{said}");
+        }
+        for text in ["dive.json - Lume Edit", "● Dive.JSON", "~/.config/lumeos", "/home/x/.config/lumeos/dive.json"] {
+            assert!(names_settings(text), "{text}");
+        }
+        assert!(!names_settings("LumeOS - Mozilla Firefox") && !names_settings("drive.json.txt"));
     }
 
     #[test]

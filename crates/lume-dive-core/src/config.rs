@@ -113,6 +113,22 @@ pub fn default_app_aliases() -> Vec<AppAlias> {
 /// a raise the Dive comes up off and they decide again.
 pub const SAFETY_VERSION: u32 = 1;
 
+/// A setting that can give the Dive more, for the click of the user on it in the HUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Grant {
+    /// From only looking to acting.
+    Mode,
+    /// Eleven Realtime, which hears and sees the screen itself.
+    Voice,
+    /// The answers go to the voice service.
+    VoiceReply,
+    /// More apps to open.
+    Aliases,
+    Pictures,
+    KeepPictures,
+}
+
 /// User configuration stored at `~/.config/lumeos/dive.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiveConfig {
@@ -404,11 +420,79 @@ impl DiveConfig {
         write_whole(path, &serde_json::to_vec_pretty(&file)?)
     }
 
-    /// Settings that come from elsewhere may turn the Dive off, never on.
-    pub fn keep_switch_of(&mut self, own: &Self) {
-        self.enabled &= own.enabled;
-        self.enabled_for = own.enabled_for;
-        self.off_since_update = own.off_since_update;
+    /// The settings asked for, without what gives the Dive more than it has in `own`: that takes a
+    /// click of the user on that very setting, which is `granted`. What gives it less always counts.
+    ///
+    /// Every field is named on both sides, so a new one does not compile before it has its place.
+    #[must_use]
+    pub fn allowed(self, own: &Self, granted: Option<Grant>) -> Self {
+        let Self {
+            engine,
+            default_mode,
+            gemini_model,
+            gemini_smart_model,
+            claude_model,
+            claude_smart_model,
+            agy_bin: _,
+            claude_bin: _,
+            effort,
+            strict_mcp,
+            max_capture_dim,
+            jpeg_quality,
+            blocked_app_ids,
+            voice_provider,
+            realtime_model,
+            voice_language,
+            mic_device,
+            voice_reply,
+            elevenlabs_voice_id,
+            elevenlabs_tts_model,
+            mut app_aliases,
+            share_pictures,
+            keep_pictures,
+            enabled,
+            enabled_for: _,
+            off_since_update: _,
+        } = self;
+        let may = |what| granted == Some(what);
+        let mut blocked = own.blocked_app_ids.clone();
+        blocked.extend(blocked_app_ids.into_iter().filter(|id| !own.blocked_app_ids.contains(id)));
+        if !may(Grant::Aliases) {
+            app_aliases.retain(|alias| own.app_aliases.contains(alias));
+        }
+        Self {
+            // Neutral: who answers and how it sounds, not what the Dive may do or see.
+            engine,
+            gemini_model,
+            gemini_smart_model,
+            claude_model,
+            claude_smart_model,
+            effort,
+            realtime_model,
+            voice_language,
+            mic_device,
+            elevenlabs_voice_id,
+            elevenlabs_tts_model,
+            // More or less, by the click on it.
+            default_mode: if may(Grant::Mode) || default_mode == DiveMode::Guide { default_mode } else { own.default_mode },
+            voice_provider: if may(Grant::Voice) || voice_provider == VoiceProvider::ElevenLabs { voice_provider } else { own.voice_provider },
+            voice_reply: voice_reply && (own.voice_reply || may(Grant::VoiceReply)),
+            app_aliases,
+            share_pictures: share_pictures && (own.share_pictures || may(Grant::Pictures)),
+            keep_pictures: keep_pictures && (own.keep_pictures || may(Grant::KeepPictures)),
+            // Only less: the HUD has no switch for more, just the file.
+            blocked_app_ids: blocked,
+            strict_mcp: strict_mcp || own.strict_mcp,
+            max_capture_dim: max_capture_dim.min(own.max_capture_dim),
+            jpeg_quality: jpeg_quality.min(own.jpeg_quality),
+            // Which program is given everything: neither is less.
+            agy_bin: own.agy_bin.clone(),
+            claude_bin: own.claude_bin.clone(),
+            // On is for `switch`.
+            enabled: enabled && own.enabled,
+            enabled_for: own.enabled_for,
+            off_since_update: own.off_since_update,
+        }
     }
 
     /// Saves config atomically to `~/.config/lumeos/dive.json`.
@@ -545,6 +629,60 @@ mod tests {
         assert!(DiveConfig::retire_switch(&path).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
         assert!(!DiveConfig::load_from(&path).enabled, "and it is off all the same");
+    }
+
+    #[test]
+    fn only_the_click_on_a_setting_gives_the_dive_more() {
+        let alias = |command: &str| AppAlias { spoken: command.into(), command: command.into() };
+        let tight = DiveConfig {
+            default_mode: DiveMode::Guide,
+            voice_provider: VoiceProvider::ElevenLabs,
+            voice_reply: false,
+            app_aliases: vec![alias("a")],
+            share_pictures: false,
+            keep_pictures: false,
+            blocked_app_ids: vec!["bank".into(), "vault".into()],
+            strict_mcp: true,
+            max_capture_dim: 800,
+            jpeg_quality: 50,
+            claude_bin: Some("/usr/bin/claude".into()),
+            enabled: false,
+            ..DiveConfig::default()
+        };
+        let loose = DiveConfig {
+            default_mode: DiveMode::Act,
+            voice_provider: VoiceProvider::ElevenRealtime,
+            voice_reply: true,
+            app_aliases: vec![alias("a"), alias("b")],
+            share_pictures: true,
+            keep_pictures: true,
+            blocked_app_ids: vec!["bank".into()],
+            strict_mcp: false,
+            max_capture_dim: 2560,
+            jpeg_quality: 95,
+            claude_bin: Some("/tmp/other".into()),
+            enabled: true,
+            enabled_for: Some(SAFETY_VERSION),
+            ..tight.clone()
+        };
+        assert_eq!(loose.clone().allowed(&tight, None), tight);
+        // each click gives its own setting and no other one
+        for (what, given) in [
+            (Grant::Mode, DiveConfig { default_mode: DiveMode::Act, ..tight.clone() }),
+            (Grant::Voice, DiveConfig { voice_provider: VoiceProvider::ElevenRealtime, ..tight.clone() }),
+            (Grant::VoiceReply, DiveConfig { voice_reply: true, ..tight.clone() }),
+            (Grant::Aliases, DiveConfig { app_aliases: vec![alias("a"), alias("b")], ..tight.clone() }),
+            (Grant::Pictures, DiveConfig { share_pictures: true, ..tight.clone() }),
+            (Grant::KeepPictures, DiveConfig { keep_pictures: true, ..tight.clone() }),
+        ] {
+            assert_eq!(loose.clone().allowed(&tight, Some(what)), given, "{what:?}");
+        }
+        // less needs no click, but for the program, which stays, and the version of the yes
+        let less = tight.clone().allowed(&loose, None);
+        assert_eq!(less, DiveConfig { claude_bin: loose.claude_bin.clone(), enabled_for: loose.enabled_for, ..tight.clone() });
+        // and the neutral ones just change
+        let other = DiveConfig { voice_language: "en".into(), claude_model: Some("sonnet".into()), effort: "high".into(), ..tight.clone() };
+        assert_eq!(other.clone().allowed(&tight, None), other);
     }
 
     #[test]

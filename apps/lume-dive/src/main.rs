@@ -30,7 +30,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{Canvas, mouse_area, svg, text_input};
 use cosmic::{Application, Element, executor};
-use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
+use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, Grant, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{ClientRequest, DaemonEvent, DivePhase, DiveStatus};
 use lume_ui::palette::Palette;
@@ -45,7 +45,7 @@ use panel::{Drag, HoldCursor, Panel};
 
 const PILL_H: f32 = 40.0;
 const SETTINGS_W: f32 = 468.0;
-const SETTINGS_H: f32 = 582.0;
+const SETTINGS_H: f32 = 614.0;
 const BUBBLE_MAX_W: f32 = 420.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
 /// On top of that, the time it takes to read a longer answer.
@@ -747,6 +747,14 @@ impl DiveApp {
         }
     }
 
+    /// The user clicked the setting `what`, which may give the Dive more.
+    fn push_grant(&self, what: Grant) -> Task<Msg> {
+        let config = self.config.clone();
+        cosmic::task::future(async move {
+            Msg::RequestResult(send_request(ClientRequest::Grant { what, config }).await)
+        })
+    }
+
     fn push_config_update(&self) -> Task<Msg> {
         let cfg = self.config.clone();
         cosmic::task::future(async move {
@@ -759,6 +767,10 @@ const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
 
 /// The button under the notice that the Dive is off, with the space above it.
 const TURN_ON_H: f32 = 46.0;
+
+/// Shown in the settings while the Dive is off: the flag that made the apps do it is not taken back,
+/// because a screen reader may need it by now.
+const STILL_LISTED: &str = "If it was on before, apps keep listing their buttons inside this computer until you sign out. Dive does not read them.";
 
 /// How long an answer stays: long enough to read it.
 fn bubble_ttl(text: &str) -> Duration {
@@ -1032,7 +1044,7 @@ impl Application for DiveApp {
             Msg::SelectMode(mode) => {
                 self.config.default_mode = mode;
                 self.status.mode = mode;
-                return self.push_config_update();
+                return self.push_grant(Grant::Mode);
             }
             Msg::SelectFastModel(model) => {
                 match self.config.engine {
@@ -1054,7 +1066,7 @@ impl Application for DiveApp {
             }
             Msg::SelectVoiceProvider(provider) => {
                 self.config.voice_provider = provider;
-                return self.push_config_update();
+                return self.push_grant(Grant::Voice);
             }
             Msg::SelectVoiceId(voice_id) => {
                 self.config.elevenlabs_voice_id = voice_id;
@@ -1197,7 +1209,7 @@ impl Application for DiveApp {
                     self.config.app_aliases.push(AppAlias { spoken, command });
                     self.alias_spoken_input.clear();
                     self.alias_cmd_input.clear();
-                    return self.push_config_update();
+                    return self.push_grant(Grant::Aliases);
                 }
             }
             Msg::RemoveAppAlias(idx) => {
@@ -1224,7 +1236,7 @@ impl Application for DiveApp {
                 let next = !self.config.voice_reply;
                 self.config.voice_reply = next;
                 self.status.voice_reply = next;
-                return self.push_config_update();
+                return self.push_grant(Grant::VoiceReply);
             }
             Msg::ToggleEnabled => {
                 // The daemon answers with the settings: until then nothing is on.
@@ -1235,11 +1247,11 @@ impl Application for DiveApp {
             }
             Msg::ToggleSharePictures => {
                 self.config.share_pictures = !self.config.share_pictures;
-                return self.push_config_update();
+                return self.push_grant(Grant::Pictures);
             }
             Msg::ToggleKeepPictures => {
                 self.config.keep_pictures = !self.config.keep_pictures;
-                return self.push_config_update();
+                return self.push_grant(Grant::KeepPictures);
             }
             Msg::ToggleSettings => {
                 self.settings_open = !self.settings_open;
@@ -1831,7 +1843,7 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
-        let off_notice = self.off_text().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+        let off_notice = self.off_text().map(|off| format!("{off}\n{STILL_LISTED}")).map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
 
         let pictures_row = row![
             section_label("Picture"),

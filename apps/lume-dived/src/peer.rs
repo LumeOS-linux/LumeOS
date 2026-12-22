@@ -60,7 +60,7 @@ impl Peer {
             (Self::Model, _) => Some(NOT_FOR_MODELS),
             (
                 Self::Other,
-                R::UpdateConfig { .. } | R::SetControl { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
+                R::UpdateConfig { .. } | R::SetControl { .. } | R::Grant { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
             _ => None,
         }
@@ -150,7 +150,7 @@ fn cgroup(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lume_dive_core::config::{DiveConfig, DiveEngine};
+    use lume_dive_core::config::{DiveConfig, DiveEngine, Grant};
     use lume_wm::DiveMode;
 
     #[test]
@@ -252,6 +252,7 @@ mod tests {
         for req in [
             R::SetControl { on: true },
             R::SetControl { on: false },
+            R::Grant { what: Grant::Mode, config: DiveConfig::default() },
             R::SetMode { mode: DiveMode::Act },
             R::SetMode { mode: DiveMode::Guide },
             R::SetEngine { engine: DiveEngine::Claude },
@@ -264,6 +265,7 @@ mod tests {
         for req in [
             settings,
             R::SetControl { on: true },
+            R::Grant { what: Grant::Pictures, config: DiveConfig::default() },
             R::Subscribe,
             R::GetConfig,
             R::SetMode { mode: DiveMode::Act },

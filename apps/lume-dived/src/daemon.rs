@@ -18,14 +18,15 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
-    DiveConfig, DiveEngine, VoiceProvider,
+    DiveConfig, DiveEngine, Grant, VoiceProvider,
 };
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
 use lume_dive_core::safety::{
-    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+    AGENTS_OFF, FILES_OFF, SETTINGS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_own_window, is_terminal,
+    is_window_blocked, manages_files, names_settings,
 };
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
@@ -587,6 +588,7 @@ const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
+const BY_CLICK: &str = "refused: only a click in the settings of Lume Dive gives it more";
 const OFF_SINCE_UPDATE: &str = "Its safety rules changed in this update, so it came up off.";
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
@@ -835,6 +837,45 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     Ok(())
 }
 
+/// Takes the settings the HUD sends. What gives the Dive more counts only for the one the user
+/// clicked (`DiveConfig::allowed`): a HUD from before an update sends all it knows with each.
+async fn update_config(shared: &Arc<Mutex<SharedState>>, asked: DiveConfig, granted: Option<Grant>) -> DaemonReply {
+    let mut st = shared.lock().await;
+    let config = asked.allowed(&st.config, granted);
+    let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
+    if st.config.engine != config.engine {
+        st.engine_notice_given = false;
+    }
+    st.status.engine = config.engine.answering().0;
+    st.status.voice_reply = config.voice_reply;
+    // Act is by the click on it, also when it is what was saved and the Dive only looks for now.
+    let clicked = granted == Some(Grant::Mode) || config.default_mode == DiveMode::Guide;
+    let mode = if clicked { config.default_mode } else { st.status.mode };
+    st.allow(mode, config.enabled);
+    if !config.voice_reply
+        && let Some(tts) = st.tts_cancel.take()
+    {
+        let _ = tts.send(true);
+    }
+    if config.share_pictures != st.config.share_pictures {
+        let cache = st.screen_cache.clone();
+        tokio::spawn(async move { cache.invalidate().await });
+    }
+    st.config = config.clone();
+    let _ = session::save_config(&st.config, &st.settings_file);
+    if worker_changed {
+        st.worker_pool
+            .recycle_and_prewarm(config.clone());
+    }
+    st.broadcast_status();
+    let _ = st
+        .events_tx
+        .send(DaemonEvent::ConfigUpdated { config: config.clone() });
+    drop(st);
+    rest(shared).await;
+    DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
+}
+
 /// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
 /// and so does the next start.
 async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
@@ -904,42 +945,14 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             let st = shared.lock().await;
             DaemonReply::ok_payload(serde_json::to_value(&st.config).unwrap_or_default())
         }
-        ClientRequest::UpdateConfig { mut config } => {
-            let mut st = shared.lock().await;
-            config.keep_switch_of(&st.config);
-            let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
-            if st.config.engine != config.engine {
-                st.engine_notice_given = false;
-            }
-            st.status.engine = config.engine.answering().0;
-            st.status.voice_reply = config.voice_reply;
-            st.allow(config.default_mode, config.enabled);
-            if !config.voice_reply
-                && let Some(tts) = st.tts_cancel.take()
-            {
-                let _ = tts.send(true);
-            }
-            if config.share_pictures != st.config.share_pictures {
-                let cache = st.screen_cache.clone();
-                tokio::spawn(async move { cache.invalidate().await });
-            }
-            st.config = config.clone();
-            let _ = session::save_config(&st.config, &st.settings_file);
-            if worker_changed {
-                st.worker_pool
-                    .recycle_and_prewarm(config.clone());
-            }
-            st.broadcast_status();
-            let _ = st
-                .events_tx
-                .send(DaemonEvent::ConfigUpdated { config: config.clone() });
-            drop(st);
-            rest(shared).await;
-            DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
-        }
+        ClientRequest::UpdateConfig { config } => update_config(shared, config, None).await,
+        ClientRequest::Grant { what, config } => update_config(shared, config, Some(what)).await,
         ClientRequest::SetControl { on } => set_control(shared, on).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
+            if mode == DiveMode::Act && st.status.mode != mode {
+                return DaemonReply::err(BY_CLICK);
+            }
             let enabled = st.config.enabled;
             st.allow(mode, enabled);
             st.broadcast_status();
@@ -970,6 +983,9 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
         }
         ClientRequest::SetVoiceReply { enabled } => {
             let mut st = shared.lock().await;
+            if enabled && !st.config.voice_reply {
+                return DaemonReply::err(BY_CLICK);
+            }
             st.status.voice_reply = enabled;
             st.config.voice_reply = enabled;
             if !enabled
@@ -1539,9 +1555,18 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     } else if names.is_none() {
         // Before the next one, which still lets the Dive scroll and focus.
         Some(UNKNOWN_PROGRAM)
+    } else if known.iter().any(|n| commands_agents(n)) {
+        Some(AGENTS_OFF)
+    } else if names_settings(&w.title) || known.iter().any(|n| is_own_window(n)) {
+        Some(SETTINGS_OFF)
     } else {
-        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
+        known.iter().any(|n| manages_files(n)).then_some(FILES_OFF)
     }
+}
+
+/// Whether the Dive may still focus and scroll a window it may not click or type in for `why`.
+pub(crate) fn may_look_at(why: &str) -> bool {
+    [AGENTS_OFF, FILES_OFF, SETTINGS_OFF].contains(&why)
 }
 
 /// The window of an app the user asked for by name, by its `app_id` or title. Never one that may be
@@ -1550,7 +1575,7 @@ fn open_window<'a>(wm: &'a WmState, names: &[String]) -> Option<&'a lume_wm::WmW
     wm.windows.iter().find(|w| {
         let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.to_ascii_lowercase());
         names.iter().any(|name| app.contains(name) || title.contains(name))
-            && hands_off(w).is_none_or(|why| why == AGENTS_OFF)
+            && hands_off(w).is_none_or(may_look_at)
     })
 }
 
@@ -1566,7 +1591,7 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
     else {
         return None;
     };
-    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| *why != AGENTS_OFF)
+    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| !may_look_at(why))
 }
 
 /// The windows as they are now, and not as the last event left them.
@@ -2578,6 +2603,9 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
         return Err(PRESSED_ALONE.into());
     }
+    if ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { text } if names_settings(text))) {
+        return Err(SETTINGS_OFF.into());
+    }
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
     let focused = wm
@@ -2590,7 +2618,7 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
     let only_scrolls =
         ops.iter().all(|op| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. }));
     let refused =
-        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && *why == AGENTS_OFF));
+        |w: &lume_wm::WmWindow| hands_off(w).filter(|why| !(only_scrolls && may_look_at(why)));
     let mut target: Option<&lume_wm::WmWindow> = None;
     let mut needs_focused = false;
     let mut keys = false;
@@ -3105,6 +3133,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 mod tests {
     use super::*;
     use crate::brake::Touch;
+    use crate::sources::code_in;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::{GEMINI_OFF, SAFETY_VERSION};
     use lume_wm::{WmWindow, WmWorkspace};
@@ -3477,6 +3506,85 @@ mod tests {
         assert!(dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await.ok);
         assert!(!shared.lock().await.config.enabled);
         assert_eq!(saved(&file)["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn the_settings_never_turn_the_dive_on() {
+        let (sock, _) = fake_comp("old-hole", "ok");
+        let shared = acting(&sock);
+        shared.lock().await.config.enabled = false;
+        let config = DiveConfig { enabled: true, ..DiveConfig::default() };
+        let _ = dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await;
+        assert!(!shared.lock().await.config.enabled);
+    }
+
+    #[tokio::test]
+    async fn from_looking_to_acting_takes_the_click_on_it() {
+        let (sock, _) = fake_comp("looking", "ok");
+        let shared = acting(&sock);
+        let act = DiveConfig { enabled: true, default_mode: DiveMode::Act, ..DiveConfig::default() };
+        let mode = async || shared.lock().await.mode();
+        assert!(dispatch_request(ClientRequest::SetMode { mode: DiveMode::Guide }, &shared).await.ok);
+        // Act is still what was saved, and any other setting sends it along
+        assert!(dispatch_request(ClientRequest::UpdateConfig { config: act.clone() }, &shared).await.ok);
+        assert_eq!(mode().await, DiveMode::Guide);
+        let refused = dispatch_request(ClientRequest::SetMode { mode: DiveMode::Act }, &shared).await;
+        assert_eq!((refused.error.as_deref(), mode().await), (Some(BY_CLICK), DiveMode::Guide));
+        assert!(dispatch_request(ClientRequest::Grant { what: Grant::Pictures, config: act.clone() }, &shared).await.ok);
+        assert_eq!(mode().await, DiveMode::Guide);
+        assert!(dispatch_request(ClientRequest::Grant { what: Grant::Mode, config: act }, &shared).await.ok);
+        assert_eq!(mode().await, DiveMode::Act);
+        let voice = dispatch_request(ClientRequest::SetVoiceReply { enabled: true }, &shared).await;
+        assert_eq!(voice.error.as_deref(), Some(BY_CLICK));
+    }
+
+    #[tokio::test]
+    async fn it_does_not_click_or_type_where_it_could_give_itself_more() {
+        let own = |app: &str, title: &str| WmWindow { title: title.into(), ..window("1", app, (0, 0, 800, 600), true) };
+        let click = || vec![DiveInputOp::PointerClick { x: Some(9.0), y: Some(9.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+        let types = |text: &str| vec![DiveInputOp::TypeText { text: text.into() }];
+        let (sock, seen) = fake_comp("own-settings", "ok");
+        for mode in [DiveMode::Act, DiveMode::Guide] {
+            for (app, title, why) in [
+                ("org.lumeos.Dive", "Lume Dive", SETTINGS_OFF),
+                ("org.lumeos.Files", "Home", FILES_OFF),
+                ("org.lumeos.Files.Chooser", "Open", FILES_OFF),
+                ("org.gnome.Nautilus", "lumeos", FILES_OFF),
+                ("org.lumeos.Edit", "dive.json - Lume Edit", SETTINGS_OFF),
+                ("libreoffice-writer", "dive.json", SETTINGS_OFF),
+            ] {
+                let shared = acting(&sock);
+                {
+                    let mut st = shared.lock().await;
+                    st.status.mode = mode;
+                    st.wm_state.windows = vec![own(app, title)];
+                }
+                for ops in [click(), key(), types("x")] {
+                    let refused = Brake::admit(&shared, &Action::Input(&ops)).await.unwrap_err();
+                    assert_eq!(refused, if mode == DiveMode::Act { why } else { STOPPED }, "{app}: {ops:?}");
+                }
+                // it may still read down the page
+                let scroll = [DiveInputOp::PointerScroll { dx: 0.0, dy: 10.0 }];
+                assert_eq!(Brake::admit(&shared, &Action::Input(&scroll)).await.is_ok(), mode == DiveMode::Act, "{app}");
+            }
+        }
+        // nor does it type the name of the file anywhere, for a dialog of the app itself
+        let shared = acting(&sock);
+        for text in ["~/.config/lumeos/dive.json", "Dive.json"] {
+            assert_eq!(Brake::admit(&shared, &Action::Input(&types(text))).await.unwrap_err(), SETTINGS_OFF);
+        }
+        shared.lock().await.wm_state.windows = vec![own("org.lumeos.Edit", "carta.txt - Lume Edit")];
+        assert!(Brake::admit(&shared, &Action::Input(&types("Querida Ana"))).await.is_ok(), "writing still works");
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[test]
+    fn the_settings_app_has_nothing_of_the_dive_to_loosen() {
+        let code = code_in("../lume-settings/src");
+        assert!(code.len() > 20, "{} files", code.len());
+        for (name, code) in &code {
+            assert!(!["dive.json", "lume_dive", "lume-dive.sock"].iter().any(|way| code.contains(way)), "{name}");
+        }
     }
 
     #[tokio::test]

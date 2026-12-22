@@ -76,10 +76,13 @@ pub enum ClientRequest {
     /// Query full [`DiveConfig`].
     GetConfig,
     /// Update and persist [`DiveConfig`] live without restarting the daemon.
-    /// It may turn the Dive off, never on: that is [`ClientRequest::SetControl`].
+    /// It may give the Dive less, never more: that is [`ClientRequest::SetControl`] and
+    /// [`ClientRequest::Grant`].
     UpdateConfig { config: crate::config::DiveConfig },
     /// The user clicked "Control" in the HUD: whether the Dive may act.
     SetControl { on: bool },
+    /// The user clicked the setting `what` in the HUD. Of `config` only that one may give more.
+    Grant { what: crate::config::Grant, config: crate::config::DiveConfig },
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).
     Prompt {
         text: String,
@@ -88,7 +91,7 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         engine: Option<DiveEngine>,
     },
-    /// Switch active operating mode (`guide` or `act`).
+    /// Switch active operating mode. From `act` to `guide` only: the other way is a `Grant`.
     SetMode { mode: DiveMode },
     /// Switch active subscription AI backend (`gemini` or `claude`).
     SetEngine { engine: DiveEngine },
@@ -99,6 +102,7 @@ pub enum ClientRequest {
     /// Toggle live microphone streaming on/off.
     VoiceToggle,
     /// Toggle ElevenLabs Flash v2.5 spoken TTS replies on/off.
+    /// Off only: on is a `Grant`.
     SetVoiceReply { enabled: bool },
     /// Toggle HUD visibility on the active `lume-dive` overlay.
     HudToggle,
