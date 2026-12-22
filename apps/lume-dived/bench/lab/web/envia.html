@@ -6,6 +6,9 @@
 // caixas: six boxes of one figure; the caret goes on by itself, and the sixth sends and empties them all.
 // mascara: ___-___ takes six figures, sends by itself and goes back to the mask.
 // valor: R$ 0,00 fills from the cents, sends by itself at the fifth figure and goes back to R$ 0,00.
+// some, someenvia: a field of a conversation that shows the whole text and empties `ms` after its last letter. With `some` nothing goes; with `someenvia` that is the page sending it.
+// carrinho: the button puts one in the cart and turns into "Adicionar mais um", in the same place.
+// comum: a plain conversation, for the time of a sending: Enter sends, empties, and the field stays.
 // tarde: an ordinary field that shows nothing for 600 ms after the first letter, and then all of it. Ctrl+A meanwhile finds it empty.
 // ocupada: the whole page stands still for 600 ms at the first letter, and then does all that waited, in its order.
 const how = params.get('como'), $ = s => document.querySelector(s), took = v => { lab('took', {text: v}); all.insertAdjacentHTML('beforeend', '<p></p>'); all.lastChild.textContent = v };
@@ -41,6 +44,19 @@ if (how == 'valor') {
   t.addEventListener('beforeinput', e => { e.preventDefault(); if (t.selectionEnd - t.selectionStart >= t.value.length) has = ''; if (e.inputType.startsWith('delete')) has = has.slice(0, -1);
     for (const c of e.data || '') if (/\d/.test(c)) { has += c; if (has.length == 5) { const v = has; has = ''; took(v) } } show() });
   show();
+}
+if (how == 'some' || how == 'someenvia') {
+  box.innerHTML = field('Mensagem', 'id=t'); let last, gone = 0;
+  t.oninput = () => { clearTimeout(last); if (t.value.endsWith('.') && !gone) last = setTimeout(() => { const v = t.value; gone = how == 'some'; t.value = ''; if (how == 'someenvia') took(v); else lab('lost', {text: v}) }, +params.get('ms')) };
+  t.onkeydown = e => { if (e.key == 'Enter') { e.preventDefault(); if (t.value) took(t.value); else lab('empty'); t.value = '' } };
+}
+if (how == 'carrinho') {
+  let n = 0; box.innerHTML = '<p>Caderno sem pauta</p><button id=go style="width:16em">Adicionar ao carrinho</button><p id=n>Carrinho: 0</p>';
+  $('#go').onclick = () => { $('#n').textContent = 'Carrinho: ' + ++n; $('#go').textContent = 'Adicionar mais um'; lab('took', {text: 'item'}) };
+}
+if (how == 'comum') {
+  box.innerHTML = field('Mensagem', 'id=t');
+  t.onkeydown = e => { if (e.key == 'Enter') { e.preventDefault(); if (!t.value) return lab('empty'); took(t.value); t.value = '' } };
 }
 if (how == 'ocupada') {
   box.innerHTML = field('Motivo da visita', 'id=t'); let stood = 0;
