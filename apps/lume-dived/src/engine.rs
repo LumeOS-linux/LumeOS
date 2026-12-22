@@ -203,7 +203,12 @@ pub async fn run_subscription_turn(
     });
     let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
     payload.push('\n');
-    let sent = tokio::time::timeout(SILENCE, stdin.write_all(payload.as_bytes())).await;
+    let ends_at = tokio::time::Instant::now() + LONGEST;
+    let sent = tokio::time::timeout(SILENCE, async {
+        stdin.write_all(payload.as_bytes()).await?;
+        stdin.flush().await
+    })
+    .await;
     if let Err(err) = sent.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
         let _ = child.kill().await;
         let _ = tx
@@ -214,7 +219,6 @@ pub async fn run_subscription_turn(
             .await;
         return;
     }
-    let _ = stdin.flush().await;
     drop(stdin);
 
     let stdout = match child.stdout.take() {
@@ -244,7 +248,6 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
-    let ends_at = tokio::time::Instant::now() + LONGEST;
 
     loop {
         let quiet_until = tokio::time::Instant::now() + SILENCE;

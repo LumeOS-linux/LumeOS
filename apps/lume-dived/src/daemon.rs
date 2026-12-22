@@ -862,6 +862,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
         }
         ClientRequest::McpWindowAction { action } => {
+            let epoch = task_gen(shared).await;
             let comp = {
                 let st = shared.lock().await;
                 if !st.config.enabled {
@@ -880,6 +881,10 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             if !is_allowed_window_action(&action) {
                 trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
                 return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
+            }
+            // A stop while the windows were read again.
+            if !shared.lock().await.may_act(epoch) {
+                return DaemonReply::err(STOPPED);
             }
             match comp.send_action(action).await {
                 Ok(()) => DaemonReply::ok(),
@@ -1066,16 +1071,51 @@ fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
     if runs_others(&exe) {
         let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).ok()?;
         let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
-        if args.is_empty() {
-            return None;
-        }
-        // The script or app it runs, by its name and by its folder (`/usr/lib/code/main.js`).
-        for arg in args {
-            let value = if arg.starts_with('-') { arg.split_once('=').map_or("", |(_, v)| v) } else { &arg };
-            names.extend(value.rsplit('/').take(2).filter(|n| !n.is_empty()).map(str::to_string));
-        }
+        names.extend(names_in(&exe, &args)?);
     }
     names.push(exe);
+    Some(names)
+}
+
+/// What a runtime was started to run, by its name and by the folders it was installed in. The
+/// documents it opens say nothing: `~/rio/viagem.epub` is no terminal. `None` when the command line
+/// does not tell.
+fn names_in(runtime: &str, args: &[std::borrow::Cow<str>]) -> Option<Vec<String>> {
+    const INSTALLED: [&str; 7] = ["/usr/", "/opt/", "/app/", "/snap/", "/nix/", "/var/lib/flatpak/", "/tmp/.mount_"];
+    const CODE: [&str; 9] = [".asar", ".js", ".mjs", ".cjs", ".py", ".jar", ".sh", ".pl", ".rb"];
+    const NAMED: [&str; 5] = ["--class", "--app-id", "--name", "--wmclass", "--wm-class"];
+    let (first, args) = args.split_first()?;
+    // Code given on the command line itself, before any program.
+    if args.iter().take_while(|a| a.starts_with('-')).any(|a| matches!(a.as_ref(), "-c" | "-e" | "--eval")) {
+        return None;
+    }
+    let mut names = Vec::new();
+    let mut add = |path: &str| {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let app = parts.iter().position(|p| *p == "resources").and_then(|at| at.checked_sub(1));
+        let from = if INSTALLED.iter().any(|dir| path.starts_with(dir)) { 0 } else { parts.len().saturating_sub(2) };
+        names.extend(app.into_iter().chain(from..parts.len()).map(|at| parts[at].to_string()));
+    };
+    add(first);
+    let mut runs = false;
+    let mut named = false;
+    for arg in args {
+        if let Some((_, value)) = arg.split_once('=').filter(|(flag, _)| NAMED.contains(flag)) {
+            add(value);
+        } else if arg.starts_with('-') {
+            named = NAMED.contains(&arg.as_ref());
+            continue;
+        } else if named
+            || !std::mem::replace(&mut runs, true)
+            || INSTALLED.iter().any(|dir| arg.starts_with(dir))
+            || CODE.iter().any(|end| arg.ends_with(end))
+            // it takes values without `=`, so what it runs is not the first word
+            || runtime == "bwrap"
+        {
+            add(arg);
+        }
+        named = false;
+    }
     Some(names)
 }
 
@@ -1095,10 +1135,11 @@ pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
     let known = names.as_deref().unwrap_or(std::slice::from_ref(&w.app_id));
     if known.iter().any(|n| is_terminal(n)) {
         Some(TERMINALS_OFF)
-    } else if known.iter().any(|n| commands_agents(n)) {
-        Some(AGENTS_OFF)
+    } else if names.is_none() {
+        // Before the next one, which still lets the Dive scroll and focus.
+        Some(UNKNOWN_PROGRAM)
     } else {
-        names.is_none().then_some(UNKNOWN_PROGRAM)
+        known.iter().any(|n| commands_agents(n)).then_some(AGENTS_OFF)
     }
 }
 
@@ -1480,6 +1521,10 @@ async fn start_prompt_turn(
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
+            if st.turns != turn {
+                // Another prompt took over: the controls and the HUD are of that one.
+                break;
+            }
             match ev {
                 TurnEvent::Delta(text) => {
                     let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
@@ -1487,14 +1532,10 @@ async fn start_prompt_turn(
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
-                // Another prompt took over: the controls and the HUD are of that one.
-                TurnEvent::Finished { .. } if st.turns != turn => break,
                 TurnEvent::Finished { ok, summary } => {
-                    if !ok {
-                        // A tool call of the model may be on the screen right now: it ends too, and
-                        // the lease it holds does not come back.
-                        st.halt_motion();
-                    }
+                    // A tool call of the model may be on the screen right now: it ends too, and the
+                    // lease it holds does not come back.
+                    st.halt_motion();
                     st.active_cancel = None;
                     st.lease = None;
                     st.status.lease_active = false;
@@ -1710,9 +1751,7 @@ async fn run_claude_skydive_loop(
             // Another prompt took over: the controls and the HUD are of that one.
             return;
         }
-        if !overall_ok {
-            st.halt_motion();
-        }
+        st.halt_motion();
         st.active_cancel = None;
         st.lease = None;
         st.status.lease_active = false;
@@ -3069,6 +3108,7 @@ mod tests {
             assert_eq!(held(1, "notas"), Some(UNKNOWN_PROGRAM));
         }
         assert_eq!(held(0, "foot"), Some(TERMINALS_OFF), "a known name still gives the better reason");
+        assert_eq!(held(0, "code"), Some(UNKNOWN_PROGRAM), "the stricter of the two");
         let wm = |pid: u32| {
             let mut w = window("10", "notas", (0, 0, 800, 600), true);
             w.pid = pid;
@@ -3100,6 +3140,40 @@ mod tests {
             let _ = app.wait();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_runtime_goes_by_what_it_runs_and_not_by_what_it_opens() {
+        let kind = |line: &str| {
+            let args: Vec<std::borrow::Cow<str>> = line.split(' ').map(Into::into).collect();
+            let runtime = args[0].rsplit('/').next().unwrap();
+            match names_in(runtime, &args) {
+                None => "unknown",
+                Some(names) if names.iter().any(|n| is_terminal(n)) => "terminal",
+                Some(names) if names.iter().any(|n| commands_agents(n)) => "agents",
+                Some(_) => "other",
+            }
+        };
+        for (line, expected) in [
+            ("python3 /usr/bin/terminator", "terminal"),
+            ("/usr/lib/electron37/electron /opt/tabby/resources/app.asar", "terminal"),
+            ("electron /home/g/.local/share/tabby/resources/app/out/main.js", "terminal"),
+            ("bwrap --args 41 -- foot", "terminal"),
+            ("electron /usr/lib/vscodium/resources/app/out/main.js", "agents"),
+            ("electron /srv/x/app.asar --class=code", "agents"),
+            ("electron /srv/x/app.asar --class code", "agents"),
+            ("java -cp /opt/idea-IU/lib/a.jar com.intellij.idea.Main", "agents"),
+            ("gjs /usr/bin/foliate /home/g/rio/viagem.epub", "other"),
+            ("python3 /usr/bin/leitor /home/g/jan/relatorio.pdf", "other"),
+            ("python3 /usr/bin/leitor -c /home/g/leitor.conf", "other"),
+            ("electron /usr/lib/mattermost-desktop/app.asar", "other"),
+            ("electron /usr/lib/obsidian/app.asar /home/g/code/notas.md", "other"),
+            ("python3 -c import(terminal)", "unknown"),
+            ("sh -c foot", "unknown"),
+        ] {
+            assert_eq!(kind(line), expected, "{line}");
+        }
+        assert!(names_in("electron", &[]).is_none());
     }
 
     #[tokio::test]
