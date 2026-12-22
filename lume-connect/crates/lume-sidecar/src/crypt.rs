@@ -19,14 +19,13 @@
 
 use std::io;
 
-use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+pub use lume_secure::{TAG_LEN, hkdf_sha256};
+use lume_secure::Gcm;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::auth::hmac_sha256;
 use crate::protocol::{FrameType, HEADER_LEN, MAX_FRAME_BYTES, RawFrame};
 
-pub const TAG_LEN: usize = 16;
 /// The largest record: a frame of [`MAX_FRAME_BYTES`] with its header and tag.
 pub const MAX_RECORD: usize = HEADER_LEN + MAX_FRAME_BYTES + TAG_LEN;
 /// Bytes one key may seal before the connection is closed and made again (well inside what
@@ -49,25 +48,6 @@ impl std::fmt::Debug for SessionKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SessionKeys(..)")
     }
-}
-
-/// HKDF-SHA256 (RFC 5869) of `len` bytes.
-pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], len: usize) -> Vec<u8> {
-    assert!(len <= 255 * 32);
-    let prk = hmac_sha256(salt, ikm);
-    let mut okm = Vec::with_capacity(len);
-    let mut t: Vec<u8> = Vec::new();
-    let mut i = 1u8;
-    while okm.len() < len {
-        let mut msg = t.clone();
-        msg.extend_from_slice(info);
-        msg.push(i);
-        t = hmac_sha256(&prk, &msg).to_vec();
-        okm.extend_from_slice(&t);
-        i = i.wrapping_add(1);
-    }
-    okm.truncate(len);
-    okm
 }
 
 /// The keys of a connection whose handshake proved `token` (see the module).
@@ -93,32 +73,20 @@ pub fn derive(
     }
 }
 
-fn nonce(counter: u64) -> Nonce {
-    let mut n = [0u8; 12];
-    n[4..].copy_from_slice(&counter.to_be_bytes());
-    Nonce::assume_unique_for_key(n)
-}
-
-fn aead_key(key: &[u8; 32]) -> LessSafeKey {
-    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, key).expect("a 32-byte AES-256 key"))
-}
-
 fn worn_out() -> io::Error {
     io::Error::other("Sidecar key worn out: the connection is made again")
 }
 
 /// Seals frames in one direction.
 pub struct Sealer {
-    key: LessSafeKey,
-    counter: u64,
+    key: Gcm,
     sealed: u64,
 }
 
 impl Sealer {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
-            key: aead_key(key),
-            counter: 0,
+            key: Gcm::new(key),
             sealed: 0,
         }
     }
@@ -140,7 +108,7 @@ impl Sealer {
             ));
         }
         let plain_len = HEADER_LEN + payload_len;
-        if self.sealed + plain_len as u64 > MAX_SEALED_BYTES || self.counter >= MAX_RECORDS {
+        if self.sealed + plain_len as u64 > MAX_SEALED_BYTES || self.key.count() >= MAX_RECORDS {
             return Err(worn_out());
         }
         let record_len = ((plain_len + TAG_LEN) as u32).to_be_bytes();
@@ -153,12 +121,7 @@ impl Sealer {
         for p in parts {
             out.extend_from_slice(p);
         }
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(nonce(self.counter), Aad::from(record_len), &mut out[start..])
-            .map_err(|_| io::Error::other("seal failed"))?;
-        out.extend_from_slice(tag.as_ref());
-        self.counter += 1;
+        self.key.seal(&record_len, out, start)?;
         self.sealed += plain_len as u64;
         Ok(())
     }
@@ -166,16 +129,14 @@ impl Sealer {
 
 /// Opens records in one direction, in order.
 pub struct Opener {
-    key: LessSafeKey,
-    counter: u64,
+    key: Gcm,
     opened: u64,
 }
 
 impl Opener {
     pub fn new(key: &[u8; 32]) -> Self {
         Self {
-            key: aead_key(key),
-            counter: 0,
+            key: Gcm::new(key),
             opened: 0,
         }
     }
@@ -185,19 +146,15 @@ impl Opener {
         let record_len = (record.len() as u32).to_be_bytes();
         // The other side stops at the same limits: a record past them is not its own.
         let plain_len = record.len().saturating_sub(TAG_LEN) as u64;
-        if self.counter >= MAX_RECORDS || self.opened + plain_len > MAX_SEALED_BYTES {
+        if self.key.count() >= MAX_RECORDS || self.opened + plain_len > MAX_SEALED_BYTES {
             return Err(worn_out());
         }
-        let plain = self
-            .key
-            .open_in_place(nonce(self.counter), Aad::from(record_len), record)
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Sidecar record does not open: changed, replayed or out of order",
-                )
-            })?;
-        self.counter += 1;
+        let plain = self.key.open(&record_len, record).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Sidecar record does not open: changed, replayed or out of order",
+            )
+        })?;
         self.opened += plain.len() as u64;
         if plain.len() < HEADER_LEN {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "sealed frame too short"));
@@ -456,7 +413,7 @@ mod tests {
         s.sealed = MAX_SEALED_BYTES - 5;
         assert!(s.seal(&mut Vec::new(), FrameType::Ping, 0, &[b"0123456789"]).is_err());
         let mut s = Sealer::new(&[1u8; 32]);
-        s.counter = MAX_RECORDS;
+        s.key.skip_to(MAX_RECORDS);
         assert!(s.seal(&mut Vec::new(), FrameType::Ping, 0, &[b""]).is_err());
     }
 
@@ -469,7 +426,7 @@ mod tests {
         o.opened = MAX_SEALED_BYTES - 5;
         assert!(o.open(&mut rec.clone()[4..]).is_err());
         let mut o = Opener::new(&k);
-        o.counter = MAX_RECORDS;
+        o.key.skip_to(MAX_RECORDS);
         assert!(o.open(&mut rec.clone()[4..]).is_err());
         assert!(Opener::new(&k).open(&mut rec[4..]).is_ok());
     }

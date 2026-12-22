@@ -1,4 +1,6 @@
-//! The running service: compositor socket on one side, `adb` on the other.
+//! The running service: compositor socket on one side, `adb` (the cable) or
+//! the sealed channel to the Lume app (Wi-Fi, `net.rs`) on the other. The cable
+//! is preferred; a change of way waits for the end of a visit that still works.
 //!
 //! Idle cost: with no linked device on the cable it waits on `adb
 //! track-devices` and nothing else (no timer, no polling). With a device it
@@ -6,23 +8,27 @@
 //! pending (coalesced motion, the placement gap, the keyboard grace period, a
 //! compositor that is not up yet).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::adb::{self, HidProc, UsbDevice};
 use crate::bring::Inbox;
+use crate::channel::{Inject, Status, ToDevice, Which};
 use crate::config::{Config, DeviceLink, EdgeLink};
 use crate::drop::{self as dropping, ApkEvent, Bridge, Cmd, FileMeta};
 use crate::hid;
+use crate::net;
 use crate::pause;
+use crate::peers;
 use crate::session::{Controller, LinkParams, Out, Side};
+use crate::typist::{self, Layout, Typist};
 use crate::wire::{self, BringOutcome, FromComp, LeaveReason, ToComp};
 
 /// The keyboard device stays this long after a visit: going back and forth
@@ -63,6 +69,8 @@ pub struct Options {
     /// Executables accepted as the compositor besides `lume-comp`
     /// (`LUME_UNIVERSAL_COMP_EXE`, `:`-separated; for test benches).
     pub comp_exes: Vec<PathBuf>,
+    /// The way without the cable. Without a pairing token there is none.
+    pub net: net::Options,
 }
 
 impl Default for Options {
@@ -81,6 +89,7 @@ impl Default for Options {
             comp_exes: std::env::var_os("LUME_UNIVERSAL_COMP_EXE")
                 .map(|v| std::env::split_paths(&v).collect())
                 .unwrap_or_default(),
+            net: net::Options::from_env(),
         }
     }
 }
@@ -144,6 +153,10 @@ enum Internal {
         token: String,
         result: Result<bool, String>,
     },
+    /// Pairing ids found for configured devices (serial → id).
+    Peers(peers::Known),
+    /// The desktop's keyboard layout, for devices that take text.
+    Layout(Option<Layout>),
     /// Files of bring `id` were moved to Downloads.
     Saved { id: u32, names: Vec<String> },
 }
@@ -244,14 +257,103 @@ impl ApkLink {
     }
 }
 
+/// The way to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    Usb,
+    /// Connection `id` of the sealed channel. `touch`: its app makes touches
+    /// and text of what it gets, not a mouse and a keyboard.
+    Wifi { id: u64, touch: bool },
+}
+
+impl Via {
+    fn name(self) -> &'static str {
+        match self {
+            Via::Usb => "usb",
+            Via::Wifi { .. } => "wifi",
+        }
+    }
+}
+
+/// A paired device on the sealed channel.
+struct NetDev {
+    id: u64,
+    tx: mpsc::Sender<ToDevice>,
+    /// What it last said of itself.
+    status: Option<Status>,
+    /// Told that its cable is what is used ([`ToDevice::Rest`]).
+    resting: bool,
+}
+
+/// One HID device on the phone, whichever way its reports go.
+enum Hid {
+    Adb(HidProc),
+    Net { which: Which, tx: mpsc::Sender<ToDevice>, gone: bool },
+}
+
+impl Hid {
+    async fn open(link: &Path, serial: &str, which: Which) -> std::io::Result<Self> {
+        let (name, product, descriptor) = match which {
+            Which::Mouse => ("Lume Universal Mouse", hid::MOUSE_PRODUCT_ID, hid::MOUSE_DESCRIPTOR),
+            Which::Keyboard => ("Lume Universal Keyboard", hid::KEYBOARD_PRODUCT_ID, hid::KEYBOARD_DESCRIPTOR),
+        };
+        let mut lines = hid::register_line(1, name, product, descriptor);
+        lines.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
+        match link {
+            Path::Adb => HidProc::spawn(serial, &lines).await.map(Hid::Adb),
+            Path::Net(tx) => {
+                tx.try_send(ToDevice::HidOpen { which, lines }).map_err(std::io::Error::other)?;
+                Ok(Hid::Net { which, tx: tx.clone(), gone: false })
+            }
+        }
+    }
+
+    async fn send(&mut self, line: String) -> std::io::Result<()> {
+        match self {
+            Hid::Adb(p) => p.send(&line).await,
+            // Never waits: a device that far behind is not there any more.
+            Hid::Net { which, tx, .. } => tx
+                .try_send(ToDevice::HidLine { which: *which, line })
+                .map_err(std::io::Error::other),
+        }
+    }
+
+    fn exited(&mut self) -> bool {
+        match self {
+            Hid::Adb(p) => p.exited(),
+            Hid::Net { gone, tx, .. } => *gone || tx.is_closed(),
+        }
+    }
+
+    async fn close(self) {
+        match self {
+            Hid::Adb(p) => p.close().await,
+            Hid::Net { which, tx, .. } => {
+                let _ = tx.try_send(ToDevice::HidClose { which });
+            }
+        }
+    }
+}
+
+/// Where a new HID device of a phone is made.
+enum Path {
+    Adb,
+    Net(mpsc::Sender<ToDevice>),
+}
+
 struct Dev {
+    via: Via,
+    /// Its end of the sealed channel, when it is on that.
+    net: Option<mpsc::Sender<ToDevice>>,
+    /// Makes text of the keys for it (`Via::Wifi { touch: true }`).
+    typist: Option<Typist>,
     /// Its links (compositor id, stretch of an edge): one or more.
     links: Vec<(u8, EdgeLink)>,
     serial: String,
     cfg: DeviceLink,
     ctl: Option<Controller>,
-    mouse: Option<HidProc>,
-    keyboard: Option<HidProc>,
+    mouse: Option<Hid>,
+    keyboard: Option<Hid>,
     keyboard_grace: Option<Instant>,
     keyboard_retry: Option<Instant>,
     /// Mouse process started, waiting [`HID_SETTLE`] to see it stays up.
@@ -272,7 +374,7 @@ struct Dev {
 }
 
 struct Starting {
-    proc: HidProc,
+    proc: Hid,
     ctl: Controller,
     ready_at: Instant,
 }
@@ -287,6 +389,23 @@ struct Daemon {
     comp_lost: bool,
     devs: HashMap<String, Dev>,
     on_cable: Vec<UsbDevice>,
+    /// Paired devices on the sealed channel, by pairing id.
+    nets: HashMap<String, NetDev>,
+    /// The echo of the visit under way over the cable ([`crate::rtt`]).
+    cable_rtt: Option<(String, oneshot::Sender<()>)>,
+    /// The pairing ids worth listening for.
+    peers: watch::Sender<BTreeSet<String>>,
+    /// A connection turned out dead, or a visit ended: which way each device
+    /// goes is looked at again after this event.
+    reroute: bool,
+    layout: Layout,
+    /// Pairing ids found for devices the configuration has none for.
+    known: peers::Known,
+    /// When to ask the paired devices again who they are, and after how long
+    /// the next time.
+    ask_peers: Option<Instant>,
+    ask_left: u8,
+    ask_wait: Duration,
     /// Started at the first carried drag.
     bridge: Option<Bridge>,
     apk_tx: mpsc::Sender<(String, String, ApkEvent)>,
@@ -299,7 +418,7 @@ struct Daemon {
     /// still runs (a crash pokes nobody).
     pause_check: Option<Instant>,
     /// The configured devices and their modes, for the state file.
-    cfg_devs: Vec<(String, crate::config::Mode)>,
+    cfg_devs: Vec<(String, crate::config::Mode, Option<String>)>,
     state: pause::StateFile,
     state_dirty: bool,
     /// The latest Sidecar check: an older one's answer is stale.
@@ -314,6 +433,12 @@ struct Daemon {
     /// Off only in tests: no `adb` query is started.
     ask_adb: bool,
 }
+
+/// Asking the paired devices who they are: first wait (each next one twice as long), and how
+/// many times. Then not until something changes: the configuration, the cable, or a device
+/// coming online.
+const ASK_PEERS: Duration = Duration::from_secs(20);
+const ASK_TIMES: u8 = 5;
 
 /// How often a pause is checked against a `lume-sidecar` that may be gone.
 const PAUSE_CHECK: Duration = Duration::from_secs(5);
@@ -331,7 +456,15 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
     let (tx, mut rx) = mpsc::channel(INTERNAL_QUEUE);
     let (apk_tx, mut apk_rx) = mpsc::channel(64);
     let poke = bind_poke();
+    let online = opts.net.online.clone();
+    let (net_tx, mut net_rx) = mpsc::channel(64);
     let mut d = Daemon::new(opts, tx, apk_tx);
+    let net = net::serve(d.opts.net.clone(), d.peers.subscribe(), net_tx);
+    // Ends with this future: nothing listens on behalf of a daemon that is gone.
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(net);
+    d.reload_peers();
+    d.look_for_peers();
     d.check_sidecar().await;
     let mut poke_buf = [0u8; 64];
     info!(socket = %d.opts.comp_socket.display(), config = %d.opts.config.display(), "lume-universal ready");
@@ -352,6 +485,10 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
         tokio::select! {
             Some(list) = dev_rx.recv() => {
                 // Whether a device is paused before it gets a mouse.
+                // One that just came on the cable can say who it is.
+                if list.iter().any(|n| !d.on_cable.iter().any(|o| o.serial == n.serial)) {
+                    d.look_for_peers();
+                }
                 d.on_cable = list;
                 d.check_sidecar().await;
                 let list = std::mem::take(&mut d.on_cable);
@@ -359,12 +496,18 @@ pub async fn run(opts: Options) -> std::io::Result<()> {
             }
             Some(_) = poked => d.check_sidecar().await,
             Some(ev) = rx.recv() => d.internal(ev).await,
+            Some(ev) = net_rx.recv() => d.net_event(ev).await,
             Some((serial, token, ev)) = apk_rx.recv() => d.apk_event(&serial, &token, ev).await,
             _ = sleep => d.tick().await,
             _ = hup.recv() => d.reload().await,
+            () = online.notified() => d.look_for_peers(),
         }
         if std::mem::take(&mut d.comp_lost) {
             d.comp_closed().await;
+        }
+        if std::mem::take(&mut d.reroute) {
+            let list = std::mem::take(&mut d.on_cable);
+            d.devices_changed(list).await;
         }
         if std::mem::take(&mut d.state_dirty) {
             d.write_state();
@@ -390,6 +533,7 @@ fn bind_poke() -> Option<tokio::net::UnixDatagram> {
 
 impl Daemon {
     fn new(opts: Options, tx: mpsc::Sender<Internal>, apk_tx: mpsc::Sender<(String, String, ApkEvent)>) -> Self {
+        let known_path = peers::path_beside(&opts.config);
         Daemon {
             opts,
             t0: Instant::now(),
@@ -400,6 +544,15 @@ impl Daemon {
             comp_lost: false,
             devs: HashMap::new(),
             on_cable: Vec::new(),
+            nets: HashMap::new(),
+            cable_rtt: None,
+            peers: watch::channel(BTreeSet::new()).0,
+            reroute: false,
+            layout: Layout::default(),
+            known: peers::load(&known_path),
+            ask_peers: None,
+            ask_left: 0,
+            ask_wait: ASK_PEERS,
             bridge: None,
             apk_tx,
             brings: HashMap::new(),
@@ -429,8 +582,14 @@ impl Daemon {
         if let Some(t) = self.pause_check {
             take(t);
         }
+        if let Some(t) = self.ask_peers {
+            take(t);
+        }
         for d in self.devs.values() {
             if let Some(t) = d.ctl.as_ref().and_then(|c| c.deadline()) {
+                take(self.t0 + t);
+            }
+            if let Some(t) = d.typist.as_ref().and_then(Typist::deadline) {
                 take(self.t0 + t);
             }
             if let Some(t) = d.keyboard_grace {
@@ -455,6 +614,8 @@ impl Daemon {
     /// tear down the others. A device that failed gets a fresh try.
     async fn reload(&mut self) {
         info!("configuration reloaded");
+        self.reload_peers();
+        self.look_for_peers();
         let failed: Vec<String> = self
             .devs
             .iter()
@@ -484,7 +645,7 @@ impl Daemon {
             self.set_paused(Default::default()).await;
             return;
         }
-        let cfg = Config::load(&self.opts.config).unwrap_or_default();
+        let cfg = self.load_config().unwrap_or_default();
         let idents: Vec<pause::Ident> = cfg
             .devices
             .iter()
@@ -591,11 +752,25 @@ impl Daemon {
 
     /// `state.json` for Settings, when something in it changed.
     fn write_state(&mut self) {
+        let now = self.state_rows();
+        if let Some(st) = self.state.update(now, &self.known, pause::unix_now()) {
+            pause::StateFile::write(&st);
+        }
+    }
+
+    /// (serial, state, way, detail) of every configured device.
+    fn state_rows(&self) -> Vec<(String, &'static str, &'static str, String)> {
         use crate::config::Mode;
-        let now: Vec<(String, &'static str, String)> = self
-            .cfg_devs
+        self.cfg_devs
             .iter()
-            .map(|(serial, mode)| {
+            .map(|(serial, mode, peer)| {
+                let net = peer.as_ref().and_then(|p| self.nets.get(p));
+                let via = match self.devs.get(serial) {
+                    Some(d) => d.via.name(),
+                    None if self.on_cable.iter().any(|c| &c.serial == serial) => "usb",
+                    None if net.is_some() => "wifi",
+                    None => "",
+                };
                 let (state, detail) = if let Some(what) = self.paused.get(serial) {
                     ("paused_sidecar", what.clone())
                 } else if *mode == Mode::Off {
@@ -604,19 +779,22 @@ impl Daemon {
                     ("off", "sidecar mode".to_string())
                 } else {
                     match self.devs.get(serial) {
-                        Some(d) if d.failed => ("error", "the device refused the mouse (adb shell hid)".to_string()),
+                        Some(d) if d.failed => ("error", "the device refused the mouse (hid)".to_string()),
+                        // What Settings says of it is by these words.
+                        Some(d) if d.ctl.is_some() && matches!(d.via, Via::Wifi { touch: true, .. }) => ("active", "touch only".to_string()),
                         Some(d) if d.ctl.is_some() => ("active", String::new()),
                         Some(_) => ("idle", "linking".to_string()),
-                        None if !self.on_cable.iter().any(|c| &c.serial == serial) => ("idle", "not on the cable".to_string()),
+                        None if via == "wifi" && net.is_some_and(|n| n.status.is_none_or(|s| s.inject == Inject::None)) => {
+                            ("idle", "not allowed in the app".to_string())
+                        }
+                        None if via.is_empty() && peer.is_some() => ("idle", "not reachable".to_string()),
+                        None if via.is_empty() => ("idle", "not on the cable".to_string()),
                         None => ("idle", "no link that crosses".to_string()),
                     }
                 };
-                (serial.clone(), state, detail)
+                (serial.clone(), state, via, detail)
             })
-            .collect();
-        if let Some(st) = self.state.update(now, pause::unix_now()) {
-            pause::StateFile::write(&st);
-        }
+            .collect()
     }
 
     async fn devices_changed(&mut self, list: Vec<UsbDevice>) {
@@ -625,26 +803,34 @@ impl Daemon {
         self.deferred = false;
         let on_cable = &self.on_cable;
         self.android_names.retain(|s, _| on_cable.iter().any(|c| &c.serial == s));
-        let cfg = Config::load(&self.opts.config).unwrap_or_else(|e| {
+        let cfg = self.load_config().unwrap_or_else(|e| {
             warn!(error = %e, "cannot read the configuration");
             Config::default()
         });
-        self.cfg_devs = cfg.devices.iter().map(|d| (d.serial.clone(), d.mode)).collect();
+        self.cfg_devs = cfg.devices.iter().map(|d| (d.serial.clone(), d.mode, d.peer().map(str::to_string))).collect();
         self.state_dirty = true;
         let mut wanted: HashMap<String, (DeviceLink, Vec<(u8, EdgeLink)>)> = HashMap::new();
+        let mut vias: HashMap<String, Via> = HashMap::new();
         for (id, d, l) in cfg.universal_links() {
             // In a Sidecar session: left alone until it ends.
             if self.paused.contains_key(&d.serial) {
                 continue;
             }
-            if self.on_cable.iter().any(|c| c.serial == d.serial) {
+            if let Some(via) = self.via_of(d) {
+                vias.insert(d.serial.clone(), via);
                 wanted.entry(d.serial.clone()).or_insert_with(|| (d.clone(), Vec::new())).1.push((id, l));
             }
         }
         let gone: Vec<String> = self
             .devs
             .iter()
-            .filter(|(s, d)| wanted.get(*s).is_none_or(|(l, _)| !same_session(l, &d.cfg)))
+            .filter(|(s, d)| {
+                wanted.get(*s).is_none_or(|(l, _)| !same_session(l, &d.cfg))
+                    // Another way now: at once if the one in use is gone, else
+                    // when the visit is over ([`Self::visit_ended`]).
+                    || vias.get(*s).is_some_and(|v| *v != d.via)
+                        && !(d.ctl.as_ref().is_some_and(Controller::visiting) && self.way_works(d))
+            })
             .map(|(s, _)| s.clone())
             .collect();
         for s in gone {
@@ -705,10 +891,18 @@ impl Daemon {
                 continue;
             }
             let at: Vec<String> = links.iter().map(|(id, l)| format!("{id}:{}/{}", l.output, l.edge)).collect();
-            info!(%serial, links = ?at, "device on the cable");
+            let via = vias[&serial];
+            let net = cfg.peer().and_then(|p| self.nets.get(p)).filter(|_| via != Via::Usb).map(|n| n.tx.clone());
+            info!(%serial, links = ?at, ?via, "device linked");
+            if matches!(via, Via::Wifi { touch: true, .. }) {
+                self.query_layout();
+            }
             self.devs.insert(
                 serial.clone(),
                 Dev {
+                    via,
+                    net,
+                    typist: None,
                     links,
                     serial: serial.clone(),
                     cfg,
@@ -733,11 +927,36 @@ impl Daemon {
         if !self.devs.is_empty() {
             self.ensure_comp().await;
         }
+        self.rest_channels();
+    }
+
+    /// The sealed channel of a device that goes by its cable needs next to no
+    /// signs of life.
+    fn rest_channels(&mut self) {
+        for (peer, n) in &mut self.nets {
+            let rest = self.devs.values().any(|d| d.via == Via::Usb && d.cfg.peer() == Some(peer));
+            if rest != n.resting && n.tx.try_send(ToDevice::Rest(rest)).is_ok() {
+                n.resting = rest;
+            }
+        }
     }
 
     /// Screen size (rotation applied) and, the first time, pointer speed.
     /// Read-only `adb` commands, off the main loop.
     fn query_size(&self, serial: &str, with_speed: bool) {
+        // On the sealed channel the device tells it by itself.
+        if let Some(d) = self.devs.get(serial)
+            && d.via != Via::Usb
+        {
+            if let Some(s) = d.cfg.peer().and_then(|p| self.nets.get(p)).and_then(|n| n.status) {
+                let _ = self.tx.try_send(Internal::Size {
+                    serial: serial.to_string(),
+                    size: Some((s.width as u32, s.height as u32)),
+                    speed: s.speed.map(i32::from),
+                });
+            }
+            return;
+        }
         if !self.ask_adb {
             return;
         }
@@ -754,12 +973,229 @@ impl Daemon {
         });
     }
 
+    /// The way `cfg`'s device is reached now: the cable first.
+    fn via_of(&self, cfg: &DeviceLink) -> Option<Via> {
+        if self.on_cable.iter().any(|c| c.serial == cfg.serial) {
+            return Some(Via::Usb);
+        }
+        let net = self.nets.get(cfg.peer()?)?;
+        let touch = match net.status?.inject {
+            Inject::None => return None,
+            Inject::Touch => true,
+            Inject::Hid => false,
+        };
+        Some(Via::Wifi { id: net.id, touch })
+    }
+
+    /// Whether the way `d` uses still takes events, preferred or not.
+    fn way_works(&self, d: &Dev) -> bool {
+        match d.via {
+            Via::Usb => self.on_cable.iter().any(|c| c.serial == d.serial),
+            Via::Wifi { id, .. } => d
+                .cfg
+                .peer()
+                .and_then(|p| self.nets.get(p))
+                .is_some_and(|n| n.id == id && n.status.is_some_and(|s| s.inject != Inject::None)),
+        }
+    }
+
+    /// The configuration, with the pairing ids found since.
+    fn load_config(&self) -> std::io::Result<Config> {
+        let mut cfg = Config::load(&self.opts.config)?;
+        let taken: BTreeSet<String> = cfg.devices.iter().filter_map(|d| d.peer().map(str::to_string)).collect();
+        for d in &mut cfg.devices {
+            if d.peer().is_none() {
+                d.peer = self.known.get(&d.serial).filter(|p| !taken.contains(*p)).cloned();
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// Whether some device in use has no pairing id: then who it is is asked,
+    /// now and, while nobody answers, [`ASK_TIMES`] in all.
+    fn look_for_peers(&mut self) {
+        self.ask_wait = ASK_PEERS;
+        self.ask_left = ASK_TIMES;
+        self.ask_peers = (self.opts.net.token.is_some() && !self.nameless().is_empty()).then(Instant::now);
+    }
+
+    fn nameless(&self) -> Vec<String> {
+        let cfg = self.load_config().unwrap_or_default();
+        let mut out: Vec<String> = cfg
+            .universal_links()
+            .iter()
+            .filter(|(_, d, _)| d.peer().is_none())
+            .map(|(_, d, _)| d.serial.clone())
+            .collect();
+        out.dedup();
+        out
+    }
+
+    fn ask_paired(&mut self) {
+        let nameless = self.nameless();
+        if nameless.is_empty() {
+            return;
+        }
+        self.ask_left = self.ask_left.saturating_sub(1);
+        self.ask_peers = (self.ask_left > 0).then(|| Instant::now() + self.ask_wait);
+        self.ask_wait *= 2;
+        let cfg = self.load_config().unwrap_or_default();
+        let taken: BTreeSet<String> = cfg.devices.iter().filter_map(|d| d.peer().map(str::to_string)).collect();
+        let (cable, away): (Vec<String>, Vec<String>) =
+            nameless.into_iter().partition(|s| self.on_cable.iter().any(|c| &c.serial == s));
+        let (tx, lumed, ask_adb) = (self.tx.clone(), self.opts.net.lumed.clone(), self.ask_adb);
+        tokio::spawn(async move {
+            let mut found = peers::Known::new();
+            for s in cable.iter().filter(|_| ask_adb) {
+                if let Some(id) = peers::ask_app(s).await {
+                    found.insert(s.clone(), id);
+                }
+            }
+            let left = away.iter().chain(&cable).any(|s| !found.contains_key(s));
+            if left {
+                let all = peers::ask_paired(&lumed, &taken).await;
+                found.extend(all.into_iter().filter(|(s, _)| away.contains(s) || cable.contains(s)));
+            }
+            if !found.is_empty() {
+                let _ = tx.send(Internal::Peers(found)).await;
+            }
+        });
+    }
+
+    fn peers_found(&mut self, found: peers::Known) {
+        info!(?found, "paired devices matched to their serials");
+        self.known.extend(found);
+        let path = peers::path_beside(&self.opts.config);
+        if let Err(e) = peers::save(&path, &self.known) {
+            warn!(error = %e, "cannot keep who the devices are");
+        }
+        if self.nameless().is_empty() {
+            self.ask_peers = None;
+        }
+        self.reload_peers();
+        self.state_dirty = true;
+        self.reroute = true;
+    }
+
+    /// Who to listen for: the paired devices that sit beyond some edge.
+    fn reload_peers(&self) {
+        let cfg = self.load_config().unwrap_or_default();
+        let peers: BTreeSet<String> = cfg
+            .universal_links()
+            .iter()
+            .filter_map(|(_, d, _)| d.peer().map(str::to_string))
+            .collect();
+        self.peers.send_if_modified(|p| {
+            let changed = *p != peers;
+            *p = peers;
+            changed
+        });
+    }
+
+    /// The layout may have changed since the last visit: read off the main loop.
+    fn query_layout(&self) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.blocking_send(Internal::Layout(typist::session_layout()));
+        });
+    }
+
+    async fn net_event(&mut self, ev: net::Event) {
+        self.state_dirty = true;
+        match ev {
+            net::Event::Up { peer, id, tx } => {
+                // A newer connection of the same device replaces the older.
+                self.nets.insert(peer, NetDev { id, tx, status: None, resting: false });
+            }
+            net::Event::Status { peer, id, status } => {
+                let Some(n) = self.nets.get_mut(&peer).filter(|n| n.id == id) else {
+                    return;
+                };
+                n.status = Some(status);
+                let serials: Vec<String> = self
+                    .devs
+                    .values()
+                    .filter(|d| d.cfg.peer() == Some(&peer) && matches!(d.via, Via::Wifi { id: i, .. } if i == id))
+                    .map(|d| d.serial.clone())
+                    .collect();
+                for s in serials {
+                    self.query_size(&s, false);
+                }
+            }
+            net::Event::HidGone { peer, id, which } => {
+                let hit = self
+                    .devs
+                    .values_mut()
+                    .find(|d| d.cfg.peer() == Some(&peer) && matches!(d.via, Via::Wifi { id: i, .. } if i == id));
+                let Some(d) = hit else {
+                    return;
+                };
+                match which {
+                    Which::Keyboard => {
+                        d.keyboard = None;
+                        if let Some(c) = d.ctl.as_mut() {
+                            c.keyboard_gone();
+                        }
+                    }
+                    Which::Mouse => {
+                        // Still settling: `exited` says it. In use: the device
+                        // is unlinked, and says so itself by its next status.
+                        if let Some(Starting { proc: Hid::Net { gone, .. }, .. }) = d.starting.as_mut() {
+                            *gone = true;
+                        } else {
+                            let serial = d.serial.clone();
+                            self.unlink_broken(&serial).await;
+                        }
+                    }
+                }
+                return;
+            }
+            net::Event::Down { peer, id } => {
+                if self.nets.get(&peer).is_some_and(|n| n.id == id) {
+                    self.nets.remove(&peer);
+                }
+            }
+        }
+        self.reroute = true;
+    }
+
+    /// Says something to a device on the sealed channel; `false` when it is
+    /// not taking anything (the connection is then given up).
+    fn tell(&mut self, serial: &str, m: ToDevice) -> bool {
+        let Some(d) = self.devs.get(serial) else {
+            return true;
+        };
+        let Some(tx) = &d.net else {
+            return true;
+        };
+        if tx.try_send(m).is_ok() {
+            return true;
+        }
+        warn!(%serial, "the sealed channel is stuck or gone");
+        if let Some(p) = d.cfg.peer().map(str::to_string)
+            && let Via::Wifi { id, .. } = d.via
+            && self.nets.get(&p).is_some_and(|n| n.id == id)
+        {
+            self.nets.remove(&p);
+        }
+        self.reroute = true;
+        false
+    }
+
     async fn drop_dev(&mut self, serial: &str) {
         let Some(mut d) = self.devs.remove(serial) else {
             return;
         };
         info!(%serial, "device unlinked");
+        self.cable_rtt.take_if(|(s, _)| s == serial);
         self.state_dirty = true;
+        if d.ctl.as_ref().is_some_and(Controller::visiting)
+            && let Some(tx) = &d.net
+        {
+            for m in d.typist.as_mut().map(Typist::release).into_iter().flatten().chain([ToDevice::Leave]) {
+                let _ = tx.try_send(m);
+            }
+        }
         for (link, _) in &d.links {
             self.send_comp(ToComp::Disarm { link: *link }).await;
         }
@@ -866,11 +1302,15 @@ impl Daemon {
         let now = self.now();
         let serials: Vec<String> = self.devs.keys().cloned().collect();
         for s in serials {
-            let outs = match self.devs.get_mut(&s).and_then(|d| d.ctl.as_mut()) {
-                Some(c) => c.leave(now),
+            let (visited, outs) = match self.devs.get_mut(&s).and_then(|d| d.ctl.as_mut()) {
+                Some(c) => (c.visiting(), c.leave(now)),
                 None => continue,
             };
-            self.apply(&s, outs).await;
+            if visited {
+                self.visit_ended(&s, outs).await;
+            } else {
+                self.apply(&s, outs).await;
+            }
         }
         if !self.devs.is_empty() {
             self.comp_retry = Some(Instant::now() + COMP_RETRY);
@@ -947,6 +1387,22 @@ impl Daemon {
                     }
                 }
             }
+            Internal::Peers(found) => self.peers_found(found),
+            Internal::Layout(l) => {
+                // None: no compositor to ask now; the last one known stays.
+                let Some(l) = l else {
+                    return;
+                };
+                if l != self.layout {
+                    self.layout = l;
+                    // Not under a visit: a key may be down on the old one.
+                    for d in self.devs.values_mut() {
+                        if d.ctl.as_ref().is_none_or(|c| !c.visiting()) {
+                            d.typist = None;
+                        }
+                    }
+                }
+            }
             Internal::Saved { id, names } => {
                 info!(id, ?names, "files from the device saved in Downloads");
                 notify_saved(&names);
@@ -960,7 +1416,8 @@ impl Daemon {
         let Some(d) = self.devs.get(serial) else {
             return;
         };
-        if !apk || d.no_overlay.is_some_and(|t| Instant::now() < t) {
+        // Files go over the cable only, so far.
+        if !apk || d.via != Via::Usb || d.no_overlay.is_some_and(|t| Instant::now() < t) {
             return;
         }
         // On the side of the link in use: the one the pointer came in by,
@@ -1011,11 +1468,25 @@ impl Daemon {
     /// The visit of `serial` is over (`outs`: its controller's leave): its
     /// drag is cancelled first (in apply), then forgotten.
     async fn visit_ended(&mut self, serial: &str, outs: Vec<Out>) {
+        self.cable_rtt.take_if(|(s, _)| s == serial);
         // The device may have rotated meanwhile.
         self.query_size(serial, false);
         self.apply(serial, outs).await;
+        let up = self.devs.get_mut(serial).and_then(|d| d.typist.as_mut()).map(Typist::release);
+        for m in up.into_iter().flatten().chain([ToDevice::Leave]) {
+            self.tell(serial, m);
+        }
         self.carry_reset(serial);
         self.catch_down(serial);
+        // A better way may have come meanwhile.
+        self.reroute = true;
+    }
+
+    /// Times a visit over the cable, when asked to.
+    fn measure_cable(&mut self, serial: &str) {
+        let usb = self.devs.get(serial).is_some_and(|d| d.via == Via::Usb && d.ctl.is_some());
+        self.cable_rtt = (usb && std::env::var(crate::rtt::CABLE_VAR).is_ok_and(|v| v == "1"))
+            .then(|| (serial.to_string(), crate::rtt::cable(adb::adb(), serial, net::VISIT_PING)));
     }
 
     fn catch_down(&mut self, serial: &str) {
@@ -1139,6 +1610,13 @@ impl Daemon {
         let Some(d) = self.devs.get_mut(serial) else {
             return;
         };
+        if d.via != Via::Usb {
+            d.carry_paths.clear();
+            info!(%serial, "files go over the cable only: not carried");
+            let name = if d.cfg.name.is_empty() { "the device" } else { &d.cfg.name };
+            notify(&format!("To drop files on {name}, connect it with the cable."));
+            return;
+        }
         let files = dropping::describe(&std::mem::take(&mut d.carry_paths));
         if files.is_empty() {
             return;
@@ -1325,21 +1803,28 @@ impl Daemon {
         if links.is_empty() {
             return;
         }
+        let exact = matches!(d.via, Via::Wifi { touch: true, .. });
         let ctl = Controller::new(LinkParams {
             links,
             width: w,
             height: h,
             push: d.cfg.push_rule(),
             accel: d.cfg.accel(d.device_speed),
+            exact,
         });
-        let mut register = hid::register_line(
-            1,
-            "Lume Universal Mouse",
-            hid::MOUSE_PRODUCT_ID,
-            hid::MOUSE_DESCRIPTOR,
-        );
-        register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
-        match HidProc::spawn(serial, &register).await {
+        if exact {
+            // Nothing to start on the device: its app is ready, or it would
+            // not have said so.
+            info!(%serial, w, h, "pointer ready");
+            d.ctl = Some(ctl);
+            self.state_dirty = true;
+            for a in arm_of(d) {
+                self.send_comp(a).await;
+            }
+            return;
+        }
+        let path = d.net.clone().map_or(Path::Adb, Path::Net);
+        match Hid::open(&path, serial, Which::Mouse).await {
             // Armed from tick() once it has stayed up for HID_SETTLE.
             Ok(proc) => {
                 d.starting = Some(Starting {
@@ -1351,6 +1836,7 @@ impl Daemon {
             Err(e) => {
                 warn!(%serial, error = %e, "cannot start the mouse");
                 d.failed = true;
+                self.state_dirty = true;
             }
         }
     }
@@ -1367,8 +1853,9 @@ impl Daemon {
             return;
         };
         if proc.exited() {
-            warn!(%serial, "adb shell hid exited: /system/bin/hid missing or /dev/uhid refused; device not linked");
+            warn!(%serial, "hid exited: /system/bin/hid missing or /dev/uhid refused; device not linked");
             d.failed = true;
+            self.state_dirty = true;
             return;
         }
         d.mouse = Some(proc);
@@ -1454,6 +1941,29 @@ impl Daemon {
                 self.visit_ended(&o, left.unwrap_or_default()).await;
             }
         }
+        if enter.is_some() {
+            // Still there from the last visit: it stays for this one.
+            if let Some(d) = self.devs.get_mut(&serial) {
+                d.keyboard_grace = None;
+            }
+            self.measure_cable(&serial);
+            self.tell(&serial, ToDevice::Enter);
+        }
+        let (typed, layout) = (matches!(m, FromComp::Key { .. }), &self.layout);
+        if typed
+            && let Some(d) = self.devs.get_mut(&serial)
+            && matches!(d.via, Via::Wifi { touch: true, .. })
+            && let FromComp::Key { code, pressed } = m
+        {
+            if d.typist.is_none() {
+                d.typist = Typist::new(layout);
+            }
+            let out = d.typist.as_mut().map(|t| t.key(code, pressed, now)).unwrap_or_default();
+            for m in out {
+                self.tell(&serial, m);
+            }
+            return;
+        }
         let Some(ctl) = self.devs.get_mut(&serial).and_then(|d| d.ctl.as_mut()) else {
             return;
         };
@@ -1465,6 +1975,9 @@ impl Daemon {
                 // The device may have rotated since the last visit: if so the
                 // pointer is placed again when the answer comes.
                 self.query_size(&serial, false);
+                if self.devs.get(&serial).is_some_and(|d| matches!(d.via, Via::Wifi { touch: true, .. })) {
+                    self.query_layout();
+                }
                 outs
             }
             FromComp::Motion { ux, uy, .. } => ctl.motion(ux, uy, now),
@@ -1504,6 +2017,10 @@ impl Daemon {
                 self.pause_check = None;
                 self.check_sidecar().await;
             }
+        }
+        if self.ask_peers.is_some_and(|t| Instant::now() >= t) {
+            self.ask_peers = None;
+            self.ask_paired();
         }
         if self.comp_retry.is_some_and(|t| Instant::now() >= t) {
             self.comp_retry = None;
@@ -1546,6 +2063,9 @@ impl Daemon {
             {
                 self.mouse_settled(&s).await;
             }
+            if let Some(m) = self.devs.get_mut(&s).and_then(|d| d.typist.as_mut()).and_then(|t| t.tick(now)) {
+                self.tell(&s, m);
+            }
             let Some(d) = self.devs.get_mut(&s) else {
                 continue;
             };
@@ -1569,22 +2089,31 @@ impl Daemon {
     async fn apply(&mut self, serial: &str, outs: Vec<Out>) {
         let mut to_comp = Vec::new();
         let mut broken = false;
+        let mut points = Vec::new();
+        let touch = self.devs.get(serial).is_some_and(|d| matches!(d.via, Via::Wifi { touch: true, .. }));
         let (mut catch_up, mut catch_down) = (false, false);
         // The catcher took the drop: it goes with the pointer.
         let mut bring: Option<(u32, CatchLink)> = None;
         if let Some(d) = self.devs.get_mut(serial) {
             for o in outs {
                 match o {
+                    // Where our own pointer is, not how far it went.
+                    Out::Mouse(r) if touch => {
+                        if let Some((x, y)) = d.ctl.as_ref().map(Controller::estimate) {
+                            points.push(ToDevice::Pointer { x, y, buttons: r.buttons, wheel: r.wheel, pan: r.pan });
+                        }
+                    }
+                    Out::Keyboard(_) | Out::KeyboardUp | Out::KeyboardIdle if touch => {}
                     Out::Mouse(r) => {
                         if let Some(m) = d.mouse.as_mut()
-                            && m.send(&hid::report_line(1, &r.bytes())).await.is_err()
+                            && m.send(hid::report_line(1, &r.bytes())).await.is_err()
                         {
                             broken = true;
                         }
                     }
                     Out::Keyboard(r) => {
                         if let Some(k) = d.keyboard.as_mut()
-                            && k.send(&hid::report_line(1, &r.bytes())).await.is_err()
+                            && k.send(hid::report_line(1, &r.bytes())).await.is_err()
                         {
                             warn!(serial = %d.serial, "keyboard process gone");
                             d.keyboard = None;
@@ -1602,14 +2131,8 @@ impl Daemon {
                                 c.keyboard_gone();
                             }
                         } else if d.keyboard.is_none() {
-                            let mut register = hid::register_line(
-                                1,
-                                "Lume Universal Keyboard",
-                                hid::KEYBOARD_PRODUCT_ID,
-                                hid::KEYBOARD_DESCRIPTOR,
-                            );
-                            register.push_str(&hid::delay_line(1, REGISTER_DELAY_MS));
-                            match HidProc::spawn(&d.serial, &register).await {
+                            let path = d.net.clone().map_or(Path::Adb, Path::Net);
+                            match Hid::open(&path, &d.serial, Which::Keyboard).await {
                                 Ok(p) => {
                                     d.keyboard = Some(p);
                                     d.keyboard_retry = None;
@@ -1726,6 +2249,11 @@ impl Daemon {
                 }
             }
         }
+        for p in points {
+            if !self.tell(serial, p) {
+                break;
+            }
+        }
         for m in to_comp {
             self.send_comp(m).await;
         }
@@ -1736,6 +2264,22 @@ impl Daemon {
             self.catch_down(serial);
         }
         if broken {
+            self.unlink_broken(serial).await;
+        }
+    }
+
+    /// The mouse of `serial` takes nothing any more.
+    async fn unlink_broken(&mut self, serial: &str) {
+        {
+            // On the sealed channel: with the connection. The app dials again.
+            if self.devs.get(serial).is_some_and(|d| d.net.is_some()) {
+                warn!(%serial, "mouse gone on the sealed channel");
+                if let Some(p) = self.devs.get(serial).and_then(|d| d.cfg.peer()).map(str::to_string) {
+                    self.nets.remove(&p);
+                }
+                self.reroute = true;
+                return;
+            }
             warn!(%serial, "mouse process gone: device unlinked until it is plugged again");
             let back = self
                 .devs
@@ -1966,7 +2510,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$$\";;\n  esac;;\nesac\n",
+                "#!/bin/sh\nD='{}'\ncase \"$1\" in\n  track-devices) cat \"$D/track\"; exec sleep 1000;;\n  -s) S=$2; [ \"$2\" = DEAD ] && [ \"$5\" = hid ] && exit 1; shift 2; case \"$*\" in\n    'shell dumpsys display') cat \"$D/display\";;\n    'shell -T hid -') exec cat > \"$D/hid-$S-$$\";;\n  esac;;\nesac\n",
                 dir.display()
             ),
         )
@@ -1990,6 +2534,7 @@ mod tests {
             config: cfg_path.clone(),
             // The fake compositor is this test binary.
             comp_exes: vec![std::env::current_exe().unwrap()],
+            net: net::Options::from_env(),
         };
         let daemon = tokio::spawn(run(opts));
 
@@ -2068,28 +2613,33 @@ mod tests {
                 other => panic!("expected the stretch re-armed, got {other:?}"),
             }
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        daemon.abort();
-
-        let mut mouse = String::new();
-        let mut keyboard = String::new();
-        for e in std::fs::read_dir(&dir).unwrap() {
-            let p = e.unwrap().path();
-            if p.file_name().unwrap().to_string_lossy().starts_with("hid-") {
-                let text = std::fs::read_to_string(&p).unwrap();
-                if text.contains("\"pid\":19533") {
-                    mouse = text;
-                } else if text.contains("\"pid\":19531") {
-                    keyboard = text;
+        // Of this device only: the environment is of the whole process, so what
+        // the other tests link writes here too. Once it is all there.
+        let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
+        let (mut mouse, mut keyboard) = (String::new(), String::new());
+        for _ in 0..100 {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.file_name().unwrap().to_string_lossy().starts_with("hid-R52T-") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.contains("\"pid\":19533") {
+                        mouse = text;
+                    } else if text.contains("\"pid\":19531") {
+                        keyboard = text;
+                    }
                 }
             }
+            if keyboard.lines().count() >= 4 && mouse.lines().count() > 5 && mouse.ends_with(&format!("{park}\n")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        daemon.abort();
         let lines: Vec<&str> = mouse.lines().collect();
         assert!(lines[0].contains("\"command\":\"register\""), "{mouse}");
         assert!(lines[1].contains("\"command\":\"delay\""));
         // Parked in the top-left corner, parked again on entering, then
         // placed 800 px down the left edge.
-        let park = "{\"id\":1,\"command\":\"report\",\"report\":[0,1,128,1,128,0,0]}";
         assert_eq!(lines[2], park);
         assert_eq!(lines[3], park);
         assert_eq!(lines[4], "{\"id\":1,\"command\":\"report\",\"report\":[0,0,0,32,3,0,0]}");
@@ -2124,6 +2674,7 @@ mod tests {
             comp_socket: sock,
             config: cfg_path.clone(),
             comp_exes: vec![std::env::current_exe().unwrap()],
+            net: net::Options::from_env(),
         }));
         let (mut s, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
@@ -2159,8 +2710,15 @@ mod tests {
                 other => panic!("expected the Tab disarmed, got {other:?}"),
             }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let st = state();
+        // DEAD is found out on its own time: nothing else comes to write it.
+        let mut st = state();
+        for _ in 0..100 {
+            if st["devices"][0]["state"] == "paused_sidecar" && st["devices"][1]["state"] == "error" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            st = state();
+        }
         assert_eq!(st["devices"][0]["serial"], "R52T");
         assert_eq!(st["devices"][0]["state"], "paused_sidecar", "{st}");
         assert_eq!(st["devices"][0]["detail"], "extend over wifi");
@@ -2181,7 +2739,12 @@ mod tests {
         })
         .await;
         assert!(back.is_ok(), "the Tab armed again once its session ended");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..100 {
+            if state()["devices"][0]["state"] == "active" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         assert_eq!(state()["devices"][0]["state"], "active", "{}", state());
         daemon.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2200,6 +2763,7 @@ mod tests {
             comp_socket: PathBuf::new(),
             config: path.clone(),
             comp_exes: Vec::new(),
+            net: net::Options::from_env(),
         };
         let mut d = Daemon::new(opts, tx, apk_tx);
         d.ask_adb = false;
@@ -2225,6 +2789,7 @@ mod tests {
                 height: 1600,
                 push: dev.cfg.push_rule(),
                 accel: dev.cfg.accel(None),
+                exact: false,
             });
             c.connected(Duration::ZERO);
             dev.ctl = Some(c);
@@ -2244,6 +2809,246 @@ mod tests {
 
     fn ids(d: &Daemon, serial: &str) -> Vec<u8> {
         d.devs[serial].links.iter().map(|(id, _)| *id).collect()
+    }
+
+    fn status(inject: Inject) -> Status {
+        Status { width: 1440, height: 3088, speed: Some(0), inject }
+    }
+
+    /// Connection `id` of the paired phone comes up and says what it takes.
+    async fn phone_up(d: &mut Daemon, id: u64, inject: Inject) -> mpsc::Receiver<ToDevice> {
+        let (tx, rx) = mpsc::channel(64);
+        d.net_event(net::Event::Up { peer: "s22".into(), id, tx }).await;
+        phone_says(d, id, inject).await;
+        rx
+    }
+
+    async fn phone_says(d: &mut Daemon, id: u64, inject: Inject) {
+        d.net_event(net::Event::Status { peer: "s22".into(), id, status: status(inject) }).await;
+        settle(d).await;
+    }
+
+    /// The size as the device said it; the keyboard layout comes from a thread
+    /// of its own, before it or after.
+    async fn size_asked(rx: &mut mpsc::Receiver<Internal>) -> (String, Option<(u32, u32)>, Option<i32>) {
+        loop {
+            match rx.recv().await {
+                Some(Internal::Size { serial, size, speed }) => return (serial, size, speed),
+                Some(Internal::Layout(_)) => {}
+                _ => panic!("no size"),
+            }
+        }
+    }
+
+    /// What the main loop does after each event.
+    async fn settle(d: &mut Daemon) {
+        while std::mem::take(&mut d.reroute) {
+            let list = std::mem::take(&mut d.on_cable);
+            d.devices_changed(list).await;
+        }
+    }
+
+    fn state_of(d: &mut Daemon) -> (String, String, String) {
+        d.state = pause::StateFile::default();
+        let rows = d.state_rows();
+        (rows[0].1.into(), rows[0].2.into(), rows[0].3.clone())
+    }
+
+    const PHONE: &str = r#"{"devices":[{"serial":"RXCT","peer":"s22","output":"DP-1","edge":"right"}]}"#;
+
+    /// Off the cable the phone is reached on its sealed channel; the cable is
+    /// preferred, but never swapped in under a visit.
+    #[tokio::test]
+    async fn the_way_follows_the_cable_and_the_sealed_channel_but_not_under_a_visit() {
+        let (mut d, _path, mut rx) = unit_daemon("vias", PHONE);
+        d.devices_changed(Vec::new()).await;
+        assert_eq!(state_of(&mut d), ("idle".into(), "".into(), "not reachable".into()));
+        let mut phone = phone_up(&mut d, 1, Inject::None).await;
+        assert_eq!(state_of(&mut d), ("idle".into(), "wifi".into(), "not allowed in the app".into()));
+        phone_says(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        assert_eq!(state_of(&mut d), ("active".into(), "wifi".into(), "touch only".into()));
+
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        assert_eq!(phone.recv().await, Some(ToDevice::Enter));
+        let Some(ToDevice::Pointer { x, y, buttons: 0, .. }) = phone.recv().await else { panic!("placed at once") };
+        assert_eq!((x, y), (0.0, 1543.5));
+        // The cable comes in the middle: the visit goes on as it is.
+        d.devices_changed(cable(&["RXCT"])).await;
+        assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 1, touch: true }));
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        assert!(matches!(phone.recv().await, Some(ToDevice::Pointer { buttons: 1, .. })));
+        d.from_comp(FromComp::Leave { link: 1, reason: LeaveReason::Forced }).await;
+        assert!(matches!(phone.recv().await, Some(ToDevice::Pointer { buttons: 0, .. })), "the button comes up");
+        assert_eq!(phone.recv().await, Some(ToDevice::Leave));
+        settle(&mut d).await;
+        assert_eq!(d.devs["RXCT"].via, Via::Usb);
+        assert_eq!(phone.recv().await, Some(ToDevice::Rest(true)));
+        // Unplugged: the sealed channel again, still up.
+        d.devices_changed(Vec::new()).await;
+        assert_eq!(phone.recv().await, Some(ToDevice::Rest(false)));
+        assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 1, .. }));
+        d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
+        settle(&mut d).await;
+        assert!(d.devs.is_empty());
+    }
+
+    /// A phone that stops taking what it is sent loses the visit, not the
+    /// daemon; an older connection's end is not the newer one's.
+    #[tokio::test]
+    async fn a_stuck_channel_ends_the_visit_and_an_old_one_says_nothing() {
+        let (mut d, _path, mut rx) = unit_daemon("stuck", PHONE);
+        let _phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        for i in 0..100 {
+            d.from_comp(FromComp::Button { code: 0x110, pressed: i % 2 == 0 }).await;
+        }
+        settle(&mut d).await;
+        assert!(d.devs.is_empty() && d.nets.is_empty());
+        let _phone = phone_up(&mut d, 2, Inject::Touch).await;
+        d.net_event(net::Event::Down { peer: "s22".into(), id: 1 }).await;
+        settle(&mut d).await;
+        assert!(matches!(d.devs["RXCT"].via, Via::Wifi { id: 2, .. }));
+    }
+
+    /// The compositor went in the middle of a visit: the phone hears that it
+    /// is over (its arrow goes), not only that the button is up.
+    #[tokio::test]
+    async fn a_visit_ends_on_the_phone_too_when_the_compositor_goes() {
+        let (mut d, _path, mut rx) = unit_daemon("compgone", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        d.comp = Some((1, ours.into_split().1));
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Button { code: 0x110, pressed: true }).await;
+        d.comp_closed().await;
+        let mut heard = Vec::new();
+        while let Ok(m) = phone.try_recv() {
+            heard.push(m);
+        }
+        assert_eq!(heard.last(), Some(&ToDevice::Leave), "{heard:?}");
+        assert!(matches!(heard[heard.len() - 2], ToDevice::Pointer { buttons: 0, .. }), "{heard:?}");
+    }
+
+    /// The same with a key held: no more of it, and it comes up.
+    #[tokio::test]
+    async fn a_held_key_stops_when_the_compositor_goes() {
+        let (mut d, _path, mut rx) = unit_daemon("compkey", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Touch).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        d.comp = Some((1, ours.into_split().1));
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Key { code: 14, pressed: true }).await;
+        d.comp_closed().await;
+        let mut heard = Vec::new();
+        while let Ok(m) = phone.try_recv() {
+            heard.push(m);
+        }
+        let up = ToDevice::Key { code: 14, mods: 0, pressed: false };
+        assert!(heard.ends_with(&[up, ToDevice::Leave]), "{heard:?}");
+        d.comp_retry = None;
+        assert_eq!(d.next_deadline(), None, "nothing left to repeat");
+    }
+
+    /// Nobody to say who a device is: asked a few times, then not until
+    /// something changes.
+    #[tokio::test]
+    async fn who_a_device_is_is_not_asked_forever() {
+        let cfg = r#"{"devices":[{"serial":"RXCT","output":"DP-1","edge":"right"}]}"#;
+        let (mut d, _path, _rx) = unit_daemon("asking", cfg);
+        d.opts.net.token = Some("t".into());
+        d.look_for_peers();
+        let mut n = 0;
+        while d.ask_peers.is_some() {
+            d.ask_paired();
+            n += 1;
+            assert!(n <= ASK_TIMES);
+        }
+        assert_eq!(n, ASK_TIMES);
+        d.look_for_peers();
+        assert!(d.ask_peers.is_some());
+    }
+
+    /// Back within the keyboard's grace: it is this visit's now, and does not
+    /// go away in the middle of it.
+    #[tokio::test]
+    async fn the_keyboard_of_a_visit_soon_after_another_stays() {
+        let (mut d, _path, mut rx) = unit_daemon("grace", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Hid).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.mouse_settled("RXCT").await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        d.from_comp(FromComp::Leave { link: 1, reason: LeaveReason::Returned }).await;
+        d.from_comp(FromComp::Enter { link: 1, frac: 0.5 }).await;
+        if let Some(t) = &mut d.devs.get_mut("RXCT").unwrap().keyboard_grace {
+            *t = Instant::now();
+        }
+        d.tick().await;
+        while let Ok(m) = phone.try_recv() {
+            assert!(!matches!(m, ToDevice::HidClose { which: Which::Keyboard }));
+        }
+        assert!(d.devs["RXCT"].keyboard.is_some());
+        // Not back: it goes when its time is up.
+        d.from_comp(FromComp::Leave { link: 1, reason: LeaveReason::Returned }).await;
+        d.devs.get_mut("RXCT").unwrap().keyboard_grace = Some(Instant::now());
+        d.tick().await;
+        assert!(d.devs["RXCT"].keyboard.is_none());
+    }
+
+    /// Settings hears of it by itself, not with whatever happens next.
+    #[tokio::test]
+    async fn a_refused_mouse_is_told() {
+        let (mut d, _path, mut rx) = unit_daemon("refused", PHONE);
+        let _phone = phone_up(&mut d, 1, Inject::Hid).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        d.net_event(net::Event::HidGone { peer: "s22".into(), id: 1, which: Which::Mouse }).await;
+        d.state_dirty = false;
+        d.mouse_settled("RXCT").await;
+        assert!(d.state_dirty);
+        assert_eq!(state_of(&mut d).0, "error");
+    }
+
+    /// With Shizuku there, the phone gets the same mouse as over the cable.
+    #[tokio::test]
+    async fn a_real_mouse_goes_through_the_sealed_channel_as_on_the_cable() {
+        let (mut d, _path, mut rx) = unit_daemon("nethid", PHONE);
+        let mut phone = phone_up(&mut d, 1, Inject::Hid).await;
+        let (serial, size, speed) = size_asked(&mut rx).await;
+        d.size_known(&serial, size, speed).await;
+        let Some(ToDevice::HidOpen { which: Which::Mouse, lines }) = phone.recv().await else { panic!("a mouse") };
+        assert!(lines.contains("\"command\":\"register\""));
+        d.mouse_settled("RXCT").await;
+        assert_eq!(state_of(&mut d), ("active".into(), "wifi".into(), String::new()));
+        assert!(matches!(phone.recv().await, Some(ToDevice::HidLine { which: Which::Mouse, .. })), "parked");
+        // Its `hid` died: with the connection; the app says what is left.
+        d.net_event(net::Event::HidGone { peer: "s22".into(), id: 1, which: Which::Mouse }).await;
+        settle(&mut d).await;
+        assert!(d.devs.is_empty());
+    }
+
+    /// A device the file names by serial alone is matched to its pairing.
+    #[tokio::test]
+    async fn a_device_without_a_pairing_id_is_listened_for_once_it_is_found() {
+        let cfg = r#"{"devices":[{"serial":"RXCT","output":"DP-1","edge":"right"}]}"#;
+        let (mut d, path, _rx) = unit_daemon("nameless", cfg);
+        d.reload_peers();
+        assert!(d.peers.borrow().is_empty());
+        assert_eq!(d.nameless(), ["RXCT"]);
+        d.peers_found(peers::Known::from([("RXCT".into(), "s22".into())]));
+        assert_eq!(*d.peers.borrow(), BTreeSet::from(["s22".to_string()]));
+        assert!(d.nameless().is_empty());
+        // The configuration itself is Settings' to write.
+        assert!(Config::load(&path).unwrap().devices[0].peer().is_none());
+        let _ = std::fs::remove_file(peers::path_beside(&path));
     }
 
     // R-F61 B1: ids are given anew on reload. B visited through id 2; A got

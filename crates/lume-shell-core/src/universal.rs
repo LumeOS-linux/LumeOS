@@ -646,7 +646,7 @@ pub struct DevState {
     pub serial: String,
     #[serde(default)]
     pub state: UniState,
-    /// `usb` (the only one so far).
+    /// `usb`, `wifi` (the sealed channel to the Lume app) or empty: neither.
     #[serde(default)]
     pub link: String,
     /// When it came to this state, RFC 3339 in UTC.
@@ -654,6 +654,10 @@ pub struct DevState {
     pub since: String,
     #[serde(default)]
     pub detail: String,
+    /// The pairing id `lumed` found the device to have, when the file of the
+    /// links has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 /// The whole state file. Unknown fields are ignored, missing ones default.

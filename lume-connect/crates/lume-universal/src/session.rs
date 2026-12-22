@@ -143,6 +143,10 @@ pub struct LinkParams {
     /// What takes the bare pointer back.
     pub push: PushRule,
     pub accel: AccelParams,
+    /// The pointer on the device is ours: it is drawn where [`Controller::estimate`] says, so it
+    /// is never parked, checked against an edge nor waited for (those only make up for Android's
+    /// own pointer, which is guessed at).
+    pub exact: bool,
 }
 
 #[derive(Debug)]
@@ -303,6 +307,10 @@ impl Controller {
             return Vec::new();
         }
         let frac = self.place_frac();
+        if self.p.exact {
+            self.est.resize(width, height);
+            return vec![self.put(frac, now)];
+        }
         let out = vec![self.slam(now)];
         self.place = Some(frac * (self.est.len_along(self.facing()) - 1.0));
         out
@@ -356,8 +364,18 @@ impl Controller {
         self.mouse(now, sx, sy, 0, 0)
     }
 
+    /// The pointer goes to `frac` along the facing edge at once (only where it is ours).
+    fn put(&mut self, frac: f32, now: Duration) -> Out {
+        let facing = self.facing();
+        self.est.put(facing, frac);
+        self.mouse(now, 0, 0, 0, 0)
+    }
+
     /// The device just got its mouse: park the pointer.
     pub fn connected(&mut self, now: Duration) -> Vec<Out> {
+        if self.p.exact {
+            return Vec::new();
+        }
         vec![self.slam(now)]
     }
 
@@ -385,10 +403,14 @@ impl Controller {
         self.deferred.clear();
         self.carry = None;
         self.grab = Grab::default();
+        let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.5 };
+        if self.p.exact {
+            out.push(self.put(frac, now));
+            return out;
+        }
         // Parked again whatever happened to the pointer since the last visit.
         out.push(self.slam(now));
         let len = self.est.len_along(self.facing());
-        let frac = if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.5 };
         self.place = Some(frac * (len - 1.0));
         out
     }
@@ -485,7 +507,7 @@ impl Controller {
         if self.buttons & !free != 0 || self.returned {
             return out;
         }
-        if !self.checked {
+        if !self.checked && !self.p.exact {
             // First make sure the pointer really is on the edge: a drifted
             // estimate must not hand control back from mid-screen. Nothing
             // before this counts: neither the motion that brought the
@@ -794,7 +816,9 @@ impl Controller {
             self.buttons = 0;
             out.push(self.mouse(now, 0, 0, 0, 0));
         }
-        out.push(self.slam(now));
+        if !self.p.exact {
+            out.push(self.slam(now));
+        }
         if self.keyboard_up {
             out.push(Out::KeyboardIdle);
         }
@@ -822,6 +846,7 @@ mod tests {
             height: 1600,
             push: PushRule::default(),
             accel: AccelParams::default(),
+            exact: false,
         })
     }
 
@@ -870,6 +895,33 @@ mod tests {
         assert_eq!(c.estimate(), (5.0, 800.0));
         assert!(mice(&c.tick(ms(69))).is_empty());
         assert_eq!(c.deadline(), None);
+    }
+
+    #[test]
+    fn a_pointer_of_our_own_is_placed_at_once_and_returns_on_the_push_alone() {
+        let mut c = tablet_right_of_desktop();
+        c.p.exact = true;
+        assert!(c.connected(ms(0)).is_empty());
+        let out = mice(&c.enter(1, 0.5, ms(10)));
+        assert_eq!((out.len(), out[0].dx, out[0].dy), (1, 0, 0));
+        assert_eq!(c.estimate(), (0.0, 799.5));
+        assert_eq!(c.deadline(), None);
+        // A press right after lands there: nothing waits.
+        assert_eq!(mice(&c.button(0x110, true, ms(11))).len(), 1);
+        c.button(0x110, false, ms(20));
+        // Turned meanwhile: same fraction of the edge.
+        c.resize(1600, 2560, ms(30));
+        assert_eq!(c.estimate(), (0.0, 1279.5));
+        let (mut t, mut back) = (100, None);
+        while back.is_none() && t < 2000 {
+            let out = c.motion(-4.0, 0.0, ms(t));
+            assert!(mice(&out).iter().all(|m| m.dx > -100), "no slam: {out:?}");
+            back = out.iter().any(is_return).then_some(t);
+            t += 8;
+        }
+        // 120 px at 4 px per 8 ms: the push, and no check before it.
+        assert!((330..=350).contains(&back.unwrap()), "{back:?}");
+        assert!(mice(&c.leave(ms(t))).is_empty());
     }
 
     #[test]
@@ -1201,6 +1253,7 @@ mod tests {
                 height: 1600,
                 push: PushRule::default(),
                 accel: AccelParams::default(),
+                exact: false,
             });
             let s = mice(&c.connected(ms(0)));
             assert_eq!((s[0].dx, s[0].dy), slam, "{edge:?}");
@@ -1437,6 +1490,7 @@ mod tests {
                 height: 1600,
                 push: PushRule::default(),
                 accel: AccelParams::default(),
+                exact: false,
             });
             c.connected(ms(0));
             c.enter(link, 0.5, ms(100));
@@ -1510,6 +1564,7 @@ mod tests {
             height: 1600,
             push: PushRule::default(),
             accel: AccelParams::default(),
+            exact: false,
         })
     }
 

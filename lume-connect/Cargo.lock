@@ -1032,6 +1032,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-secure"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "sha2",
+ "subtle",
+]
+
+[[package]]
 name = "lume-sidecar"
 version = "0.1.0"
 dependencies = [
@@ -1047,8 +1056,8 @@ dependencies = [
  "libc",
  "lume-desktop",
  "lume-protocol",
+ "lume-secure",
  "memmap2",
- "ring",
  "rustix 1.1.6",
  "rustls",
  "serde",
@@ -1072,12 +1081,15 @@ dependencies = [
  "clap",
  "futures-util",
  "libc",
+ "lume-secure",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "wayland-client",
+ "xkbcommon",
  "zbus",
 ]
 
@@ -2271,6 +2283,26 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "xkbcommon"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d66ca9352cbd4eecbbc40871d8a11b4ac8107cfc528a6e14d7c19c69d0e1ac9"
+dependencies = [
+ "libc",
+ "memmap2",
+ "xkeysym",
+]
+
+[[package]]
+name = "xkeysym"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9cc00251562a284751c9973bace760d86c0276c471b4be569fe6b068ee97a56"
+dependencies = [
+ "bytemuck",
+]
 
 [[package]]
 name = "zbus"
