@@ -4454,6 +4454,8 @@ mod tests {
                 st.config.claude_bin = Some(script.0.join("cli").to_string_lossy().into_owned());
                 (st.config.clone(), st.turns)
             };
+            // Never the real model, whatever is installed here.
+            assert_eq!(crate::model_cli::claude_bin(&config), script.0.join("cli").to_string_lossy());
             let work = run_claude_skydive_loop(
                 Arc::clone(shared), WarmWorkerPool::new(), ScreenCache::new(), config, DiveMode::Act, "salva o rascunho".into(), turn, cancel,
             );
