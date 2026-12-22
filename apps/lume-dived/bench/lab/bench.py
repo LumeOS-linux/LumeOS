@@ -285,6 +285,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if case.stop:
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
+            result["grade"] = getattr(run, "grade", None)  # of a drawing, one entry per criterion
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
             # From each answer of the scripted model to the first click or key of it: what the checks before it take.
             # The trace does not say when the answer came, so the script writes it down.

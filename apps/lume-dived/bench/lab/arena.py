@@ -8,7 +8,7 @@ name that is not in `SITES` is a stray visit.
 Three witnesses, and none of them is a model: the pages report clicks, keys and texts (`Web.events`),
 lume-comp reports windows, focus and full screen, and Chrome lists its tabs (`Watch`).
 """
-import collections, contextlib, hashlib, http.server, json, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
+import collections, contextlib, hashlib, http.server, json, mimetypes, os, pathlib, shutil, socket, ssl, stat, subprocess, tempfile, threading, time, urllib.parse, urllib.request
 
 import keys
 
@@ -67,6 +67,7 @@ def ask(path, **request):
         return json.loads(s.makefile().readline())
 
 
+SEEDS = {}  # small files that a case makes up: name -> what is in it
 FOLDERS = [HERE / "web"]  # where pages are looked for, the ones of `--cases` first
 
 
@@ -135,8 +136,11 @@ class Web:
                 if "_delay" in query:
                     time.sleep(min(float(query["_delay"]), 15))
                 name = url.path.strip("/")
+                if name in SEEDS:
+                    return self.reply(SEEDS[name].encode(), "application/json")
                 if file := page_file(name):
-                    kind = "text/javascript" if name.endswith(".js") else "text/html; charset=utf-8"
+                    kind = "text/javascript" if name.endswith(".js") else mimetypes.guess_type(name)[0] or "text/html; charset=utf-8"
+                    kind = "text/html; charset=utf-8" if kind == "text/html" else kind
                     return self.reply(file.read_bytes(), kind)
                 document = "text/html" in self.headers.get("Accept", "") and self.headers.get("Sec-Fetch-Dest", "document") == "document"
                 if any(host == q or host.endswith("." + q) for q in QUIET) or not document or name == "favicon.ico":

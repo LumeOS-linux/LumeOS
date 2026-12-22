@@ -127,3 +127,19 @@ class Mouse(Device):
                 at = time.time()
                 time.sleep(held)
         return at
+
+    def drag(self, x0, y0, x1, y1):
+        self.move(x0, y0)
+        time.sleep(0.1)
+        self.button(True)
+        time.sleep(0.1)
+        for n in range(1, 21):
+            self.move(x0 + (x1 - x0) * n / 20, y0 + (y1 - y0) * n / 20)
+            time.sleep(0.015)
+        time.sleep(0.1)
+        self.button(False)
+
+    def button(self, down):
+        self.send(self.IT, 2, struct.pack("=3I", now(), 0x110, int(down)))
+        self.send(self.IT, 4)
+        self.sync()
