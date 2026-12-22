@@ -865,7 +865,7 @@ impl Page {
             let popup_max = ((1.0 - popup_glass::TRANSPARENCY_MIN) * 100.0).round();
             rows.push(slider_row(
                 "Popup transparency",
-                Some("Control Center, popovers, notifications, OSDs and menus"),
+                Some("Control Center, popovers, notifications, Spotlight, OSDs and menus"),
                 format!("{}%", popup_transparency.round()),
                 slider(
                     0.0..=popup_max,

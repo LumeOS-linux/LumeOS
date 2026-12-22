@@ -3863,23 +3863,26 @@ mod tests {
         assert!(Look::glass(&off).is_none());
         assert!(Look::read(&inputs).glass.is_none());
 
-        let on = palette_of(&lume_ui::theme::Inputs { popup_opacity: Some(0.335), ..inputs });
-        let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
-        let look = Look::glass(&toned).expect("the material");
-        let g = look.glass.unwrap();
-        assert_eq!(look.plate, Color::from_rgba8(246, 246, 246, 0.335));
-        assert_eq!(look.fg, toned.fg);
-        assert_eq!(look.hover, g.hover);
-        let (first, second) = look.shadows(14.0, 28.0);
-        assert_eq!((first, second), (g.contact[0], Some(g.contact[1])));
-        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
-        assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, 0.335));
-        assert!(dark.dark);
-        // The card's edge and its popovers': the topbar popups' soft lens at
-        // the card's tone on the material, the rim off it.
-        use lume_ui::relief::Edge;
-        assert_eq!(look.card_lens(), Some((0.0, Edge::Soft)));
-        assert_eq!(dark.card_lens(), Some((1.0, Edge::Soft)));
+        // At the 0.335 of 21/12 and at the default since 22/12 (0.55).
+        for opacity in [0.335, lume_ui::palette::POPUP_OPACITY_DEFAULT] {
+            let on = palette_of(&lume_ui::theme::Inputs { popup_opacity: Some(opacity), ..inputs });
+            let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
+            let look = Look::glass(&toned).expect("the material");
+            let g = look.glass.unwrap();
+            assert_eq!(look.plate, Color::from_rgba8(246, 246, 246, opacity));
+            assert_eq!(look.fg, toned.fg);
+            assert_eq!(look.hover, g.hover);
+            let (first, second) = look.shadows(14.0, 28.0);
+            assert_eq!((first, second), (g.contact[0], Some(g.contact[1])));
+            let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+            assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, opacity));
+            assert!(dark.dark);
+            // The card's edge and its popovers': the topbar popups' soft lens at
+            // the card's tone on the material, the rim off it.
+            use lume_ui::relief::Edge;
+            assert_eq!(look.card_lens(), Some((0.0, Edge::Soft)));
+            assert_eq!(dark.card_lens(), Some((1.0, Edge::Soft)));
+        }
         assert_eq!(Look::read(&inputs).card_lens(), None);
     }
 
@@ -3976,52 +3979,55 @@ mod tests {
             (a.max(b) + 0.05) / (a.min(b) + 0.05)
         }
         let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
-        let inputs = lume_ui::theme::Inputs {
-            dark: false,
-            accent: Color::from_rgb8(0x3E, 0x86, 0xBE),
-            shell_opacity: 1.0,
-            blur_enabled: true,
-            popup_opacity: Some(0.335),
-        };
-        let on = palette_of(&inputs);
-        let light = Look::glass(&on.popup_look(0.0)).unwrap();
-        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+        // At the 0.335 these backgrounds were measured with, and at the default since 22/12.
+        for opacity in [0.335, lume_ui::palette::POPUP_OPACITY_DEFAULT] {
+            let inputs = lume_ui::theme::Inputs {
+                dark: false,
+                accent: Color::from_rgb8(0x3E, 0x86, 0xBE),
+                shell_opacity: 1.0,
+                blur_enabled: true,
+                popup_opacity: Some(opacity),
+            };
+            let on = palette_of(&inputs);
+            let light = Look::glass(&on.popup_look(0.0)).unwrap();
+            let dark = Look::glass(&on.popup_look(1.0)).unwrap();
 
-        // The card over the wallpaper, under Favorites, Suggestions and a kind.
-        for bg in [rgb(97, 193, 229), rgb(102, 189, 217), rgb(195, 202, 207)] {
-            for ink in [light.section, light.sub, light.kind, light.fg] {
-                assert!(ratio(ink, bg) >= 4.5, "light {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            // The card over the wallpaper, under Favorites, Suggestions and a kind.
+            for bg in [rgb(97, 193, 229), rgb(102, 189, 217), rgb(195, 202, 207)] {
+                for ink in [light.section, light.sub, light.kind, light.fg] {
+                    assert!(ratio(ink, bg) >= 4.5, "light {ink:?} over {bg:?}: {}", ratio(ink, bg));
+                }
             }
-        }
-        // The light selection (its veil is unchanged): the row's kind, subtitle.
-        for bg in [rgb(240, 233, 231), rgb(158, 218, 239)] {
-            assert!(ratio(light.sel_sub, bg) >= 4.5, "light selected over {bg:?}: {}", ratio(light.sel_sub, bg));
-        }
-        for bg in [rgb(14, 86, 118), rgb(80, 81, 88)] {
-            for ink in [dark.section, dark.sub, dark.kind, dark.fg] {
-                assert!(ratio(ink, bg) >= 4.5, "dark {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            // The light selection (its veil is unchanged): the row's kind, subtitle.
+            for bg in [rgb(240, 233, 231), rgb(158, 218, 239)] {
+                assert!(ratio(light.sel_sub, bg) >= 4.5, "light selected over {bg:?}: {}", ratio(light.sel_sub, bg));
             }
-        }
-        // The dark footer over the wallpaper's yellow (the card's pixels under
-        // the pill): «Actions» on the pill, ⌘ K on a keycap on it.
-        let base = rgb(95, 79, 12);
-        let pill = over(base, dark.pill_fill);
-        let key = over(pill, dark.kbd_bg);
-        for (ink, bg, what) in [(dark.kbd_fg, pill, "Actions"), (dark.fg, pill, "Open"), (dark.kbd_fg, key, "⌘ K")] {
-            assert!(ratio(ink, bg) >= 4.5, "dark footer {what}: {}", ratio(ink, bg));
-        }
-        for (ink, bg) in [(light.kbd_fg, over(rgb(246, 232, 150), light.kbd_bg)), (light.kbd_fg, rgb(246, 232, 150))] {
-            assert!(ratio(ink, bg) >= 4.5, "light footer: {}", ratio(ink, bg));
-        }
-        // The dark selection: the card's pixels under it, with the selection's
-        // veil at the text's height (between its top and middle).
-        let sel = dark.selection_relief.unwrap();
-        let veil = Color { a: (sel.fill[0].a + sel.fill[1].a) / 2.0, ..sel.fill[0] };
-        assert!(veil.a < 0.17 * 0.75, "the dark selection lightens less than the bubble");
-        for base in [rgb(11, 82, 113), rgb(83, 75, 76)] {
-            let bg = over(base, veil);
-            for ink in [dark.sel_sub, dark.fg] {
-                assert!(ratio(ink, bg) >= 4.5, "dark selected {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            for bg in [rgb(14, 86, 118), rgb(80, 81, 88)] {
+                for ink in [dark.section, dark.sub, dark.kind, dark.fg] {
+                    assert!(ratio(ink, bg) >= 4.5, "dark {ink:?} over {bg:?}: {}", ratio(ink, bg));
+                }
+            }
+            // The dark footer over the wallpaper's yellow (the card's pixels under
+            // the pill): «Actions» on the pill, ⌘ K on a keycap on it.
+            let base = rgb(95, 79, 12);
+            let pill = over(base, dark.pill_fill);
+            let key = over(pill, dark.kbd_bg);
+            for (ink, bg, what) in [(dark.kbd_fg, pill, "Actions"), (dark.fg, pill, "Open"), (dark.kbd_fg, key, "⌘ K")] {
+                assert!(ratio(ink, bg) >= 4.5, "dark footer {what}: {}", ratio(ink, bg));
+            }
+            for (ink, bg) in [(light.kbd_fg, over(rgb(246, 232, 150), light.kbd_bg)), (light.kbd_fg, rgb(246, 232, 150))] {
+                assert!(ratio(ink, bg) >= 4.5, "light footer: {}", ratio(ink, bg));
+            }
+            // The dark selection: the card's pixels under it, with the selection's
+            // veil at the text's height (between its top and middle).
+            let sel = dark.selection_relief.unwrap();
+            let veil = Color { a: (sel.fill[0].a + sel.fill[1].a) / 2.0, ..sel.fill[0] };
+            assert!(veil.a < 0.17 * 0.75, "the dark selection lightens less than the bubble");
+            for base in [rgb(11, 82, 113), rgb(83, 75, 76)] {
+                let bg = over(base, veil);
+                for ink in [dark.sel_sub, dark.fg] {
+                    assert!(ratio(ink, bg) >= 4.5, "dark selected {ink:?} over {bg:?}: {}", ratio(ink, bg));
+                }
             }
         }
     }
