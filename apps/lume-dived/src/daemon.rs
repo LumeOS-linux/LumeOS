@@ -112,6 +112,8 @@ pub(crate) struct SharedState {
     pub(crate) switch: Switch,
     /// Where `config` is saved.
     settings_file: PathBuf,
+    /// Where it stands that the user stopped the programs outside: see `shut_outside`.
+    esc_mark: PathBuf,
     pub(crate) status: DiveStatus,
     pub(crate) wm_state: WmState,
     pub(crate) lease: Option<DiveLeaseClient>,
@@ -233,11 +235,13 @@ impl SharedState {
             active_window_title: None,
             last_message: None,
             off_notice: None,
+            outside_shut: false,
         };
         let switch = Switch::new(config.enabled);
         Self {
             config,
             settings_file: session::settings_file(),
+            esc_mark: session::esc_mark(),
             status,
             wm_state: WmState::default(),
             lease: None,
@@ -496,6 +500,21 @@ impl SharedState {
         self.turn_open && self.lease.is_none() && self.leased_turn == Some(self.turns)
     }
 
+    /// The user pressed Esc twice, so that programs outside the Dive stop (`shut`), or lets them act again. It is
+    /// kept in a file, for a restart is no way around it.
+    fn shut_outside(&mut self, shut: bool) {
+        if let Err(err) = session::mark_esc(shut, &self.esc_mark)
+            && !cfg!(test)
+        {
+            log::warn!("lume-dived: {}: {err}", self.esc_mark.display());
+        }
+        if self.status.outside_shut != shut {
+            trace::emit("outside", json!({ "shut": shut }));
+            self.status.outside_shut = shut;
+            self.broadcast_status();
+        }
+    }
+
     /// The user took the controls back: whatever runs stops.
     fn user_stopped(&mut self, reason: DiveAbortReason) {
         let why = if reason == DiveAbortReason::SessionLocked { LOCKED } else { ESCAPED };
@@ -672,6 +691,11 @@ impl SharedState {
     }
 }
 
+/// Whether the user had stopped the programs outside before this daemon began. What cannot be told counts as so.
+fn comes_up_shut(mark: &Path) -> bool {
+    mark.try_exists().unwrap_or(true)
+}
+
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
     // Before anyone can ask the Dive for anything.
@@ -684,6 +708,7 @@ pub async fn run_daemon() -> io::Result<()> {
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let mut state = SharedState::new(config, events_tx);
     state.status.off_notice = off_notice;
+    state.status.outside_shut = comes_up_shut(&state.esc_mark);
     let shared = Arc::new(Mutex::new(state));
 
     // The HUD connects at once; what needs the windows waits for them (`awake`).
@@ -1099,6 +1124,9 @@ fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn
         }
         return;
     }
+    if reason == DiveAbortReason::DoubleEscape {
+        st.shut_outside(true);
+    }
     // Esc twice on a turn that ended may be heard only after the next one began. In any doubt it is of
     // now, and the lock screen always is.
     let late = st.turn_open
@@ -1283,7 +1311,11 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
         log::warn!("Rejected lume-dive IPC client with mismatched UID");
         return Ok(());
     };
+    serve(stream, shared, peer, turn).await
+}
 
+/// Answers `peer`, which is a model of the turn `turn` if there is one.
+async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, turn: Option<u64>) -> io::Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     // What the client sent while its last request was carried out.
@@ -1324,6 +1356,23 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             send_reply(&mut write_half, &DaemonReply::err("refused: that task is over")).await?;
             continue;
         }
+
+        if peer.lets_programs_act(&req) {
+            shared.lock().await.shut_outside(false);
+        }
+        // Of the turn under way are its own models, which got past the check above. For everybody else: Esc twice
+        // may still come while the request waits for its turn, and then it is of before.
+        let outside = peer != Peer::Model && crate::peer::acts(&req);
+        let epoch = {
+            let st = shared.lock().await;
+            if outside && st.status.outside_shut {
+                drop(st);
+                trace::emit("client.refused", json!({ "peer": format!("{peer:?}"), "why": "esc" }));
+                send_reply(&mut write_half, &DaemonReply::err(crate::peer::OUTSIDE_SHUT)).await?;
+                continue;
+            }
+            st.halt.load(Ordering::Acquire)
+        };
 
         if matches!(req, ClientRequest::Subscribe) {
             // Stream live DaemonEvents until client disconnects.
@@ -1368,6 +1417,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             match turn {
                 // The turn may stop, or be replaced, before this request gets to act.
                 Some(epoch) => in_task(epoch, dispatch_request(req, &owned)).await,
+                None if outside && takes_controls => TASK_GEN.scope(epoch, LOOSE.scope((), dispatch_request(req, &owned))).await,
                 None => dispatch_request(req, &owned).await,
             }
         };
@@ -8534,6 +8584,172 @@ pub(crate) mod tests {
             assert_eq!((reply.ok, targets(&seen)), (back == "3", all.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
         }
         crate::actions::tests::describe_screen(None);
+    }
+
+    /// A client of the socket that is `peer`.
+    fn connect_as(shared: &Arc<Mutex<SharedState>>, peer: Peer) -> (ClientLines, tokio::net::unix::OwnedWriteHalf) {
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(server, Arc::clone(shared), peer, None));
+        let (read, write) = client.into_split();
+        (BufReader::new(read).lines(), write)
+    }
+
+    async fn asks_as(shared: &Arc<Mutex<SharedState>>, peer: Peer, req: &ClientRequest) -> DaemonReply {
+        let (mut lines, mut write) = connect_as(shared, peer);
+        send_line(&mut write, req).await;
+        serde_json::from_str(&answer(&mut lines).await).unwrap()
+    }
+
+    /// One after Esc twice, with the file that says so, and what lume-comp was sent.
+    fn escaped(name: &str) -> (Arc<Mutex<SharedState>>, Arc<std::sync::Mutex<Vec<Value>>>, PathBuf) {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let mark = sock.with_file_name("esc");
+        let _ = fs::remove_file(&mark);
+        {
+            let mut st = shared.try_lock().unwrap();
+            st.esc_mark = mark.clone();
+            on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, None);
+        }
+        (shared, seen, mark)
+    }
+
+    fn a_key() -> ClientRequest {
+        ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None }
+    }
+
+    fn a_prompt(text: &str) -> ClientRequest {
+        ClientRequest::Prompt { text: text.into(), mode: None, engine: None }
+    }
+
+    #[tokio::test]
+    async fn after_esc_twice_no_program_outside_acts() {
+        let (shared, seen, _) = escaped("esc-outside");
+        let steps = |step: Value| ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+        let acts = [
+            a_key(),
+            steps(json!({ "type": "click", "x": 100, "y": 100 })),
+            steps(json!({ "type": "type_text", "text": "oi" })),
+            steps(json!({ "type": "scroll", "dy": 300 })),
+            ClientRequest::McpOpen { url: Some("https://exemplo.com.br".into()), app: None, args: vec![] },
+            ClientRequest::McpWindowAction { action: lume_wm::WmAction::CloseWindow { id: "1".into() } },
+            a_prompt("fecha essa janela"),
+        ];
+        // each one is another program, and the last asks again on the same connection
+        for act in &acts {
+            assert_eq!(asks_as(&shared, Peer::Other, act).await.error.as_deref(), Some(crate::peer::OUTSIDE_SHUT), "{act:?}");
+        }
+        let (mut lines, mut write) = connect_as(&shared, Peer::Other);
+        for _ in 0..2 {
+            send_line(&mut write, &a_key()).await;
+            assert!(answer(&mut lines).await.contains("the user pressed Esc twice"));
+        }
+        let all: Vec<Value> = seen.lock().unwrap().iter().map(|r| r["op"].clone()).collect();
+        assert!(!all.iter().any(|op| ["dive_acquire", "dive_input", "action"].iter().any(|act| op == act)), "{all:?}");
+        // it says why, that another try is no use, and who may change it
+        for part in ["pressed Esc twice", "Trying again does not help", "only the user", "Lume Dive window", "Control"] {
+            assert!(crate::peer::OUTSIDE_SHUT.contains(part), "{part}");
+        }
+        // looking goes on
+        assert!(asks_as(&shared, Peer::Other, &ClientRequest::McpContext { include_a11y: false }).await.ok);
+    }
+
+    #[tokio::test]
+    async fn no_program_lets_itself_act_again() {
+        let (shared, seen, mark) = escaped("esc-tries");
+        for peer in [Peer::Other, Peer::Model] {
+            for tries in [a_prompt("continua"), ClientRequest::SetControl { on: false }, ClientRequest::SetControl { on: true }, ClientRequest::SetMode { mode: DiveMode::Act }, ClientRequest::Stop] {
+                let _ = asks_as(&shared, peer, &tries).await;
+                assert!(shared.lock().await.status.outside_shut && mark.exists(), "{peer:?} {tries:?}");
+            }
+        }
+        // nor does what the window itself sends without a word of the user
+        for quiet in [a_prompt("  "), ClientRequest::GetStatus, ClientRequest::HudShow, ClientRequest::SetControl { on: false }] {
+            let _ = asks_as(&shared, Peer::Hud, &quiet).await;
+            assert!(shared.lock().await.status.outside_shut, "{quiet:?}");
+        }
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[tokio::test]
+    async fn a_request_in_the_window_lets_programs_act_again() {
+        let (shared, seen, mark) = escaped("esc-prompt");
+        assert!(asks_as(&shared, Peer::Hud, &a_prompt("rola pra baixo")).await.ok);
+        assert!(!shared.lock().await.status.outside_shut && !mark.exists());
+        until_sent(&seen, 1).await;
+        let before = async {
+            while shared.lock().await.turn_open {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), before).await.expect("the scroll ends");
+        assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
+    }
+
+    #[tokio::test]
+    async fn control_in_the_window_lets_programs_act_again() {
+        let (shared, seen, mark) = escaped("esc-control");
+        shared.lock().await.settings_file = mark.with_file_name("dive.json");
+        assert!(asks_as(&shared, Peer::Hud, &ClientRequest::SetControl { on: true }).await.ok);
+        assert!(!shared.lock().await.status.outside_shut && !mark.exists());
+        let on = async {
+            while shared.lock().await.deaf {
+                update_wm_state(&mut *shared.lock().await, alone("1", "firefox", PLACE));
+                shared.lock().await.deaf = false;
+            }
+        };
+        on.await;
+        assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
+        assert_eq!(inputs(&seen), 1);
+    }
+
+    #[tokio::test]
+    async fn what_the_user_says_works_after_esc_twice_and_lets_no_program_act() {
+        let (shared, seen, _) = escaped("esc-voice");
+        // a request that was spoken begins here, whoever opened the microphone
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        until_sent(&seen, 1).await;
+        assert!(shared.lock().await.status.outside_shut);
+        assert_eq!(asks_as(&shared, Peer::Other, &a_key()).await.error.as_deref(), Some(crate::peer::OUTSIDE_SHUT));
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_waits_when_esc_comes_does_not_go_after_it() {
+        let (sock, seen) = fake_comp_showing("esc-waits", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+        let held = gate.lock().await;
+        let (mut lines, mut write) = connect_as(&shared, Peer::Other);
+        send_line(&mut write, &a_key()).await;
+        let waits = async {
+            while shared.lock().await.holders == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), waits).await.expect("it waits for the controls");
+        on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
+        // the user lets programs act before it gets its turn, and it is still of before
+        shared.lock().await.shut_outside(false);
+        drop(held);
+        assert!(answer(&mut lines).await.contains(STOPPED));
+        assert_eq!(inputs(&seen), 0);
+    }
+
+    #[test]
+    fn a_restart_does_not_let_programs_act_again() {
+        let dir = std::env::temp_dir().join(format!("lume-dived-esc-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("lume-dive.esc");
+        for shut in [true, false] {
+            session::mark_esc(shut, &mark).unwrap();
+            session::mark_esc(shut, &mark).unwrap();
+            assert_eq!(comes_up_shut(&mark), shut);
+        }
+        // what cannot be told counts as stopped
+        assert!(comes_up_shut(Path::new("/dev/null/lume-dive.esc")));
+        // it is beside the socket, in the folder that goes with the session
+        let path = lume_dive_core::paths::esc_mark_path();
+        assert_eq!(path.parent(), lume_dive_core::paths::socket_path().parent());
     }
 
     #[tokio::test]

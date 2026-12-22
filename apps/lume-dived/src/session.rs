@@ -33,6 +33,20 @@ pub(crate) fn daemon_socket() -> PathBuf {
     if cfg!(test) { "/dev/null/no-lume-dived-in-tests".into() } else { lume_dive_core::paths::socket_path() }
 }
 
+/// The file that says that the user stopped the programs outside. A test gets one that can never exist.
+pub(crate) fn esc_mark() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-esc-in-tests".into() } else { lume_dive_core::paths::esc_mark_path() }
+}
+
+/// Writes that file, or takes it away.
+pub(crate) fn mark_esc(shut: bool, file: &Path) -> std::io::Result<()> {
+    may_write(file)?;
+    if shut {
+        return std::fs::write(file, "");
+    }
+    std::fs::remove_file(file).or_else(|err| if err.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(err) })
+}
+
 /// The settings the user saved.
 pub(crate) fn config() -> DiveConfig {
     if cfg!(test) { DiveConfig::default() } else { DiveConfig::load() }
