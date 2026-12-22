@@ -59,6 +59,19 @@ pub struct DiveStatus {
     /// The user pressed Esc twice: programs outside the Dive may not act until its window lets them.
     #[serde(default)]
     pub outside_shut: bool,
+    /// What there is to say about the accessibility of the session, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility: Option<Accessibility>,
+}
+
+/// The Dive turns it on, and it stays on without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accessibility {
+    /// The Dive is off, and what it turned on is not: the user may take it back.
+    StillOn,
+    /// The Dive turned it on and could not write down what it was like: it will not offer to take it back.
+    NoWayBack,
 }
 
 /// Single step shown in the HUD's live activity feed.
@@ -83,6 +96,8 @@ pub enum ClientRequest {
     UpdateConfig { config: crate::config::DiveConfig },
     /// The user clicked "Control" in the HUD: whether the Dive may act.
     SetControl { on: bool },
+    /// The user, with the Dive off: the accessibility that it turned on goes off again.
+    GiveAccessibilityBack,
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).
     Prompt {
         text: String,

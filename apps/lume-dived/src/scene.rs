@@ -669,11 +669,28 @@ pub struct SceneClient {
 }
 
 impl SceneClient {
-    /// Tells toolkits that an accessibility client is present. Session-scoped: it is never
-    /// written to disk and disappears at logout.
-    pub async fn enable_session_accessibility() -> Result<(), String> {
+    /// Whether apps are told that somebody asks them to describe their windows.
+    pub(crate) async fn session_accessibility() -> Result<bool, String> {
+        crate::session::reach("accessibility bus")?;
+        let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
+        let reply = session
+            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.freedesktop.DBus.Properties"), "Get", &("org.a11y.Status", "IsEnabled"))
+            .await
+            .map_err(|e| e.to_string())?;
+        let value: zbus::zvariant::OwnedValue = reply.body().deserialize().map_err(|e| e.to_string())?;
+        bool::try_from(value).map_err(|e| e.to_string())
+    }
+
+    /// Tells them, or takes it back. `at-spi-bus-launcher` writes it into the settings of the desktop too, where it
+    /// stays after the Dive and after the session: only `a11y.rs` calls this, which writes down what it was like.
+    pub(crate) async fn set_session_accessibility(on: bool) -> Result<(), String> {
         #[cfg(test)]
-        tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + 1));
+        {
+            tests::A11Y_ASKED.with(|asked| asked.set(asked.get() + usize::from(on)));
+            if crate::a11y::tests::NOW.get().is_some() {
+                return Ok(());
+            }
+        }
         crate::session::reach("accessibility bus")?;
         let session = zbus::Connection::session().await.map_err(|e| e.to_string())?;
         session
@@ -682,7 +699,7 @@ impl SceneClient {
                 "/org/a11y/bus",
                 Some("org.freedesktop.DBus.Properties"),
                 "Set",
-                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(true)),
+                &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(on)),
             )
             .await
             .map(|_| ())
