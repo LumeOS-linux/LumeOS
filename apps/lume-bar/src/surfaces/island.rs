@@ -2793,6 +2793,11 @@ impl Surface for Island {
         Task::batch(tasks)
     }
 
+    /// Folding back into its pill: it closes only once there (`HandedOver`).
+    fn leaving(&self) -> bool {
+        !self.morph.get().is_open()
+    }
+
     fn on_close(&mut self) {
         // The shape stays as it is: a last frame may be drawn before the
         // window is gone.

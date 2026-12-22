@@ -257,6 +257,13 @@ pub trait Surface: Default + 'static {
     /// would sit in front of them. Work that waits (releasing caches a while
     /// after closing) is a subscription: see [`idle_timer`] (F48).
     fn on_close(&mut self) {}
+    /// Open, but on its own way out: the island folds back into its pill
+    /// and closes only once it is there. Meanwhile it takes no press and
+    /// the scrims go as if it were closed: the next press is for what is
+    /// under it (F85). False again if it opens out once more.
+    fn leaving(&self) -> bool {
+        false
+    }
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
@@ -791,6 +798,8 @@ struct Host {
     keyboard_on: bool,
     /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
+    /// Its input is off while it leaves on its own (`Surface::leaving`).
+    quiet: bool,
     popover_gen: u64,
 }
 
@@ -800,6 +809,7 @@ impl Host {
         self.animated = animated;
         self.menu = menu;
         self.instant = instant;
+        self.quiet = false;
         self.reveal = Some(self.entrance());
     }
 
@@ -1022,6 +1032,7 @@ trait AnySlot {
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
     fn closing(&mut self);
+    fn leaving(&self) -> bool;
 }
 
 impl<S: Surface> AnySlot for Slot<S> {
@@ -1153,6 +1164,9 @@ impl<S: Surface> AnySlot for Slot<S> {
     fn closing(&mut self) {
         self.surface.on_close();
     }
+    fn leaving(&self) -> bool {
+        self.surface.leaving()
+    }
 }
 
 /// The shared click-outside catchers (one per connected output): stretched over
@@ -1255,7 +1269,7 @@ impl Registry {
 
     /// A popup open (a MODAL one: the scrim is theirs).
     pub fn any_open(&self) -> bool {
-        self.slots().iter().any(|s| s.modal() && s.host().is_open())
+        self.slots().iter().any(|s| s.modal() && s.host().is_open() && !s.leaving())
     }
 
     /// Windows of open surfaces that display wall-clock time or date
@@ -1558,8 +1572,9 @@ impl Registry {
                     Task::none()
                 };
                 let sent = Task::batch(fx.outbox.into_iter().map(|m| Task::done(cosmic::Action::App(m))).collect::<Vec<_>>());
+                let leaving = self.sync_leaving(name);
                 // What it sends follows its own task, not its exit.
-                Task::batch([task.chain(sent), close, measure, keyboard, open])
+                Task::batch([task.chain(sent), close, measure, keyboard, open, leaving])
             }
             Event::Placed(gen_id, name, seg, bar, under) => {
                 if gen_id != self.place_gen {
@@ -1579,7 +1594,7 @@ impl Registry {
                     }
                 }
                 match (slot.host().id(), bounds) {
-                    (Some(window), Some(b)) if slot.host().is_open() => {
+                    (Some(window), Some(b)) if slot.host().is_open() && !slot.leaving() => {
                         // Room for the slide.
                         let s = anim::BAR_POPUP_SLIDE;
                         set_input_zone(window, Some(vec![Rectangle { y: b.y - s, height: b.height + 2.0 * s, ..b }]))
@@ -2029,6 +2044,7 @@ impl Registry {
             s.closing();
         }
         s.host_mut().reveal = None;
+        s.host_mut().quiet = false;
         let name = s.name();
         if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
             anim.start_close(Instant::now());
@@ -2234,6 +2250,26 @@ impl Registry {
         self.close(name)
     }
 
+    /// A surface open but leaving on its own (`Surface::leaving`) takes no
+    /// press from the moment it sets off, and the scrims go with it if it
+    /// was the last popup open; back open, it takes them again.
+    fn sync_leaving(&mut self, name: &'static str) -> Task<Message> {
+        let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let leaving = slot.host().is_open() && slot.leaving();
+        if leaving == slot.host().quiet {
+            return Task::none();
+        }
+        slot.host_mut().quiet = leaving;
+        if leaving {
+            let keys = keys_off(slot).unwrap_or_else(Task::none);
+            let clicks = Task::batch(no_input(slot.host()));
+            Task::batch([keys, clicks, self.scrim_release()])
+        } else {
+            let back = if slot.modal() { self.scrims_back() } else { Task::none() };
+            Task::batch([back, self.measure_soon(name)])
+        }
+    }
+
     /// Closes every popup (the MODAL surfaces).
     pub fn close_all(&mut self) -> Task<Message> {
         let names: Vec<&'static str> = self.slots().iter().filter(|s| s.modal()).map(|s| s.name()).collect();
@@ -2250,6 +2286,7 @@ impl Registry {
         if smooth_island {
             let (_, t, fx) = self.dispatch(SurfaceMsg::island(island::Msg::Close), shared);
             tasks.push(if fx.close { t.chain(self.close("island")) } else { t });
+            tasks.push(self.sync_leaving("island"));
         }
         let others: Vec<&'static str> = self
             .slots()
@@ -2384,7 +2421,7 @@ impl Registry {
     }
 
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
-        let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
+        let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some() && !s.leaving());
         if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live {
             return Task::none();
         }
@@ -3676,6 +3713,30 @@ mod popover_tests {
                 }
             }
         }
+    }
+
+    /// F85: the island folds back into its pill before it closes; from the
+    /// tap that sends it back, it and the scrims take no press, and a late
+    /// measure does not give it the input again.
+    #[test]
+    fn the_island_on_its_way_back_takes_no_press() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("island", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("island") && !reg.island.surface.leaving());
+        let island = reg.island.host.window_ids();
+        let scrims: Vec<_> = reg.scrims.iter().map(|s| s.id).collect();
+        assert!(!island.is_empty() && !scrims.is_empty());
+        let tap = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+        assert!(reg.is_open("island") && reg.island.surface.leaving(), "it folds back first");
+        for id in island.iter().chain(&scrims) {
+            assert!(tap.zones.contains(&(*id, Some(Vec::new()))), "{id:?} still takes presses: {:?}", tap.zones);
+        }
+        assert!(!reg.any_open());
+        let late = Rectangle::new(Point::new(0.0, 0.0), Size::new(504.0, 200.0));
+        let measured = asked(reg.event(Event::Measured("island", Some(late)), &b.shared(), b.env()));
+        assert!(measured.zones.is_empty(), "{:?}", measured.zones);
     }
 
     /// F85: a finger's lift is a release, as a button's: the tap that closed
