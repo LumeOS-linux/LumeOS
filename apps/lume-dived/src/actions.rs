@@ -754,7 +754,7 @@ const NO_WAY_OUT: &[&str] = &[
 
 /// What only a text that did not go is told of.
 const NOT_SENT: &[&str] = &[
-    "nao envi*", "nao foi envi*", "nao foi entreg*", "nao entreg*", "nao foi possivel envi*", "nao pode ser envi*", "nao pode envi*", "falha ao envi*", "falha no envio", "erro ao envi*",
+    "nao enviad*", "nao foi envi*", "nao foi entreg*", "nao entreg*", "nao foi possivel envi*", "nao pode ser envi*", "nao pode envi*", "falha ao envi*", "falha no envio", "erro ao envi*",
     "erro no envio", "envio falhou", "not sent", "not deliver*", "was not sent", "was not deliver*", "wasn t sent", "failed to send", "failed to deliver", "could not send", "couldn t send",
     "could not be sent", "couldn t be sent", "can t send", "cannot send", "sending failed", "send failed",
 ];
