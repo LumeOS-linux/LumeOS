@@ -58,42 +58,49 @@ export PULSE_SERVER=unix:/dev/null/no-session-in-tests
 export LUME_COMP_SOCK=/dev/null/no-session-in-tests
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null/no-session-in-tests
 export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
-own=$(mktemp -d "${TMPDIR:-/tmp}/lume-test-XXXXXX") || fail "no folder of its own"
-trap 'rm -rf "$own"' EXIT
+# Before there is a folder, as a signal may come while it is made. And deaf to others from there on: a
+# second Ctrl+C, or the terminal that goes away once cargo has ended, would end the `rm` as well.
+own=
+clean() {
+    trap '' INT TERM HUP
+    [ -z "$own" ] || rm -rf -- "$own"
+}
+trap clean EXIT
 # A shell that a signal ends does not go through EXIT by itself, and the test is in a process group of
-# its own, that of `timeout`, so it is told from here.
+# its own, that of `timeout`, so it is killed from here. At once, as Ctrl+C is not to wait for a test
+# that does not heed it, and before the wait: from then on the number may be of another group. The
+# first one finds no group if `timeout` had yet to make it, and the last what it started meanwhile.
 pid=
 kill_test() {
+    trap '' INT TERM HUP
     [ -n "$pid" ] || return
-    kill "$pid" 2>/dev/null
-    wait "$pid"
-    kill -s KILL -- "-$pid" 2>/dev/null
+    for whom in "-$pid" "$pid" "-$pid"; do kill -s KILL -- "$whom" 2>/dev/null; done
+    wait "$pid" 2>/dev/null
 }
 trap 'kill_test; exit 130' INT
 trap 'kill_test; exit 143' TERM
 trap 'kill_test; exit 129' HUP
+own=$(mktemp -d -- "${TMPDIR:-/tmp}/lume-test-XXXXXX") || fail "no folder of its own"
+[ -n "$own" ] && [ -d "$own" ] || fail "no folder of its own"
 # Settings and state too: a test may write there, or remove what it cannot read. By HOME, and not by
 # the XDG_* ones, as a test that brings its own HOME expects to find them below it.
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 unset XDG_CONFIG_HOME XDG_STATE_HOME XDG_DATA_HOME XDG_CACHE_HOME || fail "the environment could not be cleaned"
 export XDG_RUNTIME_DIR="$own/run" HOME="$own/home"
-mkdir -m 700 "$XDG_RUNTIME_DIR" "$HOME" || fail "no folder of its own"
+mkdir -m 700 -- "$XDG_RUNTIME_DIR" "$HOME" || fail "no folder of its own"
 
 # In the background, so that the traps above do not wait for the test. A shell has what it leaves
 # there ignore SIGINT and read nothing, which the test is spared.
 started=$(date +%s)
 exec 3<&0
-env --default-signal=INT,QUIT timeout --kill-after=10 "$limit" "$@" <&3 3<&- &
+env --default-signal=INT,QUIT timeout --signal=KILL "$limit" "$@" <&3 3<&- &
 pid=$!
-wait "$pid"
+wait "$pid" 2>/dev/null
 code=$?
-if [ "$limit" -gt 0 ] && [ $(($(date +%s) - started)) -ge "$limit" ]; then
-    case $code in
-    124 | 137)
-        kill -s KILL -- "-$pid" 2>/dev/null
-        echo "cargo-runner: $1 did not end in $limit s (LUME_TEST_LIMIT_SECS) and was killed" >&2
-        code=124
-        ;;
-    esac
+pid=
+# Past the limit `timeout` kills its whole group, itself included.
+if [ "$code" = 137 ] && [ "$limit" -gt 0 ] && [ $(($(date +%s) - started)) -ge "$limit" ]; then
+    echo "cargo-runner: $1 did not end in $limit s (LUME_TEST_LIMIT_SECS) and was killed" >&2
+    code=124
 fi
 exit "$code"
