@@ -108,7 +108,7 @@ export LUME_GREETER_READY="$READY"
 # the login screen and the desktop.
 quiet=()
 command -v systemd-cat >/dev/null && [[ -S /run/systemd/journal/stdout ]] && quiet=(systemd-cat -t lume-greeter)
-"${quiet[@]}" "$LIB/lume-comp" "$LIB/lume-greeter" --greetd &
+"${quiet[@]}" "$LIB/lume-comp" --login "$LIB/lume-greeter" --greetd &
 pid=$!
 trap 'kill "$pid" 2>/dev/null; wait "$pid"; exit 0' TERM HUP INT
 
