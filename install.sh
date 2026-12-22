@@ -657,9 +657,14 @@ check_dependencies() {
 # --- Source / Release acquisition -------------------------------------------
 
 WORK_TMP=""
+# A binary on its way to its place.
+NEW_BIN=""
 cleanup_tmp() {
   if [[ -n "$WORK_TMP" && -d "$WORK_TMP" ]]; then
     rm -rf "$WORK_TMP"
+  fi
+  if [[ -n "$NEW_BIN" ]]; then
+    rm -f "$NEW_BIN"
   fi
 }
 trap cleanup_tmp EXIT
@@ -789,16 +794,48 @@ rewrite_exec_prefix() {
     "$src" > "$dst"
 }
 
+_install_binary() {
+  local src="${BIN_SRC_DIR}/$1" dst="${BIN_DIR}/$1"
+  # Already in place.
+  if [[ "${BIN_SRC_DIR}" -ef "${BIN_DIR}" ]]; then
+    return 0
+  fi
+  # A link left by a development setup is replaced too: Dive only trusts a regular file here.
+  if [[ ! -L "$dst" && "$src" -ef "$dst" ]]; then
+    return 0
+  fi
+  # Whole or not at all: an install that is cut leaves the binary of before.
+  # What stops here is cleaned by the trap.
+  NEW_BIN="$(mktemp "${BIN_DIR}/.$1.XXXXXX")"
+  install -m755 "$src" "$NEW_BIN"
+  mv -fT "$NEW_BIN" "$dst"
+  NEW_BIN=""
+}
+
+# Dive takes an app of LumeOS for one only where nobody else can change it. The mode of a folder of the
+# user is theirs: this only says it.
+_warn_shared_bin_dir() {
+  local dir
+  for dir in "${PREFIX%/*}" "${PREFIX}" "${BIN_DIR}"; do
+    [[ -n "$dir" && -d "$dir" ]] || continue
+    if [[ -L "$dir" ]]; then
+      warn "${dir} is a link: Dive will not click in the LumeOS apps installed there"
+    elif [[ -n "$(find "$dir" -maxdepth 0 -perm /022 2>/dev/null)" ]]; then
+      warn "others can write to ${dir}: Dive will not click in the LumeOS apps installed there (chmod go-w to allow it)"
+    fi
+  done
+}
+
 install_binaries() {
   step "Installing binaries to ${BIN_DIR}"
-  mkdir -p "${BIN_DIR}"
+  # 0755 whatever the umask is, and only for the folders that are not there yet.
+  _mkdir_owned "${BIN_DIR}" ""
+  _warn_shared_bin_dir
 
   local installed=0
   for bin in "${BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
-        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
-      fi
+      _install_binary "${bin}"
       ok "${bin}"
       installed=$((installed + 1))
     else
@@ -808,9 +845,7 @@ install_binaries() {
 
   for bin in "${OPTIONAL_BINARIES[@]}"; do
     if [[ -x "${BIN_SRC_DIR}/${bin}" ]]; then
-      if [[ ! "${BIN_SRC_DIR}/${bin}" -ef "${BIN_DIR}/${bin}" ]]; then
-        install -Dm755 "${BIN_SRC_DIR}/${bin}" "${BIN_DIR}/${bin}"
-      fi
+      _install_binary "${bin}"
       ok "${bin}"
       installed=$((installed + 1))
     fi
