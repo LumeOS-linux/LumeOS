@@ -41,6 +41,12 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(250);
 const TEXT_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 const WORDS_TIMEOUT: Duration = Duration::from_millis(500);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Firefox tells where the things of a page are only from the second time on that it is asked: the first question
+/// wakes it, and it was there 14 to 19 ms later. It is asked again this often, and in all for this long.
+const WAKES_EVERY: Duration = Duration::from_millis(10);
+const WAKES: Duration = Duration::from_millis(300);
+/// What Firefox answers meanwhile.
+const ASLEEP: (i32, i32, i32, i32) = (-1, -1, -1, -1);
 const MAX_MATCHES: i32 = 600;
 const MAX_LISTED: usize = 180;
 const PARALLEL_CALLS: usize = 48;
@@ -263,6 +269,9 @@ pub struct Scene {
     /// The app was asked and has no tree at all. Empty for any other reason, such as a reading that took too
     /// long, says nothing of the app.
     pub no_tree: bool,
+    /// The page has controls, and the app told of none of them where it is.
+    #[serde(skip)]
+    pub silent: bool,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
     pub build_ms: u64,
@@ -343,6 +352,7 @@ impl Scene {
             elements: Vec::new(),
             note: Some(note.into()),
             no_tree: false,
+            silent: false,
             loading: false,
             build_ms: 0,
             frame: None,
@@ -727,12 +737,21 @@ impl SceneClient {
         let chromium = toolkit.as_deref() == Some("Chromium");
         let page_scale = if chromium { output_scale } else { 1.0 };
         let (refs, pages) = find_interactive(&conn, &frame, outer, page_scale).await?;
-        let found: Vec<Element> = stream::iter(refs)
-            .map(|(obj, page)| read_element(&conn, obj, page, mapping))
-            .buffered(PARALLEL_CALLS)
-            .filter_map(|e| async move { e })
-            .collect()
-            .await;
+        let mut found = read_all(&conn, refs.clone(), mapping).await;
+        let mut silent = false;
+        if toolkit.as_deref() == Some("Gecko") {
+            let asleep: Vec<ObjRef> = found.iter().zip(&refs).filter(|(read, (_, page))| page.is_some() && matches!(read, Read::Asleep)).map(|(_, (obj, _))| obj.clone()).collect();
+            if !asleep.is_empty() {
+                let (began, many, conn) = (Instant::now(), asleep.len(), &conn);
+                let sleeps = |objs: Vec<ObjRef>| async move { join_all(objs.iter().map(|obj| extents(conn, obj))).await.into_iter().map(|area| area == Some(ASLEEP)).collect() };
+                let left = wake(asleep, sleeps).await;
+                silent = left == refs.iter().filter(|(_, page)| page.is_some()).count();
+                // Their names came with it, also of what was read halfway.
+                found = read_all(conn, refs, mapping).await;
+                crate::trace::emit("page.woke", json!({ "ms": began.elapsed().as_millis() as u64, "asleep": many, "left": left }));
+            }
+        }
+        let found: Vec<Element> = found.into_iter().filter_map(|read| if let Read::There(e) = read { Some(*e) } else { None }).collect();
         let elements = arrange(found, rev);
         let note = elements.is_empty().then(|| "tree has no interactive elements".to_string());
         let browser = chromium || toolkit.as_deref() == Some("Gecko");
@@ -748,6 +767,7 @@ impl SceneClient {
             elements,
             note,
             no_tree: false,
+            silent,
             loading,
             build_ms: 0,
             frame: Some(frame),
@@ -1471,51 +1491,86 @@ async fn visit(
     ((obj, unit), role, kids)
 }
 
+/// What became of the reading of one object.
+enum Read {
+    There(Box<Element>),
+    /// The app has not told yet where it is.
+    Asleep,
+    /// It is no target, or did not answer.
+    No,
+}
+
+/// Asks again for what is `asleep` until it is there, and returns how many never were. What sleeps on once others
+/// are awake is not waited for.
+async fn wake<T: Clone, F: Future<Output = Vec<bool>>>(mut asleep: Vec<T>, sleeps: impl Fn(Vec<T>) -> F) -> usize {
+    let until = Instant::now() + WAKES;
+    let (mut awake, mut idle) = (false, 0);
+    while !asleep.is_empty() && Instant::now() < until && !(awake && idle == 2) {
+        tokio::time::sleep(WAKES_EVERY).await;
+        let mut still = sleeps(asleep.clone()).await.into_iter();
+        let before = asleep.len();
+        asleep.retain(|_| still.next() == Some(true));
+        idle = if asleep.len() < before { 0 } else { idle + 1 };
+        awake |= idle == 0;
+    }
+    asleep.len()
+}
+
+async fn read_all(conn: &zbus::Connection, refs: Vec<Found>, mapping: WindowMapping) -> Vec<Read> {
+    stream::iter(refs).map(|(obj, page)| read_element(conn, obj, page, mapping)).buffered(PARALLEL_CALLS).collect().await
+}
+
 async fn read_element(
     conn: &zbus::Connection,
     obj: ObjRef,
     page: Option<f64>,
     mapping: WindowMapping,
-) -> Option<Element> {
+) -> Read {
     let (role, name, states, area) = tokio::join!(
         read_role(conn, &obj),
         property(conn, &obj, "Name"),
         read_states(conn, &obj),
         extents(conn, &obj),
     );
-    let role = role_label(role?)?;
-    let states = states?;
-    let area = area.filter(|(x, y, w, h)| *w > 2 && *h > 2 && !(*x < -30_000 || *y < -30_000))?;
-    if states >> STATE_DEFUNCT & 1 == 1 {
-        return None;
+    if area == Some(ASLEEP) {
+        return Read::Asleep;
     }
-    let editable = matches!(role, "entry" | "password") || states >> STATE_EDITABLE & 1 == 1;
-    // Static text is only a target when it can be edited.
-    if role == "text" && !editable {
-        return None;
-    }
-    let mut name = name.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
-    if name.is_empty() {
-        name = property(conn, &obj, "Description").await.unwrap_or_default();
-    }
-    if name.is_empty() {
-        if !editable {
+    let target = async {
+        let role = role_label(role?)?;
+        let states = states?;
+        let area = area.filter(|(x, y, w, h)| *w > 2 && *h > 2 && !(*x < -30_000 || *y < -30_000))?;
+        if states >> STATE_DEFUNCT & 1 == 1 {
             return None;
         }
-        name = "(campo sem nome)".into();
-    }
-    let rect = mapping.to_global(area, page.unwrap_or(1.0));
-    let (cx, cy) = rect.center();
-    Some(Element {
-        id: 0,
-        role: if role == "text" { "entry" } else { role },
-        name: name.chars().take(90).collect(),
-        offscreen: states >> STATE_SHOWING & 1 == 0 || !mapping.content.contains(cx, cy),
-        rect,
-        states,
-        obj,
-        page,
-    })
+        let editable = matches!(role, "entry" | "password") || states >> STATE_EDITABLE & 1 == 1;
+        // Static text is only a target when it can be edited.
+        if role == "text" && !editable {
+            return None;
+        }
+        let mut name = name.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            name = property(conn, &obj, "Description").await.unwrap_or_default();
+        }
+        if name.is_empty() {
+            if !editable {
+                return None;
+            }
+            name = "(campo sem nome)".into();
+        }
+        let rect = mapping.to_global(area, page.unwrap_or(1.0));
+        let (cx, cy) = rect.center();
+        Some(Element {
+            id: 0,
+            role: if role == "text" { "entry" } else { role },
+            name: name.chars().take(90).collect(),
+            offscreen: states >> STATE_SHOWING & 1 == 0 || !mapping.content.contains(cx, cy),
+            rect,
+            states,
+            obj,
+            page,
+        })
+    };
+    target.await.map_or(Read::No, |e| Read::There(Box::new(e)))
 }
 
 /// Reading order, no duplicates, visible elements first when the page is huge.
@@ -1693,6 +1748,28 @@ pub(crate) mod tests {
 
     pub(super) fn field_reading() -> Option<Option<String>> {
         FIELD.with_borrow_mut(|field| field.as_mut().map(|read| read()))
+    }
+
+    #[tokio::test]
+    async fn a_page_that_sleeps_is_asked_again_and_not_for_long() {
+        // each one is awake from this question on; 99 never is
+        async fn asks(wakes_at: &[u32]) -> (usize, u32, Duration) {
+            let (asked, began) = (std::cell::Cell::new(0), Instant::now());
+            let left = wake(wakes_at.to_vec(), |refs| {
+                asked.set(asked.get() + 1);
+                std::future::ready(refs.iter().map(|at| asked.get() < *at).collect())
+            });
+            (left.await, asked.get(), began.elapsed())
+        }
+        assert_eq!(asks(&[]).await.1, 0, "nothing sleeps, nothing is asked");
+        let (left, asked, _) = asks(&[2, 2, 3]).await;
+        assert_eq!((left, asked), (0, 3));
+        // one that never comes costs two questions more once the page is awake
+        let (left, asked, _) = asks(&[1, 99]).await;
+        assert_eq!((left, asked), (1, 3));
+        // and a page that never wakes is given up
+        let (left, _, took) = asks(&[99, 99]).await;
+        assert!(left == 2 && took >= WAKES && took < WAKES * 2, "{left} {took:?}");
     }
 
     #[test]

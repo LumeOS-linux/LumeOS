@@ -2960,6 +2960,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
+    (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
 ];

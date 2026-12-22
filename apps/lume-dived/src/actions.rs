@@ -941,6 +941,13 @@ async fn aim_at_element(
     })
 }
 
+/// Nobody found `target`. A page that told nothing of itself may have it all the same.
+fn not_found(scene: &Scene, target: &str) -> String {
+    if scene.silent { PAGE_SILENT.into() } else { format!("\"{target}\" is not visible on this window") }
+}
+
+pub(crate) const PAGE_SILENT: &str = "the page did not answer yet, so nobody knows what is in it. Nothing was done there";
+
 async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
@@ -981,7 +988,7 @@ async fn aim_visually(
     );
     let aim = aim?;
     let (ix, iy) =
-        aim.point.ok_or_else(|| format!("\"{description}\" is not visible on this window"))?;
+        aim.point.ok_or_else(|| not_found(scene, description))?;
     let x = f64::from(frame.logical_x)
         + ix * f64::from(frame.logical_width) / f64::from(frame.width.max(1));
     let y = f64::from(frame.logical_y)
@@ -2440,6 +2447,14 @@ pub(crate) mod tests {
             assert!(!offers_to_send_again(name, "bom dia"), "{name}");
         }
         assert!(!offers_to_send_again("tente de novo", "tente de novo"));
+    }
+
+    #[test]
+    fn what_a_silent_page_has_is_not_said_to_be_gone() {
+        let mut scene = Scene::empty(1, None, "");
+        assert!(not_found(&scene, "Mensagem").ends_with("is not visible on this window"));
+        scene.silent = true;
+        assert_eq!((not_found(&scene, "Mensagem").as_str(), proof::fate_of_failure(PAGE_SILENT, false)), (PAGE_SILENT, Fate::Nothing));
     }
 
     #[test]
