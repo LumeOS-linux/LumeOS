@@ -597,6 +597,13 @@ impl Tokens {
             t.divider = rgba(1.0, 1.0, 1.0, 0.10);
             t.track = rgba(1.0, 1.0, 1.0, 0.22);
             t.shell_shadow = rgba(0.0, 0.0, 0.0, 0.30);
+            // The user's accent, as on the light glass: the obsidian skin's coral is
+            // that skin's, and the glass is no skin (the same island would change
+            // its accent with its tone).
+            t.accent = look.accent;
+            t.fill = look.accent;
+            t.accent_soft = Color { a: 0.18, ..look.accent };
+            t.accent_edge = Color { a: 0.34, ..look.accent };
             t
         } else {
             let mut t = Self::new(&Look { dark: false, ..*look }, IslandSkin::Frosted);
@@ -3714,6 +3721,26 @@ mod tests {
         assert!(island.art_cache.len() <= ART_CACHE_CAP + 1);
         let latest = format!("https://example.com/art/{}.jpg", ART_CACHE_CAP + 2);
         assert!(island.art_cache.contains_key(&latest));
+    }
+
+    /// The glass island's accent is the user's on either glass, in either theme;
+    /// the obsidian skin keeps its coral only opaque.
+    #[test]
+    fn the_glass_island_has_the_user_s_accent_on_either_tone() {
+        let accent = Color::from_rgb8(0x35, 0x84, 0xE4);
+        for theme_dark in [false, true] {
+            let look = Look::new(theme_dark, accent, 0.84);
+            for tone in [0.0, 1.0] {
+                let t = Tokens::glass(&look, glass::IslandGlass { opacity: 0.71, tone });
+                let user = look.accent;
+                assert_eq!((t.accent, t.fill), (user, user), "theme dark {theme_dark}, tone {tone}");
+                assert_eq!(Color { a: user.a, ..t.accent_soft }, user);
+                assert_eq!(Color { a: user.a, ..t.accent_edge }, user);
+            }
+        }
+        let look = Look::new(false, accent, 0.84);
+        let opaque = Tokens::new(&look, IslandSkin::Obsidian);
+        assert_ne!(opaque.accent, look.accent, "the obsidian skin's own, opaque");
     }
 
     fn glass_coat(live: bool) -> Coat {
