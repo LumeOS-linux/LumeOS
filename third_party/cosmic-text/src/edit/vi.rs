@@ -4,7 +4,7 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    HighlightJob, Highlights, Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -187,6 +187,18 @@ pub struct ViEditor<'syntax_system, 'buffer> {
     commands: cosmic_undo_2::Commands<Change>,
     changed: bool,
     save_pivot: Option<usize>,
+}
+
+impl ViEditor<'static, '_> {
+    /// [`SyntaxEditor::highlight_job`].
+    pub fn highlight_job(&self, most: usize) -> Option<HighlightJob> {
+        self.editor.highlight_job(most)
+    }
+
+    /// [`SyntaxEditor::finish_highlight`].
+    pub fn finish_highlight(&mut self, done: Highlights) {
+        self.editor.finish_highlight(done);
+    }
 }
 
 impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
