@@ -1,0 +1,16 @@
+<!doctype html><meta charset=utf-8><title>Caderno</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}textarea,[contenteditable]{font:inherit;display:block;width:560px;min-height:120px;border:1px solid #888;padding:8px;white-space:pre-wrap}</style><h1 id=h>Caderno</h1><div id=log></div><div id=at></div>
+<script>
+// ?p=note: a field where Enter is a line break. ?p=chat: Enter sends and Shift+Enter breaks the line. ?kind=area|rich: a textarea, or an editable div as in WhatsApp.
+const chat = params.get('p') == 'chat', rich = params.get('kind') == 'rich', name = chat ? 'Mensagem' : 'Nota';
+if (chat) document.title = h.textContent = 'Conversa com João';
+const f = document.createElement(rich ? 'div' : 'textarea');
+if (rich) { f.contentEditable = 'true'; f.setAttribute('role', 'textbox'); f.setAttribute('aria-multiline', 'true') }
+f.setAttribute('aria-label', name); at.append(f);
+const words = () => rich ? f.innerText : f.value;
+f.addEventListener('keydown', e => {
+  if (!chat || e.key != 'Enter' || e.shiftKey) return;
+  e.preventDefault(); lab('sent', {text: words()}); log.append(Object.assign(document.createElement('p'), {textContent: words()})); rich ? f.textContent = '' : f.value = ''; tell();
+});
+let last; const tell = () => { clearTimeout(last); last = setTimeout(() => lab('text', {text: words()}), 80) }; f.addEventListener('input', tell);
+</script>
