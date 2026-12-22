@@ -31,6 +31,7 @@ use cosmic::iced::widget::scrollable::{self, RelativeOffset};
 use cosmic::iced::{self, Alignment, Background, Color, Event as IcedEvent, Length, Padding, Size, Subscription, clipboard, event};
 use cosmic::widget::{self, container, text_input};
 use cosmic::{Element, executor};
+use lume_ui::lights::Resize;
 use lume_ui::palette::Palette;
 use lume_ui::shell::edge_fade::{self, edge_fade};
 use lume_ui::shell::fast_wheel::fast_wheel;
@@ -69,6 +70,8 @@ const FIGURES: [f32; 4] = [52.0, 42.0, 34.0, 28.0];
 const TEXT_IN: f32 = 5.0;
 const HEIGHT: f32 = framed::STRIP_H + DISPLAY_H + keys_across(ROWS, KEY) + PAD;
 const HISTORY_W: f32 = 240.0;
+/// How long a size may take from the compositor's answer to the window.
+const SIZE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// `n` keys of `d` and the gaps between them.
 const fn keys_across(n: usize, d: f32) -> f32 {
@@ -285,10 +288,12 @@ enum Message {
     ClearHistory,
     /// The history's column, shown or not.
     ToggleHistory,
-    /// Whether the compositor gives the window the size asked for.
-    Resized(Size, bool),
-    /// It had the time to.
-    Settle,
+    /// A window has this size now.
+    Sized(iced::window::Id, Size),
+    /// What the compositor said to this ask for a size.
+    Resized(u64, Resize),
+    /// The size of this ask had the time to come.
+    SizeLate(u64),
     Advanced(bool),
     /// Esc anywhere.
     Escape,
@@ -380,6 +385,11 @@ struct App {
     /// What is drawn: the mode and the history asked for, once the window has
     /// the size for them.
     drawn: (bool, bool),
+    /// The size asked for and not here yet: one at a time.
+    asked_size: Option<Size>,
+    /// Bumped with each size asked for.
+    asks: u64,
+    glass: glass::Look,
 }
 
 impl App {
@@ -491,19 +501,42 @@ impl App {
         key_size(room, cols(self.drawn.0))
     }
 
-    /// The window at the width its mode and its history take, as tall as it
-    /// is. They are drawn once it is there, or stays as it was.
+    /// The size the mode and the history take, the window as tall as it is.
+    fn wanted_size(&self) -> Size {
+        Size::new(width(self.advanced, self.history_open), self.size.height)
+    }
+
+    /// Asks for the window the mode and the history take; they are drawn once
+    /// it is there, or stays as it was. While one size is on its way another
+    /// waits for it: they cannot pass each other.
     fn fit_window(&mut self) -> Task<Message> {
-        let to = Size::new(width(self.advanced, self.history_open), self.size.height);
+        if self.asked_size.is_some() {
+            return Self::focus();
+        }
+        let to = self.wanted_size();
         if (to.width - self.size.width).abs() < 1.0 || self.core.window.is_maximized {
             self.settle();
             return Self::focus();
         }
+        self.asked_size = Some(to);
+        self.asks += 1;
+        let ask = self.asks;
         let asked = cosmic::task::future(async move {
-            let there = tokio::task::spawn_blocking(move || lume_ui::lights::resize(to.width, to.height)).await;
-            Message::Resized(to, there.unwrap_or(false))
+            let answer = tokio::task::spawn_blocking(move || lume_ui::lights::resize(to.width, to.height)).await;
+            Message::Resized(ask, answer.unwrap_or(Resize::Kept))
         });
         Task::batch([asked, Self::focus()])
+    }
+
+    /// The size asked for came, or will not: on to what is wanted by now.
+    fn size_came(&mut self) -> Task<Message> {
+        match self.asked_size.take() {
+            Some(asked) if asked.width != self.wanted_size().width => self.fit_window(),
+            _ => {
+                self.settle();
+                Task::none()
+            }
+        }
     }
 
     fn settle(&mut self) {
@@ -514,7 +547,7 @@ impl App {
     }
 
     fn capsule(&self, icon: Symbol, on: bool, message: Message) -> Element<'_, Message> {
-        let look = glass::Look::current();
+        let look = self.glass;
         let icon = symbol(icon, 14.0, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(look.fg));
         glass::capsule(glass::toggle_button(icon, on, Some(message), look), look).into()
     }
@@ -728,6 +761,11 @@ impl App {
     }
 }
 
+/// The toolbar's capsules, their material read once for each theme.
+fn capsules(dark: bool) -> glass::Look {
+    glass::Look::new(dark, glass::Material::current())
+}
+
 /// A plate that shows under the pointer and deepens under a press.
 fn flat(hover: Color, pressed: Color, radius: f32) -> cosmic::theme::Button {
     let style = move |fill: Option<Color>| cosmic::widget::button::Style {
@@ -795,6 +833,9 @@ impl cosmic::Application for App {
             advanced: prefs.advanced,
             size: Size::new(width(prefs.advanced, false), HEIGHT),
             drawn: (prefs.advanced, false),
+            asked_size: None,
+            asks: 0,
+            glass: capsules(lume_ui::theme::is_dark()),
             history_open: false,
             prefs,
             expression: String::new(),
@@ -819,14 +860,22 @@ impl cosmic::Application for App {
         (app, Task::batch([Self::focus(), start]))
     }
 
-    fn on_window_resize(&mut self, _: iced::window::Id, width: f32, height: f32) {
-        self.size = Size::new(width, height);
-        self.settle();
-    }
-
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Look(look) => self.look = look,
+            Message::Look(look) => {
+                self.glass = capsules(look.dark);
+                self.look = look;
+            }
+            Message::Sized(id, size) => {
+                // The field's menu is a window, too.
+                if self.core.main_window_id() != Some(id) {
+                    return Task::none();
+                }
+                self.size = size;
+                if self.asked_size.is_some_and(|asked| (asked.width - size.width).abs() < 1.0) {
+                    return self.size_came();
+                }
+            }
             Message::Input(input) => {
                 let input = self.normalize(&input);
                 if self.fresh
@@ -889,12 +938,17 @@ impl cosmic::Application for App {
                 // after an operator it is the next operand.
                 if self.fresh || self.expression.is_empty() {
                     self.expression = entry.result.clone();
-                    self.edited();
+                    self.error = None;
+                    self.busy = false;
+                    self.epoch += 1;
+                    self.last = None;
                     if !entry.exact.is_empty() {
                         self.last = Some(Answer { shown: entry.result, exact: entry.exact });
                     }
                     self.fresh = true;
                     self.asked = entry.expression;
+                    // One step, as a result is: undo comes back to all of it.
+                    self.record();
                 } else {
                     self.expression.push_str(&entry.result);
                     self.edited();
@@ -903,6 +957,7 @@ impl cosmic::Application for App {
             }
             Message::ClearHistory => {
                 self.history.clear();
+                self.hidden = (false, false);
                 engine::save_history(&self.history);
                 return Self::focus();
             }
@@ -910,18 +965,25 @@ impl cosmic::Application for App {
                 self.history_open = !self.history_open;
                 return self.fit_window();
             }
-            Message::Resized(to, given) => {
-                if !given && let Some(id) = self.core.main_window_id() {
-                    // Another compositor: the window asks for itself.
-                    return Task::batch([iced::window::resize(id, to), cosmic::task::message(Message::Settle)]);
-                }
-                // The size comes on its own; it may be the one there was (a limit).
-                return cosmic::task::future(async {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    Message::Settle
+            Message::Resized(ask, answer) => {
+                let Some(to) = self.asked_size.filter(|_| ask == self.asks) else { return Task::none() };
+                let itself = match (answer, self.core.main_window_id()) {
+                    (Resize::Kept, _) => return self.size_came(),
+                    (Resize::Elsewhere, Some(id)) => iced::window::resize(id, to),
+                    _ => Task::none(),
+                };
+                // `Sized` tells of it; a limit may leave it another size.
+                let late = cosmic::task::future(async move {
+                    tokio::time::sleep(SIZE_PATIENCE).await;
+                    Message::SizeLate(ask)
                 });
+                return Task::batch([itself, late]);
             }
-            Message::Settle => self.settle(),
+            Message::SizeLate(ask) => {
+                if ask == self.asks && self.asked_size.is_some() {
+                    return self.size_came();
+                }
+            }
             Message::Advanced(advanced) => {
                 if self.advanced != advanced {
                     self.advanced = advanced;
@@ -1005,6 +1067,10 @@ impl cosmic::Application for App {
         Subscription::batch([
             lume_ui::theme::subscription().map(Message::Look),
             event::listen_with(keys),
+            event::listen_with(|event, _, id| match event {
+                IcedEvent::Window(iced::window::Event::Resized(size)) => Some(Message::Sized(id, size)),
+                _ => None,
+            }),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ])
     }
@@ -1066,6 +1132,75 @@ mod tests {
         for (i, k) in keys.iter().enumerate() {
             assert!(!keys[i + 1..].contains(k), "{k:?}");
         }
+    }
+
+    fn app() -> App {
+        let prefs = Prefs { decimals: 9, degrees: true, grouping: false, advanced: false, decimal_comma: true };
+        let mut app = <App as cosmic::Application>::init(Core::default(), (prefs, String::new())).0;
+        app.history.clear();
+        app
+    }
+
+    fn tell(app: &mut App, message: Message) {
+        let _ = cosmic::Application::update(app, message);
+    }
+
+    #[test]
+    fn undo_comes_back_to_a_result_of_the_history() {
+        let mut app = app();
+        app.history.push(Entry { expression: "1÷3".into(), result: "0,333333333".into(), exact: "1/3".into() });
+        app.asked = "2+2".into();
+        tell(&mut app, Message::Pick(0));
+        tell(&mut app, Message::Press(Key_::Continue("×")));
+        assert!(!app.fresh);
+        tell(&mut app, Message::Shortcut(Shortcut::Undo));
+        assert_eq!((app.expression.as_str(), app.asked.as_str(), app.fresh), ("0,333333333", "1÷3", true));
+        assert_eq!(app.last.as_ref().unwrap().exact, "1/3");
+        tell(&mut app, Message::Shortcut(Shortcut::Undo));
+        assert_eq!(app.expression, "");
+    }
+
+    /// The window in the middle of a change is a test's to size: without its
+    /// id `Sized` is nobody's.
+    fn sized(app: &mut App, width: f32) {
+        app.size.width = width;
+        if app.asked_size.is_some_and(|asked| asked.width == width) {
+            let _ = app.size_came();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mode_and_back_leaves_the_window_as_it_was() {
+        let mut app = app();
+        tell(&mut app, Message::Advanced(true));
+        assert_eq!(app.asked_size.unwrap().width, 620.0);
+        // Back before the window came: drawn as it is, one ask at a time.
+        tell(&mut app, Message::Advanced(false));
+        assert_eq!((app.asks, app.drawn), (1, (false, false)));
+        sized(&mut app, 620.0);
+        assert_eq!((app.asks, app.asked_size.unwrap().width), (2, 320.0));
+        sized(&mut app, 320.0);
+        assert_eq!((app.asked_size, app.drawn), (None, (false, false)));
+    }
+
+    #[tokio::test]
+    async fn two_changes_at_once_come_one_after_the_other() {
+        let mut app = app();
+        tell(&mut app, Message::Advanced(true));
+        tell(&mut app, Message::ToggleHistory);
+        sized(&mut app, 620.0);
+        // Not drawn half way.
+        assert_eq!((app.asked_size.unwrap().width, app.drawn), (860.0, (false, false)));
+        // What is left of the first ask is of no more use.
+        tell(&mut app, Message::SizeLate(1));
+        tell(&mut app, Message::Resized(1, Resize::Kept));
+        assert_eq!(app.asked_size.unwrap().width, 860.0);
+        sized(&mut app, 860.0);
+        assert_eq!((app.asked_size, app.drawn), (None, (true, true)));
+        // A window that stays as it is has the mode all the same.
+        tell(&mut app, Message::Advanced(false));
+        tell(&mut app, Message::Resized(3, Resize::Kept));
+        assert_eq!((app.asked_size, app.drawn), (None, (false, true)));
     }
 
     #[test]

@@ -2571,9 +2571,14 @@ fn input_method<'b>(
         state.cursor.affinity(),
         state.scroll_offset,
     );
+    let aligned = alignment_offset(
+        text_bounds.width,
+        state.value.raw().min_width(),
+        state.alignment(),
+    );
     InputMethod::Enabled {
         cursor: Rectangle::new(
-            Point::new(text_bounds.x + cursor - offset, text_bounds.y),
+            Point::new(text_bounds.x + aligned + cursor - offset, text_bounds.y),
             Size::new(1.0, text_bounds.height),
         ),
         purpose: if state.is_secure {
@@ -2974,7 +2979,8 @@ pub fn draw<'a, Message>(
         // tracking, which `fill_text` has not: the end stays where it is.
         let fill = |renderer: &mut crate::Renderer, color, clip| {
             if state.align_right && !placeholder_right {
-                let at = Point::new(bounds.x, text_bounds.y);
+                let middle = (text_bounds.height - state.value.raw().min_height()) / 2.0;
+                let at = Point::new(bounds.x, text_bounds.y + middle);
                 renderer.fill_paragraph(state.value.raw(), at, color, clip);
             } else {
                 renderer.fill_text(text.clone(), bounds.position(), color, clip);

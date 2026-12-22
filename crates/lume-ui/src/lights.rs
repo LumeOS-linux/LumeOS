@@ -354,21 +354,31 @@ pub fn zoom() {
 
 fn resize_payload(width: f32, height: f32) -> String {
     let (width, height) = (width.round() as i32, height.round() as i32);
-    format!("{{\"op\":\"action\",\"action\":{{\"type\":\"resize_focused\",\"width\":{width},\"height\":{height}}}}}\n")
+    format!("{{\"op\":\"action\",\"action\":{{\"type\":\"resize_own\",\"width\":{width},\"height\":{height}}}}}\n")
 }
 
-/// The app's own window, which has the focus, `width` by `height`: on
+/// What [`resize`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resize {
+    /// The size is on its way.
+    Given,
+    /// The window stays as it is.
+    Kept,
+    /// Not `lume-comp`: the window can size itself.
+    Elsewhere,
+}
+
+/// The app's own window (`lume-comp` knows it by the process that asks), `width` by `height`: on
 /// `lume-comp`, whose floating windows are told they are tiled and so cannot
 /// size themselves (winit refuses). Waits for its answer (not for the UI
-/// thread): `false` when it is another compositor, or one that cannot, or the
-/// window has its place from the layout.
-pub fn resize(width: f32, height: f32) -> bool {
-    let Some(sock) = lume_comp_socket() else { return false };
+/// thread).
+pub fn resize(width: f32, height: f32) -> Resize {
+    let Some(sock) = lume_comp_socket() else { return Resize::Elsewhere };
     match send_lume_comp(&sock, &resize_payload(width, height)) {
-        Ok(()) => true,
+        Ok(()) => Resize::Given,
         Err(err) => {
             log::info!("lume-comp left the window as it is: {err}");
-            false
+            Resize::Kept
         }
     }
 }
@@ -699,7 +709,7 @@ mod tests {
         );
         assert_eq!(
             resize_payload(620.0, 540.0),
-            "{\"op\":\"action\",\"action\":{\"type\":\"resize_focused\",\"width\":620,\"height\":540}}\n"
+            "{\"op\":\"action\",\"action\":{\"type\":\"resize_own\",\"width\":620,\"height\":540}}\n"
         );
 
         // Live Unix socket roundtrip for all three actions + error propagation

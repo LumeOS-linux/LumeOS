@@ -153,6 +153,9 @@ pub type Shades = [Color; 3];
 /// How far to the hovered and to the pressed shade, and from where.
 #[derive(Debug, Clone, Copy, Default)]
 struct Press {
+    /// The button or the finger went down on it and is not up yet.
+    held: bool,
+    /// What is shown: under the pointer; pressed (held, and still over it).
     over: bool,
     down: bool,
     from: (f32, f32),
@@ -173,7 +176,7 @@ impl Press {
             return false;
         }
         self.from = self.at(now);
-        self.moved = Some((now, if down { PRESS } else { RELEASE }));
+        self.moved = lume_ui::anim::shell_animations().then_some((now, if down { PRESS } else { RELEASE }));
         (self.over, self.down) = (over, down);
         true
     }
@@ -292,13 +295,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Key<'_, M> {
                 return;
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) | Event::Touch(touch::Event::FingerPressed { .. }) => {
+                press.held = over;
                 (over, over)
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => (over, false),
-            // A finger leaves no pointer behind it.
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                press.held = false;
+                (over, false)
+            }
+            // A finger leaves no pointer behind it, nor does a window left
+            // with the button down hear of its release.
             Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. })
-            | Event::Mouse(mouse::Event::CursorLeft) => (false, false),
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => (over, press.down),
+            | Event::Mouse(mouse::Event::CursorLeft)
+            | Event::Window(window::Event::Unfocused) => {
+                press.held = false;
+                (false, false)
+            }
+            // Off the key it lets go, and is pressed again back on it.
+            Event::Mouse(mouse::Event::CursorMoved { .. }) | Event::Touch(touch::Event::FingerMoved { .. }) => {
+                (over, over && press.held)
+            }
             _ => return,
         };
         if press.turn(over, down, Instant::now()) {
