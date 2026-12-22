@@ -5343,7 +5343,8 @@ pub(crate) mod tests {
                         tokio::time::sleep(Duration::from_millis(260)).await;
                         answer.send(true).unwrap();
                     };
-                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &[combo("Delete")]), user);
+                    let erases = [combo("Delete")];
+                    let (done, ()) = tokio::join!(dispatch_ops(&shared, &erases), user);
                     assert_eq!(done.is_ok(), goes, "{after}: {done:?}");
                     assert_eq!(sent(), before + usize::from(goes), "{after}");
                     drop(hud);
