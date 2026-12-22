@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, REPEATED, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -386,8 +386,9 @@ pub struct Aim {
     pub role: &'static str,
     pub name: String,
     pub area: Option<Rect>,
-    /// The window it is in.
+    /// The window it is in, and its title then.
     pub window: String,
+    pub page: String,
 }
 
 /// What one step of a batch leaves for the next, and for the report.
@@ -448,7 +449,7 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
 }
 
 impl Hand {
-    fn aims(&mut self, aimed: &Aimed) {
+    fn aims(&mut self, aimed: &Aimed, wm: &WmState) {
         let element = aimed.element.as_ref();
         self.saw.aim = Some(Aim {
             point: aimed.point,
@@ -456,6 +457,7 @@ impl Hand {
             name: element.map(|e| e.name.clone()).unwrap_or_default(),
             area: element.map(|e| e.rect),
             window: aimed.window.id.clone(),
+            page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
         });
     }
 }
@@ -2087,7 +2089,14 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let mut aimed = resolve(shared, at, space).await?;
-            hand.aims(&aimed);
+            {
+                let st = shared.lock().await;
+                hand.aims(&aimed, &st.wm_state);
+                // The model decided on another screen when the user came back to this one meanwhile.
+                if hand.saw.aim.as_ref().is_some_and(|aim| st.was_pressed(aim)) {
+                    return Err(REPEATED.into());
+                }
+            }
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             hand.known = windows_now(shared).await;
@@ -2132,7 +2141,7 @@ async fn run_step(
             let mut own = None;
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
-                hand.aims(&aimed);
+                hand.aims(&aimed, &shared.lock().await.wm_state);
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }

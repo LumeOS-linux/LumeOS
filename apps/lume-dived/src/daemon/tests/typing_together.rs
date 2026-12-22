@@ -639,6 +639,30 @@ async fn an_enter_by_shortcut_that_nobody_confirmed_is_told_too() {
     assert!(typing.shared.lock().await.unsettled.is_some(), "the next request knows");
 }
 
+/// What the VM showed: the button is looked for by its name, on whatever window is in front by then.
+#[tokio::test]
+async fn a_button_that_was_pressed_is_not_pressed_when_the_user_comes_back() {
+    let typing = Typing::into_an(SLOW, "pressed-twice");
+    FIELD.set(None);
+    let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+    scene.elements = vec![Element { id: 8, ..element("Enviar", 80.0, 200.0, false) }];
+    describe_screen(Some(scene));
+    let away = r#"{"ops":[{"type":"click","target":"Enviar"}],"continue_loop":true}"#;
+    let claude = FakeCli::saying("pressed-twice", &format!("while read -r l; do {}done", line_of(serde_json::from_str(away).unwrap())));
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx.subscribe()
+    };
+    picture_taken(&typing.shared).await;
+    assert!(start_prompt_turn(&typing.shared, "envia o pedido".into(), None, None).await.ok);
+    let (ok, said) = finished(&mut events).await;
+    WORDS.set(None);
+    describe_screen(None);
+    let clicks = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
+    assert_eq!((ok, clicks), (false, 1), "{said}");
+}
+
 /// Pointing at something is for what it shows: a tip, which is no control, or a menu.
 #[tokio::test]
 async fn pointing_at_something_says_whether_anything_came_up() {
