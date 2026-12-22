@@ -675,7 +675,7 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
         describe_screen(Some(scene.clone()));
         let button = &scene.elements[0];
         typing.shared.lock().await.ran_once.push(Once::clicked(&Aim {
-            point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: in_front_is("1").windows[0].title.clone(),
+            point: button.rect.center(), role: button.role, name: button.name.clone(), area: Some(button.rect), window: "1".into(), page: in_front_is("1").windows[0].title.clone(), ..Aim::default()
         }));
         let reply = typing.does(vec![json!({ "type": "click", "target": there })]).await;
         let pressed = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
@@ -697,8 +697,8 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
         describe_screen(Some(scene.clone()));
         let at = Target { text: Some("Comentar".into()), ..Target::default() };
         let mut old = Once::click(&at, &scene, None).unwrap();
-        let Once::Click { on, page, .. } = &mut old else { panic!() };
-        (*on, *page) = ("1".into(), in_front_is("1").windows[0].title.clone());
+        let Once::Click { on, .. } = &mut old else { panic!() };
+        (on.window, on.title) = ("1".into(), in_front_is("1").windows[0].title.clone());
         typing.shared.lock().await.ran_once.push(old);
         let reply = typing.does(steps).await;
         let pressed = typing.sent().iter().filter(|batch| batch["ops"].to_string().contains("pointer_click")).count();
@@ -713,7 +713,7 @@ async fn a_button_that_was_pressed_is_not_pressed_to_type() {
 #[test]
 fn the_name_of_either_button_holds_the_second_click_back() {
     let seen = |name: &str, x: f64| Once::Click {
-        names: vec![name.into()], at: Some((x, 500.0)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into(), for_text: false,
+        names: vec![name.into()], at: Some((x, 500.0)), area: None, unsure: true, to_type: false, on: Page { window: "1".into(), title: "Pedido".into(), blank: true, ..Page::default() },
     };
     for (first, next, kept) in [("enviar", "botão azul", true), ("próximo", "pagar", true), ("próximo", "botão azul", false)] {
         assert_eq!(seen(first, 100.0).keeps(&seen(next, 700.0), "1", "Pedido", false), kept, "{first}, {next}");

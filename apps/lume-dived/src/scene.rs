@@ -507,7 +507,7 @@ impl Scene {
     }
 
     /// Elements under a global point, smallest first.
-    fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
+    pub(crate) fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
         let mut under: Vec<&Element> =
             self.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y)).collect();
         under.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
@@ -966,6 +966,36 @@ impl SceneClient {
         let reply = call_for(TEXT_CALL_TIMEOUT, &conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
         let text: String = reply.body().deserialize().ok()?;
         (!text.contains('\u{fffc}')).then_some(text)
+    }
+
+    /// The headings of the pages that the window of `scene` shows: what they are about, whatever their title says.
+    /// Empty when nobody can tell.
+    pub async fn headings(&self, scene: &Scene) -> Vec<String> {
+        #[cfg(test)]
+        if let Some(headings) = tests::HEADINGS.with_borrow(Clone::clone) {
+            return headings;
+        }
+        const HEADING: u32 = 83;
+        const MOST: usize = 12;
+        let find = async {
+            let conn = self.connection().await.ok()?;
+            let frame = scene.frame.clone()?;
+            let (mut seen, mut level, mut found) = (HashSet::from([frame.clone()]), vec![frame], Vec::new());
+            // Searches stop at document borders, as in `find_interactive`.
+            for _ in 0..4 {
+                let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(&conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
+                let (headings, pages) = tokio::join!(of(&[HEADING]), of(DOCUMENT_ROLES));
+                found.extend(headings.into_iter().flatten().flatten());
+                level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
+                if level.is_empty() {
+                    break;
+                }
+            }
+            found.truncate(MOST);
+            Some(join_all(found.iter().map(|obj| property(&conn, obj, "Name"))).await)
+        };
+        let names = tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten().unwrap_or_default();
+        names.into_iter().flatten().filter(|name| !name.trim().is_empty()).collect()
     }
 
     /// Which texts and notices the window of `scene` shows, and what its notices say: the others are not read. `None`
@@ -1736,6 +1766,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        /// The headings of the page of a test.
+        pub(crate) static HEADINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
         /// What the window of a test says besides its controls. Nothing, unless this is set.
         pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
     }
@@ -1773,6 +1805,10 @@ pub(crate) mod tests {
         // and a page that never wakes is given up
         let (left, _, took) = asks(&[99, 99], false).await;
         assert!(left == 2 && took >= WAKES && took < WAKES * 2, "{left} {took:?}");
+        // nor is one that never tells, on a page that was there, waited for at every reading
+        let (left, _, took) = asks(&[99], true).await;
+        assert!(left == 1 && took < WAKES * 2 / 3, "{left} {took:?}");
+        assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
     }
 
     #[test]
@@ -1805,10 +1841,6 @@ pub(crate) mod tests {
 
     /// A screen with `win` in front and others behind it: process, title and size.
     fn behind(others: &[(u32, &str, i32, i32)]) -> (WmWindow, WmState) {
-        // nor is one that never tells, on a page that was there, waited for at every reading
-        let (left, _, took) = asks(&[99], true).await;
-        assert!(left == 1 && took < WAKES * 2 / 3, "{left} {took:?}");
-        assert_eq!(asks(&[2, 4], true).await.0, 0, "one that is late still comes");
         let of = |id: String, (pid, title, w, h): (u32, &str, i32, i32)| WmWindow { id, pid, title: title.into(), ..window(0, 0, w, h) };
         let win = of("front".into(), (7, "Notas", 960, 1048));
         let mut windows = vec![win.clone()];

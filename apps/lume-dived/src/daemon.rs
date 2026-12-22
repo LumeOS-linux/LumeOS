@@ -39,7 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    Actor, Aim, MAX_STEPS, is_harmless, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    Actor, Aim, MAX_STEPS, Presses, Report, Saw, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
@@ -2974,6 +2974,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("key_combo needs ", NOT_UNDERSTOOD),
     ("unknown step type ", NOT_UNDERSTOOD),
     (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
+    (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (crate::actions::PAGE_SILENT, "a página ainda não respondeu; tente de novo em alguns segundos"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
@@ -3268,6 +3269,8 @@ const TOO_MANY_LOOKS: &str = "o pedido precisava de mais passos do que o Dive d�
 const NO_SUCH_WINDOW: &str = "no window has the id ";
 const NOT_IN_FRONT: &str = "the window did not come to the front, so no step ran";
 pub(crate) const REPEATED: &str = "a step of this plan already ran for this request, so nothing of the plan ran";
+/// The same, for a step with others before it.
+pub(crate) const REPEATED_LATER: &str = "this step already ran for this request, so it was not done again, nor anything after it. The steps before it ran";
 pub(crate) const CHECK_BEFORE_ENTER: &str = "the text was typed but not read back, so Enter was not pressed";
 /// A text that went out while no text field had the keyboard, in an app that says which one has it.
 const NOWHERE: &str = "nenhum campo de texto estava com o teclado";
@@ -3323,14 +3326,43 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     }
 }
 
+/// Where a click was, for whether the same one may come again.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Page {
+    /// The window and its title, empty when nobody knows.
+    window: String,
+    title: String,
+    /// What the tree says that is there, which a model may call otherwise.
+    presses: Option<Presses>,
+    /// The window says nothing of what it shows.
+    blank: bool,
+    /// What the page is about. `None` until it was asked, right before the press.
+    headings: Option<Vec<String>>,
+    /// A text followed it, so it was on a field.
+    for_text: bool,
+    /// Something was pressed on another page since.
+    passed: bool,
+}
+
+impl Page {
+    /// Whether it is about something else: what was added there is not what is added here. A page that only says more
+    /// than before, or says it otherwise, is about the same.
+    fn is_of_another_thing(&self, other: &Self) -> bool {
+        let (Some(a), Some(b)) = (&self.headings, &other.headings) else { return false };
+        let fold = |all: &[String]| all.iter().map(|h| crate::router::normalize_pt(h)).filter(|h| !h.is_empty()).collect::<Vec<_>>();
+        let (a, b) = (fold(a), fold(b));
+        let within = |few: &[String], many: &[String]| few.iter().all(|h| many.iter().any(|other| other.contains(h.as_str()) || h.contains(other.as_str())));
+        !a.is_empty() && !b.is_empty() && !within(&a, &b) && !within(&b, &a)
+    }
+}
+
 /// Something that ran. For one request it does not run again.
 #[derive(Debug, Clone, PartialEq)]
 enum Once {
     /// A click on something that is no text field: what it is called and where it is. `unsure` when
     /// nothing showed that it worked, or the batch broke off. `to_type` when it was to give a text the
-    /// keyboard and did not. `on` is the window and `page` its title, empty when nobody knows. `for_text`: a text
-    /// followed it, so it was on a field.
-    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: String, page: String, for_text: bool },
+    /// keyboard and did not.
+    Click { names: Vec<String>, at: Option<(f64, f64)>, area: Option<Rect>, unsure: bool, to_type: bool, on: Page },
     /// Text for a field, by its name when it is known, and whether Enter went with it.
     Text { text: String, field: Option<String>, sent: bool },
     /// A key that presses or erases, and what had the keyboard: a text field, or anything else.
@@ -3388,30 +3420,41 @@ impl Once {
             area: element.map(|e| e.rect),
             unsure: false,
             to_type: false,
-            on: scene.window_id.clone(),
-            page: scene.title.clone(),
-            for_text: false,
+            on: Page {
+                window: scene.window_id.clone(),
+                title: scene.title.clone(),
+                presses: element.map(|e| Presses::of(e.role, &e.name)),
+                blank: scene.elements.is_empty(),
+                ..Page::default()
+            },
         })
     }
 
     /// A click where one ended up.
     fn clicked(aim: &Aim) -> Self {
-        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: String::new(), page: String::new(), for_text: false };
+        let mut once = Self::Click { names: Vec::new(), at: None, area: None, unsure: true, to_type: true, on: Page::default() };
         once.ended_at(aim);
         once
     }
 
     /// Where a click ended up, and what is there: it may have been asked for by its looks.
     fn ended_at(&mut self, aim: &Aim) {
-        let Self::Click { names, at, area, on, page, .. } = self else { return };
-        on.clone_from(&aim.window);
-        page.clone_from(&aim.page);
-        let name = known_as(&aim.name);
+        let Self::Click { names, at, area, on, .. } = self else { return };
+        let known = aim.known();
+        *on = Page {
+            window: aim.window.clone(),
+            title: aim.page.clone(),
+            presses: known.map(|_| aim.presses()).or(on.presses),
+            blank: aim.blank && known.is_none(),
+            headings: Some(aim.headings.clone()),
+            ..Page::default()
+        };
+        let name = if aim.name.is_empty() { known.map(|(_, name, _)| known_as(name)).unwrap_or_default() } else { known_as(&aim.name) };
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
         *at = Some(aim.point);
-        *area = area.or(aim.area);
+        *area = area.or(known.map(|(_, _, area)| area));
     }
 
     /// An app under any of its names, and an address however it is written.
@@ -3424,33 +3467,39 @@ impl Once {
     /// Whether this one, which ran, keeps `next` from running in `window` with this title. A click is never forgotten: back on
     /// the same page, from a window of the user or from "Enviando…", it still counts.
     ///
-    /// "OK" of another window is another button. On another page only what the tree calls by a harmless name is: what a
-    /// model calls "próximo" may be any button. Without a tree nobody knows how wide a button is either, so for a request that
-    /// `sends` something any place as high as the first click may be the same one.
+    /// "OK" of another window is another button. On another page only what the tree tells to be harmless is one: what a
+    /// model calls "próximo" may be any button. Where nothing is described nobody knows how wide a button is either, so for a
+    /// request that `sends` something any place as high as the first click may be the same one.
     fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
-        let Self::Click { names, at, area, on, page, for_text, .. } = self else { return self.is_again(next) };
-        if is_other_window(on, window) {
+        let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
+        if is_other_window(&on.window, window) {
             return false;
         }
-        let another_page = !page.is_empty() && !title.is_empty() && is_another_title(page, title);
-        let (there, known) = match next {
-            Self::Click { at: there, area: known, .. } => (*there, known.is_some()),
-            _ => (None, true),
+        let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
+        let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
+        let free = match on.presses {
+            Some(Presses::Opens) => another_page || on.passed,
+            Some(Presses::Saves) => on.passed,
+            // The page is asked what it is about right before the press, and this is called again then.
+            Some(Presses::Adds) => (another_page || on.passed) && there.is_some_and(|(_, _, next)| next.headings.is_none() || on.is_of_another_thing(next)),
+            Some(Presses::Once) | None => false,
         };
-        let by_tree = area.is_some() && known;
+        if free {
+            return false;
+        }
         let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
         let sends = sends || called(self) || called(next);
-        let harmless = !names.is_empty() && names.iter().all(|name| is_harmless(name));
         // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
-        let plays = !by_tree && !sends;
-        if another_page && (by_tree && harmless || plays) {
+        let by_tree = area.is_some() && there.is_none_or(|(_, known, _)| known);
+        if another_page && !by_tree && !sends {
             return false;
         }
         const AS_HIGH: f64 = 30.0;
-        let as_high = || at.zip(there).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
+        let as_high = || at.zip(there.and_then(|(at, ..)| at)).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
+        let blank = on.blank || there.is_some_and(|(_, _, next)| next.blank);
         // The button to send stands beside the field.
-        let on_a_field = *for_text && !called(self);
-        self.is_again(next) || sends && !by_tree && !on_a_field && as_high()
+        let on_a_field = on.for_text && !called(self);
+        self.is_again(next) || blank && sends && !by_tree && !on_a_field && as_high()
     }
 
     /// Whether `next` would do once more what this one did.
@@ -4176,8 +4225,19 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
-        if let (Once::Text { .. }, Some(Once::Click { for_text, .. })) = (&once, st.ran_once.last_mut()) {
-            *for_text = true;
+        if let (Once::Text { .. }, Some(Once::Click { on, .. })) = (&once, st.ran_once.last_mut()) {
+            on.for_text = true;
+        }
+        if let Once::Click { on: here, .. } = &once {
+            for old in &mut st.ran_once {
+                if let Once::Click { on, .. } = old
+                    && on.window == here.window
+                    && !on.title.is_empty()
+                    && !here.title.is_empty()
+                {
+                    on.passed |= is_another_title(&on.title, &here.title);
+                }
+            }
         }
         st.ran_once.push(once);
     }
@@ -4803,7 +4863,7 @@ async fn run_claude_skydive_loop(
             }
             Err(Halted::Retry { error, left, changed }) => {
                 if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
-                    gave_up = error != REPEATED && error != BROKEN_PLAN;
+                    gave_up = ![REPEATED, REPEATED_LATER, BROKEN_PLAN].contains(&error.as_str());
                     break;
                 }
             }
@@ -13942,7 +14002,7 @@ sys.stdin.read()
         async fn a_target_found_by_its_looks_is_known_again() {
             let looks = r#"{"ops":[{"type":"click","target":"a caixa dos termos"}]}"#;
             let aimed = || {
-                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None, window: String::new(), page: String::new() };
+                let aim = Aim { point: (640.0, 420.0), role: "", name: "Aceito".into(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
                 Report { saw: vec![Saw { aim: Some(aim), ..Saw::default() }], ..worked("clicked \"Aceito\"", NOTHING, "") }
             };
             let turn = run("looks", &[looks, looks, GIVES_UP], vec![aimed()]).await;
@@ -14264,7 +14324,7 @@ sys.stdin.read()
             // only the click for the keyboard went out: the text may be tried again, and the click not
             let types = r#"{"ops":[{"type":"type_text","target":"campo do nome","text":"Ana"}]}"#;
             let clicked = || {
-                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None, window: String::new(), page: String::new() };
+                let aim = Aim { point: (100.0, 50.0), role: "button", name: "Seguir".into(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
                 let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
                 Report { saw: vec![saw], ..failed("\"campo do nome\" did not receive keyboard focus") }
             };
@@ -14295,7 +14355,7 @@ sys.stdin.read()
             let mut scene = (**away.scene.as_ref().unwrap()).clone();
             scene.window_id = "2".into();
             away.scene = Some(Arc::new(scene));
-            away.saw = vec![Saw { aim: Some(Aim { point: (5.0, 5.0), role: "button", name: "Enviar".into(), area: None, window: "1".into(), page: "Pedido".into() }), ..Saw::default() }];
+            away.saw = vec![Saw { aim: Some(Aim { point: (5.0, 5.0), role: "button", name: "Enviar".into(), area: None, window: "1".into(), page: "Pedido".into(), ..Aim::default() }), ..Saw::default() }];
             let turn = run("user-window", &[click, click, GIVES_UP], vec![away]).await;
             assert!(turn.inputs == 0 && turn.asked.len() == 3 && turn.asked[2].contains(REPEATED), "{}: {:?}", turn.answer, turn.asked.last());
             // the same button in another page of its window is another one, and so is what is there in another window
@@ -14307,7 +14367,8 @@ sys.stdin.read()
             assert!(turn.ok, "{}", turn.answer);
             let place = Some(Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 });
             let click = |names: &[&str], on: &str| Once::Click {
-                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false, on: on.into(), page: "Pedido".into(), for_text: false,
+                names: names.iter().map(|n| n.to_string()).collect(), at: Some((5.0, 5.0)), area: place, unsure: true, to_type: false,
+                on: Page { window: on.into(), title: "Pedido".into(), presses: names.first().map(|name| Presses::of("button", name)), headings: Some(vec!["Feijão".into()]), ..Page::default() },
             };
             for (on, window, title, kept) in [
                 ("1", "2", "Pedido", false), ("1", "1", "Pedido", true), ("", "2", "Pedido", true), ("1", "", "Pedido", true), ("1", "1", "Pedido, etapa 2", false), ("1", "1", "(1) Pedido", true),
@@ -14316,18 +14377,31 @@ sys.stdin.read()
                 let next = click(&["próximo"], on);
                 assert_eq!(next.keeps(&next, window, title, true), kept, "{on:?} {window:?} {title:?}");
             }
-            // What may send or buy is not pressed again for another title, however the page calls itself then. "Adicionar" is only
-            // let through by another title, with "ao carrinho" or without.
+            // What may send or buy is not pressed again for another title, however the page calls itself then, nor is one more
+            // thing added for a title alone: the page has to be about something else.
             for (names, title, kept) in [
                 (&["enviar"][..], "Mensagem enviada (1)", true), (&["continuar"], "Mensagem enviada (1)", true), (&["ok"], "Mensagem enviada (1)", true), (&[], "Mensagem enviada (1)", true),
-                (&["próximo", "enviar"], "Outra", true), (&["adicionar ao carrinho"], "Feijão", false), (&["adicionar"], "Feijão", false), (&["adicionar ao carrinho"], "Pedido", true),
+                (&["próximo", "do rodapé"], "Outra", false), (&["enviar", "próximo"], "Outra", true), (&["adicionar ao carrinho"], "Feijão adicionado", true), (&["adicionar"], "Feijão adicionado", true), (&["salvar"], "Salvo", true), (&["editar"], "Outra", false), (&["adicionar ao carrinho"], "Pedido", true),
                 (&["adicionar"], "Pedido", true), (&["avançar", "botão avançar"], "Outra", false),
             ] {
                 assert_eq!(click(names, "1").keeps(&click(names, "1"), "1", title, true), kept, "{names:?} {title}");
                 assert!(!click(names, "1").keeps(&click(names, "1"), "2", "Pedido", true), "{names:?}: in another window it is another one");
             }
+            let about = |headings: &[&str], passed: bool| {
+                let mut once = click(&["adicionar ao carrinho"], "1");
+                let Once::Click { on, .. } = &mut once else { panic!() };
+                (on.headings, on.passed) = (Some(headings.iter().map(|h| h.to_string()).collect()), passed);
+                once
+            };
+            for (first, now, title, passed, kept) in [
+                (&["Loja", "Feijão"][..], &["Loja", "Arroz"][..], "Arroz", false, false), (&["Loja", "Feijão"], &["Loja", "Arroz"], "Pedido", true, false),
+                (&["Loja", "Feijão"], &["Loja", "Feijão", "Adicionado"], "Feijão adicionado", false, true), (&["Feijão"], &["Feijão adicionado"], "Outra", true, true),
+                (&["Feijão"], &["Arroz"], "Pedido", false, true), (&[], &["Arroz"], "Arroz", true, true), (&["Feijão"], &[], "Arroz", true, true),
+            ] {
+                assert_eq!(about(first, passed).keeps(&about(now, false), "1", title, true), kept, "{first:?} {now:?} {title}");
+            }
             // Without a tree a name is only what a model says, and a button may be as wide as the page.
-            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into(), for_text: false };
+            let seen = |name: &str, x: f64, y: f64| Once::Click { names: vec![name.into()], at: Some((x, y)), area: None, unsure: true, to_type: false, on: Page { window: "1".into(), title: "Pedido".into(), blank: true, ..Page::default() } };
             let first = seen("próximo", 100.0, 500.0);
             for (next, title, sends, kept) in [
                 (seen("próximo", 100.0, 900.0), "Outra", true, true), (seen("botão azul", 700.0, 512.0), "Pedido", true, true), (seen("botão azul", 700.0, 512.0), "Outra", true, true),
@@ -14345,7 +14419,7 @@ sys.stdin.read()
             let turn = shared.lock().await.turns;
             spend(&shared, turn, vec![seen("campo", 100.0, 500.0)], false).await;
             spend(&shared, turn, vec![Once::Text { text: "oi".into(), field: None, sent: false }], false).await;
-            let aim = |x: f64| Aim { point: (x, 500.0), role: "", name: String::new(), area: None, window: "1".into(), page: "Pedido".into() };
+            let aim = |x: f64| Aim { point: (x, 500.0), role: "", name: String::new(), area: None, window: "1".into(), page: "Pedido".into(), blank: true, ..Aim::default() };
             assert!(!shared.lock().await.was_pressed(&aim(700.0)));
             spend(&shared, turn, vec![seen("botão azul", 700.0, 500.0)], false).await;
             assert!(shared.lock().await.was_pressed(&aim(780.0)));
@@ -14354,7 +14428,7 @@ sys.stdin.read()
             }
             // The model decided while the window of the user was in front, and they are back when the button is found.
             let shared = acting(Path::new("/dev/null/none"));
-            let aim = |window: &str, page: &str| Aim { point: (5.0, 5.0), role: "button", name: "Próximo".into(), area: place, window: window.into(), page: page.into() };
+            let aim = |window: &str, page: &str| Aim { point: (5.0, 5.0), role: "button", name: "Próximo".into(), area: place, window: window.into(), page: page.into(), ..Aim::default() };
             let mut st = shared.lock().await;
             assert!(!st.was_pressed(&aim("1", "Pedido")));
             st.ran_once.push(click(&["próximo"], "1"));
@@ -14485,7 +14559,7 @@ sys.stdin.read()
         #[tokio::test]
         async fn typing_after_a_click_that_gave_no_keyboard_is_turned_down() {
             crate::actions::tests::describe_screen(undescribed());
-            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None, window: String::new(), page: String::new() };
+            let aim = Aim { point: (5.0, 5.0), role: "", name: String::new(), area: None, window: String::new(), page: String::new(), ..Aim::default() };
             let saw = Saw { aim: Some(aim), clicked: true, ..Saw::default() };
             let no_focus = Report { saw: vec![saw], ..failed("\"campo\" did not receive keyboard focus") };
             let turn = run("types-no-focus", &[TYPES, TYPES, GIVES_UP], vec![no_focus]).await;
@@ -14771,7 +14845,7 @@ sys.stdin.read()
             let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","x":50,"y":50}]}"#;
             let next = r#"{"ops":[{"type":"click","x":90,"y":90}]}"#;
             let script = Script::new("along", &[two, next, next]);
-            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None, window: String::new(), page: String::new() });
+            let aim = |name: &str| Some(Aim { point: (5.0, 5.0), role: "button", name: name.into(), area: None, window: String::new(), page: String::new(), ..Aim::default() });
             let covered = || failed("\"Fechar\" is covered by \"Aviso\"");
             let half = Report {
                 done: vec!["clicked \"Salvar\"".into()],
@@ -14919,9 +14993,7 @@ sys.stdin.read()
         fn the_same_button_is_known_again() {
             let click = |names: &[&str], at: Option<(f64, f64)>, area: Option<(f64, f64, f64, f64)>| Once::Click {
                 to_type: false,
-                on: String::new(),
-                page: String::new(),
-                for_text: false,
+                on: Page::default(),
                 names: names.iter().map(|n| n.to_string()).collect(),
                 at,
                 area: area.map(|(x, y, w, h)| Rect { x, y, w, h }),

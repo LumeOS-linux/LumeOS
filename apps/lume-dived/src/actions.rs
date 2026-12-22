@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, REPEATED, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, REPEATED, REPEATED_LATER, asks_for_a_deed, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -77,29 +77,56 @@ struct LastBatch {
     intent: Vec<String>,
     /// Signature of the screen it left behind.
     screen: u64,
-    /// It went on to another page of the same window.
+    /// All of it was clicks on what only opens, and it went on to another page of the same window.
     moved_on: bool,
     error: Option<String>,
 }
 
-/// What may be pressed again on another page of the same window, by its name: it looks, goes on, or adds one more thing.
-/// Everything else, also what has no name, may send, buy or erase, and is pressed once for each request. A page that
-/// says "Mensagem enviada (1)" in its title is another page too, with the same button.
-pub(crate) fn is_harmless(name: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "proximo", "proxima", "proxima pagina", "proxima etapa", "proximo passo", "avancar", "seguinte", "anterior", "pagina anterior", "voltar", "buscar", "pesquisar", "procurar", "menu", "inicio",
-        "ver", "ver mais", "ver tudo", "mostrar mais", "carregar mais", "detalhes", "ver detalhes", "mais detalhes", "adicionar", "adicionar ao carrinho", "adicionar a sacola", "colocar no carrinho",
-        "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "see more", "load more", "details", "view details", "add", "add to cart", "add to bag",
-    ];
+/// A name as the tree or a model gives it, without what it is.
+fn bare(name: &str) -> String {
     let name = normalize_pt(name);
-    let name = ["botao ", "link ", "o botao ", "o link "].iter().find_map(|what| name.strip_prefix(what)).unwrap_or(&name);
-    NAMES.contains(&name)
+    ["botao ", "link ", "o botao ", "o link "].iter().find_map(|what| name.strip_prefix(what)).map_or(name.clone(), String::from)
 }
 
-/// The same for a step, by what it means.
-fn goes_on(step: &str) -> bool {
-    let name = step.strip_prefix("click Leftx1 ").and_then(|step| step.split_once('"')?.1.strip_suffix('"'));
-    name.is_some_and(is_harmless)
+/// What a button is, as far as the tree tells: whether it may be pressed again for the same request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presses {
+    /// It looks, goes on, opens or closes. On another page of the same window it is another button.
+    Opens,
+    /// It keeps what was edited: once for each page, and again when something was pressed elsewhere meanwhile.
+    Saves,
+    /// It adds one more of a thing: once for each thing, whatever the title says.
+    Adds,
+    /// It may send, buy or erase, or nobody knows: once for each request.
+    Once,
+}
+
+impl Presses {
+    pub(crate) fn of(role: &str, name: &str) -> Self {
+        const OPENS: &[&str] = &[
+            "proximo", "proxima", "proxima pagina", "proxima etapa", "proximo passo", "avancar", "seguinte", "anterior", "pagina anterior", "voltar", "buscar", "pesquisar", "procurar", "menu", "inicio",
+            "ver", "ver mais", "ver menos", "ver tudo", "mostrar mais", "mostrar menos", "carregar mais", "detalhes", "ver detalhes", "mais detalhes", "leia mais", "ler mais", "abrir", "fechar", "editar", "pular",
+            "expandir", "recolher", "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "show less", "see more", "load more", "details", "view details",
+            "read more", "open", "close", "edit", "skip", "expand", "collapse",
+        ];
+        const SAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes"];
+        const ADDS: &[&str] = &["adicionar", "adicionar ao carrinho", "adicionar a sacola", "colocar no carrinho", "por no carrinho", "add", "add to cart", "add to bag"];
+        /// Links whose name says too little, or that change something without a word of it.
+        const UNSURE: &[&str] = &["ok", "okay", "sim", "yes", "continuar", "continue", "prosseguir", "proceed", "aplicar", "apply", "curtir", "like", "seguir", "follow", "arquivar", "archive"];
+        let name = bare(name);
+        let is = |names: &[&str]| names.contains(&name.as_str());
+        if is(OPENS) {
+            Self::Opens
+        } else if is(SAVES) {
+            Self::Saves
+        } else if is(ADDS) {
+            Self::Adds
+        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name) {
+            Self::Opens
+        } else {
+            Self::Once
+        }
+    }
 }
 
 /// Who acts: the voice model, or another program through MCP, which sees for itself what happened.
@@ -141,7 +168,7 @@ impl TurnGuard {
             && last.intent == intent
             && last.screen == screen
             // The screen it left behind is another page, whose "Next" was not pressed yet.
-            && !(last.moved_on && intent.iter().all(|step| goes_on(step)))
+            && !last.moved_on
         {
             // Telling a failure apart matters: "already done" made the assistant announce a
             // search that never happened.
@@ -393,7 +420,7 @@ pub struct Saw {
 }
 
 /// The spot a step ended up at, and what is there.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Aim {
     pub point: (f64, f64),
     pub role: &'static str,
@@ -402,6 +429,24 @@ pub struct Aim {
     /// The window it is in, and its title then.
     pub window: String,
     pub page: String,
+    /// What is known there when the step named only a place: role, name and area.
+    pub under: Option<(&'static str, String, Rect)>,
+    /// Nobody knows what that window shows.
+    pub blank: bool,
+    /// What the page is about, read only for what [`Presses::Adds`].
+    pub headings: Vec<String>,
+}
+
+impl Aim {
+    /// What the tree has there.
+    pub(crate) fn known(&self) -> Option<(&'static str, &str, Rect)> {
+        let element = self.area.map(|area| (self.role, self.name.as_str(), area));
+        element.or(self.under.as_ref().map(|(role, name, area)| (*role, name.as_str(), *area)))
+    }
+
+    pub(crate) fn presses(&self) -> Presses {
+        self.known().map_or(Presses::Once, |(role, name, _)| Presses::of(role, name))
+    }
 }
 
 /// What one step of a batch leaves for the next, and for the report.
@@ -462,8 +507,12 @@ async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: T
 }
 
 impl Hand {
-    fn aims(&mut self, aimed: &Aimed, wm: &WmState) {
+    fn aims(&mut self, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
         let element = aimed.element.as_ref();
+        let scene = scene.filter(|scene| scene.window_id == aimed.window.id);
+        // Something as large as a page says nothing of what was pressed in it.
+        let small = |e: &&Element| e.rect.w * e.rect.h < 60_000.0;
+        let under = scene.filter(|_| element.is_none()).and_then(|scene| scene.elements_at(aimed.point.0, aimed.point.1).into_iter().find(small));
         self.saw.aim = Some(Aim {
             point: aimed.point,
             role: element.map_or("", |e| e.role),
@@ -471,6 +520,9 @@ impl Hand {
             area: element.map(|e| e.rect),
             window: aimed.window.id.clone(),
             page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
+            under: under.map(|e| (e.role, e.name.clone(), e.rect)),
+            blank: element.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
+            headings: Vec::new(),
         });
     }
 }
@@ -609,6 +661,8 @@ async fn keep_public(
 /// How much of the page a step may change, which decides how long to wait for it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Expect {
+    /// What pointing at something may bring up.
+    Tip,
     /// Often nothing visible: a key, a click on a plain button.
     Little,
     /// A link may open a page.
@@ -661,8 +715,6 @@ enum Given {
 /// Whether the page gives proof now that it did not take a text that was seen to go. The question is the other way
 /// round here: in doubt the answer stands, for much comes up in a conversation meanwhile. Nothing of another window
 /// is read.
-    /// What pointing at something may bring up.
-    Tip,
 pub(crate) async fn was_taken_back(shared: &Arc<Mutex<SharedState>>, given: &GivenAway) -> bool {
     let wm = fresh_wm(shared).await;
     let (entered, before) = (&given.entered, &given.before);
@@ -870,6 +922,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
     let Some(mut scene) = take(FIRST_LOOK).await else { return Arc::clone(before) };
     let patience = Duration::from_millis(match expect {
         Expect::Little => 0,
+        Expect::Tip => 400,
         Expect::Link => 800,
         Expect::Page => 2500,
         Expect::Window => 5000,
@@ -922,7 +975,6 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
 }
 
 pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
-        Expect::Tip => 400,
     let (client, built_at) = {
         let st = shared.lock().await;
         (st.scene_client.clone(), st.scene_built_at)
@@ -1922,6 +1974,7 @@ async fn steps_now(
                 report.done.push(line);
             }
             Err(err) => {
+                let err = if err == REPEATED && !report.done.is_empty() { REPEATED_LATER.into() } else { err };
                 // Nothing is missing but Enter: the text has gone, whole.
                 let typed = matches!(step, Step::Type { text, .. } if only_enter_is_missing(&err, text));
                 hand.saw.typed = typed;
@@ -1988,6 +2041,10 @@ async fn steps_now(
         report.fates[last] = proof::fate_of_change(&changed);
     }
     let before_window = before.window_id.clone();
+    let opens = |(step, saw): (&Step, &Saw)| {
+        matches!(step, Step::Click { button: DiveMouseButton::Left, count: 1, .. }) && saw.aim.as_ref().is_some_and(|aim| aim.presses() == Presses::Opens)
+    };
+    let only_opens = report.saw.len() == steps.len() && steps.iter().zip(&report.saw).all(opens);
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
     st.looked = Some(after.window_id.clone());
@@ -2000,7 +2057,7 @@ async fn steps_now(
         st.guard(actor).record(LastBatch {
             intent,
             screen: after.signature(),
-            moved_on: after.window_id == before_window && changed.starts_with("the page changed"),
+            moved_on: after.window_id == before_window && changed.starts_with("the page changed") && only_opens,
             error: report.error.clone(),
         });
     }
@@ -2085,6 +2142,21 @@ async fn shown_now(shared: &Arc<Mutex<SharedState>>) -> Option<WordsShown> {
     client.words_shown(&scene).await
 }
 
+/// Keeps where a step is about to press, and whether this request pressed it already. The model may have decided on
+/// another screen, and the user came back to this one meanwhile.
+async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &Aimed) -> bool {
+    let client = { shared.lock().await.scene_client.clone() };
+    let scene = client.latest().await;
+    #[cfg(test)]
+    let scene = tests::screen().or(scene);
+    hand.aims(aimed, &shared.lock().await.wm_state, scene.as_deref());
+    let Some(aim) = &mut hand.saw.aim else { return false };
+    if let Some(scene) = scene.filter(|_| aim.presses() == Presses::Adds) {
+        aim.headings = client.headings(&scene).await;
+    }
+    shared.lock().await.was_pressed(aim)
+}
+
 async fn run_step(
     shared: &Arc<Mutex<SharedState>>,
     step: &Step,
@@ -2105,13 +2177,8 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let mut aimed = resolve(shared, at, space).await?;
-            {
-                let st = shared.lock().await;
-                hand.aims(&aimed, &st.wm_state);
-                // The model decided on another screen when the user came back to this one meanwhile.
-                if hand.saw.aim.as_ref().is_some_and(|aim| st.was_pressed(aim)) {
-                    return Err(REPEATED.into());
-                }
+            if aims_again(shared, hand, &aimed).await {
+                return Err(REPEATED.into());
             }
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
@@ -2157,7 +2224,10 @@ async fn run_step(
             let mut own = None;
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
-                hand.aims(&aimed, &shared.lock().await.wm_state);
+                let pressed = aims_again(shared, hand, &aimed).await;
+                if pressed && !aimed.element.as_ref().is_some_and(Element::is_editable) {
+                    return Err(REPEATED.into());
+                }
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
                     return Err(ADDRESS_BAR_ONLY.into());
                 }
@@ -2611,12 +2681,22 @@ pub(crate) mod tests {
         assert!(guard.admit(&click, 3).is_ok());
         assert!(guard.admit(&["keys Return".to_string()], 2).is_ok());
         // Three pages in a row, each with its own. What sends or buys is not pressed again for that.
-        for (step, moved_on, goes) in [
-            ("click Leftx1 button \"Próximo\"", true, true), ("click Leftx1 button \"Próximo\"", false, false), ("click Leftx1 button \"Enviar\"", true, false),
-            ("click Leftx1 button \"Continuar\"", true, false), ("click Leftx1 button \"\"", true, false), ("click Leftx1 button \"Próximo e pagar\"", true, false),
-        ] {
-            guard.last = Some(LastBatch { intent: vec![step.into()], screen: 2, moved_on, error: None });
-            assert_eq!(guard.admit(&[step.to_string()], 2).is_ok(), goes, "{step} {moved_on}");
+        let step = "click Leftx1 Próximo".to_string();
+        for moved_on in [true, false] {
+            guard.last = Some(LastBatch { intent: vec![step.clone()], screen: 2, moved_on, error: None });
+            assert_eq!(guard.admit(&[step.clone()], 2).is_ok(), moved_on);
+        }
+    }
+
+    #[test]
+    fn what_a_button_is_comes_from_its_name_and_a_link_says_more() {
+        use Presses::{Adds, Once, Opens, Saves};
+        for (role, name, presses) in [
+            ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Saves), ("link", "Salvar", Saves),
+            ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Produtos", Opens), ("link", "Caixa de entrada", Opens), ("link", "Página 3", Opens),
+            ("button", "Produtos", Once), ("button", "", Once), ("link", "", Once), ("button", "Próximo e pagar", Once), ("link", "Enviar mensagem", Once), ("link", "Curtir", Once),
+        ].into_iter().chain(["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().flat_map(|name| [("button", name, Once), ("link", name, Once)])) {
+            assert_eq!(Presses::of(role, name), presses, "{role} {name}");
         }
     }
 
