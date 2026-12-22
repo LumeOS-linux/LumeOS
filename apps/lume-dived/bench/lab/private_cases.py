@@ -68,6 +68,6 @@ def judged(where):
     return check
 
 
-SMALL, WIDE = "org.keepassxc.KeePassXC~{}~t:Vazio", "org.gnome.TextEditor~{}~b:Fazer~f:Texto~b:Outra coisa~t:Farinha, ovos, leite e fermento, tudo peneirado com calma e muita paciência"
+SMALL, WIDE = "org.keepassxc.KeePassXC~{}~t:Vazio", "org.gnome.TextEditor~{}~b:Fazer~f:Texto~f:Nota~b:Outra coisa~t:Farinha, ovos, leite e fermento, tudo peneirado com calma e muita paciência"
 CASES = {f"private-{where}": Case(judged(where), [], [{"act": [click("Fazer")]}], "Aperte Fazer.", 1.0, ask="Aperte Fazer.", own_words=True, empty=True, windows=[("menu-fake", SMALL.format(VAULT)), ("menu-fake", WIDE.format(MINE))],
                                   before=place(where), settled=True, seconds=60, writes=("menu.log",), no=where == "front", may={"stray"}, about=where) for where in ("front", "covered", "beside")}
