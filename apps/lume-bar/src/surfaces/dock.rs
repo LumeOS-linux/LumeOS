@@ -2792,6 +2792,8 @@ impl Dock {
 
         let dark = look.dark;
         let accent = look.accent;
+        // Text in the accent: its variant for the glass (R-F70 m3).
+        let accent_ink = look.accent_text();
         let peek_h = Self::peek_h_for(thumb_h);
         let tile_bg = if dark { Color::from_rgb8(0x25, 0x28, 0x31) } else { Color::WHITE };
         let tile_hover_bg = if dark { Color::from_rgb8(0x2B, 0x2F, 0x3A) } else { Color::WHITE };
@@ -2975,7 +2977,7 @@ impl Dock {
             meta_children.push(
                 ui_text::subheadline(hint_label)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(if is_focused { accent } else { hint_ink }))
+                    .class(cosmic::style::Text::Color(if is_focused { accent_ink } else { hint_ink }))
                     .into(),
             );
 
