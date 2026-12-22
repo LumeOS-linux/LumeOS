@@ -112,8 +112,7 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Keyboard<'_, 
             // Held, the pointer never leaves; it does when the compositor
             // takes it over.
             Event::Mouse(mouse::Event::CursorLeft) => {
-                board.cancel(Pointer::Mouse, &mut out);
-                changed = !out.is_empty();
+                changed = board.cancel(Pointer::Mouse, &mut out);
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 let by = match delta {

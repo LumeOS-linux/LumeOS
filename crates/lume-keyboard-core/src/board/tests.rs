@@ -354,14 +354,29 @@ fn the_buttons_and_the_handle() {
     h.tap_at(l.resize.center());
     assert_eq!(h.take(), [Output::Dismiss, Output::ToggleSize]);
     h.down(A, Point::new(200.0, 18.0));
-    assert_eq!(h.take(), [Output::DragStart]);
+    assert_eq!(h.take(), [Output::DragStart(A)]);
     h.board.moved(A, Point::new(200.0, 90.0), h.now);
     h.up(A);
     assert_eq!(h.take(), [Output::DragEnd]);
     // The compositor takes it over and cancels.
     h.down(A, Point::new(200.0, 18.0));
     h.board.cancel(A, &mut h.out);
-    assert_eq!(h.take(), [Output::DragStart, Output::DragEnd]);
+    assert_eq!(h.take(), [Output::DragStart(A), Output::DragEnd]);
+}
+
+/// The field says late what it is, with a finger on the handle: it is still to
+/// let go.
+#[test]
+fn another_field_does_not_drop_the_handle() {
+    let mut h = hands(Size::Compact, OPEN);
+    h.down(A, Point::new(200.0, 18.0));
+    h.down(B, h.board.layout().keys[0].at.center());
+    h.take();
+    h.board.set_field(Field::UNKNOWN);
+    h.up(B);
+    assert_eq!(h.take(), []);
+    h.up(A);
+    assert_eq!(h.take(), [Output::DragEnd]);
 }
 
 fn emoji_page(h: &mut Hands) {

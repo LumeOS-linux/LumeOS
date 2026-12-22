@@ -167,10 +167,11 @@ impl Link {
         self.ask(&Request::Dismiss, Waits::Nobody("osk_dismiss"));
     }
 
-    /// The keyboard follows the finger (or the button) that is down on it,
-    /// `keep` of it always on the screen, until it is let go.
-    pub fn follow(&self, keep: WmLayerKeep) {
-        let action = WmAction::MoveLayer { namespace: NAMESPACE.into(), keep: Some(keep) };
+    /// The keyboard follows the `finger` that is down on it (its `wl_touch`
+    /// id), or the pointer's button, `keep` of it always on the screen, until
+    /// it is let go.
+    pub fn follow(&self, keep: WmLayerKeep, finger: Option<i32>) {
+        let action = WmAction::MoveLayer { namespace: NAMESPACE.into(), keep: Some(keep), finger };
         self.ask(&WmRequest::Action { action }, Waits::Nobody("move_layer"));
     }
 

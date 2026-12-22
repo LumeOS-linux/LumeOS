@@ -1,4 +1,4 @@
 [D-BUS Service]
 Name=org.lumeos.Keyboard
-Exec=/usr/bin/env lume-keyboard
+Exec=@BINDIR@/lume-keyboard
 SystemdService=lume-keyboard.service

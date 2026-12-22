@@ -33,6 +33,7 @@ use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look
 use cosmic::iced::{Color, Event, Limits, Point, Rectangle, Size, Subscription, Vector, event, window};
 use cosmic::{Application, Element, executor};
 use lume_keyboard_core::look::Look;
+use lume_keyboard_core::board::Pointer;
 use lume_keyboard_core::{Board, Field, Modifier, Modifiers, Output, Size as Sizes};
 use lume_ui::anim;
 use lume_ui::palette::Palette;
@@ -52,6 +53,8 @@ const AIR_BOTTOM: f32 = 40.0;
 const RISE: f32 = 12.0;
 /// From one size, or place, to the other: gone in this, then in as ever.
 const SWITCH: u64 = anim::FLOOR_MS;
+/// How long the screen asked for has to turn up before another one will do.
+const SETTLE: Duration = Duration::from_millis(300);
 
 const SHOWN: SurfaceLook = SurfaceLook::new().opacity(1.0).offset(Vector::new(0.0, 0.0));
 const BELOW: SurfaceLook = SurfaceLook::new().opacity(0.0).offset(Vector::new(0.0, RISE));
@@ -68,10 +71,13 @@ enum Message {
     Output(OutputEvent, WlOutput),
     /// The compositor took a surface away.
     Done(window::Id),
-    /// A surface that left is to go, and another to come in its place.
-    Left(window::Id),
+    /// The surface of that departure is to go, and maybe another to come in
+    /// its place.
+    Left(u64),
+    /// The screens had time to be told, or to go.
+    Settled,
     /// Where the surface ended up after it was dragged.
-    Dragged(Option<lume_wm::WmLayerGeometry>),
+    Dragged(window::Id, Option<lume_wm::WmLayerGeometry>),
     Recents(Vec<String>),
     FontKnown,
     Theme(Box<Palette>),
@@ -96,6 +102,8 @@ struct Surface {
 /// A surface on its way out.
 struct Leaving {
     surface: Surface,
+    /// Which departure: a surface may turn around, and leave again.
+    nth: u64,
     /// What comes in its place: a size, and where.
     then: Option<(String, Sizes, Point)>,
 }
@@ -110,6 +118,9 @@ struct App {
     state: OskState,
     surface: Option<Surface>,
     leaving: Option<Leaving>,
+    departures: u64,
+    /// [`Message::Settled`] is on its way.
+    settling: bool,
     /// settings.json `shell_animations`, as it was when it opened.
     animated: bool,
 }
@@ -151,7 +162,26 @@ impl App {
         self.screens.iter().find(|s| s.name.as_deref() == Some(output))?.size
     }
 
-    fn cursor(&self) -> Option<Rectangle> {
+    /// The screen lume-comp asks for is not known (yet).
+    fn waits_for_screen(&self) -> bool {
+        self.screens.is_empty() || self.state.output.as_deref().is_some_and(|name| self.screen_size(name).is_none())
+    }
+
+    fn settle(&mut self) -> Task<Message> {
+        if std::mem::replace(&mut self.settling, true) {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            tokio::time::sleep(SETTLE).await;
+            Message::Settled
+        })
+    }
+
+    /// The text cursor, on the output `on`.
+    fn cursor(&self, on: &str) -> Option<Rectangle> {
+        if self.state.output.as_deref() != Some(on) {
+            return None;
+        }
         self.state.cursor.map(|c| Rectangle {
             x: c.x as f32,
             y: c.y as f32,
@@ -170,6 +200,11 @@ impl App {
 
     /// lume-comp wants it shown.
     fn show(&mut self) -> Task<Message> {
+        self.show_on(false)
+    }
+
+    /// [`App::show`], on any screen once they `settled`.
+    fn show_on(&mut self, settled: bool) -> Task<Message> {
         let field = self.field();
         if let Some(surface) = &self.surface {
             // Up already: another field, maybe on another screen or under it.
@@ -179,11 +214,11 @@ impl App {
             let Some((_, wanted, screen)) = self.screen() else { return Task::none() };
             let to = if wanted == output {
                 let size = self.size();
-                let to = place::clear_of(size, at, screen, self.cursor());
+                let to = place::clear_of(size, at, screen, self.cursor(&output));
                 (to != at).then_some((output, size, to))
             } else {
                 let (size, at) = self.memory.on(wanted, screen);
-                Some((wanted.to_string(), size, place::clear_of(size, at, screen, self.cursor())))
+                Some((wanted.to_string(), size, place::clear_of(size, at, screen, self.cursor(wanted))))
             };
             return match to {
                 Some(to) => self.replace(to),
@@ -191,18 +226,28 @@ impl App {
                 None => set_input_zone(id, Some(vec![on_surface(self.size())])),
             };
         }
-        if let Some(l) = &mut self.leaving
-            && l.then.is_some()
-        {
-            // On its way to another place: with the new field when it is there.
+        if let Some((output, size, at)) = self.leaving.as_ref().and_then(|l| l.then.clone()) {
+            // On its way to another place: with the new field when it is there,
+            // and clear of it.
             self.board.borrow_mut().set_field(field);
+            let Some((_, wanted, screen)) = self.screen() else { return Task::none() };
+            let (size, at) = if wanted == output { (size, at) } else { self.memory.on(wanted, screen) };
+            let at = place::clear_of(size, at, screen, self.cursor(wanted));
+            let then = Some((wanted.to_string(), size, at));
+            if let Some(l) = &mut self.leaving {
+                l.then = then;
+            }
             return Task::none();
         }
-        // No screen yet: when it comes (`Message::Output`).
+        // Just started, the screens come one by one: that one, or any after a
+        // while.
+        if self.waits_for_screen() && !settled {
+            return self.settle();
+        }
         let Some((_, output, screen)) = self.screen() else { return Task::none() };
         let output = output.to_string();
         let (size, at) = self.memory.on(&output, screen);
-        let at = place::clear_of(size, at, screen, self.cursor());
+        let at = place::clear_of(size, at, screen, self.cursor(&output));
         self.animated = anim::read_shell_animations();
         self.palette = lume_ui::theme::current();
         // Back before it was gone: it turns around.
@@ -277,9 +322,11 @@ impl App {
         let Some(surface) = self.surface.take() else { return Task::none() };
         self.board.borrow_mut().let_go();
         let id = surface.id;
-        self.leaving = Some(Leaving { surface, then });
+        self.departures += 1;
+        let nth = self.departures;
+        self.leaving = Some(Leaving { surface, nth, then });
         if ms == 0 || !motion::is_supported() {
-            return self.left(id);
+            return self.left(nth);
         }
         Task::batch([
             // Nothing on it answers any more: what is under it does.
@@ -288,7 +335,7 @@ impl App {
             // Whether or not the motion says it arrived.
             cosmic::task::future(async move {
                 tokio::time::sleep(anim::ms(ms + 10)).await;
-                Message::Left(id)
+                Message::Left(nth)
             }),
         ])
     }
@@ -304,19 +351,29 @@ impl App {
         self.leave(BELOW, anim::exit_ms(anim::EXIT, self.animated), None)
     }
 
-    /// The surface `id` is gone from sight.
-    fn left(&mut self, id: window::Id) -> Task<Message> {
-        let Some(l) = self.leaving.take_if(|l| l.surface.id == id) else { return Task::none() };
-        let gone = destroy_layer_surface(id);
+    /// The surface of the `nth` departure is gone from sight.
+    fn left(&mut self, nth: u64) -> Task<Message> {
+        let Some(l) = self.leaving.take_if(|l| l.nth == nth) else { return Task::none() };
+        let gone = destroy_layer_surface(l.surface.id);
         match l.then {
+            // Its screen went away meanwhile: on another one.
+            Some((output, ..)) if self.screen_size(&output).is_none() => {
+                self.is_away();
+                gone.chain(self.settle())
+            }
             Some((output, size, at)) => gone.chain(self.open(output, size, at)),
             None => {
-                self.board.borrow_mut().clear();
-                // It opens again in the shell's tone, as lume-comp's glass.
-                lume_ui::tone::forget(NAMESPACE);
+                self.is_away();
                 gone
             }
         }
+    }
+
+    /// Nothing of it is on the screen.
+    fn is_away(&mut self) {
+        self.board.borrow_mut().clear();
+        // It opens again in the shell's tone, as lume-comp's glass.
+        lume_ui::tone::forget(NAMESPACE);
     }
 
     fn remember(&mut self) -> Task<Message> {
@@ -362,24 +419,30 @@ impl App {
                 let kept = self.keep(output.clone(), place::Place::of(to, at));
                 return Task::batch([kept, self.replace((output, to, at))]);
             }
-            Output::DragStart => {
+            Output::DragStart(by) => {
                 // All of the card, and a little air, stays on the screen.
                 let keep = on_surface(self.size()).expand(place::EDGE);
-                self.link.follow(lume_wm::WmLayerKeep {
+                let keep = lume_wm::WmLayerKeep {
                     x: keep.x as i32,
                     y: keep.y as i32,
                     width: keep.width.ceil() as i32,
                     height: keep.height.ceil() as i32,
-                });
+                };
+                let finger = match by {
+                    Pointer::Mouse => None,
+                    Pointer::Finger(id) => Some(id as i32),
+                };
+                self.link.follow(keep, finger);
             }
             Output::DragEnd => {
+                let Some(id) = self.surface.as_ref().map(|s| s.id) else { return Task::none() };
                 let link = self.link.clone();
                 return cosmic::task::future(async move {
                     let geometry = link.geometry().await;
                     if let Err(e) = &geometry {
                         log::warn!("where the keyboard is: {e}");
                     }
-                    Message::Dragged(geometry.ok())
+                    Message::Dragged(id, geometry.ok())
                 });
             }
             Output::Popover(popover) => {
@@ -494,6 +557,8 @@ impl Application for App {
             state: OskState::default(),
             surface: None,
             leaving: None,
+            departures: 0,
+            settling: false,
             animated: true,
         };
         (app, Task::none())
@@ -529,19 +594,28 @@ impl Application for App {
             Message::Board(o) => self.on_board(o),
             Message::Output(event, output) => self.on_output(event, output),
             Message::Done(id) => {
-                let _ = self.leaving.take_if(|l| l.surface.id == id && l.then.is_none());
+                if self.leaving.take_if(|l| l.surface.id == id).is_some() {
+                    self.is_away();
+                }
                 if self.surface.take_if(|s| s.id == id).is_some() {
-                    // Its screen went away. On another one, if it is wanted.
-                    self.board.borrow_mut().clear();
-                    if self.state.show {
-                        return self.show();
-                    }
+                    self.is_away();
+                }
+                // Its screen went away, and is told to be gone only after. On
+                // another one then, if it is wanted.
+                self.settle()
+            }
+            Message::Left(nth) => self.left(nth),
+            Message::Settled => {
+                self.settling = false;
+                if self.state.show && self.surface.is_none() && self.leaving.is_none() {
+                    return self.show_on(true);
                 }
                 Task::none()
             }
-            Message::Left(id) => self.left(id),
-            Message::Dragged(geometry) => {
-                let (Some(g), Some(s)) = (geometry, &mut self.surface) else { return Task::none() };
+            Message::Dragged(id, geometry) => {
+                // Not where another one was: that is on its way out.
+                let Some(s) = self.surface.as_mut().filter(|s| s.id == id) else { return Task::none() };
+                let Some(g) = geometry else { return Task::none() };
                 s.at = Point::new(g.x as f32 + AIR, g.y as f32 + AIR_TOP);
                 s.output = g.output;
                 self.remember()
@@ -555,9 +629,7 @@ impl Application for App {
                 Task::none()
             }
             Message::Tone(lume_wm::ToneNews::Tone(t)) => {
-                if t.namespace == NAMESPACE {
-                    lume_ui::tone::set(&t.namespace, t.dark, Duration::from_millis(t.fade_ms));
-                }
+                lume_ui::tone::set(&t.namespace, t.dark, Duration::from_millis(t.fade_ms));
                 Task::none()
             }
             Message::Tone(lume_wm::ToneNews::Material(has)) => {
@@ -615,6 +687,10 @@ fn tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
         use cosmic::iced::futures::SinkExt;
         let mut news = lume_wm::lume_comp::subscribe_popup_tones();
         while let Some(n) = news.recv().await {
+            // Another popup's: it would be drawn again for nothing.
+            if matches!(&n, lume_wm::ToneNews::Tone(t) if t.namespace != NAMESPACE) {
+                continue;
+            }
             if out.send(Message::Tone(n)).await.is_err() {
                 return;
             }

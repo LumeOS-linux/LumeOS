@@ -146,8 +146,8 @@ pub enum Output {
     Dismiss,
     /// The other size, please.
     ToggleSize,
-    /// The handle was taken, and let go.
-    DragStart,
+    /// The handle was taken, by whom, and let go.
+    DragStart(Pointer),
     DragEnd,
     /// A popover is over the card there (it may reach out of its top), or no
     /// more.
@@ -314,9 +314,12 @@ impl Board {
             self.release_modifiers();
             return;
         }
+        // Who drags it still does, and is still to let go.
+        let handles: Vec<_> = self.touches.extract_if(.., |t| t.on == Target::Handle).collect();
         let (caps, kind) = (self.caps && !field.secret, self.field.numbers != field.numbers);
         let page = self.page;
         self.clear();
+        self.touches = handles;
         self.field = field;
         self.caps = caps;
         self.page = if field.numbers {
@@ -392,9 +395,10 @@ impl Board {
         self.cancel(by, out);
         // Fast typing: the next finger lands before the last one is up.
         for i in 0..self.touches.len() {
-            let (on, typed) = (self.touches[i].on, !self.touches[i].done);
+            let (on, typed, page) = (self.touches[i].on, !self.touches[i].done, self.page);
             self.confirm(i, now, out);
-            if typed && self.touches[i].done && self.touches[i].inside {
+            // Its key is not on another page.
+            if typed && self.page == page && self.touches[i].done && self.touches[i].inside {
                 self.rise(on, now);
             }
         }
@@ -423,7 +427,7 @@ impl Board {
                     touch.next = Some(now + HOLD);
                 }
             }
-            Target::Handle => out.push(Output::DragStart),
+            Target::Handle => out.push(Output::DragStart(by)),
             Target::Grid(_) => self.emoji.fling = None,
             _ => {}
         }
@@ -513,9 +517,10 @@ impl Board {
         !t.done || matches!(t.on, Target::Key(k) if self.layout().keys[k].repeats())
     }
 
-    /// `by` is gone without a release: what it held does nothing.
-    pub fn cancel(&mut self, by: Pointer, out: &mut Vec<Output>) {
-        let Some(i) = self.touches.iter().position(|t| t.by == by) else { return };
+    /// `by` is gone without a release: what it held does nothing. Whether it
+    /// held something.
+    pub fn cancel(&mut self, by: Pointer, out: &mut Vec<Output>) -> bool {
+        let Some(i) = self.touches.iter().position(|t| t.by == by) else { return false };
         let t = self.touches.swap_remove(i);
         if self.popover.is_some_and(|p| p.by == by) {
             self.popover = None;
@@ -524,6 +529,7 @@ impl Board {
         if t.on == Target::Handle {
             out.push(Output::DragEnd);
         }
+        true
     }
 
     /// The wheel turned `by` logical pixels at `at`. Whether that is on the

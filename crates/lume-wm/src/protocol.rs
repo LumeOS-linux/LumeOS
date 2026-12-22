@@ -495,6 +495,10 @@ pub enum WmAction {
         namespace: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep: Option<WmLayerKeep>,
+        /// The finger that holds it, by its `wl_touch` id, in place of the pointer: only the
+        /// on-screen keyboard's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finger: Option<i32>,
     },
     /// Leaves the asker's layer surfaces of `namespace` out of every screen capture (screenshots,
     /// screencasts, the Sidecar), or puts them back. They stay on the screen. Only for the Plume
@@ -851,16 +855,22 @@ mod tests {
             action: WmAction::MoveLayer {
                 namespace: "lume_plume".into(),
                 keep: Some(WmLayerKeep { x: 211, y: 10, width: 478, height: 40 }),
+                finger: None,
             },
         };
         assert_eq!(
             serde_json::to_string(&mv).unwrap(),
             r#"{"op":"action","action":{"type":"move_layer","namespace":"lume_plume","keep":{"x":211,"y":10,"width":478,"height":40}}}"#
         );
-        let bare = WmAction::MoveLayer { namespace: "lume_plume".into(), keep: None };
+        let bare = WmAction::MoveLayer { namespace: "lume_plume".into(), keep: None, finger: None };
         assert_eq!(
             serde_json::to_string(&bare).unwrap(),
             r#"{"type":"move_layer","namespace":"lume_plume"}"#
+        );
+        let held = WmAction::MoveLayer { namespace: "lume_keyboard".into(), keep: None, finger: Some(2) };
+        assert_eq!(
+            serde_json::to_string(&held).unwrap(),
+            r#"{"type":"move_layer","namespace":"lume_keyboard","finger":2}"#
         );
         let hide = WmAction::SetLayerCaptureHidden { namespace: "lume_plume".into(), hidden: true };
         assert_eq!(

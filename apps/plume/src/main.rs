@@ -1543,6 +1543,7 @@ impl Application for PlumeApp {
                             let res = lume_wm::lume_comp::send_action(lume_wm::WmAction::MoveLayer {
                                 namespace: NAMESPACE.to_string(),
                                 keep: Some(keep),
+                                finger: None,
                             })
                             .await
                             .map_err(|err| err.to_string());
