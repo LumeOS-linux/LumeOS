@@ -87,7 +87,20 @@ pub struct FastOpenSpec {
     pub url: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Options an app is not opened with here, such as `incognito`: see [`FastOpenSpec::asks_for_more`].
+    #[serde(flatten)]
+    extra: serde_json::Map<String, Value>,
 }
+
+impl FastOpenSpec {
+    /// Whether it asks for something the Dive would leave out without a word.
+    pub fn asks_for_more(&self) -> bool {
+        self.extra.values().any(|value| !matches!(value, Value::Null | Value::Bool(false)))
+    }
+}
+
+/// What the model is told when nothing else is known of the actions in its last reply.
+const CUT_SHORT: &str = "the actions of your last reply were cut short: they may have run in part, or not at all";
 
 struct LiveWorker {
     spec: WorkerSpec,
@@ -95,6 +108,8 @@ struct LiveWorker {
     stdin: ChildStdin,
     stdout_lines: Lines<BufReader<ChildStdout>>,
     turns_completed: u32,
+    /// What became of the actions in its last reply. It remembers saying "done!", and not a refusal.
+    outcome: Option<String>,
 }
 
 impl LiveWorker {
@@ -166,6 +181,23 @@ impl WarmWorkerPool {
         });
     }
 
+    /// Writes down what became of the actions in the last reply, for the next question to begin with. The
+    /// words are the Dive's own, never of a page.
+    pub async fn remember(&self, outcome: String) {
+        if let Some(worker) = self.inner.lock().await.as_mut() {
+            worker.outcome = Some(outcome);
+        }
+    }
+
+    /// Lets go of a worker whose conversation no longer tells what happened.
+    pub async fn forget(&self, config: DiveConfig) {
+        crate::trace::emit("model.forgotten", json!({ "why": "its answer was not used" }));
+        if let Some(old) = self.inner.lock().await.take() {
+            tokio::spawn(old.kill());
+        }
+        self.prewarm_in_background(config);
+    }
+
     /// Takes a matching warm worker or boots one on demand if none is ready yet.
     async fn take_or_spawn(&self, spec: &WorkerSpec) -> Result<LiveWorker, String> {
         {
@@ -232,6 +264,7 @@ impl WarmWorkerPool {
         let spec = WorkerSpec::for_fast(config);
         let mut worker = self.take_or_spawn(&spec).await?;
 
+        let outcome = worker.outcome.take();
         let text_prompt = build_claude_fast_vision_prompt(
             user_prompt,
             mode,
@@ -242,6 +275,10 @@ impl WarmWorkerPool {
             step_index,
             worker.turns_completed > 0,
         );
+        let text_prompt = match outcome {
+            Some(outcome) => format!("BEFORE THIS (written by Lume Dive; it holds whatever you said then): {outcome}.\n{text_prompt}"),
+            None => text_prompt,
+        };
 
         let payload = json!({
             "type": "user",
@@ -352,19 +389,24 @@ impl WarmWorkerPool {
             }
         }
 
-        if healthy && stream_err.is_none() {
+        let plan = parse_fast_vision_plan(&final_text);
+        // An answer nobody could read stays in no conversation.
+        if healthy && stream_err.is_none() && !plan.broken {
             worker.turns_completed += 1;
+            worker.outcome = plan.acts().then(|| CUT_SHORT.into());
             self.return_worker(worker).await;
         } else {
+            if plan.broken && stream_err.is_none() {
+                crate::trace::emit("model.forgotten", json!({ "why": "its answer could not be read" }));
+            }
             tokio::spawn(worker.kill());
             self.prewarm_in_background(config.clone());
         }
 
-        if let Some(err) = stream_err {
-            return Err(err);
+        match stream_err {
+            Some(err) => Err(err),
+            None => Ok(plan),
         }
-
-        Ok(parse_fast_vision_plan(&final_text))
     }
 }
 
@@ -386,6 +428,7 @@ fn spawn_live_worker(spec: &WorkerSpec) -> Result<LiveWorker, String> {
         stdin,
         stdout_lines: BufReader::new(stdout).lines(),
         turns_completed: 0,
+        outcome: None,
     })
 }
 
@@ -516,6 +559,27 @@ mod tests {
             .await;
         assert_eq!(step.unwrap_err(), NO_ANSWER);
         assert!(cli.all_gone().await);
+    }
+
+    #[tokio::test]
+    async fn an_action_nobody_told_the_end_of_is_not_taken_for_done() {
+        let answer = r#"echo '{"type":"result","result":"{\"say\":\"Pronto, enviei!\",\"ops\":[{\"type\":\"click\",\"x\":5,\"y\":5}]}"}'"#;
+        let asked = std::env::temp_dir().join(format!("lume-dived-asked-{}", std::process::id()));
+        let _ = std::fs::remove_file(&asked);
+        let cli = FakeCli::saying("cut-short", &format!("while IFS= read -r l; do printf '%s\\n' \"$l\" >> '{}'; {answer}; done", asked.display()));
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
+        let pool = WarmWorkerPool::new();
+        pool.warming.store(true, Ordering::Release);
+        for _ in 0..2 {
+            let (_keep, cancel) = watch::channel(false);
+            let step = pool.run_claude_inline_vision_step(
+                &config, DiveMode::Act, &WmState::default(), &Scene::empty(1, None, ""), &CapturedFrame::default(), "x", 0, cancel,
+            ).await;
+            assert!(step.unwrap().acts());
+        }
+        let asked = std::fs::read_to_string(asked).unwrap();
+        let told: Vec<bool> = asked.lines().map(|l| l.contains(CUT_SHORT)).collect();
+        assert_eq!((told, cli.count()), (vec![false, true], 1));
     }
 
     #[test]

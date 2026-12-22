@@ -38,8 +38,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, broadcast, mpsc, watch};
 
 use crate::actions::{
-    Actor, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
-    scene_for_lookup, scene_now,
+    Actor, MAX_STEPS, Report, Step, Target, TurnGuard, after_opening, parse_step, private_tab, refresh_scene, run_steps,
+    scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
@@ -61,7 +61,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
-use crate::worker_pool::{FastVisionPlan, WarmWorkerPool};
+use crate::worker_pool::{FastOpenSpec, FastVisionPlan, WarmWorkerPool};
 
 
 pub(crate) struct TimedOverlay {
@@ -1452,11 +1452,11 @@ fn speak(st: &mut SharedState, text: &str) {
     if clean.is_empty() {
         return;
     }
-    #[cfg(test)]
-    tests::heard(clean);
     if !st.status.voice_reply {
         return;
     }
+    #[cfg(test)]
+    tests::heard(clean);
     let (tts_tx, tts_rx) = watch::channel(false);
     if let Some(prev) = st.tts_cancel.replace(tts_tx) {
         let _ = prev.send(true);
@@ -1908,7 +1908,10 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
-    ("ops must have ", NOT_UNDERSTOOD),
+    ("ops must have ", "o modelo pediu passos demais de uma vez"),
+    (OPEN_OPTIONS, "o Dive só abre apps e sites do jeito comum, sem opções como janela anônima"),
+    ("missing url or app", "o modelo não disse o que abrir"),
+    (OUT_OF_LOOKS, "o modelo olhou a tela várias vezes e não chegou a uma resposta"),
     ("click needs ", NOT_UNDERSTOOD),
     ("hover needs ", NOT_UNDERSTOOD),
     ("scroll needs ", NOT_UNDERSTOOD),
@@ -1925,6 +1928,8 @@ const NOTHING_SAID: &str = "Fiz os passos, mas o modelo não disse o resultado. 
 const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
+const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
+const OUT_OF_LOOKS: &str = "ran out of looks";
 const BROKEN_PLAN: &str = "the plan could not be read, so nothing of it ran";
 
 /// What is the user's to press, by the words the refusal has between brackets.
@@ -2112,45 +2117,82 @@ fn window_words(action: &lume_wm::WmAction) -> &'static str {
     }
 }
 
-/// Runs the actions of a plan and stops at the first that fails, which it tells in the user's words.
-/// `before` when an earlier plan of the same request did something.
+fn open_words(open: &FastOpenSpec, prompt: &str) -> String {
+    // An address may carry a password or a path: it is never repeated.
+    match open.app.as_deref().filter(|app| was_said(app, prompt)) {
+        Some(app) => format!("abrir {}", quoted(app)),
+        None if open.app.is_none() && open.url.is_some() => "abrir esse endereço".into(),
+        None => "abrir o app".into(),
+    }
+}
+
+/// Reads the whole plan before anything of it runs: half of a plan is not what was asked. Gives back
+/// its window action, or the error and what it is about.
+fn check_plan(plan: &FastVisionPlan, scene: &Scene, prompt: &str) -> Result<Option<lume_wm::WmAction>, (String, String)> {
+    if let Some(open) = plan.open.as_ref().filter(|open| open.asks_for_more()) {
+        return Err((OPEN_OPTIONS.into(), open_words(open, prompt)));
+    }
+    let action = match plan.window.as_ref().map(|raw| serde_json::from_value::<lume_wm::WmAction>(raw.clone())) {
+        // One that cannot be read was skipped without a word, and the model's "closed!" stood.
+        Some(Err(_)) => return Err((BROKEN_PLAN.into(), "mexer na janela".into())),
+        Some(Ok(action)) if !is_allowed_window_action(&action) => {
+            let error = "the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows";
+            return Err((error.into(), window_words(&action).into()));
+        }
+        Some(Ok(action)) => Some(action),
+        None => None,
+    };
+    if plan.ops.len() > MAX_STEPS {
+        return Err((format!("ops must have 1 to {MAX_STEPS} steps"), "seguir com os passos".into()));
+    }
+    for raw in &plan.ops {
+        let step = parse_step(raw).map_err(|err| (err, "seguir com o passo".to_string()))?;
+        if let Step::Keys { keys } = &step
+            && let Some(err) = shortcut(keys)
+        {
+            return Err((err, step_words(&step, scene, prompt)));
+        }
+    }
+    Ok(action)
+}
+
+/// A plan that did not get to its end.
+struct Undone {
+    /// For the user.
+    told: String,
+    /// For the model, which remembers what it said and not what became of it.
+    outcome: String,
+}
+
+/// Runs the actions of a plan and stops at the first that fails. `before` when an earlier plan of the
+/// same request did something.
 async fn carry_out(
     shared: &Arc<Mutex<SharedState>>,
     plan: &FastVisionPlan,
     scene: &Scene,
     prompt: &str,
-    mut before: bool,
-) -> Result<(), String> {
-    let told = |error: &str, what: &str, before: bool| not_done(error, Some(what)) + if before { DONE_BEFORE } else { "" };
-    // Read whole before anything runs: half of a plan is not what was asked.
-    let action = match plan.window.as_ref().map(|raw| serde_json::from_value::<lume_wm::WmAction>(raw.clone())) {
-        // One that cannot be read was skipped without a word, and the model's "closed!" stood.
-        Some(Err(_)) => return Err(told(BROKEN_PLAN, "mexer na janela", before)),
-        Some(Ok(action)) => Some(action),
-        None => None,
+    before: bool,
+) -> Result<(), Undone> {
+    // Something of this plan ran.
+    let mut ran = false;
+    let undone = |error: &str, what: &str, ran: bool| Undone {
+        told: not_done(error, Some(what)) + if before || ran { DONE_BEFORE } else { "" },
+        outcome: outcome_of(error, ran),
     };
-    if let Some(err) = plan.ops.iter().find_map(|raw| parse_step(raw).err()) {
-        return Err(told(&err, "seguir com o passo", before));
-    }
+    let action = check_plan(plan, scene, prompt).map_err(|(error, what)| undone(&error, &what, false))?;
     if let Some(open) = &plan.open {
         let opened = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
         if let Some(err) = opened.error {
-            // An address may carry a password or a path: it is never repeated.
-            let what = match open.app.as_deref().filter(|app| was_said(app, prompt)) {
-                Some(app) => format!("abrir {}", quoted(app)),
-                None if open.app.is_none() && open.url.is_some() => "abrir esse endereço".into(),
-                None => "abrir o app".into(),
-            };
-            return Err(told(&err, &what, before));
+            return Err(undone(&err, &open_words(open, prompt), ran));
         }
-        before = true;
+        ran = true;
     }
     if let Some(action) = action {
         let what = window_words(&action);
         if let Some(err) = execute_window_action(shared, action).await.error {
-            return Err(told(&err, what, before));
+            return Err(undone(&err, what, ran));
         }
-        before = true;
+        ran = true;
     }
     if !plan.ops.is_empty() {
         // The cursor shows the name of each target, not a tag written by the model.
@@ -2158,10 +2200,18 @@ async fn carry_out(
         if let Some(err) = report.error {
             let steps: Option<Vec<Step>> = plan.ops.iter().map(|raw| parse_step(raw).ok()).collect();
             let what = steps.as_ref().and_then(|s| s.get(steps_behind(report.done.len(), s))).map(|s| step_words(s, scene, prompt));
-            return Err(told(&err, what.as_deref().unwrap_or("seguir com o passo"), before || !report.done.is_empty()));
+            return Err(undone(&err, what.as_deref().unwrap_or("seguir com o passo"), ran || !report.done.is_empty()));
         }
     }
     Ok(())
+}
+
+const RAN: &str = "all the actions of your last reply ran";
+
+/// The same for the model, in fixed words: no name, address or title goes back into its conversation.
+fn outcome_of(error: &str, ran: bool) -> String {
+    let how = if ran { "only the first actions of your last reply ran, and the rest did NOT" } else { "the actions of your last reply did NOT run" };
+    format!("{how}. Why: {}", in_plain_words(error))
 }
 
 /// The model's own process failed. What it wrote goes to the log.
@@ -2212,6 +2262,8 @@ async fn run_claude_skydive_loop(
     let mut stopped = false;
     // An earlier plan of this request did something.
     let mut acted = false;
+    // Something was marked on the screen.
+    let mut marked = false;
     let epoch = task_gen(&shared).await;
 
     for step_idx in 0..MAX_LOOKS {
@@ -2287,6 +2339,8 @@ async fn run_claude_skydive_loop(
             .await;
         // Stop or Esc twice while the model answered: nothing of it is shown, spoken or done.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+            // It remembers an answer nobody saw.
+            worker_pool.forget(config.clone()).await;
             stopped = true;
             break;
         }
@@ -2306,6 +2360,7 @@ async fn run_claude_skydive_loop(
         }
         if mode != DiveMode::Act && plan.acts() {
             // What it says goes with an action that does not happen.
+            worker_pool.remember("the actions of your last reply did NOT run. Why: the Dive only looks now".into()).await;
             overall_ok = false;
             final_say = ONLY_LOOKED.into();
             break;
@@ -2313,6 +2368,10 @@ async fn run_claude_skydive_loop(
 
         let mutated_ui = plan.acts();
         let outcome = if mutated_ui { carry_out(&shared, &plan, &scene, &prompt, acted).await } else { Ok(()) };
+        // After a stop it is told that they were cut short, and the worker may be of another turn already.
+        if mutated_ui && still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
+            worker_pool.remember(outcome.as_ref().map_or_else(|undone| undone.outcome.clone(), |()| RAN.into())).await;
+        }
         {
             // Looked at and shown under one lock: a stop comes before all of this or after it.
             let mut st = shared.lock().await;
@@ -2320,15 +2379,16 @@ async fn run_claude_skydive_loop(
                 stopped = true;
                 break;
             }
-            if let Err(why) = outcome {
+            if let Err(undone) = outcome {
                 overall_ok = false;
-                final_say = why;
+                final_say = undone.told;
                 break;
             }
             acted |= mutated_ui;
             // Next to an action the labels are left out: they are the model's words too.
             if !mutated_ui && !plan.guide.is_empty() {
                 st.push_overlays(plan.guide.clone());
+                marked = true;
             }
             let say = plan.say.as_deref().unwrap_or_default().trim();
             if !say.is_empty() {
@@ -2348,17 +2408,25 @@ async fn run_claude_skydive_loop(
         }
         if step_idx + 1 == MAX_LOOKS {
             overall_ok = false;
-            final_say = if acted { TOO_LONG.into() } else { not_done("ran out of looks", None) };
+            final_say = if acted { TOO_LONG.into() } else { not_done(OUT_OF_LOOKS, None) };
             break;
         }
         // Brief pause for UI to repaint before capturing next visual frame.
         tokio::time::sleep(Duration::from_millis(280)).await;
     }
 
+    // Nothing said, done or marked, as from `continue_loop` alone where there is no next look.
+    let nothing = !stopped && final_say.is_empty() && !acted && !marked;
+    if nothing {
+        worker_pool.forget(config.clone()).await;
+    }
     let mut st = shared.lock().await;
     if stopped || !still_on(&st, turn, epoch, &cancel_rx) {
         overall_ok = false;
         final_say = not_done(STOPPED, None);
+    } else if nothing {
+        overall_ok = false;
+        final_say = not_done(BROKEN_PLAN, None);
     } else if final_say.is_empty() {
         final_say = if acted { NOTHING_SAID } else { ON_SCREEN }.into();
     }
@@ -4769,6 +4837,7 @@ mod tests {
             let mut st = shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
             st.events_tx = broadcast::channel(4096).0;
+            st.status.voice_reply = true;
             prepare(&mut st);
             (st.events_tx.subscribe(), st.screen_cache.clone())
         };
@@ -4912,6 +4981,7 @@ mod tests {
                         let mut st = shared.lock().await;
                         st.config.claude_bin = Some(claude.bin.clone());
                         st.events_tx = broadcast::channel(4096).0;
+                        st.status.voice_reply = true;
                         (st.events_tx.subscribe(), st.screen_cache.clone())
                     };
                     screen.store(blank()).await;
@@ -4955,6 +5025,7 @@ mod tests {
             let (mut events, config, epoch) = {
                 let mut st = shared.lock().await;
                 st.config.share_pictures = false;
+                st.status.voice_reply = true;
                 (st.turns, st.turn_open, st.active_cancel) = (1, true, Some(cancel_tx));
                 st.turn_gen = st.halt.load(Ordering::Acquire);
                 (st.events_tx.subscribe(), st.config.clone(), st.turn_gen)
@@ -5022,6 +5093,12 @@ mod tests {
             (json!({ "say": "", "window": tile, "ops": [scroll] }), "Não consegui mexer na janela: "),
             (json!({ "window": tile, "open": { "app": "firefox" } }), "Não consegui mexer na janela: "),
             (json!({ "window": focus, "ops": [scroll, { "type": "search", "text": "x" }] }), NOT_UNDERSTOOD),
+            // known, and never allowed: the app does not open first
+            (json!({ "open": { "app": "firefox", "incognito": true } }), "sem opções como janela anônima"),
+            (json!({ "open": { "app": "firefox" }, "window": { "type": "exec", "cmd": "id" } }), "o Dive só foca, move"),
+            (json!({ "open": { "app": "firefox" }, "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] }), "não usa atalhos"),
+            (json!({ "open": { "app": "firefox" }, "ops": [scroll, scroll, scroll, scroll, scroll, scroll, scroll] }), "passos demais"),
+            (json!({ "open": {} }), "não disse o que abrir"),
         ].into_iter().enumerate() {
             let turn = told(&format!("unknown{i}"), &plan.to_string(), None, |_| ()).await;
             assert!(!turn.ok && turn.summary.contains(words), "{plan}: {}", turn.summary);
@@ -5034,6 +5111,91 @@ mod tests {
         for (i, plan) in ["{}", "", r#"{"say":""}"#, r#"{"ops":[],"window":null}"#].into_iter().enumerate() {
             let turn = told(&format!("silent{i}"), plan, None, |_| ()).await;
             assert!(!turn.ok && turn.inputs == 0 && turn.summary.starts_with("Não consegui"), "{plan}: {}", turn.summary);
+        }
+    }
+
+    #[tokio::test]
+    async fn marked_is_said_only_of_what_was_marked() {
+        // R-FREIO B-GUIDE
+        for (i, plan) in [r#"{"continue_loop":true}"#, r#"{"continue_loop":true,"guide":[]}"#].into_iter().enumerate() {
+            let turn = told(&format!("no-mark{i}"), plan, Some(DiveMode::Guide), |_| ()).await;
+            assert!(!turn.ok && turn.summary.starts_with("Não consegui") && turn.spoken.is_empty(), "{}", turn.summary);
+        }
+        let turn = told("mark", &json!({ "guide": [mark()] }).to_string(), Some(DiveMode::Guide), |_| ()).await;
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, ON_SCREEN));
+        // only looks, five times
+        let turn = told("looks", r#"{"continue_loop":true}"#, None, |_| ()).await;
+        assert!(!turn.ok && turn.summary.contains("não chegou a uma resposta"), "{}", turn.summary);
+    }
+
+    #[tokio::test]
+    async fn the_next_question_begins_with_what_really_happened() {
+        // R-FREIO B-MEM: the same process remembers "Pronto, enviei!" and was never told of the refusal
+        let terminal = |st: &mut SharedState| st.wm_state.windows[0].app_id = "foot".into();
+        let nothing = |_: &mut SharedState| ();
+        let plan = |rest: Value| {
+            let mut plan = json!({ "say": CLAIM });
+            plan.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+            plan.to_string()
+        };
+        let secret = json!({ "open": { "url": "https://ana:senha123@interno.local/a?token=abc" } });
+        type Prepare = fn(&mut SharedState);
+        // the plan, the state, the mode, a stop while it answers, and what the next question begins with
+        let cases: [(&str, String, Prepare, Option<DiveMode>, Option<Prepare>, Option<&str>); 10] = [
+            ("refused", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), terminal, None, None, Some("did NOT run. Why: o Dive não abre nem usa terminais")),
+            ("address", plan(secret), nothing, None, None, Some("did NOT run. Why: o Dive só abre endereços comuns")),
+            ("whole", plan(json!({ "ops": [{ "type": "key_combo", "keys": ["ctrl", "w"] }] })), nothing, None, None, Some("did NOT run. Why: o Dive não usa atalhos")),
+            ("done", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }] })), nothing, None, None, Some(RAN)),
+            ("partly", plan(json!({ "ops": [{ "type": "scroll", "dy": 100 }, { "type": "key", "key": "bad" }] })), nothing, None, None, Some("only the first actions")),
+            ("looks", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, Some(DiveMode::Guide), None, Some("did NOT run. Why: the Dive only looks")),
+            ("answer", plan(json!({})), nothing, None, None, None),
+            // nothing of these stays in any conversation
+            ("broken", plan(json!({ "actions": [{ "type": "click" }] })), nothing, None, None, None),
+            ("halted", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, None, Some(|st| st.halt_motion()), None),
+            ("stopped", plan(json!({ "ops": [{ "type": "click", "x": 5, "y": 5 }] })), nothing, None, Some(|st| st.cancel_turn_and_drop_lease(DivePhase::Idle, None)), None),
+        ];
+        for (name, first, prepare, mode, stop, begins) in cases {
+            let (sock, _) = fake_comp(&format!("next-{name}"), "ok");
+            let shared = acting(&sock);
+            let asked = std::env::temp_dir().join(format!("lume-dived-next-{}-{name}", std::process::id()));
+            let _ = fs::remove_file(&asked);
+            let line = |plan: &str| format!("cat <<'END'\n{}\nEND\n", json!({ "type": "result", "result": plan }));
+            let model = format!(
+                "while IFS= read -r l; do\nprintf '%s %s\\n' $$ \"$l\" >> '{0}'\n\
+                 if [ $(wc -l < '{0}') = 1 ]; then {1}{2}else {3}fi\ndone",
+                asked.display(),
+                if stop.is_some() { "sleep 1\n" } else { "" },
+                line(&first),
+                line(r#"{"say":"Não."}"#),
+            );
+            let claude = FakeCli::saying(&format!("next-{name}"), &model);
+            let (mut events, screen) = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx = broadcast::channel(4096).0;
+                prepare(&mut st);
+                (st.events_tx.subscribe(), st.screen_cache.clone())
+            };
+            for (prompt, mode, stop) in [("exclui o arquivo", mode, stop), ("excluiu mesmo?", None, None)] {
+                screen.store(blank()).await;
+                assert!(start_prompt_turn(&shared, prompt.into(), mode, None).await.ok);
+                if let Some(stop) = stop {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    stop(&mut *shared.lock().await);
+                }
+                until_the_end(&mut events).await;
+            }
+            let asked = fs::read_to_string(&asked).unwrap();
+            let lines: Vec<&str> = asked.lines().collect();
+            assert_eq!(lines.len(), 2, "{name}: {asked}");
+            let same = lines[0].split(' ').next() == lines[1].split(' ').next();
+            let let_go = ["broken", "halted", "stopped"].contains(&name);
+            assert_eq!(same, !let_go, "{name}: the same process");
+            match begins {
+                Some(words) => assert!(lines[1].contains("BEFORE THIS") && lines[1].contains(words), "{name}: {}", lines[1]),
+                None => assert!(!lines[1].contains("BEFORE THIS"), "{name}: {}", lines[1]),
+            }
+            assert!(!lines[0].contains("BEFORE THIS") && !lines[1].contains("senha123") && !lines[1].contains("interno"), "{name}");
         }
     }
 
@@ -5102,6 +5264,7 @@ mod tests {
         for error in [
             TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
             "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE,
+            OPEN_OPTIONS, OUT_OF_LOOKS, "missing url or app", "ops must have 1 to 6 steps",
             "lume-comp input batch rejected: refused: session locked",
             "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",
             "the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows",

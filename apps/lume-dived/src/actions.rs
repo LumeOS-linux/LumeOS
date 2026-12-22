@@ -40,7 +40,7 @@ const FOCUS_TIMEOUT: Duration = Duration::from_millis(350);
 const TEXT_TIMEOUT: Duration = Duration::from_millis(400);
 /// Steps in one batch of the voice model: three moves of a game, a click on the cell and its key each.
 /// It stops between any two of them when the user speaks.
-const MAX_STEPS: usize = 6;
+pub(crate) const MAX_STEPS: usize = 6;
 /// Other programs on MCP fill whole boards and forms, two steps per field.
 const MAX_AGENT_STEPS: usize = 240;
 /// Batches for one request of the user. A whole game is one request, one move per batch.
@@ -276,7 +276,7 @@ pub fn parse_step(raw: &Value) -> Result<Step, String> {
 }
 
 /// Why the voice model may not press `keys`: a person at the screen clicks and types.
-fn shortcut(keys: &[String]) -> Option<String> {
+pub(crate) fn shortcut(keys: &[String]) -> Option<String> {
     const MODIFIERS: &[&str] = &["ctrl", "control", "alt", "altgr", "super", "meta", "cmd", "win", "logo", "shift"];
     let mixed = keys.len() != 1
         || keys.iter().any(|k| MODIFIERS.contains(&k.trim().to_lowercase().as_str()) || (k.trim().len() > 1 && k.contains('+')));
