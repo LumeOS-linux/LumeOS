@@ -1529,7 +1529,9 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let mut events = subscribe_dive_events_at(sock.clone());
         let (stream, _) = listener.accept().await.unwrap();
-        drop(stream);
+        let mut asked = BufReader::new(stream).lines();
+        assert!(asked.next_line().await.unwrap().is_some_and(|line| line.contains("subscribe")));
+        drop(asked);
         let told = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
         assert_eq!(told.expect("it is told").unwrap(), DiveStreamEvent::Disconnected);
         let _ = std::fs::remove_file(&sock);
