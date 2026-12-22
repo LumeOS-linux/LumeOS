@@ -3,10 +3,9 @@
 # lume-clip-store: `cliphist store`, except for the copies that Lume Dive asks of Excalidraw to see what is on its
 # canvas: nobody made those, and one drawing makes several. `wl-paste --watch` runs it for each new text, as
 #
-#   timeout -k 1 3 lume-clip-store || exec cliphist store
+#   timeout -k 1 3 lume-clip-store < "$f" || cliphist store < "$f"
 #
-# so without this file, or when it breaks or hangs before it took the copy, all is as it was. It fails only while it
-# has not read anything.
+# where "$f" is the copy. So without this file, or when it breaks or hangs, however much it took, all is as it was.
 #
 # Before the Dive asks, it writes "asks <until>" in the file below, and "sha256 <sum> <until>" once it read the copy
 # (milliseconds since 1970). A copy is left out only when it is the very same, byte for byte. In doubt it is kept:

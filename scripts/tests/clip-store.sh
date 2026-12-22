@@ -80,7 +80,7 @@ printf secret | CLIPBOARD_STATE=sensitive "$SCRIPT"; CLIPBOARD_STATE=nil "$SCRIP
 
 # ---- the line that the session runs, taken from the session itself
 LINE=$(sed -n "s/.*--type text --watch sh -c '\\(.*\\)'.*/\\1/p" "$REPO_ROOT/scripts/lume-session-comp")
-[[ $LINE == *"|| exec cliphist store" ]] && ok "the session falls back to cliphist: $LINE" || no "the line of the session is «$LINE»"
+[[ $LINE == *"|| cliphist store < \"\$f\"" ]] && ok "the session falls back to cliphist: $LINE" || no "the line of the session is «$LINE»"
 lua=$(sed -n "s/.*--type text --watch sh -c '\\(.*\\)'.*/\\1/p" "$REPO_ROOT/hypr/config/autostart.lua")
 [[ $lua == "$LINE" ]] && ok "the session of Hyprland has the same line" || no "Hyprland has «$lua»"
 helper() { printf '%s\n' "$@" > "$BOX/bin/lume-clip-store"; chmod +x "$BOX/bin/lume-clip-store"; }
@@ -90,6 +90,9 @@ helper '#!/bin/sh' 'exit 1'; through "the helper fails"
 helper '#!/nowhere/bash'; through "the helper cannot be started"
 helper '#!/usr/bin/env bash' 'kill -SEGV $$'; through "the helper crashes"
 { head -n -3 "$SCRIPT"; echo 'if then'; } > "$BOX/bin/lume-clip-store"; through "the helper is broken in the middle"
+helper '#!/bin/sh' 'head -c 5 > /dev/null' 'exit 1'; through "the helper took a piece of it and failed"
+helper '#!/bin/sh' 'cat > /dev/null' 'exit 1'; through "the helper took all of it and failed"
+helper '#!/bin/sh' 'head -c 5 > /dev/null' 'sleep 60'; through "the helper took a piece of it and hangs"
 helper '#!/bin/sh' 'sleep 60'; start=$(now); through "the helper hangs"; took=$(( $(now) - start ))
 (( took < 6000 )) && ok "and is given up after ${took} ms" || no "it hung for $took ms"
 cp "$SCRIPT" "$BOX/bin/lume-clip-store"; through "the helper as it is"
@@ -103,6 +106,6 @@ again; tell "asks $(( $(now) + 60000 ))"; for n in $(seq 10); do printf 'copy %s
 got=$(cd "$BOX/kept"; for f in $(ls -tr --time-style=full-iso); do cat "$f"; echo; done | tr '\n' ' ')
 [[ $got == "copy 1 copy 2 copy 3 copy 4 copy 5 copy 6 copy 7 copy 8 copy 9 copy 10 " ]] && ok "ten in a row, in order" || no "order: $got"
 
-left=$(find "$BOX/run" -name 'lume-clip.*' | wc -l)
+left=$(find "$BOX/run" -type f ! -name 'lume-dive-copies*' | wc -l)
 (( left == 0 )) && ok "no copy is left behind" || no "$left copies are left behind"
 exit "$failed"
