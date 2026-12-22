@@ -28,6 +28,8 @@ mod groups;
 mod gsettings;
 mod gtk_icons;
 mod icons;
+#[cfg(test)]
+mod identity_tests;
 mod layout;
 mod marquee;
 mod motion;
@@ -799,7 +801,7 @@ pub enum Message {
     MarqueeEnd,
     MarqueeCancel,
     /// A drag of items started at this position (it selects it, if it was not).
-    FileDragStart(usize),
+    FileDragStart(PathBuf),
     /// Our drag ended, dropped or not.
     FileDragEnd,
     /// Files dropped somewhere in the window, with the compositor's action.
@@ -1047,7 +1049,8 @@ pub struct App {
     window_w: f32,
     window_h: f32,
     scale: f32,
-    last_click: Option<(u64, usize, Instant)>,
+    /// The tab, the item (its path, or its name if it has none) and when.
+    last_click: Option<(u64, PathBuf, Instant)>,
     /// A drag over a sidebar row or a tab (the pane draws its own).
     drop_hover: Option<DropHover>,
     /// Bumped by each change of `drop_hover`: a tab springs open only for
@@ -1116,8 +1119,6 @@ pub struct App {
     starred: starred::Starred,
     /// Active when running as an XDG FileChooser dialog (`--chooser`).
     chooser: Option<chooser::ChooserState>,
-    /// Selection snapshot taken when a rubber-band (marquee) drag begins.
-    marquee_base: Option<std::collections::BTreeSet<usize>>,
     /// Deferred close state when closing while file operations are running.
     close_mode: CloseMode,
     /// Tracks zero-progress stalls during deferred close to surface an explicit
@@ -1491,7 +1492,10 @@ impl App {
                 self.tab_mut().rename = None;
                 let id = self.tab().id;
                 let now = Instant::now();
-                let double = matches!(self.last_click, Some((t, p, at)) if t == id && p == pos && now - at < DOUBLE_CLICK);
+                let Some(item) = self.tab().item_at(pos) else { return Task::none() };
+                let which = item.path_opt().cloned().unwrap_or_else(|| item.name.clone().into());
+                let double =
+                    matches!(&self.last_click, Some((t, w, at)) if *t == id && *w == which && now - *at < DOUBLE_CLICK);
                 let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
                 let (ctrl, shift) = if allow_multi {
                     (self.modifiers.control(), self.modifiers.shift())
@@ -1500,9 +1504,12 @@ impl App {
                 };
                 if double {
                     self.last_click = None;
+                    if !self.tab().selected.contains(&pos) {
+                        self.tab_mut().click(pos, false, false);
+                    }
                     return self.activate();
                 }
-                self.last_click = Some((id, pos, now));
+                self.last_click = Some((id, which, now));
                 self.tab_mut().click(pos, ctrl, shift);
                 if let Some(ch) = &mut self.chooser
                     && ch.is_save_file()
@@ -1512,12 +1519,14 @@ impl App {
                     ch.save_name = item.name.clone();
                 }
             }
-            Message::FileDragStart(pos) => {
+            Message::FileDragStart(path) => {
                 self.menu = None;
                 self.bookmark_menu = None;
                 // The press that started it is not half of a double click.
                 self.last_click = None;
-                if !self.tab().selected.contains(&pos) {
+                if let Some(pos) = self.tab().position_of(&path)
+                    && !self.tab().selected.contains(&pos)
+                {
                     self.tab_mut().click(pos, false, false);
                 }
                 self.own_drag = true;
@@ -2660,7 +2669,7 @@ impl App {
             Message::EmptyClick => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
-                self.marquee_base = None;
+                self.tab_mut().end_marquee();
                 let commit = if self.tab().rename.is_some() {
                     self.update(Message::RenameSubmit)
                 } else {
@@ -2677,8 +2686,7 @@ impl App {
                 if let Some(ch) = &mut self.chooser {
                     ch.filter_menu_open = false;
                 }
-                let base = self.tab().selected.clone();
-                self.marquee_base = Some(base);
+                self.tab_mut().start_marquee();
                 self.apply_marquee_rect(rect);
             }
             Message::MarqueeMove(rect) => {
@@ -2702,12 +2710,10 @@ impl App {
                 }
             }
             Message::MarqueeEnd => {
-                self.marquee_base = None;
+                self.tab_mut().end_marquee();
             }
             Message::MarqueeCancel => {
-                if let Some(base) = self.marquee_base.take() {
-                    self.tab_mut().selected = base;
-                }
+                self.tab_mut().cancel_marquee();
             }
             Message::Op(event) => {
                 let op_failed = matches!(event, ops::Event::Error(..));
@@ -4161,9 +4167,8 @@ impl App {
         let header_h = self.header_h();
         let ctrl = self.modifiers.control();
         let shift = self.modifiers.shift();
-        let base = self.marquee_base.clone().unwrap_or_default();
         let hit = view::items_in_rect(self.tab(), &eff, content_w, header_h, rect);
-        self.tab_mut().apply_marquee(&base, &hit, ctrl, shift);
+        self.tab_mut().move_marquee(&hit, ctrl, shift);
     }
 
     fn columns(&self) -> usize {
@@ -4876,7 +4881,6 @@ impl Application for App {
             watcher: watch::Watcher::new(),
             starred: starred::Starred::new(),
             chooser,
-            marquee_base: None,
             close_mode: CloseMode::None,
             close_stall: CloseStallTracker::default(),
         };

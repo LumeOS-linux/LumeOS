@@ -1171,7 +1171,7 @@ fn grid<'a>(
             rows = rows.push(group_header(&head.label));
         }
         let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
-        let cell_h = at.top(r + 1) - at.top(r) - gap;
+        let cell_h = grid_row_h(tab, &at, &starts, r);
         let mut row = widget::row::with_capacity(columns).spacing(GRID_GAP);
         for (c, &i) in tab.visible[first..end].iter().enumerate() {
             let pos = first + c;
@@ -1330,6 +1330,15 @@ pub fn held_scroll(tab: &Tab, layout: &Layout, content_w: f32, top_inset: f32, v
     (inset + top + hold.frac * (end - top) - hold.at).clamp(0.0, max)
 }
 
+/// How tall the cells of the grid's row `r` are. The next row's top is under
+/// the header of the group it starts, if it starts one (`rows`): not theirs.
+fn grid_row_h(tab: &Tab, at: &crate::rows::Rows, starts: &[usize], r: usize) -> f32 {
+    let next = starts.get(r + 1).copied().unwrap_or(usize::MAX);
+    let heads = tab.groups.partition_point(|g| g.at <= next) - tab.groups.partition_point(|g| g.at <= starts[r]);
+    let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
+    (at.top(r + 1) - at.top(r) - gap - heads as f32 * GROUP_HEADER_H).max(1.0)
+}
+
 /// Returns the visible positions whose row/cell bounds intersect `rect`
 /// (in scrolled content-local coordinates, matching `marquee::Marquee`).
 pub fn items_in_rect(
@@ -1373,9 +1382,8 @@ pub fn items_in_rect(
             let at = rows(tab, layout, content_w);
             let starts = tab.grid_row_starts(columns);
             for (r, pair) in starts.windows(2).enumerate() {
-                let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
                 let y0 = top_inset + at.top(r);
-                let y1 = top_inset + at.top(r + 1) - gap;
+                let y1 = y0 + grid_row_h(tab, &at, &starts, r);
                 if y1 <= ry0 || y0 >= ry1 {
                     continue;
                 }
@@ -1451,17 +1459,12 @@ impl<'a> Geometry<'a> {
                 let c = pos - starts[r];
                 let cell_w = self.layout.grid_cell_w();
                 let beside = ((column_w - cell_w) / 2.0).floor().max(0.0);
-                let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
-                // The next row's top is under the header of the group it
-                // starts, if it starts one (`rows`): not this row's.
-                let next = starts.get(r + 1).copied().unwrap_or(usize::MAX);
-                let heads = self.tab.groups.iter().filter(|g| g.at > starts[r] && g.at <= next).count();
                 let y0 = self.top_inset + at.top(r);
                 Some(cosmic::iced::Rectangle {
                     x: GRID_PAD + c as f32 * (column_w + GRID_GAP) + beside,
                     y: y0,
                     width: cell_w,
-                    height: (self.top_inset + at.top(r + 1) - gap - heads as f32 * GROUP_HEADER_H - y0).max(1.0),
+                    height: grid_row_h(self.tab, at, starts, r),
                 })
             }
         }
@@ -1592,7 +1595,9 @@ fn file_drag<'a>(
     crate::marquee::FileDrag {
         window,
         grab: Box::new(move |p| geo.grab(p)),
-        payload: Box::new(move |pos| {
+        path_of: Box::new(move |pos| tab.path_at(pos)),
+        payload: Box::new(move |path| {
+            let pos = tab.position_of(path)?;
             let positions: Vec<usize> =
                 if tab.selected.contains(&pos) { tab.selected.iter().copied().collect() } else { vec![pos] };
             // The pressed one first: it is the icon in front.
@@ -1603,7 +1608,7 @@ fn file_drag<'a>(
             }
             let shown: Vec<&Item> = order.iter().take(3).filter_map(|&p| tab.item_at(p)).collect();
             let (icon, offset) = crate::dnd::icon(&shown, paths.len(), scale);
-            Some(crate::dnd::Payload { paths, positions, icon, offset })
+            Some(crate::dnd::Payload { paths, icon, offset })
         }),
         on_start: Box::new(Message::FileDragStart),
         on_end: Box::new(|| Message::FileDragEnd),
