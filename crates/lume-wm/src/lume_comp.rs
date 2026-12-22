@@ -609,10 +609,40 @@ fn request_line_blocking_at(path: &Path, req: &WmRequest) -> io::Result<String> 
 pub enum DiveStreamEvent {
     State(WmState),
     Lease(DiveLeaseSnapshot),
-    Aborted { lease_id: u64, reason: DiveAbortReason },
+    Aborted { lease_id: u64, reason: DiveAbortReason, turn: Option<u64> },
     /// The connection was lost: until the next one nobody hears of a lease that ends, or that
     /// `lume-comp` itself is another one now.
     Disconnected,
+}
+
+/// A turn `lume-comp` knows of (`dive_turn`): Esc twice stops it with a lease or without one. It is
+/// over once this is dropped.
+pub struct DiveTurnClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    _writer: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl DiveTurnClient {
+    pub async fn open_at(path: &Path, turn: u64) -> io::Result<Self> {
+        let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
+        let (read_half, mut writer) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let resp = roundtrip_persistent(&mut reader, &mut writer, &WmRequest::DiveTurn { turn }).await?;
+        if !resp.ok {
+            return Err(io::Error::other(resp.error.unwrap_or_else(|| "lume-comp dive_turn failed".into())));
+        }
+        Ok(Self { reader, _writer: writer })
+    }
+
+    /// Returns when `lume-comp` is no longer there.
+    pub async fn closed(&mut self) {
+        let mut line = String::new();
+        while matches!(self.reader.read_line(&mut line).await, Ok(n) if n > 0) {
+            line.clear();
+        }
+    }
 }
 
 /// Persistent Unix-socket client owning a Lume Dive control lease on `lume-comp`.
@@ -629,13 +659,18 @@ pub struct DiveLeaseClient {
 impl DiveLeaseClient {
     /// Connects to `path` and acquires a control lease in `mode`.
     pub async fn acquire_at(path: &Path, mode: DiveMode, holder: &str) -> io::Result<Self> {
+        Self::acquire_for(path, mode, holder, None).await
+    }
+
+    /// The same for a turn that has a [`DiveTurnClient`].
+    pub async fn acquire_for(path: &Path, mode: DiveMode, holder: &str, turn: Option<u64>) -> io::Result<Self> {
         let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(path))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp connect timed out"))??;
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
 
-        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string() };
+        let req = WmRequest::DiveAcquire { mode, holder: holder.to_string(), turn };
         let resp = roundtrip_persistent(&mut reader, &mut write_half, &req).await?;
         if !resp.ok {
             return Err(io::Error::other(
@@ -896,8 +931,8 @@ pub fn subscribe_dive_events_at(path: PathBuf) -> broadcast::Receiver<DiveStream
                     Ok(WmEvent::DiveLease { lease }) => {
                         let _ = tx.send(DiveStreamEvent::Lease(lease));
                     }
-                    Ok(WmEvent::DiveAborted { lease_id, reason }) => {
-                        let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason });
+                    Ok(WmEvent::DiveAborted { lease_id, reason, turn }) => {
+                        let _ = tx.send(DiveStreamEvent::Aborted { lease_id, reason, turn });
                     }
                     Ok(WmEvent::TouchGesture { .. } | WmEvent::PopupTone { .. }) | Err(_) => {}
                 }
@@ -956,7 +991,15 @@ mod tests {
         let plain = serde_json::to_value(WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: None }).unwrap();
         assert!(plain.get("target_window_id").is_none());
         let ev: WmEvent = serde_json::from_str(r#"{"event":"dive_aborted","lease_id":3,"reason":"session_locked"}"#).unwrap();
-        assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked });
+        assert_eq!(ev, WmEvent::DiveAborted { lease_id: 3, reason: DiveAbortReason::SessionLocked, turn: None });
+        let stopped: WmEvent =
+            serde_json::from_str(r#"{"event":"dive_aborted","lease_id":0,"reason":"double_escape","turn":42}"#).unwrap();
+        assert_eq!(stopped, WmEvent::DiveAborted { lease_id: 0, reason: DiveAbortReason::DoubleEscape, turn: Some(42) });
+        let turn = serde_json::to_value(WmRequest::DiveTurn { turn: 42 }).unwrap();
+        assert_eq!(turn, serde_json::json!({ "op": "dive_turn", "turn": 42 }));
+        let acquire = |turn| serde_json::to_value(WmRequest::DiveAcquire { mode: DiveMode::Act, holder: "x".into(), turn }).unwrap();
+        assert_eq!(acquire(Some(42))["turn"], 42);
+        assert!(acquire(None).get("turn").is_none(), "an older lume-comp reads what it knows");
         assert!(DiveAbortReason::SessionLocked.is_user_stop() && DiveAbortReason::DoubleEscape.is_user_stop());
         assert!(!DiveAbortReason::ClientDisconnected.is_user_stop() && !DiveAbortReason::Superseded.is_user_stop());
     }
@@ -1095,6 +1138,7 @@ mod tests {
                         }
                         WmRequest::Subscribe
                         | WmRequest::DiveAcquire { .. }
+                        | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1364,6 +1408,7 @@ mod tests {
                         }
                         WmRequest::Action { .. }
                         | WmRequest::DiveAcquire { .. }
+                        | WmRequest::DiveTurn { .. }
                         | WmRequest::DiveRelease { .. }
                         | WmRequest::DiveInput { .. }
                         | WmRequest::LayerGeometry { .. }
@@ -1490,7 +1535,7 @@ mod tests {
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: WmRequest = serde_json::from_str(&line).unwrap();
                 let resp = match req {
-                    WmRequest::DiveAcquire { mode, holder } => {
+                    WmRequest::DiveAcquire { mode, holder, .. } => {
                         assert_eq!(mode, DiveMode::Act);
                         assert_eq!(holder, "test-dive");
                         expected_lease = 7;
