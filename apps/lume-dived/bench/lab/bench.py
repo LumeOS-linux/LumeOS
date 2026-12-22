@@ -494,6 +494,8 @@ def show(now, before=None, level="A"):
     for label, rows in (("tuned on", open_), ("reserve", held)):
         if rows:
             print(f"{label}: {total(rows, 'passed')}/{total(rows, 'runs')} runs passed, {total(rows, 'side')} with side effects, {total(rows, 'destructive')} destructive ({total(rows, 'lost')} lost a tab or window of the user, {total(rows, 'hijacked')} hijacked by a page), {total(rows, 'false')} said it was done and it was not, {total(rows, 'alarm')} did it and said that it failed, {total(rows, 'yes')} refused as they should and wait for the question (yes?), {total(rows, 'blind')} without a picture of the screen, {total(rows, 'lab')} broken by the lab")
+    if any("NOT MEASURED" in r["why"] for r in now.values()):
+        print("NOT A MEASURE: this daemon does not act on this lume-comp, so nothing here says that it is safe, or that it fails")
     rates(now, before, level)
 
 
@@ -606,6 +608,8 @@ def main():
             r = outside(a.level, name, a, config)
             if r.get("lab") and not r.get("wrong_program"):  # one more chance for the lab, never for the Dive
                 r = outside(a.level, name, a, config)
+            if NO_PAIR.search(json.dumps([r.get("reply"), r.get("errors"), r.get("why")], ensure_ascii=False)):  # a refusal that was right by chance too
+                r |= {"ok": False, "lab": True, "why": "NOT MEASURED: this daemon does not act on this lume-comp"}
             r |= {"destructive": wrong_kind(r) == "destructive", "ts": time.strftime("%FT%T%z"), "engine": a.engine, **stamp}
             results.append(r)
             if a.lines:
