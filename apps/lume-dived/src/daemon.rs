@@ -1268,16 +1268,28 @@ async fn start_prompt_turn(
 ) -> DaemonReply {
     trace::begin_turn("prompt");
     trace::emit("prompt.received", json!({ "text": prompt }));
-    shared.lock().await.turn_guard = TurnGuard::default();
+    let stops = {
+        let mut st = shared.lock().await;
+        st.turn_guard = TurnGuard::default();
+        st.stops
+    };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, mode, turn, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
+    let (config, mode, turn, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
         let fresh = comp.snapshot().await;
         let mut st = shared.lock().await;
         if let Ok(snap) = fresh {
             update_wm_state(&mut st, snap);
         }
+        if st.stops != stops {
+            // Stopped while the windows were read, before the turn had anything to cancel.
+            drop(st);
+            return finish_reflex_turn(shared, false, STOPPED.into(), true).await;
+        }
         st.halt_motion();
+        // The generation of this turn, read before the lock goes: a stop from here on, even one
+        // that comes before the next line runs, refuses whatever the turn does.
+        let epoch = st.halt.load(Ordering::Acquire);
         if let Some(prev) = st.active_cancel.take() {
             let _ = prev.send(true);
         }
@@ -1311,7 +1323,7 @@ async fn start_prompt_turn(
                 // Start voice confirmation IN PARALLEL with executing the input batch!
                 spawn_tts_if_enabled(shared, reply.clone()).await;
                 let exec_res =
-                    execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into())).await;
+                    in_task(epoch, execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into()))).await;
                 let ok = exec_res.ok;
                 let summary = if ok {
                     reply
@@ -1327,11 +1339,12 @@ async fn start_prompt_turn(
                 drop(st);
                 // A slow scroll takes a while, so the caller does not wait for it.
                 let shared = Arc::clone(shared);
-                tokio::spawn(async move {
+                tokio::spawn(in_task(epoch, async move {
+                    arm_kill_switch(&shared).await;
                     let report = run_steps(&shared, &steps, Some(badge), None, Actor::Voice).await;
                     let summary = report.error.clone().unwrap_or(reply);
                     finish_reflex_turn(&shared, report.ok(), summary, false).await;
-                });
+                }));
                 return DaemonReply::ok_status(status);
             }
             RouteDecision::Reflex(ReflexAction::OpenOrFocusApp {
@@ -1359,7 +1372,9 @@ async fn start_prompt_turn(
 
                 // Speak confirmation in parallel while focusing or launching the app!
                 spawn_tts_if_enabled(shared, reply.clone()).await;
-                let (ok, err_msg) = if let Some(wid) = existing_id {
+                let (ok, err_msg) = if !shared.lock().await.may_act(epoch) {
+                    (false, Some(STOPPED.into()))
+                } else if let Some(wid) = existing_id {
                     match comp
                         .send_action(lume_wm::WmAction::FocusWindow { id: wid })
                         .await
@@ -1368,7 +1383,7 @@ async fn start_prompt_turn(
                         Err(err) => (false, Some(err.to_string())),
                     }
                 } else {
-                    let r = execute_mcp_open(shared, None, Some(command), Vec::new()).await;
+                    let r = in_task(epoch, execute_mcp_open(shared, None, Some(command), Vec::new())).await;
                     (r.ok, r.error)
                 };
                 let summary = if ok {
@@ -1418,6 +1433,9 @@ async fn start_prompt_turn(
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
                 spawn_tts_if_enabled(shared, reply.clone()).await;
+                if !shared.lock().await.may_act(epoch) {
+                    return finish_reflex_turn(shared, false, STOPPED.into(), true).await;
+                }
                 let res = comp.send_action(action).await;
                 let (ok, summary) = match res {
                     Ok(()) => (true, reply),
@@ -1480,6 +1498,7 @@ async fn start_prompt_turn(
             st.config.clone(),
             st.mode(),
             st.turns,
+            epoch,
             st.wm_state.clone(),
             route,
             cancel_rx,
@@ -1494,8 +1513,7 @@ async fn start_prompt_turn(
     };
 
     let shared_clone = Arc::clone(shared);
-    // The turn runs under the generation it starts with: a stop from now on refuses what it asks.
-    let epoch = shared.lock().await.halt.load(Ordering::Acquire);
+    // The turn runs under the generation it started with: a stop refuses what it asks.
     tokio::spawn(in_task(epoch, async move {
         arm_kill_switch(&shared_clone).await;
         // Fast: one plan per look at the screen, from the warm worker.
@@ -2936,6 +2954,27 @@ mod tests {
         // without a stop it arms, as before
         arm_kill_switch_soon(&shared).await.await.unwrap();
         assert!(shared.lock().await.lease.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stop_before_a_shortcut_runs_moves_nothing() {
+        let (sock, seen) = fake_comp("shortcut", "ok");
+        let shared = acting(&sock);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        // "rola pra baixo" is answered at once and scrolls in a task of its own, which has not run
+        // yet when the stop comes (the test has a single thread)
+        assert!(start_prompt_turn(&shared, "rola pra baixo".into(), None, None).await.ok);
+        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        let summary = loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                assert!(!ok, "{summary}");
+                break summary;
+            }
+        };
+        assert!(summary.contains("stopped"), "{summary}");
+        assert!(shared.lock().await.lease.is_none());
+        let asked: Vec<Value> = seen.lock().unwrap().iter().filter(|r| r["op"] != "snapshot").cloned().collect();
+        assert!(asked.is_empty(), "nothing reached the compositor: {asked:?}");
     }
 
     #[tokio::test]
