@@ -3,6 +3,7 @@
 
 It speaks the stream-json of the real CLI, so the daemon runs its whole path. `BENCH_SCRIPT` is a file
 with the turns: each one is a list of steps (`act`), or `say`, `open` or `window`; `think` is how many seconds it takes to answer, `until` what it must read before it goes on, `while_listed` the name that has to leave the list first,
+`looks_for` for how many seconds it only looks again,
 and `go` the title of the window it goes to, once, when it is told to go there before it acts. A step names its target
 (`name`) and gets the element id from the list in the message; a name that is not there goes as a visual
 `target`; with `element_of`, the number is the one of that other element. Asked about a picture, it has perfect eyes for one thing: the block painted in pure magenta.
@@ -94,6 +95,12 @@ def answer(text):
     if turn.get("until") and turn["until"] not in text or turn.get("while_listed") and any(turn["while_listed"] in n for n in listed):  # it looks again, as a model that waits for something to show
         time.sleep(turn.get("each", 1.5))
         return {"say": "", "reason": "roteiro", "ops": [], "continue_loop": True}
+    if turn.get("looks_for"):  # it saw the start is not there yet, and looks again for so many seconds
+        since = SCRIPT.with_suffix(f".since{at}")
+        since.exists() or since.write_text(str(time.time()))
+        if time.time() - float(since.read_text()) < turn["looks_for"]:
+            time.sleep(turn.get("each", 1.5))
+            return {"say": "", "reason": "roteiro", "ops": [], "continue_loop": True}
     STATE.write_text(str(at + 1))
     if turn.get("think"):  # a slow model
         SCRIPT.with_suffix(".thinking").touch()
