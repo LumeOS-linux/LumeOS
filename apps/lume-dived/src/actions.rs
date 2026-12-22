@@ -2032,9 +2032,13 @@ async fn steps_now(
         Ok(steps) => join_scrolls(steps),
         Err(err) => return Report::fail(err),
     };
+    // The apps of LumeOS show no field to click instead, so a few shortcuts of theirs are let through to
+    // the gate, which judges them by the rules of the app.
+    let wm = if actor == Actor::Voice { fresh_wm(shared).await } else { WmState::default() };
+    let known = |keys: &[String]| focused_window(&wm).is_some_and(|front| crate::lumeos_apps::knows_shortcut(front, keys));
     if actor == Actor::Voice
         && let Some(err) = steps.iter().find_map(|step| match step {
-            Step::Keys { keys } => shortcut(keys),
+            Step::Keys { keys } if !known(keys) => shortcut(keys),
             _ => None,
         })
     {
@@ -2295,6 +2299,8 @@ async fn run_step(
                         return Err(CHECK_BEFORE_ENTER.into());
                     }
                     Keyboard::Field(field) => Meant::keys_to(&field, &window),
+                    // An app of LumeOS shows no field, and the gate has its rules for Enter.
+                    Keyboard::Untold if focused_window(&fresh_wm(shared).await).is_some_and(crate::lumeos_apps::is_one) => meant,
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
@@ -4051,6 +4057,46 @@ mod tests {
                 let mut editor = open("lume-edit", ".zshrc", "escreve oi e salva").await;
                 assert!(refused(&[combo("ctrl+s")]).await.starts_with(ONLY_THE_USER));
                 let _ = (editor.kill(), editor.wait());
+
+                // the shortcuts of the editor, also as a step of the model, which has no others
+                let step = |keys: &[&str]| json!({ "type": "key", "keys": keys });
+                let mut editor = open("lume-edit", "notas.txt", "vai para o fim e seleciona tudo").await;
+                for keys in [&["ctrl", "End"][..], &["ctrl", "Home"], &["ctrl", "a"], &["ctrl", "shift", "End"]] {
+                    let before = sent();
+                    let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
+                    assert_eq!(dispatch_ops(&shared, &[op]).await.err(), None, "{keys:?}");
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
+                    assert_eq!(sent(), before + 2, "{keys:?}");
+                }
+                assert!(run(&shared, &[step(&["ctrl", "s"])]).await.error.unwrap().starts_with(ONLY_THE_USER), "nobody asked to save");
+                shared.lock().await.asked = "salva".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "s"])]).await.error, None);
+                assert!(run(&shared, &[step(&["ctrl", "Tab"])]).await.error.is_some());
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[key("Return")]).await.error, None);
+                assert_eq!(run(&shared, &[types("oi\ntudo bem")]).await.error, None, "lines");
+                let _ = (editor.kill(), editor.wait());
+                let mut files = open("lume-files", "Downloads", "cria uma pasta nova").await;
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
+                assert_eq!(sent(), 1);
+                let _ = (files.kill(), files.wait());
+                // the same keys to another program without a tree, and to a terminal of LumeOS
+                let mut other = open("jogo", "notas.txt", "salva").await;
+                shared.lock().await.wm_state.windows[0].pid = crate::daemon::tests::installed_app();
+                PROGRAM.store(crate::daemon::tests::installed_app(), std::sync::atomic::Ordering::Release);
+                for keys in [&["ctrl", "End"][..], &["ctrl", "a"], &["ctrl", "s"], &["ctrl", "shift", "n"]] {
+                    assert!(run(&shared, &[step(keys)]).await.error.unwrap().contains("shortcuts are off"), "{keys:?}");
+                }
+                let _ = (other.kill(), other.wait());
+                let mut term = open("lume-term", "notas.txt", "salva").await;
+                for keys in [&["ctrl", "End"][..], &["ctrl", "s"], &["Return"]] {
+                    assert!(run(&shared, &[step(keys)]).await.error.is_some(), "{keys:?}");
+                }
+                assert_eq!(sent(), 0);
+                let _ = (term.kill(), term.wait());
 
                 let mut settings = open("lume-settings", "Settings", "muda o tema").await;
                 for op in [text("sh"), combo("ctrl+v"), combo("s")] {

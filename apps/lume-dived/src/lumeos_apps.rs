@@ -130,6 +130,21 @@ pub(crate) fn question(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said:
     }
 }
 
+/// The shortcuts that a model may press in these apps, when their file is the one that runs: they show no
+/// field, no menu and no button to do it another way. What each does is still judged by [`verdict`].
+pub(crate) fn knows_shortcut(front: &WmWindow, keys: &[String]) -> bool {
+    let Some(combo) = Combo::of(&DiveInputOp::KeyCombo { keys: keys.to_vec() }) else { return false };
+    match App::of(front) {
+        Some(App::Editor) => combo.goes_in_text() || combo.ctrl("a") || combo.ctrl("s"),
+        Some(App::Files) => combo.makes_a_folder(),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_one(front: &WmWindow) -> bool {
+    App::of(front).is_some()
+}
+
 /// Whether `front` is the editor, whose title says which file gets the text.
 pub(crate) fn is_editor(front: &WmWindow) -> bool {
     App::of(front) == Some(App::Editor)
@@ -276,6 +291,16 @@ impl Combo {
         self.ctrl && !self.alt && !self.shift && !self.superkey && self.key == key
     }
 
+    /// To another word, or to an end of the text, with shift also selecting. Not Ctrl+Page_Down, which goes
+    /// to another file.
+    fn goes_in_text(&self) -> bool {
+        self.ctrl && !self.alt && !self.superkey && matches!(self.key, "Home" | "End" | "Left" | "Right" | "Up" | "Down")
+    }
+
+    fn makes_a_folder(&self) -> bool {
+        self.ctrl && self.shift && !self.alt && !self.superkey && self.key == "n"
+    }
+
     /// Moves in a window, and writes and starts nothing. With shift it selects.
     fn moves(&self) -> bool {
         const MOVES: [&str; 10] = ["Tab", "Up", "Down", "Left", "Right", "Home", "End", "Page_Up", "Page_Down", "Escape"];
@@ -339,7 +364,7 @@ fn settings(op: &DiveInputOp, typed: &str) -> Say {
 fn writes_elsewhere(ops: &[DiveInputOp]) -> bool {
     let leaves = |op: &DiveInputOp| match op {
         DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. } => true,
-        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
+        DiveInputOp::KeyCombo { .. } | DiveInputOp::KeySym { .. } => !goes_up(op) && Combo::of(op).is_none_or(|c| !c.plain() && !c.goes_in_text() && !["a", "c", "v", "z"].iter().any(|k| c.ctrl(k))),
         _ => false,
     };
     let still = |op: &DiveInputOp| goes_up(op) || matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerScroll { .. });
@@ -384,7 +409,7 @@ fn editor(op: &DiveInputOp, name: &str, asked: &str) -> Say {
             Some(combo) if combo.ctrl("s") => save(),
             // A window opens for these, with its own rules.
             Some(combo) if combo.ctrl("o") || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "s" => Say::Go,
-            Some(combo) if combo.ctrl("v") || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
+            Some(combo) if combo.goes_in_text() || combo.ctrl("v") || combo.ctrl("c") || combo.ctrl("a") || combo.ctrl("z") => Say::Go,
             Some(combo) if combo.plain() && !combo.key.starts_with('F') => Say::Go,
             _ => Say::Other,
         },
@@ -478,7 +503,7 @@ fn files(op: &DiveInputOp, folder: &str, asked: &str, said: &str) -> Say {
             let looks = combo.moves()
                 || combo.plain() && matches!(combo.key, "BackSpace" | "F2" | "F5" | "")
                 || combo.alt && !combo.ctrl && !combo.superkey && matches!(combo.key, "Up" | "Left" | "Right")
-                || combo.ctrl && combo.shift && !combo.alt && !combo.superkey && combo.key == "n"
+                || combo.makes_a_folder()
                 || ["a", "c", "f", "h", "d", "t", "n", "l"].iter().any(|key| combo.ctrl(key));
             if looks {
                 Say::Go
@@ -721,7 +746,12 @@ mod tests {
         for op in [text("oi\noi"), keys("Return"), keys("ctrl+v"), keys("ctrl+shift+s"), keys("ctrl+o")] {
             assert_eq!(judge(App::Editor, "notas.txt", "", std::slice::from_ref(&op)), Say::Go, "{op:?}");
         }
-        assert_eq!(judge(App::Editor, "notas.txt", "", &[keys("ctrl+w")]), Say::Other);
+        for op in ["ctrl+End", "ctrl+Home", "ctrl+shift+Left", "ctrl+a"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op), text("x")]), Say::Go, "{op}");
+        }
+        for op in ["ctrl+w", "ctrl+Tab", "ctrl+Page_Down", "ctrl+alt+End", "super+End"] {
+            assert_eq!(judge(App::Editor, "notas.txt", "", &[keys(op)]), Say::Other, "{op}");
+        }
     }
 
     #[test]
