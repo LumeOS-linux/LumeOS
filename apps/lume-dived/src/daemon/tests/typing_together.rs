@@ -416,3 +416,22 @@ async fn an_enter_nobody_confirmed_is_told_to_the_user_and_to_the_next_request()
     assert!(asked[1].contains(crate::proof::MAY_HAVE_HAPPENED), "{}", asked[1]);
     assert!(!asked[2].contains("the request before this one"), "only the next one: {}", asked[2]);
 }
+
+#[tokio::test]
+async fn a_field_that_took_only_a_part_is_told_as_written_and_not_sent() {
+    let typing = Typing::into_an(App { most: 3, ..SLOW }, "part");
+    let claude = FakeCli::saying("part", &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }).to_string() })));
+    let mut events = {
+        let mut st = typing.shared.lock().await;
+        st.config.claude_bin = Some(claude.bin.clone());
+        st.events_tx.subscribe()
+    };
+    picture_taken(&typing.shared).await;
+    assert!(start_prompt_turn(&typing.shared, "manda bom dia na conversa".into(), None, None).await.ok);
+    let (ok, said) = finished(&mut events).await;
+    FIELD.set(None);
+    WORDS.set(None);
+    describe_screen(None);
+    assert_eq!((typing.enters(), ok), (0, false));
+    assert_eq!(said, "Escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi. Confira e envie você mesmo.");
+}

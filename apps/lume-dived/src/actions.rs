@@ -1471,11 +1471,14 @@ fn typed_line(submit: bool) -> String {
     if submit { "typed the text and pressed Enter".into() } else { "typed the text".into() }
 }
 
+/// The end of an error after which nobody has to ask whether the Enter went out.
+const NOT_PRESSED: &str = "; Enter was not pressed";
+
 /// The error when a field does not hold what was typed. What it shows is not repeated: it may be
 /// what was typed, or a secret of its own, and the error goes to the model and the trace.
 fn not_shown(field: &str, shown: &str) -> String {
     format!(
-        "\"{field}\" does not show the requested text ({} characters there); Enter was not pressed",
+        "\"{field}\" does not show the requested text ({} characters there){NOT_PRESSED}",
         shown.chars().count()
     )
 }
@@ -1711,7 +1714,8 @@ async fn steps_now(
             }
             Err(err) => {
                 // Nothing is missing but Enter: the text has gone, whole.
-                let typed = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) && matches!(step, Step::Type { .. });
+                let left = [CHECK_BEFORE_ENTER, ENTER_LEFT].iter().any(|left| err.starts_with(left)) || err.starts_with('"') && err.ends_with(NOT_PRESSED);
+                let typed = left && matches!(step, Step::Type { .. });
                 hand.saw.typed = typed;
                 let sent = !typed && shared.lock().await.sent() != hand.sent;
                 // The windows are not the ones it saw: another look is all it takes.

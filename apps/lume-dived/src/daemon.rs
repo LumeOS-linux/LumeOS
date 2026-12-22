@@ -2757,6 +2757,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
+const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
@@ -2795,7 +2796,7 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if quoted("\" lost the keyboard while the text was typed") {
         "o campo perdeu o teclado no meio da digitação, e parte do texto pode ter ido para outro lugar"
     } else if quoted("\" does not show the requested text (") {
-        "o texto não ficou como pedido no campo"
+        NOT_WHOLE
     } else if ["element ", "the target window was closed", "window geometry changed"].iter().any(|b| error.starts_with(b)) {
         "o alvo não está mais na tela, ou não foi encontrado"
     } else if error == TERMINALS_OFF {
@@ -2851,7 +2852,7 @@ fn not_done(error: &str, what: Option<&str>) -> String {
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
     }
-    if why == LEFT_WRITTEN {
+    if [LEFT_WRITTEN, NOT_WHOLE].contains(&why) {
         // It is the user's now: nothing presses Enter on it later.
         return format!("{}. Confira e envie você mesmo.", first_up(why));
     }
