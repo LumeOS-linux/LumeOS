@@ -1644,6 +1644,21 @@ fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str, b
     set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said, before))
 }
 
+/// Waits for an app, and no longer than the task lasts.
+async fn wait_unless_stopped(shared: &Arc<Mutex<SharedState>>, task: u64, long: Duration) -> Result<(), String> {
+    let until = Instant::now() + long;
+    loop {
+        if shared.lock().await.halt.load(Ordering::Acquire) != task {
+            return Err(STOPPED.into());
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        tokio::time::sleep(left.min(Duration::from_millis(10))).await;
+    }
+}
+
 async fn gated(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
@@ -1677,7 +1692,7 @@ async fn gated(
     if let Some(early) = since.and_then(|since| TITLE_COMES.checked_sub(since)).filter(|early| !early.is_zero())
         && focused_window(&wm).is_some_and(crate::lumeos_apps::is_editor)
     {
-        tokio::time::sleep(early).await;
+        wait_unless_stopped(shared, task, early).await?;
         wm = fresh_wm(shared).await;
     }
     let before = { shared.lock().await.typed_now(task) };
@@ -1685,17 +1700,11 @@ async fn gated(
     if let Some(early) = before.since().and_then(|since| TITLE_COMES.checked_sub(since)).filter(|early| !early.is_zero())
         && focused_window(&wm).is_some_and(|front| crate::lumeos_apps::erases_a_picture(front, ops))
     {
-        tokio::time::sleep(early).await;
+        wait_unless_stopped(shared, task, early).await?;
         wm = fresh_wm(shared).await;
     }
     if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
-        let until = Instant::now() + FOLDER_COMES;
-        while Instant::now() < until {
-            if shared.lock().await.halt.load(Ordering::Acquire) != task {
-                return Err(STOPPED.into());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_unless_stopped(shared, task, FOLDER_COMES).await?;
     }
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
@@ -2132,7 +2141,9 @@ async fn steps_now(
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect).await;
+    // After a stop nobody waits for the screen: the user is told at once.
+    let stopped = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
+    let after = if stopped { now } else { settle(shared, &now, expect).await };
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
@@ -2325,13 +2336,14 @@ async fn run_step(
             }
             // Tab, Enter, Escape, an arrow, a shortcut: any key may take the keyboard elsewhere.
             *last_click = None;
-            let folder = if has_enter(keys) { crate::named::NewFolder::of(shared).await } else { None };
+            let task = task_gen(shared).await;
+            let folder = if has_enter(keys) { crate::named::NewFolder::of(shared, task).await } else { None };
             if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
                 return Err(why);
             }
             meaning(meant, send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }])).await?;
             let made = match &folder {
-                Some(folder) => format!(". {}", folder.confirm().await),
+                Some(folder) => format!(". {}", folder.confirm(shared, task).await),
                 None => String::new(),
             };
             Ok(format!("pressed {}{made}", keys.join("+")))
@@ -4144,8 +4156,21 @@ mod tests {
                 let _ = (editor.kill(), editor.wait());
                 let mut files = open("lume-files", "Downloads", "cria uma pasta nova").await;
                 assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
-                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Enter would give a name"));
                 assert_eq!(sent(), 1);
+                // a rename in three steps, and what only looks: neither is about opening something
+                shared.lock().await.asked = "renomeia para Viagem".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                shared.lock().await.name_asked = Default::default();
+                let before = sent();
+                assert_eq!(run(&shared, &[step(&["F2"]), types("Viagem"), key("Return")]).await.error, None);
+                assert_eq!(sent(), before + 3);
+                for keys in [&["ctrl", "2"][..], &["ctrl", "plus"], &["ctrl", "z"], &["ctrl", "w"]] {
+                    shared.lock().await.turn_guard = TurnGuard::default();
+                    assert_eq!(run(&shared, &[step(keys)]).await.error, None, "{keys:?}");
+                }
+                assert!(shared.lock().await.name_asked.take(Instant::now()).is_none(), "nobody asked for a name to open");
+                desk.lock().unwrap().sent.truncate(1);
                 // and whole, in the three steps of a model: the second Enter opens nothing
                 shared.lock().await.asked = "cria a pasta Viagem".into();
                 shared.lock().await.turn_guard = TurnGuard::default();
@@ -4185,12 +4210,26 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
                 };
-                // A whole step reads the screen once more after the stop, so the time is taken at the gate.
                 let name = [text("Viagem")];
-                let look = async { (gate(&shared, &name, false).await.err(), began.elapsed()) };
+                let look = async { (dispatch_ops(&shared, &name).await.err(), began.elapsed()) };
                 let ((why, took), ()) = tokio::join!(look, stop);
-                assert_eq!(why.as_deref(), Some(STOPPED));
-                assert!(sent() == before && took >= Duration::from_millis(90) && took < Duration::from_millis(400), "{took:?}");
+                assert_eq!((why.as_deref(), sent()), (Some(STOPPED), before));
+                assert!(took >= Duration::from_millis(90) && took < Duration::from_millis(400), "{took:?}");
+                // the same as a step of the model, which does not wait for the screen after a stop
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                let stop = async {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                    Instant::now()
+                };
+                let steps = [types("Viagem")];
+                let look = async { (run(&shared, &steps).await.error, Instant::now()) };
+                let ((why, ended), stopped) = tokio::join!(look, stop);
+                assert!(why.is_some_and(|why| why.contains("stopped") || why.contains(STOPPED)) && sent() == before);
+                assert!(ended.duration_since(stopped) < Duration::from_millis(300), "{:?}", ended.duration_since(stopped));
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
                 for (between, goes) in [(says_at(1, "a pasta Fotos"), 2), (key("Down"), 1)] {

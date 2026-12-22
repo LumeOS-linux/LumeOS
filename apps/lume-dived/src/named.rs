@@ -4,7 +4,7 @@
 //! The name comes from what the user wrote or said, see [`is_named`]; a page and the model cannot
 //! start a search alone. It looks in the folders every user has and then in the rest of the home, never
 //! at anything hidden, at settings or at keys, and gives up after [`PATIENCE`] with what it has: a
-//! network disk that hangs holds one thread and not the Dive. Only names and kinds of file leave here,
+//! network disk that hangs holds one thread, and the next search goes around it. Only names and kinds of file leave here,
 //! and never what a file says.
 
 use std::collections::VecDeque;
@@ -12,8 +12,9 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
@@ -26,6 +27,10 @@ use crate::trace;
 const PATIENCE: Duration = Duration::from_millis(300);
 /// Of each: more than a question shows, to say how many there are.
 const MOST: usize = 50;
+/// Of what is read in one search, and of the folders that still wait. A home has fewer; a tree without an
+/// end does not.
+const MOST_SEEN: usize = 200_000;
+const MOST_FOLDERS: usize = 50_000;
 /// Folders that a program filled. They open by their own name, and nothing is looked for inside.
 const FILLED: [&str; 5] = ["node_modules", "target", "dist", "build", "vendor"];
 
@@ -71,11 +76,10 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    /// The only one with exactly that name, when nothing that comes before it, and nothing beside it,
-    /// is still unseen.
+    /// The only one with exactly that name, when nothing is still unseen: another one may be there.
     fn only(&self) -> Option<&Found> {
-        let [(part, found)] = self.exact.as_slice() else { return None };
-        self.whole[..=*part].iter().all(|whole| *whole).then_some(found)
+        let [(_, found)] = self.exact.as_slice() else { return None };
+        self.is_whole().then_some(found)
     }
 
     fn is_whole(&self) -> bool {
@@ -135,31 +139,65 @@ fn is_closed(name: &str) -> bool {
     name.starts_with('.') || name.starts_with(crate::lumeos_apps::OWN_KEY) || FOLDERS.contains(&name) || name.rsplit_once('.').is_some_and(|(_, end)| ENDS.contains(&end))
 }
 
-/// Looks for `name` on a thread of its own, one search at a time: one that hangs on a disk does not
-/// gather others behind it. `shown` is the title of the window of Files, empty without one.
+/// Looks for `name`, see [`timed`]. `shown` is the title of the window of Files, empty without one.
 pub(crate) fn search(name: &str, wanted: Wanted, roots: Vec<PathBuf>, home: PathBuf, shown: &str) -> Search {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return Search::default();
-    }
     let until = Instant::now() + PATIENCE;
     let name = name.to_string();
-    let look = move |seen: &Mutex<Search>| {
-        find(&name, wanted, &roots, &home, until, seen);
-        BUSY.store(false, Ordering::Release);
-    };
-    let mut seen = timed(until, look);
+    let mut seen = timed(until, move |seen| find(&name, wanted, &roots, &home, until, seen));
     seen.sort(shown);
     seen
 }
 
-/// What `look` has seen when it ends or when the time is over.
+/// What a search reads now.
+struct Reading {
+    who: ThreadId,
+    path: PathBuf,
+    until: Instant,
+}
+
+/// The searches that did not end yet. One may hang on a disk of the network for as long as that is away.
+static READING: Mutex<Vec<Reading>> = Mutex::new(Vec::new());
+/// More than that would only wait beside the others.
+const AT_ONCE: usize = 8;
+
+fn reading() -> MutexGuard<'static, Vec<Reading>> {
+    READING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Notes that this thread reads `path` next. `false` when another one hangs there: this one goes around it.
+fn enter(path: &Path) -> bool {
+    let (mut all, me, now) = (reading(), std::thread::current().id(), Instant::now());
+    let hangs = |other: &Reading| other.who != me && now >= other.until + PATIENCE && !other.path.as_os_str().is_empty();
+    if all.iter().any(|other| hangs(other) && path.starts_with(&other.path)) {
+        return false;
+    }
+    if let Some(mine) = all.iter_mut().find(|one| one.who == me) {
+        mine.path = path.to_path_buf();
+    }
+    true
+}
+
+/// What `look` has seen when it ends or when the time is over, on a thread of its own. Nothing was seen
+/// whole when it could not even begin, and the user reads that the search did not end.
 fn timed(until: Instant, look: impl FnOnce(&Mutex<Search>) + Send + 'static) -> Search {
+    if reading().len() >= AT_ONCE {
+        return Search::default();
+    }
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            let me = std::thread::current().id();
+            reading().retain(|one| one.who != me);
+        }
+    }
     let seen = Arc::new(Mutex::new(Search::default()));
     let (tx, rx) = mpsc::sync_channel(1);
     let for_thread = Arc::clone(&seen);
     let thread = std::thread::Builder::new().name("dive-named".into()).spawn(move || {
+        reading().push(Reading { who: std::thread::current().id(), path: PathBuf::new(), until });
+        let done = Done;
         look(&for_thread);
+        drop(done);
         let _ = tx.send(());
     });
     if thread.is_ok() {
@@ -331,7 +369,9 @@ pub(crate) fn in_request(asked: &str, name: &str) -> Option<Request> {
     if name.starts_with('/') || name.starts_with("~/") || has_known_end(name) {
         return Some(by_name(name, Wanted::Either));
     }
-    let plain = |text: &str| low(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    // A name may be an emoji, and nothing else.
+    let parts = |c: char| c.is_whitespace() || c.is_ascii_punctuation() || matches!(c, '«' | '»' | '“' | '”' | '…' | '—' | '–');
+    let plain = |text: &str| low(text).split(parts).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     let (asked, bare_name) = (format!(" {} ", plain(asked)), plain(name));
     let is_called = |kind: &str| ["", "chamada ", "chamado ", "called ", "named "].iter().any(|word| asked.contains(&format!(" {kind} {word}{bare_name} ")));
     KINDS.iter().find(|(kind, _)| is_called(kind)).map(|(_, wanted)| by_name(name, *wanted))
@@ -359,10 +399,12 @@ pub(crate) struct NewFolder {
 }
 
 impl NewFolder {
-    pub(crate) async fn of(shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
+    /// The one that `task` began, while Files is in front.
+    pub(crate) async fn of(shared: &Arc<TokioMutex<SharedState>>, task: u64) -> Option<Self> {
         let (name, shown) = {
             let st = shared.lock().await;
-            (st.typed.new_folder()?.trim().to_string(), crate::daemon::folder_of_files(&st))
+            let front = crate::daemon::in_front(&st.wm_state).filter(|w| crate::daemon::app_of_lumeos(w) == Some("lume-files"))?;
+            (st.typed_now(task).new_folder()?.trim().to_string(), front.title.clone())
         };
         let seen = look_for(shared, &shown, Wanted::Folder).await.unwrap_or_default();
         let mut with = seen.exact.into_iter().map(|(_, f)| f.path).filter(|path| was_just_begun(path));
@@ -377,13 +419,13 @@ impl NewFolder {
     }
 
     /// Whether it is there now, for the model to tell.
-    pub(crate) async fn confirm(&self) -> &'static str {
+    pub(crate) async fn confirm(&self, shared: &Arc<TokioMutex<SharedState>>, task: u64) -> &'static str {
         let until = Instant::now() + Duration::from_secs(1);
         while let Some(inside) = &self.inside {
             if inside.join(&self.name).is_dir() {
                 return "the folder is there now";
             }
-            if Instant::now() >= until {
+            if Instant::now() >= until || shared.lock().await.halt.load(Ordering::Acquire) != task {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -456,18 +498,18 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
             let model = format!("found {count} with that name and asked the user which one, on the HUD. Stop here: the user answers there");
             Err(Unopened { user: question, model })
         }
-        Next::Open(found) => Ok(start(shared, epoch, &found).await?),
+        Next::Open(found) => Ok(start(shared, epoch, &found, &way(&found).await?).await?),
         Next::Ask(found) => {
-            let folder = place(&found, &home);
+            let (folder, way) = (place(&found, &home), way(&found).await?);
             let done = crate::confirm::until_done(shared, |yes| {
                 let asks = Subject::of_program(&called(&found), &folder);
-                let found = &found;
+                let (found, way) = (&found, &way);
                 async move {
                     if yes.is_none() {
                         return Ok(Try::Asks(asks));
                     }
                     crate::confirm::allows(Some(&asks), yes.as_ref())?;
-                    start(shared, epoch, found).await.map(Try::Done)
+                    start(shared, epoch, found, way).await.map(Try::Done)
                 }
             });
             Ok(done.await?)
@@ -475,24 +517,41 @@ pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, requ
     }
 }
 
-/// Opens it, if it is still what was looked at.
-async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, found: &Found) -> Result<String, String> {
-    let path = found.path.display().to_string();
-    let still = || if found.is_still() { Ok(()) } else { Err("O arquivo mudou enquanto eu abria, então não abri.".to_string()) };
-    let name = called(found);
-    let (bin, args, with) = match found.kind {
-        Kind::Folder => ("lume-files".to_string(), vec![path], "Files".to_string()),
-        Kind::Document(mime) => {
-            let app = app_for(mime).await.ok_or_else(|| format!("Achei {name}, mas não sei com qual programa abrir."))?;
-            ("gio".to_string(), vec!["launch".into(), app.file.display().to_string(), path], app.name)
+/// How something opens: the program, what it gets, and what the user reads that it opened with.
+type Way = (String, Vec<String>, String);
+
+/// The way it would open, before the user is asked. Never with a terminal: what a file says of itself, and
+/// the app that the system has for its kind, are looked at first.
+async fn way(found: &Found) -> Result<Way, String> {
+    let (path, name) = (found.path.display().to_string(), called(found));
+    let with = |app: App| ("gio".to_string(), vec!["launch".into(), app.file.display().to_string(), path.clone()], app.name);
+    let no_app = || format!("Achei {name}, mas não sei com qual programa abrir.");
+    let terminal = || format!("Achei {name}, mas ele abre um terminal, ou não diz o que abre. Isso fica com você.");
+    match found.kind {
+        Kind::Folder => Ok(("lume-files".into(), vec![path], "Files".into())),
+        Kind::Document(mime) => app_for(mime).await.map(with).ok_or_else(no_app),
+        Kind::Program if is_entry(&found.path) => {
+            let read = tokio::time::timeout(Duration::from_secs(1), tokio::fs::read_to_string(&found.path)).await;
+            let entry = read.ok().and_then(Result::ok).unwrap_or_default();
+            app_in(&entry).map(|_| ("gio".into(), vec!["launch".into(), path], "o próprio atalho".into())).ok_or_else(terminal)
         }
-        Kind::Program if is_entry(&found.path) => ("gio".to_string(), vec!["launch".into(), path], "o próprio atalho".into()),
-        Kind::Program if found.print.3 & 0o111 != 0 => (path, Vec::new(), "ele mesmo".into()),
+        Kind::Program if found.print.3 & 0o111 != 0 => {
+            let is_one = lume_dive_core::is_terminal(&found.path.file_name().unwrap_or_default().to_string_lossy());
+            if is_one { Err(terminal()) } else { Ok((path, Vec::new(), "ele mesmo".into())) }
+        }
         // A script that may not be run, or a kind that nobody knows: the app of the system for it.
-        Kind::Program => ("xdg-open".to_string(), vec![path], "o programa padrão".into()),
-    };
-    launch(shared, epoch, &bin, &args, still).await?;
-    Ok(format!("Abri {name} com {with}."))
+        Kind::Program => {
+            let mime = xdg_mime(&["query", "filetype", &path]).await.ok_or_else(no_app)?;
+            app_for(&mime).await.map(with).ok_or_else(terminal)
+        }
+    }
+}
+
+/// Opens it, if it is still what was looked at.
+async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, found: &Found, (bin, args, with): &Way) -> Result<String, String> {
+    let still = || if found.is_still() { Ok(()) } else { Err("O arquivo mudou enquanto eu abria, então não abri.".to_string()) };
+    launch(shared, epoch, bin, args, still).await?;
+    Ok(format!("Abri {} com {with}.", called(found)))
 }
 
 fn is_entry(path: &Path) -> bool {
@@ -507,15 +566,24 @@ struct App {
 /// The app of the user for this kind of file. Chosen for the kind that was seen, and the app gets the
 /// path: a file that changed meanwhile is read by that app, and is not run.
 async fn app_for(mime: &str) -> Option<App> {
-    let asked = tokio::process::Command::new("xdg-mime").args(["query", "default", mime]).kill_on_drop(true).output();
-    let out = tokio::time::timeout(Duration::from_secs(1), asked).await.ok()?.ok()?;
-    let id = String::from_utf8(out.stdout).ok()?.trim().to_string();
-    if id.is_empty() || id.contains('/') {
-        return None;
-    }
+    let id = xdg_mime(&["query", "default", mime]).await?;
     let data = std::env::var_os("XDG_DATA_HOME").map_or_else(|| crate::daemon::home().join(".local/share"), PathBuf::from);
     let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
-    let file = std::iter::once(data).chain(dirs.split(':').map(PathBuf::from)).map(|d| d.join("applications").join(&id)).find(|f| f.is_file())?;
+    app_called(&id, std::iter::once(data).chain(dirs.split(':').map(PathBuf::from)))
+}
+
+async fn xdg_mime(args: &[&str]) -> Option<String> {
+    let asked = tokio::process::Command::new("xdg-mime").args(args).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(1), asked).await.ok()?.ok()?;
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_string()).filter(|said| !said.is_empty())
+}
+
+/// The app with this id in the first of the folders that has it, unless it is a terminal.
+fn app_called(id: &str, mut dirs: impl Iterator<Item = PathBuf>) -> Option<App> {
+    if id.contains('/') {
+        return None;
+    }
+    let file = dirs.find_map(|d| Some(d.join("applications").join(id)).filter(|f| f.is_file()))?;
     let entry = fs::read_to_string(&file).ok()?;
     app_in(&entry).map(|name| App { file, name })
 }
@@ -526,22 +594,38 @@ fn app_in(entry: &str) -> Option<String> {
     let get = |key: &str| main.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=')).map(str::trim);
     let exec = get("Exec")?;
     let terminal = get("Terminal").is_some_and(|v| v.eq_ignore_ascii_case("true"));
-    let runs_one = exec.split(|c: char| c.is_whitespace() || c == '"').any(|w| lume_dive_core::is_terminal(w.rsplit('/').next().unwrap_or(w)));
+    let runs_one = exec.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'')).any(|w| lume_dive_core::is_terminal(w.rsplit('/').next().unwrap_or(w)));
     (!terminal && !runs_one).then(|| shown(get("Name").unwrap_or("o programa padrão")))
 }
 
 fn find(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Instant, seen: &Mutex<Search>) {
+    find_among(name, wanted, roots, home, until, seen, (MOST_SEEN, MOST_FOLDERS));
+}
+
+fn find_among(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Instant, seen: &Mutex<Search>, (most, most_folders): (usize, usize)) {
     let name = low(name);
     let add = |change: &dyn Fn(&mut Search)| change(&mut seen.lock().unwrap_or_else(|e| e.into_inner()));
     if name.is_empty() || name.contains('/') || is_closed(&name) {
         return add(&|seen| seen.whole = [true; 2]);
     }
-    let real: Vec<PathBuf> = roots.iter().filter_map(|r| fs::canonicalize(r).ok()).collect();
+    // What could not be read: a part with such a place was not seen whole.
+    let mut unread = [false; 2];
+    let mut real: Vec<PathBuf> = Vec::new();
+    for root in roots {
+        if enter(root) {
+            real.extend(fs::canonicalize(root));
+        } else {
+            unread[COMMON] = true;
+        }
+    }
     let home: Vec<PathBuf> = fs::canonicalize(home).into_iter().collect();
     let all: Vec<PathBuf> = real.iter().chain(&home).cloned().collect();
     let hit = |part: usize, path: &Path, called: &str| {
         let exact = is_called(called, &name);
         if !exact && !is_like(called, &name) {
+            return;
+        }
+        if !enter(path) {
             return;
         }
         let Some(found) = inside(path, &all).and_then(|real| look(&real)) else { return };
@@ -563,13 +647,22 @@ fn find(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Insta
     for root in &real {
         hit(COMMON, root, &low(&root.file_name().unwrap_or_default().to_string_lossy()));
     }
+    let mut read = 0;
     for (part, from) in [(COMMON, &real), (REST, &home)] {
         // Level by level: what is near comes first when the time ends.
         let mut folders: VecDeque<PathBuf> = from.iter().cloned().collect();
         while let Some(folder) = folders.pop_front() {
+            if Instant::now() >= until {
+                return;
+            }
+            if !enter(&folder) {
+                unread[part] = true;
+                continue;
+            }
             let Ok(entries) = fs::read_dir(&folder) else { continue };
             for entry in entries.flatten() {
-                if Instant::now() >= until {
+                read += 1;
+                if Instant::now() >= until || read > most {
                     return;
                 }
                 let called = low(&entry.file_name().to_string_lossy());
@@ -581,13 +674,14 @@ fn find(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Insta
                     continue;
                 }
                 hit(part, &path, &called);
+                enter(&folder);
                 // Never through a link: it may lead anywhere.
                 if entry.file_type().is_ok_and(|t| t.is_dir()) && !FILLED.contains(&called.as_str()) {
-                    folders.push_back(path);
+                    if folders.len() < most_folders { folders.push_back(path) } else { unread[part] = true }
                 }
             }
         }
-        add(&|seen| seen.whole[part] = true);
+        add(&|seen| seen.whole[part] = !unread[part]);
     }
 }
 
@@ -718,7 +812,8 @@ pub(crate) fn next(name: &str, search: &Search, home: &Path) -> Next {
     }
 }
 
-fn low(text: &str) -> String {
+/// In lower case and without accents.
+pub(crate) fn low(text: &str) -> String {
     let plain = |c: char| match c {
         'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
         'é' | 'è' | 'ê' | 'ë' => 'e',
@@ -837,8 +932,8 @@ mod tests {
         let home = Home::new("half");
         let file = look(&home.put("Documents/a/nota.txt", b"x", 1)).unwrap();
         let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], alike: Vec::new(), whole }, &home.0);
-        assert!(matches!(of(COMMON, [true, false]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
-        for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
+        assert!(matches!(of(COMMON, [true, true]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
+        for (part, whole) in [(COMMON, [true, false]), (COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
             assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
     }
@@ -1083,6 +1178,8 @@ mod tests {
         for (asked, said, wants) in [
             ("abre o relatório.pdf e resume", "relatório.pdf", name("relatório.pdf", Wanted::Either)),
             ("abre a pasta Fotos e conta quantas tem", "Fotos", name("Fotos", Wanted::Folder)),
+            ("abre a pasta 🎉 e conta quantos arquivos tem", "🎉", name("🎉", Wanted::Folder)),
+            ("abre a pasta 🎉 e conta", "🎈", None),
             ("pega o arquivo chamado Ata Final e lê", "ata final", name("ata final", Wanted::File)),
             // an app, a name of the page, a name of the model
             ("abre o steam e joga", "steam", None),
@@ -1091,6 +1188,82 @@ mod tests {
             ("abre as fotos da pasta", "fotos", None),
         ] {
             assert_eq!(in_request(asked, said), wants, "{asked}: {said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_opens_a_terminal_not_even_with_a_yes() {
+        let home = Home::new("terminal");
+        let entry = |name: &str, rest: &str| look(&home.put(&format!("Downloads/{name}.desktop"), format!("[Desktop Entry]\nName=x\n{rest}\n").as_bytes(), 1)).unwrap();
+        for (n, rest) in ["Exec=vim\nTerminal=true", "Exec=foot", "Exec=/usr/bin/kitty -e sh", "Exec=sh -c 'foot'", "Exec=env \"lume-term\"", "Icon=x"].iter().enumerate() {
+            let found = entry(&format!("t{n}"), rest);
+            assert_eq!(found.kind, Kind::Program);
+            assert!(way(&found).await.is_err_and(|why| why.contains("terminal")), "{rest}");
+        }
+        let (bin, args, _) = way(&entry("jogo", "Exec=/usr/bin/jogo")).await.unwrap();
+        assert_eq!((bin.as_str(), args[0].as_str(), args.len()), ("gio", "launch", 2));
+        for (name, opens) in [("foot", false), ("lume-term", false), ("jogo", true)] {
+            let path = home.put(&format!("Downloads/{name}"), b"\x7fELF", 1);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(way(&look(&path).unwrap()).await.is_ok(), opens, "{name}");
+        }
+        // the app that the system has for a kind of file
+        let dir = home.0.join("share");
+        home.put("share/applications/foot.desktop", b"[Desktop Entry]\nName=Foot\nExec=foot %f\n", 1);
+        home.put("share/applications/leitor.desktop", b"[Desktop Entry]\nName=Leitor\nExec=leitor %f\n", 1);
+        let app = |id: &str| app_called(id, std::iter::once(dir.clone())).map(|app| app.name);
+        assert_eq!((app("foot.desktop"), app("leitor.desktop").as_deref(), app("../foot.desktop")), (None, Some("Leitor"), None));
+    }
+
+    #[test]
+    fn one_disk_that_hangs_does_not_hold_the_other_searches() {
+        let home = Home::new("hangs");
+        home.put("Documents/ata.txt", b"x", 1);
+        home.put("Pictures/rede/nota.txt", b"x", 1);
+        let place = home.0.join("Pictures/rede");
+        let (free, stuck) = mpsc::channel::<()>();
+        let (at, long_ago) = (place.clone(), Instant::now() - PATIENCE * 3);
+        // its time is long over, and it still reads there
+        let began = Instant::now();
+        assert_eq!(timed(long_ago, move |_| { enter(&at); let _ = stuck.recv(); }), Search::default());
+        while !reading().iter().any(|one| one.path == place) {
+            assert!(began.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let look = |name: &str| {
+            let seen = Mutex::default();
+            find(name, Wanted::Either, &roots(&home.0, None), &home.0, Instant::now() + Duration::from_secs(60), &seen);
+            seen.into_inner().unwrap()
+        };
+        let found = look("ata.txt");
+        assert_eq!((found.exact.len(), found.whole), (1, [false, true]), "it goes around that folder and says so");
+        assert!(matches!(next("ata.txt", &found, &home.0), Next::Which(why, _) if why.contains("até agora")));
+        let none = look("nota.txt");
+        assert!(none.exact.is_empty());
+        assert!(matches!(next("nota.txt", &none, &home.0), Next::Say(why) if why.contains("Não terminei")));
+        drop(free);
+        while reading().iter().any(|one| one.path == place) {
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        assert_eq!(look("nota.txt").exact.len(), 1, "it came back");
+    }
+
+    #[test]
+    fn a_tree_without_an_end_is_left_and_the_user_is_told() {
+        let home = Home::new("endless");
+        for n in 0..30 {
+            home.put(&format!("Documents/{n}/a/nota.txt"), b"x", 1);
+        }
+        let look = |most| {
+            let seen = Mutex::default();
+            find_among("nada.txt", Wanted::Either, &roots(&home.0, None), &home.0, Instant::now() + Duration::from_secs(60), &seen, most);
+            seen.into_inner().unwrap()
+        };
+        assert_eq!(look((1000, 1000)).whole, [true; 2]);
+        for most in [(20, 1000), (1000, 5)] {
+            let seen = look(most);
+            assert!(!seen.is_whole() && matches!(next("nada.txt", &seen, &home.0), Next::Say(why) if why.contains("Não terminei")), "{most:?}");
         }
     }
 
