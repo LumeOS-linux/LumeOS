@@ -423,9 +423,59 @@ async fn an_old_picture_is_not_tried_for_ever() {
     let mut said = Vec::new();
     for _ in 0..5 {
         said.push(dispatch_request(at_200("capture"), &shared).await.error.unwrap());
+        // a model that insists; in one answer it would be one try
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(said[..3].iter().all(|said| said == PICTURE_OLD) && said[3..].iter().all(|said| said.starts_with("stopped: the windows changed 3 times")), "{said:?}");
     assert_eq!(inputs(&seen), 0);
+}
+
+/// R-INSTALA, P3: three points of one answer, all on a picture that is old by then, and a new picture.
+#[tokio::test]
+async fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on() {
+    let [_, out, dropped] = dragged("behind");
+    let (sock, seen) = fake_comp_showing("old-burst", "ok", vec![Some(out)]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 0, dropped);
+    for _ in 0..5 {
+        assert_eq!(dispatch_request(at_200("capture"), &shared).await.error.as_deref(), Some(PICTURE_OLD));
+        shared.lock().await.guard(Actor::Agent).at_once_again();
+    }
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let reply = dispatch_request(at_200("capture"), &shared).await;
+    assert!(reply.ok && inputs(&seen) == 1, "{reply:?}");
+}
+
+/// R-INSTALA, P2: the menus of Chrome, which only the app lists.
+#[tokio::test]
+async fn a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too() {
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    for told in [None, Some(None)] {
+        let name = format!("menu-listed-{}", told.is_some());
+        let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(WmState { popup_window: told, ..here() })]);
+        let shared = acting(&sock);
+        describe_screen(Some(with_menu()));
+        for _ in 0..5 {
+            assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN), "{name}: one try");
+            shared.lock().await.guard(Actor::Agent).at_once_again();
+        }
+        let mut tries = 1;
+        while tries < 10 {
+            shared.lock().await.looks += 1;
+            if steps_of(&shared, vec![key("Down")]).await.error.is_some_and(|why| why.starts_with("stopped: ")) {
+                break;
+            }
+            tries += 1;
+        }
+        assert_eq!((tries, inputs(&seen)), (3, 0), "{name}: with the menu there all the time it ends");
+        // it is gone, and the list says so
+        describe_screen(Some(listed(vec![element("Apagar tudo", 20.0, 80.0, false)])));
+        assert!(steps_of(&shared, vec![key("Down")]).await.ok && inputs(&seen) == 1, "{name}");
+        describe_screen(None);
+    }
 }
 
 async fn steps_of(shared: &Arc<Mutex<SharedState>>, steps: Vec<Value>) -> DaemonReply {
@@ -895,14 +945,20 @@ async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
     let (sock, seen) = fake_comp_showing("menu-last-escape", "ok", vec![Some(here())]);
     let shared = acting(&sock);
     describe_screen(Some(with_menu()));
-    for _ in 0..3 {
-        assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN));
-    }
-    let stopped = |reply: DaemonReply| reply.error.is_some_and(|why| why.starts_with("stopped: 3 attempts in a row failed"));
+    let three = async || {
+        for _ in 0..3 {
+            assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN));
+            shared.lock().await.looks += 1;
+        }
+    };
+    three().await;
+    let stopped = |reply: DaemonReply| reply.error.is_some_and(|why| why.starts_with("stopped: "));
     assert!(stopped(steps_of(&shared, vec![key("Down")]).await));
     assert!(stopped(steps_of(&shared, vec![key("Escape"), key("Down")]).await), "only by itself");
     assert_eq!(inputs(&seen), 0);
     assert!(steps_of(&shared, vec![key("Escape")]).await.ok && inputs(&seen) == 1);
+    // it went out and closed nothing: three more tries, and no other Escape after them
+    three().await;
     for last in ["Escape", "Down"] {
         assert!(stopped(steps_of(&shared, vec![key(last)]).await), "{last}");
     }

@@ -151,7 +151,9 @@ pub(crate) struct SharedState {
     /// The last input was an Escape for an open menu, which may still be there.
     pub(crate) escaped: crate::brake::Escaped,
     /// The window whose open menu held a step for another one back, for as long as that menu is there.
-    menu_met: Option<String>,
+    pub(crate) menu_met: Option<String>,
+    /// The window of the step that it held back. Only the next batch goes by it.
+    pub(crate) held_for: Option<String>,
     /// That menu was given its time to close.
     menu_waited: bool,
     /// How often the model looked at the screen.
@@ -296,6 +298,7 @@ impl SharedState {
             voice_ready: VOICE_READY,
             escaped: crate::brake::Escaped::No,
             menu_met: None,
+            held_for: None,
             menu_waited: false,
             looks: 0,
             popup_rule: crate::brake::POPUP_RULE,
@@ -563,7 +566,11 @@ impl SharedState {
 
     /// Why a step stays in while a menu of the window `of`, which it is not for, is open. Whoever opened it may close it
     /// at once: the model looks again, and only a menu that is still there then ends the request.
-    pub(crate) fn meets_menu_of(&mut self, of: &str) -> &'static str {
+    ///
+    /// `step`: the window that it is for. A key for that one may go to it once the menu is gone, with no other look: the
+    /// model never saw that menu, so the key is not meant for it.
+    pub(crate) fn meets_menu_of(&mut self, of: &str, step: Option<&str>) -> &'static str {
+        self.held_for = step.map(String::from);
         if self.menu_met.replace(of.into()).as_deref() == Some(of) { crate::actions::MENU_OF_ANOTHER } else { FRONT_CHANGED }
     }
 
@@ -576,6 +583,7 @@ impl SharedState {
     /// The model looked at the screen, with this window in front. Empty or none: no window was.
     pub(crate) fn looks_at(&mut self, id: Option<String>) {
         self.looks += 1;
+        self.held_for = None;
         self.shows(id);
     }
 
@@ -2977,7 +2985,7 @@ async fn start_prompt_turn(
         st.lease = None;
         st.let_go_of_turn();
         st.front = Front::default();
-        (st.escaped, st.menu_met, st.menu_waited) = (crate::brake::Escaped::No, None, false);
+        (st.escaped, st.menu_met, st.menu_waited, st.held_for) = (crate::brake::Escaped::No, None, false, None);
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
