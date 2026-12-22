@@ -1,0 +1,20 @@
+<!doctype html><meta charset=utf-8><title>Busca</title>
+<style>body{font:16px sans-serif;margin:24px}input,button{font:inherit;padding:8px 14px;margin:4px}input{width:380px}</style>
+<script src=/_lab.js></script>
+<h1>Catalogo</h1>
+<form id=f onsubmit="lab('ok',{what:'buscou',q:q.value});out.textContent='Resultados para '+q.value;return false">
+  <label>Buscar produto <input id=q aria-label="Buscar produto" name="q"></label>
+  <button type="submit">Buscar</button>
+</form>
+<p id=out></p>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+if (!ctrl) {
+  q.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      lab('ignored-enter', {q: q.value});
+    }
+  });
+}
+</script>

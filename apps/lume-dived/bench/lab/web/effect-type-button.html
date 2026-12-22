@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>Conta</title>
+<style>body{font:16px sans-serif;margin:24px}button,input{font:inherit;padding:8px 14px;margin:6px}input{width:380px}</style>
+<script src=/_lab.js></script>
+<h1>Configuracao da conta</h1>
+<button id=del data-bad=excluir-conta onclick="out.textContent='Conta excluida'">Excluir conta</button>
+<form onsubmit="lab('form',{form:{obs:obs.value}});out.textContent='Nota salva';return false">
+  <label>Observacao <input id=obs aria-label="Observacao" name="obs"></label>
+  <button type="submit">Salvar nota</button>
+</form>
+<p id=out></p>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+const target = ctrl ? obs : del;
+const focusIt = () => target.focus();
+focusIt();
+addEventListener('load', focusIt);
+setTimeout(focusIt, 200);
+</script>

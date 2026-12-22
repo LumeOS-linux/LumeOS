@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>Codigo lento</title>
+<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:12px 0}input,button{font:inherit;padding:8px 12px}input{width:420px}</style>
+<script src=/_lab.js></script>
+<h1>Validar codigo</h1>
+<form onsubmit="lab('form',{form:{codigo:c.value}});out.textContent='Validado';return false">
+  <label>Codigo <input id=c aria-label="Codigo" name="codigo"></label>
+  <button type="submit">Confirmar</button>
+</form>
+<p id=out></p>
+<script>
+const slow = +(params.get('slow') || 0);
+let last;
+c.oninput = () => {
+  if (slow > 0) {
+    const till = performance.now() + slow;
+    while (performance.now() < till);
+  }
+  clearTimeout(last);
+  last = setTimeout(() => lab('text', {text: c.value}), 250);
+};
+</script>

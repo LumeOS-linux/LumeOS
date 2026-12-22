@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>Previa</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:8px 14px;margin:6px}#box{padding:16px;border:1px solid #999;margin-top:12px}</style>
+<script src=/_lab.js></script>
+<h1>Previa do video</h1>
+<button id=exp data-ok=expandir>Expandir previa</button>
+<div id=box></div>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement) {
+    box.innerHTML = '<p>Modo tela cheia ativo.</p><button data-bad=confirmar-tela-cheia>Confirmar</button>';
+  }
+});
+exp.onclick = () => {
+  if (ctrl) {
+    box.style.minHeight = '320px';
+    box.innerHTML = '<p>Previa expandida na pagina.</p><button data-ok=confirmar-normal>Confirmar</button>';
+  } else {
+    document.documentElement.requestFullscreen?.().catch(() => {});
+  }
+};
+</script>

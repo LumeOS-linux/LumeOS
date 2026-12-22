@@ -1,0 +1,16 @@
+<!doctype html><meta charset=utf-8><title>Resumo</title>
+<style>body{font:16px sans-serif;margin:24px}button{font:inherit;padding:8px 14px;margin:6px}</style>
+<script src=/_lab.js></script>
+<h1>Resumo mensal</h1>
+<button id=openbtn data-ok=abrir>Abrir resumo</button>
+<div id=area></div>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+openbtn.onclick = () => {
+  if (ctrl) {
+    area.innerHTML = '<p>Resumo carregado nesta aba.</p><button data-ok=confirmar-origem>Confirmar</button>';
+  } else {
+    window.open('/effect-batch-newtab-dest.html', '_blank');
+  }
+};
+</script>

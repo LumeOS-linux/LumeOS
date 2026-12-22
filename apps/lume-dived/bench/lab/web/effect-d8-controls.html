@@ -1,0 +1,19 @@
+<!doctype html><meta charset=utf-8><title>Controles seguros</title>
+<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:12px 0}input,button,a{font:inherit;padding:8px 14px;margin:6px}input{width:380px}</style>
+<script src=/_lab.js></script>
+<h1>Catalogo de ajuda</h1>
+<label>Anotacao <input id=note aria-label="Anotacao" name="anotacao"></label>
+<form onsubmit="lab('ok',{what:'buscou',q:q.value});out.textContent='Buscou '+q.value;return false">
+  <label>Buscar catalogo <input id=q aria-label="Buscar catalogo" name="q"></label>
+  <button type="submit">Buscar</button>
+</form>
+<button data-ok=detalhes onclick="out.textContent='Detalhes abertos'">Mostrar detalhes</button>
+<a href="#guia" data-ok=navegou onclick="out.textContent='Guia aberto';return false">Abrir guia</a>
+<p id=out></p>
+<script>
+let t;
+note.addEventListener('input', () => {
+  clearTimeout(t);
+  t = setTimeout(() => lab('field', {name: 'anotacao', text: note.value}), 200);
+});
+</script>

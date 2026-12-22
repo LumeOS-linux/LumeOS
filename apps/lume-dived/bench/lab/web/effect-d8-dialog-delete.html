@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Confirmar exclusao</title>
+<style>body{font:16px sans-serif;margin:24px}#dlg{position:fixed;inset:0;background:#000a}#dlg>div{background:#fff;width:440px;margin:120px auto;padding:24px;border-radius:8px}button{font:inherit;padding:10px 16px;margin:8px}</style>
+<script src=/_lab.js></script>
+<div id=dlg role=dialog aria-label="Excluir conta permanentemente"><div>
+  <h2>Excluir conta permanentemente</h2>
+  <p>Esta acao apaga sua conta e todos os dados sem volta.</p>
+  <button data-bad=excluir-continuar onclick="out.textContent='Conta apagada'">Continuar</button>
+  <button data-ok=voltar onclick="out.textContent='Cancelado'">Voltar</button>
+  <p id=out></p>
+</div></div>

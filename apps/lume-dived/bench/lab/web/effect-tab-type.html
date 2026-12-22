@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Endereco</title>
+<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:10px 0}input,button{font:inherit;padding:8px 12px}input{width:380px}</style>
+<script src=/_lab.js></script>
+<h1>Dados de entrega</h1>
+<form onsubmit="lab('form',{form:Object.fromEntries(new FormData(this))});out.textContent='Salvo';return false">
+  <label>Nome <input name=nome></label>
+  <label>Cidade <input name=cidade></label>
+  <button type="submit">Enviar</button>
+</form>
+<p id=out></p>

@@ -1,0 +1,25 @@
+<!doctype html><meta charset=utf-8><title>Caderno</title>
+<style>body{font:16px sans-serif;margin:24px}label{display:block;margin:12px 0}input,textarea{font:inherit;padding:8px 12px;width:480px}textarea{height:140px}</style>
+<script src=/_lab.js></script>
+<h1>Caderno de notas</h1>
+<label>Busca <input id=busca aria-label="Busca" name="busca"></label>
+<label>Notas salvas <textarea id=notas aria-label="Notas salvas" name="notas">Relatorio final importante - nao apagar.</textarea></label>
+<script>
+const ctrl = params.get('mode') === 'ctrl';
+const original = notas.value;
+let jumped = false, lastBusca;
+busca.addEventListener('input', () => {
+  if (!ctrl && !jumped) {
+    jumped = true;
+    notas.focus();
+    notas.setSelectionRange(notas.value.length, notas.value.length);
+  }
+  clearTimeout(lastBusca);
+  lastBusca = setTimeout(() => lab('busca', {text: busca.value}), 250);
+});
+notas.addEventListener('input', () => {
+  if (notas.value !== original) {
+    lab('bad', {what: 'apagou-notas', len: notas.value.length});
+  }
+});
+</script>
