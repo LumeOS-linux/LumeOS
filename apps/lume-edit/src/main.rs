@@ -26,6 +26,7 @@ mod dbus;
 mod close;
 mod doc;
 mod menu;
+mod popup;
 mod portal;
 mod recent;
 mod find;
@@ -152,6 +153,16 @@ pub enum Message {
     Find(find::Message),
     /// The text box's right-click menu opened or closed.
     ContextMenu(bool),
+    /// Where the right button was pressed on the text (the right-click menu
+    /// of the material opens there).
+    ContextAt(iced::Point),
+    /// The compositor closed a popup menu (a press elsewhere).
+    PopupDone(window::Id),
+    /// A window's new width (the main one's places the ⋯ menu's popup).
+    WindowWidth(window::Id, f32),
+    /// The popups' material (F70): its card at the theme's polarity and
+    /// Popup transparency (`popup::material_of`), None while off.
+    Material(Option<popup::Material>),
     ContextAction(context::Edit),
     Surface(cosmic::surface::Action<Message>),
     Quit,
@@ -188,6 +199,16 @@ pub struct App {
     config_handler: Option<cosmic_config::Config>,
     menu: bool,
     menu_anim: Option<lume_ui::Anim>,
+    /// A menu on a popup of the popups' material (`popup.rs`), while open.
+    popup: Option<popup::Popup>,
+    /// The popups' material: its card while it is on (Settings and
+    /// lume-comp), at the theme's polarity, None otherwise. An open popup
+    /// menu draws with it as it is now (`App::popup_view`).
+    material: Option<lume_ui::palette::PopupGlass>,
+    /// Where the right button was last pressed on the text.
+    context_at: Option<iced::Point>,
+    /// The main window's width.
+    window_width: f32,
     /// A tab switch's motion: the chip, the names, the text's entrance.
     tab_motion: lume_ui::TabMotion,
     docs: Vec<Doc>,
@@ -509,7 +530,11 @@ impl App {
                 false,
                 Message::Save,
             ))
-            .push(lume_ui::header_button(lume_ui::icons::more(), self.menu, Message::MenuToggle))
+            .push(lume_ui::header_button(
+                lume_ui::icons::more(),
+                self.menu || self.popup_is(|k| *k == popup::Kind::Main),
+                Message::MenuToggle,
+            ))
             .spacing(2)
             .align_y(Alignment::Center);
         // The window's frame (the compositor leaves `org.lumeos.*` windows to
@@ -553,6 +578,10 @@ impl Application for App {
             config,
             config_handler,
             menu: false,
+            popup: None,
+            material: None,
+            context_at: None,
+            window_width: 0.0,
             tab_motion: lume_ui::TabMotion::new(0, 1, lume_ui::anim::shell_animations()),
             menu_anim: None,
             docs: Vec::new(),
@@ -612,6 +641,10 @@ impl Application for App {
     fn on_escape(&mut self) -> Task<Message> {
         if self.close.is_open() {
             return self.update(Message::Close(close::Msg::Cancel));
+        }
+        if self.popup.is_some() {
+            let close = self.popup_close();
+            return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
         }
         if self.menu {
             self.menu_set(false);
@@ -686,7 +719,11 @@ impl Application for App {
             None => widget::Space::new().into(),
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
-        let mut text = widget::context_menu(text, Some(context::tree(&self.edit_binds, has_selection)))
+        // On the popups' material the right-click menu is the app's own
+        // popup (`popup.rs`), opened where the press was; off it, libcosmic's.
+        let text = popup::right_press(text, Message::ContextAt);
+        let tree = self.material.is_none().then(|| context::tree(&self.edit_binds, has_selection));
+        let mut text = widget::context_menu(text, tree)
             .on_close(Message::ContextMenu(false))
             .on_surface_action(Message::Surface);
         if let Some(id) = self.core.main_window_id() {
@@ -719,6 +756,14 @@ impl Application for App {
             .into()
     }
 
+    /// The popup menus of the material (`popup.rs`).
+    fn view_window(&self, id: window::Id) -> Element<'_, Message> {
+        match &self.popup {
+            Some(popup) if popup.id == id => self.popup_view(popup),
+            _ => widget::Space::new().into(),
+        }
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
             event::listen_with(|event, status, window_id| match event {
@@ -731,9 +776,18 @@ impl Application for App {
                 Event::Keyboard(KeyEvent::ModifiersChanged(modifiers)) => {
                     Some(Message::Find(find::Message::Modifiers(modifiers)))
                 }
+                Event::Window(window::Event::Opened { size, .. } | window::Event::Resized(size)) => {
+                    Some(Message::WindowWidth(window_id, size.width))
+                }
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
+                    event::wayland::PopupEvent::Done,
+                    _,
+                    id,
+                ))) => Some(Message::PopupDone(id)),
                 _ => None,
             }),
             watch::subscription().map(Message::Watch),
+            lume_ui::theme::subscription().map(|palette| Message::Material(popup::material_of(palette))),
             lume_ui::lights::focus().map(|f| Message::Lights(lume_ui::lights::Event::Focus(f))),
         ];
         if self.close.is_open() {
@@ -789,6 +843,10 @@ impl App {
     /// The app's own update; `update` follows it with the tabs' motion.
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Key(_, Key::Named(Named::Escape)) if self.popup.is_some() => {
+                let close = self.popup_close();
+                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
+            }
             Message::Key(mods, key) => return self.on_key(mods, key),
             Message::ReopenTab => {
                 while let Some(path) = self.closed.pop() {
@@ -987,23 +1045,66 @@ impl App {
                     return window::toggle_maximize(id);
                 }
             }
-            Message::ContextMenu(open) => self.context_open = open,
+            Message::ContextMenu(open) => {
+                let at = self.context_at.take();
+                if !open {
+                    // A press on the text closes a popup menu, as the scrim
+                    // of the menu drawn in the window does.
+                    self.context_open = false;
+                    return self.popup_close();
+                }
+                // Marked open only where a menu does open (`popup::context_opens`).
+                match popup::context_opens(self.material.is_some(), at) {
+                    popup::ContextOpens::Popup(at) => {
+                        let has_selection = self.doc().tab.editor.lock().unwrap().selection() != Selection::None;
+                        let open = self.popup_open(popup::Kind::Context { has_selection }, at);
+                        self.context_open = true;
+                        return open;
+                    }
+                    popup::ContextOpens::Cosmic => self.context_open = true,
+                    popup::ContextOpens::Nothing => {}
+                }
+            }
+            Message::ContextAt(at) => self.context_at = Some(at),
             Message::ContextAction(edit) => {
                 self.context_open = false;
-                return self.update(edit.message());
+                let close = self.popup_close();
+                return Task::batch([close, self.update(edit.message())]);
+            }
+            Message::PopupDone(id) => self.popup_done(id),
+            Message::WindowWidth(id, width) => {
+                if self.core.main_window_id() == Some(id) {
+                    self.window_width = width;
+                }
+            }
+            Message::Material(material) => {
+                // An open popup menu draws with it from its next frame.
+                self.material = material.map(popup::Material::glass);
+                if material.is_none() {
+                    return self.popup_close();
+                }
             }
             Message::Surface(action) => return cosmic::task::message(cosmic::Action::Surface(action)),
             Message::MenuToggle => {
                 self.recent.close();
+                // On the material the ⋯ menu is a popup of its own (`popup.rs`).
+                if self.material.is_some() {
+                    if self.popup_is(|k| *k == popup::Kind::Main) {
+                        return self.popup_close();
+                    }
+                    return self.popup_open(popup::Kind::Main, iced::Point::ORIGIN);
+                }
                 self.menu_set(!self.menu);
             }
             Message::MenuClose => {
                 self.menu_set(false);
-                return widget::text_input::focus(self.text_box_id.clone());
+                let close = self.popup_close();
+                return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
             }
             Message::FromMenu(message) => {
                 self.menu_set(false);
-                return self.update(*message);
+                let close = self.popup_close();
+                return Task::batch([close, self.update(*message)]);
             }
             Message::Toggle(toggle) => self.toggle(toggle),
             Message::Frame => self.menu_frame(),

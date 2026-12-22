@@ -2942,6 +2942,22 @@ where
                 }
             }
         }
+        #[cfg(wayland_platform)]
+        Action::PlatformSpecific(
+            iced_runtime::platform_specific::Action::Wayland(
+                iced_runtime::platform_specific::wayland::Action::MaterialRegion(
+                    id,
+                    rectangles,
+                ),
+            ),
+        ) => {
+            // With the next frame, the one that draws the part.
+            if platform_specific.set_material(id, &rectangles)
+                && let Some(window) = window_manager.get(id)
+            {
+                window.raw.request_redraw();
+            }
+        }
         Action::PlatformSpecific(a) => {
             platform_specific.send_action(a);
         }

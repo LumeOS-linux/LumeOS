@@ -74,11 +74,19 @@ const SEPARATOR_INSET: f32 = 0.12;
 /// The name bubble over a hovered icon: its height, its air off the icon at
 /// its fullest, and its arrow (across the base, to the tip).
 const TIP_H: f32 = 24.0;
+/// The Dock's cards over the plate (menu, peek, name) as lume-comp names
+/// their tone: they are of the popups' material (F70).
+const PART: &str = "lume_dock/part";
 const TIP_AIR: f32 = 25.0;
 /// How far past the plate's ends the pointer's room goes along the edge, at most (R-F57c m3).
 const SIDE_ROOM: f32 = 24.0;
 const ARROW_LONG: f32 = 12.0;
 const ARROW_DEEP: f32 = 6.0;
+/// The name's bubble: the most room it has along a Dock at the bottom, the
+/// air either side of the name, its corners.
+const NAME_ROOM: f32 = 320.0;
+const NAME_PAD: f32 = 10.0;
+const NAME_RADIUS: f32 = 9.0;
 /// The plate floats this far off the edge.
 const BOTTOM: f32 = 8.0;
 /// An app's icon in the head of its windows' card.
@@ -409,6 +417,13 @@ pub struct Dock {
     auto_hiding: bool,
     /// The sizes, in pixels, an icon is drawn at ([`Dock::icon_sizes`]).
     icon_px: BTreeSet<u32>,
+    /// The cards over the plate are of the popups' material: lume-comp gives
+    /// them its popups' glass (`set_material_region`) and the material is on
+    /// (`tone::look_for`). Otherwise they are drawn, and have glass, as the
+    /// plate's. Taken from the look on every update.
+    part: bool,
+    /// The last name measured for its bubble, and its width.
+    name_width: RefCell<Option<(String, f32)>>,
     /// The edge barrier the compositor took last (`sync_edge_barrier`).
     last_barrier: Option<BarrierState>,
     /// The one on its way to the compositor.
@@ -644,7 +659,7 @@ impl Dock {
             .clamp(420.0, 860.0);
         let menu_room = BOTTOM + self.reach() + 14.0 + MENU_W + 24.0;
         // The name's bubble beside the fullest icon, as view_up puts it, at its widest.
-        let tip_room = BOTTOM + self.tip_off() + 320.0;
+        let tip_room = BOTTOM + self.tip_off() + NAME_ROOM;
         let wanted = (plate_side + peek_room + 20.0).max(menu_room).max(tip_room).ceil();
         wanted.min((screen_w - 16.0).max(plate_side + 248.0)).min(screen_w)
     }
@@ -777,14 +792,27 @@ impl Dock {
     /// The plate does not move under the pointer, so neither does its glass:
     /// nothing is sent during a hover. The slide is the compositor's and moves
     /// it along with the layer.
+    ///
+    /// With the popups' material ([`Dock::part`]) the card over the plate is
+    /// not in it: it is the material region ([`Dock::part_region`]).
     fn glass_region(&self, up: &Up) -> Vec<Rectangle> {
         let (x, width, depth, card) = self.glass_parts(up);
         let mut rects =
             super::overlay::snug_blur_rects(self.glass_plate_rect(&up.output, x, width, depth), radius_for(depth));
-        if let Some((card, radius)) = card {
+        if let Some((card, radius)) = card.filter(|_| !self.part) {
             rects.extend(super::overlay::rounded_blur_rects(card, radius));
         }
         rects
+    }
+
+    /// The card over the plate, of the popups' material: lume-comp cuts it to
+    /// the card it finds drawn there, so its whole rectangle. None without
+    /// the material.
+    fn part_region(&self, up: &Up) -> Vec<Rectangle> {
+        if !self.part {
+            return Vec::new();
+        }
+        self.glass_parts(up).3.map(|(card, _)| vec![card]).unwrap_or_default()
     }
 
     /// What [`Dock::glass_region`] is made of: the plate's `(x, width, depth)`,
@@ -792,19 +820,100 @@ impl Dock {
     /// na barra, só o magnify"), and the menu or a still peek card with its
     /// corners. The plate's glass is never sent again during a hover: the icons
     /// that grow past its top are not glass. The peek card glides between icons
-    /// and fades: it gets its glass when it stops. Nothing allocated but for a
-    /// peek.
+    /// and fades: it gets its glass when it stops. With the popups' material
+    /// the app's name has glass too, once the icons stop under it: it goes
+    /// along with them. Nothing allocated but for a peek or a still name.
     fn glass_parts(&self, up: &Up) -> (f32, f32, f32, Option<(Rectangle, f32)>) {
         let (x, width, depth) =
             core::plate_span(&self.groups(), self.axis_len(&up.output), self.icon_size(), self.pixels(&up.output));
         let card = if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
             Some((self.menu_rect(&up.output, app, centre), lume_ui::tokens::menu::CARD_RADIUS))
-        } else if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
-            self.peek(up).map(|(_, _, _, card)| (card, 16.0))
+        } else if self.peek_shown(up) {
+            if up.peek_closing.is_none() && !up.peek_axis.running() && up.peek_anim.value() > 0.35 {
+                self.peek(up).map(|(_, _, _, card)| (card, 16.0))
+            } else {
+                None
+            }
+        } else if self.part && up.magnify && up.drag.is_none() && !up.hiding && !self.glass_moving(up) {
+            self.under(up).map(|i| (self.name_rect(up, i), NAME_RADIUS))
         } else {
             None
         };
         (x, width, depth, card)
+    }
+
+    /// A peek card is drawn (view_up): opening, open or closing.
+    fn peek_shown(&self, up: &Up) -> bool {
+        up.peek.as_ref().and_then(|(key, _)| self.app(key)).is_some_and(App::running)
+    }
+
+    /// The name's bubble over icon `i`, with its arrow, as view_up lays it,
+    /// and two pixels around: lume-comp cuts the part to what is drawn.
+    fn name_rect(&self, up: &Up, i: usize) -> Rectangle {
+        let l = self.layout_now(up);
+        let slot = l.slots[i];
+        let centre = slot.x + slot.size / 2.0;
+        let room = self.name_room();
+        let bubble = self.measure_name(&self.apps[i].name) + 2.0 * NAME_PAD;
+        let off = self.tip_off();
+        let screen_h = self.height(&up.output);
+        let layer_w = self.sidebar_layer_w(&up.output);
+        let side_h = TIP_H.max(ARROW_LONG);
+        let across = |c: f32| (c - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
+        let rect = match self.position(&up.output) {
+            core::DockPosition::Bottom => {
+                let x = (centre - NAME_ROOM / 2.0).clamp(8.0, (self.width(&up.output) - NAME_ROOM - 8.0).max(8.0));
+                let w = bubble.min(NAME_ROOM);
+                let bottom = self.layer_h() - BOTTOM - off;
+                Rectangle::new(Point::new(x + (NAME_ROOM - w) / 2.0, bottom - TIP_H - room), Size::new(w, TIP_H + room))
+            }
+            core::DockPosition::Left => {
+                Rectangle::new(Point::new((BOTTOM + off).round(), across(centre)), Size::new(room + bubble, TIP_H))
+            }
+            core::DockPosition::Right => {
+                let tip_w = (layer_w - BOTTOM - off - 8.0).clamp(80.0, NAME_ROOM);
+                let tip_x = (layer_w - BOTTOM - off - tip_w).max(8.0).round();
+                let w = (room + bubble).min(tip_w);
+                Rectangle::new(Point::new(tip_x + tip_w - w, across(centre)), Size::new(w, TIP_H))
+            }
+        };
+        Rectangle::new(
+            Point::new(rect.x - 2.0, rect.y - 2.0),
+            Size::new(rect.width + 4.0, rect.height + 4.0),
+        )
+    }
+
+    /// How far the name's arrow reaches past its bubble: one pixel over its
+    /// edge on an opaque bubble, right at it on the material (a see-through
+    /// card twice over would be darker there).
+    fn name_room(&self) -> f32 {
+        if self.part { ARROW_DEEP } else { ARROW_DEEP - 1.0 }
+    }
+
+    /// The width of `name` in the bubble's text, measured once per name.
+    fn measure_name(&self, name: &str) -> f32 {
+        use cosmic::iced::advanced::text::{self as core_text, Paragraph as _};
+        if let Some((known, w)) = self.name_width.borrow().as_ref()
+            && known == name
+        {
+            return *w;
+        }
+        let style = lume_ui::text::Style::Callout;
+        let paragraph = <cosmic::Renderer as core_text::Renderer>::Paragraph::with_text(core_text::Text {
+            content: name,
+            bounds: Size::INFINITE,
+            size: cosmic::iced::Pixels(style.size()),
+            line_height: core_text::LineHeight::Absolute(cosmic::iced::Pixels(style.line_height())),
+            font: style.font(),
+            align_x: core_text::Alignment::Left,
+            align_y: cosmic::iced::alignment::Vertical::Top,
+            shaping: core_text::Shaping::Advanced,
+            wrapping: core_text::Wrapping::None,
+            ellipsize: core_text::Ellipsize::None,
+        });
+        let w = paragraph.min_bounds().width.ceil();
+        *self.name_width.borrow_mut() = Some((name.to_string(), w));
+        w
     }
 
     /// What [`Overlay::blur_region`] depends on, hashed: equal keys, the same
@@ -818,6 +927,8 @@ impl Dock {
             Some(up) if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) => 1u8.hash(&mut h),
             Some(up) => {
                 2u8.hash(&mut h);
+                // Where the card's glass goes: the plate's region or the material's.
+                self.part.hash(&mut h);
                 let (x, width, depth, card) = self.glass_parts(up);
                 (self.position(&up.output) as u8).hash(&mut h);
                 // The plate's region is made of its rounded rectangle and corner, and of nothing
@@ -1739,10 +1850,32 @@ impl Overlay for Dock {
         Some(self.glass_key(self.up.as_ref().filter(|u| u.output == output)))
     }
 
+    /// The menu, the still peek card and the still name, with the popups'
+    /// material: made at [`Dock::glass_key`] as the plate's glass, so never
+    /// again during a hover nor while a card glides.
+    fn material_region(&self, output: &str) -> Vec<Rectangle> {
+        let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
+            return Vec::new();
+        };
+        if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) {
+            return Vec::new();
+        }
+        self.part_region(up)
+    }
+
+    /// The material on or off, or lume-comp's come or gone: the cards follow
+    /// at once, not at the Dock's next message. Off, the key changes with
+    /// [`Dock::part`], the sync sends the part empty and the cards paint
+    /// opaque with no material region left under them.
+    fn on_look(&mut self, look: &Look) {
+        self.part = part_on(look);
+    }
+
     fn on_services(&mut self, changed: &'static str, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         if changed != "hypr" {
             return Task::none();
         }
+        self.part = part_on(&cx.shared.look);
         let st = &cx.shared.sv.hypr;
         let prev_up_pos = self.up.as_ref().map(|u| self.position(&u.output));
         self.hypr_monitors = st.monitors.clone();
@@ -1804,6 +1937,7 @@ impl Overlay for Dock {
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
         let animations = cx.shared.animations;
         self.still = !animations;
+        self.part = part_on(&cx.shared.look);
         match msg {
             Msg::Dwell(wait, output) => {
                 if self.dwell.as_ref().is_some_and(|(_, n)| *n == wait) && self.monitors.contains(&output) {
@@ -2483,6 +2617,10 @@ impl Dock {
         use cosmic::iced::Alignment;
 
         let look = &shared.look;
+        // The cards over the plate (menu, peek, name): of the popups'
+        // material at their own tone when lume-comp gives them its glass.
+        let part_look = if self.part { super::tone::look_for(PART, look) } else { None };
+        let card_look = part_look.as_ref().unwrap_or(look);
         let pos = self.position(&up.output);
         let l = self.layout_now(up);
         let layer_h = self.layer_h();
@@ -2635,7 +2773,7 @@ impl Dock {
             pin(container(el).width(width).center_x(width).height(h).align_bottom(h)).x(x).into()
         };
         if let Some((app, centre)) = up.menu.as_ref().and_then(|(key, c)| Some((self.app(key)?, *c))) {
-            let menu_el = menu(app, look, &up.plate);
+            let menu_el = menu(app, card_look, &up.plate);
             match pos {
                 // Off the fullest icon, which stays grown under the menu (R-F57c B1): where
                 // menu_rect has its glass.
@@ -2675,7 +2813,7 @@ impl Dock {
             // Geometric hit-test from `up.pointer` avoids mouse_area on_enter/on_exit races
             // and never loses hover across tile borders, badges, or quick action buttons.
             let hovered_addr = peek_hovered_addr(up, app, &widths, thumb_h, draw_x, draw_y);
-            let card_el = self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, look, &shared.sv.hypr);
+            let card_el = self.windows_card(app, &widths, thumb_h, card.width, hovered_addr, card_look, &shared.sv.hypr);
             // Always keep `widget::motion` in the tree so finishing the animation never tears down
             // child widget state or drops hover/press tracking.
             let animated: Element<'a, Msg> =
@@ -2685,20 +2823,40 @@ impl Dock {
             // The app's name in a bubble with an arrow at the icon, TIP_AIR off
             // the icon at its fullest under the glass, so it never moves away
             // from the dock while the glass works: only along it, with the icon.
-            let (bg, edge) = (Color { a: 1.0, ..look.card.bg }, look.card.edge);
-            let name = container(
+            // On the material the bubble is a card of it (rim, wire and contact
+            // shadows, as kit::card_frame) and its arrow is of the same card;
+            // otherwise opaque, as before.
+            let glass = card_look.glass.filter(|_| part_look.is_some());
+            let (bg, edge) = match glass {
+                Some(_) => (card_look.card.bg, card_look.card.frame.outer),
+                None => (Color { a: 1.0, ..look.card.bg }, look.card.edge),
+            };
+            let text = container(
                 lume_ui::text::callout(self.apps[i].name.clone())
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(look.fg)),
+                    .class(cosmic::style::Text::Color(card_look.fg)),
             )
-            .padding([0, 10])
+            .padding([0.0, NAME_PAD])
             .height(TIP_H)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: 9.0.into(), width: 1.0, color: edge },
-                ..Default::default()
-            })));
+            .align_y(Alignment::Center);
+            let name: Element<'a, Msg> = match glass {
+                Some(g) => lume_ui::frame::framed(
+                    text,
+                    card_look.card.bg,
+                    NAME_RADIUS,
+                    card_look.card.frame,
+                    kit::card_shadow(card_look),
+                )
+                .and_shadow(g.contact[1])
+                .into(),
+                None => text
+                    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                        background: Some(bg.into()),
+                        border: Border { radius: NAME_RADIUS.into(), width: 1.0, color: edge },
+                        ..Default::default()
+                    })))
+                    .into(),
+            };
             let arrow = |to: glyphs::Toward| {
                 let (w, h) = match to {
                     glyphs::Toward::Down => (ARROW_LONG, ARROW_DEEP),
@@ -2708,7 +2866,7 @@ impl Dock {
             };
             // The bubble sets the size; the arrow lies 1 px over its edge.
             let bubble = |to: glyphs::Toward| -> Element<'a, Msg> {
-                let room = ARROW_DEEP - 1.0;
+                let room = self.name_room();
                 match to {
                     glyphs::Toward::Down => stack![
                         cosmic::iced::widget::column![name, widget::Space::new().height(room)].align_x(Alignment::Center),
@@ -2735,7 +2893,7 @@ impl Dock {
             let side_h = TIP_H.max(ARROW_LONG);
             match pos {
                 core::DockPosition::Bottom => {
-                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, 320.0, off - plate_h));
+                    layers.push(over_bottom(bubble(glyphs::Toward::Down), centre, NAME_ROOM, off - plate_h));
                 }
                 core::DockPosition::Left => {
                     let tip_x = (BOTTOM + off).round();
@@ -2743,7 +2901,7 @@ impl Dock {
                     layers.push(pin(bubble(glyphs::Toward::Left)).x(tip_x).y(tip_y).into());
                 }
                 core::DockPosition::Right => {
-                    let tip_w = (layer_w - BOTTOM - off - 8.0).clamp(80.0, 320.0);
+                    let tip_w = (layer_w - BOTTOM - off - 8.0).clamp(80.0, NAME_ROOM);
                     let tip_x = (layer_w - BOTTOM - off - tip_w).max(8.0).round();
                     let tip_y = (centre - side_h / 2.0).clamp(8.0, (screen_h - side_h - 8.0).max(8.0)).round();
                     layers.push(
@@ -3233,6 +3391,16 @@ fn plate_light(
 
 /// The corners of a plate `depth` deep: a third of it, the circle closest to the reference's
 /// continuous corner (PLATE_ROUND).
+/// Whether the Dock's cards are of the popups' material: lume-comp gives a
+/// part of a surface its popups' glass, and the material is on in `look`
+/// (what `tone::look_for` asks, without working the look out: this is asked
+/// on every update).
+fn part_on(look: &Look) -> bool {
+    motion::is_material_supported()
+        && look.popup_opacity.is_some()
+        && lume_ui::palette::is_tinted_namespace(PART)
+}
+
 fn radius_for(depth: f32) -> f32 {
     (PLATE_ROUND * depth).round()
 }
@@ -4043,6 +4211,109 @@ mod tests {
         let (cx, cw) = ends(&with_menu[rest.len()..]);
         assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
         assert_ne!(dock.glass_key(Some(&up)), rest_key);
+    }
+
+    /// With the popups' material (F70) the cards over the plate are a part
+    /// of the layer of that material (`set_material_region`): the plate's own
+    /// glass is the plate's and nothing else, without a gap, menu or no menu;
+    /// the part is the menu, the still peek card or the still name. During a
+    /// hover, and while a peek card glides, neither changes: nothing is sent.
+    #[test]
+    fn the_cards_over_the_plate_are_the_materials_part() {
+        let mut dock = Dock {
+            apps: (0..8)
+                .map(|i| App {
+                    key: format!("app{i}"),
+                    class: format!("app{i}"),
+                    name: format!("Application {i}"),
+                    entry: None,
+                    windows: if i == 3 {
+                        vec![hypr::Client { address: "0x3".into(), class: "app3".into(), mapped: true, size: [800, 600], ..Default::default() }]
+                    } else {
+                        Vec::new()
+                    },
+                    pinned: true,
+                })
+                .collect(),
+            part: true,
+            ..Default::default()
+        };
+        let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+        let plate = dock.layout(&up.output, None);
+        let snug = super::super::overlay::snug_blur_rects(
+            dock.glass_plate_rect(&up.output, plate.x, plate.width, plate.depth),
+            radius_for(plate.depth),
+        );
+        assert_eq!(dock.glass_region(&up), snug);
+        assert!(dock.part_region(&up).is_empty());
+        let rest_key = dock.glass_key(Some(&up));
+
+        // Under the pointer: while the icons go, the same region and key; once
+        // they stop, the name has the material, the plate keeps its own glass.
+        up.magnify = true;
+        let plate_top = dock.layer_h() - BOTTOM - plate.depth;
+        for px in [480.0, 520.0, 600.0, 680.0] {
+            up.pointer = Some(Point::new(px, 1000.0));
+            let to = dock.glass_to(&up);
+            for k in [0.0, 0.3, 0.9, 0.99] {
+                up.glass = to.iter().map(|g| g * k).collect();
+                assert_eq!(dock.glass_region(&up), snug, "pointer {px}, glass {k}");
+                assert!(dock.part_region(&up).is_empty(), "no name's glass while it goes, pointer {px}, glass {k}");
+                assert_eq!(dock.glass_key(Some(&up)), rest_key, "nothing to send, pointer {px}, glass {k}");
+            }
+            up.glass = to;
+            let i = dock.under(&up).expect("an icon under the pointer");
+            let name = dock.name_rect(&up, i);
+            assert_eq!(dock.part_region(&up), vec![name], "the still name, pointer {px}");
+            assert_eq!(dock.glass_region(&up), snug, "the plate's glass and no more, pointer {px}");
+            assert!(name.y + name.height <= plate_top, "the name over the plate, pointer {px}: {name:?}");
+            assert!(name.width > 2.0 * NAME_PAD + 4.0 && name.x >= 0.0, "pointer {px}: {name:?}");
+            let slot = dock.layout_now(&up).slots[i];
+            let centre = slot.x + slot.size / 2.0;
+            assert!(name.x < centre && centre < name.x + name.width, "over its icon, pointer {px}");
+            let still = dock.glass_key(Some(&up));
+            assert_ne!(still, rest_key, "the name's glass is sent once, pointer {px}");
+            assert_eq!(dock.glass_key(Some(&up)), still, "and not again, pointer {px}");
+        }
+
+        // A peek card gliding or fading: no name, no card glass, nothing sent.
+        up.peek = Some(("app3".into(), 600.0));
+        up.peek_anim = Glide::still(0.2);
+        assert!(dock.part_region(&up).is_empty());
+        assert_eq!(dock.glass_key(Some(&up)), rest_key);
+        up.peek_anim = Glide::still(1.0);
+        let (_, _, _, peek) = dock.peek(&up).expect("app3 runs");
+        assert_eq!(dock.part_region(&up), vec![peek], "the still peek card");
+        assert_eq!(dock.glass_region(&up), snug);
+        up.peek = None;
+
+        // The menu: the part; the plate's glass the same, with no gap.
+        up.menu = Some(("app2".into(), 600.0));
+        let card = dock.menu_rect(&up.output, &dock.apps[2], 600.0);
+        assert_eq!(dock.glass_region(&up), snug, "the menu's card is not in the plate's glass");
+        assert_eq!(dock.part_region(&up), vec![card]);
+        let menu_key = dock.glass_key(Some(&up));
+        assert_ne!(menu_key, rest_key);
+        dock.up = Some(up);
+        assert_eq!(dock.material_region("DP-1"), vec![card]);
+        assert!(dock.material_region("HDMI-A-1").is_empty(), "not up there");
+
+        // Without the material (an older lume-comp, or the material off): the
+        // menu's glass is the plate's, as before, and there is no part. The
+        // new look says so at once (`Overlay::on_look`), with the Dock still:
+        // the part goes out empty, its key with it.
+        dock.on_look(&Look::new_with_blur(false, Color::from_rgb(0.24, 0.52, 0.75), 1.0, true));
+        assert!(!dock.part, "the cards paint opaque: no part");
+        assert!(dock.material_region("DP-1").is_empty(), "no material region left under them");
+        let mut up = dock.up.take().expect("up");
+        assert!(dock.part_region(&up).is_empty());
+        let mine = dock.glass_region(&up);
+        assert!(mine.starts_with(&snug) && mine.len() > snug.len(), "the menu in the plate's glass");
+        assert_ne!(dock.glass_key(Some(&up)), menu_key, "the region is sent again");
+        up.menu = None;
+        up.glass = dock.glass_to(&up);
+        assert!(dock.part_region(&up).is_empty(), "no name's glass without the material");
+        assert_eq!(dock.glass_region(&up), snug);
     }
 
     /// The plate's glass goes right up to its rounded edge, at rest and

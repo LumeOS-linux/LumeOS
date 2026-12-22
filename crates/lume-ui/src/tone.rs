@@ -245,6 +245,9 @@ mod tests {
         assert!(look_for("lume_bar", &on).is_some(), "the top bar");
         assert!(look_for("lume_desktop_widget", &on).is_some(), "the widgets");
         assert!(look_for("lume_dock", &on).is_none());
+        assert!(look_for("lume_dock/part", &on).is_some(), "the Dock's cards");
+        assert!(look_for("lume_launchpad/part", &on).is_some(), "the launchpad's folders and menu");
+        assert!(look_for("lume_dock/part", &off).is_none(), "material off");
         assert!(look_for("lume_island", &on).is_none());
     }
 

@@ -433,13 +433,18 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
         "lume_projection_osd",
         "lume_volume_osd",
         "lume_brightness_osd",
+        "lume_switcher",
+        "lume_ws_preview",
+        "lume_voice",
+        "lume_decorations",
+        "lume_clip_toast",
+        "lume_launcher_rs",
     ];
     const ENDINGS: &[&str] = &["_island", "_popover", "_menu"];
     // Opaque, or over the whole screen (lume-comp's WITHOUT).
     const WITHOUT: &[&str] = &[
         "lume_island",
         "lume_island_banner",
-        "lume_clip_toast",
         "lume_corner_frame",
         "lume_overview",
         "lume_screenshot",
@@ -460,9 +465,14 @@ pub fn is_popup_namespace(namespace: &str) -> bool {
 pub const WIDGET_NAMESPACE: &str = "lume_desktop_widget";
 
 /// The layer surfaces lume-comp tints like the popups and tells a tone
-/// (`popup_tone` of its IPC): the popups and the desktop's widgets.
+/// (`popup_tone` of its IPC): the popups, the desktop's widgets, and the
+/// parts of the material in a surface of its own glass (the Dock's menu, the
+/// launchpad's folders: `lume_surface_motion_v1.set_material_region`), whose
+/// tone is `<namespace>/part`.
 pub fn is_tinted_namespace(namespace: &str) -> bool {
-    namespace == WIDGET_NAMESPACE || is_popup_namespace(namespace)
+    namespace == WIDGET_NAMESPACE
+        || is_popup_namespace(namespace)
+        || namespace.strip_suffix("/part").is_some_and(|of| of.starts_with("lume_") && !of.contains('/'))
 }
 
 /// `a` to `b` by `t`, every channel (straight alpha).
@@ -1060,10 +1070,16 @@ mod popup_material {
             "lume_tray_quit",
             "lume_app_menu",
             "lume_system_menu",
+            "lume_switcher",
+            "lume_ws_preview",
+            "lume_voice",
+            "lume_decorations",
+            "lume_clip_toast",
+            "lume_launcher_rs",
         ] {
             assert!(is_popup_namespace(ns), "{ns}");
         }
-        for ns in ["lume_island", "lume_dock", "lume_clip_toast", "lume_switcher", "lume_overview", "x_menu", WIDGET_NAMESPACE] {
+        for ns in ["lume_island", "lume_island_banner", "lume_dock", "lume_overview", "x_menu", WIDGET_NAMESPACE] {
             assert!(!is_popup_namespace(ns), "{ns}");
         }
         assert!(is_tinted_namespace(WIDGET_NAMESPACE) && is_tinted_namespace("lume_bar"));

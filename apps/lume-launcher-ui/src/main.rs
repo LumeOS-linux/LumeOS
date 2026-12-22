@@ -37,11 +37,32 @@ use cosmic::widget::{self, container, image, mouse_area, svg};
 use cosmic::{Application, Element, executor};
 
 use backend::{BackendTx, Response, Row};
-use lume_ui::palette::FrameColors;
+use lume_ui::palette::{FrameColors, Palette, PopupGlass};
 
 /// lume-comp closes this namespace on a press outside of it (`lume::dismiss`):
 /// renaming it breaks clicking outside.
 const NAMESPACE: &str = "lume_launcher_rs";
+
+/// Whether the session's compositor is lume-comp, which tells the tones.
+static IS_LUME_COMP: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp);
+
+/// lume-comp's tone of the card (F70): as the launcher connects, then as it
+/// changes. Only this namespace's are the launcher's.
+fn popup_tone_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(8, async |mut out| {
+        use cosmic::iced::futures::SinkExt;
+        let mut news = lume_wm::lume_comp::subscribe_popup_tones();
+        while let Some(news) = news.recv().await {
+            if matches!(&news, lume_wm::ToneNews::Tone(tone) if tone.namespace != NAMESPACE) {
+                continue;
+            }
+            if out.send(Message::ToneNews(news)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
 
 // Exact Raycast macOS Tahoe geometry (measured 1:1 from Raycast v2 / macOS Tahoe):
 // 750 × 475 px window, 27 px concentric outer squircle (9 px inset + 18 px pill radius),
@@ -59,8 +80,14 @@ const ICON_SIZE: f32 = 22.0;
 const ICON_RADIUS: f32 = 6.0;
 const PILL_H: f32 = 36.0;
 const PILL_INSET: f32 = 9.0;
-const BOTTOM_PAD: f32 = 54.0;
-const FADE_H: f32 = 60.0;
+/// The footer's own band at the bottom of the body (the macOS Tahoe way):
+/// the pills `PILL_INSET` in from its edges. The list ends above it, so no
+/// row ever shows through the pills.
+const FOOTER_H: f32 = PILL_INSET + PILL_H + PILL_INSET; // 54.0
+/// The list's viewport: the body above the footer's band.
+const LIST_CLIP_H: f32 = BODY_H - FOOTER_H; // 359.0
+/// The soft veil where rows leave the list's viewport at its bottom edge.
+const FADE_H: f32 = 14.0;
 const FAVORITES_SPLIT: usize = 6;
 const BLEED_X: f32 = 32.0;
 const BLEED_TOP: f32 = 32.0;
@@ -70,6 +97,15 @@ const HEIGHT: u32 = (BLEED_TOP + CARD_H + BLEED_BOTTOM) as u32;
 const BAR_H: f64 = 32.0;
 const RADIUS_OUTER: f32 = 27.0;
 const POPOVER_RADIUS: f32 = 18.0;
+/// The floor of the secondary ink's alpha on the popups' material (section
+/// titles, subtitles, kinds, keycaps), light and dark: 0.60 and 0.65 gave
+/// 4.4:1 over a bright wallpaper.
+const SECONDARY_INK_FLOOR: (f32, f32) = (0.68, 0.74);
+/// The selected row's secondary ink on the material, light and dark.
+const SELECTED_SECONDARY_INK: (f32, f32) = (0.76, 0.86);
+/// How much of the bubble's light the selection keeps on the dark tone: its
+/// white 0.17 gave 3:1 under the kind, a light veil under white text.
+const DARK_SELECTION_VEIL: f32 = 0.6;
 
 fn inline_svg(w: u32, h: u32, body: &str) -> svg::Handle {
     let doc = format!(
@@ -281,6 +317,9 @@ struct Launcher {
     icons_pending: std::collections::HashSet<String>,
     icons_failed: std::collections::HashSet<String>,
     look: Look,
+    /// The shell's palette the look comes from: with the popups' material
+    /// (F70) when Settings and lume-comp have it, for [`Launcher::look`].
+    palette: Palette,
     stats: bool,
     focused: bool,
     surface_focused: bool,
@@ -693,6 +732,8 @@ struct SelectionPlate {
     bg: Color,
     edge: Color,
     shadow: Color,
+    /// On the popups' material (F70): a bubble of its glass instead.
+    relief: Option<lume_ui::relief::Relief>,
 }
 
 impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for SelectionPlate {
@@ -751,15 +792,15 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
             return;
         }
         let origin = layout.bounds().position();
+        let bounds = Rectangle { x: origin.x, y: origin.y + plate_screen_y, width: self.width, height: self.height };
+        if let Some(relief) = &self.relief {
+            lume_ui::relief::draw(renderer, bounds, PLATE_RADIUS, relief, s);
+            return;
+        }
         renderer.fill_quad(
             cosmic::iced::core::renderer::Quad {
-                bounds: Rectangle {
-                    x: origin.x,
-                    y: origin.y + plate_screen_y,
-                    width: self.width,
-                    height: self.height,
-                },
-                border: Border { radius: 12.0.into(), width: 1.0, color: self.edge },
+                bounds,
+                border: Border { radius: PLATE_RADIUS.into(), width: 1.0, color: self.edge },
                 shadow: Shadow { color: self.shadow, offset: Vector::new(0.0, 3.0), blur_radius: 12.0 },
                 snap: true,
                 ..cosmic::iced::core::renderer::Quad::default()
@@ -768,6 +809,9 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Selec
         );
     }
 }
+
+/// The selection plate's corners.
+const PLATE_RADIUS: f32 = 12.0;
 
 const OVERSCAN_ROWS: usize = 10;
 const OVERSCAN_PX: f32 = ROW_H * OVERSCAN_ROWS as f32;
@@ -1161,17 +1205,17 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
         // Soft top & bottom fade veils matching Raycast Tahoe:
         // - Top veil activates smoothly as the list scrolls so rows dissolve cleanly
         //   under the search header without dimming the first section title at rest.
-        // - Bottom veil only renders when rows actually reach into the bottom pill zone,
-        //   skipping the gradient shader completely on short search results.
+        // - Bottom veil only renders when rows run on past the list's viewport,
+        //   over the last few pixels above the footer's band, skipping the
+        //   gradient shader completely on short search results.
         // Drawn in a single layer above the rows layer so both gradients sit over
-        // text and icons while still sitting beneath the floating bottom pills.
+        // text and icons.
         let top_veil_strength = ((scroll - 4.0) / 14.0).clamp(0.0, 1.0);
-        let needs_bottom_veil = self.content_bottom - scroll > self.height - FADE_H;
+        let needs_bottom_veil = self.content_bottom - scroll > self.clip_h;
         if (top_veil_strength > 0.01 || needs_bottom_veil)
             && let Some(body_clip) = bounds.intersection(viewport)
         {
             let fade_plate = self.fade_plate;
-            let inner_r = RADIUS_OUTER - 1.0;
             renderer.with_layer(body_clip, |renderer| {
                 if top_veil_strength > 0.01 {
                     let top_a = fade_plate.a * 0.88 * top_veil_strength;
@@ -1203,13 +1247,9 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
                         cosmic::iced::core::renderer::Quad {
                             bounds: Rectangle {
                                 x: bounds.x + 1.0,
-                                y: bounds.y + self.height - 1.0 - FADE_H,
+                                y: bounds.y + self.clip_h - FADE_H,
                                 width: (bounds.width - 2.0).max(0.0),
                                 height: FADE_H,
-                            },
-                            border: Border {
-                                radius: [0.0, 0.0, inner_r, inner_r].into(),
-                                ..Default::default()
                             },
                             ..cosmic::iced::core::renderer::Quad::default()
                         },
@@ -1382,6 +1422,11 @@ struct Look {
     selection: Color,
     selection_edge: Color,
     selection_shadow: Color,
+    /// The selected row's secondary ink (its subtitle and kind), stronger
+    /// than `sub` and `kind`: the selection's veil sits under it.
+    sel_sub: Color,
+    /// On the popups' material: the selection, a bubble of its glass.
+    selection_relief: Option<lume_ui::relief::Relief>,
     header_rule: Color,
     hover: Color,
     shadow: Color,
@@ -1397,11 +1442,78 @@ struct Look {
     pill_fill: Color,
     pill_edge: Color,
     pill_shadow: Color,
+    /// The popups' material (F70), at the card's tone: None off it.
+    glass: Option<PopupGlass>,
+}
+
+/// The shell's palette from `inputs`, with the popups' material when on.
+fn palette_of(inputs: &lume_ui::theme::Inputs) -> Palette {
+    Palette::new_with_blur(inputs.dark, inputs.accent, inputs.shell_opacity, inputs.blur_enabled)
+        .with_popup_material(inputs.popup_opacity)
 }
 
 impl Look {
-    fn read() -> Look {
-        let inputs = lume_ui::theme::read();
+    /// The card on the popups' material (F70): `p` is the shell's palette at
+    /// the card's tone (`tone::look_for`). Its gray at Popup transparency, the
+    /// material's ink, rules and veils; the selected row, the keycaps and the
+    /// pills are bubbles of the same glass.
+    fn glass(p: &Palette) -> Option<Look> {
+        let g = p.glass?;
+        let t = g.tone.clamp(0.0, 1.0);
+        let lerp = |(light, dark): (f32, f32)| light + (dark - light) * t;
+        // The card is glass: the wallpaper shows through it, so the
+        // material's secondary ink gets a floor here, and the selected row's
+        // a stronger one (WCAG 4.5:1 on the VM's worst wallpaper, F70).
+        let secondary = Color { a: p.fg_subtle.a.max(lerp(SECONDARY_INK_FLOOR)), ..p.fg_subtle };
+        let sel_sub = Color { a: lerp(SELECTED_SECONDARY_INK), ..p.fg };
+        // On the dark tone the selection's veil lightens less than the
+        // material's bubble, so the text on it keeps its contrast.
+        let veil = 1.0 - (1.0 - DARK_SELECTION_VEIL) * t;
+        let selection_relief = lume_ui::relief::Relief {
+            fill: g.bubble.fill.map(|c| Color { a: c.a * veil, ..c }),
+            ..g.bubble
+        };
+        Some(Look {
+            dark: p.dark,
+            accent: p.accent,
+            plate: p.card.bg,
+            fg: p.fg,
+            sub: secondary,
+            section: secondary,
+            kind: secondary,
+            selection: selection_relief.fill[0],
+            selection_edge: g.bubble.ring,
+            selection_shadow: g.contact[0].color,
+            sel_sub,
+            selection_relief: Some(selection_relief),
+            header_rule: g.divider,
+            hover: g.hover,
+            shadow: g.contact[0].color,
+            glyph_bg: g.disc.fill[1],
+            frame: p.card.frame,
+            pop_frame: p.card.frame,
+            kbd_bg: g.bubble.fill[1],
+            kbd_border: g.bubble.ring,
+            kbd_fg: secondary,
+            pop_bg: p.card.bg,
+            pop_divider: g.separator,
+            pill_fill: g.bubble.fill[1],
+            pill_edge: g.bubble.ring,
+            pill_shadow: g.contact[0].color,
+            glass: Some(g),
+        })
+    }
+
+    /// The card's shadows: the material's two short contact ones on it, the
+    /// wide one off it (`offset` down, `blur` wide).
+    fn shadows(&self, offset: f32, blur: f32) -> (Shadow, Option<Shadow>) {
+        match self.glass {
+            Some(g) => (g.contact[0], Some(g.contact[1])),
+            None => (Shadow { color: self.shadow, offset: Vector::new(0.0, offset), blur_radius: blur }, None),
+        }
+    }
+
+    fn read(inputs: &lume_ui::theme::Inputs) -> Look {
         let accent = inputs.accent;
         let dark = inputs.dark;
         let alpha = lume_ui::palette::popup_alpha(inputs.shell_opacity, inputs.blur_enabled);
@@ -1424,6 +1536,8 @@ impl Look {
                 selection: Color::from_rgb8(0x26, 0x2C, 0x38),
                 selection_edge: w(0.11),
                 selection_shadow: b(0.32),
+                sel_sub: w(0.86),
+                selection_relief: None,
                 header_rule: w(0.075),
                 hover: w(0.048),
                 shadow: b(0.56),
@@ -1438,6 +1552,7 @@ impl Look {
                 pill_fill: Color::from_rgba(0.141, 0.161, 0.204, pill_alpha),
                 pill_edge: w(0.16),
                 pill_shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.46),
+                glass: None,
             }
         } else {
             let plate = Color::from_rgba(0.953, 0.961, 0.973, alpha); // #F3F5F8 Tahoe Light canvas so pure white selection card pops with depth
@@ -1455,6 +1570,8 @@ impl Look {
                 selection: Color::WHITE,
                 selection_edge: Color::from_rgba(0.059, 0.090, 0.165, 0.075),
                 selection_shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.095),
+                sel_sub: Color::from_rgba(0.078, 0.094, 0.129, 0.76),
+                selection_relief: None,
                 header_rule: Color::from_rgba(0.059, 0.090, 0.165, 0.075),
                 hover: b(0.032),
                 shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.24),
@@ -1469,6 +1586,7 @@ impl Look {
                 pill_fill: Color::from_rgba(1.0, 1.0, 1.0, pill_alpha),
                 pill_edge: light_border,
                 pill_shadow: Color::from_rgba(0.059, 0.090, 0.165, 0.14),
+                glass: None,
             }
         }
     }
@@ -1510,6 +1628,9 @@ enum Message {
     Dismiss,
     Nop,
     Frame,
+    ToneNews(lume_wm::ToneNews),
+    /// A frame of the card turning from one tone to the other.
+    ToneFrame,
 }
 
 impl Application for Launcher {
@@ -1528,6 +1649,7 @@ impl Application for Launcher {
 
     fn init(core: Core, open_at_boot: bool) -> (Self, Task<Message>) {
         let animations_enabled = lume_ui::anim::shell_animations();
+        let inputs = lume_ui::theme::read();
         (
             Self {
                 core,
@@ -1553,7 +1675,8 @@ impl Application for Launcher {
                 icons: HashMap::new(),
                 icons_pending: Default::default(),
                 icons_failed: Default::default(),
-                look: Look::read(),
+                look: Look::read(&inputs),
+                palette: palette_of(&inputs),
                 stats: std::env::var_os("LUME_LAUNCHER_STATS").is_some(),
                 focused: false,
                 surface_focused: false,
@@ -1593,6 +1716,13 @@ impl Application for Launcher {
                 Subscription::none()
             },
             lume_ui::theme::subscription().map(|_| Message::ThemeChanged),
+            if *IS_LUME_COMP { Subscription::run(popup_tone_stream) } else { Subscription::none() },
+            // The card turning to another tone draws every frame of its 150 ms.
+            if is_open && lume_ui::tone::turning() {
+                lume_ui::anim::frames().map(|_| Message::ToneFrame)
+            } else {
+                Subscription::none()
+            },
             Subscription::run(backend::ipc_server),
             Subscription::run(backend::worker),
             if self.window.is_some() && !self.window_drawn {
@@ -1644,7 +1774,7 @@ impl Application for Launcher {
     }
 
     fn system_theme_update(&mut self, keys: &[&'static str], new: &cosmic::cosmic_theme::Theme) -> Task<Message> {
-        self.look = Look::read();
+        self.read_look();
         if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
             self.send_icon_theme(&new.icon_theme);
         }
@@ -1652,15 +1782,15 @@ impl Application for Launcher {
     }
 
     fn system_theme_mode_update(&mut self, _keys: &[&'static str], _new: &cosmic::cosmic_theme::ThemeMode) -> Task<Message> {
-        self.look = Look::read();
+        self.read_look();
         Task::none()
     }
 
     fn style(&self) -> Option<cosmic::iced::theme::Style> {
         Some(cosmic::iced::theme::Style {
             background_color: Color::TRANSPARENT,
-            text_color: self.look.fg,
-            icon_color: self.look.fg,
+            text_color: self.look().fg,
+            icon_color: self.look().fg,
         })
     }
 
@@ -2042,7 +2172,7 @@ impl Application for Launcher {
             }
             Message::DecodeIcons => self.decode_missing_icons(),
             Message::ThemeChanged => {
-                self.look = Look::read();
+                self.read_look();
                 self.animations_enabled = lume_ui::anim::shell_animations();
                 self.scroll_anim.set_enabled(self.animations_enabled);
                 self.plate_anim.set_enabled(self.animations_enabled);
@@ -2061,6 +2191,24 @@ impl Application for Launcher {
                 }
             }
             Message::WarmDone => self.finish_warm_up(),
+            // The card's tone, as lume-comp measures what is behind it (F70).
+            Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
+                lume_ui::tone::set(&tone.namespace, tone.dark, Duration::from_millis(tone.fade_ms));
+                Task::none()
+            }
+            // lume-comp came or went: whether it has the material, and every
+            // tone told again. Only once it has it is the approved opacity
+            // written where settings.json has none yet (as the bar does).
+            Message::ToneNews(lume_wm::ToneNews::Material(has)) => {
+                lume_ui::tone::forget_all();
+                lume_ui::tone::confirm(has);
+                if has && lume_shell_core::popup_glass::seed(&lume_settings_core::store::default_path()) {
+                    eprintln!("[lume-launcher-ui] popup material on");
+                }
+                self.read_look();
+                Task::none()
+            }
+            Message::ToneFrame => Task::none(),
             Message::WindowDrawn(id) => {
                 if self.window == Some(id) {
                     self.window_drawn = true;
@@ -2078,7 +2226,7 @@ impl Application for Launcher {
         if Some(id) != self.window {
             return widget::Space::new().into();
         }
-        let look = self.look;
+        let look = self.look();
 
         // ── 1. HEADER (62 px, seamless — zero bottom divider) ──────────────
         let leading: Element<'_, Message> = if self.mode == Mode::Apps {
@@ -2146,6 +2294,10 @@ impl Application for Launcher {
             .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
             .padding(0)
             .width(Length::Fill);
+        // On the popups' material the field writes in its ink, at the card's
+        // tone (libcosmic's takes the system theme's, and paints a plate
+        // under the pointer).
+        let input = if look.glass.is_some() { input.style(glass_input(look)) } else { input };
 
         let right_hint: Element<'_, Message> = if !self.query.is_empty() {
             let sub = look.sub;
@@ -2210,9 +2362,8 @@ impl Application for Launcher {
 
         let list_area: Element<'_, Message> = if !rows.is_empty() || calc_val.is_some() {
             let s = self.scale.max(0.5);
-            // Clip list 10 px above the bottom edge so no row ever reaches the
-            // outer 27 px corner arc (at y = 10 px from bottom, arc x = 6.0 px < ROW_INSET 8 px).
-            let list_clip_h = BODY_H - 10.0;
+            // The list ends at the footer's band: no row ever runs under the pills.
+            let list_clip_h = LIST_CLIP_H;
             let max_scroll = self.max_scroll();
             let content_bottom = if !rows.is_empty() {
                 calc_h + self.row_y(rows.len() - 1) + ROW_H
@@ -2260,6 +2411,7 @@ impl Application for Launcher {
                         bg: look.selection,
                         edge: look.selection_edge,
                         shadow: look.selection_shadow,
+                        relief: look.selection_relief,
                     }),
                 );
             }
@@ -2429,6 +2581,15 @@ impl Application for Launcher {
                 ..Default::default()
             })));
 
+        // The footer's band starts at a hairline like the header's.
+        let footer_rule = column![
+            widget::Space::new().height(LIST_CLIP_H),
+            container(widget::Space::new())
+                .width(Length::Fill)
+                .height(1.0)
+                .class(fill(header_rule, 0.0)),
+        ];
+
         // Anchor bottom-left circle and bottom-right capsule concentrically at 9px inset
         let bottom_overlay = container(
             row![circle_btn, widget::Space::new().width(Length::Fill), action_capsule].align_y(Alignment::End),
@@ -2438,7 +2599,7 @@ impl Application for Launcher {
         .padding(Padding { top: 0.0, right: PILL_INSET, bottom: PILL_INSET, left: PILL_INSET })
         .align_y(Alignment::End);
 
-        let mut body_layers: Vec<Element<'_, Message>> = vec![list_area, bottom_overlay.into()];
+        let mut body_layers: Vec<Element<'_, Message>> = vec![list_area, footer_rule.into(), bottom_overlay.into()];
 
         // Optional Popovers (Modes on bottom-left, Actions on bottom-right)
         match self.popover {
@@ -2485,6 +2646,7 @@ impl Application for Launcher {
             .height(CARD_H)
             .clip(true);
 
+        let (shadow, also) = look.shadows(14.0, 28.0);
         let card = lume_ui::frame::framed(
             container(card_inner).width(CARD_W).height(CARD_H).class(cosmic::style::Container::Custom(Box::new(
                 move |_| container::Style { text_color: Some(look.fg), icon_color: Some(look.fg), ..Default::default() },
@@ -2492,8 +2654,12 @@ impl Application for Launcher {
             look.plate,
             RADIUS_OUTER,
             look.frame,
-            Shadow { color: look.shadow, offset: Vector::new(0.0, 14.0), blur_radius: 28.0 },
+            shadow,
         );
+        let card = match also {
+            Some(also) => card.and_shadow(also),
+            None => card,
+        };
 
         let animated_card: Element<'_, Message> = Element::new(LauncherMotion {
             content: mouse_area(card).on_press(Message::Nop).into(),
@@ -2510,6 +2676,34 @@ impl Application for Launcher {
         )
         .on_press(Message::Dismiss)
         .into()
+    }
+}
+
+/// The search field on the popups' material: bare on the card, its text,
+/// placeholder and selection the material's.
+fn glass_input(look: Look) -> cosmic::theme::TextInput {
+    let (fg, hint, accent) = (look.fg, look.sub, look.accent);
+    let state = move || {
+        Box::new(move |_: &cosmic::Theme| cosmic::widget::text_input::Appearance {
+            background: Color::TRANSPARENT.into(),
+            border_radius: 0.0.into(),
+            border_width: 0.0,
+            border_offset: None,
+            border_color: Color::TRANSPARENT,
+            icon_color: None,
+            text_color: Some(fg),
+            placeholder_color: hint,
+            selected_text_color: Color::WHITE,
+            selected_fill: accent,
+            label_color: fg,
+        }) as Box<dyn Fn(&cosmic::Theme) -> cosmic::widget::text_input::Appearance>
+    };
+    cosmic::theme::TextInput::Custom {
+        active: state(),
+        error: state(),
+        hovered: state(),
+        focused: state(),
+        disabled: state(),
     }
 }
 
@@ -2625,11 +2819,12 @@ impl Launcher {
         if n == 0 {
             return calc_h;
         }
-        calc_h + self.row_y(n - 1) + ROW_H + BOTTOM_PAD
+        calc_h + self.row_y(n - 1) + ROW_H
     }
 
+    /// Scrolled to the end, the last row sits right on the footer's band.
     fn max_scroll(&self) -> f32 {
-        (self.content_height() - BODY_H).max(0.0)
+        (self.content_height() - LIST_CLIP_H).max(0.0)
     }
 
     fn primary_action_label(&self) -> &'static str {
@@ -2979,6 +3174,20 @@ impl Launcher {
         }
     }
 
+    /// The theme, the accent, the opacities and the popups' material, read
+    /// again.
+    fn read_look(&mut self) {
+        let inputs = lume_ui::theme::read();
+        self.look = Look::read(&inputs);
+        self.palette = palette_of(&inputs);
+    }
+
+    /// The card's look now: of the popups' material at its tone (F70) when
+    /// it is on, else the launcher's own.
+    fn look(&self) -> Look {
+        lume_ui::tone::look_for(NAMESPACE, &self.palette).and_then(|p| Look::glass(&p)).unwrap_or(self.look)
+    }
+
     fn hide(&mut self) -> Task<Message> {
         self.open_at_boot = false;
         if self.window.is_none() {
@@ -3016,6 +3225,9 @@ impl Launcher {
         if should_refresh {
             self.send_query();
         }
+        // Its layer gone, it opens again in the shell's tone until lume-comp
+        // measures it again, as lume-comp's glass does.
+        lume_ui::tone::forget(NAMESPACE);
         destroy_layer_surface(id)
     }
 
@@ -3126,11 +3338,11 @@ impl Launcher {
         let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         let top = calc_h + self.row_y(s);
         let bottom = top + ROW_H;
-        // Keep selected row clear of top section header and bottom floating pills
+        // Keep selected row clear of top section header and of the footer's band
         if top < next_scroll_target + SECTION_H {
             next_scroll_target = (top - SECTION_H).max(0.0);
-        } else if bottom > next_scroll_target + BODY_H - BOTTOM_PAD {
-            next_scroll_target = (bottom - (BODY_H - BOTTOM_PAD)).clamp(0.0, self.max_scroll());
+        } else if bottom > next_scroll_target + LIST_CLIP_H {
+            next_scroll_target = (bottom - LIST_CLIP_H).clamp(0.0, self.max_scroll());
         }
         let target_y = self.target_plate_y();
         if next_scroll_target > 0.0 {
@@ -3188,6 +3400,8 @@ impl Launcher {
         };
 
         // Single-line horizontal Raycast Tahoe content: Title (canonical WEIGHT_ROW) + inline muted subtitle
+        // (on the selected row, stronger: the selection's veil sits under it)
+        let (sub_color, kind_color) = if is_selected { (look.sel_sub, look.sel_sub) } else { (look.sub, look.kind) };
         let title_font = cosmic::iced::Font {
             weight: lume_ui::text::WEIGHT_ROW,
             ..lume_ui::text::Style::Body.font()
@@ -3202,7 +3416,7 @@ impl Launcher {
         if !r.sub.is_empty() && r.sub != r.name {
             main_items.push(
                 lume_ui::text::body(r.sub.as_str())
-                    .class(cosmic::style::Text::Color(look.sub))
+                    .class(cosmic::style::Text::Color(sub_color))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
             );
@@ -3212,11 +3426,7 @@ impl Launcher {
             .clip(true);
 
         // Right-aligned kind label + contextual action button on hover/selection
-        let kind_color = if is_selected {
-            if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.56) } else { Color::from_rgba(0.08, 0.09, 0.10, 0.58) }
-        } else {
-            look.kind
-        };
+
         let mut right_items: Vec<Element<'a, Message>> = vec![
             lume_ui::text::callout(kind_label(r))
                 .class(cosmic::style::Text::Color(kind_color))
@@ -3404,15 +3614,13 @@ impl Launcher {
 }
 
 fn popover_shell<'a>(content: Element<'a, Message>, width: f32, look: Look) -> Element<'a, Message> {
-    mouse_area(lume_ui::frame::framed(
-        container(content).width(width),
-        look.pop_bg,
-        POPOVER_RADIUS,
-        look.pop_frame,
-        Shadow { color: look.shadow, offset: Vector::new(0.0, 12.0), blur_radius: 26.0 },
-    ))
-    .on_press(Message::Nop)
-    .into()
+    let (shadow, also) = look.shadows(12.0, 26.0);
+    let card = lume_ui::frame::framed(container(content).width(width), look.pop_bg, POPOVER_RADIUS, look.pop_frame, shadow);
+    let card = match also {
+        Some(also) => card.and_shadow(also),
+        None => card,
+    };
+    mouse_area(card).on_press(Message::Nop).into()
 }
 
 /// Evaluates simple Spotlight arithmetic expressions (`+ - * / ()`), returning a
@@ -3610,6 +3818,170 @@ mod tests {
     impl Drop for TestClock {
         fn drop(&mut self) {
             cosmic::iced::widget::scroll_motion::set_test_clock(None);
+        }
+    }
+
+    /// F70: off the popups' material the card keeps its own look; on it,
+    /// the material's gray at Popup transparency, its ink at the card's tone
+    /// and the selection a bubble of the glass, with short contact shadows.
+    #[test]
+    fn the_card_is_of_the_material_only_when_it_is_on() {
+        let accent = Color::from_rgb8(0x3E, 0x86, 0xBE);
+        let inputs = lume_ui::theme::Inputs {
+            dark: false,
+            accent,
+            shell_opacity: 1.0,
+            blur_enabled: true,
+            popup_opacity: None,
+        };
+        let off = palette_of(&inputs);
+        assert!(lume_ui::tone::look_for(NAMESPACE, &off).is_none());
+        assert!(Look::glass(&off).is_none());
+        assert!(Look::read(&inputs).glass.is_none());
+
+        let on = palette_of(&lume_ui::theme::Inputs { popup_opacity: Some(0.335), ..inputs });
+        let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
+        let look = Look::glass(&toned).expect("the material");
+        let g = look.glass.unwrap();
+        assert_eq!(look.plate, Color::from_rgba8(246, 246, 246, 0.335));
+        assert_eq!(look.fg, toned.fg);
+        assert_eq!(look.hover, g.hover);
+        let (first, second) = look.shadows(14.0, 28.0);
+        assert_eq!((first, second), (g.contact[0], Some(g.contact[1])));
+        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+        assert_eq!(dark.plate, Color::from_rgba8(34, 34, 34, 0.335));
+        assert!(dark.dark);
+    }
+
+    /// The footer has its own band: the list's viewport ends above it, the
+    /// pills sit inside it, and scrolled to the end (by wheel or by keys)
+    /// the last row lands right on its edge, never under the pills.
+    #[test]
+    fn the_list_never_runs_into_the_footer() {
+        assert_eq!(LIST_CLIP_H + FOOTER_H, BODY_H);
+        assert!(BODY_H - PILL_INSET - PILL_H >= LIST_CLIP_H, "the pills start inside the footer's band");
+        for n in [1, 5, 7, 9, 10, 12, 40, 150] {
+            let (mut app, _) = populated_launcher(n, true);
+            let last_bottom = app.row_y(n - 1) + ROW_H;
+            let max = app.max_scroll();
+            assert!(last_bottom - max <= LIST_CLIP_H + 1e-3, "{n} rows: the last row runs into the footer");
+            if max > 0.0 {
+                assert!((last_bottom - max - LIST_CLIP_H).abs() < 1e-3, "{n} rows: the last row is reachable");
+            }
+            for _ in 0..n {
+                let _ = app.update(Message::Key(
+                    keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+                    keyboard::Modifiers::empty(),
+                    event::Status::Ignored,
+                ));
+                let sel = app.selected;
+                let bottom = app.row_y(sel) + ROW_H - app.scroll_anim.target();
+                assert!(bottom <= LIST_CLIP_H + 1e-3, "{n} rows: row {sel} selected under the footer ({bottom})");
+            }
+        }
+    }
+
+    /// Between the pills, the footer's band is no row's: the pointer there
+    /// neither hovers nor opens the row the list would have had there.
+    #[test]
+    fn the_footer_band_takes_no_row_under_the_pills() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let (app, id) = populated_launcher(40, true);
+        let mut renderer = headless_renderer();
+        let size = Size::new(WIDTH as f32, HEIGHT as f32);
+        let press = |ui: &mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>,
+                     renderer: &mut cosmic::Renderer,
+                     at: mouse::Cursor| {
+            let mut msgs = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: at.position().unwrap() }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                at,
+                renderer,
+                &mut clipboard::Null,
+                &mut msgs,
+            );
+            msgs
+        };
+        let mut ui = UserInterface::build(app.view_window(id), size, Cache::default(), &mut renderer);
+        // A row sits across the band's edge at rest (the list has 40).
+        let edge_row = (0..40).find(|&i| app.row_y(i) + ROW_H > LIST_CLIP_H).unwrap();
+        assert!(app.row_y(edge_row) < LIST_CLIP_H);
+        for y in [LIST_CLIP_H + 2.0, LIST_CLIP_H + FOOTER_H / 2.0, BODY_H - 3.0] {
+            let msgs = press(&mut ui, &mut renderer, list_cursor(CARD_W / 2.0, y));
+            assert!(
+                !msgs.iter().any(|m| matches!(m, Message::Activate(_) | Message::Hover(_))),
+                "the footer's band at y {y} reached a row: {msgs:?}"
+            );
+        }
+        let msgs = press(&mut ui, &mut renderer, list_cursor(CARD_W / 2.0, LIST_CLIP_H - 4.0));
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::Activate(i) if *i == edge_row)),
+            "just above the band the row is the list's: {msgs:?}"
+        );
+    }
+
+    /// WCAG contrast of the card's ink over the VM's worst backgrounds at
+    /// 1.6 (`resto16`, the glass at its old values: light floor 0.44, dark
+    /// ceiling 0.08), blended the way the renderer does, in sRGB.
+    #[test]
+    fn the_inks_pass_4_5_over_the_worst_wallpaper() {
+        fn lin(c: f32) -> f32 {
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        }
+        fn lum(c: [f32; 3]) -> f32 {
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        }
+        fn over(bg: [f32; 3], ink: Color) -> [f32; 3] {
+            let i = [ink.r, ink.g, ink.b];
+            std::array::from_fn(|k| bg[k] + (i[k] - bg[k]) * ink.a)
+        }
+        fn ratio(ink: Color, bg: [f32; 3]) -> f32 {
+            let (a, b) = (lum(over(bg, ink)), lum(bg));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+        let rgb = |r: u8, g: u8, b: u8| [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0];
+        let inputs = lume_ui::theme::Inputs {
+            dark: false,
+            accent: Color::from_rgb8(0x3E, 0x86, 0xBE),
+            shell_opacity: 1.0,
+            blur_enabled: true,
+            popup_opacity: Some(0.335),
+        };
+        let on = palette_of(&inputs);
+        let light = Look::glass(&on.popup_look(0.0)).unwrap();
+        let dark = Look::glass(&on.popup_look(1.0)).unwrap();
+
+        // The card over the wallpaper, under Favorites, Suggestions and a kind.
+        for bg in [rgb(97, 193, 229), rgb(102, 189, 217), rgb(195, 202, 207)] {
+            for ink in [light.section, light.sub, light.kind, light.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "light {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
+        }
+        // The light selection (its veil is unchanged): the row's kind, subtitle.
+        for bg in [rgb(240, 233, 231), rgb(158, 218, 239)] {
+            assert!(ratio(light.sel_sub, bg) >= 4.5, "light selected over {bg:?}: {}", ratio(light.sel_sub, bg));
+        }
+        for bg in [rgb(14, 86, 118), rgb(80, 81, 88)] {
+            for ink in [dark.section, dark.sub, dark.kind, dark.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "dark {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
+        }
+        // The dark selection: the card's pixels under it, with the selection's
+        // veil at the text's height (between its top and middle).
+        let sel = dark.selection_relief.unwrap();
+        let veil = Color { a: (sel.fill[0].a + sel.fill[1].a) / 2.0, ..sel.fill[0] };
+        assert!(veil.a < 0.17 * 0.75, "the dark selection lightens less than the bubble");
+        for base in [rgb(11, 82, 113), rgb(83, 75, 76)] {
+            let bg = over(base, veil);
+            for ink in [dark.sel_sub, dark.fg] {
+                assert!(ratio(ink, bg) >= 4.5, "dark selected {ink:?} over {bg:?}: {}", ratio(ink, bg));
+            }
         }
     }
 
@@ -4116,7 +4488,7 @@ mod tests {
         use cosmic::iced::runtime::user_interface::{Cache, State, UserInterface};
 
         let (mut app, id) = populated_launcher(150, true);
-        let list_clip_h = BODY_H - 10.0;
+        let list_clip_h = LIST_CLIP_H;
         let max_scroll = app.max_scroll();
         let content_bottom = app.row_y(app.rows.rows.len() - 1) + ROW_H;
 
@@ -4339,7 +4711,7 @@ mod tests {
             assert!(!app.needs_frame_ticks(), "keyboard navigation must not enable Message::Frame");
         }
         assert_eq!(app.selected, 15);
-        let expected_scroll = (app.row_y(15) + ROW_H - (BODY_H - BOTTOM_PAD)).clamp(0.0, app.max_scroll());
+        let expected_scroll = (app.row_y(15) + ROW_H - LIST_CLIP_H).clamp(0.0, app.max_scroll());
         assert!((app.scroll_anim.target() - expected_scroll).abs() < 1e-3);
         assert!(!app.scroll_anim.is_settled());
 
@@ -4456,7 +4828,7 @@ mod tests {
         assert_eq!(small.first_row_at_or_after(0.0, 0.0), 0);
         assert_eq!(huge.first_row_at_or_after(0.0, 0.0), 0);
 
-        let list_clip_h = BODY_H - 10.0;
+        let list_clip_h = LIST_CLIP_H;
         let count_in_window = |app: &Launcher, anchor: f32| {
             let wt = (anchor - OVERSCAN_PX).max(0.0);
             let wb = anchor + list_clip_h + OVERSCAN_PX;

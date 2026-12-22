@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! The header's main menu, as in the GNOME Text Editor and lume-term: the
 //! zoom with − and +, the file actions with their shortcuts, then the view
-//! options as check items. It slides down from the "⋯" button.
+//! options as check items. It slides down from the "⋯" button. On the
+//! popups' material (F70) it is a popup surface of its own instead, on the
+//! material's card (`popup.rs`): drawn in the window, it would have nothing
+//! of lume-comp's glass behind it.
 //!
 //! The view options are kept in cosmic-config (`org.lumeos.Edit`, keys
 //! `word_wrap`, `line_numbers`, `highlight_current_line`); unset keys keep
@@ -126,7 +129,7 @@ impl App {
     }
 
     /// The zoom, as a percentage of the configured font size.
-    fn zoom_percent(&self) -> i32 {
+    pub(crate) fn zoom_percent(&self) -> i32 {
         let base = f32::from(self.config.font_size.max(1));
         (100.0 * self.config.font_size_adjusted(self.zoom) / base).round() as i32
     }

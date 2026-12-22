@@ -242,20 +242,34 @@ fn closed_plate(look: Look) -> Plate {
     }
 }
 
-/// Renders the centered open 4×3 frosted-glass folder modal overlay.
-/// `tile_icon` is the size of the folder's icon on the grid.
+/// The open card's corners.
+pub const CARD_RADIUS: f32 = 30.0;
+
+/// The open card of the popups' material: its frame, and its two contact
+/// shadows (`PopupGlass::contact`).
+#[derive(Debug, Clone, Copy)]
+pub struct CardGlass {
+    pub frame: lume_ui::palette::FrameColors,
+    pub contact: [Shadow; 2],
+}
+
+/// Renders the centered open 4×3 frosted-glass folder modal overlay at
+/// `bounds` ([`modal_bounds`], where it rests). `tile_icon` is the size of the
+/// folder's icon on the grid. With `glass` its
+/// card is of the popups' material (`look` is then its look), and the
+/// stage's veil is not drawn over `holes`.
 #[allow(clippy::too_many_arguments)]
 pub fn open_folder_modal<'a>(
     folder: &'a OpenFolder,
-    screen_w: f32,
-    screen_h: f32,
+    bounds: Rectangle,
     tile_icon: f32,
     animate: bool,
     by_id: &'a HashMap<String, AppRow>,
     icons: &'a IconCache,
     look: Look,
+    glass: Option<CardGlass>,
+    holes: Vec<crate::stage::PartCard>,
 ) -> Element<'a, Message> {
-    let bounds = modal_bounds(screen_w, screen_h);
     let modal_w = bounds.width;
     let modal_h = bounds.height;
 
@@ -419,11 +433,15 @@ pub fn open_folder_modal<'a>(
         card: Plate {
             fill: look.folder_modal_bg,
             edge: look.folder_modal_edge,
-            shadow: Shadow { color: look.modal_shadow, offset: Vector::new(0.0, 22.0), blur_radius: 48.0 },
+            shadow: match glass {
+                Some(g) => g.contact[0],
+                None => Shadow { color: look.modal_shadow, offset: Vector::new(0.0, 22.0), blur_radius: 48.0 },
+            },
         },
-        card_radius: 30.0,
+        card_radius: CARD_RADIUS,
+        glass: glass.map(|g| (g.frame, g.contact[1])),
     };
-    FolderStage::new(content, Rc::clone(&folder.motion), bounds, paint).into()
+    FolderStage::new(content, Rc::clone(&folder.motion), bounds, paint).holes(holes).into()
 }
 
 /// Helper returning the dwell duration for folder drag-out ejection.

@@ -1358,17 +1358,24 @@ impl Application for Bar {
                 self.look = read_look();
                 self.last_bar_fg = self.effective_bar_look().fg;
                 self.topbar.rebuild_glyphs(&ctx!(self));
-                return self.sample_wallpaper();
+                // The overlays that keep what the look says of the popups'
+                // material (the Dock's part, the preview's glass) follow it.
+                let overlays = self.surfaces(surfaces::Event::Look);
+                return Task::batch([self.sample_wallpaper(), overlays]);
             }
             Message::Look(look) => {
                 let remeasure = self.surfaces.remeasure();
-                if look != self.look {
-                    self.look = look;
+                // Even with the same look: lume-comp's material may have come or
+                // gone (`ToneNews::Material`), and the overlays ask it too.
+                let changed = look != self.look;
+                self.look = look;
+                let overlays = self.surfaces(surfaces::Event::Look);
+                if changed {
                     self.last_bar_fg = self.effective_bar_look().fg;
                     self.topbar.rebuild_glyphs(&ctx!(self));
-                    return Task::batch([self.sample_wallpaper(), remeasure]);
+                    return Task::batch([self.sample_wallpaper(), remeasure, overlays]);
                 }
-                return remeasure;
+                return Task::batch([remeasure, overlays]);
             }
             Message::Noop | Message::Demo(_) | Message::Shot => {
                 window::changed(None);

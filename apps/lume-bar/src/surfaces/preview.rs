@@ -468,6 +468,9 @@ pub struct Preview {
     screen_w: f32,
     bar_scale: f32,
     animations: bool,
+    /// The popups' material is on (F70): the card is of its glass, and
+    /// lume-comp is left to put the glass behind it.
+    glass: bool,
 
     // Layer lifecycle
     alive: bool,
@@ -544,6 +547,7 @@ impl Default for Preview {
             screen_w: 1920.0,
             bar_scale: 1.0,
             animations: true,
+            glass: false,
             alive: false,
             mode: ActiveMode::Window,
             pointed: None,
@@ -681,9 +685,15 @@ impl Preview {
         Self::HIDE_UNDER.iter().any(|n| cx.is_open(n))
     }
 
+    /// Whether the card is of the popups' material in `look` ([`Preview::glass`]).
+    fn sync_glass(&mut self, look: &Look) {
+        self.glass = super::tone::look_for(<Self as Overlay>::NAMESPACE, look).is_some();
+    }
+
     /// Syncs bar monitor name, logical width, scale, and animations setting.
     fn sync_env(&mut self, shared: &Shared<'_>) {
         self.animations = shared.animations;
+        self.sync_glass(&shared.look);
         let monitors = &shared.sv.hypr.monitors;
         if monitors.is_empty() {
             return;
@@ -1496,9 +1506,17 @@ impl Overlay for Preview {
         self.card_input()
     }
 
+    /// The material on or off: the card's glass follows at once, not at the
+    /// preview's next message.
+    fn on_look(&mut self, look: &Look) {
+        self.sync_glass(look);
+    }
+
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        // Preview cards are flat and opaque; never run compositor blur on this surface.
-        Some(Vec::new())
+        // Off the popups' material the cards are flat and opaque: no
+        // compositor blur on this surface. On it, lume-comp puts its glass
+        // behind the card (`lume::glass::POPUPS`).
+        (!self.glass).then(Vec::new)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut OverlayCx<'_, '_>) -> Task<Msg> {
@@ -2104,13 +2122,23 @@ impl Overlay for Preview {
 // ---------------------------------------------------------------------------
 // Visual building blocks ("ONE LOOK" card shared by both modes)
 
+/// The card's colours: (card, the plate behind the picture, a picture's
+/// stand-in tile, the card's edge).
+///
+/// Off the popups' material, flat and opaque (no blur, no transparency). On
+/// it (`look` from `Palette::popup_look`) the card and the plate are the
+/// material's glass and its bubble, at Popup transparency; the pictures and
+/// their stand-in tiles stay opaque.
 fn card_colors(look: &Look, hovered: bool) -> (Color, Color, Color, Color) {
-    // Flat and opaque (no blur, no transparency).
-    let card_bg = Color { a: 1.0, ..look.card.bg };
-    let plate_bg = palette::over(card_bg, look.fg, if look.dark { 0.07 } else { 0.05 });
-    let tile_bg = palette::over(card_bg, look.fg, if look.dark { 0.13 } else { 0.09 });
+    let opaque = Color { a: 1.0, ..look.card.bg };
+    let tile_bg = palette::over(opaque, look.fg, if look.dark { 0.13 } else { 0.09 });
+    if look.glass.is_some() {
+        let border_color = if hovered { look.accent } else { look.card.frame.inner };
+        return (look.card.bg, look.plate, tile_bg, border_color);
+    }
+    let plate_bg = palette::over(opaque, look.fg, if look.dark { 0.07 } else { 0.05 });
     let border_color = if hovered { look.accent } else { Color { a: 1.0, ..look.card.edge } };
-    (card_bg, plate_bg, tile_bg, border_color)
+    (opaque, plate_bg, tile_bg, border_color)
 }
 
 fn build_card_shell<'a>(
@@ -2122,8 +2150,15 @@ fn build_card_shell<'a>(
     border_color: Color,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 8.0), blur_radius: 26.0 };
     let pic_row = container(picture).padding(Padding { top: 0.0, left: PAD, right: PAD, bottom: PAD });
+    if let Some(g) = look.glass {
+        // The material's card (as `kit::card_frame`): its rim lit in the
+        // accent under the pointer, its two short contact shadows.
+        let colors = palette::FrameColors { outer: g.wire, inner: border_color };
+        let content = container(column![header, pic_row]).width(card_w).height(card_h).clip(true);
+        return lume_ui::frame::framed(content, card_bg, CARD_RADIUS, colors, g.contact[0]).and_shadow(g.contact[1]).into();
+    }
+    let shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 8.0), blur_radius: 26.0 };
     container(column![header, pic_row])
         .width(card_w)
         .height(card_h)
@@ -2299,7 +2334,7 @@ fn thumb_picture<'a>(
 }
 
 fn picture_hairline<'a>(w: f32, h: f32, look: &Look) -> Element<'a, Msg> {
-    let edge = Color { a: 1.0, ..look.card.edge };
+    let edge = if look.glass.is_some() { look.card.divider } else { Color { a: 1.0, ..look.card.edge } };
     container(widget::Space::new())
         .width(w)
         .height(h)
@@ -2975,6 +3010,37 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F70: on the popups' material the card is its glass and lume-comp is
+    /// left to put it behind; the pictures' stand-ins stay opaque. Off it,
+    /// as before: flat, opaque and never blurred.
+    #[test]
+    fn on_the_material_the_card_is_glass_and_the_pictures_opaque() {
+        let base = Look::new_with_blur(false, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0, true);
+        let (card, _, tile, _) = card_colors(&base, false);
+        assert_eq!((card.a, tile.a), (1.0, 1.0));
+        let glass = base.with_popup_material(Some(0.335)).popup_look(0.0);
+        let (card, plate, tile, border) = card_colors(&glass, false);
+        assert_eq!(card, glass.card.bg);
+        assert!(card.a < 1.0);
+        assert_eq!(plate, glass.plate);
+        assert_eq!(tile.a, 1.0, "the pictures stay opaque");
+        assert_eq!(border, glass.card.frame.inner);
+        assert_eq!(card_colors(&glass, true).3, glass.accent);
+
+        let at = Geometry { anchor: Anchor::TOP, margin: (0, 0, 0, 0), size: (1, 1) };
+        let mut p = Preview::default();
+        assert_eq!(p.blur_region("x", at), Some(Vec::new()));
+        p.glass = true;
+        assert_eq!(p.blur_region("x", at), None);
+        // The material turned off in Settings: the card follows the new look
+        // at once (`Overlay::on_look`), not at its next message.
+        p.on_look(&base);
+        assert!(!p.glass);
+        assert_eq!(p.blur_region("x", at), Some(Vec::new()));
+        p.on_look(&base.with_popup_material(Some(0.335)));
+        assert!(p.glass, "and back on");
+    }
 
     #[test]
     fn the_entrance_waits_for_the_first_drawing() {

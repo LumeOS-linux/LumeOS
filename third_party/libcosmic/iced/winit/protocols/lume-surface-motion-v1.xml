@@ -14,7 +14,7 @@
     one frame instead of one per refresh.
   </description>
 
-  <interface name="lume_surface_motion_manager_v1" version="1">
+  <interface name="lume_surface_motion_manager_v1" version="2">
     <description summary="gives surfaces a motion object"/>
 
     <enum name="error">
@@ -38,7 +38,7 @@
     </request>
   </interface>
 
-  <interface name="lume_surface_motion_v1" version="1">
+  <interface name="lume_surface_motion_v1" version="2">
     <description summary="how a surface is presented, and how it gets there">
       All of this is double-buffered: it takes effect with the next
       wl_surface.commit, together with the rest of the surface's state.
@@ -79,7 +79,7 @@
     <request name="destroy" type="destructor">
       <description summary="back to the surface as it is">
         With the next commit the surface is shown at opacity 1, scale 1 and
-        offset 0, at once.
+        offset 0, at once, and has no material part.
       </description>
     </request>
 
@@ -124,5 +124,22 @@
     <event name="done">
       <arg name="serial" type="uint"/>
     </event>
+
+    <request name="set_material_region" since="2">
+      <description summary="the part of the surface made of the popups' material">
+        Double-buffered: it takes effect with the next wl_surface.commit. The
+        region is in surface-local logical coordinates. A null region takes
+        the part away; a surface starts without one.
+
+        The compositor draws the surface's own glass in the surface's blur
+        region minus this part. The part gets the glass of the popups exactly
+        in its rectangles: the popups' blur strength, tint and automatic tone,
+        probed behind the rectangle that bounds the part. Its tone is named
+        "namespace/part" after the surface's namespace.
+
+        The region is copied: it can be destroyed right after the request.
+      </description>
+      <arg name="region" type="object" interface="wl_region" allow-null="true"/>
+    </request>
   </interface>
 </protocol>
