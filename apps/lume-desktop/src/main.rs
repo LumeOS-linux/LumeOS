@@ -2096,13 +2096,16 @@ impl Desktop {
                     && let Some(i) = screen_named(self, &screen)
                     && let Some(size) = self.size(i)
                     && !dock_strip(size, &lume_shell_core::dock::DockConfig::read()).is_some_and(|d| d.contains(at))
+                    // Not on the gallery nor a notice (layers of ours, which
+                    // lume-comp does not tell as windows).
+                    && !self.on_overlay(i, at)
                 {
                     self.right_press(i, at);
                 }
                 Task::none()
             }
-            // A menu does not stay over another workspace.
-            bare::Event::Workspace => {
+            // Something else came first (see `bare`): the menu closes.
+            bare::Event::Dismissed => {
                 self.menu = None;
                 Task::none()
             }
@@ -2119,6 +2122,13 @@ impl Desktop {
             }
             bare::Event::Gone => Task::none(),
         }
+    }
+
+    /// Whether `at` of screen `i` is on one of its overlays that take the
+    /// pointer, but a menu's.
+    fn on_overlay(&self, i: usize, at: Point) -> bool {
+        let Some(base) = self.base_id(i) else { return false };
+        self.overlays.iter().any(|o| o.input && o.owner == base && !matches!(o.kind, Over::Menu | Over::SubMenu) && o.card.contains(at))
     }
 
     /// What the covers of the bare wallpaper should be: one on each screen
@@ -3055,6 +3065,8 @@ impl Desktop {
                 }
                 Task::none()
             }
+            // A menu open takes no key but Esc: nothing opens behind it.
+            _ if self.menu.is_some() => Task::none(),
             keyboard::Key::Named(Named::Enter) if !self.selected.is_empty() => self.open_selected(id),
             keyboard::Key::Character(c) if modifiers.control() && c.as_str().eq_ignore_ascii_case("a") => {
                 if self.primary().is_some_and(|i| self.files_on(i)) {

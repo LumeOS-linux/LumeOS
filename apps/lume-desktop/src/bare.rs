@@ -23,14 +23,21 @@
 //!
 //! While a menu is open each screen also gets a net (`Wanted::net`): the same
 //! transparent pixel on `Layer::Top` over the whole output, the bar, the Dock
-//! and the windows too, with holes where the menu's cards are, holding the
-//! keyboard (exclusive). A press on it closes the menu and goes no further,
-//! as lume-comp's launcher does; Esc closes it. Both take the nets down here
-//! at once, without waiting for the app: the keyboard is never held by a net
-//! the app forgot. A right press on the bare desk opens the menu again there
-//! (`Event::Outside::on_desk`): where the windows are comes from
-//! `zcosmic_toplevel_info_v1` (with `ext_workspace_v1` for which workspace
-//! shows); without them, it only closes.
+//! and the windows too, with holes where the menu's cards are. A press on it
+//! closes the menu and goes no further, as lume-comp's launcher does; a right
+//! press on the bare desk opens the menu again there (`Event::Outside::on_desk`):
+//! where the windows are comes from `zcosmic_toplevel_info_v1` (with
+//! `ext_workspace_v1` for which workspace shows); without them, it only closes.
+//!
+//! The net on the menu's screen takes the keyboard as it maps (on demand,
+//! never exclusive: whatever comes next takes it from the net), for Esc
+//! alone: no other key reaches the desk behind the menu. As macOS's, the
+//! menu closes when anything else comes first: the keyboard taken by
+//! another (a window, a dialog, the launcher, the lock), a window opening,
+//! another workspace, a screen coming or going (`Event::Dismissed`). Each
+//! takes the nets down here at once, without waiting for the app, and none
+//! comes back for that menu (`Net::menu`): a want the app sent before it
+//! knew is late. The nets on the other screens take no keyboard.
 //!
 //! What happens is told to the app as [`Event`]s, in the screen's
 //! coordinates (those the app lays everything out in: the cover's own).
@@ -165,8 +172,8 @@ pub struct Screen {
 pub struct Net {
     pub screen: String,
     pub holes: Vec<Rect>,
-    /// Which menu: one opened again where the last was is still a new one
-    /// (the nets went down with the last).
+    /// Which menu, counted up: one opened again where the last was is still
+    /// a new one. Nets dismissed here are never made again for its number.
     pub menu: u64,
 }
 
@@ -206,14 +213,16 @@ pub enum Event {
     /// The left button let go after a press here, or that press is over
     /// (its screen went).
     Release { screen: Arc<str> },
-    /// A key, the keyboard on a cover or a net.
+    /// A key, the keyboard on a cover (on a net, only Esc, which dismisses).
     Key(Key),
     /// A press on a net, out of the menu: the nets are down already. At
     /// that point of the screen, which is the bare desk (no window over it,
     /// not the bar) when `on_desk`.
     Outside { screen: Arc<str>, button: Button, x: f32, y: f32, on_desk: bool },
-    /// Another workspace shows.
-    Workspace,
+    /// The menu closed from here (Esc, the keyboard taken by another, a
+    /// window opening, another workspace, a screen coming or going): its
+    /// nets are down already. Only while one is open.
+    Dismissed,
     /// The thread is done: no compositor, or none of what it needs.
     Gone,
 }
@@ -418,10 +427,19 @@ struct Hover {
 /// A window, as lume-comp tells it.
 #[derive(Debug, Default, Clone)]
 struct Window {
+    /// Its cosmic handle, destroyed with it.
+    cosmic: Option<zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1>,
     /// Where it is on each output it is on, in the output's coordinates.
     rects: Vec<(Arc<str>, Rect)>,
+    /// Where it is on outputs not named yet.
+    unnamed: Vec<(wl_output::WlOutput, Rect)>,
     minimized: bool,
     workspaces: Vec<ObjectId>,
+}
+
+/// The net wanted, unless its menu was dismissed here.
+fn live_net(net: Option<&Net>, dismissed: u64) -> Option<&Net> {
+    net.filter(|n| n.menu > dismissed)
 }
 
 /// Whether a window shows at `at` of output `on`: one not minimized, on an
@@ -463,6 +481,11 @@ struct State {
     active: HashSet<ObjectId>,
     /// The first `done` told what is active: changes after it are news.
     workspaces_known: bool,
+    /// The menu the nets there are for, and the last one dismissed here.
+    net_menu: u64,
+    dismissed: u64,
+    /// The keyboard is on the menu's net.
+    net_keys: bool,
 }
 
 fn start_thread() -> Result<(), String> {
@@ -522,6 +545,9 @@ fn start_thread() -> Result<(), String> {
         workspaces: HashMap::new(),
         active: HashSet::new(),
         workspaces_known: false,
+        net_menu: 0,
+        dismissed: 0,
+        net_keys: false,
     };
     globals.contents().with_list(|list| {
         for g in list {
@@ -669,17 +695,20 @@ impl State {
         self.sync_band(qh);
     }
 
-    fn sheet(&self, screen: &str, qh: &QueueHandle<State>, layer: zwlr_layer_shell_v1::Layer, net: bool) -> Option<Sheet> {
+    /// A cover, or a net (taking the keyboard as it maps when `keys`).
+    fn sheet(&self, screen: &str, qh: &QueueHandle<State>, layer: zwlr_layer_shell_v1::Layer, net: Option<bool>) -> Option<Sheet> {
+        use zwlr_layer_surface_v1::KeyboardInteractivity;
         let output = self.output_of(screen)?.clone();
         let plane = Plane::new(&self.g, qh);
-        let (namespace, zone, keyboard) = if net {
-            // Over everything, the bar too; the keyboard with it, alone.
-            (NET_NAMESPACE, -1, zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive)
+        let (namespace, zone, keyboard) = if let Some(keys) = net {
+            // Over everything, the bar too. On demand, never exclusive:
+            // whatever comes next takes the keyboard (and so closes the menu).
+            (NET_NAMESPACE, -1, if keys { KeyboardInteractivity::OnDemand } else { KeyboardInteractivity::None })
         } else {
             // Out of the space others keep (the bar's): the app's
             // coordinates. A click on it takes the keyboard, as on the
             // files' strip: Esc, Enter and Ctrl+A come to the desktop.
-            (COVER_NAMESPACE, 0, zwlr_layer_surface_v1::KeyboardInteractivity::OnDemand)
+            (COVER_NAMESPACE, 0, KeyboardInteractivity::OnDemand)
         };
         let layer = self.g.shell.get_layer_surface(&plane.surface, Some(&output), layer, namespace.into(), qh, ());
         use zwlr_layer_surface_v1::Anchor;
@@ -691,7 +720,7 @@ impl State {
     }
 
     fn make_cover(&mut self, screen: &str, qh: &QueueHandle<State>) {
-        if let Some(c) = self.sheet(screen, qh, zwlr_layer_shell_v1::Layer::Bottom, false) {
+        if let Some(c) = self.sheet(screen, qh, zwlr_layer_shell_v1::Layer::Bottom, None) {
             self.covers.push(c);
         }
     }
@@ -714,12 +743,18 @@ impl State {
     // --- The nets -------------------------------------------------------
 
     /// A net on every screen covered while a menu is open, the menu's cards
-    /// out of the one on its screen; none otherwise.
+    /// out of the one on its screen; none otherwise, nor for a menu
+    /// dismissed here.
     fn sync_nets(&mut self, qh: &QueueHandle<State>) {
-        let Some(net) = self.wanted.net.clone() else {
+        let Some(net) = live_net(self.wanted.net.as_ref(), self.dismissed).cloned() else {
             self.drop_nets();
             return;
         };
+        // Another menu: nets of its own.
+        if net.menu != self.net_menu {
+            self.drop_nets();
+            self.net_menu = net.menu;
+        }
         let screens: Vec<(String, i32)> = self.wanted.screens.iter().map(|s| (s.name.clone(), s.top)).collect();
         let gone: Vec<Arc<str>> = self.nets.iter().filter(|n| !screens.iter().any(|(s, _)| **s == *n.screen)).map(|n| n.screen.clone()).collect();
         for screen in gone {
@@ -727,7 +762,7 @@ impl State {
         }
         for (screen, top) in screens {
             if !self.nets.iter().any(|n| *n.screen == *screen)
-                && let Some(n) = self.sheet(&screen, qh, zwlr_layer_shell_v1::Layer::Top, true)
+                && let Some(n) = self.sheet(&screen, qh, zwlr_layer_shell_v1::Layer::Top, Some(net.screen == screen))
             {
                 self.nets.push(n);
             }
@@ -754,6 +789,26 @@ impl State {
         let screens: Vec<Arc<str>> = self.nets.iter().map(|n| n.screen.clone()).collect();
         for screen in screens {
             self.drop_net(&screen);
+        }
+        self.net_keys = false;
+    }
+
+    /// The menu closes from here: every net goes now, and none comes back
+    /// for it. Whether one was open (the app is to be told).
+    fn dismiss(&mut self) -> bool {
+        let open = !self.nets.is_empty() || live_net(self.wanted.net.as_ref(), self.dismissed).is_some();
+        if let Some(n) = self.wanted.net.take() {
+            self.dismissed = self.dismissed.max(n.menu);
+        }
+        self.dismissed = self.dismissed.max(self.net_menu);
+        self.drop_nets();
+        open
+    }
+
+    /// [`dismiss`](Self::dismiss), and the app told.
+    fn dismiss_and_tell(&mut self) {
+        if self.dismiss() {
+            send(Event::Dismissed);
         }
     }
 
@@ -943,16 +998,31 @@ impl State {
         b.plane.surface.commit();
     }
 
-    /// The output went: what was on it goes with it.
+    /// The output went: what was on it goes with it, and a menu closes.
     fn output_gone(&mut self, screen: &str) {
+        self.dismiss_and_tell();
         self.drop_cover(screen);
-        self.drop_net(screen);
         if self.band.as_ref().is_some_and(|b| *b.screen == *screen) {
             // Its frame will never be done: one callback left behind, at most.
             self.drop_band();
         }
         for w in self.windows.values_mut() {
             w.rects.retain(|(o, _)| **o != *screen);
+        }
+    }
+
+    /// Output `id` has its name: what was told of it before, by it.
+    fn output_named(&mut self, id: u32, name: Arc<str>) {
+        let Some(o) = self.outputs.get_mut(&id) else { return };
+        o.name = Some(name.clone());
+        let output = o.output.clone();
+        for w in self.windows.values_mut() {
+            let (here, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut w.unnamed).into_iter().partition(|(o, _)| *o == output);
+            w.unnamed = rest;
+            for (_, r) in here {
+                w.rects.retain(|(o, _)| *o != name);
+                w.rects.push((name.clone(), r));
+            }
         }
     }
 
@@ -1028,7 +1098,7 @@ impl State {
         let Some(screen) = self.net_of(surface).map(|n| n.screen.clone()) else { return };
         let top = self.top_of(&screen);
         let on_desk = self.g.windows.is_some() && at.1 >= f64::from(top) && !covered(self.windows.values(), &self.active, &screen, at);
-        self.drop_nets();
+        self.dismiss();
         send(Event::Outside { screen, button, x: at.0 as f32, y: (at.1 - f64::from(top)) as f32, on_desk });
     }
 
@@ -1038,6 +1108,25 @@ impl State {
                 // Caps Lock is no Shift here.
                 self.mods = mods_depressed | mods_latched | (mods_locked & !2);
             }
+            wl_keyboard::Event::Enter { surface, .. } => {
+                self.net_keys = self.net_of(&surface).is_some();
+            }
+            // Another took the keyboard from the menu's net (a window, a
+            // dialog, the launcher, the lock): the menu closes, as macOS's.
+            wl_keyboard::Event::Leave { surface, .. } => {
+                if std::mem::take(&mut self.net_keys) && self.net_of(&surface).is_some() {
+                    self.dismiss_and_tell();
+                }
+            }
+            // A menu open: Esc closes it, and nothing else reaches the desk
+            // behind it.
+            wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. }
+                if !self.nets.is_empty() || live_net(self.wanted.net.as_ref(), self.dismissed).is_some() =>
+            {
+                if key == KEY_ESC {
+                    self.dismiss_and_tell();
+                }
+            }
             wl_keyboard::Event::Key { key, state: WEnum::Value(wl_keyboard::KeyState::Pressed), .. } => {
                 let ctrl = self.mods & MOD_CTRL != 0;
                 let key = match key {
@@ -1046,10 +1135,6 @@ impl State {
                     KEY_A if ctrl => Key::SelectAll,
                     _ => return,
                 };
-                // Esc closes the menu: its nets go now, the app or not.
-                if key == Key::Escape {
-                    self.drop_nets();
-                }
                 send(Event::Key(key));
             }
             _ => {}
@@ -1066,9 +1151,8 @@ impl State {
         }
         self.active = active;
         if std::mem::replace(&mut self.workspaces_known, true) {
-            // A menu does not stay over another workspace: its nets go now.
-            self.drop_nets();
-            send(Event::Workspace);
+            // A menu does not stay over another workspace.
+            self.dismiss_and_tell();
         }
     }
 }
@@ -1126,9 +1210,12 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 impl Dispatch<wl_output::WlOutput, u32> for State {
     fn event(state: &mut Self, _: &wl_output::WlOutput, event: wl_output::Event, id: &u32, _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_output::Event::Name { name } = event
-            && let Some(o) = state.outputs.get_mut(id)
+            && state.outputs.contains_key(id)
         {
-            o.name = Some(name.into());
+            // A screen came: a menu open closes (as the app learns of it,
+            // the nets would be on some screens and not on others).
+            state.dismiss_and_tell();
+            state.output_named(*id, name.into());
             // A screen wanted before its name came.
             state.apply(qh);
         }
@@ -1196,8 +1283,8 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for State {
                 if let Some(screen) = state.covers.iter().find(|c| &c.layer == layer).map(|c| c.screen.clone()) {
                     state.drop_cover(&screen);
                 }
-                if let Some(screen) = state.nets.iter().find(|c| &c.layer == layer).map(|c| c.screen.clone()) {
-                    state.drop_net(&screen);
+                if state.nets.iter().any(|c| &c.layer == layer) {
+                    state.dismiss_and_tell();
                 }
             }
             _ => {}
@@ -1233,8 +1320,10 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for St
         if let ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } = event
             && let Some((info, _, _)) = state.g.windows.as_ref()
         {
-            info.get_cosmic_toplevel(&toplevel, qh, toplevel.id());
-            state.windows.insert(toplevel.id(), Window::default());
+            let cosmic = info.get_cosmic_toplevel(&toplevel, qh, toplevel.id());
+            state.windows.insert(toplevel.id(), Window { cosmic: Some(cosmic), ..Window::default() });
+            // A window opening closes a menu, as macOS's.
+            state.dismiss_and_tell();
         }
     }
 
@@ -1253,7 +1342,10 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
         _: &QueueHandle<Self>,
     ) {
         if let ext_foreign_toplevel_handle_v1::Event::Closed = event {
-            state.windows.remove(&handle.id());
+            // lume-comp says nothing more on its cosmic handle: it goes too.
+            if let Some(cosmic) = state.windows.remove(&handle.id()).and_then(|w| w.cosmic) {
+                cosmic.destroy();
+            }
             handle.destroy();
         }
     }
@@ -1281,14 +1373,20 @@ impl Dispatch<zcosmic_toplevel_handle_v1::ZcosmicToplevelHandleV1, ObjectId> for
                 let names: Vec<(wl_output::WlOutput, Arc<str>)> =
                     state.outputs.values().filter_map(|o| Some((o.output.clone(), o.name.clone()?))).collect();
                 let Some(w) = state.windows.get_mut(of) else { return };
+                let r = Rect { x, y, w: width, h: height };
                 if let Some((_, name)) = names.into_iter().find(|(o, _)| *o == output) {
                     w.rects.retain(|(o, _)| *o != name);
-                    w.rects.push((name, Rect { x, y, w: width, h: height }));
+                    w.rects.push((name, r));
+                } else {
+                    // An output not named yet: kept until it is.
+                    w.unnamed.retain(|(o, _)| *o != output);
+                    w.unnamed.push((output, r));
                 }
             }
             zcosmic_toplevel_handle_v1::Event::OutputLeave { output } => {
                 let name = state.outputs.values().find(|o| o.output == output).and_then(|o| o.name.clone());
                 let Some(w) = state.windows.get_mut(of) else { return };
+                w.unnamed.retain(|(o, _)| *o != output);
                 if let Some(name) = name {
                     w.rects.retain(|(o, _)| *o != name);
                 }
@@ -1464,7 +1562,7 @@ mod tests {
     }
 
     fn window(on: &str, r: Rect, workspaces: Vec<ObjectId>) -> Window {
-        Window { rects: vec![(on.into(), r)], minimized: false, workspaces }
+        Window { rects: vec![(on.into(), r)], workspaces, ..Window::default() }
     }
 
     /// A second right click opens the menu again only over the bare desk:
@@ -1484,5 +1582,16 @@ mod tests {
         // On no workspace known (sticky, or not told): taken as shown.
         let sticky = window("DP-1", Rect { x: 100, y: 100, w: 400, h: 300 }, Vec::new());
         assert!(covered([&sticky], &HashSet::new(), "DP-1", (150.0, 150.0)));
+    }
+
+    /// A want sent before the app knew its menu was dismissed here makes no
+    /// net again; the next menu does.
+    #[test]
+    fn a_dismissed_menu_never_gets_its_nets_back() {
+        let net = |menu| Net { screen: "DP-1".into(), holes: Vec::new(), menu };
+        assert_eq!(live_net(None, 0), None);
+        assert_eq!(live_net(Some(&net(1)), 0), Some(&net(1)));
+        assert_eq!(live_net(Some(&net(1)), 1), None, "dismissed");
+        assert_eq!(live_net(Some(&net(2)), 1), Some(&net(2)), "the next menu");
     }
 }
