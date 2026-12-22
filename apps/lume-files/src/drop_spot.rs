@@ -1,57 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! A sidebar row or a tab as a drop target. As in the folder pane
-//! (`marquee`), a drop goes where the drag was moved to: when another place
-//! or tab comes under a drag that stands still (a bookmark added, a disk
-//! mounted, a tab closed), it is not lit and takes nothing until the drag
-//! moves. Only what changes sends a message, never the motion.
+//! (`marquee`), a drop goes where the drag was moved to (`aim`): when another
+//! place or tab comes under a drag that stands still, or this one scrolls
+//! away from it, it is not lit and takes nothing until the drag moves. Only
+//! what changes sends a message, never the motion.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 
 use cosmic::Element;
 use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse, overlay, renderer};
-use cosmic::iced::clipboard::dnd::{self as wdnd, DndAction, DndDestinationRectangle, DndEvent, OfferEvent, SourceEvent};
+use cosmic::iced::clipboard::dnd::{self as wdnd, DndAction, DndDestinationRectangle, DndEvent, OfferEvent};
 use cosmic::iced::clipboard::mime::AllowedMimeTypes;
 use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, window};
 
 use crate::dnd::{DropTo, Dropped};
 use crate::{DropHover, Message};
-
-/// A drag that moves less than this (logical px) stands still.
-pub const STILL: f32 = 1.0;
-
-/// The drag over the rows and the tabs, whichever of them it is on: one that
-/// comes under it is another widget.
-#[derive(Default)]
-struct Drag {
-    /// Where it last moved to by itself, and where a drop there went.
-    aimed: Option<(Point, DropTo)>,
-    /// Started in one of our windows, which hears when it ends.
-    own: bool,
-}
-
-thread_local! {
-    static DRAG: RefCell<Drag> = RefCell::default();
-}
-
-/// A drag of our own starts or ends.
-pub fn own_drag(own: bool) {
-    DRAG.set(Drag { aimed: None, own });
-}
-
-/// Whether a drop at `at` goes `to`: not when it came there by itself.
-fn aim(at: Point, to: &DropTo) -> bool {
-    DRAG.with_borrow_mut(|drag| match &drag.aimed {
-        Some((from, meant)) if from.distance(at) < STILL => meant == to,
-        _ => {
-            drag.aimed = Some((at, to.clone()));
-            true
-        }
-    })
-}
 
 #[derive(Default)]
 struct State {
@@ -61,6 +27,8 @@ struct State {
 
 /// A drag over this target.
 struct Over {
+    /// Where it is, in the window.
+    at: Point,
     /// Where a drop goes; nowhere until the drag moves when what is here
     /// changed under it.
     to: Option<DropTo>,
@@ -79,11 +47,11 @@ impl<'a> DropSpot<'a> {
         Self { content: content.into(), to, key }
     }
 
-    fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, shell: &mut Shell<'_, Message>) {
+    fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, layout: Layout<'_>, shell: &mut Shell<'_, Message>) {
+        crate::aim::heard(event);
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
-            DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => own_drag(false),
             DndEvent::Offer(id, OfferEvent::Enter { x, y, .. } | OfferEvent::Motion { x, y }) if mine(id) => {
                 if matches!(event, DndEvent::Offer(_, OfferEvent::Enter { .. })) {
                     state.over = None;
@@ -91,24 +59,18 @@ impl<'a> DropSpot<'a> {
                 let was = state.over.as_ref();
                 let lit = was.is_some_and(|o| o.to.is_some());
                 let action = was.map_or(DndAction::empty(), |o| o.action);
-                let to = aim(Point::new(*x as f32, *y as f32), &self.to).then(|| self.to.clone());
+                // Told where it is in what scrolls: the sidebar scrolling is no movement.
+                let at = Point::new(*x as f32, *y as f32) - layout.virtual_offset();
+                let to = crate::aim::at(my_id, at, Some(&self.to)).then(|| self.to.clone());
                 if lit != to.is_some() {
                     shell.publish(Message::DropHover(to.is_some().then_some(self.key)));
                 }
-                state.over = Some(Over { to, dropped: false, action });
+                state.over = Some(Over { at, to, dropped: false, action });
                 shell.capture_event();
             }
-            DndEvent::Offer(id, OfferEvent::Leave | OfferEvent::LeaveDestination) => {
-                if matches!(event, DndEvent::Offer(_, OfferEvent::Leave)) {
-                    // The next one to come moved there; our own may be back.
-                    DRAG.with_borrow_mut(|drag| {
-                        if !drag.own {
-                            drag.aimed = None;
-                        }
-                    });
-                } else if !mine(id) {
-                    return;
-                }
+            DndEvent::Offer(id, leave @ (OfferEvent::Leave | OfferEvent::LeaveDestination))
+                if mine(id) || matches!(leave, OfferEvent::Leave) =>
+            {
                 if let Some(over) = state.over.take_if(|o| !o.dropped)
                     && over.to.is_some()
                 {
@@ -122,14 +84,13 @@ impl<'a> DropSpot<'a> {
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Drop) if mine(id) => {
-                self.keep_aim(state, shell);
+                self.keep_aim(state, layout, shell);
                 if let Some(over) = &mut state.over {
                     over.dropped = true;
                 }
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Data { data, mime_type }) if mine(id) => {
-                DRAG.with_borrow_mut(|drag| drag.aimed = None);
                 if let Some(over) = state.over.take_if(|o| o.dropped)
                     && let Some(to) = over.to
                 {
@@ -147,11 +108,13 @@ impl<'a> DropSpot<'a> {
         }
     }
 
-    /// Another place may have come here under a drag that stands still.
-    fn keep_aim(&self, state: &mut State, shell: &mut Shell<'_, Message>) {
+    /// Another place may have come here under a drag that stands still, or
+    /// this one gone from under it.
+    fn keep_aim(&self, state: &mut State, layout: Layout<'_>, shell: &mut Shell<'_, Message>) {
         if let Some(over) = &mut state.over
             && !over.dropped
-            && over.to.as_ref().is_some_and(|to| *to != self.to)
+            && let Some(to) = &over.to
+            && (*to != self.to || !layout.bounds().contains(over.at + layout.virtual_offset()))
         {
             over.to = None;
             shell.publish(Message::DropHover(None));
@@ -244,8 +207,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for DropSpot<'_> {
         );
         let state = tree.state.downcast_mut::<State>();
         match event {
-            Event::Dnd(event) if !shell.is_event_captured() => self.on_dnd(state, event, shell),
-            Event::Window(window::Event::RedrawRequested(_)) => self.keep_aim(state, shell),
+            // Nothing else hears it where no folder is shown.
+            Event::Mouse(mouse::Event::ButtonPressed(_)) => {
+                crate::aim::pressed();
+            }
+            Event::Dnd(event) if !shell.is_event_captured() => self.on_dnd(state, event, layout, shell),
+            Event::Window(window::Event::RedrawRequested(_)) => self.keep_aim(state, layout, shell),
             _ => {}
         }
     }
@@ -292,6 +259,7 @@ mod tests {
     use cosmic::iced::advanced::clipboard::Null;
     use cosmic::iced::core::renderer::Headless;
     use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    use lume_ui::shell::fast_wheel::{Pin, fast_wheel};
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -299,9 +267,11 @@ mod tests {
         DropTo::Folder(PathBuf::from("/x").join(name))
     }
 
-    /// Targets side by side, each with its width; a drag over them as the
+    /// Targets side by side, each with its width, or as the sidebar has them,
+    /// one over the other in what scrolls (`pin`); a drag over them as the
     /// compositor tells it.
     struct Row {
+        pin: Option<Pin>,
         spots: Vec<(&'static str, f32)>,
         renderer: cosmic::Renderer,
         cache: Option<Cache>,
@@ -312,18 +282,23 @@ mod tests {
 
     impl Row {
         fn new(spots: &[(&'static str, f32)]) -> Self {
-            own_drag(false);
+            crate::aim::forget();
             let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
             let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-            Self { spots: spots.to_vec(), renderer, cache: None, on: None, lit: None, dropped: None }
+            Self { pin: None, spots: spots.to_vec(), renderer, cache: None, on: None, lit: None, dropped: None }
         }
 
         fn ui<T>(&mut self, with: impl FnOnce(&mut UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>, &mut cosmic::Renderer) -> T) -> T {
             let spots = self.spots.iter().enumerate().map(|(i, (name, w))| {
-                let space = cosmic::widget::Space::new().width(*w).height(30.0);
+                let (w, h) = if self.pin.is_some() { (300.0, *w) } else { (*w, 30.0) };
+                let space = cosmic::widget::Space::new().width(w).height(h);
                 crate::view::drop_target(space.into(), to(name), DropHover::Tab(i), self.lit == Some(DropHover::Tab(i)), 8.0)
             });
-            let row: Element<'_, Message> = cosmic::widget::row::with_children(spots.collect::<Vec<_>>()).into();
+            let spots: Vec<_> = spots.collect();
+            let row: Element<'_, Message> = match self.pin {
+                Some(pin) => fast_wheel(cosmic::widget::column::with_children(spots)).pin(pin).height(100.0).into(),
+                None => cosmic::widget::row::with_children(spots).into(),
+            };
             let cache = self.cache.take().unwrap_or_default();
             let mut ui = UserInterface::build(row, Size::new(600.0, 100.0), cache, &mut self.renderer);
             let out = with(&mut ui, &mut self.renderer);
@@ -358,14 +333,19 @@ mod tests {
         /// another's place now.
         fn at(&mut self, x: f64) {
             let rects = self.ui(|ui, renderer| ui.dnd_rectangles(0, renderer).into_rectangles());
-            let here = rects.iter().find(|r| (r.rectangle.x..r.rectangle.x + r.rectangle.width).contains(&x)).map(|r| r.id);
+            let (x, y) = if self.pin.is_some() { (10.0, x) } else { (x, 10.0) };
+            let here = rects
+                .iter()
+                .map(|r| (r.id, r.rectangle.clone()))
+                .find(|(_, r)| (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y))
+                .map(|(id, _)| id);
             if self.on != here {
                 if self.on.is_some() {
                     self.offer(self.on, OfferEvent::LeaveDestination);
                 }
                 self.on = here;
             }
-            self.offer(here, OfferEvent::Motion { x, y: 10.0 });
+            self.offer(here, OfferEvent::Motion { x, y });
         }
 
         fn leave(&mut self) {
@@ -444,7 +424,9 @@ assert_eq!(row.drop(), None, "{after:?}, frame {frame}, told again {again}");
     fn a_drag_that_left_the_window() {
         for own in [false, true] {
             let mut row = Row::new(&[("a", 100.0)]);
-            own_drag(own);
+            if own {
+                crate::aim::own_starts();
+            }
             row.at(50.0);
             row.leave();
             assert_eq!(row.lit, None);
@@ -452,6 +434,32 @@ assert_eq!(row.drop(), None, "{after:?}, frame {frame}, told again {again}");
             row.at(50.0);
             assert_eq!(row.lit, (!own).then_some(DropHover::Tab(0)));
             assert_eq!(row.drop(), (!own).then(|| to("b")));
+        }
+    }
+
+    /// The sidebar scrolls under a drag that stands still: neither the row
+    /// that goes away nor the one that comes takes it.
+    #[test]
+    fn a_row_that_scrolls_under_the_drag_takes_nothing() {
+        for (again, own) in [(0, false), (1, false), (3, true)] {
+            let mut row = Row::new(&[("a", 40.0), ("b", 40.0), ("c", 40.0), ("d", 40.0), ("e", 40.0)]);
+            if own {
+                crate::aim::own_starts();
+            }
+            row.pin = Some(Pin::default());
+            row.at(50.0);
+            assert_eq!(row.lit, Some(DropHover::Tab(1)));
+            row.pin = Some(Pin { run: 1, step: 1, y: 40.0 });
+            row.frame();
+            assert_eq!(row.lit, None, "the row scrolled away");
+            for _ in 0..again {
+                row.at(50.0);
+                assert_eq!(row.lit, None, "told again");
+            }
+            assert_eq!(row.drop(), None, "told again {again} times, our own: {own}");
+            row.at(50.0);
+            row.at(51.0);
+            assert_eq!((row.lit, row.drop()), (Some(DropHover::Tab(2)), Some(to("c"))));
         }
     }
 }

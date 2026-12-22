@@ -191,10 +191,6 @@ struct State {
     drop_id: u128,
     /// A drag over the pane: where, onto what, and whether it was dropped.
     hover: Option<Hover>,
-    /// Where a drag last moved to by itself, and where a drop there went. The
-    /// same place told again (the listing's new rectangles, a new frame) is no
-    /// movement.
-    aimed: Option<(Point, Option<DropTo>)>,
     /// The item pressed, past `dnd::THRESHOLD` dragged: its tab and its path
     /// (the listing may change under the button).
     pressed: Option<(u64, PathBuf)>,
@@ -508,13 +504,8 @@ impl<M> Marquee<'_, M> {
     /// The drag is at `at`. Whether what is lit changed.
     fn aim(&self, state: &mut State, bounds: Rectangle, at: Point) -> bool {
         let (mut hit, mut to) = self.target(state, bounds, at);
-        match &state.aimed {
-            Some((from, meant)) if from.distance(at) < crate::drop_spot::STILL => {
-                if *meant != to {
-                    (hit, to) = (Hit::None, None);
-                }
-            }
-            _ => state.aimed = Some((at, to.clone())),
+        if !crate::aim::at(state.drop_id, at, to.as_ref()) {
+            (hit, to) = (Hit::None, None);
         }
         let was = state.hover.as_ref();
         let changed = was.is_none_or(|h| h.hit != hit || h.to != to);
@@ -536,11 +527,11 @@ impl<M> Marquee<'_, M> {
     /// A drag-and-drop event: our own drag's end, or a drag over the pane.
     /// Motion only redraws when what is under the drag changes.
     fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, bounds: Rectangle, shell: &mut Shell<'_, M>) {
+        crate::aim::heard(event);
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
             DndEvent::Source(SourceEvent::Finished | SourceEvent::Cancelled) => {
-                state.aimed = None;
                 if state.own.take().is_some()
                     && let Some(drag) = &self.drag
                 {
@@ -560,11 +551,6 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(_, OfferEvent::Leave) => {
-                // The next one to come moved there; our own may be back, and
-                // tells when it ends.
-                if state.own.is_none() {
-                    state.aimed = None;
-                }
                 if state.hover.as_ref().is_some_and(|h| !h.dropped) {
                     state.hover = None;
                     shell.request_redraw();
@@ -590,7 +576,6 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Data { data, mime_type }) if mine(id) => {
-                state.aimed = None;
                 if let Some(h) = state.hover.take()
                     && h.dropped
                     && let Some(drop) = &self.drop
@@ -622,6 +607,7 @@ impl<M> Marquee<'_, M> {
             Box::new(crate::dnd::DragOut::new(&paths)),
             DndAction::Copy | DndAction::Move,
         );
+        crate::aim::own_starts();
         state.own = Some((self.drop.as_ref().and_then(|drop| drop.pane.clone()), paths.into_iter().collect()));
         shell.publish((drag.on_start)(path));
     }
@@ -774,11 +760,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             self.keep_aim(state, bounds);
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && state.hover.as_ref().is_none_or(|h| h.dropped) {
-            // A drag of ours that never told how it ended. One over the pane
-            // is still on: another button is pressed in the middle of it.
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && crate::aim::pressed() {
+            // A drag of ours that never told how it ended.
             state.own = None;
-            state.aimed = None;
         }
         if matches!(
             event,

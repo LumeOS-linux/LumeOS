@@ -15,6 +15,7 @@
 //!
 //!   lume-files [--layout nautilus|finder] [--new-window] [PATH...]
 
+mod aim;
 mod anim;
 mod chooser;
 mod chrome;
@@ -1531,12 +1532,10 @@ impl App {
                     self.tab_mut().click(pos, false, false);
                 }
                 self.own_drag = true;
-                drop_spot::own_drag(true);
             }
             Message::FileDragEnd => {
                 self.set_drop_hover(None);
                 self.own_drag = false;
-                drop_spot::own_drag(false);
                 // The keys may have been let go in the window the drop went
                 // to: what this one last heard of them is stale.
                 if !self.focused {
