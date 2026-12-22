@@ -37,12 +37,39 @@ const CURSOR_EVERY: Duration = Duration::from_secs(4);
 pub(crate) const NEVER: &str = "the wait is over and what you waited for did not show up, so nothing after it was done";
 pub(crate) const STILL_THERE: &str = "the wait is over and what had to go away is still there, so nothing after it was done";
 pub(crate) const STILL_LOADING: &str = "the wait is over and the page is still loading, so nothing after it was done";
+pub(crate) const SPENT: &str = "the wait is over before it began: the waits of one batch take 30 s at most together, so nothing \
+     after it was done. Look, and wait again if it is not time yet";
 pub(crate) const TELLS_NOTHING: &str = "the wait is over, and this window does not tell what it says, so nobody knows whether \
      it happened, and nothing after it was done: look at the picture";
 /// What comes after it was meant for the moment of the change, and that one was missed or is still to come.
 pub(crate) const ALREADY: &str = "what you waited for was so already when the wait began, so what comes after it was not sent. \
      Look: if it is time, go on now without a wait; if not, wait for words that are only there then";
 pub(crate) const ELSEWHERE: &str = "stopped waiting: another window came in front, so nothing after the wait was done";
+
+/// What the waits of one batch took so far.
+#[derive(Default)]
+pub(crate) struct Spent(Duration);
+
+impl Spent {
+    /// How long the next wait may be, of the `limit` it asks for.
+    pub(crate) fn left(&self, limit: Duration) -> Result<Duration, String> {
+        #[cfg(test)]
+        let longest = tests::LONGEST_NOW.get().unwrap_or(LONGEST);
+        #[cfg(not(test))]
+        let longest = LONGEST;
+        let left = longest.saturating_sub(self.0);
+        if left.is_zero() { Err(SPENT.into()) } else { Ok(limit.min(left)) }
+    }
+
+    pub(crate) fn add(&mut self, took: Duration) {
+        self.0 += took;
+    }
+
+    /// Something was waited for.
+    pub(crate) fn any(&self) -> bool {
+        !self.0.is_zero()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Until {
@@ -233,8 +260,28 @@ pub(crate) async fn wait_until(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// Stands for [`LONGEST`] in the total of a batch.
+        pub(crate) static LONGEST_NOW: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn the_waits_of_a_batch_share_thirty_seconds() {
+        // what each asks for, what it gets, and what it took, in ms
+        let mut spent = Spent::default();
+        assert!(!spent.any());
+        for (asks, gets, took) in [(20_000, 20_000, 12_000), (30_000, 18_000, 17_000), (500, 500, 200), (10_000, 800, 800)] {
+            assert_eq!(spent.left(Duration::from_millis(asks)), Ok(Duration::from_millis(gets)));
+            spent.add(Duration::from_millis(took));
+        }
+        assert_eq!(spent.left(Duration::from_millis(100)), Err(SPENT.into()));
+        // the last look may end a little late
+        spent.add(Duration::from_millis(40));
+        assert_eq!(spent.left(Duration::from_millis(100)), Err(SPENT.into()));
+    }
 
     #[test]
     fn a_wait_has_a_limit_and_one_condition() {

@@ -415,7 +415,7 @@ struct Hand {
     /// A menu is open over the window in front.
     in_front_of_menu: bool,
     /// How long the waits of this batch took so far.
-    waited: Duration,
+    waited: wait::Spent,
     /// What the wait that just ended saw, and whether it was so from the beginning.
     after_wait: Option<(Arc<Scene>, bool)>,
 }
@@ -1964,7 +1964,7 @@ async fn steps_now(
             menu_gone |= !now.menu_open();
         }
         // Before a wait the screen was another one.
-        if (menu_gone || hand.waited > Duration::ZERO) && goes_by_picture(step, space) {
+        if (menu_gone || hand.waited.any()) && goes_by_picture(step, space) {
             report.fates.push(Fate::Nothing);
             report.saw.push(Saw::default());
             report.error = Some(PICTURE_OLD.into());
@@ -2456,9 +2456,10 @@ async fn run_step(
             };
             let (from, opens, known) = (window.id.clone(), before.as_ref().is_some_and(|before| before.opens), &hand.known);
             let follows = |wm: &WmState, id: &str| opens && is_of_the_click(wm, id, &from, known);
+            let limit = hand.waited.left(*limit)?;
             let started = Instant::now();
-            let waited = wait::wait_until(shared, until, (*limit).min(wait::LONGEST.saturating_sub(hand.waited)), &window, &follows).await;
-            hand.waited += started.elapsed();
+            let waited = wait::wait_until(shared, until, limit, &window, &follows).await;
+            hand.waited.add(started.elapsed());
             let waited = waited?;
             hand.came_to(before.as_ref(), &waited.window.id);
             hand.kept = Some(Kept::at(&waited.window, false));

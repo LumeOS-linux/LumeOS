@@ -3107,6 +3107,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (wait::NEVER, "o que eu esperava não apareceu na tela"),
     (wait::STILL_THERE, "o que devia sumir continua na tela"),
     (wait::STILL_LOADING, "a página não terminou de carregar"),
+    (wait::SPENT, "já esperei o máximo de uma vez só, que são 30 segundos"),
     (wait::TELLS_NOTHING, "esta janela não diz o que mostra, então não sei se já era a hora"),
     (wait::ALREADY, "o que eu ia esperar já estava na tela"),
     ("refused: this session cannot carry out what Dive does", "esta sessão é antiga demais para o Dive: saia e entre de novo no LumeOS"),
@@ -7337,7 +7338,7 @@ pub(crate) mod tests {
         assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::ELSEWHERE), 0));
         assert!(took < Duration::from_secs(2), "it ends when the window comes, not at the limit: {took:?}");
         assert_eq!(proof::fate_of_failure(wait::ELSEWHERE, false), Fate::Refused, "the user went there: nothing is tried again");
-        for error in [wait::NEVER, wait::STILL_THERE, wait::STILL_LOADING, wait::TELLS_NOTHING, wait::ALREADY] {
+        for error in [wait::NEVER, wait::STILL_THERE, wait::STILL_LOADING, wait::SPENT, wait::TELLS_NOTHING, wait::ALREADY] {
             assert_eq!(proof::fate_of_failure(error, false), Fate::Nothing, "{error}");
         }
     }
@@ -7370,6 +7371,21 @@ pub(crate) mod tests {
         let (ok, said, asked, sent) = interrupted("wait-unread-ends", &[waits, r#"{"say":"Escrevi.","ops":[]}"#], 0).await;
         assert_eq!((ok, asked, sent), (false, 2, 0), "{said}");
         crate::actions::tests::describe_screen(None);
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_waits_ends_when_their_time_together_is_over() {
+        // a screen that stands still takes 0.7 s to be known for it, and each of these may take ten times that
+        let mut steps = vec![json!({ "type": "wait", "seconds": 7 }); 4];
+        steps.push(json!({ "type": "type_text", "text": "oi" }));
+        wait::tests::LONGEST_NOW.set(Some(Duration::from_secs(1)));
+        let (reply, sent, _) = waits("together", &["3"], one_window(), steps.clone()).await;
+        wait::tests::LONGEST_NOW.set(None);
+        assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::SPENT), 0));
+        assert_eq!(reply.payload.unwrap()["done"].as_array().map(Vec::len), Some(2), "one whole, and what was left for the second");
+        // there is time for all of them in half a minute
+        let (reply, sent, _) = waits("together-fits", &["3"], one_window(), steps).await;
+        assert!(reply.ok && sent.len() == 1, "{reply:?}");
     }
 
     #[tokio::test]
