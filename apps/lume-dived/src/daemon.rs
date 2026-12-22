@@ -6226,7 +6226,7 @@ sys.stdin.read()
                 }
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 if escape {
-                    on_lease_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape);
+                    aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape);
                 } else {
                     assert!(dispatch_request(ClientRequest::Stop, &shared).await.ok);
                 }
