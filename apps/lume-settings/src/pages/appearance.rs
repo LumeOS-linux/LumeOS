@@ -1403,7 +1403,7 @@ mod tests {
             let (mut page, mut ctx, dir) = page_and_ctx("{}");
             page.popup_blur = Some(f32::from(popup_glass::BLUR_STRENGTH_DEFAULT));
             assert!(!page.write_popup_blur(&mut ctx), "the default: nothing to write");
-            page.popup_blur = Some(5.4);
+            page.popup_blur = Some(4.6);
             assert!(page.write_popup_blur(&mut ctx));
             assert_eq!(ctx.store.i64("popup_blur_strength", 0), 5);
             page.popup_blur = Some(99.0);
