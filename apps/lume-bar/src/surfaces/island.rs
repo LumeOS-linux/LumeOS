@@ -1045,7 +1045,10 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
             Background::Color(bg),
         );
         if self.coat.glass {
-            glass::draw_edge(renderer, bounds, shape.r, self.coat.notch, self.coat.tone, style.scale_factor as f32);
+            let scale = style.scale_factor as f32;
+            // Out of the dormant handle, which has none, it comes with the card.
+            let grown = if self.coat.live { 1.0 } else { shape.p };
+            glass::draw_edge(renderer, bounds, shape.r, self.coat.notch, self.coat.tone, scale, morph.is_moving(), grown);
         }
         let Some(clip) = bounds.intersection(viewport).filter(|c| c.width > 1.0 && c.height > 1.0) else { return };
         let mut kids = layout.children();

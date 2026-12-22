@@ -208,7 +208,8 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
             // grows, swells and says another thing inside it.
             super::glass::set_lens(super::glass::pill_area(at, self.notch), bounds, r, self.notch);
             super::glass::pill_drawn();
-            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, style.scale_factor as f32);
+            let scale = style.scale_factor as f32;
+            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p);
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {

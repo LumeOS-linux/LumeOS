@@ -85,17 +85,6 @@ pub(crate) fn mix(a: Color, b: Color, k: f32) -> Color {
     Color::from_rgba(of(a.r, b.r), of(a.g, b.g), of(a.b, b.b), of(a.a, b.a))
 }
 
-/// Where [`draw_edge`] draws the light of the card at `bounds` with corners
-/// of `radius`: inside its rim of one physical pixel, and for a notch from
-/// above the screen.
-fn edge_of(bounds: Rectangle, radius: f32, notch: bool, scale: f32) -> (Rectangle, f32) {
-    let px = lume_ui::frame::physical_px(scale).min(bounds.width / 2.0).min(bounds.height / 2.0);
-    let inner = Rectangle { x: bounds.x + px, y: bounds.y + px, width: bounds.width - 2.0 * px, height: bounds.height - 2.0 * px };
-    let radius = (radius - px).max(0.0);
-    let lit = if notch { Rectangle { y: inner.y - radius - px, height: inner.height + radius + px, ..inner } } else { inner };
-    (lit, radius)
-}
-
 /// Says the lens of the window being drawn: `shape` with corners of `radius`,
 /// captured behind `area`, which should stay as it is while the shape moves
 /// (another area is captured anew). A notch hangs from the screen's edge,
@@ -117,21 +106,58 @@ pub(crate) fn set_lens(area: Rectangle, shape: Rectangle, radius: f32, notch: bo
 /// lume-comp's lens under it bends without a light of its own (F73): lit
 /// there, under a card that hides it but where it is smoothed, it was twice
 /// as bright. A notch's top corners are above the screen, where nothing is
-/// drawn, as [`set_lens`] has them.
-pub(crate) fn draw_edge(
-    renderer: &mut cosmic::Renderer,
+/// drawn, as [`set_lens`] has them: their light is not even made.
+///
+/// `grown` is how far it is out of the dormant handle, which has none: the
+/// light comes and goes with it (`Shape::p`). `moving`, its corners are on
+/// whole physical pixels: a frame of its way rasterizes the light of no
+/// corner another frame, or another opening, already did, and the popups'
+/// stay kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_edge<R>(
+    renderer: &mut R,
     bounds: Rectangle,
     radius: f32,
     notch: bool,
     tone: f32,
     scale: f32,
-) {
-    use cosmic::iced::core::renderer::Renderer as _;
+    moving: bool,
+    grown: f32,
+) where
+    R: cosmic::iced::core::renderer::Renderer
+        + cosmic::iced::core::image::Renderer<Handle = cosmic::iced::core::image::Handle>,
+{
+    if !(grown > 0.0) {
+        return;
+    }
+    let radius = if moving { on_grid(radius, scale) } else { radius };
     let (lit, radius) = edge_of(bounds, radius, notch, scale);
     let light = lume_ui::relief::Lens::raised(tone).with_edge(lume_ui::relief::Edge::Soft);
     renderer.with_layer(bounds, |renderer| {
-        lume_ui::relief::draw_lens(renderer, lit, radius, light, scale);
+        renderer.with_opacity(grown.min(1.0), |renderer| {
+            lume_ui::relief::draw_lens_within(renderer, lit, radius, light, scale, bounds);
+        });
     });
+}
+
+/// `v` on the physical pixel grid at `scale`.
+fn on_grid(v: f32, scale: f32) -> f32 {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (v * s).round() / s
+}
+
+/// Where [`draw_edge`] draws the light of the card at `bounds` with corners
+/// of `radius`: on the pixel grid, as the card at rest and the orbs'
+/// (`lume_ui::frame::FrameGeometry`), inside its rim of one physical pixel,
+/// and for a notch from above the screen.
+fn edge_of(bounds: Rectangle, radius: f32, notch: bool, scale: f32) -> (Rectangle, f32) {
+    let (x0, y0) = (on_grid(bounds.x, scale), on_grid(bounds.y, scale));
+    let (x1, y1) = (on_grid(bounds.x + bounds.width, scale), on_grid(bounds.y + bounds.height, scale));
+    let px = lume_ui::frame::physical_px(scale).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let inner = Rectangle { x: x0 + px, y: y0 + px, width: (x1 - x0 - 2.0 * px).max(0.0), height: (y1 - y0 - 2.0 * px).max(0.0) };
+    let radius = (radius - px).max(0.0);
+    let lit = if notch { Rectangle { y: inner.y - radius - px, height: inner.height + radius + px, ..inner } } else { inner };
+    (lit, radius)
 }
 
 /// How wide the band the pill's lens is captured in is, at least: wider than
@@ -220,19 +246,132 @@ mod tests {
 
     #[test]
     fn the_edge_is_lit_inside_its_rim() {
-        let card = rect(100.0, 4.0, 220.0, 32.0);
+        let card = rect(100.0, 5.0, 220.0, 30.0);
         // At 1.6 a physical pixel is 0.625 logical ones.
         let (lit, radius) = edge_of(card, 16.0, false, 1.6);
-        assert_eq!(lit, rect(100.625, 4.625, 218.75, 30.75));
+        assert_eq!(lit, rect(100.625, 5.625, 218.75, 28.75));
         assert_eq!(radius, 15.375);
         // A notch's square top corners are above the screen: so is its light.
         let (lit, radius) = edge_of(card, 16.0, true, 1.6);
-        assert_eq!((lit.x, lit.width, lit.y + lit.height), (100.625, 218.75, 35.375));
-        assert_eq!(lit.y, -11.375, "a radius and a pixel above its rim");
+        assert_eq!((lit.x, lit.width, lit.y + lit.height), (100.625, 218.75, 34.375));
+        assert_eq!(lit.y, -10.375, "a radius and a pixel above its rim");
         assert_eq!(radius, 15.375);
         // Smaller than its rim: nothing inside, nothing to light.
         let (lit, _) = edge_of(rect(0.0, 0.0, 1.0, 1.0), 0.5, false, 1.0);
         assert_eq!((lit.width, lit.height), (0.0, 0.0));
+        // Off the grid, on it, as the card at rest.
+        let (lit, _) = edge_of(rect(100.3, 4.1, 220.45, 32.2), 15.37, false, 1.6);
+        for v in [lit.x, lit.y, lit.x + lit.width, lit.y + lit.height] {
+            assert!(((v * 1.6) - (v * 1.6).round()).abs() < 1e-3, "{v}");
+        }
+    }
+
+    /// What the edge draws: nothing but its images, counted, and its fades.
+    #[derive(Default)]
+    struct Recorder {
+        images: usize,
+        opacities: Vec<f32>,
+    }
+
+    impl cosmic::iced::core::renderer::Renderer for Recorder {
+        fn start_layer(&mut self, _bounds: Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _transformation: cosmic::iced::Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn fill_quad(&mut self, _quad: cosmic::iced::core::renderer::Quad, _background: impl Into<cosmic::iced::Background>) {}
+        fn reset(&mut self, _new_bounds: Rectangle) {}
+        fn start_opacity(&mut self, opacity: f32) {
+            self.opacities.push(opacity);
+        }
+        fn allocate_image(
+            &mut self,
+            _handle: &cosmic::iced::core::image::Handle,
+            _callback: impl FnOnce(Result<cosmic::iced::core::image::Allocation, cosmic::iced::core::image::Error>) + Send + 'static,
+        ) {
+        }
+    }
+
+    impl cosmic::iced::core::image::Renderer for Recorder {
+        type Handle = cosmic::iced::core::image::Handle;
+        fn load_image(
+            &self,
+            _handle: &Self::Handle,
+        ) -> Result<cosmic::iced::core::image::Allocation, cosmic::iced::core::image::Error> {
+            Err(cosmic::iced::core::image::Error::Empty)
+        }
+        fn measure_image(&self, _handle: &Self::Handle) -> Option<cosmic::iced::Size<u32>> {
+            None
+        }
+        fn draw_image(&mut self, _image: cosmic::iced::core::image::Image, _bounds: Rectangle, _clip: Rectangle) {
+            self.images += 1;
+        }
+    }
+
+    /// Opens the island out of its pill and closes it back, drawing its edge
+    /// on every frame as the island does, at 1.6 and 60 Hz.
+    fn open_and_close(r: &mut Recorder, now: &mut std::time::Instant) {
+        use super::super::morph::{Feel, Morph, Pill};
+        use crate::topbar::IslandPhysics;
+        let pill = Pill { w: 220.0, h: 32.0, r: 15.0, y: 0.0, dx: 12.0 };
+        let mut morph = Morph::open(pill, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let frame = |r: &mut Recorder, morph: &mut Morph, now: &mut std::time::Instant| {
+            let mut frames = 0;
+            while morph.is_moving() {
+                *now += std::time::Duration::from_secs_f64(1.0 / 60.0);
+                morph.advance(*now, 236.0);
+                let s = morph.shape(236.0);
+                let card = rect(700.0 + s.dx - s.w / 2.0, 4.0 + s.y, s.w, s.h);
+                draw_edge(r, card, s.r, false, 1.0, 1.6, morph.is_moving(), s.p);
+                frames += 1;
+                assert!(frames < 600, "never at rest");
+            }
+        };
+        frame(r, &mut morph, now);
+        morph.close(pill);
+        frame(r, &mut morph, now);
+    }
+
+    /// Opening and closing the island rasterizes the light of its edge once:
+    /// the second time it is all kept, and so are a popup's pieces.
+    #[test]
+    fn the_island_rasterizes_its_edge_once() {
+        let mut r = Recorder::default();
+        let mut now = std::time::Instant::now();
+        let soft = lume_ui::relief::Lens::raised(1.0).with_edge(lume_ui::relief::Edge::Soft);
+        let popup = |r: &mut Recorder| lume_ui::relief::draw_lens(r, rect(400.0, 60.0, 360.0, 420.0), 16.0, soft, 1.6);
+        popup(&mut r);
+        let (_, before) = lume_ui::relief::lens_pieces();
+        open_and_close(&mut r, &mut now);
+        let (kept, first) = lume_ui::relief::lens_pieces();
+        let first = first - before;
+        eprintln!("the first opening and closing made {first} pieces, {kept} kept");
+        assert!(r.images > 0, "the edge is drawn");
+        assert!(first <= 160, "{first} pieces for an opening");
+        for _ in 0..5 {
+            open_and_close(&mut r, &mut now);
+        }
+        let (_, after) = lume_ui::relief::lens_pieces();
+        assert_eq!(after - before, first, "nothing new after the first time");
+        popup(&mut r);
+        assert_eq!(lume_ui::relief::lens_pieces().1 - before, first, "the popup's pieces are still kept");
+    }
+
+    /// Out of the dormant handle the light comes with the pill, not at once;
+    /// and a notch's top corners, above the screen, are not even made.
+    #[test]
+    fn the_edge_grows_out_of_the_handle_and_hangs_from_the_top() {
+        let soft = |r: &mut Recorder, notch: bool, grown: f32| {
+            let before = r.images;
+            draw_edge(r, rect(300.0, 0.0, 220.0, 32.0), 15.0, notch, 1.0, 1.6, false, grown);
+            r.images - before
+        };
+        let mut r = Recorder::default();
+        assert_eq!(soft(&mut r, false, 0.0), 0, "the handle has no light");
+        let floating = soft(&mut r, false, 0.5);
+        assert!(floating > 0);
+        assert_eq!(r.opacities.last().copied(), Some(0.5));
+        let notch = soft(&mut r, true, 1.0);
+        assert!(notch < floating, "{notch} pieces for a notch, {floating} floating");
     }
 
     #[test]
