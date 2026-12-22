@@ -255,7 +255,7 @@ pub struct Marquee<'a, M> {
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
     on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
-    on_pinch: Option<Box<dyn Fn(f32, Point, f32) -> M + 'a>>,
+    on_pinch: Option<Box<dyn Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>>,
 }
 
 /// Dragging items out of the pane (to other apps, tabs and windows).
@@ -296,7 +296,7 @@ impl<'a, M> Marquee<'a, M> {
 
     /// Two fingers pinch on the touchpad: the change of scale, the pointer in
     /// the pane and the live scroll offset.
-    pub fn on_pinch(mut self, on_pinch: Option<impl Fn(f32, Point, f32) -> M + 'a>) -> Self {
+    pub fn on_pinch(mut self, on_pinch: Option<impl Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>) -> Self {
         self.on_pinch = on_pinch.map(|f| Box::new(f) as _);
         self
     }
@@ -689,11 +689,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             return;
         }
 
-        if let Event::Mouse(mouse::Event::Pinched { delta, .. }) = event
+        if let Event::Mouse(mouse::Event::Pinched { delta, phase }) = event
             && let Some(on_pinch) = &self.on_pinch
             && let Some(at) = cursor.position_in(bounds)
         {
-            shell.publish(on_pinch(*delta, at, state.scroll.live_y()));
+            shell.publish(on_pinch(*phase, *delta, at, state.scroll.live_y()));
             shell.capture_event();
             return;
         }
@@ -1403,7 +1403,7 @@ mod tests {
                 |_| None, |_, _, _| Msg::Other, |_| Msg::Other, |_| Msg::Other, |_, _| Msg::Other,
                 || Msg::Other, || Msg::Other, || Msg::Other,
             )
-            .on_pinch((!locked).then_some(|delta, at, _| Msg::Pinch(delta, at)))
+            .on_pinch((!locked).then_some(|_, delta, at, _| Msg::Pinch(delta, at)))
             .into();
             let mut ui = UserInterface::build(pane, Size::new(800.0, 600.0), Cache::default(), &mut renderer);
             let mut msgs = Vec::new();
