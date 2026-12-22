@@ -261,17 +261,20 @@ pub fn emit(ev: &str, fields: Value) {
     }
 }
 
-/// A copy of `v` without what would be typed: the `text` of every `type_text` step or op becomes
+/// A copy of `v` without what would be typed or waited for: the `text` of every `type_text` step or op becomes
 /// its length. A password said to the voice, or sent by an MCP client, never reaches the trace.
 pub fn without_typing(v: &Value) -> Value {
     match v {
         Value::Array(items) => Value::Array(items.iter().map(without_typing).collect()),
         Value::Object(map) => {
-            let typing = matches!(map.get("type").and_then(Value::as_str), Some("type_text" | "type"));
+            let kind = map.get("type").and_then(Value::as_str);
+            let typing = matches!(kind, Some("type_text" | "type"));
+            // The words of a wait may be the page's or the user's.
+            let waiting = kind == Some("wait");
             Value::Object(
                 map.iter()
                     .map(|(k, v)| {
-                        let v = if typing && k == "text" { hidden(v) } else { without_typing(v) };
+                        let v = if typing && k == "text" || waiting && (k == "for" || k == "gone") { hidden(v) } else { without_typing(v) };
                         (k.clone(), v)
                     })
                     .collect(),
@@ -569,6 +572,9 @@ mod tests {
         let call = json!({ "ops": [{ "type": "type_text", "element": 7, "text": "hunter2" }, { "type": "click", "element": 3, "name": "Entrar" }] });
         let shown = without_typing(&call).to_string();
         assert!(!shown.contains("hunter2") && shown.contains("[redacted, 7 chars]") && shown.contains("Entrar"), "{shown}");
+        let wait = json!([{ "type": "wait", "for": "Olá, Ana" }, { "type": "wait", "gone": "Saldo", "seconds": 3 }]);
+        let shown = without_typing(&wait).to_string();
+        assert!(!shown.contains("Ana") && !shown.contains("Saldo") && shown.contains("seconds"), "{shown}");
         let op = json!([{ "type": "type_text", "text": "s3nha" }, { "type": "key_combo", "keys": ["Return"] }]);
         assert!(!without_typing(&op).to_string().contains("s3nha"));
         let answer = r#"Vou digitar. {"act":[{"type":"type","element":4,"text":"s3nha"}],"why":"login"}"#;

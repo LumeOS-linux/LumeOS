@@ -64,6 +64,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Admitted, Brake, HeldLease, Loan};
 use crate::peer::Peer;
+use crate::wait;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
 use crate::proof::{self, Act, ActId, Fate, Kind, Proof};
 use crate::worker_pool::{FastOpenSpec, FastVisionPlan, WarmWorkerPool};
@@ -3102,6 +3103,12 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: stopped by the user", INTERRUPTED),
     ("refused: that task is over", "o pedido já tinha terminado"),
     ("stopped before this step", INTERRUPTED),
+    (wait::ELSEWHERE, "outra janela veio para a frente enquanto eu esperava, então parei ali"),
+    (wait::NEVER, "o que eu esperava não apareceu na tela"),
+    (wait::STILL_THERE, "o que devia sumir continua na tela"),
+    (wait::STILL_LOADING, "a página não terminou de carregar"),
+    (wait::TELLS_NOTHING, "esta janela não diz o que mostra, então não sei se já era a hora"),
+    (wait::ALREADY, "o que eu ia esperar já estava na tela"),
     ("refused: this session cannot carry out what Dive does", "esta sessão é antiga demais para o Dive: saia e entre de novo no LumeOS"),
     ("refused: no focused window", "não há janela em uso para receber isso"),
     ("refused: no window has the focus", "não há janela em uso para receber isso"),
@@ -3317,6 +3324,7 @@ fn step_words(step: &Step, scene: &Scene, prompt: &str) -> String {
         Step::Type { .. } => "digitar o texto".into(),
         Step::Scroll { .. } => "rolar a página".into(),
         Step::Keys { keys } => key_words(keys).map_or("apertar uma tecla".into(), |k| format!("apertar {k}")),
+        Step::Wait { .. } => "esperar a tela mudar".into(),
         _ => "seguir com o passo".into(),
     }
 }
@@ -3509,6 +3517,10 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     } else if let Some(key) = line.strip_prefix("pressed ") {
         let keys: Vec<String> = key.split('+').map(|k| k.trim().to_string()).collect();
         key_words(&keys).map_or("apertei uma tecla".into(), |k| format!("apertei {k}"))
+    } else if line.starts_with("waited for nothing") {
+        "o que eu ia esperar já estava lá".into()
+    } else if line.starts_with("waited ") {
+        "esperei a tela mudar".into()
     } else if line.starts_with("nothing moved") {
         "tentei rolar, mas nada se mexeu".into()
     } else if line.starts_with("scrolled") {
@@ -4434,6 +4446,7 @@ fn kind_of(step: &Step) -> Kind {
         Step::Type { submit: true, .. } => Kind::TypeAndEnter,
         Step::Type { .. } => Kind::Type,
         Step::Keys { .. } => Kind::Key,
+        Step::Wait { .. } => Kind::Wait,
     }
 }
 
@@ -7247,6 +7260,121 @@ pub(crate) mod tests {
             assert!(said.contains("the window in front changed"), "{name}: {said}");
             assert!((5..60).contains(&inputs(&seen)), "{name}: {}", inputs(&seen));
         }
+    }
+
+    /// What the window says at each look, in one object that is always the same, and the last of it from then on.
+    fn window_says(said: &[&str]) {
+        let mut left: VecDeque<String> = said.iter().map(|s| s.to_string()).collect();
+        let obj = crate::scene::tests::says("countdown", false).obj;
+        crate::scene::tests::WORDS.set(Some(Box::new(move || {
+            let now = if left.len() > 1 { left.pop_front().unwrap() } else { left[0].clone() };
+            vec![crate::scene::Words { obj: obj.clone(), ..crate::scene::tests::says(&now, false) }]
+        })));
+    }
+
+    /// Runs `steps` in a window that says `said`, and gives back the answer, what went out and how long it took.
+    async fn waits(name: &str, said: &[&str], states: Vec<Option<WmState>>, steps: Vec<Value>) -> (DaemonReply, Vec<Value>, Duration) {
+        describes_nothing("1");
+        window_says(said);
+        let (sock, seen) = fake_comp_showing(&format!("wait-{name}"), "ok", states);
+        let shared = acting(&sock);
+        let began = Instant::now();
+        let reply = dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: Some("capture".into()) }, &shared).await;
+        let took = began.elapsed();
+        crate::scene::tests::WORDS.set(None);
+        crate::actions::tests::describe_screen(None);
+        (reply, sent(&seen), took)
+    }
+
+    fn one_window() -> Vec<Option<WmState>> {
+        vec![Some(alone("1", "firefox", PLACE))]
+    }
+
+    #[tokio::test]
+    async fn a_text_after_a_wait_goes_out_in_the_same_batch() {
+        let steps = vec![json!({ "type": "wait", "for": "Go!" }), json!({ "type": "type_text", "text": "oi" })];
+        let (reply, sent, _) = waits("go", &["3", "2", "1", "Go!"], one_window(), steps.clone()).await;
+        assert!(reply.ok, "{reply:?}");
+        let typed: Vec<_> = sent.iter().map(|r| (r["ops"][0]["text"].clone(), r["target_window_id"].clone())).collect();
+        assert_eq!(typed, [(json!("oi"), json!("1"))]);
+        // the same with words that go away
+        let steps = vec![json!({ "type": "wait", "gone": "Carregando" }), steps[1].clone()];
+        let (reply, sent, _) = waits("gone", &["Carregando", "Carregando", "Pronto"], one_window(), steps).await;
+        assert!(reply.ok && sent.len() == 1, "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn what_was_there_already_holds_back_what_looks_at_nothing() {
+        let wait = json!({ "type": "wait", "for": "Go!" });
+        for (name, next) in [
+            ("text", json!({ "type": "type_text", "text": "oi" })),
+            ("field", json!({ "type": "type_text", "target": "campo da corrida", "text": "oi" })),
+            ("key", json!({ "type": "key", "key": "Tab" })),
+            ("point", json!({ "type": "click", "x": 100, "y": 100 })),
+        ] {
+            let (reply, sent, _) = waits(&format!("already-{name}"), &["Go!"], one_window(), vec![wait.clone(), next]).await;
+            assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::ALREADY), 0), "{name}");
+        }
+        let (reply, _, _) = waits("already-alone", &["Go!"], one_window(), vec![wait]).await;
+        assert!(reply.ok && reply.payload.unwrap()["done"][0].as_str().unwrap().contains("already"));
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_out_when_a_wait_came_to_nothing() {
+        let after = |wait: Value| vec![wait, json!({ "type": "type_text", "text": "oi" })];
+        let shows = after(json!({ "type": "wait", "for": "Largada da Ana", "seconds": 0.3 }));
+        let (reply, sent, took) = waits("never", &["3"], one_window(), shows.clone()).await;
+        assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::NEVER), 0));
+        assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(2), "{took:?}");
+        assert!(!format!("{:?}", reply.payload).contains("Ana"), "the words are not repeated: {reply:?}");
+        let gone = after(json!({ "type": "wait", "gone": "3", "seconds": 0.3 }));
+        let (reply, sent, _) = waits("stays", &["3"], one_window(), gone).await;
+        assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::STILL_THERE), 0));
+        // another window in front: the one that comes back is not typed in either
+        let windows = [vec![Some(alone("1", "firefox", PLACE)); 8], vec![Some(alone("2", "firefox", PLACE))]].concat();
+        let (reply, sent, _) = waits("elsewhere", &["3"], windows, shows).await;
+        assert_eq!((reply.error.as_deref(), sent.len()), (Some(wait::ELSEWHERE), 0));
+        assert_eq!(proof::fate_of_failure(wait::ELSEWHERE, false), Fate::Refused, "the user went there: nothing is tried again");
+        for error in [wait::NEVER, wait::STILL_THERE, wait::STILL_LOADING, wait::TELLS_NOTHING, wait::ALREADY] {
+            assert_eq!(proof::fate_of_failure(error, false), Fate::Nothing, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_point_of_the_picture_does_not_outlive_a_wait() {
+        let steps = vec![json!({ "type": "wait", "for": "Go!" }), json!({ "type": "click", "x": 100, "y": 100 })];
+        let (reply, sent, _) = waits("picture", &["3", "Go!"], one_window(), steps).await;
+        assert_eq!((reply.error.as_deref(), sent.len()), (Some(PICTURE_OLD), 0));
+    }
+
+    #[tokio::test]
+    async fn a_stop_or_a_locked_screen_ends_a_wait_and_what_comes_after_it() {
+        let steps = vec![json!({ "type": "wait", "for": "Go!" }), json!({ "type": "type_text", "text": "oi" })];
+        let ask = || ClientRequest::McpSteps { steps: steps.clone(), reason: None, coord_space: None };
+        for reason in [DiveAbortReason::DoubleEscape, DiveAbortReason::SessionLocked] {
+            describes_nothing("1");
+            window_says(&["3"]);
+            let (sock, seen) = fake_comp_showing(&format!("wait-stop-{reason:?}"), "ok", one_window());
+            let shared = acting(&sock);
+            let stop = async {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut st = shared.lock().await;
+                let id = st.lease.as_ref().expect("the wait holds the controls, or nobody hears Esc").lease_id();
+                aborted(&mut st, id, reason);
+                Instant::now()
+            };
+            let (reply, stopped) = tokio::join!(async { (dispatch_request(ask(), &shared).await, Instant::now()) }, stop);
+            assert!(!reply.0.ok && sent(&seen).is_empty(), "{reason:?}: {reply:?}");
+            assert!(reply.1 - stopped < Duration::from_secs(1), "{reason:?}");
+        }
+        // the screen was locked before it began
+        describes_nothing("1");
+        let (sock, seen) = fake_comp_showing("wait-locked", "refused: session locked", one_window());
+        let began = Instant::now();
+        let reply = dispatch_request(ask(), &acting(&sock)).await;
+        assert!(!reply.ok && sent(&seen).is_empty() && began.elapsed() < Duration::from_secs(2), "{reply:?}");
+        crate::scene::tests::WORDS.set(None);
+        crate::actions::tests::describe_screen(None);
     }
 
     #[tokio::test]

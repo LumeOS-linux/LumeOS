@@ -52,6 +52,8 @@ pub enum Kind {
     /// The text and the Enter after it.
     TypeAndEnter,
     Key,
+    /// Nothing goes out while it waits.
+    Wait,
     Open,
     Window,
     /// Several steps at once, as the model asks for them on the socket.
@@ -61,7 +63,7 @@ pub enum Kind {
 impl Kind {
     /// Whether it does something that would be done twice.
     pub fn presses(self) -> bool {
-        !matches!(self, Self::Hover | Self::Scroll | Self::Type)
+        !matches!(self, Self::Hover | Self::Scroll | Self::Type | Self::Wait)
     }
 }
 
@@ -323,7 +325,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 43] = [
+    const ABOUT_THE_WAY: [&str; 46] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -334,6 +336,10 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "key needs ",
         "key_combo needs ",
         "unknown step type ",
+        "wait takes ",
+        // a wait that came to nothing
+        "the wait is over",
+        "what you waited for was so already",
         "step has no target",
         "coordinates need ",
         "missing url or app",
@@ -483,7 +489,7 @@ mod tests {
     }
 
     const PRESSES: [Kind; 6] = [Kind::Click, Kind::TypeAndEnter, Kind::Key, Kind::Open, Kind::Window, Kind::Steps];
-    const OTHERS: [Kind; 3] = [Kind::Hover, Kind::Scroll, Kind::Type];
+    const OTHERS: [Kind; 4] = [Kind::Hover, Kind::Scroll, Kind::Type, Kind::Wait];
 
     #[test]
     fn a_rule_and_a_lost_result_stay_until_the_end() {

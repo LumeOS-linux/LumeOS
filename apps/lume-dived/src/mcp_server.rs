@@ -181,7 +181,7 @@ pub fn tool_definitions() -> Value {
                             "type": "object",
                             "required": ["type"],
                             "properties": {
-                                "type": { "type": "string", "enum": ["click", "type_text", "key_combo", "scroll", "hover"] },
+                                "type": { "type": "string", "enum": ["click", "type_text", "key_combo", "scroll", "hover", "wait"], "description": "wait: until `for` shows, `gone` is gone, or without them the page stands still. Put the next steps after it in the same ops: they go out at once." },
                                 "element": { "type": "integer", "description": "PREFERRED: element id from dive_context (include_a11y) or a previous result. Exact, no aiming needed." },
                                 "target": { "type": "string", "description": "Short visual description when the element is not listed; a vision specialist locates it." },
                                 "x": { "type": "number", "description": "Last resort, with coord_space." },
@@ -194,6 +194,9 @@ pub fn tool_definitions() -> Value {
                                 "to": { "type": "string", "enum": ["start", "end"], "description": "scroll: go on until the page starts or ends, instead of dy." },
                                 "speed": { "type": "string", "enum": ["slow", "normal", "fast"], "description": "scroll: slow is a reading pace." },
                                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                                "for": { "type": "string", "description": "wait: words that will show, e.g. a countdown's 'Go!'. Words that are there already end it at once, and a text or key after it is held back." },
+                                "gone": { "type": "string", "description": "wait: words that will go away, e.g. 'Loading'." },
+                                "seconds": { "type": "number", "description": "wait: give up after this long. 10 if left out, 30 at most." },
                                 "count": { "type": "integer", "minimum": 1, "maximum": 3 }
                             }
                         }

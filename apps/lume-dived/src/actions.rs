@@ -31,9 +31,10 @@ use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
+use crate::scene::{Element, Rect, Scene, SceneClient, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
+use crate::wait::{self, Until};
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
 pub const AIM_CAPTURE_DIM: u32 = 1536;
@@ -192,6 +193,7 @@ pub enum Step {
     Scroll { at: Target, reach: Reach, pace: Pace },
     Type { at: Target, text: String, submit: bool },
     Keys { keys: Vec<String> },
+    Wait { until: Until, limit: Duration },
 }
 
 /// Joins scrolls that follow each other: a model that wants a gradual scroll asks for ten small
@@ -274,6 +276,7 @@ pub fn parse_step(raw: &Value) -> Result<Step, String> {
             }
             Ok(Step::Type { at, text, submit: raw["submit"].as_bool().unwrap_or(false) })
         }
+        "wait" => wait::parse(raw).map(|(until, limit)| Step::Wait { until, limit }),
         "key" if raw["key"].is_string() => {
             let key = text("key").ok_or("key needs `key`, for example \"Enter\" or \"7\"")?;
             Ok(Step::Keys { keys: vec![key] })
@@ -411,6 +414,10 @@ struct Hand {
     opened: Option<(String, String)>,
     /// A menu is open over the window in front.
     in_front_of_menu: bool,
+    /// How long the waits of this batch took so far.
+    waited: Duration,
+    /// What the wait that just ended saw, and whether it was so from the beginning.
+    after_wait: Option<(Arc<Scene>, bool)>,
 }
 
 #[derive(Debug)]
@@ -491,14 +498,14 @@ impl Report {
     }
 }
 
-fn focused_window(wm: &WmState) -> Option<&WmWindow> {
+pub(crate) fn focused_window(wm: &WmState) -> Option<&WmWindow> {
     wm.focused_window
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused))
 }
 
-async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
+pub(crate) async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
     shared.lock().await.wm_state.clone()
 }
@@ -516,13 +523,7 @@ async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene
     if let Some(screen) = tests::screen() {
         return screen;
     }
-    let (client, blocked) = {
-        let st = shared.lock().await;
-        let blocked = focused_window(wm)
-            .is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config));
-        (st.scene_client.clone(), blocked)
-    };
-    // Sensitive windows are never read, not even their labels.
+    let (client, blocked) = may_read(shared, wm).await;
     let scene = if blocked {
         client.build(&WmState::default()).await
     } else {
@@ -530,6 +531,23 @@ async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene
     };
     shared.lock().await.scene_built_at = Some(Instant::now());
     scene
+}
+
+/// Whether the window in front is one that is never read, not even its labels.
+async fn may_read(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> (SceneClient, bool) {
+    let st = shared.lock().await;
+    let blocked = focused_window(wm).is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config));
+    (st.scene_client.clone(), blocked)
+}
+
+/// [`read_scene`] for a wait: see [`SceneClient::glance`].
+pub(crate) async fn glance(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    #[cfg(test)]
+    if let Some(screen) = tests::screen() {
+        return screen;
+    }
+    let (client, blocked) = may_read(shared, wm).await;
+    Arc::new(if blocked { client.glance(&WmState::default()).await } else { client.glance(wm).await })
 }
 
 /// The picture `dive_look` asks about, and the window it shows. Refused when the user turned
@@ -1176,7 +1194,7 @@ async fn resolve_inner(
     Err("step has no target".into())
 }
 
-async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label: &str, click: bool) {
+pub(crate) async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label: &str, click: bool) {
     let epoch = task_gen(shared).await;
     let mut st = shared.lock().await;
     if !st.may_act(epoch) {
@@ -1397,7 +1415,7 @@ enum Field {
 }
 
 /// Waits for `work`, and no longer than until `stopped`.
-async fn or_stopped<T>(work: impl Future<Output = T>, stopped: &impl Fn() -> bool) -> Option<T> {
+pub(crate) async fn or_stopped<T>(work: impl Future<Output = T>, stopped: &impl Fn() -> bool) -> Option<T> {
     let stop = async {
         while !stopped() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1945,7 +1963,8 @@ async fn steps_now(
             now = Box::pin(scene_now(shared)).await;
             menu_gone |= !now.menu_open();
         }
-        if menu_gone && goes_by_picture(step, space) {
+        // Before a wait the screen was another one.
+        if (menu_gone || hand.waited > Duration::ZERO) && goes_by_picture(step, space) {
             report.fates.push(Fate::Nothing);
             report.saw.push(Saw::default());
             report.error = Some(PICTURE_OLD.into());
@@ -1964,7 +1983,7 @@ async fn steps_now(
                 report.fates.push(match step {
                     // The page takes a moment to answer a press: that is looked at below.
                     Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. } => Fate::Ran,
-                    Step::Hover { .. } => Fate::Seen,
+                    Step::Hover { .. } | Step::Wait { .. } => Fate::Seen,
                     Step::Scroll { .. } => proof::fate_of_scroll(&line),
                     Step::Type { .. } => if hand.saw.read { Fate::Seen } else { Fate::Ran },
                 });
@@ -1984,6 +2003,15 @@ async fn steps_now(
             }
         }
         report.saw.push(std::mem::take(&mut hand.saw));
+        if let Some((seen, already)) = hand.after_wait.take() {
+            now = seen;
+            if already && steps.get(i + 1).is_some_and(looks_at_nothing) {
+                report.fates.push(Fate::Nothing);
+                report.saw.push(Saw::default());
+                report.error = Some(wait::ALREADY.into());
+                break;
+            }
+        }
         expect = expectation(step, hand.last_click.as_ref());
         in_menu |= matches!(step, Step::Click { .. }) && hand.last_click.as_ref().is_some_and(|aimed| aimed.in_menu);
         left_menu = is_escape(step) && (right || now.menu_open() || may_open.0 != Opens::Nothing);
@@ -2162,7 +2190,7 @@ fn goes_by_picture(step: &Step, space: Option<&str>) -> bool {
             at.element.is_some_and(|id| id > MARK_BASE)
                 || at.element.is_none() && at.text.is_none() && at.point.is_some() && !space.is_some_and(|s| s.trim().eq_ignore_ascii_case("global"))
         }
-        Step::Keys { .. } => false,
+        Step::Keys { .. } | Step::Wait { .. } => false,
     }
 }
 
@@ -2187,7 +2215,7 @@ fn changes_page(step: &Step) -> bool {
 /// Whether a step goes to whatever window is in front.
 fn names_no_place(step: &Step) -> bool {
     match step {
-        Step::Keys { .. } => true,
+        Step::Keys { .. } | Step::Wait { .. } => true,
         Step::Type { at, .. } | Step::Scroll { at, .. } => at.is_empty(),
         Step::Click { .. } | Step::Hover { .. } => false,
     }
@@ -2199,8 +2227,14 @@ fn looks_for_something(step: &Step) -> bool {
         Step::Click { at, .. } | Step::Hover { at } | Step::Scroll { at, .. } | Step::Type { at, .. } => {
             at.element.is_some() || at.text.is_some()
         }
-        Step::Keys { .. } => false,
+        Step::Keys { .. } | Step::Wait { .. } => false,
     }
+}
+
+/// Whether a step goes out without finding anything on the screen first. A text does too when it names its field,
+/// which is there before the moment to type comes.
+fn looks_at_nothing(step: &Step) -> bool {
+    matches!(step, Step::Type { .. }) || !matches!(step, Step::Wait { .. }) && !looks_for_something(step)
 }
 
 /// Names a step by what it does, not by element id: ids change with every scene.
@@ -2224,6 +2258,12 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
         Step::Scroll { at, reach, pace } => format!("scroll {reach:?} {pace:?} {}", name(at).await),
         Step::Type { at, submit, .. } => format!("type submit={submit} {}", name(at).await),
         Step::Keys { keys } => format!("keys {}", keys.join("+")),
+        // This goes to the trace, and the words do not.
+        Step::Wait { until, .. } => match until {
+            Until::Shows(words) => format!("wait for {} letters", words.chars().count()),
+            Until::Gone(words) => format!("wait without {} letters", words.chars().count()),
+            Until::Still => "wait until it stands still".into(),
+        },
     }
 }
 
@@ -2407,6 +2447,23 @@ async fn run_step(
                 words,
             });
             Ok(typed_line(*submit))
+        }
+        Step::Wait { until, limit } => {
+            let window = match (&before, began) {
+                (Some(before), _) => before.window.clone(),
+                (None, Some(began)) => began,
+                (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at).ok_or(NO_FRONT)?,
+            };
+            let (from, opens, known) = (window.id.clone(), before.as_ref().is_some_and(|before| before.opens), &hand.known);
+            let follows = |wm: &WmState, id: &str| opens && is_of_the_click(wm, id, &from, known);
+            let started = Instant::now();
+            let waited = wait::wait_until(shared, until, (*limit).min(wait::LONGEST.saturating_sub(hand.waited)), &window, &follows).await;
+            hand.waited += started.elapsed();
+            let waited = waited?;
+            hand.came_to(before.as_ref(), &waited.window.id);
+            hand.kept = Some(Kept::at(&waited.window, false));
+            hand.after_wait = Some((waited.scene, waited.already));
+            Ok(waited.line)
         }
         Step::Keys { keys } => {
             let enters = keys.last().is_some_and(|key| ["enter", "return", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));

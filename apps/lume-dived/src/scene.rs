@@ -69,6 +69,8 @@ const NOTICE_ROLES: &[u32] = &[2, 16, 54, 101, 102];
 const WORD_ROLES: &[u32] = &[26, 27, 29, 56, 64, 73, 83, 85, 116];
 /// More than these at once is another page, and nobody reads them one by one.
 const MAX_NEW_WORDS: usize = 40;
+/// A text up to this long, in bytes, may be a countdown or a status.
+const SHORT_TEXT: usize = 80;
 /// Menu and popup menu.
 const MENU_ROLES: &[u32] = &[33, 41];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
@@ -686,12 +688,28 @@ impl SceneClient {
 
     /// Builds the scene for the focused window. Never fails: problems end up in `Scene::note`.
     pub async fn build(&self, wm: &WmState) -> Arc<Scene> {
-        let started = Instant::now();
         let rev = {
             let mut st = self.inner.lock().await;
             st.rev += 1;
             st.rev
         };
+        let scene = Arc::new(self.look(rev, wm).await);
+        let mut st = self.inner.lock().await;
+        st.recent.push(Arc::clone(&scene));
+        if st.recent.len() > RECENT_SCENES {
+            st.recent.remove(0);
+        }
+        scene
+    }
+
+    /// The same for who looks again and again. It is not kept: that would push out the lists whose numbers a model
+    /// answers with.
+    pub async fn glance(&self, wm: &WmState) -> Scene {
+        self.look(0, wm).await
+    }
+
+    async fn look(&self, rev: u32, wm: &WmState) -> Scene {
+        let started = Instant::now();
         let win = wm
             .focused_window
             .as_deref()
@@ -709,15 +727,9 @@ impl SceneClient {
             },
         };
         scene.build_ms = started.elapsed().as_millis() as u64;
-        let scene = Arc::new(scene);
-        let mut st = self.inner.lock().await;
         if scene.note.as_deref().is_some_and(|n| n.contains("bus")) {
             // Reconnect next time: the accessibility bus may have restarted.
-            st.conn = None;
-        }
-        st.recent.push(Arc::clone(&scene));
-        if st.recent.len() > RECENT_SCENES {
-            st.recent.remove(0);
+            self.inner.lock().await.conn = None;
         }
         scene
     }
@@ -999,29 +1011,44 @@ impl SceneClient {
         let conn = self.connection().await.ok()?;
         let frame = scene.frame.clone()?;
         let find = async {
-            let (mut seen, mut level) = (HashSet::from([frame.clone()]), vec![frame]);
-            let (mut all, mut notices) = (HashSet::new(), Vec::new());
-            // Searches stop at document borders, as in `find_interactive`.
-            for _ in 0..4 {
-                let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(&conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
-                let (words, told, pages) = tokio::join!(of(WORD_ROLES), of(NOTICE_ROLES), of(DOCUMENT_ROLES));
-                for words in words {
-                    all.extend(words.filter(|words| words.len() < MAX_MATCHES as usize)?);
-                }
-                for told in told {
-                    notices.extend(told?);
-                }
-                level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
-                if level.is_empty() {
-                    notices.truncate(MAX_NEW_WORDS);
-                    let said = join_all(notices.iter().map(|obj| said_by(&conn, obj))).await;
-                    all.extend(notices.iter().cloned());
-                    return Some(WordsShown { all, notices: notices.into_iter().zip(said).collect() });
-                }
-            }
-            None
+            let (mut all, mut notices, _) = texts_on(&conn, frame).await.filter(|(_, _, whole)| *whole)?;
+            notices.truncate(MAX_NEW_WORDS);
+            let said = join_all(notices.iter().map(|obj| said_by(&conn, obj))).await;
+            all.extend(notices.iter().cloned());
+            Some(WordsShown { all, notices: notices.into_iter().zip(said).collect() })
         };
         tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten()
+    }
+
+    /// Brings `known`, what each text of the window says, up to now: also of one that is the same object and says
+    /// something else, as a countdown. Long texts that are known are read again only with `all`. Gives back whether
+    /// these are all of its texts, and `None` when the app does not tell in time; what was read until then is kept.
+    pub async fn texts_now(&self, scene: &Scene, known: &mut HashMap<ObjRef, String>, all: bool) -> Option<bool> {
+        #[cfg(test)]
+        if let Some(words) = tests::words() {
+            *known = words.into_iter().map(|words| (words.obj, words.said)).collect();
+            return Some(true);
+        }
+        let conn = &self.connection().await.ok()?;
+        let frame = scene.frame.clone()?;
+        let read = async {
+            let (mut shown, notices, whole) = texts_on(conn, frame).await?;
+            shown.extend(notices);
+            known.retain(|obj, _| shown.contains(obj));
+            let ask: Vec<ObjRef> = shown.into_iter().filter(|obj| all || known.get(obj).is_none_or(|said| said.len() <= SHORT_TEXT)).collect();
+            let mut answers = stream::iter(ask)
+                .map(|obj| async move {
+                    let said = said_by(conn, &obj).await;
+                    (obj, said)
+                })
+                .buffer_unordered(PARALLEL_CALLS);
+            while let Some((obj, said)) = answers.next().await {
+                // One that says nothing is known too, and asked again: it may be what the countdown is written in.
+                known.insert(obj, said.unwrap_or_default());
+            }
+            Some(whole)
+        };
+        tokio::time::timeout(WORDS_TIMEOUT, read).await.ok().flatten()
     }
 
     /// What the window says that was not in `before`, and every notice and status that is there. `None` when nobody
@@ -1122,6 +1149,30 @@ async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
         at = above;
     }
     Some(Words { obj, notice: NOTICE_ROLES.contains(&role), old: false, said })
+}
+
+/// The texts and the notices that a window shows, and whether these are all. `None` when the app does not tell.
+async fn texts_on(conn: &zbus::Connection, frame: ObjRef) -> Option<(HashSet<ObjRef>, Vec<ObjRef>, bool)> {
+    let (mut seen, mut level) = (HashSet::from([frame.clone()]), vec![frame]);
+    let (mut all, mut notices, mut whole) = (HashSet::new(), Vec::new(), true);
+    // Searches stop at document borders, as in `find_interactive`.
+    for _ in 0..4 {
+        let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
+        let (words, told, pages) = tokio::join!(of(WORD_ROLES), of(NOTICE_ROLES), of(DOCUMENT_ROLES));
+        for words in words {
+            let words = words?;
+            whole &= words.len() < MAX_MATCHES as usize;
+            all.extend(words);
+        }
+        for told in told {
+            notices.extend(told?);
+        }
+        level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
+        if level.is_empty() {
+            return Some((all, notices, whole));
+        }
+    }
+    Some((all, notices, false))
 }
 
 /// The words of one object: its text and its name, which is all that some have.

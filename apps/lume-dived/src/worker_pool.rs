@@ -523,7 +523,8 @@ fn build_claude_fast_vision_prompt(
              {{\"type\":\"type_text\",\"element\":1007,\"text\":\"hello\",\"submit\":true}},\n\
              {{\"type\":\"click\",\"x\":820,\"y\":431}},\n\
              {{\"type\":\"key\",\"key\":\"Enter\"}} (one key, never a shortcut),\n\
-             {{\"type\":\"scroll\",\"dy\":500}} (pixels, positive is down) or {{\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}} (to: start|end, speed: slow|normal|fast)\n\
+             {{\"type\":\"scroll\",\"dy\":500}} (pixels, positive is down) or {{\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}} (to: start|end, speed: slow|normal|fast),\n\
+             {{\"type\":\"wait\",\"for\":\"Go!\",\"seconds\":20}} (until these words show; \"gone\" instead of \"for\": until they are gone; neither: until the page stands still; 30 s at most. Put what comes next after it in the same ops, and click there by \"target\":\"its name\", never by x,y)\n\
            ],\n\
            \"expect\": null or \"a word or two that will newly show on a button, a link or the window title if this works\" (null when unsure),\n\
            \"done\": null, or true|false in a reply without actions after earlier steps: does the attached image show the request done?,\n\
