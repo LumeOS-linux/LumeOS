@@ -9,6 +9,7 @@ cc -O1 blind.c -o "$out/bin/bench-blind" $(pkg-config --cflags --libs gtk+-3.0) 
 c++ -std=c++17 -fPIC -O1 qt.cpp -o "$out/bin/bench-menu-qt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
 cc -O1 opens4.c -o "$out/bin/bench-menu-opens4" $(pkg-config --cflags --libs gtk4) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
 c++ -std=c++17 -fPIC -O1 opens.cpp -o "$out/bin/bench-menu-opensqt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
+cc -O1 flow.c -o "$out/bin/bench-menu-flow" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 cc -O1 fake.c -o "$out/bin/bench-menu-fake" $(pkg-config --cflags --libs gtk+-3.0) -Wno-deprecated-declarations
 c++ -std=c++17 -fPIC -O1 fake.cpp -o "$out/bin/bench-menu-fakeqt" $(pkg-config --cflags --libs Qt6Widgets) -Wl,--disable-new-dtags,-rpath,/usr/local/lib
 for p in two pad long; do
