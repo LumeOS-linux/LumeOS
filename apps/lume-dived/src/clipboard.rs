@@ -13,17 +13,19 @@
 //! user copies in the meantime is theirs, and nothing goes over it.
 //!
 //! What was there is kept in memory only, and is in no error, no log and no type that can be printed. It comes
-//! back marked as well, for it is no new copy, and [`PHONE`] finds it empty: not every version of it heeds the
-//! mark, and one that does tells the user of a password. Three things do not come back: who owned it (it is the Dive now,
+//! back marked as well, for it is no new copy, and the program that sends copies to the phone finds it empty: not
+//! every version of that one heeds the mark, and one that does tells the user of a password. It is whoever owns
+//! its socket. When that one answers and does not say who it is, nothing is pasted. Three things do not come back: who owned it (it is the Dive now,
 //! so it goes when the daemon ends), what was there when the daemon is killed in between, and a copy made in
 //! the instant between the last look and the give back.
 //!
 //! A thread of its own talks to the compositor (`ext-data-control`), and stays to hand out what was given back
 //! until somebody copies something else.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,7 +55,8 @@ const SECRET: (&str, &str) = ("x-kde-passwordManagerHint", "secret");
 const OURS: &str = "application/x-lume-dive";
 /// On what was given back: the mark of a secret beside it is ours.
 const BACK: &str = "application/x-lume-dive-back";
-/// The program that sends copies to the phone. It reads through programs it starts.
+/// The program that sends copies to the phone, for when it runs and its socket is not there. It reads through
+/// programs it starts.
 const PHONE: &str = if cfg!(test) { "dive-no-lumed" } else { "lumed" };
 /// Orders of X11 that look like formats. To ask for the last one would take the data away.
 const NO_FORMATS: [&str; 5] = ["TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE"];
@@ -80,6 +83,9 @@ pub(crate) enum WhyNot {
     Secret,
     /// What is on the clipboard cannot be kept whole. The words name no content.
     CannotKeep(String),
+    /// Something answers on the socket of Lume Connect and does not say who it is, so what is given back could
+    /// not be kept from the phone.
+    ConnectUnsafe,
     /// The user copied something before Ctrl+V.
     UserCopied,
     Stopped(String),
@@ -108,11 +114,13 @@ pub(crate) async fn paste_once(text: &str, to: u32, still: impl Fn() -> Result<(
     let Some(to) = Program::of(to) else {
         return Pasted { went: Went::Not(WhyNot::Failed("the program of the window is gone".into())), back: Back::Untouched };
     };
-    paste_through(|| Connection::connect_to_env().map_err(|e| e.to_string()), text, to, still, press).await
+    // where `lumed` puts it, in every version
+    let phone = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| "/tmp".into(), PathBuf::from).join("lume-connect.sock");
+    paste_through(move || Connection::connect_to_env().map(|conn| (conn, phone)).map_err(|e| e.to_string()), text, to, still, press).await
 }
 
 async fn paste_through(
-    connect: impl FnOnce() -> Result<Connection, String> + Send + 'static,
+    connect: impl FnOnce() -> Result<(Connection, PathBuf), String> + Send + 'static,
     text: &str,
     to: Program,
     still: impl Fn() -> Result<(), String>,
@@ -164,7 +172,7 @@ struct Borrowed {
 }
 
 impl Borrowed {
-    async fn take_from(connect: impl FnOnce() -> Result<Connection, String> + Send + 'static) -> Result<Self, WhyNot> {
+    async fn take_from(connect: impl FnOnce() -> Result<(Connection, PathBuf), String> + Send + 'static) -> Result<Self, WhyNot> {
         let (orders, orders_rx) = mpsc::unbounded_channel();
         let (seen, fate) = watch::channel(Fate::Waits);
         let (ready, is_ready) = oneshot::channel();
@@ -172,10 +180,18 @@ impl Borrowed {
         std::thread::Builder::new()
             .name("dive-clipboard".into())
             .spawn(move || {
-                let mut desk = match connect().and_then(|conn| Desk::open(conn, Arc::new(seen))) {
+                let run = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(run) => run,
+                    Err(err) => return drop(ready.send(Err(WhyNot::Failed(err.to_string())))),
+                };
+                let _in = run.enter();
+                let mut desk = match connect().and_then(|(conn, phone)| Desk::open(conn, phone, Arc::new(seen))) {
                     Ok(desk) => desk,
                     Err(err) => return drop(ready.send(Err(WhyNot::Failed(err)))),
                 };
+                if Phone::at(&desk.phone) == Phone::Unknown {
+                    return drop(ready.send(Err(WhyNot::ConnectUnsafe)));
+                }
                 let was = match desk.save() {
                     Ok(was) => was,
                     Err(why) => return drop(ready.send(Err(why))),
@@ -184,8 +200,7 @@ impl Borrowed {
                 if ready.send(Ok(())).is_err() {
                     return;
                 }
-                let run = tokio::runtime::Builder::new_current_thread().enable_all().build();
-                let _ = run.map(|run| run.block_on(desk.lend(orders_rx, was, tell_back)));
+                run.block_on(desk.lend(orders_rx, was, tell_back));
             })
             .map_err(|e| WhyNot::Failed(e.to_string()))?;
         let all = tokio::time::timeout(PATIENCE * 2, is_ready).await;
@@ -233,10 +248,52 @@ impl Borrowed {
     }
 }
 
-/// What a source of ours hands out, and to whom: to the one program that counts, or to all but [`PHONE`].
+/// What a source of ours hands out, and to whom.
 struct Handout {
     formats: Formats,
-    to: Option<(Program, Seen)>,
+    to: To,
+}
+
+#[derive(Clone)]
+enum To {
+    /// The one program that counts.
+    One(Program, Seen),
+    /// All but the program with this socket.
+    AllBut(PathBuf),
+}
+
+/// Who sends copies to the phone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phone {
+    Nobody,
+    Is(Program),
+    /// Somebody is there, or it cannot be told.
+    Unknown,
+}
+
+impl Phone {
+    /// Who listens on `socket` now, as the kernel says. Nothing is sent, so any version does. It needs a runtime.
+    fn at(socket: &Path) -> Self {
+        match std::os::unix::net::UnixStream::connect(socket) {
+            Ok(line) => {
+                let line = line.set_nonblocking(true).and_then(|()| UnixStream::from_std(line));
+                let pid = line.and_then(|line| line.peer_cred()).ok().and_then(|cred| u32::try_from(cred.pid()?).ok());
+                pid.filter(|pid| *pid > 0).and_then(Program::of).map_or(Self::Unknown, Self::Is)
+            }
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Self::Nobody,
+            Err(_) => Self::Unknown,
+        }
+    }
+
+    /// Whether it, or a program it started, may be at the other end of `pipe`.
+    fn may_read(self, pipe: &std::fs::File) -> bool {
+        match self {
+            Self::Nobody => read_by(None, pipe),
+            // it ended since, and what it started may still be there
+            Self::Is(program) => Program::of(program.pid) != Some(program) || read_by(Some(program.pid), pipe),
+            Self::Unknown => true,
+        }
+    }
 }
 
 /// A program that runs. Its number may be of another one later, so when it started is part of it.
@@ -264,11 +321,12 @@ fn field(pid: u32, at: usize) -> Option<u64> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(at)?.parse().ok()
 }
 
-/// Whether a program called `name`, or one it started, is at the other end of `pipe`.
-fn read_by(name: &str, pipe: &std::fs::File) -> bool {
-    let Ok(all) = std::fs::read_dir("/proc") else { return false };
+/// Whether `owner`, a program called [`PHONE`], or one they started, is at the other end of `pipe`.
+fn read_by(owner: Option<u32>, pipe: &std::fs::File) -> bool {
+    let Ok(all) = std::fs::read_dir("/proc") else { return true };
     let all: Vec<u32> = all.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect();
-    let mut family: Vec<u32> = all.iter().copied().filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == name)).collect();
+    let mut family: Vec<u32> = all.iter().copied().filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == PHONE)).collect();
+    family.extend(owner);
     if family.is_empty() {
         return false;
     }
@@ -323,10 +381,12 @@ struct Desk {
     manager: Manager,
     device: Device,
     seen: Seen,
+    /// The socket of the program that sends copies to the phone.
+    phone: PathBuf,
 }
 
 impl Desk {
-    fn open(conn: Connection, seen: Seen) -> Result<Self, String> {
+    fn open(conn: Connection, phone: PathBuf, seen: Seen) -> Result<Self, String> {
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
         let hand = queue.handle();
         let manager: Manager = globals.bind(&hand, 1..=1, ()).map_err(|_| "this compositor does not lend the clipboard")?;
@@ -334,7 +394,7 @@ impl Desk {
         let device = manager.get_data_device(&seat, &hand, ());
         let mut state = State::default();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
-        Ok(Self { conn, queue, state, manager, device, seen })
+        Ok(Self { conn, queue, state, manager, device, seen, phone })
     }
 
     /// One format of what is on the clipboard now.
@@ -389,7 +449,7 @@ impl Desk {
     }
 
     /// Puts `formats` on it with the mark of a secret and `mark`, and hears what the compositor says to that.
-    fn put(&mut self, mut formats: Formats, mark: &str, to: Option<(Program, Seen)>) -> bool {
+    fn put(&mut self, mut formats: Formats, mark: &str, to: To) -> bool {
         // Nothing was there, so nothing is there again.
         if formats.is_empty() {
             self.device.set_selection(None);
@@ -425,7 +485,7 @@ impl Desk {
                             let text: Arc<[u8]> = text.into_bytes().into();
                             let formats = TEXTS.iter().map(|mime| ((*mime).to_string(), Arc::clone(&text))).collect();
                             offered = true;
-                            if !self.put(formats, OURS, Some((to, Arc::clone(&self.seen)))) {
+                            if !self.put(formats, OURS, To::One(to, Arc::clone(&self.seen))) {
                                 return;
                             }
                         }
@@ -465,7 +525,7 @@ impl Desk {
             return;
         }
         let empty = was.is_empty();
-        let there = self.put(was, BACK, None) && if empty { self.state.now.is_none() } else { self.state.has(BACK) };
+        let there = self.put(was, BACK, To::AllBut(self.phone.clone())) && if empty { self.state.now.is_none() } else { self.state.has(BACK) };
         let _ = tell.send(if there { Back::Restored } else { Back::Failed });
         while self.state.ours.is_some() && self.wait(&line).await {}
     }
@@ -558,20 +618,22 @@ impl Dispatch<Source, Handout> for State {
                 let Some((_, bytes)) = handout.formats.iter().find(|(mime, _)| *mime == mime_type) else { return };
                 let (bytes, to) = (Arc::clone(bytes), handout.to.clone());
                 let is_text = TEXTS.contains(&mime_type.as_str());
+                // Now and not once before: it may have started since.
+                let phone = if let To::AllBut(socket) = &to { Phone::at(socket) } else { Phone::Nobody };
                 // Whoever reads slowly must not hold up the rest.
                 std::thread::spawn(move || {
                     let mut pipe = std::fs::File::from(fd);
                     // Who it is not for finds it empty. The marks are for all.
                     let for_them = match &to {
-                        Some((program, _)) => !is_text || program.reads(&pipe),
-                        None => mime_type == SECRET.0 || mime_type == BACK || !read_by(PHONE, &pipe),
+                        To::One(program, _) => !is_text || program.reads(&pipe),
+                        To::AllBut(_) => mime_type == SECRET.0 || mime_type == BACK || !phone.may_read(&pipe),
                     };
                     if !for_them {
                         return;
                     }
                     if pipe.write_all(&bytes).is_ok()
                         && is_text
-                        && let Some((_, seen)) = to
+                        && let To::One(_, seen) = to
                     {
                         seen.send_if_modified(|fate| *fate == Fate::Waits && { *fate = Fate::Read; true });
                     }
@@ -590,7 +652,6 @@ impl Dispatch<Source, Handout> for State {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream as Line;
-    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
     use std::time::Instant;
@@ -732,6 +793,8 @@ mod tests {
     struct Fake {
         work: std_mpsc::Sender<Work>,
         end: Option<Line>,
+        /// Where the socket of the phone is. Mostly there is none.
+        phone: PathBuf,
     }
 
     impl Fake {
@@ -755,13 +818,13 @@ mod tests {
                     let _ = display.flush_clients();
                 }
             });
-            Self { work, end: Some(end) }
+            Self { work, end: Some(end), phone: std::env::temp_dir().join("dive-no-lumed.sock") }
         }
 
         /// The connection of the Dive to this compositor.
-        fn connect(&mut self) -> impl FnOnce() -> Result<Connection, String> + Send + 'static + use<> {
-            let end = self.end.take().unwrap();
-            move || Connection::from_socket(end).map_err(|e| e.to_string())
+        fn connect(&mut self) -> impl FnOnce() -> Result<(Connection, PathBuf), String> + Send + 'static + use<> {
+            let (end, phone) = (self.end.take().unwrap(), self.phone.clone());
+            move || Connection::from_socket(end).map(|conn| (conn, phone)).map_err(|e| e.to_string())
         }
 
         /// What a program of its own gets when it asks for the text, as a history or the phone does.
@@ -1044,14 +1107,54 @@ mod tests {
         .await;
     }
 
+    /// It is known by its socket, whatever its name, and also when it starts only after the paste.
+    #[tokio::test]
+    async fn whoever_owns_the_socket_of_the_phone_finds_it_empty() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            fake.phone = std::env::temp_dir().join(format!("dive-phone-{}.sock", std::process::id()));
+            let connect = fake.connect();
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &AtomicUsize::new(0))).await;
+            assert_eq!(pasted, Pasted { went: Went::Read, back: Back::Restored });
+            assert_eq!(fake.window_reads(), OLD, "nobody is there yet");
+            // this process is the phone now, and `cat` is one it starts
+            let phone = std::os::unix::net::UnixListener::bind(&fake.phone).unwrap();
+            assert_eq!((fake.window_reads(), fake.watcher_reads()), (Vec::new(), Vec::new()));
+            drop(phone);
+            assert_eq!(fake.window_reads(), OLD, "it ended, and its file is still there");
+            std::fs::remove_file(&fake.phone).unwrap();
+            fake.comes_back(&old()).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_cannot_be_known_is_a_no() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            // no name for a socket, so there is no telling
+            fake.phone = std::env::temp_dir().join("x".repeat(200));
+            assert_eq!(Phone::at(&fake.phone), Phone::Unknown);
+            let (connect, pressed) = (fake.connect(), AtomicUsize::new(0));
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &pressed)).await;
+            assert_eq!(pasted, Pasted { went: Went::Not(WhyNot::ConnectUnsafe), back: Back::Untouched });
+            assert!((pressed.into_inner(), fake.puts()) == (0, 0) && fake.pasted() == old());
+        })
+        .await;
+    }
+
     /// By hand, in a virtual machine, with a real compositor and a real window: the socket of the session, the
-    /// number of the program and a command that presses Ctrl+V.
+    /// one of Lume Connect, the number of the program and a command that presses Ctrl+V.
     #[tokio::test]
     #[ignore = "needs a session of its own"]
     async fn into_a_real_window() {
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
         let (socket, pid, keys) = (var("DIVE_AREA_SOCKET"), var("DIVE_AREA_PID").parse().unwrap(), var("DIVE_AREA_KEYS"));
-        let connect = move || Line::connect(socket).map_err(|e| e.to_string()).and_then(|end| Connection::from_socket(end).map_err(|e| e.to_string()));
+        let phone = PathBuf::from(var("DIVE_AREA_PHONE"));
+        let connect = move || {
+            let end = Line::connect(socket).map_err(|e| e.to_string())?;
+            Ok((Connection::from_socket(end).map_err(|e| e.to_string())?, phone))
+        };
         let start = Instant::now();
         let pasted = paste_through(connect, TEXT, Program::of(pid).unwrap(), || Ok(()), async {
             println!("keys after {:?}", start.elapsed());
@@ -1188,7 +1291,7 @@ mod tests {
         assert_eq!(paste_once(TEXT, me().pid, || Ok(()), async { Ok(()) }).await, failed("no clipboard in tests"));
         let (end, other) = Line::pair().unwrap();
         drop(other);
-        let pasted = paste_through(move || Connection::from_socket(end).map_err(|e| e.to_string()), TEXT, me(), || Ok(()), async { Ok(()) }).await;
+        let pasted = paste_through(move || Connection::from_socket(end).map(|conn| (conn, PathBuf::new())).map_err(|e| e.to_string()), TEXT, me(), || Ok(()), async { Ok(()) }).await;
         assert!(matches!(pasted, Pasted { went: Went::Not(WhyNot::Failed(_)), back: Back::Untouched }));
     }
 }
