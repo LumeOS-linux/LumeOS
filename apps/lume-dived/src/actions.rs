@@ -3834,7 +3834,10 @@ mod tests {
                 assert_eq!(desk.lock().unwrap().sent.len(), sent);
                 desk.lock().unwrap().widgets[1] = widget("Buscar nota", ENTRY, "");
                 // what shows that it is not saved is not closed by a word about something else
-                let close = || said_by_user(dispatch_ops(&shared, &[combo(&["ctrl", "w"])]));
+                let close = async || {
+                    let ops = [combo(&["ctrl", "w"])];
+                    said_by_user(dispatch_ops(&shared, &ops)).await
+                };
                 desk.lock().unwrap().title = "*ata.md - Editor";
                 shared.lock().await.asked = "fecha a aba".into();
                 assert!(close().await.unwrap_err().contains("closes something"));

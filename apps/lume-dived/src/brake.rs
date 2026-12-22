@@ -16,13 +16,13 @@ use std::time::Duration;
 
 use lume_dive_core::safety::{AGENTS_OFF, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
-use lume_wm::{DiveInputOp, WmAction};
+use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, shows_a_terminal, task_gen};
 use crate::actions::{Seen, only_moves, only_the_user};
 use crate::glide::Halt;
-use crate::risk::{Kind, Verdict};
+use crate::risk::{Kind, Verdict, is_unsaved, lets_go, is_window_asked_for};
 use crate::scene::Element;
 
 /// What is about to be done.
@@ -92,7 +92,11 @@ impl Brake {
         match action {
             Action::Input(ops) if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
             Action::Seen(_, seen) => seen.holds(&st.wm_state)?,
-            Action::Window(WmAction::CloseWindow { .. }) => {
+            Action::Window(WmAction::CloseWindow { id }) if !closes_what_was_asked(&st, id) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            // The user named the act, and maybe did not see that something is not saved.
+            Action::Shortcut(WmAction::CloseWindow { id }) if st.wm_state.windows.iter().any(|w| w.id == *id && is_unsaved(&w.title)) && !lets_go(&st.asked) => {
                 only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
             }
             _ => {}
@@ -128,6 +132,15 @@ impl Brake {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
     }
+}
+
+/// Whether the request is to close the window with this id, and no other could be meant. A terminal may have
+/// something running in it.
+fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
+    let meant = |w: &&WmWindow| is_window_asked_for(&st.asked, &w.app_id, &w.title, st.asked_in.as_deref() == Some(w.id.as_str()));
+    let mut found = st.wm_state.windows.iter().filter(meant);
+    let losing = |w: &WmWindow| is_unsaved(&w.title) && !lets_go(&st.asked);
+    matches!((found.next(), found.next()), (Some(w), None) if w.id == id && hands_off(w).is_none() && !losing(w))
 }
 
 /// The window the input of `action` is for, or why the Dive leaves that window alone.

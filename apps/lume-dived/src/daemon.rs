@@ -121,6 +121,8 @@ pub(crate) struct SharedState {
     turn_open: bool,
     /// What the user last asked for, while it is being done.
     pub(crate) asked: String,
+    /// The window in front when they asked: the one that "a janela" is.
+    pub(crate) asked_in: Option<String>,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -169,6 +171,12 @@ pub(crate) struct SharedState {
 }
 
 impl SharedState {
+    /// The user said something, with this window in front.
+    fn heard(&mut self, text: &str) {
+        self.asked = text.into();
+        self.asked_in = in_front(&self.wm_state).map(|w| w.id.clone());
+    }
+
     pub(crate) fn new(config: DiveConfig, events_tx: broadcast::Sender<DaemonEvent>) -> Self {
         let status = DiveStatus {
             phase: DivePhase::Idle,
@@ -197,6 +205,7 @@ impl SharedState {
             turn_gen: 0,
             turn_open: false,
             asked: String::new(),
+            asked_in: None,
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -1594,6 +1603,7 @@ pub(crate) async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.asked = prompt.clone();
+        st.asked_in = None;
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -1617,6 +1627,7 @@ pub(crate) async fn start_prompt_turn(
             drop(st);
             return finish_reflex_turn(shared, turn, false, STOPPED.into()).await;
         }
+        st.asked_in = in_front(&st.wm_state).map(|w| w.id.clone());
         st.halt_motion();
         // The generation of this turn, read before the lock goes: a stop from here on, even one
         // that comes before the next line runs, refuses whatever the turn does.
@@ -2745,7 +2756,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                     }
                     LiveVoiceEvent::Heard(text) => {
                         trace::heard(&text);
-                        shared_clone.lock().await.asked = text.clone();
+                        shared_clone.lock().await.heard(&text);
                         if is_voice_stop_command(&text) {
                             let mut st = shared_clone.lock().await;
                             st.cancel_turn_and_drop_lease(DivePhase::Idle, Some("Stopped.".into()));
@@ -2851,7 +2862,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                         continue;
                     }
                     trace::heard(&text);
-                    shared_clone.lock().await.asked = text.clone();
+                    shared_clone.lock().await.heard(&text);
                     if let Some(tts) = shared_clone.lock().await.tts_cancel.take() {
                         let _ = tts.send(true);
                     }
@@ -3565,6 +3576,56 @@ mod tests {
         // another action of the same plan goes out, so the test looks at the right thing
         let (ok, summary, moved) = plan_with_a_window_action("plan-min", true, "minimize_window").await;
         assert_eq!((ok, summary.as_str(), moved), (true, "Fechei.", 1));
+    }
+
+    #[tokio::test]
+    async fn a_window_is_closed_as_it_was_asked_for() {
+        let (sock, _) = fake_comp("closing", "ok");
+        let shared = acting(&sock);
+        let id = "7".to_string();
+        let close = lume_wm::WmAction::CloseWindow { id: id.clone() };
+        let window = |id: &str, app: &str, title: &str| lume_wm::WmWindow {
+            id: id.into(), app_id: app.into(), title: title.into(), pid: std::process::id() as _, ..Default::default()
+        };
+        for (asked, title, by_shortcut, by_model) in [
+            ("fecha a janela", "ata.md - Editor", true, true),
+            ("fecha a ata", "ata.md - Editor", true, true),
+            // the shortcut only runs on those words, so it does not look at them again
+            ("vê o que tem aqui", "ata.md - Editor", true, false),
+            ("fecha a janela", "*ata.md - Editor", false, false),
+            ("fecha a janela sem salvar", "*ata.md - Editor", true, true),
+        ] {
+            {
+                let mut st = shared.lock().await;
+                st.wm_state = WmState { windows: vec![window(&id, "org.example.editor", title)], focused_window: Some(id.clone()), ..WmState::default() };
+                st.heard(asked);
+            }
+            let shortcut = Brake::admit(&shared, &Action::Shortcut(&close)).await;
+            let model = Brake::admit(&shared, &Action::Window(&close)).await;
+            assert_eq!((shortcut.is_ok(), model.is_ok()), (by_shortcut, by_model), "{asked} {title}");
+            for refused in [shortcut, model].into_iter().filter_map(Result::err) {
+                assert!(refused.starts_with(crate::actions::ONLY_THE_USER) && refused.contains("may not be saved"), "{refused}");
+            }
+        }
+        // by the model: the one in front when it was asked, one of a kind, and no terminal
+        let ata = window("7", "org.example.editor", "ata.md - Editor");
+        let other = window("8", "org.example.reader", "Notícias");
+        let twin = window("8", "org.example.editor", "ata.md (cópia) - Editor");
+        let terminal = window("7", "com.mitchellh.ghostty", "ata.md");
+        for (asked, windows, front, then, goes) in [
+            ("fecha a janela", vec![ata.clone(), other.clone()], "7", "8", true),
+            ("fecha a janela", vec![ata.clone(), other.clone()], "8", "7", false),
+            ("fecha a ata", vec![ata.clone(), other], "8", "8", true),
+            ("fecha a ata", vec![ata, twin], "7", "7", false),
+            ("fecha a ata", vec![terminal], "7", "7", false),
+        ] {
+            let mut st = shared.lock().await;
+            st.wm_state = WmState { windows, focused_window: Some(front.into()), ..WmState::default() };
+            st.heard(asked);
+            st.wm_state.focused_window = Some(then.into());
+            drop(st);
+            assert_eq!(Brake::admit(&shared, &Action::Window(&close)).await.is_ok(), goes, "{asked}, {front} in front and then {then}");
+        }
     }
 
     #[tokio::test]

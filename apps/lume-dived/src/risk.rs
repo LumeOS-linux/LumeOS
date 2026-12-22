@@ -375,6 +375,22 @@ pub fn lets_go(asked: &str) -> bool {
     has(&said, LETS_GO) && !has(&said, &["nao descart*", "nao joga fora", "don t discard"])
 }
 
+/// Whether a window may be closed for this request: one that the user named, or the one in front when they
+/// named none.
+///
+/// Whether something in it is not saved is for [`is_unsaved`].
+pub fn is_window_asked_for(asked: &str, app_id: &str, title: &str, in_front: bool) -> bool {
+    let browser = if crate::actions::is_browser(app_id) { "navegador browser" } else { "" };
+    let around = Around { asked, title, near: &[app_id, browser], twins: 1, ..Around::default() };
+    is_asked(Kind::Close, &Target { name: "Fechar janela", role: "button", ..Target::default() }, &around) && (in_front || names_something(asked))
+}
+
+/// Whether a request names anything beside the act and "a janela".
+fn names_something(asked: &str) -> bool {
+    const ACTS: &[&str] = &["fecha", "fechar", "feche", "close", "sai", "sair", "saia", "encerra", "encerrar", "quit", "exit", "salvar", "salva"];
+    clauses(asked).iter().flat_map(|clause| clause.split_whitespace()).any(|w| w.chars().count() > 2 && !ACTS.contains(&w) && !EMPTY.contains(&w))
+}
+
 /// Whether this closes something that shows it is not saved. "Fecha a ata" is no word about what is lost.
 fn loses(target: &Target, around: &Around) -> bool {
     let name = plain(target.name);
@@ -1312,6 +1328,16 @@ mod tests {
         for name in ["Cancelar", "Salvar"] {
             assert_eq!(judged(Case { name, ..ASKS }).0, Verdict::Free, "{name}");
         }
+    }
+
+    #[test]
+    fn a_window_is_closed_when_it_is_the_one_that_was_meant() {
+        let close = |asked, in_front| is_window_asked_for(asked, "org.libreoffice.LibreOffice.Writer", "ata.odt - LibreOffice Writer", in_front);
+        assert!(close("fecha a janela", true) && close("fecha o libreoffice", false) && close("fecha a ata", false));
+        assert!(!close("fecha a janela", false), "which one is not said");
+        assert!(!close("fecha o firefox", true) && !close("vê a página", true) && !close("não fecha a ata", true) && !close("", true));
+        assert!(is_window_asked_for("fecha o navegador", "firefox", "Notícias", false));
+        assert!(lets_go("fecha a janela sem salvar") && !lets_go("fecha a ata") && !lets_go("escreve \"sem salvar\" na nota"));
     }
 
     #[test]
