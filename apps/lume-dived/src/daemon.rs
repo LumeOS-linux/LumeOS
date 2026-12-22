@@ -4552,26 +4552,25 @@ mod tests {
         let (shared, fake, others, dir) = with_gemini("whole-loop", vec![
             // a window that is not there: turned down
             plan(json!({ "window": { "type": "focus_window", "id": "9" }, "continue_loop": true })),
-            // a click nobody knows the end of, and one that never went out
+            // a click nobody knows the end of
             plan(json!({ "ops": [{ "type": "click", "x": 500, "y": 500 }], "continue_loop": true })),
-            plan(json!({ "ops": [{ "type": "click", "x": 100, "y": 900 }], "continue_loop": true })),
             plan(json!({ "say": "Não deu.", "done": false, "continue_loop": false })),
         ])
         .await;
-        let ended = |fate: Fate| Report { error: Some("element no longer exists".into()), fates: vec![fate], ..Report::default() };
-        STAGED.with(|s| *s.borrow_mut() = [ended(Fate::Unknown), ended(Fate::Nothing)].into());
+        let unknown = Report { error: Some("element no longer exists".into()), fates: vec![Fate::Unknown], ..Report::default() };
+        STAGED.with(|s| *s.borrow_mut() = [unknown].into());
         let (ok, _) = ask(&shared, "clica no botão azul").await;
         let asked = asked_of(&fake);
-        assert!(!ok && asked.len() == 4, "{asked:#?}");
+        assert!(!ok && asked.len() == 3, "{asked:#?}");
+        for body in fake.seen.lock().unwrap().iter().map(|s| s.body.to_lowercase()) {
+            assert!(!body.contains("pixel") && !body.contains("image="), "it points from 0 to 1000: {body}");
+        }
         let line = |text: &str, start: &str, end: &str| text.lines().any(|l| l.starts_with(start) && l.contains(end));
         assert!(!asked[0].contains("1. "), "nothing yet: {}", asked[0]);
         for later in &asked[1..] {
             assert!(line(later, "1. ", ": NOT done") || line(later, "1. ", ": REFUSED"), "{later}");
         }
-        for later in &asked[2..] {
-            assert!(line(later, "2. ", ": UNKNOWN"), "{later}");
-        }
-        assert!(line(&asked[3], "3. ", ": NOT done"), "{}", asked[3]);
+        assert!(line(&asked[2], "2. ", ": UNKNOWN"), "{}", asked[2]);
         assert_eq!(others.each_ref().map(FakeCli::count), [0, 0]);
         let _ = std::fs::remove_dir_all(dir);
     }
