@@ -816,6 +816,11 @@ impl DiveApp {
         }
     }
 
+    /// Whether the programs outside were stopped just now, with no window to say so.
+    fn says_it_outside(&self, was: &DiveStatus) -> bool {
+        self.outside_text().is_some() && !was.outside_shut && !self.hud_visible
+    }
+
     /// What the user reads while programs outside may not act, for they pressed Esc twice.
     fn outside_text(&self) -> Option<&'static str> {
         (self.daemon_connected && self.config.enabled && self.status.outside_shut).then_some(OUTSIDE_SHUT)
@@ -829,7 +834,8 @@ impl DiveApp {
     }
 }
 
-const OUTSIDE_SHUT: &str = "You pressed Esc twice, so other programs may not act. Write a request here, or turn Control off and on, to let them.";
+const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twice, or Dive lost the screen and cannot tell. \
+     Write a request here, or turn Control off and on, to let them.";
 
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.";
 
@@ -994,6 +1000,9 @@ impl Application for DiveApp {
                     }
                     if !self.is_busy() && was_busy {
                         self.active_task = None;
+                    }
+                    if self.says_it_outside(&was) {
+                        std::thread::spawn(|| tell_outside(OUTSIDE_SHUT));
                     }
                     return self.sync_panel();
                 }
@@ -2239,6 +2248,12 @@ mod tests {
         let _ = hud.update(event(status(true)));
         assert_eq!((hud.outside_text(), hud.current_bubble().as_deref()), (Some(OUTSIDE_SHUT), Some(OUTSIDE_SHUT)));
         assert!(!hud.offers_control(), "the Dive itself is on");
+        // with no window on the screen it is said once, outside of it
+        let (shut, open) = (DiveStatus { outside_shut: true, ..DiveStatus::default() }, DiveStatus::default());
+        hud.hud_visible = true;
+        assert!(!hud.says_it_outside(&open));
+        hud.hud_visible = false;
+        assert!(hud.says_it_outside(&open) && !hud.says_it_outside(&shut));
         let _ = hud.update(event(status(false)));
         assert_eq!(hud.outside_text(), None);
     }

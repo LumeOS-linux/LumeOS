@@ -14,7 +14,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use lume_dive_core::config::{
@@ -215,6 +215,14 @@ pub(crate) struct SharedState {
     pub(crate) menu_came: Option<Instant>,
     /// The turn that runs, as lume-comp knows it. `None` with a lume-comp of before `dive_turn`.
     comp_turn: Option<CompTurn>,
+    /// After an act of a program outside, for as long as Esc twice stops the ones to come.
+    ear: Option<Ear>,
+    /// How many of those there were.
+    ears: u64,
+    /// [`HEARS_OUTSIDE_FOR`]; only a test changes it.
+    hears_outside_for: Duration,
+    /// A program outside asked for the turn that runs, and [`SharedState::sent`] as it began.
+    turn_of_outside: Option<u64>,
     /// Wakes the overlay sweeper when an overlay with a new deadline arrives.
     overlay_wake: Arc<tokio::sync::Notify>,
     /// False from when the Dive comes on until it has read the windows.
@@ -300,8 +308,12 @@ impl SharedState {
             windows_news: 0,
             looked: None,
             lease_before_turn: 0,
-            menu_came: None,
             comp_turn: None,
+            menu_came: None,
+            ear: None,
+            ears: 0,
+            hears_outside_for: HEARS_OUTSIDE_FOR,
+            turn_of_outside: None,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
             awake: Arc::new(watch::Sender::new(true)),
             came_on: None,
@@ -404,6 +416,8 @@ impl SharedState {
         self.cancel_turn_and_drop_lease(DivePhase::Idle, None);
         end_turn(self, turn, false, TURNED_OFF);
         self.comp_turn = None;
+        self.ear = None;
+        self.mark_outside();
         // Nobody listens to lume-comp now: what acts waits for its next word.
         self.deaf = true;
         (self.looked, self.last_look) = (None, None);
@@ -506,15 +520,45 @@ impl SharedState {
     /// The user pressed Esc twice, so that programs outside the Dive stop (`shut`), or lets them act again. It is
     /// kept in a file, for a restart is no way around it.
     fn shut_outside(&mut self, shut: bool) {
-        if let Err(err) = session::mark_esc(shut, &self.esc_mark)
-            && !cfg!(test)
-        {
-            log::warn!("lume-dived: {}: {err}", self.esc_mark.display());
+        if shut {
+            // It stopped everything there was to stop.
+            self.ear = None;
         }
+        self.write_esc_mark(shut);
         if self.status.outside_shut != shut {
             trace::emit("outside", json!({ "shut": shut }));
             self.status.outside_shut = shut;
             self.broadcast_status();
+        }
+    }
+
+    /// The file stands as well while Esc twice is listened for: a daemon that breaks off then does not know whether
+    /// the user pressed it, and the next one comes up with the programs outside stopped.
+    fn mark_outside(&mut self) {
+        self.write_esc_mark(self.status.outside_shut);
+    }
+
+    fn write_esc_mark(&self, shut: bool) {
+        if let Err(err) = session::mark_esc(shut || self.ear.is_some(), &self.esc_mark)
+            && !cfg!(test)
+        {
+            log::warn!("lume-dived: {}: {err}", self.esc_mark.display());
+        }
+    }
+
+    /// The turn that a lease is asked for. Outside a turn it is the one that listens after the last act of a program
+    /// outside: lume-comp itself then turns down the next, however late the daemon hears of Esc.
+    fn lease_turn(&self) -> Option<u64> {
+        let ear = self.ear.as_ref().filter(|_| !self.turn_open).map(|ear| &ear.turn);
+        self.comp_turn.as_ref().or(ear).map(|turn| turn.number)
+    }
+
+    /// Esc twice is listened for from now on for so long, with what lume-comp has open already.
+    fn hear_outside(&mut self, turn: CompTurn) {
+        self.ear = Some(Ear { turn, until: Instant::now() + self.hears_outside_for });
+        self.mark_outside();
+        if let Some(ear) = &self.ear {
+            ear.turn.wake.notify_one();
         }
     }
 
@@ -938,6 +982,9 @@ fn hear(st: &mut SharedState, event: DiveStreamEvent) {
 /// twice may be in what was missed, and so may a window that closed.
 fn missed(st: &mut SharedState) {
     trace::emit("events.missed", json!({ "stops": st.acts_now() }));
+    if st.ear.is_some() {
+        st.shut_outside(true);
+    }
     st.end_what_acts();
     st.windows_news += 1;
     st.misses += 1;
@@ -1118,7 +1165,8 @@ fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn
         }
         return;
     }
-    if reason == DiveAbortReason::DoubleEscape {
+    // The lock screen ends what listens as well, and what is pressed after it would not be heard.
+    if reason == DiveAbortReason::DoubleEscape || st.ear.is_some() {
         st.shut_outside(true);
     }
     // Esc twice on a turn that ended may be heard only after the next one began. In any doubt it is of
@@ -1140,6 +1188,22 @@ fn on_aborted(st: &mut SharedState, lease_id: u64, reason: DiveAbortReason, turn
 struct CompTurn {
     number: u64,
     held: tokio::task::JoinHandle<()>,
+    /// It is an [`Ear`] from now on.
+    wake: Arc<tokio::sync::Notify>,
+}
+
+/// How long Esc twice is listened for after a program outside acted. The Dive lets go of the controls after each batch
+/// of theirs, and lume-comp hears nothing without a lease or a turn: pressed between two, it would stop neither.
+const HEARS_OUTSIDE_FOR: Duration = Duration::from_secs(60);
+
+/// The numbers of the turns that only listen, which no turn of the user reaches.
+const EARS: u64 = 1 << 52;
+
+/// A turn that does nothing but have lume-comp listen. Each has a connection of its own, so a request of the user begins
+/// while it is there as it does without. The key goes to the app in any case.
+struct Ear {
+    turn: CompTurn,
+    until: Instant,
 }
 
 impl Drop for CompTurn {
@@ -1168,17 +1232,8 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
         return;
     }
     match opened {
-        Ok(mut client) => {
-            let shared = Arc::clone(shared);
-            let held = tokio::spawn(async move {
-                client.closed().await;
-                // lume-comp is gone, or let go of the turn: nobody hears Esc any more.
-                let mut st = shared.lock().await;
-                if st.turns == turn && st.turn_open && st.comp_turn.is_some() {
-                    st.lose_control();
-                }
-            });
-            st.comp_turn = Some(CompTurn { number: turn, held });
+        Ok(client) => {
+            st.comp_turn = Some(hold(shared, client, turn));
         }
         Err(err) if known => {
             if !st.turned_away(&err) {
@@ -1186,6 +1241,86 @@ async fn open_comp_turn(shared: &Arc<Mutex<SharedState>>, turn: u64) {
             }
         }
         Err(_) => {}
+    }
+}
+
+/// Keeps the connection of a turn open, for as long as what it gives back lives.
+fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u64) -> CompTurn {
+    let (shared, wake) = (Arc::clone(shared), Arc::new(tokio::sync::Notify::new()));
+    let woken = Arc::clone(&wake);
+    let held = tokio::spawn(async move {
+        loop {
+            let until = shared.lock().await.ear.as_ref().filter(|ear| ear.turn.number == number).map(|ear| ear.until);
+            let over = async {
+                match until {
+                    Some(until) => tokio::time::sleep_until(until.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = client.closed() => break,
+                () = woken.notified() => {}
+                () = over => {
+                    let mut st = shared.lock().await;
+                    let busy = st.holders > 0;
+                    let Some(ear) = st.ear.as_mut().filter(|ear| ear.turn.number == number) else { return };
+                    if ear.until > Instant::now() {
+                        continue;
+                    }
+                    if busy {
+                        // What asks for the controls now may ask for them with this turn.
+                        ear.until = Instant::now() + Duration::from_millis(200);
+                        continue;
+                    }
+                    st.ear = None;
+                    st.mark_outside();
+                    return;
+                }
+            }
+        }
+        // lume-comp is gone, or let go of the turn: nobody hears Esc any more.
+        let mut st = shared.lock().await;
+        if st.ear.as_ref().is_some_and(|ear| ear.turn.number == number) {
+            st.shut_outside(true);
+        }
+        if st.turns == number && st.turn_open && st.comp_turn.is_some() {
+            st.lose_control();
+        }
+    });
+    CompTurn { number, held, wake }
+}
+
+/// A program outside acted, and may again: Esc twice is listened for from here on. Call it while the controls are not
+/// given back yet. When lume-comp does not listen, as with the screen locked, no program outside acts until the user
+/// lets it: they may have pressed it.
+async fn listen_after_outside(shared: &Arc<Mutex<SharedState>>) {
+    let (socket, number) = {
+        let mut st = shared.lock().await;
+        if st.status.outside_shut || !st.config.enabled {
+            return;
+        }
+        let until = Instant::now() + st.hears_outside_for;
+        if let Some(ear) = &mut st.ear {
+            ear.until = until;
+            return;
+        }
+        st.ears += 1;
+        (st.comp.socket_path().to_path_buf(), EARS + st.ears)
+    };
+    let opened = DiveTurnClient::open_at(&socket, number).await;
+    let mut st = shared.lock().await;
+    // Meanwhile the user stopped it, turned the Dive off, or another batch ended first.
+    if st.status.outside_shut || !st.config.enabled || st.ear.is_some() {
+        return;
+    }
+    match opened {
+        Ok(client) => st.hear_outside(hold(shared, client, number)),
+        // It gives no lease either.
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => {}
+        Err(err) => {
+            trace::emit("outside.unheard", json!({ "error": err.to_string() }));
+            st.shut_outside(true);
+        }
     }
 }
 
@@ -1267,6 +1402,7 @@ async fn while_connected(
     shared: &Arc<Mutex<SharedState>>,
     lines: &mut ClientLines,
     waiting: &mut VecDeque<String>,
+    delivered: &AtomicBool,
     work: impl std::future::Future<Output = DaemonReply> + Send + 'static,
 ) -> Option<DaemonReply> {
     const AHEAD: usize = 16;
@@ -1287,6 +1423,9 @@ async fn while_connected(
             }
         }
     };
+    if delivered.load(Ordering::Acquire) {
+        listen_after_outside(shared).await;
+    }
     let mut st = shared.lock().await;
     st.holders -= 1;
     if st.holders == 0 && !st.turn_open && !st.status.voice_listening {
@@ -1407,16 +1546,21 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
 
         let takes_controls = takes_controls(&req);
         let owned = Arc::clone(&shared);
+        let delivered = Arc::new(AtomicBool::new(false));
+        let theirs = Arc::clone(&delivered);
         let work = async move {
             match turn {
                 // The turn may stop, or be replaced, before this request gets to act.
                 Some(epoch) => in_task(epoch, dispatch_request(req, &owned)).await,
-                None if outside && takes_controls => TASK_GEN.scope(epoch, LOOSE.scope((), dispatch_request(req, &owned))).await,
+                None if outside && takes_controls => {
+                    TASK_GEN.scope(epoch, LOOSE.scope((), OUTSIDE.scope(theirs, dispatch_request(req, &owned)))).await
+                }
+                None if outside && peer == Peer::Other => OUTSIDE.scope(theirs, dispatch_request(req, &owned)).await,
                 None => dispatch_request(req, &owned).await,
             }
         };
         let reply = if takes_controls {
-            match while_connected(&shared, &mut lines, &mut waiting, work).await {
+            match while_connected(&shared, &mut lines, &mut waiting, &delivered, work).await {
                 Some(reply) => reply,
                 None => return Ok(()),
             }
@@ -1896,6 +2040,7 @@ async fn window_action(
     };
     admitted.brake.check()?;
     shared.lock().await.went_out();
+    delivered();
     let sent_at = Instant::now();
     admitted.brake.window(comp, action.clone()).await?;
     marks.acted(sent_at);
@@ -1982,6 +2127,7 @@ async fn execute_mcp_open(
     // It either started or did not, with nothing to wait for in between.
     let started = brake.start(&mut cmd);
     if started.is_ok() {
+        delivered();
         shared.lock().await.went_out();
     }
     match started {
@@ -2443,7 +2589,13 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     st.unsure_text = false;
     st.active_cancel = None;
     st.lease = None;
-    st.comp_turn = None;
+    let held = st.comp_turn.take();
+    if st.turn_of_outside.take().is_some_and(|before| st.sent() != before) && !st.status.outside_shut && st.config.enabled {
+        // The program that asked for it may ask again: lume-comp goes on listening, with no moment in between.
+        if let Some(turn) = held {
+            st.hear_outside(turn);
+        }
+    }
     st.only_looks = None;
     st.status.lease_active = false;
     st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
@@ -2578,6 +2730,7 @@ async fn start_prompt_turn(
         st.lease = None;
         st.comp_turn = None;
         st.front = Front::default();
+        st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
@@ -4992,6 +5145,14 @@ tokio::task_local! {
     static TASK_GEN: u64;
     /// Set in a task that got its generation from [`as_task`]: it works for no turn.
     static LOOSE: ();
+    /// Set in what a program outside the Dive asked for: whether something of it went out.
+    static OUTSIDE: Arc<AtomicBool>;
+}
+
+/// What this task sent out went out, whole or in part: when a program outside asked for it, Esc twice is listened for
+/// after it as well.
+pub(crate) fn delivered() {
+    let _ = OUTSIDE.try_with(|delivered| delivered.store(true, Ordering::Release));
 }
 
 /// The generation of the turn this task is part of, `None` when it is part of none: what another client
@@ -5049,7 +5210,7 @@ pub(crate) async fn arm_kill_switch(shared: &Arc<Mutex<SharedState>>) -> Result<
         if st.lease.is_some() || !st.may_act(epoch) || !st.config.enabled {
             return Ok(());
         }
-        (st.comp.socket_path().to_path_buf(), Loan::new(shared, &door.brake), st.lost_its_lease(), st.comp_turn.as_ref().map(|t| t.number))
+        (st.comp.socket_path().to_path_buf(), Loan::new(shared, &door.brake), st.lost_its_lease(), st.lease_turn())
     };
     if lost {
         loan.lost().await;
@@ -5108,7 +5269,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<H
         let lost = st.lost_its_lease();
         let held = st.lease.take();
         st.lent_to = held.as_ref().map(|lease| (lease.lease_id(), epoch));
-        (held, st.comp.socket_path().to_path_buf(), Loan::new(shared, &brake), lost, st.comp_turn.as_ref().map(|t| t.number))
+        (held, st.comp.socket_path().to_path_buf(), Loan::new(shared, &brake), lost, st.lease_turn())
     };
     if lost {
         loan.lost().await;
@@ -5236,6 +5397,7 @@ impl Drop for OnItsWay {
     fn drop(&mut self) {
         if let Some(sent) = &self.0 {
             sent.fetch_add(1, Ordering::AcqRel);
+            delivered();
         }
     }
 }
@@ -6063,6 +6225,8 @@ pub(crate) mod tests {
     mod typing_together;
 
     mod after_a_step;
+
+    mod esc_between;
 
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -10730,7 +10894,7 @@ pub(crate) mod tests {
             assert!(owned.lock().await.lease.is_none(), "breaks off here, with the lease held");
             DaemonReply::ok()
         };
-        let reply = while_connected(&shared, &mut BufReader::new(read).lines(), &mut VecDeque::new(), work).await;
+        let reply = while_connected(&shared, &mut BufReader::new(read).lines(), &mut VecDeque::new(), &AtomicBool::new(false), work).await;
         assert!(!reply.unwrap().ok);
         let st = shared.lock().await;
         assert!(st.lease.is_none() && !st.status.lease_active && st.holders == 0);
