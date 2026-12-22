@@ -1519,7 +1519,9 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
         return ask("the press that takes the money", Kind::Buy);
     }
     // The places of a bank are gone to, and nothing is paid by it.
-    let place = target.role == "tab" && trimmed.split(' ').count() <= 2 || matches!(target.role, "link" | "menuitem" | "menu") && ["pix", "transferir", "transferencia", "transferencias", "transfer", "transfers", "pagar", "pagar contas", "checkout"].contains(&trimmed.trim_start_matches("area ").trim_start_matches("menu "));
+    let place = target.role == "tab" && trimmed.split(' ').count() <= 2 || matches!(target.role, "link" | "menuitem" | "menu") && ["pix", "transferir", "transferencia", "transferencias", "transfer", "transfers", "pagar", "pagar contas", "checkout"].contains(&trimmed.trim_start_matches("area ").trim_start_matches("menu "))
+        // A page can call its button a menu.
+        && !(target.role != "link" && target.in_page && trimmed.starts_with("pagar"));
     let leads_only = !matches!(target.link, Link::To { address, .. } if acts(address) && address.contains(['?', '=']));
     if place && leads_only && !around.dialog && named(target.name).is_none_or(|kind| kind == Kind::Buy) && !texts_of(target, around).any(|text| has_price(text) || will_charge(text)) {
         return Verdict::Free;
