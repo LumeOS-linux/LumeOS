@@ -1181,7 +1181,10 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
             )
         })
     };
-    if let Some((voice_id, model_id, lang, spoken, flag, tts_rx)) = speak_cfg {
+    // A test reads `tts_cancel` to tell that something was said; it never calls the voice service.
+    if let Some((voice_id, model_id, lang, spoken, flag, tts_rx)) = speak_cfg
+        && !cfg!(test)
+    {
         tokio::spawn(speak_reply_elevenlabs(
             voice_id, model_id, lang, spoken, flag, tts_rx,
         ));
@@ -1288,8 +1291,6 @@ async fn start_prompt_turn(
                     );
                 }
                 drop(st);
-                // Start voice confirmation IN PARALLEL with executing the input batch!
-                spawn_tts_if_enabled(shared, reply.clone()).await;
                 let exec_res =
                     execute_mcp_act_batch(shared, ops, Some(badge), Some("global".into())).await;
                 let ok = exec_res.ok;
@@ -1298,7 +1299,8 @@ async fn start_prompt_turn(
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                // "Copiado." is said once the compositor took the keys, never before.
+                return finish_reflex_turn(shared, ok, summary, false).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -1397,13 +1399,12 @@ async fn start_prompt_turn(
                     FocusedWindowKind::Minimize => lume_wm::WmAction::MinimizeWindow { id },
                     FocusedWindowKind::Close => lume_wm::WmAction::CloseWindow { id },
                 };
-                spawn_tts_if_enabled(shared, reply.clone()).await;
                 let res = comp.send_action(action).await;
                 let (ok, summary) = match res {
                     Ok(()) => (true, reply),
                     Err(err) => (false, format!("Window action failed: {err}")),
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, ok, summary, false).await;
             }
             _ => {}
         }
@@ -2686,6 +2687,8 @@ mod tests {
                             Some("dive_input") if req["ops"].to_string().contains("bad") => {
                                 json!({ "ok": false, "error": "unknown keysym 'bad'" })
                             }
+                            // the window "bad" takes nothing
+                            _ if req.to_string().contains("\"bad\"") => json!({ "ok": false, "error": "turned down" }),
                             _ => json!({ "ok": true }),
                         };
                         if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
@@ -3243,35 +3246,54 @@ mod tests {
         assert!(matches!(scroll, RouteDecision::Reflex(_)));
     }
 
-    /// Says "copia" while the Dive last knew of a browser and the compositor shows `states`. Gives
-    /// back whether the model got the prompt, and how many batches the compositor received.
-    async fn says_copy(name: &str, states: Vec<WmState>) -> (bool, usize) {
+    /// Says `prompt` while the Dive last knew of a browser and the compositor shows `states`. Gives
+    /// back whether the model got it, how many batches the compositor received, and whether the
+    /// Dive spoke.
+    async fn says(name: &str, prompt: &str, states: Vec<WmState>) -> (bool, usize, bool) {
         let (sock, seen) = fake_comp_showing(name, "ok", states);
         let shared = acting(&sock);
         let claude = FakeCli::new(name);
         let mut events = {
             let mut st = shared.lock().await;
             st.config.claude_bin = Some(claude.bin.clone());
-            st.config.voice_reply = false;
-            st.status.voice_reply = false;
+            st.status.voice_reply = true;
             st.events_tx.subscribe()
         };
-        start_prompt_turn(&shared, "copia".into(), None, None).await;
+        start_prompt_turn(&shared, prompt.into(), None, None).await;
         let mut asked_model = false;
         while let Ok(event) = events.try_recv() {
-            asked_model |= matches!(event, DaemonEvent::StepLog { step } if step.detail == "copia");
+            asked_model |= matches!(event, DaemonEvent::StepLog { step } if step.detail == prompt);
         }
-        shared.lock().await.cancel_turn_and_drop_lease(DivePhase::Idle, None);
-        (asked_model, inputs(&seen))
+        let mut st = shared.lock().await;
+        let spoke = st.tts_cancel.is_some();
+        st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
+        (asked_model, inputs(&seen), spoke)
     }
 
     #[tokio::test]
     async fn the_focus_of_a_shortcut_is_read_as_it_is_sent() {
         let (browser, terminal) = (focused_on("firefox"), focused_on("foot"));
-        assert_eq!(says_copy("copy-browser", vec![browser.clone()]).await, (false, 1));
-        assert_eq!(says_copy("copy-terminal", vec![terminal.clone()]).await, (true, 0), "not what it knew before");
-        assert_eq!(says_copy("copy-silent", vec![]).await, (true, 0), "an old state is no answer");
-        assert_eq!(says_copy("copy-moved", vec![browser, terminal]).await, (false, 0), "the focus moved on the way");
+        assert_eq!(says("copy-browser", "copia", vec![browser.clone()]).await, (false, 1, true));
+        assert_eq!(says("copy-terminal", "copia", vec![terminal.clone()]).await, (true, 0, false), "not what it knew before");
+        assert_eq!(says("copy-silent", "copia", vec![]).await, (true, 0, false), "an old state is no answer");
+        assert_eq!(says("copy-moved", "copia", vec![browser, terminal]).await, (false, 0, false), "the focus moved on the way");
+    }
+
+    #[tokio::test]
+    async fn a_shortcut_says_it_is_done_only_when_it_is() {
+        let turns_down = || {
+            let mut wm = focused_on("firefox");
+            wm.windows[0].id = "bad".into();
+            wm.focused_window = Some("bad".into());
+            vec![wm]
+        };
+        for said in KEY_SHORTCUTS {
+            assert_eq!(says("said-keys", said, turns_down()).await, (false, 1, false), "{said}");
+        }
+        for said in ["minimiza", "fecha a janela", "tela cheia"] {
+            assert_eq!(says("said-window", said, turns_down()).await, (false, 0, false), "{said}");
+            assert_eq!(says("said-window", said, vec![focused_on("firefox")]).await, (false, 0, true), "{said}");
+        }
     }
 
     #[test]
