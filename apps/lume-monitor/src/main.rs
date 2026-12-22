@@ -473,14 +473,17 @@ impl cosmic::Application for App {
                 }
                 self.list.apply(update);
             }
-            Message::Select(key) => self.table.selected = key,
+            Message::Select(key) => {
+                self.table.selected = key;
+                return self.leave_search();
+            }
             Message::Toggle(key) => {
                 self.table.selected = Some(key.clone());
                 self.table.toggle(&key);
             }
             Message::Step(by) => {
                 if self.dialog.is_none() && self.menu.is_none() && self.table.step(by).is_some() {
-                    return self.reveal();
+                    return Task::batch([self.leave_search(), self.reveal()]);
                 }
             }
             Message::Unfold(open) => {
@@ -498,6 +501,7 @@ impl cosmic::Application for App {
                 self.dialog = self.table.target().map(Dialog::Details);
                 // Its columns are of more than one tab.
                 self.look_at();
+                return self.leave_search();
             }
             Message::AskQuit => {
                 if self.dialog.is_none()
@@ -505,6 +509,7 @@ impl cosmic::Application for App {
                 {
                     let again = self.is_deaf(&target);
                     self.dialog = Some(Dialog::Quit { target, again });
+                    return self.leave_search();
                 }
             }
             Message::Quit(force) => {
@@ -864,6 +869,15 @@ impl App {
     fn to_top(&mut self) -> Task<Message> {
         self.list.reset();
         scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
+    /// The keys go to the table, or to the dialog that opens. A letter goes
+    /// back to the search.
+    fn leave_search(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.searching) {
+            return Task::none();
+        }
+        iced::runtime::task::widget(iced::advanced::widget::operation::focusable::unfocus())
     }
 
     /// Scrolls the selected row into sight.
