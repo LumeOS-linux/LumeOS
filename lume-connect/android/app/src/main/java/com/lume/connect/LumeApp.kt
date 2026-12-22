@@ -7,6 +7,7 @@ import android.content.Context
 import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
+import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.shizuku.ShizukuStatus
 import com.lume.connect.widget.LumeConnectWidgets
@@ -31,6 +32,9 @@ class LumeApp : Application(), RoutinesHost {
     lateinit var healthChecker: SystemHealthChecker
         private set
 
+    lateinit var universal: UniversalLink
+        private set
+
     override lateinit var routines: RoutinesRuntime
         private set
 
@@ -48,7 +52,8 @@ class LumeApp : Application(), RoutinesHost {
             // otherwise it fights with the installed production `com.lume.connect` bridge.
             if (!isSidecarStandalone) init()
         }
-        connectionManager = LumeConnectionManager(this, settings, shizukuManager)
+        universal = UniversalLink(this, settings, shizukuManager)
+        connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 

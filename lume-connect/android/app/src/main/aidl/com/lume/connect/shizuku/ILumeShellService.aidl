@@ -22,4 +22,8 @@ interface ILumeShellService {
 
     // Instant Phone Status (replaces 2.5s phone-status.py SSH polling)
     String readPhoneStatusJson() = 9;
+
+    // Universal Control: a `hid -` (AOSP) of this uid, which may open /dev/uhid. What is written
+    // to the pipe is its input; its device lives until the pipe closes.
+    ParcelFileDescriptor openHid() = 11;
 }

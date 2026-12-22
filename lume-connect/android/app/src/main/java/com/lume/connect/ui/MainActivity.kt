@@ -89,6 +89,10 @@ class MainActivity : ComponentActivity() {
         override fun console(command: String) = model.console(command)
         override fun runConsole() = model.runConsole()
 
+        override fun allowPointer() {
+            runCatching { startActivity(com.lume.connect.remote.PointerService.settingsIntent(this@MainActivity)) }
+        }
+
         override fun allowDrag() {
             runCatching { startActivity(DragToComputer.settingsIntent(this@MainActivity)) }
         }

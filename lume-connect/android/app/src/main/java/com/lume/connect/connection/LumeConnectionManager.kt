@@ -7,6 +7,8 @@ import android.content.Context
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.lume.connect.remote.UniversalHosts
+import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ClipLimits
 import com.lume.connect.shizuku.ILumeClipboardCallback
 import com.lume.connect.shizuku.RemoteClip
@@ -74,7 +76,8 @@ data class IncomingBusEvent(
 class LumeConnectionManager(
     private val context: Context,
     private val settings: LumeSettings,
-    private val shizuku: ShizukuManager
+    private val shizuku: ShizukuManager,
+    private val universal: UniversalLink
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -201,6 +204,7 @@ class LumeConnectionManager(
     }
 
     fun restart() {
+        universal.restart()
         activeSocket?.close(1000, "restarting")
         activeSocket = null
         loopJob?.cancel()
@@ -415,6 +419,7 @@ class LumeConnectionManager(
                         Log.w("LumeConnection", "Sidecar of $from announced nothing this app can use (another protocol, or no address)")
                     }
                 }
+                if (topic == UniversalHosts.TOPIC) universal.announced(payload)
                 _busEvents.tryEmit(IncomingBusEvent(from, topic, payload))
             }
         }
