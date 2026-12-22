@@ -233,7 +233,8 @@ pub struct Table {
     opened: HashSet<Arc<str>>,
     impact: HashMap<Id, f32>,
     /// The processes that keep the machine awake.
-    awake: HashSet<u32>,
+    /// None: not told yet, or it could not be.
+    awake: Option<HashSet<u32>>,
     scrolled: Option<Instant>,
 }
 
@@ -245,7 +246,7 @@ struct Entry<'a> {
     pid: u32,
     user: &'a str,
     impact: Option<f32>,
-    awake: bool,
+    awake: Option<bool>,
 }
 
 enum Value<'a> {
@@ -287,7 +288,7 @@ impl<'a> Entry<'a> {
             Field::GpuMemory => n(u.gpu_memory),
             Field::Impact => Value::Number(self.impact.map(f64::from)),
             Field::Gpu => Value::Number(u.gpu.map(f64::from)),
-            Field::Awake => Value::Number(Some(f64::from(u8::from(self.awake)))),
+            Field::Awake => Value::Number(self.awake.map(|a| f64::from(u8::from(a)))),
             Field::Written => n(u.written),
             Field::Read => n(u.read),
             _ => Value::Number(None),
@@ -315,7 +316,7 @@ impl<'a> Entry<'a> {
             Field::GpuMemory => fmt::or_none(u.gpu_memory, fmt::bytes),
             Field::Impact => fmt::or_none(self.impact, fmt::tenth),
             Field::Gpu => fmt::or_none(u.gpu, fmt::tenth),
-            Field::Awake => if self.awake { "Yes" } else { "No" }.into(),
+            Field::Awake => fmt::or_none(self.awake, |a| if a { "Yes" } else { "No" }.into()),
             Field::Written => fmt::or_none(u.written, fmt::bytes),
             Field::Read => fmt::or_none(u.read, fmt::bytes),
             _ => fmt::NONE.into(),
@@ -398,7 +399,7 @@ impl Table {
         self.rebuild();
     }
 
-    pub fn set_awake(&mut self, awake: HashSet<u32>) {
+    pub fn set_awake(&mut self, awake: Option<HashSet<u32>>) {
         if awake != self.awake {
             self.awake = awake;
             if self.tab == Tab::Energy {
@@ -407,12 +408,17 @@ impl Table {
         }
     }
 
+    /// Nobody looks for a while: what comes after it starts anew.
+    pub fn forget_impact(&mut self) {
+        self.impact.clear();
+    }
+
     /// The numbers go; the tab, the scope, the orders and what is open stay.
     pub fn clear(&mut self) {
         self.sample = Arc::default();
         self.rows = Vec::new();
         self.impact = HashMap::new();
-        self.awake = HashSet::new();
+        self.awake = None;
         self.scrolled = None;
     }
 
@@ -431,14 +437,12 @@ impl Table {
                 .processes
                 .iter()
                 .filter_map(|p| {
-                    let old = before.get(&p.id).copied();
-                    let impact = match (old, p.usage.impact()) {
-                        (Some(old), Some(new)) => old + (new - old) * IMPACT_STEP,
-                        (old, new) => new.or(old)?,
-                    };
-                    Some((p.id, impact))
+                    let new = p.usage.impact()?;
+                    Some((p.id, before.get(&p.id).map_or(new, |old| old + (new - old) * IMPACT_STEP)))
                 })
                 .collect();
+        } else {
+            self.forget_impact();
         }
         if hold || self.scrolled.is_some_and(|at| now.saturating_duration_since(at) < HOLD) {
             self.refresh();
@@ -454,7 +458,7 @@ impl Table {
             pid: p.id.pid,
             user: &p.user,
             impact: self.impact.get(&p.id).copied(),
-            awake: self.awake.contains(&p.id.pid),
+            awake: self.awake.as_ref().map(|a| a.contains(&p.id.pid)),
         }
     }
 
@@ -467,7 +471,7 @@ impl Table {
             pid: if g.guard == Guard::Kernel { 0 } else { g.main.pid },
             user: &g.user,
             impact: members().filter_map(|p| self.impact.get(&p.id).copied()).reduce(|a, b| a + b),
-            awake: !self.awake.is_empty() && members().any(|p| self.awake.contains(&p.id.pid)),
+            awake: self.awake.as_ref().map(|a| !a.is_empty() && members().any(|p| a.contains(&p.id.pid))),
         }
     }
 
@@ -835,6 +839,30 @@ mod tests {
         assert_eq!(t.rows[0].cells[0], "—");
         t.set_tab(Tab::Energy);
         assert_eq!(t.rows[0].cells[0], "—");
+    }
+
+    #[test]
+    fn an_impact_of_before_is_in_none_of_after() {
+        let mut t = table(&[("a", &[(10, 100.0)])]);
+        assert!(!t.impact.is_empty());
+        t.take(Arc::new(Sample { look: Tab::Network.look(), ..Default::default() }), false, Instant::now());
+        assert!(t.impact.is_empty());
+        t.take(sample(&[("a", &[(10, 10.0)])]), false, Instant::now());
+        assert_eq!(t.impact[&id(10)], 9.0);
+    }
+
+    #[test]
+    fn who_keeps_it_awake_is_a_dash_until_it_is_told() {
+        let mut t = table(&[("a", &[(10, 1.0)])]);
+        t.set_tab(Tab::Energy);
+        let at = Tab::Energy.columns().iter().position(|c| c.field == Field::Awake).unwrap();
+        assert_eq!(t.rows[0].cells[at], "—");
+        t.set_awake(Some(HashSet::from([10])));
+        assert_eq!(t.rows[0].cells[at], "Yes");
+        t.set_awake(Some(HashSet::new()));
+        assert_eq!(t.rows[0].cells[at], "No");
+        t.set_awake(None);
+        assert_eq!(t.rows[0].cells[at], "—");
     }
 
     #[test]

@@ -422,7 +422,7 @@ impl cosmic::Application for App {
             Message::Icons(found) => self.icons.put(found),
             Message::Awake(pids) => {
                 self.awake_asked = false;
-                self.table.set_awake(pids.unwrap_or_default());
+                self.table.set_awake(pids);
             }
             Message::WarmEnd(generation) => {
                 if generation == self.warm_gen && self.win.is_none() {
@@ -478,6 +478,8 @@ impl cosmic::Application for App {
                 if seen {
                     // The theme is not watched meanwhile.
                     self.dress(&lume_ui::theme::current());
+                } else {
+                    self.table.forget_impact();
                 }
                 self.hover = None;
                 if let Some(sampler) = &self.sampler {

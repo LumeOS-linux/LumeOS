@@ -633,7 +633,7 @@ impl Sampler {
                 let k = &self.known[&ids[i]];
                 let (uid, name, mut usage, kernel) = (k.uid, k.name.clone(), k.usage, k.kernel);
                 // A card's own memory is none of the system's.
-                usage.memory = sum(usage.memory, k.gpu_shared);
+                usage.memory = usage.memory.map(|m| m + k.gpu_shared.unwrap_or(0));
                 let own = if kernel { Guard::Kernel } else { self.guard(ids[i], &forest) };
                 // The app decides for all of it.
                 let own = if own.is_free() && !guard.is_free() { guard.clone() } else { own };
@@ -856,6 +856,9 @@ mod tests {
             let u = p.usage;
             (u.memory, u.swap, u.read, u.written, u.gpu_memory) == (None, None, None, None, None) && u.wakeups.is_none()
         }));
+        // The graphics card's part alone is not its memory.
+        let out = s.sample(Look { processes: true, gpu: true, ..Default::default() });
+        assert!(out.processes.iter().all(|p| p.usage.memory.is_none()) && out.groups.iter().all(|g| g.usage.memory.is_none()));
         let me = &s.known[&out.processes.iter().find(|p| p.id.pid == std::process::id()).unwrap().id];
         assert!(me.weight > 0, "what names an app does not go with the tab");
     }
