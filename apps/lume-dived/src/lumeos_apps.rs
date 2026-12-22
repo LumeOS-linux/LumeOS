@@ -158,6 +158,8 @@ pub(crate) struct Typed {
     text: String,
     /// The cursor went somewhere else in between: nobody knows any more what the field says.
     moved: bool,
+    /// A new folder is being made in Files, by the task of this number: whether it has its name already.
+    folder: Option<(u64, bool)>,
 }
 
 /// The words are the user's.
@@ -169,15 +171,40 @@ impl std::fmt::Debug for Typed {
 
 impl Typed {
     fn of(&self, front: &WmWindow) -> &Self {
-        const NOTHING: &Typed = &Typed { window: String::new(), text: String::new(), moved: false };
+        const NOTHING: &Typed = &Typed { window: String::new(), text: String::new(), moved: false, folder: None };
         if self.window == front.id { self } else { NOTHING }
     }
 
-    /// With what `ops` wrote in `front`.
-    pub(crate) fn and(&self, front: &WmWindow, ops: &[DiveInputOp]) -> Self {
+    /// Another window is in front: what a key does there is about something else.
+    pub(crate) fn window_changed(&mut self) {
+        self.folder = None;
+    }
+
+    /// Files still makes the folder, and what is typed before the field is there would search instead.
+    pub(crate) fn waits_for_a_name(&self) -> bool {
+        self.folder.is_some_and(|(_, has_name)| !has_name)
+    }
+
+    /// What it still says for `task`: a stop, the user's hand on the mouse and a new request all make another.
+    pub(crate) fn during(mut self, task: u64) -> Self {
+        self.folder = self.folder.filter(|(of, _)| *of == task);
+        self
+    }
+
+    /// With what `ops` wrote in `front`, for `task`.
+    pub(crate) fn and(&self, front: &WmWindow, ops: &[DiveInputOp], task: u64) -> Self {
         // More than any name, and it holds nothing else for long.
         const MOST: usize = 4096;
         let mut now = Self { window: front.id.clone(), ..self.of(front).clone() };
+        // Ctrl+Shift+N, a text, and nothing else: whatever comes after that, or in between, ends it.
+        now.folder = match (ops, now.folder) {
+            ([DiveInputOp::KeyCombo { .. }], _) if Combo::of(&ops[0]).is_some_and(|c| c.makes_a_folder()) => Some((task, false)),
+            ([DiveInputOp::TypeText { .. }], Some((of, false))) if of == task => Some((task, true)),
+            _ => None,
+        };
+        if now.folder == Some((task, false)) {
+            (now.text, now.moved) = Default::default();
+        }
         for op in ops {
             let combo = Combo::of(op);
             match op {
@@ -228,7 +255,9 @@ pub(crate) fn judge(app: App, title: &str, asked: &str, said: &str, before: &Typ
     if matches!(app, App::Files | App::Chooser) && !typed.is_empty() && !before.text.is_empty() && (before.moved || starts_by_itself(&whole)) {
         return ask_to_write(&shown(&whole), if app == App::Files { "Files" } else { name });
     }
-    if app == App::Files && gives_a_name(ops, asked) {
+    let enter = matches!(ops, [DiveInputOp::KeyCombo { .. }]) && Combo::of(&ops[0]).is_some_and(|c| c.plain() && !c.shift && c.key == "Return");
+    let folder = enter && before.folder.is_some_and(|(_, has_name)| has_name) && is_common_name(&before.text, asked);
+    if app == App::Files && (folder || gives_a_name(ops, asked)) {
         return Say::Go;
     }
     let all = ops.iter().map(|op| match app {
@@ -476,9 +505,12 @@ fn gives_a_name(ops: &[DiveInputOp], asked: &str) -> bool {
     let begins = |c: &Combo| c.plain() && !c.shift && c.key == "F2" || c.ctrl && c.shift && !c.alt && !c.superkey && c.key == "n";
     is(first, &begins)
         && is(last, &|c| c.plain() && !c.shift && c.key == "Return")
-        && !text.contains(['/', '~', '\n', '\r', '\t'])
-        && !starts_by_itself(text)
-        && crate::named::is_named(asked, text)
+        && is_common_name(text, asked)
+}
+
+/// A name for a new item, one that the user wrote and that nothing runs by itself.
+fn is_common_name(text: &str, asked: &str) -> bool {
+    !text.contains(['/', '~', '\n', '\r', '\t']) && !starts_by_itself(text) && crate::named::is_named(asked, text)
 }
 
 /// Files opens what is selected, which runs a program, and shows only the name of its folder.
@@ -667,23 +699,49 @@ mod tests {
     fn a_name_given_in_pieces_is_one_name() {
         let files = |before: &Typed, ops: &[DiveInputOp]| super::judge(App::Files, "Downloads", "", "", before, ops);
         let nothing = Typed::default();
-        let some = nothing.and(&at("1"), &[keys("F2"), text("dive")]);
+        let some = nothing.and(&at("1"), &[keys("F2"), text("dive")], 7);
         assert_eq!(files(&some, &[text(".json")]), Say::Never(OWN_LOCK));
-        let some = nothing.and(&at("1"), &[text("dive.jsonn"), keys("BackSpace")]);
+        let some = nothing.and(&at("1"), &[text("dive.jsonn"), keys("BackSpace")], 7);
         assert_eq!(files(&some, &[keys("Return")]), Say::Never(OWN_LOCK), "taken back to it");
-        let some = nothing.and(&at("1"), &[text("notas")]).and(&at("1"), &[keys("period"), keys("s")]);
+        let some = nothing.and(&at("1"), &[text("notas")], 7).and(&at("1"), &[keys("period"), keys("s")], 7);
         assert_eq!(asks(&files(&some, &[text("h")])), "Escrevo «notas.sh» em «Files»?");
         // the rest first, and then what stands before it
-        let some = nothing.and(&at("1"), &[text(".json"), keys("Home")]);
+        let some = nothing.and(&at("1"), &[text(".json"), keys("Home")], 7);
         assert!(matches!(files(&some, &[text("dive")]), Say::Ask(_)));
         // a new text, or another window
         for begins in [press(LEFT, 1), keys("Escape"), keys("F2"), keys("Return")] {
-            let some = nothing.and(&at("1"), &[text("dive"), begins]);
+            let some = nothing.and(&at("1"), &[text("dive"), begins], 7);
             assert_eq!(files(&some, &[text(".jsonx")]), Say::Go);
         }
-        let some = nothing.and(&at("1"), &[text("dive")]);
+        let some = nothing.and(&at("1"), &[text("dive")], 7);
         assert_eq!(some.of(&at("2")), &nothing);
-        assert!(some.and(&at("1"), &[text(&"x".repeat(5000))]).text.is_empty());
+        assert!(some.and(&at("1"), &[text(&"x".repeat(5000))], 7).text.is_empty());
+    }
+
+    #[test]
+    fn enter_confirms_a_new_folder_right_after_its_name_and_once() {
+        let enter = |before: &Typed, asked: &str| super::judge(App::Files, "Downloads", asked, "", before, &[keys("Return")]);
+        let (one, two, asked) = (at("1"), at("2"), "cria a pasta Viagem");
+        let begun = Typed::default().and(&one, &[keys("ctrl+shift+n")], 7);
+        let named = begun.and(&one, &[text("Viagem")], 7);
+        assert_eq!(enter(&named, asked), Say::Go);
+        let no = |before: Typed, asked: &str| assert_eq!(enter(&before, asked), Say::Never(NAME_IT), "{before:?}");
+        no(named.and(&one, &[keys("Return")], 7), asked);
+        for between in [press(LEFT, 1), keys("Tab"), keys("Down"), text("s"), DiveInputOp::PointerScroll { dx: 0.0, dy: 9.0 }] {
+            no(named.and(&one, std::slice::from_ref(&between), 7), asked);
+            no(begun.and(&one, &[between], 7).and(&one, &[text("Viagem")], 7), "cria a pasta Viagem e a sViagem");
+        }
+        // another window, by the Dive or by the user, a stop or another request, and a name of the model
+        no(named.and(&two, &[keys("Down")], 7).and(&one, &[text("Viagem")], 7), asked);
+        no(named.of(&two).clone(), asked);
+        let mut away = named.clone();
+        away.window_changed();
+        no(away, asked);
+        no(named.clone().during(8), asked);
+        no(named.clone(), "cria uma pasta");
+        no(begun.clone(), asked);
+        no(Typed::default().and(&one, &[text("Viagem")], 7), asked);
+        no(begun.and(&one, &[text("roda.sh")], 7), "cria a pasta roda.sh");
     }
 
     #[test]

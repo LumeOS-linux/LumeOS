@@ -1457,6 +1457,8 @@ impl Seen {
 
 /// How long the editor may take to show the title of the file that a press brought up.
 const TITLE_COMES: Duration = Duration::from_millis(400);
+/// How long Files may take to make a new folder and open the field of its name.
+const FOLDER_COMES: Duration = Duration::from_millis(500);
 const ONE_LEFT_PRESS: &str = "refused: one click in each step, with the left button once or twice or the right one once. The \
      middle button closes tabs and pastes";
 const ONE_PRESS: &str = "refused: a double click is for a row, an icon or a text. This takes one press: click it with a count of 1";
@@ -1677,7 +1679,10 @@ async fn gated(
         tokio::time::sleep(early).await;
         wm = fresh_wm(shared).await;
     }
-    let before = { shared.lock().await.typed.clone() };
+    let before = { shared.lock().await.typed.clone() }.during(task);
+    if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
+        tokio::time::sleep(FOLDER_COMES).await;
+    }
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
     if let Some(front) = focused_window(&wm).filter(|_| input_target(&wm, &config, ops).is_ok())
@@ -4082,6 +4087,31 @@ mod tests {
                 assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
                 assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
                 assert_eq!(sent(), 1);
+                // and whole, in the three steps of a model: the second Enter opens nothing
+                shared.lock().await.asked = "cria a pasta Viagem".into();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let report = run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem"), key("Return")]).await;
+                assert_eq!((report.error, sent()), (None, 4));
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
+                for between in [says_at(1, "a pasta Fotos"), key("Down")] {
+                    let before = sent();
+                    shared.lock().await.agent_guard = TurnGuard::for_agent();
+                    later(&shared).await;
+                    let steps = [step(&["ctrl", "shift", "n"]), types("Viagem"), between, key("Return")];
+                    assert!(run_at(&shared, &steps).await.error.unwrap().contains("Diga o nome"));
+                    assert_eq!(sent(), before + 3);
+                }
+                let before = sent();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem")]).await.error, None);
+                for front in ["2", "1"] {
+                    desk.lock().unwrap().front = front;
+                    fresh_wm(&shared).await;
+                }
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"), "another window came");
+                assert_eq!(sent(), before + 2);
                 let _ = (files.kill(), files.wait());
                 // the same keys to another program without a tree, and to a terminal of LumeOS
                 let mut other = open("jogo", "notas.txt", "salva").await;

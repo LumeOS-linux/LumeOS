@@ -488,6 +488,9 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
         .or_else(|| wm.windows.iter().find(|w| w.focused))
         .map(|w| w.title.clone());
+    if in_front(&wm).map(|w| &w.id) != in_front(&st.wm_state).map(|w| &w.id) {
+        st.typed.window_changed();
+    }
     st.wm_state = wm;
 }
 
@@ -2718,6 +2721,7 @@ async fn dispatch_once(
         }
     };
     let looked = seen.looked;
+    let task = task_gen(shared).await;
     {
         let mut st = shared.lock().await;
         st.turn_guard.told.append(&mut seen.told);
@@ -2726,7 +2730,7 @@ async fn dispatch_once(
         }
         // Before it goes out: what may have been written counts as written.
         if let Some(front) = in_front(&st.wm_state).cloned() {
-            st.typed = st.typed.and(&front, ops);
+            st.typed = st.typed.and(&front, ops, task);
         }
     }
     let before = looked.elapsed();
