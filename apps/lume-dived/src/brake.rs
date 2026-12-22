@@ -10,18 +10,20 @@
 //! action had to wait for. Checks spread over the callers were forgotten more than once;
 //! `nothing_acts_around_the_brake` fails when a new call goes around.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
-use lume_wm::{DiveInputOp, WmAction};
+use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, is_allowed_window_action, look_for_terminals, may_be_shown, shows_a_terminal, task_gen};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, hands_off, input_target, input_lands, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen};
 use crate::glide::Halt;
 use crate::scene::Element;
+use crate::terminals;
 
 /// What is about to be done.
 #[derive(Debug)]
@@ -71,7 +73,14 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let epoch = task_gen(shared).await;
-        look_for_terminals(shared).await;
+        // The programs that would get a click or a key are read before 1, with the state free, and 3
+        // refuses any other.
+        let (brake, programs) = {
+            let st = shared.lock().await;
+            let goes_on = st.config.enabled && st.may_act(epoch);
+            (Self { halt: Arc::clone(&st.halt), epoch }, if goes_on { programs_of(&st, action) } else { BTreeSet::new() })
+        };
+        let looked = terminals::look_at(programs, brake.pulled()).await;
         let st = shared.lock().await;
         // 1. The Dive is on.
         if !st.config.enabled {
@@ -83,6 +92,9 @@ impl Brake {
         }
         // 3. The window and its program.
         let target = window_of(&st, action)?;
+        if let Some(why) = terminals::refusal(&programs_of(&st, action), &looked) {
+            return Err(why.into());
+        }
         // 4. The focus and the field: `field_of(&st, action)?` goes here.
         // 5. The risk of the target: `risk_of(&st, action)?` goes here.
         //
@@ -90,7 +102,7 @@ impl Brake {
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
         // result in with the action; it must never let go of the lock in the middle.
         // 6. It goes out: `check` is asked again right before.
-        Ok(Admitted { brake: Self { halt: Arc::clone(&st.halt), epoch }, target })
+        Ok(Admitted { brake, target })
     }
 
     /// Call it right before the action, with nothing to wait for in between.
@@ -118,6 +130,22 @@ impl Brake {
     }
 }
 
+/// The programs `action` would give a click, a key or the keyboard. None when it is refused anyway.
+fn programs_of(st: &SharedState, action: &Action<'_>) -> BTreeSet<u32> {
+    match action {
+        Action::Input(ops) => input_lands(&st.wm_state, &st.config, ops).map(|(_, programs)| programs).unwrap_or_default(),
+        Action::Element { touch: Touch::Focus, .. } => front_of(st).map(|w| w.pid).into_iter().collect(),
+        _ => BTreeSet::new(),
+    }
+}
+
+/// The window that has the keyboard.
+fn front_of(st: &SharedState) -> Option<&WmWindow> {
+    let wm = &st.wm_state;
+    let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
+    named.or_else(|| wm.windows.iter().find(|w| w.focused))
+}
+
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
     match action {
@@ -127,9 +155,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         }
         Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(Ok(None), |why| Err(why.into())),
         Action::Element { touch, .. } => {
-            let wm = &st.wm_state;
-            let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-            let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
+            let front = front_of(st);
             if let Some(front) = front.filter(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }

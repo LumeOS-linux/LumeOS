@@ -24,6 +24,7 @@ mod session;
 #[cfg(test)]
 mod sources;
 mod speaker;
+mod terminals;
 mod trace;
 mod tray;
 mod usage;
