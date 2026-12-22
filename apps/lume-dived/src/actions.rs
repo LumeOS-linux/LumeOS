@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{On, SENT_ALREADY, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{On, known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -2216,12 +2216,6 @@ fn changes_page(step: &Step) -> bool {
     matches!(step, Step::Click { .. } | Step::Type { submit: true, .. })
 }
 
-/// Whether something with this name sends what is written.
-fn sends(name: &str) -> bool {
-    const SENDS: [&str; 12] = ["enviar", "envie", "send", "publicar", "publish", "postar", "post", "responder", "reply", "submit", "encaminhar", "forward"];
-    crate::router::fold_accents(name).split(|c: char| !c.is_alphanumeric()).any(|word| SENDS.contains(&word))
-}
-
 /// Whether something with this name says that it opens another window of the program.
 fn opens_a_window(name: &str) -> bool {
     const SAYS: [&str; 6] = ["nova janela", "janela nova", "new window", "new incognito window", "new private window", "janela separada"];
@@ -2309,18 +2303,8 @@ async fn run_step(
             }
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), true).await;
             hand.known = windows_now(shared).await;
-            let sends = aimed.element.as_ref().is_some_and(|e| sends(&e.name));
-            {
-                let mut st = shared.lock().await;
-                if sends && st.was_sent_in(&aimed.window.id) {
-                    return Err(SENT_ALREADY.into());
-                }
-                st.asks_for_a_window(aimed.element.as_ref().is_some_and(|e| opens_a_window(&e.name)));
-            }
+            shared.lock().await.asks_for_a_window(aimed.element.as_ref().is_some_and(|e| opens_a_window(&e.name)));
             press(shared, &mut aimed, *button, *count).await?;
-            if sends {
-                shared.lock().await.sent_in(&aimed.window.id);
-            }
             hand.kept = Some(Kept { click: Some(aimed.element.clone()), ..Kept::at(&aimed.window, true) });
             hand.last_click = Some(aimed);
             Ok(format!("clicked \"{name}\""))
@@ -2453,11 +2437,7 @@ async fn run_step(
                 let st = shared.lock().await;
                 (st.sent() + 1, st.wm_state.windows.iter().find(|w| w.id == window.id).map(|w| w.title.clone()))
             };
-            let searches = *submit && { shared.lock().await.scene_client.clone() }.is_for_searching(&element).await;
-            shared.lock().await.searches(searches);
-            let went = enter_after(shared, hand, typed, submit.then_some(enter), &window).await;
-            shared.lock().await.searches(false);
-            went?;
+            enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
             hand.entered = title.filter(|_| *submit && whole).map(|title| Entered {
                 field: element,
                 text: text.clone(),
@@ -2484,11 +2464,7 @@ async fn run_step(
             let window = Pinned::anywhere(&window.id);
             hand.came_to(before.as_ref(), &window.id);
             hand.known = windows_now(shared).await;
-            let searches = enters && { shared.lock().await.scene_client.clone() }.keyboard_is_in_a_search(&window.id).await;
-            shared.lock().await.searches(searches);
-            let went = send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window).await;
-            shared.lock().await.searches(false);
-            went.map_err(left)?;
+            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window).await.map_err(left)?;
             let comes_by = asks_for_a_window(keys).then(|| Instant::now() + DIALOG_WITHIN);
             hand.kept = Some(Kept { comes_by, ..Kept::at(&window, may_open_a_window(keys)) });
             Ok(format!("pressed {}", keys.join("+")))

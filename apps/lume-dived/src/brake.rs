@@ -22,7 +22,7 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::daemon::{
-    ask_what_opened, Brings, On, SENT_ALREADY, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
+    ask_what_opened, Brings, On, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
@@ -173,13 +173,6 @@ impl Brake {
         if let Some((id, on)) = acts_on(action) {
             st.keeps_off(id, on)?;
         }
-        if let Action::Input { ops, only } = action
-            && enters(ops)
-            && !st.in_a_search()
-            && st.was_sent_in(&only.id)
-        {
-            return Err(SENT_ALREADY.into());
-        }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
         // 5. The risk of the target: `risk_of(st, action)?` goes here.
         //
@@ -240,7 +233,7 @@ impl Brake {
 }
 
 /// Whether `ops` press Enter, which is what sends in most programs.
-pub(crate) fn enters(ops: &[DiveInputOp]) -> bool {
+fn enters(ops: &[DiveInputOp]) -> bool {
     let is = |key: &String| ["return", "enter", "kp_enter"].contains(&key.trim().to_lowercase().as_str());
     ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys.last().is_some_and(is)))
 }
