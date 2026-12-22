@@ -14,6 +14,7 @@ mod glide;
 mod look;
 mod mcp_server;
 mod model_cli;
+mod named;
 mod open;
 mod peer;
 mod proof;

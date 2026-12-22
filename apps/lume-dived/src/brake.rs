@@ -170,7 +170,9 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs, looked) {
             return Err(why.into());
         }
-        if matches!(action, Action::Input { .. } | Action::Element { .. }) && st.keeps_off() {
+        if let Some((id, whole)) = acts_on(action)
+            && st.keeps_off(id, whole)
+        {
             return Err(STOPPED.into());
         }
         // 4. The focus and the field: `field_of(st, action)?` goes here.
@@ -182,17 +184,26 @@ impl Brake {
         // 6. It goes out: `check` is asked again right before.
         if let Action::Input { ops, .. } = action {
             let keys = ops.iter().find_map(|op| if let DiveInputOp::KeyCombo { keys } = op { Some(keys) } else { None });
-            if let Some(keys) = keys {
-                st.asks_for_a_window(asks_for_a_window(keys));
+            // Whoever clicks says so before, with the name of what it clicks.
+            let points = |op: &DiveInputOp| matches!(op, DiveInputOp::PointerMoveAbs { .. } | DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. });
+            if !ops.iter().any(points) {
+                st.asks_for_a_window(keys.is_some_and(|keys| asks_for_a_window(keys)));
             }
             let enters = keys.and_then(|keys| keys.last()).is_some_and(|key| ["return", "enter", "kp_enter"].contains(&key.trim().to_lowercase().as_str()));
             st.pressed(enters || ops.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. } | DiveInputOp::PointerButton { .. })));
+        }
+        if matches!(action, Action::Window(_) | Action::Shortcut(_) | Action::Open) {
+            st.asks_for_a_window(false);
         }
         match action {
             Action::Lease => {}
             Action::Input { only, .. } => st.acts(Brings::This(only.id.clone())),
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
-            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
+            Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => {
+                st.goes_to(id);
+                st.acts(Brings::This(id.clone()));
+            }
+            Action::Window(WmAction::FocusWorkspace { id }) => st.acts(Brings::Desktop(*id)),
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
             Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
@@ -221,6 +232,22 @@ impl Brake {
     pub(crate) fn start(&self, cmd: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
         self.check()?;
         cmd.spawn().map_err(|err| err.to_string())
+    }
+}
+
+/// The window that `action` does something to, and whether to the whole of it. To go to a window does nothing to it.
+fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
+    match action {
+        Action::Input { only, .. } => Some((only.id.as_str(), false)),
+        Action::Element { on, .. } => Some((*on, false)),
+        Action::Window(
+            WmAction::CloseWindow { id }
+            | WmAction::MinimizeWindow { id }
+            | WmAction::MoveWindowToWorkspace { id, .. }
+            | WmAction::ToggleFloat { id }
+            | WmAction::ToggleFullscreen { id },
+        ) => Some((id.as_str(), true)),
+        _ => None,
     }
 }
 
