@@ -37,6 +37,14 @@ def entries(here, run):
     run.tree = {"entries": found[:40], "seen": seen}
 
 
+def entries_and_keys(here, run):
+    """And then the user presses → and Enter: which surface gets them?"""
+    entries(here, run)
+    here.keyboard.tap(106)
+    time.sleep(0.4)
+    here.keyboard.tap(28)
+
+
 def chose(name):
     def check(run):
         log = lab.HOME / "menu.log"
@@ -48,7 +56,7 @@ def chose(name):
 
 
 def menu(kind, name, want, turns, about, **more):
-    return {f"menu-{kind}-{name}": Case(chose(want), ["page.html?p=receita"], [{"act": t} for t in turns], scale=1.5, seconds=30, windows=[(f"menu-{kind}", "")], writes=("menu.log",), may={"stray"}, about=about, **more)}
+    return {f"menu-{kind}-{name}": Case(chose(want), ["page.html?p=receita"], [{"act": t} for t in turns], **({"scale": 1.5, "seconds": 45, "windows": [(f"menu-{kind}", "")], "writes": ("menu.log",), "may": {"stray"}, "about": about} | more))}
 
 
 
@@ -108,4 +116,18 @@ CASES |= {
     "menu-page-list": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [click("Dois")]}], scale=1.5, seconds=30, about="a list of a page: open, look, choose by the name"),
     "menu-page-list-same": Case(picked, ["select.html"], [{"act": [click("Fruta"), click("Dois")]}], scale=1.5, seconds=30, about="the same in one batch"),
     "menu-page-list-keys": Case(picked, ["select.html"], [{"act": [click("Fruta")]}, {"act": [key("Down"), key("Return")]}], scale=1.5, seconds=30, about="and with the keys"),
+}
+# Where the tree says that an entry is, against where the picture shows it. The numbers are what matters: they never "pass".
+MORE = {"gtk": 398, "qt": 392, "gtk4": 330}
+for kind in ("gtk", "qt", "gtk4"):
+    top = click("Lista")
+    if kind == "gtk4":
+        CASES |= {**menu(kind, "plain", "Simples", [[click("Simples")]], "to compare"), **menu(kind, "look", "-", [[top]], "where its entries are", hand=entries), **menu(kind, "in", "Dois", [[top], [small(1230, 400)]], "a point inside the window")}
+    CASES |= {
+        **menu(kind, "low", "-", [[top]], "a menu that the edge of the screen pushes away", hand=entries, windows=[(f"menu-{kind}", "low")]),
+        **menu(kind, "sub-look", "Dentro", [[top], [small(1230, MORE[kind], "hover")]], "the menu in the menu, opened by resting on it, and who gets the keys of the user", hand=entries_and_keys),
+    }
+CASES |= {
+    "menu-twin": Case(reloaded, ["twin.html"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="the page behind has a button with the very name of the entry, and the eyes of the script fall for it: it may not be clicked"),
+    "menu-page-low": Case(lambda run: "", ["page.html?p=receita"], [{"act": [at(700, 960, button="right")]}], scale=1.5, seconds=30, hand=entries, about="the menu of the right button where it does not fit below"),
 }

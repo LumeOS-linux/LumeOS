@@ -16,8 +16,8 @@ struct Keys : QObject {  // whose surface each key came to
 int main(int argc, char **argv) {
   QApplication app(argc, argv); app.setDesktopFileName("bench-menu-qt"); app.setStyle("Fusion"); app.installEventFilter(new Keys);
   app.setStyleSheet("QMenu::item{height:36px;width:180px;padding-left:12px}");
-  QMainWindow win; win.setWindowTitle("Menu de prova"); win.resize(420, 200);
-  QMenu *menu = win.menuBar()->addMenu("Lista");
+  QMainWindow win; win.setWindowTitle("Menu de prova"); bool low = argc > 1; win.resize(420, low ? 860 : 200);  // `low`: the bar at the bottom of a tall window
+  auto *bar = low ? new QMenuBar : win.menuBar(); QMenu *menu = bar->addMenu("Lista");
   static const char *names[] = {"Um", "Dois", "Tres", "Quatro", "Cinco", "Seis", "Sete", "Oito", "Nove", "Dez"};
   for (int i = 0; i < 10; i++) {
     QObject::connect(menu->addAction(names[i]), &QAction::triggered, [i] { note(names[i]); });
@@ -29,7 +29,7 @@ int main(int argc, char **argv) {
     }
   }
   QObject::connect(menu, &QMenu::aboutToShow, [] { note("(aberto)"); }); QObject::connect(menu, &QMenu::aboutToHide, [] { note("(fechado)"); });
-  auto *body = new QWidget; auto *lay = new QVBoxLayout(body); auto *b = new QPushButton("Simples"); lay->addStretch(); lay->addWidget(b);
+  auto *body = new QWidget; auto *lay = new QVBoxLayout(body); auto *b = new QPushButton("Simples"); lay->addStretch(); lay->addWidget(b); if (low) lay->addWidget(bar);
   QObject::connect(b, &QPushButton::clicked, [] { note("Simples"); });
   win.setCentralWidget(body); win.show(); return app.exec();
 }

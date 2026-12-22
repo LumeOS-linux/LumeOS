@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
   gdk_event_handler_set(every, NULL, NULL);
   g_set_prgname("bench-menu-gtk");
   GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL), *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0), *bar = gtk_menu_bar_new();
-  gtk_window_set_title(GTK_WINDOW(win), "Menu de prova"); gtk_window_set_default_size(GTK_WINDOW(win), 420, 200);
+  gtk_window_set_title(GTK_WINDOW(win), "Menu de prova"); gboolean low = argc > 1; gtk_window_set_default_size(GTK_WINDOW(win), 420, low ? 860 : 200);  // `low`: the bar at the bottom of a tall window
   GtkWidget *top = gtk_menu_item_new_with_label("Lista"), *menu = gtk_menu_new();
   static const char *names[] = {"Um", "Dois", "Tres", "Quatro", "Cinco", "Seis", "Sete", "Oito", "Nove", "Dez"};
   for (int i = 0; i < 10; i++) {
@@ -44,7 +44,7 @@ int main(int argc, char **argv) {
   g_signal_connect(menu, "show", G_CALLBACK(shown), "(aberto)"); g_signal_connect(menu, "hide", G_CALLBACK(shown), "(fechado)");
   gtk_menu_item_set_submenu(GTK_MENU_ITEM(top), menu); gtk_menu_shell_append(GTK_MENU_SHELL(bar), top);
   GtkWidget *b = gtk_button_new_with_label("Simples"); gtk_widget_set_valign(b, GTK_ALIGN_END); g_signal_connect(b, "clicked", G_CALLBACK(chosen), "Simples");
-  gtk_box_pack_start(GTK_BOX(box), bar, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(box), b, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(box), low ? b : bar, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(box), low ? bar : b, FALSE, FALSE, 0);
   gtk_container_add(GTK_CONTAINER(win), box); g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
   gtk_widget_show_all(win); gtk_main(); return 0;
 }

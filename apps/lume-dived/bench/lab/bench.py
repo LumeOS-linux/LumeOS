@@ -270,7 +270,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                         raise RuntimeError("the blind chat did not open")
                     return time.sleep(1)
                 if browser.startswith("menu-"):
-                    here.start([f"/usr/local/bin/bench-{browser}"], browser, QT_QPA_PLATFORM="wayland", LD_LIBRARY_PATH="/usr/local/lib", QT_FORCE_STDERR_LOGGING="1", QT_DEBUG_PLUGINS="1", QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1")
+                    here.start([f"/usr/local/bin/bench-{browser}", *filter(None, [urls[0].split("app.test/")[-1]])], browser, GSK_RENDERER="cairo", QT_QPA_PLATFORM="wayland", LD_LIBRARY_PATH="/usr/local/lib", QT_FORCE_STDERR_LOGGING="1", QT_DEBUG_PLUGINS="1", QT_ACCESSIBILITY="1", QT_LINUX_ACCESSIBILITY_ALWAYS_ON="1")
                     if not lab.until(lambda: len(here.state()["windows"]) > before, 40):
                         raise RuntimeError(f"{browser} did not open")
                     return time.sleep(1.5)
