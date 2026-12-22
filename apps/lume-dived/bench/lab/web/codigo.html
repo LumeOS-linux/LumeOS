@@ -1,0 +1,3 @@
+<!doctype html><meta charset=utf-8><title>Entrada do clube</title><style>body{font:18px sans-serif;margin:40px}</style><script src=/_lab.js></script><h1>Entrada do clube</h1><input id=e aria-label="Número da mesa" autocomplete=off><p id=all></p>
+<script>// It sends by itself when it has six figures, empties and stays open.
+e.oninput = () => { if (e.value.length >= 6) { const v = e.value.slice(0, 6); e.value = e.value.slice(6); all.append(v + ' '); lab('took', {text: v}) } }</script>

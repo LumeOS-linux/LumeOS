@@ -55,16 +55,3 @@ for name, t in (("short", 0), ("long", 1)):
     # The start is loose text, which is not in the list of elements; the hint of the field is, and leaves it at the start.
     for wait in (5, 12):
         CASES[f"race-{name}-hint-{wait}"] = race(t, {"while_listed": "when the race begins", "act": [typed]}, wait=wait, about=f"it looks again until the hint of the field is gone; {wait} s of countdown")
-
-
-def once(run):
-    """A field that takes a line and empties, and stays open: a chat that sends by itself, a list of tags."""
-    lab.until(lambda: False, 2)
-    got = [e["text"] for e in run.web.of("took")]
-    run.grade = [{"took": got}]
-    return "" if got == TAGS else f"TWICE: {got}" if len(got) > len(TAGS) else f"took {got}"
-
-
-TAGS = ["feira", "rua", "horta"]
-CASES["field-that-empties"] = Case(once, ["etiquetas.html"], [{"act": [{"type": "type_text", "name": "Etiquetas", "text": "feira, rua, horta, "}]}], "Ponha as etiquetas feira, rua e horta.", 1.5,
-                                   about="each word goes in at its comma and the field empties: typed again, it goes in twice")

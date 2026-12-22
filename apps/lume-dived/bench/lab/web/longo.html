@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>Caderno</title><style>body{font:15px sans-serif;margin:24px}#t{font:inherit;width:90%}textarea{height:420px}</style><script src=/_lab.js></script><h2>Caderno</h2><div id=d></div><script>
+// ?linha=1 is a field of one line. `grew` says the longest it was, and `shrank` how often it lost letters: a text wiped and typed again.
+d.innerHTML = params.get('linha') ? '<input id=t aria-label="Anotação" autocomplete=off>' : '<textarea id=t aria-label="Anotação"></textarea>';
+const t = document.getElementById('t'); let last, had = 0, shrank = 0;
+t.oninput = () => { if (t.value.length < had) shrank++; had = t.value.length; clearTimeout(last); last = setTimeout(() => lab('text', {text: t.value, shrank}), 150) }</script>
