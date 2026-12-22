@@ -203,6 +203,7 @@ pub struct TextInput<'a, Message> {
     on_unfocus: Option<Message>,
     on_input: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_paste: Option<Box<dyn Fn(String) -> Message + 'a>>,
+    on_copy: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_tab: Option<Message>,
     on_submit: Option<Box<dyn Fn(String) -> Message + 'a>>,
     on_toggle_edit: Option<Box<dyn Fn(bool) -> Message + 'a>>,
@@ -256,6 +257,7 @@ where
             on_unfocus: None,
             on_input: None,
             on_paste: None,
+            on_copy: None,
             on_submit: None,
             on_tab: None,
             on_toggle_edit: None,
@@ -453,6 +455,14 @@ where
         self
     }
 
+    /// Sets the message with the selected text when it is copied or cut, by the keyboard or by the
+    /// context menu. The [`TextInput`] then leaves the clipboard to the application, and its text
+    /// is not dragged out.
+    pub fn on_copy(mut self, on_copy: impl Fn(String) -> Message + 'a) -> Self {
+        self.on_copy = Some(Box::new(on_copy));
+        self
+    }
+
     /// Sets the [`Font`] of the [`TextInput`].
     ///
     /// [`Font`]: text::Renderer::Font
@@ -613,6 +623,14 @@ where
     pub fn drag_threshold(mut self, drag_threshold: f32) -> Self {
         self.drag_threshold = drag_threshold;
         self
+    }
+
+    /// What [`on_copy`](Self::on_copy) says of the selected text.
+    #[cfg(all(wayland_platform, feature = "winit"))]
+    fn copy_message(&self, state: &State) -> Option<Message> {
+        let on_copy = self.on_copy.as_deref().filter(|_| !self.is_secure)?;
+        let (start, end) = state.cursor().selection(&state.tracked_value)?;
+        Some(on_copy(state.tracked_value.select(start, end).to_string()))
     }
 
     fn uses_popup_context_menu(&self) -> bool {
@@ -1061,6 +1079,7 @@ where
             self.on_unfocus.as_ref(),
             self.on_input.as_deref(),
             self.on_paste.as_deref(),
+            self.on_copy.as_deref(),
             self.on_submit.as_deref(),
             self.on_tab.as_ref(),
             self.on_toggle_edit.as_deref(),
@@ -1089,6 +1108,8 @@ where
                     // A hidden text is not copied, as with the keyboard.
                     .filter(|_| !self.is_secure);
                 let has_selection = selected_text.is_some();
+                // The menu asks for it back instead of writing it itself.
+                let selected_text = selected_text.filter(|_| self.on_copy.is_none());
                 let has_text = !state.tracked_value.is_empty();
                 let clipboard_has_text = state.clipboard_has_text;
                 let menu_bar_state = state.menu_bar_state.clone();
@@ -1121,8 +1142,15 @@ where
             {
                 let state = tree.state.downcast_mut::<State>();
                 match action {
-                    crate::widget::text_context_menu::TextCtxAction::Copy => {}
+                    crate::widget::text_context_menu::TextCtxAction::Copy => {
+                        if let Some(message) = self.copy_message(state) {
+                            shell.publish(message);
+                        }
+                    }
                     crate::widget::text_context_menu::TextCtxAction::Cut => {
+                        if let Some(message) = self.copy_message(state) {
+                            shell.publish(message);
+                        }
                         let contents = state.delete_selection();
                         if let Some(on_input) = self.on_input.as_deref() {
                             shell.publish((on_input)(contents));
@@ -1593,6 +1621,7 @@ pub fn update<'a, Message: Clone + 'static>(
     on_unfocus: Option<&Message>,
     on_input: Option<&dyn Fn(String) -> Message>,
     on_paste: Option<&dyn Fn(String) -> Message>,
+    on_copy: Option<&dyn Fn(String) -> Message>,
     on_submit: Option<&dyn Fn(String) -> Message>,
     on_tab: Option<&Message>,
     on_toggle_edit: Option<&dyn Fn(bool) -> Message>,
@@ -1957,7 +1986,8 @@ pub fn update<'a, Message: Clone + 'static>(
                 .sqrt();
 
                 if distance >= drag_threshold {
-                    if is_secure {
+                    // Nor is one the application copies itself given to whoever it is dropped on.
+                    if is_secure || on_copy.is_some() {
                         return;
                     }
 
@@ -2039,10 +2069,13 @@ pub fn update<'a, Message: Clone + 'static>(
                         Some('c') => {
                             if !is_secure && let Some((start, end)) = state.cursor.selection(value)
                             {
-                                clipboard.write(
-                                    iced_core::clipboard::Kind::Standard,
-                                    value.select(start, end).to_string(),
-                                );
+                                let text = value.select(start, end).to_string();
+                                match on_copy {
+                                    Some(on_copy) => shell.publish(on_copy(text)),
+                                    None => {
+                                        clipboard.write(iced_core::clipboard::Kind::Standard, text);
+                                    }
+                                }
                             }
                         }
                         // XXX if we want to allow cutting of secure text, we need to
@@ -2050,10 +2083,12 @@ pub fn update<'a, Message: Clone + 'static>(
                         Some('x') => {
                             if !is_secure {
                                 if let Some((start, end)) = state.cursor.selection(value) {
-                                    clipboard.write(
-                                        iced_core::clipboard::Kind::Standard,
-                                        value.select(start, end).to_string(),
-                                    );
+                                    let text = value.select(start, end).to_string();
+                                    match on_copy {
+                                        Some(on_copy) => shell.publish(on_copy(text)),
+                                        None => clipboard
+                                            .write(iced_core::clipboard::Kind::Standard, text),
+                                    }
                                 }
 
                                 let mut editor = Editor::new(value, &mut state.cursor);
@@ -3614,7 +3649,7 @@ impl<Message: Clone + 'static> iced_core::widget::text::HasSelectableText
 {
     fn selected_text(&self, tree: &WidgetTree) -> Option<String> {
         // The menu writes this on the clipboard itself.
-        if self.is_secure {
+        if self.is_secure || self.on_copy.is_some() {
             return None;
         }
         let state = tree.state.downcast_ref::<State>();

@@ -12,6 +12,7 @@ use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::widget::{Stack, mouse_area};
 use cosmic::iced::{Alignment, Background, Border, Color, Font, Length, Point, Rectangle, Shadow, Size, Subscription, Task, Vector};
 use cosmic::widget;
+use lume_settings_core::clipboard::Copied;
 use lume_settings_core::devices::{
     self, CrossDevicePrefs, LumeConnectState, PeerDevice, Snapshot, SyncFolder, SyncthingState,
 };
@@ -29,6 +30,8 @@ use crate::widgets::{
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const STATUS_TTL: Duration = Duration::from_secs(5);
+/// As long as the token is on the clipboard.
+const TOKEN_NOTE: Duration = Duration::from_secs(60);
 const REFRESH_AFTER_ACTION: Duration = Duration::from_millis(900);
 
 const TRANSPORTS: &[(&str, &str, &str)] = &[
@@ -85,6 +88,10 @@ pub struct Page {
     expanded_device: Option<String>,
     status: Option<StatusBanner>,
     status_gen: u64,
+    /// How the last copy of the token went, said in its own row: the banner is at the top of the
+    /// page, out of sight of the button.
+    token_note: Option<String>,
+    token_gen: u64,
 
     // Active modal state + smooth Tahoe sheet animation.
     modal: Option<ModalKind>,
@@ -115,6 +122,8 @@ pub enum Msg {
     ToggleDeviceNotif(String),
     ToggleDeviceRadios(String),
     CopyToken,
+    TokenCopied { generation: u64, ended: Result<Copied, String> },
+    TokenNoteOver(u64),
 
     // Shared Audio (Earbuds Handoff)
     BudsBringHere,
@@ -247,6 +256,8 @@ impl Page {
             expanded_device: None,
             status: None,
             status_gen: 0,
+            token_note: None,
+            token_gen: 0,
             modal: None,
             modal_born: None,
             modal_closing: None,
@@ -290,6 +301,10 @@ impl Page {
             tokio::time::sleep(STATUS_TTL).await;
             Msg::ClearStatus(generation)
         })
+    }
+
+    fn token_caption(&self) -> &str {
+        self.token_note.as_deref().unwrap_or("Shared secret used to pair and authenticate peers")
     }
 
     fn save_prefs(&self, ctx: &mut Ctx) {
@@ -467,15 +482,37 @@ impl Page {
                 }
             }
             Msg::CopyToken => {
-                return Task::future(async {
-                    let res = tokio::task::spawn_blocking(devices::copy_token_to_clipboard)
+                self.token_note = None;
+                self.token_gen = self.token_gen.wrapping_add(1);
+                let generation = self.token_gen;
+                return Task::future(async move {
+                    let ended = tokio::task::spawn_blocking(devices::copy_token_to_clipboard)
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()));
-                    match res {
-                        Ok(()) => Msg::ActionDone { ok: true, message: "Relay token copied to clipboard".into(), refresh: false },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Relay token not copied: {e}"), refresh: false },
-                    }
+                    Msg::TokenCopied { generation, ended }
                 });
+            }
+            Msg::TokenCopied { generation, ended } => {
+                if generation != self.token_gen {
+                    return Task::none();
+                }
+                let failed = ended.is_err();
+                self.token_note = Some(match ended {
+                    Ok(Copied::ForAMinute) => "Copied: it leaves the clipboard in 1 minute".into(),
+                    Ok(Copied::UntilTheNextCopy) => "Copied to the clipboard".into(),
+                    Err(e) => format!("Not copied: {e}"),
+                });
+                if !failed {
+                    return Task::future(async move {
+                        tokio::time::sleep(TOKEN_NOTE).await;
+                        Msg::TokenNoteOver(generation)
+                    });
+                }
+            }
+            Msg::TokenNoteOver(generation) => {
+                if generation == self.token_gen {
+                    self.token_note = None;
+                }
             }
             Msg::BudsBringHere => {
                 buds::bring_here();
@@ -898,7 +935,7 @@ impl Page {
             ),
             row(
                 "Authentication Token",
-                Some("Shared secret used to pair and authenticate peers".into()),
+                Some(self.token_caption().into()),
                 widget::row::with_children(vec![
                     token_badge,
                     small_button("Copy Token", self.connect.token_present.then_some(Msg::CopyToken), look),
@@ -2047,5 +2084,33 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
                 }
             }
         })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_row_of_the_token_says_how_its_copy_went() {
+        let dir = std::env::temp_dir().join(format!("lume-devices-token-{}", std::process::id()));
+        let mut ctx = Ctx {
+            store: lume_settings_core::store::Store::open(dir.join("settings.json")),
+            look: Look::new(true, Color::WHITE),
+            goto: None,
+            page_scroll: Default::default(),
+        };
+        // What it would read of this machine is not run.
+        let (mut page, _reads) = Page::new(&ctx);
+        let quiet = page.token_caption().to_string();
+        let _ = page.update(Msg::TokenCopied { generation: 0, ended: Err("wl-copy is not installed".into()) }, &mut ctx);
+        assert_eq!(page.token_caption(), "Not copied: wl-copy is not installed");
+        let _over = page.update(Msg::TokenCopied { generation: 0, ended: Ok(Copied::ForAMinute) }, &mut ctx);
+        assert!(page.token_caption().contains("1 minute"));
+        // The end of an older copy is not this one's.
+        let _ = page.update(Msg::TokenNoteOver(9), &mut ctx);
+        assert!(page.token_caption().contains("1 minute"));
+        let _ = page.update(Msg::TokenNoteOver(0), &mut ctx);
+        assert_eq!(page.token_caption(), quiet);
     }
 }

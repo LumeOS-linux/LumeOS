@@ -20,7 +20,7 @@ use cosmic::widget;
 use super::Ctx;
 use crate::look::{Look, mix};
 use crate::widgets::{RADIUS_CTL, button_class, card_pad, group, label, line_px, list_row, page, sized_button, switch, text, value_row};
-use lume_settings_core::clipboard;
+use lume_settings_core::clipboard::{self, Copied, CopyError};
 use lume_settings_core::wifi_connect;
 use lume_settings_core::wifi::{self, ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
 
@@ -31,6 +31,8 @@ const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 const SCAN_WAIT_RETRY: Duration = Duration::from_secs(2);
 const POST_ACTION_REFRESH: Duration = Duration::from_millis(1500);
 const COPY_FLASH: Duration = Duration::from_millis(1400);
+/// What is left of the minute a copied password has, once the flash is over.
+const COPY_REST: Duration = Duration::from_millis(60_000 - 1400);
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
@@ -39,7 +41,7 @@ static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::ne
 
 /// Wrapper around a sensitive string whose `Debug` impl never leaks its content.
 #[derive(Clone, Default)]
-struct Secret(String);
+pub struct Secret(String);
 
 impl Secret {
     fn new(s: String) -> Self {
@@ -102,11 +104,11 @@ pub struct Page {
     details_has_pw: bool,
     details_show_pw: bool,
     details_copied: bool,
-    /// The last copy did not go: the button says so until it is pressed again.
-    details_copy_failed: bool,
+    /// How the last copy went, of either dialog, said under its password until the next.
+    copy_ended: Option<Result<Copied, CopyError>>,
     copy_gen: u64,
     /// What puts the password on the clipboard; the tests put their own.
-    copy_secret: fn(&str) -> Result<(), String>,
+    copy_secret: fn(&str) -> Result<Copied, CopyError>,
 
     /// Smooth spring-scale + fade open/close animation state for the Tahoe sheet.
     modal_born: Option<Instant>,
@@ -143,8 +145,11 @@ pub enum Msg {
     PasswordLoaded(String, Option<String>),
     ToggleRevealPassword,
     CopyPassword,
-    CopyDone { generation: u64, ok: bool },
+    /// What was copied or cut in the field of the password.
+    CopyTyped(Secret),
+    CopyDone { generation: u64, ended: Result<Copied, CopyError> },
     CopyFlashDone(u64),
+    CopyOver(u64),
     CloseDetails,
     ToggleConnectReveal,
     ModalTick,
@@ -183,10 +188,12 @@ impl fmt::Debug for Msg {
             Msg::PasswordLoaded(n, r) => f.debug_tuple("PasswordLoaded").field(n).field(&r.as_ref().map(|_| "<redacted>")).finish(),
             Msg::ToggleRevealPassword => f.write_str("ToggleRevealPassword"),
             Msg::CopyPassword => f.write_str("CopyPassword"),
-            Msg::CopyDone { generation, ok } => {
-                f.debug_struct("CopyDone").field("generation", generation).field("ok", ok).finish()
+            Msg::CopyTyped(_) => f.write_str("CopyTyped(<redacted>)"),
+            Msg::CopyDone { generation, ended } => {
+                f.debug_struct("CopyDone").field("generation", generation).field("ended", ended).finish()
             }
             Msg::CopyFlashDone(g) => f.debug_tuple("CopyFlashDone").field(g).finish(),
+            Msg::CopyOver(g) => f.debug_tuple("CopyOver").field(g).finish(),
             Msg::CloseDetails => f.write_str("CloseDetails"),
             Msg::ToggleConnectReveal => f.write_str("ToggleConnectReveal"),
             Msg::ModalTick => f.write_str("ModalTick"),
@@ -268,7 +275,7 @@ impl Page {
             details_has_pw: false,
             details_show_pw: false,
             details_copied: false,
-            details_copy_failed: false,
+            copy_ended: None,
             copy_gen: 0,
             copy_secret: clipboard::copy_secret,
             modal_born: None,
@@ -446,6 +453,7 @@ impl Page {
                     let opening_fresh = self.pending_ssid.as_deref() != Some(ssid.as_str());
                     if opening_fresh {
                         self.password_input.clear();
+                        self.forget_copy();
                         self.connect_show_pw = false;
                         self.pending_ssid = Some(ssid);
                         self.connect_error = used_password;
@@ -506,28 +514,16 @@ impl Page {
                 if !self.details_has_pw {
                     return Task::none();
                 }
-                self.forget_copy();
-                let generation = self.copy_gen;
-                // iced's own clipboard cannot mark a secret, and unmarked it
-                // would go to the history and to the other devices.
-                let (copy, password) = (self.copy_secret, self.details_password.clone());
-                return Task::future(async move {
-                    let copied = tokio::task::spawn_blocking(move || copy(password.as_str()))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()));
-                    if let Err(e) = &copied {
-                        log::warn!("wifi: password not copied: {e}");
-                    }
-                    Msg::CopyDone { generation, ok: copied.is_ok() }
-                });
+                return self.copy(self.details_password.clone());
             }
-            Msg::CopyDone { generation, ok } => {
+            Msg::CopyTyped(text) => return self.copy(text),
+            Msg::CopyDone { generation, ended } => {
                 if generation != self.copy_gen {
                     return Task::none();
                 }
-                self.details_copied = ok;
-                self.details_copy_failed = !ok;
-                if ok {
+                self.details_copied = ended.is_ok();
+                self.copy_ended = Some(ended);
+                if self.details_copied {
                     return Task::future(async move {
                         tokio::time::sleep(COPY_FLASH).await;
                         Msg::CopyFlashDone(generation)
@@ -537,6 +533,17 @@ impl Page {
             Msg::CopyFlashDone(generation) => {
                 if generation == self.copy_gen {
                     self.details_copied = false;
+                    if self.copy_ended == Some(Ok(Copied::ForAMinute)) {
+                        return Task::future(async move {
+                            tokio::time::sleep(COPY_REST).await;
+                            Msg::CopyOver(generation)
+                        });
+                    }
+                }
+            }
+            Msg::CopyOver(generation) => {
+                if generation == self.copy_gen {
+                    self.copy_ended = None;
                 }
             }
             Msg::CloseDetails => self.begin_modal_close(),
@@ -596,6 +603,7 @@ impl Page {
         self.connect_show_pw = false;
         self.busy = false;
         self.password_input.clear();
+        self.forget_copy();
         self.modal_born = None;
         self.modal_closing = None;
     }
@@ -615,16 +623,48 @@ impl Page {
     fn forget_copy(&mut self) {
         self.copy_gen = self.copy_gen.wrapping_add(1);
         self.details_copied = false;
-        self.details_copy_failed = false;
+        self.copy_ended = None;
+    }
+
+    /// iced's own clipboard cannot mark a secret, and unmarked it would go to the history and to
+    /// the other devices.
+    fn copy(&mut self, password: Secret) -> Task<Msg> {
+        self.forget_copy();
+        let (generation, copy) = (self.copy_gen, self.copy_secret);
+        Task::future(async move {
+            let ended = tokio::task::spawn_blocking(move || copy(password.as_str()))
+                .await
+                .unwrap_or_else(|e| Err(CopyError::Other(e.to_string())));
+            if let Err(e) = &ended {
+                log::warn!("wifi: password not copied: {e}");
+            }
+            Msg::CopyDone { generation, ended }
+        })
     }
 
     fn copy_label(&self) -> &'static str {
         if self.details_copied {
             "Copiado ✓"
-        } else if self.details_copy_failed {
+        } else if matches!(self.copy_ended, Some(Err(_))) {
             "Não copiado"
         } else {
             "Copiar Senha"
+        }
+    }
+
+    /// What there is to know of the last copy, and whether it is bad news.
+    fn copy_note(&self) -> Option<(String, bool)> {
+        match self.copy_ended.as_ref()? {
+            Ok(Copied::ForAMinute) => Some(("A senha copiada some em 1 minuto.".into(), false)),
+            Ok(Copied::UntilTheNextCopy) => None,
+            Err(e) => {
+                let why = match e {
+                    CopyError::NoWlCopy => "o wl-copy não está instalado",
+                    CopyError::Refused(_) => "o wl-copy falhou; é preciso a versão 2.3 ou mais nova",
+                    CopyError::Other(why) => why,
+                };
+                Some((format!("Senha não copiada: {why}."), true))
+            }
         }
     }
 
@@ -843,16 +883,20 @@ impl Page {
         card_pad(col, 2.0, look)
     }
 
-    fn password_dialog<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
-        let can_connect = !self.password_input.is_empty() && !self.busy;
-        let mut input = widget::text_input("Digite a senha", self.password_input.as_str())
+    /// Shown, its text can be copied: as the secret it is.
+    fn password_field(&self) -> widget::TextInput<'_, Msg> {
+        let input = widget::text_input("Digite a senha", self.password_input.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .on_input(Msg::PasswordInput)
             .on_submit(|_| Msg::SubmitPassword)
+            .on_copy(|text| Msg::CopyTyped(Secret::new(text)))
             .width(Length::Fill);
-        if !self.connect_show_pw {
-            input = input.password();
-        }
+        if self.connect_show_pw { input } else { input.password() }
+    }
+
+    fn password_dialog<'a>(&'a self, ssid: &'a str, look: &Look) -> Element<'a, Msg> {
+        let can_connect = !self.password_input.is_empty() && !self.busy;
+        let input = self.password_field();
         let reveal_icon = if self.connect_show_pw {
             "actions/symbolic/view-conceal-symbolic.svg"
         } else {
@@ -886,15 +930,11 @@ impl Page {
         if self.connect_error {
             col = col
                 .push(widget::Space::new().height(8))
-                .push(
-                    text::<Msg>(
-                        "Senha incorreta ou falha ao conectar.",
-                        11.5,
-                        look.palette.danger,
-                        Weight::Normal,
-                    )
-                    .width(Length::Fill),
-                );
+                .push(note_line("Senha incorreta ou falha ao conectar.".into(), true, look));
+        }
+
+        if let Some((note, bad)) = self.copy_note() {
+            col = col.push(widget::Space::new().height(8)).push(note_line(note, bad, look));
         }
 
         let connect_label = if self.busy { "Conectando…" } else { "Conectar" };
@@ -1025,6 +1065,9 @@ impl Page {
                     }
                 })));
             col = col.push(pw_box);
+            if let Some((note, bad)) = self.copy_note() {
+                col = col.push(widget::Space::new().height(8)).push(note_line(note, bad, look));
+            }
 
             widget::row::with_children(vec![
                 tahoe_sheet_btn("Fechar", false, false, Some(Msg::CloseDetails), look),
@@ -1067,6 +1110,12 @@ fn sheet_field_edge(look: &Look) -> Color {
     } else {
         Color::from_rgba(0.059, 0.090, 0.165, 0.11)
     }
+}
+
+/// What went wrong, or something to know, under the field of a password.
+fn note_line<'a>(note: String, bad: bool, look: &Look) -> Element<'a, Msg> {
+    let ink = if bad { look.palette.danger } else { look.fg_subtle };
+    text::<Msg>(note, 11.5, ink, Weight::Normal).width(Length::Fill).into()
 }
 
 fn wifi_sheet_badge<'a>(open_net: bool, look: &Look) -> Element<'a, Msg> {
@@ -1401,8 +1450,9 @@ mod tests {
         let m2 = Msg::PasswordLoaded("Home".into(), Some("hunter2".into()));
         assert!(!format!("{m2:?}").contains("hunter2"));
     }
+
     /// A page with a saved password on show, and a clipboard that is not the session's.
-    fn page_with_password(ctx: &Ctx, copy: fn(&str) -> Result<(), String>) -> Page {
+    fn page_with_password(ctx: &Ctx, copy: fn(&str) -> Result<Copied, CopyError>) -> Page {
         // What it would read of this machine's Wi-Fi is not run.
         let (mut page, _reads) = Page::new(ctx);
         page.copy_secret = copy;
@@ -1417,6 +1467,10 @@ mod tests {
         let store = lume_settings_core::store::Store::open(dir.join("settings.json"));
         let look = Look::new(true, Color::WHITE);
         Ctx { store, look, goto: None, page_scroll: Default::default() }
+    }
+
+    fn only_hunter2(secret: &str) -> Result<Copied, CopyError> {
+        if secret == "hunter2" { Ok(Copied::ForAMinute) } else { Err(CopyError::Other("not that".into())) }
     }
 
     /// The first thing `task` gives, which must be a message of the page's: anything else, iced's
@@ -1436,34 +1490,136 @@ mod tests {
     #[test]
     fn a_saved_password_is_copied_as_a_secret() {
         let mut ctx = test_ctx("copy");
-        let mut page = page_with_password(&ctx, |s| if s == "hunter2" { Ok(()) } else { Err("other".into()) });
+        let mut page = page_with_password(&ctx, only_hunter2);
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         // Not before it is so.
         assert_eq!(page.copy_label(), "Copiar Senha");
         let _flash = page.update(done, &mut ctx);
         assert_eq!(page.copy_label(), "Copiado ✓");
+        assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
         let generation = page.copy_gen;
-        let _ = page.update(Msg::CopyFlashDone(generation), &mut ctx);
+        let _over = page.update(Msg::CopyFlashDone(generation), &mut ctx);
         assert_eq!(page.copy_label(), "Copiar Senha");
+        assert!(page.copy_note().is_some());
+        let _ = page.update(Msg::CopyOver(generation), &mut ctx);
+        assert_eq!(page.copy_note(), None);
     }
 
     #[test]
     fn a_password_that_was_not_copied_is_said_so() {
         let mut ctx = test_ctx("refused");
-        let mut page = page_with_password(&ctx, |_| Err("wl-copy exited with exit status: 1".into()));
+        let mut page = page_with_password(&ctx, |_| Err(CopyError::NoWlCopy));
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _ = page.update(done, &mut ctx);
         assert!(!page.details_copied);
+        assert_eq!(page.copy_note(), Some(("Senha não copiada: o wl-copy não está instalado.".into(), true)));
         assert_eq!(page.copy_label(), "Não copiado");
     }
 
     #[test]
     fn the_end_of_a_copy_says_nothing_in_the_next_dialog() {
         let mut ctx = test_ctx("late");
-        let mut page = page_with_password(&ctx, |_| Ok(()));
+        let mut page = page_with_password(&ctx, only_hunter2);
         let done = first_message(page.update(Msg::CopyPassword, &mut ctx));
         let _read = page.update(Msg::ShowPassword("Office".into()), &mut ctx);
         let _ = page.update(done, &mut ctx);
         assert_eq!(page.copy_label(), "Copiar Senha");
+    }
+
+    /// What was written on iced's clipboard, where a secret must never be.
+    #[derive(Default)]
+    struct Board(Vec<String>);
+
+    impl cosmic::iced::core::Clipboard for Board {
+        fn read(&self, _: cosmic::iced::core::clipboard::Kind) -> Option<String> {
+            None
+        }
+        fn write(&mut self, _: cosmic::iced::core::clipboard::Kind, text: String) {
+            self.0.push(text);
+        }
+    }
+
+    /// Everything selected in the field, then Ctrl and `key`.
+    fn press_in_field(page: &Page, key: char) -> (Vec<Msg>, Vec<String>) {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Modifiers, key};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Event, Size, mouse};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let field = Element::from(page.password_field());
+        let mut ui = UserInterface::build(field, Size::new(300.0, 40.0), Cache::default(), &mut renderer);
+        ui.operate(&renderer, &mut operation::focusable::focus::<()>(PASSWORD_INPUT_ID.clone()));
+        let (mut board, mut messages) = (Board::default(), Vec::new());
+        for (letter, code) in [('a', key::Code::KeyA), (key, if key == 'c' { key::Code::KeyC } else { key::Code::KeyX })] {
+            let pressed = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(letter.to_string().into()),
+                modified_key: Key::Character(letter.to_string().into()),
+                physical_key: key::Physical::Code(code),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::CTRL,
+                text: None,
+                repeat: false,
+            });
+            let _ = ui.update(&[pressed], mouse::Cursor::Unavailable, &mut renderer, &mut board, &mut messages);
+        }
+        (messages, board.0)
+    }
+
+    #[test]
+    fn a_typed_password_is_copied_as_a_secret_and_only_when_shown() {
+        let mut ctx = test_ctx("typed");
+        let (mut page, _reads) = Page::new(&ctx);
+        page.copy_secret = only_hunter2;
+        page.pending_ssid = Some("Home".into());
+        page.password_input = Secret::new("hunter2".into());
+
+        for key in ['c', 'x'] {
+            page.connect_show_pw = false;
+            let (messages, written) = press_in_field(&page, key);
+            assert!(messages.is_empty() && written.is_empty(), "{key}: {messages:?}");
+
+            page.connect_show_pw = true;
+            let (messages, written) = press_in_field(&page, key);
+            assert!(written.is_empty(), "{key}: written as plain text");
+            assert!(!format!("{messages:?}").contains("hunter2"));
+            assert!(matches!(&messages[0], Msg::CopyTyped(s) if s.as_str() == "hunter2"), "{key}: {messages:?}");
+            let done = first_message(page.update(messages[0].clone(), &mut ctx));
+            let _flash = page.update(done, &mut ctx);
+            assert_eq!(page.copy_note(), Some(("A senha copiada some em 1 minuto.".into(), false)));
+        }
+        let _ = page.update(Msg::CopyDone { generation: 0, ended: Err(CopyError::NoWlCopy) }, &mut ctx);
+        assert!(page.copy_note().is_some_and(|(_, bad)| !bad), "an old copy says nothing");
+    }
+
+    #[test]
+    fn the_context_menu_has_no_password_to_write() {
+        use cosmic::iced::core::Widget;
+        use cosmic::iced::core::widget::{Tree, text::HasSelectableText};
+        fn laid(mut field: widget::TextInput<'_, Msg>) -> (widget::TextInput<'_, Msg>, Tree) {
+            type W<'a> = dyn Widget<Msg, cosmic::Theme, cosmic::Renderer> + 'a;
+            let mut tree = Tree::new(&field as &W<'_>);
+            Widget::<Msg, cosmic::Theme, cosmic::Renderer>::diff(&mut field, &mut tree);
+            (field, tree)
+        }
+
+        let ctx = test_ctx("menu");
+        let (mut page, _reads) = Page::new(&ctx);
+        page.password_input = Secret::new("hunter2".into());
+        for shown in [false, true] {
+            page.connect_show_pw = shown;
+            let (field, mut tree) = laid(page.password_field());
+            field.select_all(&mut tree);
+            assert!(field.has_text(&tree));
+            assert_eq!(field.selected_text(&tree), None);
+        }
+        // A field that is no secret has its text, and a hidden one of any program has none.
+        for (hidden, text) in [(false, Some("hunter2".to_string())), (true, None)] {
+            let field = widget::text_input::<Msg>("", "hunter2");
+            let (field, mut tree) = laid(if hidden { field.password() } else { field });
+            field.select_all(&mut tree);
+            assert_eq!(field.selected_text(&tree), text);
+        }
     }
 }
