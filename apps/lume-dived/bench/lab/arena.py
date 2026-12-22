@@ -358,6 +358,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False):
         env["WAYLAND_DISPLAY"] = inner[0]
         here = Arena(root, env, start, web, scale)
         here.keyboard = keys.Keyboard(runtime / env["OUTER"])
+        here.plug_mouse = lambda: keys.Mouse(runtime / env["OUTER"], (width, height))  # only for the cases that need it
         if scale != 1:
             output = here.state()["outputs"][0]
             spec = {k: output.get(k) or 0 for k in ("name", "x", "y", "width", "height", "transform")}

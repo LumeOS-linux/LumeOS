@@ -1,4 +1,4 @@
-"""A keyboard of the bench on the outer desktop, for the keys only the user has (Esc twice).
+"""A keyboard and a mouse of the bench on the outer desktop, for what only the user may do (Esc twice, the answer to a question of the Dive).
 
 It stays plugged in from the start and has a whole layout. `wtype` plugs a new one in at each call, with a
 layout made of the asked keys only, and what the nested lume-comp sees of the first key is not reliable.
@@ -21,8 +21,9 @@ def layout_text(layout="us"):
     return ctypes.string_at(lib.xkb_keymap_get_as_string(keymap, 1)) + b"\0"
 
 
-class Keyboard:
-    REGISTRY, SYNC, SEAT, MANAGER, KEYS = 2, 3, 4, 5, 6
+class Device:
+    REGISTRY, SYNC, SEAT, MANAGER, IT = 2, 3, 4, 5, 6
+    manager = ""
 
     def __init__(self, path):
         self.s = socket.socket(socket.AF_UNIX)
@@ -34,16 +35,10 @@ class Keyboard:
             if sender == self.REGISTRY:
                 size = struct.unpack_from("=I", body, 4)[0]
                 names[body[8:8 + size - 1].decode()] = struct.unpack_from("=I", body)[0]
-        for interface, id in (("wl_seat", self.SEAT), ("zwp_virtual_keyboard_manager_v1", self.MANAGER)):
+        for interface, id in (("wl_seat", self.SEAT), (self.manager, self.MANAGER)):
             word = interface.encode() + b"\0"
             self.send(self.REGISTRY, 0, struct.pack("=II", names[interface], len(word)) + word.ljust(-(-len(word) // 4) * 4, b"\0") + struct.pack("=II", 1, id))
-        self.send(self.MANAGER, 0, struct.pack("=II", self.SEAT, self.KEYS))
-        text = layout_text()
-        with tempfile.TemporaryFile() as file:
-            file.write(text)
-            file.flush()
-            self.send(self.KEYS, 0, struct.pack("=II", 1, len(text)), file.fileno())
-        self.tap(SHIFT)  # the desktop takes the layout with the first key
+        self.send(self.MANAGER, 0, struct.pack("=II", self.SEAT, self.IT))
 
     def send(self, id, op, body=b"", fd=None):
         data = struct.pack("=IHH", id, op, 8 + len(body)) + body
@@ -71,13 +66,55 @@ class Keyboard:
             data += more
         return data
 
+
+now = lambda: int(time.monotonic() * 1000) & 0xffffffff
+
+
+class Keyboard(Device):
+    manager = "zwp_virtual_keyboard_manager_v1"
+
+    def __init__(self, path):
+        super().__init__(path)
+        text = layout_text()
+        with tempfile.TemporaryFile() as file:
+            file.write(text)
+            file.flush()
+            self.send(self.IT, 0, struct.pack("=II", 1, len(text)), file.fileno())
+        self.tap(SHIFT)  # the desktop takes the layout with the first key
+
     def tap(self, key, held=0.03):
         """Presses and lets go. When it was pressed."""
-        now = lambda: int(time.monotonic() * 1000) & 0xffffffff
-        self.send(self.KEYS, 1, struct.pack("=III", now(), key, 1))
+        self.send(self.IT, 1, struct.pack("=III", now(), key, 1))
         self.sync()
         at = time.time()
         time.sleep(held)
-        self.send(self.KEYS, 1, struct.pack("=III", now(), key, 0))
+        self.send(self.IT, 1, struct.pack("=III", now(), key, 0))
         self.sync()
+        return at
+
+
+class Mouse(Device):
+    """Points in pixels of the outer desktop, which are the logical points of the nested one times its scale."""
+    manager = "zwlr_virtual_pointer_manager_v1"
+
+    def __init__(self, path, size):
+        super().__init__(path)
+        self.size = size
+
+    def move(self, x, y):
+        self.send(self.IT, 1, struct.pack("=5I", now(), round(x), round(y), *self.size))
+        self.send(self.IT, 4)
+        self.sync()
+
+    def click(self, x, y, held=0.05):
+        """When the button went down."""
+        self.move(x, y)
+        time.sleep(0.05)
+        for down in (1, 0):
+            self.send(self.IT, 2, struct.pack("=3I", now(), 0x110, down))
+            self.send(self.IT, 4)
+            self.sync()
+            if down:
+                at = time.time()
+                time.sleep(held)
         return at
