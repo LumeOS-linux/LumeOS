@@ -3,11 +3,11 @@ package com.lume.connect.sidecar
 /**
  * One question at a time, and after a no (or no answer) none for ever longer: whoever has the
  * relay may ask as often as it likes. [now] in ms, of a clock that does not go back, nor stop
- * while the device sleeps.
+ * while the device sleeps. The questions are numbered from after [last]: not from the same place
+ * each time the app starts, or a notification of before would answer a question of now.
  */
-internal class AskPace(private val now: () -> Long) {
+internal class AskPace(private var last: Int = 0, private val now: () -> Long) {
     private var open = 0
-    private var last = 0
     private var until = 0L
     private var noes = 0
     private var quietUntil = Long.MIN_VALUE
