@@ -57,7 +57,7 @@ use cosmic::iced::{
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_settings_core::store::{self, Store};
 use lume_shell_core::monitors::lume_wm;
-use lume_shell_core::{airplane, audio, bluelight, bluetooth, brightness, caffeine, cast, media, notifications, power};
+use lume_shell_core::{airplane, audio, bluelight, bluetooth, brightness, caffeine, cast, hypr, media, notifications, power};
 use lume_ui::{anim, palette};
 use lume_ui::shell::{fast_wheel, slider as shell_slider};
 
@@ -407,6 +407,21 @@ impl CcSettings {
         let removed = self.hidden.iter().filter_map(|id| control_static_key(id));
         let optional = TILE_DEFAULTS.into_iter().filter(|id| id.optional()).map(TileId::as_key);
         removed.chain(optional.filter(|key| self.is_hidden(key))).collect()
+    }
+
+    /// The grid is as the user left it. A tile that is not in it now (hidden,
+    /// or of something not here) keeps its place for when it is back, unless
+    /// another one took it.
+    fn place(&mut self, slots: &[TileSlot]) {
+        let mut occ = HashSet::new();
+        for sl in slots {
+            mark(&mut occ, sl.row, sl.col, sl.span);
+        }
+        let away = |id: &TileId| slots.iter().all(|sl| sl.id != *id);
+        let mut pos = std::mem::take(&mut self.pos);
+        pos.retain(|id, &mut (r, c)| away(id) && fits(&occ, r as isize, c as isize, self.span(*id)));
+        pos.extend(slots.iter().map(|sl| (sl.id, (sl.row, sl.col))));
+        self.pos = pos;
     }
 
     fn span(&self, id: TileId) -> usize {
@@ -783,6 +798,15 @@ pub struct ControlCenter {
 }
 
 impl ControlCenter {
+    /// Whether to ask the compositor for its on-screen keyboard: until it has
+    /// answered, as it is there as long as the bar. The others never have it.
+    fn asks_for_keyboard(&mut self, lume_comp: bool) -> bool {
+        if !lume_comp {
+            self.keyboard_supported = Some(false);
+        }
+        self.keyboard_supported.is_none()
+    }
+
     fn is_supported(&self, id: TileId, shared: &Shared) -> bool {
         match id {
             TileId::Cast => shared.sv.cast.supported,
@@ -900,10 +924,7 @@ impl ControlCenter {
             return Task::none();
         }
         let final_slots = apply_drag(&drag.base, drag.id, drag.cell);
-        self.settings.pos.clear();
-        for sl in &final_slots {
-            self.settings.pos.insert(sl.id, (sl.row, sl.col));
-        }
+        self.settings.place(&final_slots);
         let mut new_order: Vec<TileId> = final_slots.iter().map(|s| s.id).collect();
         for id in self.settings.tile_order() {
             if !new_order.contains(&id) {
@@ -977,8 +998,7 @@ impl Surface for ControlCenter {
             self.settings = CcSettings::load();
         }
         let mut tasks = vec![cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })];
-        // Asked once: the compositor that answers is there as long as the bar.
-        if self.keyboard_supported.is_none() {
+        if self.asks_for_keyboard(hypr::is_lume_comp()) {
             tasks.push(cosmic::task::future(async { Msg::KeyboardSupported(lume_wm::osk::supported().await) }));
         }
         Task::batch(tasks)
@@ -2928,6 +2948,56 @@ mod tests {
         cc.settings = load();
         assert_eq!(cc.settings.hidden_controls(), vec!["apCard", "keyboardCard"]);
         assert_eq!(layout_tiles(&cc.settings, |_| true).1, before);
+    }
+
+    #[test]
+    fn a_compositor_of_another_kind_is_not_asked_for_the_keyboard() {
+        let mut cc = ControlCenter::default();
+        assert!(cc.asks_for_keyboard(true));
+        cc.keyboard_supported = Some(true);
+        assert!(!cc.asks_for_keyboard(true));
+        for _ in 0..2 {
+            let mut cc = ControlCenter::default();
+            assert!(!cc.asks_for_keyboard(false));
+            assert!(!cc.addable_controls().contains(&"keyboardCard"));
+        }
+    }
+
+    /// Of the tiles not in the grid during a drag, each keeps its place: the
+    /// keyboard and Cast without support, and one the user hid.
+    #[test]
+    fn a_drag_keeps_the_places_of_the_tiles_that_are_away() {
+        let mut s = CcSettings::default();
+        s.set_hidden("keyboardCard", false);
+        s.set_hidden("apCard", true);
+        let away = [(TileId::Keyboard, (6, 0)), (TileId::Cast, (6, 2)), (TileId::Airplane, (7, 0))];
+        s.pos.extend(away);
+        let supported = |id| !matches!(id, TileId::Keyboard | TileId::Cast);
+        let (_, base) = layout_tiles(&s, supported);
+        assert!(away.iter().all(|(id, _)| base.iter().all(|sl| sl.id != *id)));
+
+        let (first, last) = (base[0], *base.last().unwrap());
+        let moved = apply_drag(&base, first.id, Some((last.row as isize, last.col as isize)));
+        assert_ne!(moved, base);
+        s.place(&moved);
+        for (id, place) in away {
+            assert_eq!(s.pos.get(&id), Some(&place), "{id:?}");
+        }
+        for sl in &moved {
+            assert_eq!(s.pos.get(&sl.id), Some(&(sl.row, sl.col)));
+        }
+
+        // A place taken in the meantime is the other tile's.
+        let mut taken = moved.clone();
+        (taken[0].row, taken[0].col) = (6, 0);
+        s.place(&taken);
+        assert_eq!(s.pos.get(&TileId::Keyboard), None);
+        assert_eq!(s.pos.get(&TileId::Cast), Some(&(6, 2)));
+        s.set_hidden("apCard", false);
+        let (_, back) = layout_tiles(&s, |_| true);
+        let at = |id| back.iter().find(|sl| sl.id == id).map(|sl| (sl.row, sl.col)).unwrap();
+        assert_eq!(at(TileId::Cast).1, 2);
+        assert_eq!(at(TileId::Airplane).1, 0);
     }
 
     /// With a compositor from before it, the keyboard is nowhere to press, and
