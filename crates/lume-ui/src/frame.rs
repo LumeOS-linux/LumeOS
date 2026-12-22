@@ -200,7 +200,7 @@ where
             },
             Background::Color(Color::TRANSPARENT),
         );
-        crate::relief::draw_lens(renderer, g.inner, g.inner_radius, crate::relief::Lens::raised(tone), scale);
+        crate::relief::draw_lens(renderer, g.inner, g.inner_radius, tone, scale);
     });
 }
 
@@ -252,7 +252,9 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
 
     /// The light of lume-comp's lens on a widget, at `tone` (0 light, 1
     /// dark), inside the line instead of the rim: a card of the popups'
-    /// material (approved 21/12, `#bordas`). The line keeps to its pixel.
+    /// material (approved 21/12, `#bordas`), with the brightness and the
+    /// bezel of the widget's times 0.78 (approved 21/12, `aro_ext`). The
+    /// line keeps to its pixel.
     /// None: the rim, as without the material.
     #[must_use]
     pub fn lens(mut self, tone: impl Into<Option<f32>>) -> Self {

@@ -665,8 +665,8 @@ impl PopupGlass {
             // White 0.40 at the top, 0.24 past the middle, 0.20 at the bottom;
             // a specular pixel on top (0.85), a fainter one below (0.22); a
             // light ring (0.30), a dark wire outside (0.06) and a short contact.
-            // Its edge is the lens's light (approved 21/12, `#bordas`): it
-            // takes the place of the ring and the wire.
+            // Its edge is the lens's line of light (approved 21/12, `#bordas`,
+            // thinned in `aro_fino`): it takes the place of the ring and the wire.
             bubble: Relief {
                 fill: veil([white(0.40), white(0.24), white(0.20)]),
                 mid: 0.55,

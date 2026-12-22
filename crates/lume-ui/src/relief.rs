@@ -8,11 +8,12 @@
 //! shadows is drawn here as those crescents (see `rim`): iced draws one
 //! shadow per quad, outside it.
 //!
-//! On the popups' material a plate's outer edge can instead be the light of
-//! lume-comp's lens on a widget ([`Lens`]): a Fresnel glow in a bezel three
-//! quarters of the corner radius deep, lit from the top left (or, sunken,
-//! from the bottom right with a shade at the top left). It takes the place of
-//! the ring and the wire; the crescents stay.
+//! On the popups' material a plate's outer edge can instead be a line of
+//! light ([`Lens`]): one physical pixel just inside the edge, lit from the
+//! top left (or, sunken, from the bottom right with a shade at the top left).
+//! It takes the place of the ring and the wire; the crescents stay. The
+//! popup's own card keeps the softer glow of lume-comp's lens on a widget
+//! along its outline ([`draw_lens`]).
 //!
 //! All of it is drawn inside a popup's card, over it: the card's own opacity
 //! (Settings > Appearance > Popup transparency) stays what lume-comp reads.
@@ -49,18 +50,20 @@ pub struct Relief {
     pub wire: Color,
     /// Short shadows under it.
     pub shadows: [Shadow; 2],
-    /// The lens's edge light instead of `ring` and `wire` (see [`Lens`]).
+    /// The line of light inside the edge instead of `ring` and `wire` (see [`Lens`]).
     pub lens: Option<Lens>,
 }
 
-/// The light along the edge of lume-comp's lens on a widget
-/// (`glass_shape.frag`'s rim), drawn by the client: Fresnel in a bezel of
-/// three quarters of the corner radius (two logical pixels the least), lit
-/// from −45°. A sunken one (a well: a segmented control's track, a text
-/// field) takes its light from 135° on the side facing it and a shade on the
-/// other. White, as strong as the light tone or the dark one has it: both
-/// are rasterized once and a tone turning ([`crate::palette::TONE_TURN`])
-/// only fades one into the other.
+/// The edge of a plate inside a popup (approved 21/12, `aro_fino`): a line
+/// one physical pixel wide just inside it, white, lit from −45° as
+/// lume-comp's lens on a widget is, with no bezel: full facing the light,
+/// 0.25 + 0.75 · 0.6 of it on the far side, at 0.40 in the light tone and
+/// 0.20 in the dark one. A sunken one (a well: a segmented control's track,
+/// a text field) takes its light from 135° on the bottom and the right
+/// (0.25 light, 0.10 dark) and a black shade on the top and the left (0.10
+/// light, 0.25 dark), gone where the edge runs along the light. Rasterized
+/// once at full strength: the tone, turning or not
+/// ([`crate::palette::TONE_TURN`]), is only the images' opacity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Lens {
     pub sunken: bool,
@@ -390,14 +393,19 @@ mod rim {
     }
 }
 
-/// The lens's edge light ([`Lens`]), the approved preview's `aro`: per
-/// physical pixel, how far in from the edge of the rounded rectangle its
-/// centre is and which way the edge there faces.
+/// The edges of the popups' material, drawn as images rasterized once and
+/// placed on the window's physical pixels (as [`rim`]'s corners, a quarter
+/// pixel the finest), nine-slice: the four corners, each lit its own way,
+/// and the four sides, whose light across them is the same all along: one
+/// texel along the side, stretched. Per physical pixel, how far in from the
+/// edge of the rounded rectangle its centre is and which way the edge there
+/// faces. Two looks ([`Look`]):
 ///
-/// Drawn nine-slice, as images rasterized once and placed on the window's
-/// physical pixels (as [`rim`]'s corners, a quarter pixel the finest): the
-/// four corners, each lit its own way, and the four sides, whose light across
-/// them is the same all along: one texel along the side, stretched.
+/// - a card's outline, the light of lume-comp's lens on a widget
+///   (`glass_shape.frag`'s rim): Fresnel in a bezel, lit from −45°, a little
+///   softer than the widget's (the approved preview's `aro_ext`);
+/// - a plate's edge ([`Lens`]), a line one physical pixel wide just inside
+///   it, lit the same way (the approved preview's `aro_fino`).
 mod lens {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -413,22 +421,59 @@ mod lens {
     const SPEC: f64 = 0.9;
     const DEPTH: f64 = 2.0;
 
-    /// The bezel of a lens with corners of `radius`: three quarters of it,
-    /// two logical pixels the least.
+    /// A card's lens against the widget's: its brightness and its bezel
+    /// (approved 21/12, `aro_ext`'s `EXT_K` and `EXT_BEZEL`).
+    const CARD: f64 = 0.78;
+
+    /// The line's strength in the light tone and in the dark one: raised,
+    /// and sunken its light and its shade (approved 21/12, `aro_fino`'s
+    /// `FINO_A`, `FUNDO_LUZ` and `FUNDO_SOMBRA`).
+    pub(super) const RAISED: [f32; 2] = [0.40, 0.20];
+    pub(super) const SUNKEN_LIGHT: [f32; 2] = [0.25, 0.10];
+    pub(super) const SUNKEN_SHADE: [f32; 2] = [0.10, 0.25];
+
+    /// The bezel of a card's lens with corners of `radius`: three quarters
+    /// of it as the widget's, times [`CARD`]; two logical pixels the least.
     pub(super) fn bezel(radius: f32) -> f32 {
-        (0.75 * radius).max(2.0)
+        (0.75 * CARD as f32 * radius).max(2.0)
     }
 
-    /// Where the light comes from, as a direction in y down.
-    fn light(sunken: bool) -> (f64, f64) {
-        let a = (if sunken { 135f64 } else { -45f64 }).to_radians();
-        (a.sin(), -a.cos())
+    /// How far the line's light reaches in: one physical pixel.
+    const LINE: f32 = 1.0;
+
+    /// How much of the light from `light` (degrees, y down: −45° the top
+    /// left) an edge whose outward normal is `n` faces.
+    fn facing(n: (f64, f64), light: f64) -> f64 {
+        let a = light.to_radians();
+        n.0 * a.sin() - n.1 * a.cos()
     }
 
-    /// One pixel, straight RGBA: its centre `inside` physical pixels in from
-    /// the edge of a lens of `bezel`, where the edge's outward normal is `n`;
-    /// `dark`, as strong as the dark tone has it.
-    pub(super) fn texel(inside: f64, bezel: f64, n: (f64, f64), sunken: bool, dark: bool) -> [u8; 4] {
+    /// The raised light's spread: full facing the light, 0.25 + 0.75 · 0.6
+    /// away from it.
+    fn lit(facing: f64) -> f64 {
+        0.25 + 0.75 * (facing.max(0.0) + 0.6 * (-facing).max(0.0))
+    }
+
+    /// What a piece is rasterized as.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(super) enum Look {
+        /// A card's lens, as strong as the dark tone (`dark`) or the light
+        /// one has it: the two are faded one into the other.
+        Card { dark: bool },
+        /// The line raised, white at full strength: its tone is the
+        /// image's opacity ([`RAISED`]).
+        Raised,
+        /// The line sunken, its light (white, the bottom and the right) or
+        /// its shade (black, the top and the left), at full strength: each
+        /// faded by its own opacity.
+        Light,
+        Shade,
+    }
+
+    /// One pixel of a card's lens, straight RGBA: its centre `inside`
+    /// physical pixels in from the edge of a lens of `bezel`, where the
+    /// edge's outward normal is `n`; `dark`, as strong as the dark tone has it.
+    pub(super) fn texel(inside: f64, bezel: f64, n: (f64, f64), dark: bool) -> [u8; 4] {
         let cover = (inside + 0.5).clamp(0.0, 1.0);
         let x = inside.max(0.0) / bezel;
         if cover <= 0.0 || x >= 1.0 {
@@ -440,22 +485,33 @@ mod lens {
         let height = rest.sqrt().sqrt();
         let steep = (DEPTH * s3 * height / rest).atan();
         let t = (1.0 - steep.cos()).max(0.0);
-        let t5 = t.powi(5);
-        let (lx, ly) = light(sunken);
-        let facing = n.0 * lx + n.1 * ly;
-        let k = if dark { 0.8 } else { 2.4 };
-        let (a, white) = if sunken {
-            let lit = (SPEC * t5 * facing.max(0.0) * k * 0.55).clamp(0.0, 1.0) * cover;
-            let shade = (SPEC * t5 * (-facing).max(0.0) * if dark { 0.55 } else { 0.30 }).clamp(0.0, 1.0) * cover;
-            let a = lit + shade * (1.0 - lit);
-            (a, if a > 0.0 { lit / a } else { 1.0 })
-        } else {
-            let lit = facing.max(0.0) + 0.6 * (-facing).max(0.0);
-            ((SPEC * t5 * (0.25 + 0.75 * lit) * k).clamp(0.0, 1.0) * cover, 1.0)
+        let k = if dark { 0.8 } else { 2.4 } * CARD;
+        let a = (SPEC * t.powi(5) * lit(facing(n, -45.0)) * k).clamp(0.0, 1.0) * cover;
+        [255, 255, 255, (a * 255.0).round() as u8]
+    }
+
+    /// One pixel of the line, straight RGBA at full strength: its centre
+    /// `inside` physical pixels in from the edge, where the edge's outward
+    /// normal is `n`. The line is the plate's cover less itself one pixel
+    /// in. Raised, lit from −45°; sunken, the light from 135° on the side
+    /// facing it and the shade on the other, full on a straight side and
+    /// gone where the edge runs along the light.
+    pub(super) fn line_texel(inside: f64, n: (f64, f64), look: Look) -> [u8; 4] {
+        let ring = (inside + 0.5).clamp(0.0, 1.0) - (inside - 0.5).clamp(0.0, 1.0);
+        let sunken = |f: f64| (f.abs() / 0.5f64.sqrt()).clamp(0.0, 1.0);
+        let (a, white) = match look {
+            Look::Raised => (lit(facing(n, -45.0)), 255),
+            Look::Light => {
+                let f = facing(n, 135.0);
+                (if f > 0.0 { sunken(f) } else { 0.0 }, 255)
+            }
+            Look::Shade => {
+                let f = facing(n, 135.0);
+                (if f < 0.0 { sunken(f) } else { 0.0 }, 0)
+            }
+            Look::Card { .. } => (0.0, 255),
         };
-        let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let w = q(white);
-        [w, w, w, q(a)]
+        [white, white, white, ((a * ring).clamp(0.0, 1.0) * 255.0).round() as u8]
     }
 
     /// A rounded rectangle's corner, `px` and `py` in from its two sides
@@ -497,8 +553,8 @@ mod lens {
         Side { side: Side, f: f32 },
     }
 
-    /// One piece of a lens, in physical pixels: an image of `texels` drawn at
-    /// `at` (a corner one texel a pixel; a side stretched along it).
+    /// One piece of an edge, in physical pixels: an image of `texels` drawn
+    /// at `at` (a corner one texel a pixel; a side stretched along it).
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub(super) struct Piece {
         pub part: Part,
@@ -512,9 +568,9 @@ mod lens {
         (v * 4.0).round() / 4.0
     }
 
-    /// The pieces of the lens around the plate at `b` with corners of
-    /// `radius` and a bezel of `bezel`, all in physical pixels: up to four
-    /// corners and four sides.
+    /// The pieces of the edge around the plate at `b` with corners of
+    /// `radius` whose light reaches `bezel` in, all in physical pixels: up
+    /// to four corners and four sides.
     ///
     /// A corner is the square of the radius or of the bezel, the larger:
     /// past it along a side the light depends on the distance to that side
@@ -585,8 +641,8 @@ mod lens {
         v
     }
 
-    /// The texels of `p`, straight RGBA, row by row.
-    pub(super) fn raster(p: &Piece, sunken: bool, dark: bool) -> Vec<u8> {
+    /// The texels of `p` in `look`, straight RGBA, row by row.
+    pub(super) fn raster(p: &Piece, look: Look) -> Vec<u8> {
         let (w, h) = (p.texels.0 as usize, p.texels.1 as usize);
         let bezel = f64::from(p.bezel);
         let mut out = Vec::with_capacity(w * h * 4);
@@ -613,7 +669,10 @@ mod lens {
                         }
                     }
                 };
-                out.extend_from_slice(&texel(inside, bezel, n, sunken, dark));
+                out.extend_from_slice(&match look {
+                    Look::Card { dark } => texel(inside, bezel, n, dark),
+                    _ => line_texel(inside, n, look),
+                });
             }
         }
         out
@@ -627,22 +686,22 @@ mod lens {
         part: u8,
         lengths: [u32; 4],
         texels: (u32, u32),
-        sunken: bool,
-        dark: bool,
+        look: Look,
     }
 
-    fn key(p: &Piece, sunken: bool, dark: bool) -> Key {
+    fn key(p: &Piece, look: Look) -> Key {
         let (part, lengths) = match p.part {
             Part::Corner { corner, radius, fx, fy } => (corner as u8, [radius, p.bezel, fx, fy]),
             Part::Side { side, f } => (4 + side as u8, [0.0, p.bezel, f, 0.0]),
         };
-        Key { part, lengths: lengths.map(f32::to_bits), texels: p.texels, sunken, dark }
+        Key { part, lengths: lengths.map(f32::to_bits), texels: p.texels, look }
     }
 
     /// The pieces rasterized: at most [`CAP`], the least recently drawn
-    /// going first (as [`super::rim`]'s corners).
+    /// going first (as [`super::rim`]'s corners). A piece with no light in
+    /// it (a sunken line's light on its top) is kept as none.
     struct Cache {
-        map: HashMap<Key, (image::Handle, u64, usize)>,
+        map: HashMap<Key, (Option<image::Handle>, u64, usize)>,
         tick: u64,
         bytes: usize,
         made: u64,
@@ -654,8 +713,8 @@ mod lens {
         static CACHE: RefCell<Cache> = RefCell::new(Cache { map: HashMap::new(), tick: 0, bytes: 0, made: 0 });
     }
 
-    fn image_of(p: &Piece, sunken: bool, dark: bool) -> image::Handle {
-        let key = key(p, sunken, dark);
+    fn image_of(p: &Piece, look: Look) -> Option<image::Handle> {
+        let key = key(p, look);
         CACHE.with_borrow_mut(|c| {
             c.tick += 1;
             let tick = c.tick;
@@ -669,18 +728,20 @@ mod lens {
             {
                 c.bytes -= bytes;
             }
-            let pixels = raster(p, sunken, dark);
-            c.bytes += pixels.len();
+            let pixels = raster(p, look);
             c.made += 1;
+            let lit = pixels.iter().skip(3).step_by(4).any(|a| *a > 0);
+            let bytes = if lit { pixels.len() } else { 0 };
+            c.bytes += bytes;
             log::trace!(
-                "relief: a lens piece of {} × {} rasterized; {} kept, {} bytes",
+                "relief: an edge piece of {} × {} rasterized; {} kept, {} bytes",
                 p.texels.0,
                 p.texels.1,
                 c.map.len() + 1,
                 c.bytes
             );
-            let handle = image::Handle::from_rgba(p.texels.0, p.texels.1, pixels);
-            c.map.insert(key, (handle.clone(), tick, p.texels.0 as usize * p.texels.1 as usize * 4));
+            let handle = lit.then(|| image::Handle::from_rgba(p.texels.0, p.texels.1, pixels));
+            c.map.insert(key, (handle.clone(), tick, bytes));
             handle
         })
     }
@@ -699,33 +760,79 @@ mod lens {
         });
     }
 
-    /// Draws `lens` around the plate at `b` (the window's logical pixels)
-    /// with corners of `radius` and a bezel of `bezel`, at `scale`: the light
-    /// tone's pieces at 1 − tone, the dark one's at tone.
-    pub(super) fn draw<R>(renderer: &mut R, b: Rectangle, radius: f32, bezel: f32, scale: f32, lens: Lens)
+    /// Draws `pieces` in `look` at `opacity`, from physical pixels at `s`.
+    fn draw_pieces<R>(renderer: &mut R, pieces: &[Piece], s: f32, look: Look, opacity: f32)
+    where
+        R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
+    {
+        if opacity <= 0.0 {
+            return;
+        }
+        let logical = |r: Rectangle| Rectangle { x: r.x / s, y: r.y / s, width: r.width / s, height: r.height / s };
+        for p in pieces {
+            if let Some(handle) = image_of(p, look) {
+                let bounds = logical(p.at);
+                let picture =
+                    image::Image::new(handle).filter_method(image::FilterMethod::Nearest).opacity(opacity).snap(true);
+                renderer.draw_image(picture, bounds, bounds);
+            }
+        }
+    }
+
+    fn valid(scale: f32) -> f32 {
+        if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    }
+
+    fn tone(tone: f32) -> f32 {
+        if tone.is_finite() { tone.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// Draws a card's lens at `tone` around the plate at `b` (the window's
+    /// logical pixels) with corners of `radius` and a bezel of `bezel`, at
+    /// `scale`: the light tone's pieces at 1 − tone, the dark one's at tone.
+    pub(super) fn draw<R>(renderer: &mut R, b: Rectangle, radius: f32, bezel: f32, scale: f32, t: f32)
     where
         R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
     {
         if !(b.width > 0.0 && b.height > 0.0) {
             return;
         }
-        let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let s = valid(scale);
         let pieces = place(b * cosmic::iced::Transformation::scale(s), radius * s, bezel * s);
-        let logical = |r: Rectangle| Rectangle { x: r.x / s, y: r.y / s, width: r.width / s, height: r.height / s };
-        let tone = if lens.tone.is_finite() { lens.tone.clamp(0.0, 1.0) } else { 0.0 };
-        for (dark, opacity) in [(false, 1.0 - tone), (true, tone)] {
-            if opacity <= 0.0 {
-                continue;
-            }
-            for p in &pieces {
-                let bounds = logical(p.at);
-                let picture = image::Image::new(image_of(p, lens.sunken, dark))
-                    .filter_method(image::FilterMethod::Nearest)
-                    .opacity(opacity)
-                    .snap(true);
-                renderer.draw_image(picture, bounds, bounds);
-            }
+        let t = tone(t);
+        draw_pieces(renderer, &pieces, s, Look::Card { dark: false }, 1.0 - t);
+        draw_pieces(renderer, &pieces, s, Look::Card { dark: true }, t);
+    }
+
+    /// The strength of `of` (light, dark) at `tone`.
+    pub(super) fn at(of: [f32; 2], t: f32) -> f32 {
+        of[0] + (of[1] - of[0]) * tone(t)
+    }
+
+    /// Draws the line of `lens` inside the edge of the plate at `b` (the
+    /// window's logical pixels) with corners of `radius`, at `scale`: the
+    /// same images at every tone, the tone their opacity.
+    pub(super) fn draw_line<R>(renderer: &mut R, b: Rectangle, radius: f32, scale: f32, lens: Lens)
+    where
+        R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
+    {
+        if !(b.width > 0.0 && b.height > 0.0) {
+            return;
         }
+        let s = valid(scale);
+        let pieces = place(b * cosmic::iced::Transformation::scale(s), radius * s, LINE);
+        if lens.sunken {
+            draw_pieces(renderer, &pieces, s, Look::Light, at(SUNKEN_LIGHT, lens.tone));
+            draw_pieces(renderer, &pieces, s, Look::Shade, at(SUNKEN_SHADE, lens.tone));
+        } else {
+            draw_pieces(renderer, &pieces, s, Look::Raised, at(RAISED, lens.tone));
+        }
+    }
+
+    /// The pieces of the line around the plate at `b` (physical pixels).
+    #[cfg(test)]
+    pub(super) fn place_line(b: Rectangle, radius: f32) -> Vec<Piece> {
+        place(b, radius, LINE)
     }
 }
 
@@ -754,7 +861,7 @@ where
             );
         }
     }
-    // The lens's light takes the place of the ring and the wire.
+    // The lens's line takes the place of the ring and the wire.
     let ring = if relief.lens.is_none() { relief.ring } else { Color::TRANSPARENT };
     if relief.wire.a > 0.0 && relief.lens.is_none() {
         renderer.fill_quad(
@@ -792,15 +899,17 @@ where
         rim::draw(renderer, window, r, scale, relief.top, true);
         rim::draw(renderer, window, r, scale, relief.bottom, false);
         if let Some(l) = relief.lens {
-            lens::draw(renderer, window, r, lens::bezel(radius) * zoom, scale, l);
+            lens::draw_line(renderer, window, r, scale, l);
         }
     });
 }
 
-/// Draws the light of `lens` alone along the inside of the edge of the
-/// rounded rectangle at `bounds` with corners of `radius`, at `scale`: a
-/// card's outline on the popups' material ([`crate::frame::Framed::lens`]).
-pub fn draw_lens<R>(renderer: &mut R, bounds: Rectangle, radius: f32, lens: Lens, scale: f32)
+/// Draws the light of lume-comp's lens on a widget, at `tone` (0 light, 1
+/// dark), alone along the inside of the edge of the rounded rectangle at
+/// `bounds` with corners of `radius`, at `scale`: a card's outline on the
+/// popups' material ([`crate::frame::Framed::lens`]), softer than the
+/// widget's (see the `lens` module).
+pub fn draw_lens<R>(renderer: &mut R, bounds: Rectangle, radius: f32, tone: f32, scale: f32)
 where
     R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
 {
@@ -812,7 +921,7 @@ where
     let zoom = transformation.scale_factor();
     let (window, r) = (bounds * transformation, radius * zoom);
     in_window(renderer, transformation, |renderer| {
-        lens::draw(renderer, window, r, lens::bezel(radius) * zoom, scale, lens);
+        lens::draw(renderer, window, r, lens::bezel(radius) * zoom, scale, tone);
     });
 }
 
@@ -1340,18 +1449,20 @@ mod tests {
         }
     }
 
-    // ---- the lens ----
+    // ---- the lens: the card's outline and the plates' line ----
 
-    /// The pieces of a lens, as the renderer puts them on the window's
+    use lens::Look;
+
+    /// The pieces of an edge, as the renderer puts them on the window's
     /// physical pixels: each pixel's straight RGBA, and how many pieces
     /// covered it. `at` the plate in physical pixels.
-    fn assembled(at: Rectangle, radius: f32, bezel: f32, sunken: bool, dark: bool) -> (usize, usize, Vec<[u8; 4]>, Vec<u8>) {
+    fn assembled(at: Rectangle, radius: f32, bezel: f32, look: Look) -> (usize, usize, Vec<[u8; 4]>, Vec<u8>) {
         let pieces = lens::place(at, radius, bezel);
         let (w, h) = ((at.x + at.width).ceil() as usize + 1, (at.y + at.height).ceil() as usize + 1);
         let mut img = vec![[255u8, 255, 255, 0]; w * h];
         let mut hits = vec![0u8; w * h];
         for p in &pieces {
-            let texels = lens::raster(p, sunken, dark);
+            let texels = lens::raster(p, look);
             let (tw, th) = (p.texels.0 as usize, p.texels.1 as usize);
             for y in 0..p.at.height as usize {
                 for x in 0..p.at.width as usize {
@@ -1368,11 +1479,16 @@ mod tests {
         (w, h, img, hits)
     }
 
-    /// The preview's `aro` at a pixel whose centre is (`cx`, `cy`) from the
-    /// corner of a plate `w` × `h` with corners of `r` (physical pixels), the
-    /// whole plate at once.
-    #[allow(clippy::too_many_arguments)]
-    fn aro(w: f64, h: f64, r: f64, bezel: f64, cx: f64, cy: f64, sunken: bool, dark: bool) -> [u8; 4] {
+    /// The line's pieces of `at` (physical pixels).
+    fn line(at: Rectangle, radius: f32, look: Look) -> (usize, usize, Vec<[u8; 4]>, Vec<u8>) {
+        assembled(at, radius, 1.0, look)
+    }
+
+    /// How far in from the edge of a plate `w` × `h` with corners of `r`
+    /// (physical pixels) a pixel whose centre is (`cx`, `cy`) from its corner
+    /// is, and the edge's outward normal there: the whole plate at once, as
+    /// the preview's `_geo`.
+    fn edge(w: f64, h: f64, r: f64, cx: f64, cy: f64) -> (f64, (f64, f64)) {
         let (dx, dy) = (cx - w / 2.0, cy - h / 2.0);
         let (qx, qy) = (dx.abs() - (w / 2.0 - r), dy.abs() - (h / 2.0 - r));
         let (mx, my) = (qx.max(0.0), qy.max(0.0));
@@ -1385,52 +1501,96 @@ mod tests {
         } else {
             (0.0, dy.signum())
         };
-        lens::texel(inside, bezel, n, sunken, dark)
+        (inside, n)
+    }
+
+    /// The preview's `aro_ext` or `aro_fino` (at full strength) at a pixel,
+    /// the whole plate at once.
+    #[allow(clippy::too_many_arguments)]
+    fn whole(w: f64, h: f64, r: f64, bezel: f64, cx: f64, cy: f64, look: Look) -> [u8; 4] {
+        let (inside, n) = edge(w, h, r, cx, cy);
+        match look {
+            Look::Card { dark } => lens::texel(inside, bezel, n, dark),
+            _ => lens::line_texel(inside, n, look),
+        }
     }
 
     /// A plate 100 × 55 with corners of 20 at 1.6: 160 × 88 physical
-    /// pixels, corners of 32, a bezel of 24.
+    /// pixels, corners of 32.
     const PLATE: Rectangle = Rectangle { x: 0.0, y: 0.0, width: 160.0, height: 88.0 };
 
     #[test]
-    fn the_lens_is_the_previews_aro() {
-        assert_eq!(lens::bezel(20.0) * 1.6, 24.0);
-        // (row, column, alpha, white) from `aro(100, 55, 20, tom, fundo)` of
-        // the bancada's f70/previa/fim/base.py, rounded to 8 bits.
-        let raised_light: &[(usize, usize, u8)] = &[
-            (0, 80, 255), (1, 80, 144), (2, 80, 70), (3, 80, 30), (5, 80, 3), (87, 80, 206), (86, 80, 105),
-            (85, 80, 51), (44, 0, 255), (44, 1, 144), (44, 159, 206), (44, 158, 105), (3, 3, 0), (30, 80, 0),
-            (4, 20, 106), (84, 140, 188), (10, 1, 0), (9, 9, 173), (11, 11, 59), (77, 149, 121), (9, 150, 78),
+    fn the_cards_lens_is_the_previews_aro_ext() {
+        // The widget's bezel and brightness times 0.78: 0.585 of the radius.
+        assert!(close(lens::bezel(20.0), 11.7, 1e-4));
+        assert_eq!(lens::bezel(2.0), 2.0, "two logical pixels the least");
+        // (row, column, alpha) from `aro_ext(100, 55, 20, tom)` of the
+        // bancada's f70/previa/fim/fino.py, rounded to 8 bits.
+        let light: &[(usize, usize, u8)] = &[
+            (0, 80, 200), (1, 80, 84), (2, 80, 30), (3, 80, 9), (5, 80, 0), (87, 80, 146), (86, 80, 61),
+            (85, 80, 22), (44, 0, 200), (44, 1, 84), (44, 159, 146), (44, 158, 61), (3, 3, 0), (30, 80, 0),
+            (4, 20, 51), (84, 140, 124), (10, 1, 0), (9, 9, 173), (11, 11, 21), (77, 149, 69), (9, 150, 58),
+            (78, 150, 163),
         ];
-        let raised_dark: &[(usize, usize, u8)] = &[
-            (0, 80, 94), (1, 80, 48), (2, 80, 23), (87, 80, 69), (86, 80, 35), (44, 0, 94), (44, 159, 69),
-            (4, 20, 35), (84, 140, 63), (9, 9, 104), (10, 10, 58), (78, 150, 73), (9, 150, 26), (30, 80, 0),
+        let dark: &[(usize, usize, u8)] = &[
+            (0, 80, 67), (1, 80, 28), (2, 80, 10), (3, 80, 3), (5, 80, 0), (87, 80, 49), (86, 80, 20),
+            (85, 80, 7), (44, 0, 67), (44, 1, 28), (44, 159, 49), (44, 158, 20), (3, 3, 0), (30, 80, 0),
+            (4, 20, 17), (84, 140, 41), (10, 1, 0), (9, 9, 78), (11, 11, 7), (77, 149, 23), (9, 150, 19),
+            (78, 150, 54),
         ];
-        let sunken_light: &[(usize, usize, u8, u8)] = &[
-            (0, 80, 32, 0), (1, 80, 16, 0), (87, 80, 141, 255), (86, 80, 72, 255), (44, 0, 32, 0),
-            (44, 159, 141, 255), (4, 20, 13, 0), (84, 140, 144, 255), (9, 9, 39, 0), (78, 150, 171, 255),
-            (77, 149, 95, 255), (9, 150, 0, 0), (30, 80, 0, 0),
-        ];
-        let sunken_dark: &[(usize, usize, u8, u8)] = &[
-            (0, 80, 59, 0), (2, 80, 14, 0), (87, 80, 47, 255), (44, 0, 59, 0), (44, 159, 47, 255),
-            (4, 20, 24, 0), (84, 140, 48, 255), (9, 9, 71, 0), (78, 150, 57, 255), (76, 148, 11, 255),
-        ];
-        let near = |a: u8, b: u8| a.abs_diff(b) <= 1;
-        for (dark, want) in [(false, raised_light), (true, raised_dark)] {
-            let (w, _, img, _) = assembled(PLATE, 32.0, 24.0, false, dark);
+        for (dark, want) in [(false, light), (true, dark)] {
+            let (w, _, img, _) = assembled(PLATE, 32.0, lens::bezel(20.0) * 1.6, Look::Card { dark });
             for &(y, x, a) in want {
                 let got = img[y * w + x];
-                assert!(near(got[3], a), "raised {dark} ({y}, {x}): {} vs {a}", got[3]);
+                assert!(got[3].abs_diff(a) <= 1, "dark {dark} ({y}, {x}): {} vs {a}", got[3]);
                 assert!(got[3] == 0 || got[0] == 255, "white");
             }
         }
-        for (dark, want) in [(false, sunken_light), (true, sunken_dark)] {
-            let (w, _, img, _) = assembled(PLATE, 32.0, 24.0, true, dark);
+    }
+
+    #[test]
+    fn the_line_is_the_previews_aro_fino() {
+        // (row, column, alpha, white) from `aro_fino(100, 55, 20, tom,
+        // fundo)` of the bancada's f70/previa/fim/fino.py.
+        let raised_light: &[(usize, usize, u8)] = &[
+            (0, 80, 80), (1, 80, 0), (87, 80, 58), (86, 80, 0), (44, 0, 80), (44, 1, 0), (44, 159, 58),
+            (44, 158, 0), (0, 20, 0), (87, 140, 0), (9, 9, 69), (10, 9, 63), (78, 150, 49), (77, 149, 0),
+            (9, 150, 17), (78, 9, 17), (5, 5, 0), (30, 80, 0),
+        ];
+        let raised_dark: &[(usize, usize, u8)] = &[
+            (0, 80, 40), (1, 80, 0), (87, 80, 29), (44, 0, 40), (44, 159, 29), (9, 9, 35), (10, 9, 32),
+            (78, 150, 24), (77, 149, 0), (9, 150, 9), (78, 9, 9), (5, 5, 0),
+        ];
+        let sunken_light: &[(usize, usize, u8, u8)] = &[
+            (0, 80, 25, 0), (1, 80, 0, 0), (87, 80, 64, 255), (86, 80, 0, 0), (44, 0, 26, 0), (44, 159, 64, 255),
+            (9, 9, 17, 0), (10, 9, 16, 0), (78, 150, 43, 255), (77, 149, 0, 0), (9, 150, 0, 0), (78, 9, 0, 0),
+        ];
+        let sunken_dark: &[(usize, usize, u8, u8)] = &[
+            (0, 80, 64, 0), (87, 80, 25, 255), (44, 0, 64, 0), (44, 159, 26, 255), (9, 9, 43, 0), (10, 9, 40, 0),
+            (78, 150, 17, 255), (9, 150, 0, 0), (78, 9, 0, 0),
+        ];
+        let strength = |a: u8, of: f32| (f32::from(a) * of).round() as u8;
+        for (i, want) in [raised_light, raised_dark].into_iter().enumerate() {
+            let (w, _, img, _) = line(PLATE, 32.0, Look::Raised);
+            for &(y, x, a) in want {
+                let got = strength(img[y * w + x][3], lens::RAISED[i]);
+                assert!(got.abs_diff(a) <= 1, "raised {i} ({y}, {x}): {got} vs {a}");
+            }
+        }
+        for (i, want) in [sunken_light, sunken_dark].into_iter().enumerate() {
+            let (w, _, light, _) = line(PLATE, 32.0, Look::Light);
+            let (_, _, shade, _) = line(PLATE, 32.0, Look::Shade);
             for &(y, x, a, white) in want {
-                let got = img[y * w + x];
-                assert!(near(got[3], a), "sunken {dark} ({y}, {x}): {} vs {a}", got[3]);
+                let (l, s) = (light[y * w + x], shade[y * w + x]);
+                assert!(l[3] == 0 || s[3] == 0, "light or shade, never both");
+                let (got, colour) = if l[3] > 0 {
+                    (strength(l[3], lens::SUNKEN_LIGHT[i]), l[0])
+                } else {
+                    (strength(s[3], lens::SUNKEN_SHADE[i]), s[0])
+                };
+                assert!(got.abs_diff(a) <= 1, "sunken {i} ({y}, {x}): {got} vs {a}");
                 if a > 0 {
-                    assert!(near(got[0], white), "sunken {dark} ({y}, {x}): white {} vs {white}", got[0]);
+                    assert_eq!(colour, white, "sunken {i} ({y}, {x})");
                 }
             }
         }
@@ -1441,26 +1601,29 @@ mod tests {
         // On whole pixels and off them, a capsule, a square-ish plate, a
         // small radius whose bezel is its two pixels.
         let plates = [
-            (PLATE, 32.0, 24.0),
+            (PLATE, 32.0, 18.75),
             (Rectangle { x: 3.25, y: 7.5, width: 120.5, height: 48.0 }, 24.0, 18.0),
             (Rectangle { x: 0.75, y: 0.25, width: 300.0, height: 38.5 }, 19.25, 14.5),
             (Rectangle { x: 1.0, y: 2.0, width: 40.0, height: 40.0 }, 20.0, 15.0),
             (Rectangle { x: 0.5, y: 0.5, width: 64.0, height: 30.0 }, 4.0, 4.0),
+            (Rectangle { x: 0.25, y: 0.75, width: 20.5, height: 10.0 }, 0.5, 2.0),
         ];
+        let looks = [Look::Card { dark: false }, Look::Card { dark: true }, Look::Raised, Look::Light, Look::Shade];
         for (at, radius, bezel) in plates {
-            for (sunken, dark) in [(false, false), (false, true), (true, false), (true, true)] {
-                let (w, h, img, hits) = assembled(at, radius, bezel, sunken, dark);
+            for look in looks {
+                let bezel = if matches!(look, Look::Card { .. }) { bezel } else { 1.0 };
+                let (w, h, img, hits) = assembled(at, radius, bezel, look);
                 for y in 0..h {
                     for x in 0..w {
                         // The pixel's centre, from the plate's corner.
                         let (cx, cy) = (x as f64 + 0.5 - f64::from(at.x), y as f64 + 0.5 - f64::from(at.y));
                         let f = f64::from;
-                        let want = aro(f(at.width), f(at.height), f(radius), f(bezel), cx, cy, sunken, dark);
+                        let want = whole(f(at.width), f(at.height), f(radius), f(bezel), cx, cy, look);
                         let got = img[y * w + x];
                         assert!(hits[y * w + x] <= 1, "{at:?}: ({x}, {y}) drawn twice");
                         assert!(
                             got[3].abs_diff(want[3]) <= 1 && (want[3] == 0 || got[0].abs_diff(want[0]) <= 1),
-                            "{at:?} r {radius} sunken {sunken} dark {dark} at ({x}, {y}): {got:?} vs {want:?}"
+                            "{at:?} r {radius} {look:?} at ({x}, {y}): {got:?} vs {want:?}"
                         );
                     }
                 }
@@ -1469,8 +1632,8 @@ mod tests {
     }
 
     #[test]
-    fn raised_it_is_lit_from_the_top_left_and_sunken_from_the_bottom_right() {
-        let (w, _, img, _) = assembled(PLATE, 32.0, 24.0, false, true);
+    fn the_cards_lens_is_lit_from_the_top_left() {
+        let (w, _, img, _) = assembled(PLATE, 32.0, 18.75, Look::Card { dark: true });
         let a = |x: usize, y: usize| img[y * w + x][3];
         // Strongest at the edge, gone past the bezel.
         for (x, y) in [(80, 0), (0, 44), (80, 87), (159, 44)] {
@@ -1480,24 +1643,104 @@ mod tests {
                 (_, 87) => a(x, 87 - k),
                 _ => a(159 - k, y),
             };
-            assert!(inward(0) > 0 && (1..24).all(|k| inward(k) <= inward(k - 1)), "({x}, {y})");
-            assert!((24..40).all(|k| inward(k) == 0), "({x}, {y})");
+            assert!(inward(0) > 0 && (1..19).all(|k| inward(k) <= inward(k - 1)), "({x}, {y})");
+            assert!((19..40).all(|k| inward(k) == 0), "({x}, {y})");
         }
-        // The top and the left brighter than the bottom and the right, in
-        // the dark tone where the edge does not saturate.
         assert!(a(80, 0) > a(80, 87) && a(0, 44) > a(159, 44));
         assert!(a(9, 9) > a(150, 78));
-        // Sunken: light at the bottom right, shade at the top left.
-        for dark in [false, true] {
-            let (w, _, img, _) = assembled(PLATE, 32.0, 24.0, true, dark);
-            let px = |x: usize, y: usize| img[y * w + x];
-            for (x, y) in [(80, 87), (159, 44), (150, 78)] {
-                assert!(px(x, y)[3] > 0 && px(x, y)[0] == 255, "light at ({x}, {y}): {:?}", px(x, y));
-            }
-            for (x, y) in [(80, 0), (0, 44), (9, 9)] {
-                assert!(px(x, y)[3] > 0 && px(x, y)[0] == 0, "shade at ({x}, {y}): {:?}", px(x, y));
+    }
+
+    /// The line takes one physical pixel: on the grid one pixel, off it two
+    /// that add up to one; never deeper, corners included.
+    #[test]
+    fn the_line_is_one_physical_pixel_wide() {
+        let quarter = |v: f32| (v * 4.0).round() / 4.0;
+        for s in [1.0f32, 1.5, 1.6, 2.0] {
+            for y0 in [17.0f32, 17.3, 17.55] {
+                let b = Rectangle { x: 16.3, y: y0, width: 196.0, height: 54.0 } * Transformation::scale(s);
+                // As `lens::place` puts it: on quarter pixels.
+                let (x, y) = (quarter(b.x), quarter(b.y));
+                let at = Rectangle { x, y, width: quarter(b.x + b.width) - x, height: quarter(b.y + b.height) - y };
+                let r = quarter(12.0 * s);
+                for look in [Look::Raised, Look::Light, Look::Shade] {
+                    let (w, h, img, _) = line(at, r, look);
+                    let a = |x: usize, y: usize| img[y * w + x][3];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (cx, cy) = (x as f64 + 0.5 - f64::from(at.x), y as f64 + 0.5 - f64::from(at.y));
+                            let (inside, _) = edge(f64::from(at.width), f64::from(at.height), f64::from(r), cx, cy);
+                            if !(-0.5..1.5).contains(&inside) {
+                                assert_eq!(a(x, y), 0, "{s} {y0} {look:?} ({x}, {y}): {inside}");
+                            }
+                        }
+                    }
+                    // Across each straight side: the side's strength, once,
+                    // in one pixel or two.
+                    let (mx, my) = ((at.x + at.width / 2.0) as usize, (at.y + at.height / 2.0) as usize);
+                    let sides: [(&str, Vec<u8>, (f64, f64)); 4] = [
+                        ("top", (0..my).map(|y| a(mx, y)).collect(), (0.0, -1.0)),
+                        ("bottom", (my..h).map(|y| a(mx, y)).collect(), (0.0, 1.0)),
+                        ("left", (0..mx).map(|x| a(x, my)).collect(), (-1.0, 0.0)),
+                        ("right", (mx..w).map(|x| a(x, my)).collect(), (1.0, 0.0)),
+                    ];
+                    for (name, across, n) in sides {
+                        let want = f32::from(lens::line_texel(0.5, n, look)[3]);
+                        let sum: f32 = across.iter().map(|a| f32::from(*a)).sum();
+                        let lit = across.iter().filter(|a| **a > 0).count();
+                        assert!((sum - want).abs() <= 2.0, "{s} {y0} {look:?} {name}: {sum} vs {want}");
+                        assert!(lit <= 2, "{s} {y0} {look:?} {name}: {lit} pixels");
+                        if name == "top" && want > 0.0 && at.y == at.y.floor() {
+                            assert_eq!(lit, 1, "{s} {y0} {look:?}: on the grid, one pixel");
+                        }
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn raised_the_line_is_brighter_top_left_sunken_the_other_way() {
+        let (w, _, img, _) = line(PLATE, 32.0, Look::Raised);
+        let a = |x: usize, y: usize| img[y * w + x][3];
+        // Top and left over bottom and right; the top-left corner over the
+        // bottom-right one (both on the arc's diagonal).
+        assert!(a(80, 0) > a(80, 87) && a(0, 44) > a(159, 44));
+        assert!(a(9, 9) > a(150, 78), "{} {}", a(9, 9), a(150, 78));
+        assert!(a(80, 0) > 190, "the top near full: {}", a(80, 0));
+        // Sunken: the light at the bottom right, the shade at the top left.
+        let (_, _, light, _) = line(PLATE, 32.0, Look::Light);
+        let (_, _, shade, _) = line(PLATE, 32.0, Look::Shade);
+        let l = |x: usize, y: usize| light[y * w + x];
+        let k = |x: usize, y: usize| shade[y * w + x];
+        for (x, y) in [(80, 87), (159, 44), (150, 78)] {
+            assert!(l(x, y)[3] > 100 && l(x, y)[0] == 255 && k(x, y)[3] == 0, "light at ({x}, {y})");
+        }
+        for (x, y) in [(80, 0), (0, 44), (9, 9)] {
+            assert!(k(x, y)[3] > 100 && k(x, y)[0] == 0 && l(x, y)[3] == 0, "shade at ({x}, {y})");
+        }
+        // Where the edge runs along the light, neither.
+        assert_eq!((l(150, 9)[3], k(150, 9)[3], l(9, 78)[3], k(9, 78)[3]), (0, 0, 0, 0));
+        // At their tone's strength: raised 0.40 light, 0.20 dark; sunken the
+        // light 0.25 / 0.10 and the shade 0.10 / 0.25.
+        let b = Rectangle { x: 16.0, y: 17.0, width: 196.0, height: 54.0 };
+        for (tone, raised, lit, dim) in [(0.0f32, 0.40, 0.25, 0.10), (1.0, 0.20, 0.10, 0.25)] {
+            let mut r = Recorder::default();
+            draw(&mut r, b, 27.0, &Relief { lens: Some(Lens::raised(tone)), ..lit_plate() }, 1.6);
+            assert!(r.images.iter().all(|(i, _)| close(i.opacity, raised, 1e-6)), "{tone}");
+            let mut r = Recorder::default();
+            draw(&mut r, b, 27.0, &Relief { lens: Some(Lens::sunken(tone)), ..lit_plate() }, 1.6);
+            // On a capsule, the light in two corners at the bottom and the
+            // right and along the bottom, the shade so at the top and the left.
+            assert_eq!(r.images.len(), 8);
+            let (with_light, with_shade) = r.images.split_at(4);
+            assert!(with_light.iter().all(|(i, _)| close(i.opacity, lit, 1e-6)), "{tone}");
+            assert!(with_shade.iter().all(|(i, _)| close(i.opacity, dim, 1e-6)), "{tone}");
+        }
+    }
+
+    /// A plate with no crescents: what is drawn is the line alone.
+    fn lit_plate() -> Relief {
+        lit(Color::TRANSPARENT, Color::TRANSPARENT)
     }
 
     fn bubble(tone: f32) -> Relief {
@@ -1520,14 +1763,14 @@ mod tests {
         draw(&mut r, b, 27.0, &bubble(0.0), 1.5);
         assert!(r.quads.iter().all(|(q, _)| q.border.width == 0.0), "no ring, no wire");
         assert!(r.quads.iter().all(|(q, _)| q.bounds.width <= b.width + 1e-3), "nothing outside the plate");
-        // The crescents' corners and the lens's pieces: on a capsule 4
+        // The crescents' corners and the line's pieces: on a capsule 4
         // corners and the top and the bottom.
-        let n = lens::place(b * Transformation::scale(1.5), 27.0 * 1.5, lens::bezel(27.0) * 1.5).len();
+        let n = lens::place_line(b * Transformation::scale(1.5), 27.0 * 1.5).len();
         assert_eq!(n, 6);
         assert_eq!(r.images.len(), 4 + n);
         for (img, bounds) in &r.images[4..] {
             assert!(img.snap && img.filter_method == image::FilterMethod::Nearest);
-            assert!(close(img.opacity, 1.0, 1e-6));
+            assert!(close(img.opacity, lens::RAISED[0], 1e-6));
             for v in [bounds.x, bounds.y, bounds.width, bounds.height] {
                 assert!(close(v * 1.5, (v * 1.5).round(), 1e-3), "{bounds:?}");
             }
@@ -1543,41 +1786,50 @@ mod tests {
     fn a_redraw_or_a_tone_turning_makes_no_new_image() {
         lens::forget();
         let b = Rectangle { x: 16.3, y: 17.0, width: 196.0, height: 54.0 };
+        let well = |tone: f32| Relief { lens: Some(Lens::sunken(tone)), ..lit_plate() };
         for s in [1.0f32, 1.5, 1.6, 2.0] {
-            let n = lens::place(b * Transformation::scale(s), 27.0 * s, lens::bezel(27.0) * s).len();
+            let n = lens::place_line(b * Transformation::scale(s), 27.0 * s).len();
             let mut r = Recorder::default();
             draw(&mut r, b, 27.0, &bubble(0.0), s);
-            let (_, _, made) = lens::cached();
-            draw(&mut r, b, 27.0, &bubble(0.0), s);
-            draw(&mut r, b, 27.0, &bubble(1.0), s);
-            let (_, _, both) = lens::cached();
-            assert!(both - made <= n as u64, "the dark tone's pieces, once");
-            // Turning: both tones at once, each faded, none new.
-            for t in [0.1f32, 0.25, 0.5, 0.75, 0.9] {
+            r.images.clear();
+            draw(&mut r, b, 27.0, &well(0.0), s);
+            let sunken = r.images.len();
+            assert!(sunken > 0 && sunken < 2 * n, "{s}: {sunken}: no image for a piece without light");
+            let made = lens::cached().2;
+            // Drawn again, in the other tone, or turning: the same images,
+            // as many, only their opacity moving.
+            for t in [0.0f32, 1.0, 0.1, 0.25, 0.5, 0.75, 0.9] {
                 r.images.clear();
                 draw(&mut r, b, 27.0, &bubble(t), s);
-                assert_eq!(lens::cached().2, both, "{s} {t}");
-                let lens_images: Vec<f32> = r.images[4..].iter().map(|(i, _)| i.opacity).collect();
-                assert_eq!(lens_images.len(), 2 * n);
-                assert!(lens_images[..n].iter().all(|o| close(*o, 1.0 - t, 1e-6)));
-                assert!(lens_images[n..].iter().all(|o| close(*o, t, 1e-6)));
+                assert_eq!(lens::cached().2, made, "{s} {t}");
+                assert_eq!(r.images.len(), 4 + n, "one tone's images, never both");
+                let want = lens::RAISED[0] + (lens::RAISED[1] - lens::RAISED[0]) * t;
+                assert!(r.images[4..].iter().all(|(i, _)| close(i.opacity, want, 1e-6)), "{s} {t}");
+                r.images.clear();
+                draw(&mut r, b, 27.0, &well(t), s);
+                assert_eq!(lens::cached().2, made, "{s} {t}");
+                assert_eq!(r.images.len(), sunken);
             }
-            // At rest, one tone only.
-            r.images.clear();
-            draw(&mut r, b, 27.0, &bubble(1.0), s);
-            assert_eq!(r.images.len(), 4 + n);
         }
-        // A card's outline alone, the same way.
+        // A card's outline: both tones' pieces once, faded into each other.
+        let card = Rectangle { x: 0.0, y: 0.0, width: 340.0, height: 593.0 };
         let mut r = Recorder::default();
-        draw_lens(&mut r, Rectangle { x: 0.0, y: 0.0, width: 340.0, height: 593.0 }, 36.0, Lens::raised(0.0), 1.6);
+        draw_lens(&mut r, card, 36.0, 0.0, 1.6);
+        draw_lens(&mut r, card, 36.0, 1.0, 1.6);
         let made = lens::cached().2;
-        draw_lens(&mut r, Rectangle { x: 0.0, y: 0.0, width: 340.0, height: 593.0 }, 36.0, Lens::raised(0.0), 1.6);
+        r.images.clear();
+        draw_lens(&mut r, card, 36.0, 0.0, 1.6);
+        assert_eq!(r.images.len(), 8);
+        r.images.clear();
+        draw_lens(&mut r, card, 36.0, 0.4, 1.6);
         assert_eq!(lens::cached().2, made);
         assert_eq!(r.images.len(), 16);
+        assert!(r.images[..8].iter().all(|(i, _)| close(i.opacity, 0.6, 1e-6)));
+        assert!(r.images[8..].iter().all(|(i, _)| close(i.opacity, 0.4, 1e-6)));
     }
 
     /// The Control Center of [`control_center`] with its bubbles (the ten
-    /// tiles and the player) on the lens.
+    /// tiles and the player) on the line.
     #[test]
     fn a_control_center_on_the_lens_costs_few_primitives() {
         let cc = control_center();
@@ -1609,17 +1861,16 @@ mod tests {
                 let warm = warm.elapsed() / N;
                 assert_eq!(lens::cached().2, made, "nothing new once drawn");
                 println!(
-                    "lens @{s} tone {tone}: {} plates, 11 on the lens; {quads} quads + {images} images = {} primitives; \
-                     {pieces} lens pieces cached = {bytes} B ({:.1} KiB), cold {cold:?}, warm {warm:?} per frame",
+                    "line @{s} tone {tone}: {} plates, 11 on the line; {quads} quads + {images} images = {} primitives; \
+                     {pieces} line pieces cached = {bytes} B ({:.1} KiB), cold {cold:?}, warm {warm:?} per frame",
                     cc.len(),
                     quads + images,
                     bytes as f32 / 1024.0,
                 );
-                // Eight pieces a lens (sixteen while turning), shared by the
-                // plates of one size.
-                let per = if tone > 0.0 { 16 } else { 8 };
-                assert!(images <= 4 * cc.len() + per * 11);
-                assert!(pieces <= per * 11);
+                // Eight pieces a line at any tone, shared by the plates of
+                // one size: the two sizes of tile and the player.
+                assert!(images <= 4 * cc.len() + 8 * 11);
+                assert!(pieces <= 8 * 11, "{pieces}");
             }
         }
     }
