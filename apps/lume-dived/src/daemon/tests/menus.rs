@@ -698,9 +698,9 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
         }
     }
     // it says what is wrong and what helps, and the request goes on
-    assert!(MENU_OPEN.contains("a menu is open") && MENU_OPEN.contains("Escape, which closes it"));
+    assert!(MENU_OPEN.contains("a menu or a list is open") && MENU_OPEN.contains("Escape, which closes it"));
     assert_eq!(proof::fate_of_failure(MENU_OPEN, false), Fate::Nothing);
-    assert!(in_plain_words(MENU_OPEN).contains("menu ficou aberto") && in_plain_words(MENU_OPENED).contains("ficou aberto"));
+    assert!(in_plain_words(MENU_OPEN).contains("um menu ou uma lista está aberta") && in_plain_words(MENU_OPENED).contains("ficou aberto"));
 }
 
 /// The suggestions of the address bar are a list and no menu, and so is what a page draws by itself.

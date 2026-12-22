@@ -950,13 +950,14 @@ pub(crate) const POINTER_ELSEWHERE: &str = "the pointer was over something else 
 pub(crate) const POINTER_LEFT: &str = "part of this step went out and the rest did not, for the pointer was over something else than its \
      window: look at the screen and plan only what is missing, never the whole step again";
 
-/// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key.
-pub(crate) const MENU_OPEN: &str = "a menu is open over the window, so nothing was sent. To choose an entry, click on it, by its \
+/// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key. Nor does it
+/// tell a menu from the suggestions below a field, so both are named.
+pub(crate) const MENU_OPEN: &str = "a menu or a list is open over the window, so nothing was sent. To choose an entry, click on it, by its \
      name or on the picture; for anything else press Escape, which closes it, and try once more";
 
 /// It begins as the one above, for the model may go on from both.
-pub(crate) const MENU_STAYED: &str = "a menu is open over the window, and the Escape did not close it, so nothing was sent. Until it is gone \
-     only Escape goes out: press it once more, or tell the user that a menu stayed open";
+pub(crate) const MENU_STAYED: &str = "a menu or a list is open over the window, and the Escape did not close it, so nothing was sent. Until it is \
+     gone only Escape goes out: press it once more, or tell the user that a menu or a list stayed open";
 
 /// The same, with a menu of another window, which may be the user's own: lume-comp is not left to find out.
 pub(crate) const MENU_OF_ANOTHER: &str = "refused: a menu of another window is open, and it may be the user's, so nothing was sent";

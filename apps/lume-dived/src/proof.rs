@@ -368,7 +368,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "the pointer was over something else than the window of this step",
         // a menu that is open: the point of the entry is another way
         "the click opened a menu, and what comes next",
-        "a menu is open over the window",
+        "a menu or a list is open over the window",
         "the open menu has more than one entry with that name",
         "a step of this plan already ran for this request",
         "NOT done: ",

@@ -193,7 +193,7 @@ async fn until_a_menu_that_an_escape_did_not_close_is_gone_only_another_escape_g
     }
     assert_eq!(inputs(&seen), 1, "only the Escape went out");
     assert_eq!(proof::fate_of_failure(MENU_STAYED, false), Fate::Nothing, "the model looks again");
-    assert!(in_plain_words(MENU_STAYED).contains("menu continua aberto"));
+    assert!(in_plain_words(MENU_STAYED).contains("um menu ou uma lista continua aberta"));
     // another Escape goes out, and this one closes it
     dispatch_to(&shared, &press(&["Escape"]), &Pinned::anywhere("1")).await.unwrap();
     after_inputs(&sock, 2, with_popup(Some(None)));
