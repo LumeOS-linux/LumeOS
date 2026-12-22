@@ -278,16 +278,14 @@ fn hidden(v: &Value) -> Value {
 }
 
 /// An answer of the model with its typing hidden (see [`without_typing`]): the JSON in it is
-/// rewritten and the words around it kept. One that cannot be read but types is left out.
+/// rewritten and the words around it kept. Any other answer with a brace is steps cut short or
+/// broken, where nothing tells which words are typed or waited for, so only its length is kept.
 pub fn answer_without_typing(text: &str) -> String {
-    let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) else { return text.to_string() };
-    if end <= start {
-        return text.to_string();
-    }
-    match serde_json::from_str::<Value>(&text[start..=end]) {
-        Ok(v) => format!("{}{}{}", &text[..start], without_typing(&v), &text[end + 1..]),
-        Err(_) if text.contains("type") => format!("[redacted, {} chars]", text.chars().count()),
-        Err(_) => text.to_string(),
+    let Some(first) = text.find(['{', '}']) else { return text.to_string() };
+    let end = text.rfind('}').map_or(first, |end| end + 1);
+    match text.get(first..end).map(serde_json::from_str::<Value>) {
+        Some(Ok(v)) => format!("{}{}{}", &text[..first], without_typing(&v), &text[end..]),
+        _ => format!("[redacted, {} chars]", text.chars().count()),
     }
 }
 
@@ -584,5 +582,21 @@ pub(crate) mod tests {
         let shown = answer_without_typing(answer);
         assert!(!shown.contains("m4rca") && shown.contains("Entrar"), "{shown}");
         assert!(!answer_without_typing(r#"{"act":[{"type":"wait","for":"m4rca"}"#).contains("m4rca"), "cut short");
+    }
+
+    #[test]
+    fn a_broken_answer_keeps_only_its_length() {
+        for broken in [
+            r#"{"act":[{"type":"wait","for":"m4rca""#,
+            r#"{"act":[{"type":"type_text","text":"m4rca"#,
+            r#"{"wait":{"for":"m4rca"}"#,
+            r#""gone":"m4rca"}]}"#,
+            r#"} {"for":"m4rca""#,
+            r#"{"say":"a"} {"act":[{"type":"wait","for":"m4rca"}]}"#,
+        ] {
+            let shown = answer_without_typing(broken);
+            assert_eq!(shown, format!("[redacted, {} chars]", broken.chars().count()), "{broken}");
+        }
+        assert_eq!(answer_without_typing("Não achei o tipo de type."), "Não achei o tipo de type.");
     }
 }
