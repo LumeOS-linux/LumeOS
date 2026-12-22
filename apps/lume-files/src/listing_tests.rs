@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cosmic::Application;
 use cosmic::iced::advanced::widget::{Id, Operation, operation};
 use cosmic::iced::core::renderer::Headless;
-use cosmic::iced::core::{clipboard, mouse, window as core_window};
+use cosmic::iced::core::{mouse, window as core_window};
 use cosmic::iced::runtime::Action;
 use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 use cosmic::iced::{Event, Point, Rectangle, Size, Vector};
@@ -73,6 +73,7 @@ struct Sim {
     /// Frames looked at, and the most rows any had.
     frames: usize,
     most: usize,
+    board: identity_tests::Board,
     /// The widget operations asked for: iced's loop may draw a frame before
     /// them (`frame`).
     late: Vec<Box<dyn Operation>>,
@@ -135,6 +136,7 @@ impl Sim {
             now: Instant::now(),
             frames: 0,
             most: 0,
+            board: Default::default(),
             late: Vec::new(),
             _tokio: tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap(),
             _turn: turn,
@@ -148,7 +150,7 @@ impl Sim {
         let cursor = mouse::Cursor::Available(self.at);
         let mut ui =
             UserInterface::build(Application::view(&self.app), self.size, std::mem::take(&mut self.cache), &mut self.renderer);
-        let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
+        let _ = ui.update(&[event], cursor, &mut self.renderer, &mut self.board, &mut messages);
         self.cache = ui.into_cache();
         let any = !messages.is_empty();
         for message in messages {
@@ -714,5 +716,43 @@ fn home_and_end_go_to_the_ends() {
         sim.app.modifiers = Default::default();
         sim.key(Home);
         assert_eq!(sim.app.tab().selected, (0..1).collect());
+    }
+}
+
+/// A drag whose row is no longer built when it starts, and more of it while
+/// it lasts: all of the selection goes, and its end is heard.
+#[test]
+fn a_drag_outlives_the_row_it_started_on() {
+    use cosmic::iced::clipboard::dnd::{DndEvent, SourceEvent};
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 3000);
+        let (_, pane, _) = sim.look().pane.unwrap();
+        let (name, at) = {
+            let texts = sim.look().texts;
+            let inside = |b: &Rectangle| (pane.y + 250.0..pane.y + 450.0).contains(&b.y);
+            let (name, b) = texts.into_iter().find(|(_, b)| inside(b)).unwrap();
+            (name, Point::new(b.x + 10.0, b.y + b.height / 2.0))
+        };
+        let pos = (0..3000).find(|&p| sim.app.tab().item_at(p).unwrap().display_name == name).unwrap();
+        for (k, p) in [0, pos, 2999].into_iter().enumerate() {
+            sim.app.tab_mut().click(p, k > 0, false);
+        }
+        sim.point(at.x, at.y);
+        sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        let away = |sim: &mut Sim| {
+            for _ in 0..20 {
+                sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -900.0 });
+                sim.frame();
+            }
+        };
+        away(&mut sim);
+        assert!(!sim.look().texts.iter().any(|(t, _)| *t == name), "{view:?}: {name} is still built");
+        sim.point(at.x + 20.0, at.y);
+        let ends = [0, 2999].map(|p| sim.app.tab().item_at(p).unwrap().display_name.clone());
+        assert_eq!(sim.board.0, [vec![name, ends[0].clone(), ends[1].clone()]], "{view:?}");
+        away(&mut sim);
+        assert!(sim.app.own_drag);
+        sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        assert!(!sim.app.own_drag, "{view:?}: the end of the drag was lost");
     }
 }
