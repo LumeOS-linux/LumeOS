@@ -8072,9 +8072,12 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_step_that_names_no_place_is_for_the_window_of_the_step_before() {
+        // another program that the Dive may use as well: only the rule of the window keeps it out
+        let mut other = start(Path::new("/usr/bin/cat"), &[]);
+        let theirs = other.id();
         let before = || {
             let mut both = alone("1", "firefox", PLACE);
-            both.windows.push(WmWindow { pid: 7, ..window("2", "thunderbird", (800, 0, 400, 600), false) });
+            both.windows.push(WmWindow { pid: theirs, ..window("2", "thunderbird", (800, 0, 400, 600), false) });
             both
         };
         let in_front = |id: &str, pid: Option<u32>| {
@@ -8129,7 +8132,7 @@ pub(crate) mod tests {
                 ("stays", in_front("1", None), Some("1")),
                 ("opened", in_front("3", None), Some("3").filter(|_| opens)),
                 ("raised", in_front("2", None), None),
-                ("foreign", in_front("3", Some(8)), None),
+                ("foreign", in_front("3", Some(theirs)), None),
             ] {
                 let (sock, seen) = fake_comp_showing(&format!("inherits-{name}-{how}"), "ok", vec![Some(before())]);
                 describes_nothing("1");
@@ -8155,6 +8158,7 @@ pub(crate) mod tests {
             }
         }
         crate::actions::tests::describe_screen(None);
+        let _ = (other.kill(), other.wait());
     }
 
     /// The app that has no tree is the one of the window `to`, once so many batches went out.
