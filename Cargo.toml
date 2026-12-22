@@ -19,6 +19,7 @@ members = [
     "apps/lume-dived",
     "apps/lume-edit",
     "apps/lume-files",
+    "apps/lume-greeter",
     "apps/lume-hints",
     "apps/lume-idle",
     "apps/lume-launcher-ui",

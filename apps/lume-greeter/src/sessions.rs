@@ -19,13 +19,6 @@ impl SessionKind {
             Self::X11 => "x11",
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Wayland => "Wayland",
-            Self::X11 => "X11",
-        }
-    }
 }
 
 /// A parsed desktop session from `/usr/share/wayland-sessions` or `/usr/share/xsessions`.
@@ -68,12 +61,34 @@ impl SessionEntry {
                 env.push(format!("XDG_SESSION_DESKTOP={first}"));
             }
         }
+        env.push(format!("DESKTOP_SESSION={}", self.id));
         env
     }
 
-    /// Compact display title for the session pill button.
-    pub fn short_label(&self) -> &str {
-        &self.name
+    /// The command for `StartSession`: the session through the login-shell
+    /// wrapper when it is installed. greetd joins the words with spaces and
+    /// hands them to `/bin/sh -c`, so each one is quoted here.
+    pub fn launch_cmd(&self, wrapper: &Path) -> Vec<String> {
+        let wrapped = wrapper.is_file().then(|| wrapper.to_string_lossy().into_owned());
+        wrapped.iter().chain(self.cmd.iter()).map(|w| shell_quote(w)).collect()
+    }
+
+    /// Its name without what is in parentheses: "LumeOS (lume-comp)" is
+    /// "LumeOS" on the screen.
+    pub fn menu_label(&self) -> &str {
+        self.name.split(" (").next().filter(|s| !s.is_empty()).unwrap_or(&self.name)
+    }
+}
+
+/// Runs the session as SDDM does (the user's login shell, output to a log).
+pub const LOGIN_WRAPPER: &str = "/usr/local/lib/lumeos/lume-login-session";
+
+fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -310,7 +325,11 @@ fn is_desktop_field_code(token: &str) -> bool {
 }
 
 /// Returns the state file path used to persist the last selected session ID.
+/// (`$LUME_GREETER_LAST_SESSION`, from lume-greeter-session, first).
 pub fn last_session_state_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("LUME_GREETER_LAST_SESSION").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     if let Ok(state_home) = std::env::var("XDG_STATE_HOME")
         && !state_home.trim().is_empty()
     {
@@ -382,6 +401,7 @@ Type=Application
                 "XDG_SESSION_TYPE=wayland",
                 "XDG_CURRENT_DESKTOP=LumeOS:Wayland",
                 "XDG_SESSION_DESKTOP=LumeOS",
+                "DESKTOP_SESSION=lumeos-comp",
             ]
         );
     }
@@ -453,5 +473,15 @@ Type=Application
         save_last_session_at(&path, "lumeos-comp").unwrap();
         assert_eq!(load_last_session_at(&path).as_deref(), Some("lumeos-comp"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn launch_command_is_quoted_and_wrapped_only_when_installed() {
+        let e = parse_desktop_session("x", "[Desktop Entry]\nName=X\nExec=/opt/my\\ app --a='b;c'\n", SessionKind::Wayland).unwrap();
+        assert_eq!(e.launch_cmd(Path::new("/nonexistent")), ["'/opt/my app'", "'--a=b;c'"]);
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(e.launch_cmd(&me).len(), 3);
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert!(e.session_env().contains(&"DESKTOP_SESSION=x".to_string()));
     }
 }

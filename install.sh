@@ -1245,13 +1245,20 @@ install_greeter() {
   if [[ -x "${BIN_DIR}/lume-greeter" ]]; then
     greeter_bin="${BIN_DIR}/lume-greeter"
   fi
+  [[ -x "$comp_bin" && -x "$greeter_bin" ]] || { warn "Greeter skipped: lume-comp or lume-greeter is not built"; return 0; }
+  # The installer only takes binaries from a package directory with MD5SUMS.
+  local pkg
+  pkg="$(mktemp -d)"
+  "${ASSETS_ROOT}/scripts/greeter/make-package.sh" "$pkg" "$comp_bin" "$greeter_bin"
   if [[ $EUID -eq 0 ]]; then
-    LUME_COMP_BIN="$comp_bin" LUME_GREETER_BIN="$greeter_bin" "$greeter_script"
+    "${pkg}/install-greeter.sh"
   elif has_cmd sudo; then
-    sudo env "LUME_COMP_BIN=$comp_bin" "LUME_GREETER_BIN=$greeter_bin" "$greeter_script"
+    sudo "${pkg}/install-greeter.sh"
   else
-    warn "Root privileges required to install greetd/lume-greeter; run: sudo env LUME_COMP_BIN=\"${comp_bin}\" LUME_GREETER_BIN=\"${greeter_bin}\" ${greeter_script}"
+    warn "Root privileges required to install greetd/lume-greeter; run: sudo ${pkg}/install-greeter.sh"
+    return 0
   fi
+  rm -rf "$pkg"
 }
 
 # --- Optional components ----------------------------------------------------

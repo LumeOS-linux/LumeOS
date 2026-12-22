@@ -1,0 +1,23 @@
+#!/bin/sh
+# lume-greeter-rescue (root): brings SDDM up in place of greetd, for this boot
+# only. Run by lume-greeter-rescue.path when the login screen gave up, and by
+# greetd.service's OnFailure when greetd itself did.
+rm -f /run/lume-greeter/rescue
+if [ ! -x /usr/bin/sddm ]; then
+    echo "SDDM is not installed; the text login stays" >&2
+    exit 0
+fi
+# Somebody logged in through the text login meanwhile: leave them alone. Only
+# a live session counts: logind keeps old ones as "closing" while something
+# of theirs still runs (with linger, for good).
+for id in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+    case "$(loginctl show-session "$id" -p Class -p Seat -p State 2>/dev/null | sort | tr '\n' ' ')" in
+        "Class=user Seat=seat0 State=active "|"Class=user Seat=seat0 State=online ")
+            echo "a user is logged in on this seat: not touching the login screen" >&2
+            exit 0 ;;
+    esac
+done
+echo "the LumeOS login screen failed: starting SDDM for this boot" >&2
+systemctl stop greetd.service
+systemctl reset-failed sddm.service 2>/dev/null
+exec systemctl start sddm.service

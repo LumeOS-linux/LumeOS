@@ -1,97 +1,133 @@
 #!/usr/bin/env bash
-# Wrapper invoked by greetd to run lume-greeter inside lume-comp (kiosk mode).
-set -euo pipefail
+# lume-greeter-session: greetd runs this as `greeter` on VT 1. It starts
+# lume-comp with lume-greeter inside, and makes sure there is always a way to
+# log in:
+#
+#   - a login screen that quits, crashes or never shows up is a failure;
+#   - after MAX_FAILS of them within WINDOW seconds it asks root to bring SDDM
+#     back (lume-greeter-rescue.path watches $STATE/rescue) and, whatever
+#     comes of that, turns this console into a plain text login.
+#
+# Not `set -e`: nothing here may stop the script before one of the two.
+set -u
 
-export XDG_CURRENT_DESKTOP=LumeOS
-export XDG_SESSION_TYPE=wayland
-export ICED_PRESENT_MODE=fifo
-export COSMIC_DISABLE_DIRECT_SCANOUT=1
-export COSMIC_DISABLE_OVERLAY_SCANOUT=1
+LIB=${LUME_GREETER_LIB:-/usr/local/lib/lumeos}
+ETC=${LUME_GREETER_ETC:-/etc/lumeos/greeter}
+STATE=${LUME_GREETER_STATE:-/run/lume-greeter}
+MAX_FAILS=${LUME_GREETER_MAX_FAILS:-3}
+WINDOW=${LUME_GREETER_WINDOW:-180}
+READY_SECS=${LUME_GREETER_READY_SECS:-20}
+FAILS="$STATE/fails"
 
-# Load optional greeter defaults (wallpaper path, cursor theme/size).
-if [[ -f /etc/lumeos/greeter.env ]]; then
-    # shellcheck disable=SC1091
-    source /etc/lumeos/greeter.env
-fi
+say() { echo "lume-greeter-session: $*" >&2; }
 
-# Resolve a cursor theme that actually exists on this system (fall back to Adwaita).
-_has_cursor_theme() {
-    local theme="$1" d
-    for d in /usr/share/icons /usr/local/share/icons; do
-        if [[ -d "$d/$theme/cursors" ]]; then
-            return 0
-        fi
-    done
-    return 1
-}
-_want_cursor="${XCURSOR_THEME:-MacTahoe-shadow}"
-if ! _has_cursor_theme "$_want_cursor"; then
-    if _has_cursor_theme "Adwaita"; then
-        _want_cursor="Adwaita"
-    else
-        _want_cursor="default"
-    fi
-fi
-export XCURSOR_THEME="$_want_cursor"
-export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
-
-# Never rely on $HOME being writable: Arch/CachyOS greetd creates user `greeter`
-# with HOME=/, which breaks `mkdir -p "$HOME/.config/..."` under `set -e`.
-if [[ -z "${XDG_CONFIG_HOME:-}" ]]; then
-    if [[ -n "${HOME:-}" && "$HOME" != "/" && -d "$HOME" && -w "$HOME" ]]; then
-        export XDG_CONFIG_HOME="$HOME/.config"
-        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
-        export XDG_STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
-    else
-        if [[ -d /var/cache/lume-greeter && -w /var/cache/lume-greeter ]]; then
-            _GREETER_BASE="/var/cache/lume-greeter"
-        elif [[ -d /var/lib/lume-greeter && -w /var/lib/lume-greeter ]]; then
-            _GREETER_BASE="/var/lib/lume-greeter"
-        elif [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" && ! -L "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" && -w "$XDG_RUNTIME_DIR" && ! -k "$XDG_RUNTIME_DIR" ]]; then
-            _GREETER_BASE="$XDG_RUNTIME_DIR/lume-greeter"
-        else
-            _GREETER_BASE="$(mktemp -d /tmp/lume-greeter.XXXXXX)"
-            if [[ ! -d "$_GREETER_BASE" || -L "$_GREETER_BASE" || ! -O "$_GREETER_BASE" ]]; then
-                echo "lume-greeter-session: refusing unsafe runtime directory: $_GREETER_BASE" >&2
-                exit 1
-            fi
-        fi
-        export HOME="$_GREETER_BASE"
-        export XDG_CONFIG_HOME="$_GREETER_BASE/config"
-        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$_GREETER_BASE/cache}"
-        export XDG_STATE_HOME="${XDG_STATE_HOME:-$_GREETER_BASE/state}"
-    fi
-fi
-
-# Seed saved monitor layout + cursor theme into greeter's XDG_CONFIG_HOME so
-# 4K fractional scale and multi-monitor 2D arrangement match the user's desktop.
-GREETER_CFG="$XDG_CONFIG_HOME"
-mkdir -p "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1" \
-         "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1" \
-         "$GREETER_CFG/lumeos" \
-         "${XDG_CACHE_HOME:-$GREETER_CFG/cache}" \
-         "${XDG_STATE_HOME:-$GREETER_CFG/state}"
-
-printf '"%s"\n' "$XCURSOR_THEME" > "$GREETER_CFG/cosmic/com.system76.CosmicTheme.Dark/v1/cursor_theme"
-printf '%s\n' "$XCURSOR_SIZE" > "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/cursor_size"
-
-if [[ -f /etc/lumeos/outputs.ron ]]; then
-    cp -f /etc/lumeos/outputs.ron "$GREETER_CFG/cosmic/com.system76.CosmicComp/v1/outputs" 2>/dev/null || true
-fi
-
-_find_bin() {
-    local name="$1" p
-    for p in "/usr/local/bin/$name" "/usr/bin/$name" "$(command -v "$name" 2>/dev/null || true)"; do
-        if [[ -n "$p" && -x "$p" ]]; then
-            printf '%s\n' "$p"
-            return 0
-        fi
-    done
-    echo "lume-greeter-session: missing executable $name" >&2
-    return 1
+fails_now() {
+    local now t n=0
+    now=$(date +%s)
+    while read -r t; do
+        [[ "$t" =~ ^[0-9]+$ ]] && (( now - t < WINDOW && t <= now )) && n=$((n + 1))
+    done < <(cat "$FAILS" 2>/dev/null)
+    echo "$n"
 }
 
-LUME_COMP="$(_find_bin lume-comp)"
-LUME_GREETER="$(_find_bin lume-greeter)"
+text_login() {
+    say "falling back to the text login"
+    : > "$STATE/rescue" 2>/dev/null
+    printf '\n  LumeOS could not show its login screen.\n'
+    printf '  Log in here with your user name and password.\n\n'
+    local session
+    session=$(cat "$ETC/session" 2>/dev/null)
+    exec agreety --cmd "${session:-/bin/bash}"
+}
 
-exec "$LUME_COMP" "$LUME_GREETER"
+if (( $(fails_now) >= MAX_FAILS )); then
+    text_login
+fi
+
+# ---- the environment of the login screen's own lume-comp ----
+export XDG_CURRENT_DESKTOP=LumeOS XDG_SESSION_TYPE=wayland ICED_PRESENT_MODE=fifo
+export COSMIC_DISABLE_DIRECT_SCANOUT=1 COSMIC_DISABLE_OVERLAY_SCANOUT=1 COSMIC_DISABLE_XWAYLAND=1
+# Made anew every time: a broken file there cannot outlive a restart.
+BASE="${XDG_RUNTIME_DIR:-$STATE}/lume-greeter"
+rm -rf "$BASE"
+mkdir -p "$BASE/config/cosmic" "$BASE/config/lumeos" "$BASE/cache" "$BASE/state/cosmic-comp"
+export HOME="$BASE" XDG_CONFIG_HOME="$BASE/config" XDG_CACHE_HOME="$BASE/cache" XDG_STATE_HOME="$BASE/state"
+export LUME_GREETER_LAST_SESSION="${LUME_GREETER_KEEP:-/var/lib/lume-greeter/_state}/last-session"
+COSMIC="$XDG_CONFIG_HOME/cosmic"
+COMP="$COSMIC/com.system76.CosmicComp/v1"
+MODE="$COSMIC/com.system76.CosmicTheme.Mode/v1"
+mkdir -p "$COMP" "$MODE"
+
+echo true > "$MODE/is_dark"
+# The popups' material as the owner has it (22/12): transparency 45 %, blur 60 %.
+if [[ -r "$ETC/settings.json" ]]; then
+    cp "$ETC/settings.json" "$XDG_CONFIG_HOME/lumeos/settings.json"
+else
+    printf '%s\n' '{"theme":"dark","blur_enabled":true,"popup_transparency":0.55,"popup_blur_strength":6,"ui_font":"SF Pro Text"}' \
+        > "$XDG_CONFIG_HOME/lumeos/settings.json"
+fi
+[[ -r "$ETC/outputs.ron" ]] && cp "$ETC/outputs.ron" "$XDG_STATE_HOME/cosmic-comp/outputs.ron"
+# The shell's fonts, where fontconfig looks for the user's own.
+export XDG_DATA_HOME="$BASE/data"
+mkdir -p "$XDG_DATA_HOME"
+[[ -d "$ETC/fonts" ]] && ln -sfn "$ETC/fonts" "$XDG_DATA_HOME/fonts"
+
+# ---- the keyboard the password is typed on ----
+# keyboard: LAYOUT, VARIANT, MODEL and OPTIONS, one per line.
+layout='' variant='' model='' options=''
+if [[ -r "$ETC/keyboard" ]]; then
+    { read -r layout; read -r variant; read -r model; read -r options; } < "$ETC/keyboard"
+fi
+[[ -d "$ETC/xkb" ]] && export XKB_CONFIG_EXTRA_PATH="$ETC/xkb"
+if [[ -z "$layout" ]] || ! xkbcli compile-keymap --test --layout "$layout" --variant "$variant" \
+        --model "${model:-pc105}" --options "$options" >/dev/null 2>&1; then
+    say "keyboard '$layout($variant)' is missing or does not compile: using br-abnt2"
+    layout=br variant='' model=abnt2 options=''
+    export LUME_GREETER_NOTICE="Your keyboard layout did not load: using BR ABNT2"
+fi
+clean() { printf '%s' "${1//[^A-Za-z0-9_,:()+-]/}"; }
+opts=None
+[[ -n "$options" ]] && opts="Some(\"$(clean "$options")\")"
+cat > "$COMP/xkb_config" <<EOF
+(rules: "", model: "$(clean "${model:-pc105}")", layout: "$(clean "$layout")", variant: "$(clean "$variant")", options: $opts, repeat_delay: 400, repeat_rate: 35)
+EOF
+
+cursor=$(cat "$ETC/cursor" 2>/dev/null)
+[[ -n "$cursor" && -d "/usr/share/icons/$cursor/cursors" ]] || cursor=Adwaita
+export XCURSOR_THEME="$cursor" XCURSOR_SIZE=24
+
+# ---- run it, watched ----
+READY="$BASE/ready"
+export LUME_GREETER_READY="$READY"
+"$LIB/lume-comp" "$LIB/lume-greeter" --greetd &
+pid=$!
+trap 'kill "$pid" 2>/dev/null; wait "$pid"; exit 0' TERM HUP INT
+
+deadline=$((SECONDS + READY_SECS))
+hung=0
+while kill -0 "$pid" 2>/dev/null && [[ ! -e "$READY" ]]; do
+    if (( SECONDS >= deadline )); then
+        say "no login screen after ${READY_SECS}s: stopping it"
+        hung=1
+        kill "$pid" 2>/dev/null
+        for _ in {1..30}; do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+        kill -KILL "$pid" 2>/dev/null
+        break
+    fi
+    sleep 0.2
+done
+wait "$pid"
+rc=$?
+
+# Only lume-greeter saying that somebody logged in is a success: a screen that
+# just went away, even with status 0, would leave greetd starting it forever.
+if (( hung == 0 )) && [[ "$(cat "$READY" 2>/dev/null)" == login ]]; then
+    rm -f "$FAILS"
+    exit 0
+fi
+say "the login screen ended with status $rc and no login"
+# A failure that cannot be counted would never add up to the text login.
+{ date +%s >> "$FAILS"; } 2>/dev/null || text_login
+(( $(fails_now) >= MAX_FAILS )) && text_login
+# greetd ends with this script and systemd starts it again (RestartSec=1).
+exit 1

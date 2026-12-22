@@ -209,15 +209,6 @@ prepare() {
   host_target="$(rustc -vV | sed -n 's/host: //p')"
 
   cargo fetch --locked --target "${host_target}"
-
-  # apps/lume-greeter is a standalone workspace outside the root Cargo.toml
-  if [[ -f apps/lume-greeter/Cargo.toml ]]; then
-    if [[ -f apps/lume-greeter/Cargo.lock ]]; then
-      cargo fetch --locked --manifest-path apps/lume-greeter/Cargo.toml --target "${host_target}"
-    else
-      cargo fetch --manifest-path apps/lume-greeter/Cargo.toml --target "${host_target}"
-    fi
-  fi
 }
 
 build() {
@@ -225,14 +216,6 @@ build() {
   export CARGO_TARGET_DIR="${srcdir}/target"
 
   cargo build --frozen --release --workspace
-
-  if [[ -f apps/lume-greeter/Cargo.toml ]]; then
-    local greeter_flags=(--offline --release --manifest-path apps/lume-greeter/Cargo.toml)
-    if [[ -f apps/lume-greeter/Cargo.lock ]]; then
-      greeter_flags+=(--locked)
-    fi
-    cargo build "${greeter_flags[@]}"
-  fi
 }
 
 package() {

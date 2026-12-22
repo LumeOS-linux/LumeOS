@@ -1,0 +1,8 @@
+// The power buttons of the login screen. Without this, logind asks for an
+// administrator while somebody else's session (or lingering manager) exists.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "greeter" && subject.local && subject.active &&
+        /^org\.freedesktop\.login1\.(suspend|reboot|power-off)(-multiple-sessions)?$/.test(action.id)) {
+        return polkit.Result.YES;
+    }
+});
