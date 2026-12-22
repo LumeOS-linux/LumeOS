@@ -74,9 +74,48 @@ WRAPPERS = SHELLS | {
 }
 INTERPRETERS = re.compile(r"^(node|nodejs|bun|deno|python[0-9.]*|pypy[0-9.]*|ruby|perl|php[0-9.]*|lua(jit)?|java|Rscript|dotnet|mono|gjs|osascript|tsx|ts-node)$")
 CHROMIUMS = {"chrome", "chromium", "electron", "brave", "msedge", "vivaldi-bin", "opera", "thorium", "code", "slack", "discord", "obsidian", "spotify"}
-# processes the session needs that are not launchers: the buses, the user manager's PAM half,
-# the X server of X11 apps (comm is the kernel's 15-character cut: "dbus-broker-lau")
-SESSION_COMMS = {n[:15] for n in ("dbus-broker", "dbus-daemon", "dbus-broker-launch", "(sd-pam)", "Xwayland")}
+# The pieces of the session: ending one takes the shell or the lock screen away, or cuts every app
+# off its bus. Most run in scopes of their own (lume-ui.slice), so the unit does not tell. A script
+# goes by its name without the extension. This is the one list: whoever greys a button reads it
+# here. It is lume-comp's PIECES (src/lume/app_scope.rs) but for the compositor itself, found by
+# its place in the tree, and for commands (systemd-run...); scripts/check-session-pieces.py tells
+# when the two part.
+SESSION_PIECES = set("""
+lock
+hyprlock
+swaylock
+gtklock
+lume-lock
+lume-lock-session
+lume-greeter
+lume-idle
+swayidle
+hypridle
+lume-bar
+lume-desktop
+lume-hints
+lume-dived
+lume-launcherd
+lume-session
+lume-session-comp
+lume-session-inner
+lume-polkit-agent
+polkit-gnome-authentication-agent-1
+polkit-kde-authentication-agent-1
+polkit-mate-authentication-agent-1
+hyprpolkitagent
+lxpolkit
+Xwayland
+dbus-broker
+dbus-broker-launch
+dbus-daemon
+dbus-launch
+swaybg
+cosmic-bg
+(sd-pam)
+""".split())
+# comm is the kernel's 15-character cut: "dbus-broker-lau"
+SESSION_COMMS = {n[:15] for n in SESSION_PIECES}
 # ...and the units (cgroup leaf) whose processes the session cannot lose: the user manager
 # (init.scope: systemd --user, (sd-pam)), the login session's scope (uwsm's launcher and its
 # signal handler), the buses, uwsm's session units (ending wayland-session-bindpid@ logs
@@ -482,9 +521,23 @@ class Monitor:
         a = self.argv(p)
         return p.comm in SHELLS or (bool(a) and os.path.basename(a[0].split(" ", 1)[0]) in SHELLS)
 
+    def piece(self, p):
+        """One of SESSION_PIECES, by its name or, run by a shell, by its script's."""
+        if p.comm in SESSION_COMMS:
+            return True
+        a = self.argv(p)
+        word = os.path.basename(a[0]) if a else ""
+        if word in SHELLS and len(a) > 1:
+            word = os.path.basename(a[1])
+        return word.removesuffix(".sh") in SESSION_PIECES
+
     def session_part(self, p):
-        """The session itself: ending it logs out or cuts every app off its bus."""
-        return p.comm in SESSION_COMMS or SESSION_UNIT.match(self.cgroup(p).rsplit("/", 1)[-1]) is not None
+        """The session itself: ending it logs out, takes the shell or the lock screen away or
+        cuts every app off its bus."""
+        return self.piece(p) or SESSION_UNIT.match(self.unit(p)) is not None
+
+    def unit(self, p):
+        return self.cgroup(p).rsplit("/", 1)[-1]
 
     def electron_app(self, a):
         for x in a[1:]:
@@ -652,28 +705,23 @@ class Monitor:
             return q.comm in SHELLS and par is not None and par.comm in TERMINALS
 
         def root_of(p):
-            path = []
-            cur = p
-            while True:
-                if cur.root is not None:
-                    r = cur.root
+            chain, seen = [p], {p.pid}
+            while chain[-1].pid not in launchers:
+                par = procs.get(chain[-1].ppid)
+                if par is None or par.pid in launchers or par.pid in seen \
+                        or is_terminal_shell(par):       # a job run from a terminal's shell
                     break
-                if cur.pid in launchers:
-                    r = cur
-                    break
-                par = procs.get(cur.ppid)
-                if par is None or cur.ppid in launchers:
-                    r = cur
-                    break
-                if is_terminal_shell(par):       # a job run from a terminal's shell
-                    r = cur
-                    break
-                path.append(cur)
-                cur = par
-            for q in path:
-                q.root = r
-            cur.root = r
-            return r
+                chain.append(par)
+                seen.add(par.pid)
+            # below a piece of the session a unit is an app of its own: Settings, which the bar
+            # started, is no part of the bar, nor the bar of the script that starts them all
+            if any(self.piece(q) for q in chain):
+                same = 1
+                while same < len(chain) and self.unit(chain[same]) == self.unit(p):
+                    same += 1
+                del chain[same:]
+            p.root = chain[-1]
+            return p.root
 
         groups = {}
         for p in procs.values():
@@ -749,7 +797,9 @@ class Monitor:
         # a service run by a shell script is named after its unit, not a child ("sleep", "pactl")
         if kind == "service" and self.is_shell(r):
             name = re.sub(r"(@[^.]*)?\.(service|scope)$", "", unit) or name
-        protected = r.pid in self.launchers or self.session_part(r) \
+        # a shell that keeps a piece running is a part of it
+        keeps = not host and self.is_wrapper(r) and any(m.ppid == r.pid and self.piece(m) for m in members)
+        protected = r.pid in self.launchers or self.session_part(r) or keeps \
             or self.compositor in out["pids"] or SHELL_PID in out["pids"]
         # the main process decides: a job that runs sudo for a moment stays the user's (the root-owned
         # child is refused when signalled, like any process of another user)
