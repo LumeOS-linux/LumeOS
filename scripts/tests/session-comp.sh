@@ -1047,7 +1047,7 @@ exit 0
     )
     assert srun_desk != srun_ok
 
-    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop"):
+    def desktop_case(name: str, body: str, with_sock: bool = True, prog: str = "lume-desktop", short=()):
         inner, env, rec, fbin = setup_ui_slice(name, srun_desk)
         runs = rec / "desktop_runs.log"
         (fbin / prog).write_text(
@@ -1055,6 +1055,12 @@ exit 0
         )
         (fbin / prog).chmod(0o755)
         env["WAYLAND_DISPLAY"] = "wayland-t"
+        if short:
+            text = inner.read_text()
+            for a, b in short:
+                assert text.count(a) == 1, a
+                text = text.replace(a, b)
+            inner.write_text(text)
         if with_sock:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
@@ -1120,11 +1126,21 @@ exit 0
     assert len(runs.read_text().split()) == 1, "lume-bar restarted without a Wayland socket"
     stop_session(proc, pids, "bar_nowl")
 
-    proc, pids, rec, runs, blog = desktop_case("bar_loop", "exit 1", prog="lume-bar")
-    desktop_runs(runs, 6, 9.0); time.sleep(1.5)
-    assert len(runs.read_text().split()) == 6, f"lume-bar's loop not capped: {runs.read_text().split()}"
-    assert "lume-bar exited with 1, 5 restarts in a minute; giving up" in blog.read_text(), blog.read_text()
+    proc, pids, rec, runs, blog = desktop_case("bar_loop", "exit 1", prog="lume-bar", short=[("rest sleep 30", "rest sleep 3")])
+    desktop_runs(runs, 6, 9.0); time.sleep(2)
+    assert len(runs.read_text().split()) == 6, f"lume-bar's loop does not slow down: {runs.read_text().split()}"
+    slow = "lume-bar exited with 1, 5 restarts in a minute; now one every 30 s"
+    assert slow in blog.read_text(), blog.read_text()
+    desktop_runs(runs, 8, 9.0)
+    assert blog.read_text().count("lume-session: ") == 6, "the slow retries fill the log: " + blog.read_text()
     stop_session(proc, pids, "bar_loop")
+
+    # Slow, it stays slow while the bar does not last (a minute, here 5 s); once it did, a fall is as the first.
+    proc, pids, rec, runs, blog = desktop_case("bar_lasts", "if (( n < 8 )); then exit 1; fi\nif (( n == 8 )); then sleep 6; exit 1; fi\nexec sleep 60",
+        prog="lume-bar", short=[("rest sleep 30", "rest sleep 3"), ("SECONDS - since >= 60", "SECONDS - since >= 5"), ("SECONDS - ran )) -ge 60", "SECONDS - ran )) -ge 5")])
+    last = desktop_runs(runs, 9, 30.0)[8]
+    assert blog.read_text().rstrip().endswith("lume-bar exited with 1; restarting"), blog.read_text()
+    stop_session(proc, pids, "bar_lasts", [last])
 
     # Another bar: a real program of that name, as /proc sees it. `echo` stays, with any argument,
     # while nobody reads what it wrote.
@@ -1173,7 +1189,7 @@ exit 0
     assert other.poll() is None, "the other bar was killed"
     other.kill(); other.wait()
     for s in wl_socks: s.close()
-    print("[OK] lume-bar: comes back from any exit, 5 a minute, never beside another of this session, and does not hold its end")
+    print("[OK] lume-bar: comes back from any exit, after 5 in a minute every 30 s, never beside another of this session, and does not hold its end")
 
     # 11. Optional clean-install hooks:
     #     11a) lume-firstboot-setup runs once before lume-comp (after settings.json seed),
