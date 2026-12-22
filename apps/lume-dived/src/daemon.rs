@@ -59,8 +59,6 @@ use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
 };
 use crate::brake::{Action, Brake, HeldLease};
-#[cfg(test)]
-use crate::brake::Touch;
 use crate::peer::Peer;
 use crate::worker_pool::WarmWorkerPool;
 
@@ -2710,6 +2708,7 @@ async fn show_looking(shared: &Arc<Mutex<SharedState>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
     use lume_dive_core::config::GEMINI_OFF;
     use lume_wm::{WmWindow, WmWorkspace};
@@ -3090,6 +3089,31 @@ mod tests {
         while let Ok(event) = events.try_recv() {
             assert!(!matches!(event, DaemonEvent::TurnFinished { .. }), "{event:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_password_manager_that_takes_the_focus_between_two_steps_is_left_alone() {
+        let (sock, seen) = fake_comp("passwords", "ok");
+        let shared = acting(&sock);
+        let field = crate::scene::tests::element("Senha", 0.0, 0.0, false);
+        let touch = |touch| Action::Element { element: &field, touch };
+        // The whole batch runs in one task: its second step meets the new window.
+        let (first, second) = as_task(&shared, async {
+            let first = dispatch_ops(&shared, &key()).await;
+            {
+                let mut st = shared.lock().await;
+                st.wm_state.windows = vec![window("2", "org.keepassxc.KeePassXC", (0, 0, 800, 600), true)];
+                st.wm_state.focused_window = Some("2".into());
+            }
+            let mut second = Vec::new();
+            for action in [touch(Touch::Focus), touch(Touch::Reveal), Action::Input(&key())] {
+                second.push(Brake::admit(&shared, &action).await.unwrap_err());
+            }
+            (first, second)
+        })
+        .await;
+        assert_eq!((first, inputs(&seen)), (Ok("lume-comp"), 1));
+        assert!(second.iter().all(|why| why.contains("sensitive-app blocklist")), "{second:?}");
     }
 
     #[tokio::test]

@@ -21,6 +21,8 @@ mod router;
 mod scene;
 mod scribe;
 mod session;
+#[cfg(test)]
+mod sources;
 mod speaker;
 mod trace;
 mod tray;

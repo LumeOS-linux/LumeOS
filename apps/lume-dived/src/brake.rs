@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lume_dive_core::safety::AGENTS_OFF;
+use lume_dive_core::safety::{AGENTS_OFF, is_window_blocked};
 use lume_wm::lume_comp::{DiveLeaseClient, LumeCompBackend};
 use lume_wm::{DiveInputOp, WmAction};
 use tokio::sync::Mutex;
@@ -129,6 +129,9 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
             let wm = &st.wm_state;
             let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
             let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
+            if let Some(front) = front.filter(|w| is_window_blocked(&w.app_id, &w.title, &st.config)) {
+                return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
+            }
             // An app that only takes no orders may still scroll.
             let why = front.and_then(hands_off).filter(|why| !(*touch == Touch::Reveal && *why == AGENTS_OFF));
             why.map_or(Ok(None), |why| Err(why.into()))
@@ -167,32 +170,81 @@ impl HeldLease {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use crate::sources::{code_in, without_tests};
+
+    /// What may start a process, by file and how many times. Which programs they are is for
+    /// `nothing_else_in_dive_starts_a_model`; the apps the user asks for start here, in `Brake::start`.
+    const SPAWNS: [(&str, usize); 9] = [
+        ("aim.rs", 1),
+        ("brain.rs", 1),
+        ("brake.rs", 1),
+        ("ears.rs", 2),
+        ("engine.rs", 1),
+        ("review.rs", 1),
+        ("speaker.rs", 1),
+        ("tray.rs", 1),
+        ("worker_pool.rs", 1),
+    ];
+
+    /// Every place of `code` that acts without asking the brake.
+    fn around(name: &str, code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let lines: Vec<&str> = code.lines().collect();
+        for (at, line) in lines.iter().enumerate() {
+            let mut bad = |why: &str| found.push(format!("{name}:{}: {why}: {}", at + 1, line.trim()));
+            if ["\"DoAction\"", "uinput", "\"wtype\""].iter().any(|way| line.contains(way)) {
+                bad("another way out");
+            }
+            // However it is called: of the backend, of the lease, or free in `lume_comp`.
+            let calls = ["send_action", "send_input", "spawn_exec_command", "try_exec_", "lume_comp::start", "Command::spawn"];
+            if name != "brake.rs" && calls.iter().any(|call| line.contains(call)) {
+                bad("goes around brake.rs");
+            }
+            // What the accessibility tree does needs the check on the line before it.
+            if (line.contains("\"GrabFocus\"") || line.contains("\"ScrollTo\""))
+                && !at.checked_sub(1).is_some_and(|before| lines[before].contains("brake.check()"))
+            {
+                bad("no brake");
+            }
+        }
+        let tight: String = code.split_whitespace().collect();
+        let times = |call: &str| tight.matches(call).count();
+        let spawns = SPAWNS.iter().find(|(file, _)| *file == name).map_or(0, |(_, times)| *times);
+        if times(".spawn()") != spawns {
+            found.push(format!("{name}: starts {} processes, not {spawns}", times(".spawn()")));
+        }
+        // An app has one way to open, and the controls two: a step takes them, and the Esc waits with them.
+        let (apps, leases) = if name == "daemon.rs" { (2, 2) } else { (0, 0) };
+        if times("app_command(") != apps || times("DiveLeaseClient::acquire") != leases {
+            found.push(format!("{name}: opens an app or takes the controls by itself"));
+        }
+        found
+    }
 
     #[test]
     fn nothing_acts_around_the_brake() {
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut read = 0;
-        for file in std::fs::read_dir(src).unwrap().flatten() {
-            let name = file.file_name().to_string_lossy().into_owned();
-            if name == "brake.rs" || !name.ends_with(".rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(file.path()).unwrap();
-            let code = text.split("mod tests {").next().unwrap();
-            let lines: Vec<&str> = code.lines().collect();
-            read += 1;
-            for (at, line) in lines.iter().enumerate() {
-                assert!(!["\"DoAction\"", "uinput", "\"wtype\""].iter().any(|way| line.contains(way)), "{name}:{}: another way out", at + 1);
-                let around = [".send_action(", ".send_input_to(", ".send_input("].iter().any(|call| line.contains(call))
-                    || name == "daemon.rs" && line.contains("cmd.spawn()");
-                assert!(!around, "{name}:{}: goes around brake.rs: {}", at + 1, line.trim());
-                // What the accessibility tree does needs the check on the line before it.
-                if line.contains("\"GrabFocus\"") || line.contains("\"ScrollTo\"") {
-                    assert!(lines[at - 1].contains("brake.check()"), "{name}:{}: no brake: {}", at + 1, line.trim());
-                }
-            }
+        let found: Vec<String> = code_in("src").iter().flat_map(|(name, code)| around(name, code)).collect();
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn what_acts_after_code_only_tests_have_is_found() {
+        for bad in [
+            "comp.send_action(close).await",
+            "lume_comp::send_action_blocking(close)",
+            "lease.send_input(ops).await",
+            "LumeCompBackend::send_action(&comp, close)",
+            "anything.spawn()",
+            "app_command(&bin)?\n        .spawn()",
+            "app_command(&bin)?.status()",
+            "Command::spawn(&mut anything)",
+            "DiveLeaseClient::acquire_at(&socket)",
+            "node.call(\"GrabFocus\", &())",
+        ] {
+            let text = format!("#[cfg(test)]\nuse x;\n#[cfg(test)]\nmod tests {{\n    {bad};\n}}\n");
+            assert!(around("look.rs", &without_tests(&text)).is_empty(), "a test may: {bad}");
+            let text = format!("{text}fn f() {{\n    {bad};\n}}\n");
+            assert!(!around("look.rs", &without_tests(&text)).is_empty(), "{bad}");
         }
-        assert!(read > 20, "the sources are there");
     }
 }

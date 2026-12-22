@@ -154,6 +154,7 @@ fn empty_dir_at(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::sources::{code_in, without_tests};
     use std::time::Duration;
 
     /// A CLI that writes down how it was started and answers "ok".
@@ -335,41 +336,63 @@ pub(crate) mod tests {
         assert!(done, "the turn ends by itself");
     }
 
+    /// Every program Dive starts, by file; a new one must be looked at before it is added here.
+    const PROGRAMS: [(&str, &str); 10] = [
+        ("model_cli.rs", "bin"),
+        ("capture.rs", "\"grim\""),
+        ("daemon.rs", "bin"), // an app, chosen by `open::plan`
+        ("daemon.rs", "\"systemd-run\""),
+        ("ears.rs", "\"pw-record\""),
+        ("ears.rs", "\"pipewire\""),
+        ("ears.rs", "\"pw-dump\""),
+        ("speaker.rs", "\"pw-play\""),
+        ("tray.rs", "\"systemctl\""),
+        ("hud/main.rs", "\"systemctl\""), // the daemon: start and quit
+    ];
+
+    /// The programs `code` starts, or what it may not do.
+    fn programs_of(name: &str, code: &str) -> Result<Vec<String>, String> {
+        if code.contains(&["--dangerously", "-skip-permissions"].concat()) {
+            return Err(format!("{name} skips the permission checks"));
+        }
+        if name != "model_cli.rs" && code.contains("resolved_bin(") {
+            return Err(format!("{name} looks for a model CLI by itself"));
+        }
+        let programs = code.split("Command::new(").skip(1).map(|call| call.split(')').next().unwrap().to_string());
+        programs
+            .map(|program| {
+                let known = PROGRAMS.contains(&(name, program.as_str()));
+                if known { Ok(program) } else { Err(format!("{name} starts {program}")) }
+            })
+            .collect()
+    }
+
     #[test]
     fn nothing_else_in_dive_starts_a_model() {
-        // every program Dive starts, by file; a new one must be looked at before it is added here
-        const PROGRAMS: [(&str, &str); 10] = [
-            ("model_cli.rs", "bin"),
-            ("capture.rs", "\"grim\""),
-            ("daemon.rs", "bin"), // an app, chosen by `open::plan`
-            ("daemon.rs", "\"systemd-run\""),
-            ("ears.rs", "\"pw-record\""),
-            ("ears.rs", "\"pipewire\""),
-            ("ears.rs", "\"pw-dump\""),
-            ("speaker.rs", "\"pw-play\""),
-            ("tray.rs", "\"systemctl\""),
-            ("main.rs", "\"systemctl\""), // the HUD: quit
-        ];
-        let forbidden = ["--dangerously", "-skip-permissions"].concat();
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut seen = 0;
-        for dir in [root.join("src"), root.join("../lume-dive/src")] {
-            for entry in std::fs::read_dir(dir).unwrap().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let text = std::fs::read_to_string(entry.path()).unwrap();
-                let code = text.split("#[cfg(test)]\n").next().unwrap();
-                assert!(!code.contains(&forbidden), "{name} skips the permission checks");
-                if name != "model_cli.rs" {
-                    assert!(!code.contains("resolved_bin("), "{name} looks for a model CLI by itself");
-                }
-                for call in code.split("Command::new(").skip(1) {
-                    let program = call.split(')').next().unwrap();
-                    assert!(PROGRAMS.contains(&(name.as_str(), program)), "{name} starts {program}");
-                    seen += 1;
-                }
-            }
+        let mut seen = Vec::new();
+        let hud = code_in("../lume-dive/src").into_iter().map(|(name, code)| (format!("hud/{name}"), code));
+        for (name, code) in code_in("src").into_iter().chain(hud) {
+            seen.extend(programs_of(&name, &code).unwrap().into_iter().map(|program| (name.clone(), program)));
         }
-        assert!(seen >= 10, "the search found {seen} programs");
+        for (file, program) in PROGRAMS {
+            assert!(seen.iter().any(|(f, p)| f == file && p == program), "{program} was not found in {file}: is it read?");
+        }
+        for (name, code) in code_in("../../crates/lume-dive-core/src") {
+            // where `resolved_bin` is written, and no more than that
+            let code = code.replace("pub fn resolved_bin(", "");
+            assert_eq!(programs_of(&name, &code), Ok(vec![]), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_model_started_after_code_only_tests_have_is_found() {
+        let flag = ["--dangerously", "-skip-permissions"].concat();
+        for bad in ["Command::new(\"claude\")", "resolved_bin(x)", flag.as_str()] {
+            let text = format!("#[cfg(test)]\nuse x;\n#[cfg(test)]\nmod tests {{\n    {bad};\n}}\n");
+            assert_eq!(programs_of("daemon.rs", &without_tests(&text)), Ok(vec![]), "a test may");
+            let text = format!("{text}fn f() {{\n    {bad};\n}}\n");
+            assert!(programs_of("daemon.rs", &without_tests(&text)).is_err(), "{bad}");
+        }
     }
 
     #[test]
