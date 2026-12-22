@@ -131,6 +131,7 @@ impl TurnGuard {
         if self.failures >= MAX_FAILURES {
             if closes_menu && self.escape == Escape::Left {
                 self.escape = Escape::Going;
+                self.batches += 1;
                 return Ok(());
             }
             let why = self.last.as_ref().and_then(|l| l.error.as_deref()).unwrap_or("unknown reason");
@@ -1932,6 +1933,7 @@ async fn steps_now(
         }
     }
 
+    let sent_before = { shared.lock().await.sent() };
     let mut report = Report::default();
     let mut hand = Hand::default();
     // Who thinks between looking and acting may find another window in front. Pointing at a place, or scrolling there,
@@ -2130,7 +2132,12 @@ async fn steps_now(
         // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
         guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
     } else {
-        st.guard(actor).record(LastBatch {
+        let nothing = report.error.is_some() && st.sent() == sent_before;
+        let guard = st.guard(actor);
+        if nothing {
+            guard.kept_back();
+        }
+        guard.record(LastBatch {
             intent,
             screen: after.signature(),
             error: report.error.clone(),

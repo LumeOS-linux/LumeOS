@@ -3818,18 +3818,41 @@ fn clicked_name(step: &Step, scene: &Scene) -> Option<String> {
     element_of(at, scene).map(|e| e.name.clone()).or_else(|| at.text.clone()).or_else(|| at.name.clone())
 }
 
-/// Whether the request is only to open the menu that the click on `name` opened: nothing else is said in it.
-fn asks_for_the_menu(prompt: &str, name: Option<&str>) -> bool {
-    const PLAIN: &[&str] = &[
+/// How much of the request is in the menu that a click opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfMenu {
+    /// To have it open is all.
+    Open,
+    /// To know what is in it as well, which takes another look.
+    Told,
+    /// More than that, or words that nobody knows here: an open menu is not that done.
+    More,
+}
+
+/// By every word of the request, and not by the ones that say more: a verb that is not known is one of those. `name` is
+/// what was clicked.
+fn asked_of_the_menu(prompt: &str, name: &str) -> OfMenu {
+    const OPEN: &[&str] = &[
         "abre", "abra", "abrir", "clica", "clique", "clicar", "aperta", "aperte", "apertar", "toca", "toque", "mostra", "mostre", "mostrar", "open", "click", "press", "show",
         "o", "a", "os", "as", "um", "uma", "no", "na", "nos", "nas", "em", "de", "do", "da", "dos", "das", "com", "the", "on", "of", "with", "me", "pra", "para", "mim", "por", "favor", "please",
-        "menu", "botao", "direito", "esquerdo", "button", "right", "left", "contexto", "context", "opcoes", "options", "dive", "lume",
+        "menu", "botao", "direito", "esquerdo", "button", "right", "left", "contexto", "context", "opcoes", "options", "tres", "pontos", "pontinhos", "three", "dots", "mais", "more",
+        "dive", "lume",
+    ];
+    const TOLD: &[&str] = &[
+        "e", "que", "quais", "qual", "tem", "ha", "sao", "esta", "estao", "aparece", "aparecem", "nele", "dele", "la", "ali", "dentro", "diz", "diga", "dizer", "fala", "fale", "falar", "conta",
+        "conte", "contar", "lista", "liste", "listar", "le", "leia", "ler", "ve", "veja", "ver", "olha", "olhe", "olhar", "entradas", "itens", "and", "what", "which", "is", "are", "there", "in",
+        "it", "its", "has", "tell", "say", "list", "read", "see", "look", "at", "entries", "items",
     ];
     let words = |text: &str| -> Vec<String> {
         crate::router::fold_accents(text).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
     };
-    let name = name.map(words).unwrap_or_default();
-    words(prompt).iter().all(|word| PLAIN.contains(&word.as_str()) || name.contains(word))
+    let (asked, name) = (words(prompt), words(name));
+    let only = |known: &[&[&str]]| asked.iter().all(|word| name.contains(word) || known.iter().any(|known| known.contains(&word.as_str())));
+    match () {
+        () if only(&[OPEN]) => OfMenu::Open,
+        () if only(&[OPEN, TOLD]) => OfMenu::Told,
+        () => OfMenu::More,
+    }
 }
 
 /// What really happened to a request so far: the only source of its final answer.
@@ -3849,8 +3872,10 @@ struct TurnLog {
     slow_window: Option<(lume_wm::WmAction, WmState)>,
     /// See [`Waiting::in_menu`].
     in_menu: bool,
-    /// The last plan opened a menu, which is not what was asked, and left it open.
+    /// The last plan opened a menu, which is not all that was asked, and left it open.
     left_menu: bool,
+    /// And more than to know what is in it.
+    owes_an_entry: bool,
     /// Why the last plan did not get to its end.
     trouble: Option<&'static str>,
     retries: usize,
@@ -4366,8 +4391,10 @@ async fn run_plan(
         after = report.scene;
     }
     let now = { shared.lock().await.wm_state.clone() };
-    let left_menu = after.as_ref().is_some_and(|after| left_a_menu(scene, after, &now))
-        && !asks_for_the_menu(prompt, steps.last().and_then(|step| clicked_name(step, scene)).as_deref());
+    let name = steps.last().and_then(|step| clicked_name(step, scene)).unwrap_or_default();
+    let asked = asked_of_the_menu(prompt, &name);
+    let left_menu = after.as_ref().is_some_and(|after| left_a_menu(scene, after, &now)) && asked != OfMenu::Open;
+    log.owes_an_entry = left_menu && asked == OfMenu::More;
     let seen = effect != Effect::Unseen;
     // Something that only went away is the notice, not what was behind it.
     if seen && !changed.as_deref().is_some_and(|c| c.starts_with("went away: ")) && !log.owed.is_empty() {
@@ -4953,7 +4980,7 @@ async fn run_claude_skydive_loop(
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
                 // An open menu is not the request carried out, whatever the model says.
-                Some(true) | None if log.left_menu && (scene.menu_open() || scene.window_id.is_empty()) && crate::proof::asks_to_act(prompt) => {
+                Some(true) | None if log.owes_an_entry && (scene.menu_open() || scene.window_id.is_empty()) => {
                     let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
                     (false, format!("{} {MENU_LEFT}{said}", log.unconfirmed(proof)))
                 }
