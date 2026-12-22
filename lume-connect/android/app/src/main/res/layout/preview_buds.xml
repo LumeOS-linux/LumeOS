@@ -25,9 +25,9 @@
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
-                android:text="Headset"
-                android:textColor="#EBF2F6FC"
-                android:textSize="13sp" />
+                android:text="Fone"
+                android:textColor="@color/wgt_text"
+                android:textSize="12.5sp" />
 
             <LinearLayout
                 android:layout_width="wrap_content"
@@ -49,8 +49,8 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="Desktop"
-                    android:textColor="#4ED496"
+                    android:text="Computador"
+                    android:textColor="@color/wgt_ok"
                     android:textSize="11sp" />
             </LinearLayout>
         </LinearLayout>
@@ -70,9 +70,9 @@
                 android:background="@drawable/bg_seg_active"
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
-                android:text="PC"
-                android:textColor="#F8FAFF"
-                android:textSize="13sp" />
+                android:text="Computador"
+                android:textColor="#FFFFFF"
+                android:textSize="12.5sp" />
 
             <TextView
                 android:layout_width="0dp"
@@ -81,9 +81,9 @@
                 android:layout_weight="1"
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
-                android:text="Phone"
-                android:textColor="#B8E2E8F0"
-                android:textSize="13sp" />
+                android:text="Celular"
+                android:textColor="@color/wgt_sub"
+                android:textSize="12.5sp" />
 
             <TextView
                 android:layout_width="0dp"
@@ -92,8 +92,8 @@
                 android:fontFamily="sans-serif-medium"
                 android:gravity="center"
                 android:text="Tablet"
-                android:textColor="#B8E2E8F0"
-                android:textSize="13sp" />
+                android:textColor="@color/wgt_sub"
+                android:textSize="12.5sp" />
         </LinearLayout>
     </LinearLayout>
 </FrameLayout>

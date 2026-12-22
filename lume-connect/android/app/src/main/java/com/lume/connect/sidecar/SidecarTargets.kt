@@ -55,7 +55,7 @@ object SidecarTargets {
         }
         val token = storedToken.trim()
         if (token.isEmpty()) {
-            return Plan.Refuse("Lume Connect sem pareamento: pareie com o desktop primeiro")
+            return Plan.Refuse("Lume sem pareamento: pareie com o desktop primeiro")
         }
         val strangers = asked.filter { it !in known }
         if (strangers.isNotEmpty()) {

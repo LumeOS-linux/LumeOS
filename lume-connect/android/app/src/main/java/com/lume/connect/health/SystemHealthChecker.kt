@@ -10,6 +10,8 @@ import androidx.core.content.ContextCompat
 import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.shizuku.ShizukuStatus
+import com.lume.routines.migration.Handover
+import com.lume.routines.migration.HandoverState
 
 enum class CheckState { OK, WARN, ERROR }
 
@@ -31,7 +33,8 @@ data class SystemHealthReport(
 class SystemHealthChecker(
     private val context: Context,
     private val shizuku: ShizukuManager,
-    private val connection: LumeConnectionManager
+    private val connection: LumeConnectionManager,
+    private val handover: Handover
 ) {
     fun evaluate(): SystemHealthReport {
         val items = mutableListOf<HealthCheckItem>()
@@ -40,11 +43,11 @@ class SystemHealthChecker(
         // 1. Shizuku uid=2000 daemon
         items += HealthCheckItem(
             id = "shizuku",
-            title = "Shizuku (Daemon uid=2000)",
+            title = "Shizuku",
             detail = when (shizukuStatus) {
-                ShizukuStatus.READY -> "Conectado e autorizado — alimenta ClipSync, BtCtl e satélites"
-                ShizukuStatus.NEEDS_PERMISSION -> "Shizuku rodando, falta autorizar o Lume Connect"
-                ShizukuStatus.NOT_INSTALLED_OR_STOPPED -> "Shizuku parado — abra o app e toque em Iniciar"
+                ShizukuStatus.READY -> "Conectado e autorizado"
+                ShizukuStatus.NEEDS_PERMISSION -> "Em execução, falta autorizar o Lume"
+                ShizukuStatus.NOT_INSTALLED_OR_STOPPED -> "Parado: abra o app e toque em Iniciar"
             },
             state = when (shizukuStatus) {
                 ShizukuStatus.READY -> CheckState.OK
@@ -67,8 +70,8 @@ class SystemHealthChecker(
         }
         items += HealthCheckItem(
             id = "notif",
-            title = "Permissão de Notificações",
-            detail = if (hasNotif) "Ativa para manter o serviço em segundo plano" else "Necessária para o daemon persistente",
+            title = "Notificações",
+            detail = if (hasNotif) "Permitidas" else "O Lume precisa delas para ficar ativo",
             state = if (hasNotif) CheckState.OK else CheckState.ERROR,
             actionLabel = if (hasNotif) null else "Permitir"
         )
@@ -78,8 +81,8 @@ class SystemHealthChecker(
         val batteryExempt = pm.isIgnoringBatteryOptimizations(context.packageName)
         items += HealthCheckItem(
             id = "battery",
-            title = "Isenção de Bateria (One UI)",
-            detail = if (batteryExempt) "Fora da suspensão profunda" else "One UI pode derrubar a conexão em segundo plano",
+            title = "Bateria",
+            detail = if (batteryExempt) "Sem restrição em segundo plano" else "O sistema pode derrubar a conexão em segundo plano",
             state = if (batteryExempt) CheckState.OK else CheckState.WARN,
             actionLabel = if (batteryExempt) null else "Isentar"
         )
@@ -91,8 +94,8 @@ class SystemHealthChecker(
         ) == PackageManager.PERMISSION_GRANTED
         items += HealthCheckItem(
             id = "wss",
-            title = "WRITE_SECURE_SETTINGS",
-            detail = if (hasWss) "Concedida para auto-reparo e configurações do sistema" else "Recomendada para sobreviver a reboots",
+            title = "Configurações do sistema",
+            detail = if (hasWss) "Permitidas" else "Falta permissão: use Corrigir tudo",
             state = if (hasWss) CheckState.OK else CheckState.WARN
         )
 
@@ -100,8 +103,8 @@ class SystemHealthChecker(
         val hasStorage = Environment.isExternalStorageManager()
         items += HealthCheckItem(
             id = "storage",
-            title = "Acesso a Arquivos (MANAGE_EXTERNAL_STORAGE)",
-            detail = if (hasStorage) "Liberado para troca de arquivos com o PC" else "Necessário para leitura/envio de arquivos",
+            title = "Arquivos",
+            detail = if (hasStorage) "Acesso liberado" else "Falta acesso: papel de parede e arquivos não funcionam",
             state = if (hasStorage) CheckState.OK else CheckState.WARN
         )
 
@@ -109,8 +112,8 @@ class SystemHealthChecker(
         val clipOk = shizuku.clipboardMonitorActive.value
         items += HealthCheckItem(
             id = "clipsync",
-            title = "Monitor de Clipboard (IClipboard)",
-            detail = if (clipOk) "Ativo no uid=2000 (texto + imagens + senhas)" else "Aguardando Shizuku para escutar em background",
+            title = "Área de transferência",
+            detail = if (clipOk) "Acompanhando texto e imagens" else "Aguardando o Shizuku",
             state = if (clipOk) CheckState.OK else CheckState.WARN
         )
 
@@ -132,29 +135,21 @@ class SystemHealthChecker(
         val connState = connection.connectionState.value
         items += HealthCheckItem(
             id = "pc_link",
-            title = "Desktop / Relay Connection",
-            detail = "${connState.statusLabel} (${connState.transport}) — ${connState.onlineDevices.size} device(s)",
+            title = "Computador",
+            detail = if (connState.connected) "Conectado (${connState.transport}), ${connState.onlineDevices.size} aparelho(s)" else connState.statusLabel,
             state = if (connState.connected) CheckState.OK else CheckState.WARN
         )
 
-        // 8. Detected Satellite Apps
-        val satellites = listOf(
-            "com.lume.widgets" to "Lume Routines"
-        )
-        for ((pkgName, label) in satellites) {
-            val installed = runCatching {
-                context.packageManager.getPackageInfo(pkgName, 0)
-                true
-            }.getOrDefault(false)
-            if (installed) {
-                val satBattery = pm.isIgnoringBatteryOptimizations(pkgName)
-                items += HealthCheckItem(
-                    id = "sat_$pkgName",
-                    title = "Satellite: $label",
-                    detail = if (satBattery) "Installed and exempt from Doze" else "Installed — missing battery exemption",
-                    state = if (satBattery) CheckState.OK else CheckState.WARN
-                )
-            }
+        // 8. The old routines app (com.lume.widgets), while it is still on the device
+        if (handover.oldAppInstalled.value) {
+            val waiting = handover.state.value == HandoverState.WAITING
+            items += HealthCheckItem(
+                id = "old_routines",
+                title = "Rotinas no app antigo",
+                detail = if (waiting) "Ainda no Lume Routines: atualize-o para trazê-las"
+                else "Já estão no Lume: o Lume Routines pode ser desinstalado",
+                state = if (waiting) CheckState.WARN else CheckState.OK
+            )
         }
 
         val pkg = context.packageName

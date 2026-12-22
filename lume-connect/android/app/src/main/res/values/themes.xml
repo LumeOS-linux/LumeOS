@@ -4,4 +4,17 @@
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+
+    <!-- The app's own screen: the splash, then the page's colour. -->
+    <style name="Theme.Lume" parent="android:Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/lume_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowSplashScreenBackground">@color/lume_splash</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_lume_splash</item>
+        <item name="android:windowSplashScreenAnimationDuration">620</item>
+        <item name="android:windowSplashScreenBrandingImage">@drawable/ic_lume_word</item>
+    </style>
 </resources>

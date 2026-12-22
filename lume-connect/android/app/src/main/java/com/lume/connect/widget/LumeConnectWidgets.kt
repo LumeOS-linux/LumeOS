@@ -12,6 +12,8 @@ import android.view.View
 import android.widget.RemoteViews
 import com.lume.connect.LumeApp
 import com.lume.connect.R
+import com.lume.brand.R as B
+import androidx.annotation.ColorRes
 import com.lume.connect.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,9 +52,8 @@ private fun openAppIntent(context: Context, reqCode: Int): PendingIntent {
 }
 
 object LumeConnectWidgets {
-    private const val COLOR_TEXT_ON = 0xFFF6F8FD.toInt()
-    private const val COLOR_TEXT_MUTED = 0x94E2E8F0.toInt()
-    private const val COLOR_GREEN = 0xFF3CC685.toInt()
+    /** Resolved by the launcher, in its own light or dark. */
+    private fun RemoteViews.ink(id: Int, @ColorRes color: Int) = setColor(id, "setTextColor", color)
 
     fun refreshAll(context: Context) {
         val app = context.applicationContext as? LumeApp ?: return
@@ -76,24 +77,24 @@ object LumeConnectWidgets {
 
         val rv = RemoteViews(context.packageName, R.layout.widget_buds)
         val badgeText = when {
-            isPc -> "Desktop"
-            isPhone -> "Phone"
+            isPc -> "Computador"
+            isPhone -> "Celular"
             isTab -> "Tablet"
-            st.connected -> "Online"
-            else -> "Offline"
+            st.connected -> "Conectado"
+            else -> "Sem conexão"
         }
         rv.setTextViewText(R.id.buds_status_text, badgeText)
         rv.setInt(
             R.id.buds_status_pill,
             "setBackgroundResource",
-            if (st.connected) R.drawable.bg_green_pill else R.drawable.bg_muted_pill
+            if (st.connected) B.drawable.bg_green_pill else B.drawable.bg_muted_pill
         )
         rv.setViewVisibility(R.id.buds_status_dot, if (st.connected) View.VISIBLE else View.GONE)
-        rv.setTextColor(R.id.buds_status_text, if (st.connected) COLOR_GREEN else COLOR_TEXT_MUTED)
+        rv.ink(R.id.buds_status_text, if (st.connected) B.color.wgt_ok else B.color.wgt_sub)
 
         fun styleSeg(id: Int, active: Boolean) {
-            rv.setInt(id, "setBackgroundResource", if (active) R.drawable.bg_seg_active else R.drawable.bg_seg_idle)
-            rv.setTextColor(id, if (active) COLOR_TEXT_ON else COLOR_TEXT_MUTED)
+            rv.setInt(id, "setBackgroundResource", if (active) B.drawable.bg_seg_active else B.drawable.bg_seg_idle)
+            if (active) rv.setTextColor(id, Color.WHITE) else rv.ink(id, B.color.wgt_sub)
         }
         styleSeg(R.id.btn_buds_pc, isPc)
         styleSeg(R.id.btn_buds_phone, isPhone)
@@ -115,35 +116,25 @@ object LumeConnectWidgets {
         val active = cfg.clipSyncEnabled && st.connected
 
         val rv = RemoteViews(context.packageName, R.layout.widget_clipsync)
-        rv.setInt(
-            R.id.clipsync_orb,
-            "setBackgroundResource",
-            if (cfg.clipSyncEnabled) R.drawable.bg_orb_on else R.drawable.bg_orb_off
-        )
-        val transportLabel = when (st.transport) {
-            "vps" -> "WSS"
-            "tailscale" -> "Tailscale"
-            "bluetooth" -> "Bluetooth"
-            else -> "Offline"
-        }
-        rv.setTextViewText(R.id.clipsync_title, "ClipSync • Desktop")
+        rv.setInt(R.id.clipsync_icon, "setImageAlpha", if (cfg.clipSyncEnabled) 255 else 110)
+        rv.setTextViewText(R.id.clipsync_title, "Área de transferência")
         rv.setTextViewText(
             R.id.clipsync_sub,
             when {
-                !cfg.clipSyncEnabled -> "Paused • tap to resume"
-                st.connected -> "$transportLabel active • tap to pause"
-                else -> "Reconnecting…"
+                !cfg.clipSyncEnabled -> "Pausada. Toque para retomar"
+                st.connected -> "Sincronizando. Toque para pausar"
+                else -> "Reconectando…"
             }
         )
-        rv.setTextColor(R.id.clipsync_sub, if (active) Color.parseColor("#CCF2F4F7") else COLOR_TEXT_MUTED)
+        rv.ink(R.id.clipsync_sub, B.color.wgt_sub)
         rv.setInt(
             R.id.clipsync_pill,
             "setBackgroundResource",
-            if (active) R.drawable.bg_green_pill else R.drawable.bg_muted_pill
+            if (active) B.drawable.bg_green_pill else B.drawable.bg_muted_pill
         )
         rv.setViewVisibility(R.id.clipsync_dot, if (active) View.VISIBLE else View.GONE)
-        rv.setTextViewText(R.id.clipsync_badge, if (cfg.clipSyncEnabled) (if (st.connected) "ON" else "WAIT") else "OFF")
-        rv.setTextColor(R.id.clipsync_badge, if (active) COLOR_GREEN else COLOR_TEXT_MUTED)
+        rv.setTextViewText(R.id.clipsync_badge, if (cfg.clipSyncEnabled) (if (st.connected) "Ligada" else "Aguardando") else "Desligada")
+        rv.ink(R.id.clipsync_badge, if (active) B.color.wgt_ok else B.color.wgt_sub)
 
         rv.setOnClickPendingIntent(R.id.clipsync_root, widgetActionIntent(context, ConnectWidgetActions.TOGGLE_CLIPSYNC, 710))
         rv.setOnClickPendingIntent(R.id.clipsync_pill, openAppIntent(context, 711))

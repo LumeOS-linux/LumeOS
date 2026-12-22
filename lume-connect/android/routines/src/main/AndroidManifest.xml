@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <!-- Lume's: the app gives the name, the icon and the theme. -->
+    <application>
+
+        <!-- Translucent Quick Control Panel with native Android 12+ window blur -->
+        <activity
+            android:name=".ui.BlurPanelActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.LumeBlurPanel" />
+
+        <!-- Floating Glass Dropdown Popover for the Animations Widget -->
+        <activity
+            android:name=".ui.AnimTypePickerActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Theme.LumeBlurPanel" />
+
+        <service
+            android:name=".automation.LumePanelTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_lume_notification"
+            android:label="Lume Painel"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <receiver
+            android:name=".widget.WidgetActionReceiver"
+            android:exported="false" />
+
+        <!-- 6 Modular Liquid Glass Widgets with realistic previewLayout -->
+        <receiver
+            android:name=".widget.NetworkWidgetProvider"
+            android:exported="true"
+            android:label="Rede">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_network_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.AdbWifiWidgetProvider"
+            android:exported="true"
+            android:label="ADB sem fio">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_adb_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.PanelWidgetProvider"
+            android:exported="true"
+            android:label="Painel">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_panel_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.AnimationsWidgetProvider"
+            android:exported="true"
+            android:label="Animações">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_animations_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.ScreenOffWidgetProvider"
+            android:exported="true"
+            android:label="Ao apagar a tela">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_screen_off_info" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.DisplayWidgetProvider"
+            android:exported="true"
+            android:label="Tela">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_display_info" />
+        </receiver>
+    </application>
+</manifest>

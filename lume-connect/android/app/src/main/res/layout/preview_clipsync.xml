@@ -17,15 +17,14 @@
         <FrameLayout
             android:layout_width="60dp"
             android:layout_height="60dp"
-            android:layout_marginEnd="14dp"
-            android:background="@drawable/bg_orb_on">
+            android:layout_marginEnd="14dp">
 
             <ImageView
-                android:layout_width="26dp"
-                android:layout_height="26dp"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
                 android:layout_gravity="center"
                 android:contentDescription="@null"
-                android:src="@drawable/ic_w_clipsync" />
+                android:src="@drawable/ic_section_clipboard" />
         </FrameLayout>
 
         <LinearLayout
@@ -40,8 +39,8 @@
                 android:ellipsize="end"
                 android:fontFamily="sans-serif-medium"
                 android:maxLines="1"
-                android:text="ClipSync • Desktop"
-                android:textColor="#F4F7FC"
+                android:text="Área de transferência"
+                android:textColor="@color/wgt_text"
                 android:textSize="15.5sp" />
 
             <TextView
@@ -50,8 +49,8 @@
                 android:layout_marginTop="2dp"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="WSS active • tap to pause"
-                android:textColor="#B5E2E8F0"
+                android:text="Sincronizando. Toque para pausar"
+                android:textColor="@color/wgt_sub"
                 android:textSize="12.5sp" />
         </LinearLayout>
 
@@ -76,8 +75,8 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-medium"
-                android:text="ON"
-                android:textColor="#4ED496"
+                android:text="Ligada"
+                android:textColor="@color/wgt_ok"
                 android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
