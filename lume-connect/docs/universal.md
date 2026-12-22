@@ -79,6 +79,14 @@ comes online.
 Test benches: `LUME_UNIVERSAL_NET_BIND`, `LUME_UNIVERSAL_NET_PORT`,
 `LUME_UNIVERSAL_NET_ANNOUNCE`.
 
+At the end of a visit the log of `lumed` says how long the device took to
+answer: samples, median, 90th percentile and maximum, there and back
+(`visit over: round trip`). On Wi-Fi these are the signs of life the visit
+needs anyway. `hid -` answers nothing, so over the cable it takes an echo of
+its own (`adb shell cat`, four short lines a second, for the visit only), and
+that is off unless `LUME_UNIVERSAL_RTT_CABLE=1`. It is not the time until the
+screen shows it: on Wi-Fi the app answers, on the cable `cat` does.
+
 ## Configuration
 
 `~/.config/lume-connect/universal.json` (Settings > Displays will write it):

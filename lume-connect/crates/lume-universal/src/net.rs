@@ -25,6 +25,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::channel::{self, FromDevice, Reader, Sealer, Status, ToDevice, Which};
+use crate::rtt::Rtts;
 
 pub const DEFAULT_PORT: u16 = 4786;
 /// Topic of the Lume Connect bus that tells a device where this listens.
@@ -38,7 +39,7 @@ const MAX_PENDING: usize = 8;
 const QUEUE: usize = 256;
 /// During a visit the device is asked for a sign of life this often, and gone after this long
 /// without one: the pointer comes back to the desktop.
-const VISIT_PING: Duration = Duration::from_millis(250);
+pub(crate) const VISIT_PING: Duration = Duration::from_millis(250);
 const VISIT_SILENCE: Duration = Duration::from_millis(1200);
 const IDLE_PING: Duration = Duration::from_secs(25);
 const IDLE_SILENCE: Duration = Duration::from_secs(40);
@@ -398,15 +399,17 @@ async fn talk(
     let (r, mut w) = s.into_split();
     let mut reader = Reader::new(r, &keys.device);
     let mut sealer = Sealer::new(&keys.desktop);
-    let (mut visiting, mut resting) = (false, false);
+    let mut resting = false;
     let idle_ping = |resting| if resting { REST_PING } else { IDLE_PING };
+    // Of the visit under way.
+    let mut visit: Option<Rtts> = None;
     let mut heard = Instant::now();
     let mut next_ping = Instant::now() + IDLE_PING;
     let mut n = 0u32;
     let mut out = Vec::new();
     loop {
-        let silence = match (visiting, resting) {
-            (true, _) => VISIT_SILENCE,
+        let silence = match (&visit, resting) {
+            (Some(_), _) => VISIT_SILENCE,
             (_, true) => REST_SILENCE,
             _ => IDLE_SILENCE,
         };
@@ -420,18 +423,18 @@ async fn talk(
                     if !next.as_ref().is_some_and(|n| supersedes(n, &m)) {
                         match m {
                             ToDevice::Enter => {
-                                visiting = true;
+                                visit = Some(Rtts::new(peer, "wifi"));
                                 heard = Instant::now();
                                 next_ping = heard;
                             }
                             ToDevice::Leave => {
-                                visiting = false;
+                                visit = None;
                                 next_ping = Instant::now() + idle_ping(resting);
                             }
                             ToDevice::Rest(on) => {
                                 resting = on;
                                 // Back from a rest it says at once whether it is there.
-                                if !visiting {
+                                if visit.is_none() {
                                     heard = Instant::now();
                                     next_ping = if on { heard + REST_PING } else { heard };
                                 }
@@ -452,7 +455,13 @@ async fn talk(
                 let ev = match FromDevice::decode(&m?) {
                     Some(FromDevice::Status(status)) => Event::Status { peer: peer.into(), id, status },
                     Some(FromDevice::HidGone(which)) => Event::HidGone { peer: peer.into(), id, which },
-                    Some(FromDevice::Pong(_)) | None => continue,
+                    Some(FromDevice::Pong(n)) => {
+                        if let Some(v) = &mut visit {
+                            v.answered(n, heard);
+                        }
+                        continue;
+                    }
+                    None => continue,
                 };
                 if events.send(ev).await.is_err() {
                     return Ok(());
@@ -460,7 +469,11 @@ async fn talk(
             }
             _ = tokio::time::sleep_until(next_ping) => {
                 n = n.wrapping_add(1);
-                next_ping = Instant::now() + if visiting { VISIT_PING } else { idle_ping(resting) };
+                let now = Instant::now();
+                next_ping = now + if visit.is_some() { VISIT_PING } else { idle_ping(resting) };
+                if let Some(v) = &mut visit {
+                    v.asked(n, now);
+                }
                 out.clear();
                 sealer.seal(&mut out, &ToDevice::Ping(n).encode())?;
                 write_in_time(&mut w, &out).await?;

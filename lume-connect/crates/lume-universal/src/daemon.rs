@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::adb::{self, HidProc, UsbDevice};
@@ -391,6 +391,8 @@ struct Daemon {
     on_cable: Vec<UsbDevice>,
     /// Paired devices on the sealed channel, by pairing id.
     nets: HashMap<String, NetDev>,
+    /// The echo of the visit under way over the cable ([`crate::rtt`]).
+    cable_rtt: Option<(String, oneshot::Sender<()>)>,
     /// The pairing ids worth listening for.
     peers: watch::Sender<BTreeSet<String>>,
     /// A connection turned out dead, or a visit ended: which way each device
@@ -543,6 +545,7 @@ impl Daemon {
             devs: HashMap::new(),
             on_cable: Vec::new(),
             nets: HashMap::new(),
+            cable_rtt: None,
             peers: watch::channel(BTreeSet::new()).0,
             reroute: false,
             layout: Layout::default(),
@@ -1184,6 +1187,7 @@ impl Daemon {
             return;
         };
         info!(%serial, "device unlinked");
+        self.cable_rtt.take_if(|(s, _)| s == serial);
         self.state_dirty = true;
         if d.ctl.as_ref().is_some_and(Controller::visiting)
             && let Some(tx) = &d.net
@@ -1464,6 +1468,7 @@ impl Daemon {
     /// The visit of `serial` is over (`outs`: its controller's leave): its
     /// drag is cancelled first (in apply), then forgotten.
     async fn visit_ended(&mut self, serial: &str, outs: Vec<Out>) {
+        self.cable_rtt.take_if(|(s, _)| s == serial);
         // The device may have rotated meanwhile.
         self.query_size(serial, false);
         self.apply(serial, outs).await;
@@ -1475,6 +1480,13 @@ impl Daemon {
         self.catch_down(serial);
         // A better way may have come meanwhile.
         self.reroute = true;
+    }
+
+    /// Times a visit over the cable, when asked to.
+    fn measure_cable(&mut self, serial: &str) {
+        let usb = self.devs.get(serial).is_some_and(|d| d.via == Via::Usb && d.ctl.is_some());
+        self.cable_rtt = (usb && std::env::var(crate::rtt::CABLE_VAR).is_ok_and(|v| v == "1"))
+            .then(|| (serial.to_string(), crate::rtt::cable(adb::adb(), serial, net::VISIT_PING)));
     }
 
     fn catch_down(&mut self, serial: &str) {
@@ -1934,6 +1946,7 @@ impl Daemon {
             if let Some(d) = self.devs.get_mut(&serial) {
                 d.keyboard_grace = None;
             }
+            self.measure_cable(&serial);
             self.tell(&serial, ToDevice::Enter);
         }
         let (typed, layout) = (matches!(m, FromComp::Key { .. }), &self.layout);
