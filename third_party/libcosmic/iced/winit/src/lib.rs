@@ -1347,6 +1347,10 @@ async fn run_instance<P>(
                 let frame_updated = Instant::now();
 
                 let draw_span = debug::draw(id);
+                // lume: what the window says its lens is while it is drawn
+                // goes with this frame (F73).
+                #[cfg(wayland_platform)]
+                iced_runtime::platform_specific::wayland::lens::begin(id);
                 interface.draw(
                     &mut window.renderer,
                     window.state.theme(),
@@ -1357,6 +1361,12 @@ async fn run_instance<P>(
                     },
                     cursor,
                 );
+                #[cfg(wayland_platform)]
+                if let Some((drawn, lens)) =
+                    iced_runtime::platform_specific::wayland::lens::end()
+                {
+                    platform_specific_handler.set_lens(drawn, lens);
+                }
                 platform_specific_handler
                     .update_subsurfaces(id, window.raw.rwh_06_window_handle());
                 draw_span.finish();

@@ -22,8 +22,8 @@ pub struct Lens {
     /// What is captured behind it: where the shape may go.
     pub area: Rectangle,
     /// Its shape: a rectangle with corners of `radius`. It may go past the
-    /// surface: what is outside is not drawn (a notch hanging from the screen's
-    /// edge has its top corners above it).
+    /// area: only what is inside it is drawn (a notch hanging from the
+    /// screen's edge has its top corners above it).
     pub rect: Rectangle,
     pub radius: f32,
 }
