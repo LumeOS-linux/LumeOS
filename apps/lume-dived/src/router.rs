@@ -61,7 +61,8 @@ pub enum FocusedWindowKind {
 
 /// Classifies a prompt into Tier 0 (Reflex), Tier 1 (Fast), or Tier 2 (Deep) in <1 ms.
 pub fn route_prompt(prompt: &str, act_mode: bool, aliases: &[AppAlias]) -> RouteDecision {
-    let trimmed = prompt.trim();
+    let composed = compose_accents(prompt.trim());
+    let trimmed = composed.as_str();
     let lower = normalize_pt(trimmed);
 
     // Tier 0: unambiguous single-intent physical reflex commands (Act mode only).
@@ -141,23 +142,69 @@ pub fn route_prompt(prompt: &str, act_mode: bool, aliases: &[AppAlias]) -> Route
     }
 }
 
-/// Whether every part of the request starts with a verb that only moves, opens or saves something that exists.
-/// Any other verb keeps the request where it was.
+/// Whether the request only moves, opens or saves things that exist: every part is a handling verb and a plain
+/// object ("cola o código no campo de resgate"). Any word beyond that keeps the request where it was.
 fn only_handles_things(prompt: &str) -> bool {
     const HANDLING: &[&str] = &[
         "abre", "abra", "abrir", "fecha", "feche", "fechar", "copia", "copie", "copiar", "cola", "cole", "colar",
         "pega", "pegue", "pegar", "baixa", "baixe", "baixar", "salva", "salve", "salvar", "exporta", "exporte",
         "exportar", "imprime", "imprima", "imprimir", "desfaz", "desfaca", "desfazer",
     ];
-    let handles = |part: &[&str]| part.first().is_none_or(|w| HANDLING.contains(w));
-    prompt.split([',', ';', ':', '.', '!', '?', '\n']).map(normalize_pt).filter(|c| !c.is_empty()).all(|clause| {
+    const WHICH: &[&str] = &[
+        "o", "a", "os", "as", "um", "uma", "este", "esta", "esse", "essa", "meu", "minha", "ultimo", "ultima",
+        "primeiro", "primeira", "novo", "nova", "outro", "outra",
+    ];
+    const OF_OR_IN: &[&str] = &["de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas"];
+    const FORMATS: &[&str] = &["excel", "word", "pdf", "csv", "html", "txt"];
+
+    fn skip_which<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
+        while let Some((_, rest)) = words.split_first().filter(|(w, _)| WHICH.contains(w)) {
+            words = rest;
+        }
+        words
+    }
+    let handles = |part: &[&str]| {
+        let Some((_, mut rest)) = part.split_first().filter(|(verb, _)| HANDLING.contains(verb)) else {
+            return false;
+        };
+        if let ["para" | "pra" | "em", format] = rest[rest.len().saturating_sub(2)..]
+            && FORMATS.contains(&format)
+        {
+            rest = &rest[..rest.len() - 2];
+        }
+        // One noun, then "do pedido", "no campo", "de resgate".
+        if rest.first().is_some_and(|w| !OF_OR_IN.contains(w)) {
+            let Some((_, after)) = skip_which(rest).split_first() else {
+                return false;
+            };
+            rest = after;
+        }
+        while let Some((link, tail)) = rest.split_first() {
+            let Some((noun, after)) = skip_which(tail).split_first().filter(|_| OF_OR_IN.contains(link)) else {
+                return false;
+            };
+            // "o código de calcular o frete"
+            if *link == "de" && ["ar", "er", "ir"].iter().any(|end| noun.ends_with(end)) {
+                return false;
+            }
+            rest = after;
+        }
+        true
+    };
+
+    let plain = |c: char| c.is_alphanumeric() || matches!(c, ' ' | ',' | '.' | '!');
+    if prompt.len() > MAX_COMMAND_BYTES || !prompt.chars().all(plain) {
+        return false;
+    }
+    prompt.split([',', '.', '!']).map(normalize_pt).all(|clause| {
         let words: Vec<&str> = clause.split_whitespace().collect();
-        // "copia o código para corrigir o erro", "abre o documento que..." ask for more than handling.
-        let has_purpose = words.contains(&"que")
-            || words.windows(2).any(|w| matches!(w[0], "para" | "pra") && (w[1].ends_with('r') || w[1] == "eu"));
-        !has_purpose && strip_courtesy(&words).split(|w| matches!(*w, "e" | "depois")).all(handles)
+        let words = strip_courtesy(&words);
+        words.is_empty() || words.split(|w| *w == "e").all(handles)
     })
 }
+
+/// Longer than any command. Dictation and pasted text stop here, before any matching.
+const MAX_COMMAND_BYTES: usize = 200;
 
 /// A Tier 0 reflex acts before anyone can object, so it needs the WHOLE request to be one known command:
 /// every word has to be accounted for by [`Command::parse`] and by one phrase below. A word that no phrase
@@ -167,57 +214,78 @@ fn match_reflex(prompt: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
     let command = Command::parse(prompt)?;
     let words: Vec<&str> = command.words.iter().map(String::as_str).collect();
     // "pode fechar a aba" asks for it; "pode fecha a aba" or "pode enter" is something else.
-    if command.permitted && !(words[0].ends_with('r') && words[0] != "enter") {
+    let is_infinitive = |w: &&str| w.ends_with('r') && *w != "enter";
+    if command.permitted && !strip_slowly(&words).0.first().is_some_and(is_infinitive) {
         return None;
     }
-    match_app_launch_reflex(&words, aliases)
-        .or_else(|| match_scroll_reflex(&words))
-        .or_else(|| match_shortcut_reflex(&words))
+    let built_in = match_scroll_reflex(&words).or_else(|| match_shortcut_reflex(&words));
+    let Some(app) = match_app_launch_reflex(&words, aliases) else {
+        return built_in;
+    };
+    // An app called "topo" or "nova aba" does not take the command over, nor the command the app: the model asks.
+    // "vai pro final" is short for "vai pro final da página", so an app called "final" is in doubt too.
+    let of_page: Vec<&str> = words.iter().copied().chain(["da", "pagina"]).collect();
+    (built_in.is_none() && match_scroll_reflex(&of_page).is_none()).then_some(app)
 }
 
 /// One request, without its courtesy ("por favor", "obrigado") and its leading "pode".
 struct Command {
-    /// Lowercase, no accents, never empty.
+    /// As [`written_word`] gives them, never empty.
     words: Vec<String>,
     /// The request came as "pode <infinitive>".
     permitted: bool,
 }
 
 impl Command {
-    /// None when the text is a question, trails off, quotes something or holds more than one clause.
+    /// None when the text is a question, was cut short, quotes something or holds more than one clause. Only
+    /// punctuation with a known role passes: one final "." or "!", and one mark right after a word between
+    /// a clause and its courtesy.
     fn parse(prompt: &str) -> Option<Self> {
-        let chars: Vec<char> = prompt.trim().chars().collect();
-        let mut text = String::with_capacity(prompt.len());
-        for (i, &ch) in chars.iter().enumerate() {
-            let prev = i.checked_sub(1).map(|p| chars[p]);
-            let next = chars.get(i + 1).copied();
-            let inside_word = prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric);
-            match ch {
-                c if c.is_alphanumeric() => text.push(fold_pt(c)),
-                // "fecha a aba..." was cut short: the rest could change the target.
-                '.' if next == Some('.') => return None,
-                '.' | '-' | '\'' if inside_word => text.push(' '),
-                '\n' | ',' | '.' | '!' | ';' | ':' | '-' => text.push('\n'),
-                c if c.is_whitespace() => text.push(' '),
-                _ => return None,
+        if prompt.len() > MAX_COMMAND_BYTES {
+            return None;
+        }
+        let body = prompt.trim();
+        let body = body.strip_suffix(['.', '!']).unwrap_or(body);
+        if !body.ends_with(char::is_alphanumeric) {
+            return None;
+        }
+        let mut clauses: Vec<Vec<String>> = vec![Vec::new()];
+        for token in body.split([' ', '\t', '\u{a0}']).filter(|t| !t.is_empty()) {
+            let word = token.strip_suffix([',', '.', '!']);
+            clauses.last_mut()?.push(written_word(word.unwrap_or(token))?);
+            if word.is_some() {
+                clauses.push(Vec::new());
             }
         }
 
-        let mut clauses = text.split('\n').filter_map(|clause| {
-            let words: Vec<&str> = clause.split_whitespace().collect();
-            let words = strip_courtesy(&words);
-            (!words.is_empty()).then(|| words.to_vec())
-        });
-        let clause = clauses.next()?;
-        if clauses.next().is_some() {
+        let clauses: Vec<Vec<&str>> =
+            clauses.iter().map(|c| c.iter().map(String::as_str).collect()).collect();
+        let mut requests = clauses.iter().map(|c| strip_courtesy(c)).filter(|c| !c.is_empty());
+        let request = requests.next()?;
+        if requests.next().is_some() {
             return None;
         }
-        let (permitted, words) = match clause.split_first() {
+        let (permitted, words) = match request.split_first() {
             Some((&"pode", rest)) => (true, strip_courtesy(rest)),
-            _ => (false, clause.as_slice()),
+            _ => (false, request),
         };
         (!words.is_empty()).then(|| Self { words: words.iter().map(|w| (*w).to_string()).collect(), permitted })
     }
+}
+
+/// One word in lowercase, whole: "close-tab" and "draw.io" stay one word, and any other symbol is None.
+/// People leave accents out, so a missing one is fine, but a written one has to be right: "cópia" is not "copia".
+fn written_word(token: &str) -> Option<String> {
+    /// The accented words of the phrases below.
+    const ACCENTED: &[&str] =
+        &["página", "até", "início", "começo", "à", "dá", "dê", "desça", "faça", "desfaça"];
+    let parts_are_words =
+        token.split(['.', '-', '\'']).all(|part| !part.is_empty() && part.chars().all(char::is_alphanumeric));
+    if !parts_are_words {
+        return None;
+    }
+    let lower = token.to_lowercase();
+    Some(if ACCENTED.contains(&lower.as_str()) { fold_accents(&lower) } else { lower })
 }
 
 /// Drops the courtesy around a clause. In the middle of one it stays, and no phrase explains it.
@@ -246,6 +314,9 @@ fn says(phrase: &str, words: &[&str]) -> bool {
         let Some((&first, rest)) = phrase.split_first() else {
             return words.is_empty();
         };
+        if first == "]" {
+            return false;
+        }
         if first == "[" {
             let mut depth = 1;
             let close = rest.iter().position(|t| {
@@ -260,7 +331,7 @@ fn says(phrase: &str, words: &[&str]) -> bool {
         }
         words.split_first().is_some_and(|(word, words)| first.split('|').any(|f| f == *word) && walk(rest, words))
     }
-    let spaced = phrase.replace('[', "[ ").replace(']', " ]");
+    let spaced = phrase.replace('[', " [ ").replace(']', " ] ");
     walk(&spaced.split_whitespace().collect::<Vec<_>>(), words)
 }
 
@@ -455,26 +526,37 @@ fn match_shortcut_reflex(words: &[&str]) -> Option<ReflexAction> {
 
 /// "abre o graphee", "foca no firefox", "vai pro pyxis", "open chrome": an opening and then exactly an app name.
 fn match_app_launch_reflex(words: &[&str], aliases: &[AppAlias]) -> Option<ReflexAction> {
-    const OPENINGS: &[&str] = &[
-        "abre|abra|abrir [o|a|os|as] [app]",
+    const OPEN: &[&str] = &["abre|abra|abrir [o|a|os|as] [app]", "open|launch [the]"];
+    // A page has its own "configurações" and "arquivos" to go to, so these take proper names only.
+    const GO_TO: &[&str] = &[
         "foca|foque|focar no|na|nos|nas",
         "vai|ir pro|pra|pros|pras|para [o|a|os|as]",
         "mostra|mostrar o",
-        "open|focus|launch [the]",
+        "focus [the]",
     ];
-    (1..words.len())
-        .filter(|&i| says_any(OPENINGS, &words[..i]))
-        .find_map(|i| app_named(&words[i..].join(" "), aliases))
+    // No opening is longer than three words.
+    (1..words.len().min(4)).find_map(|i| {
+        let (opening, name) = words.split_at(i);
+        let opens = says_any(OPEN, opening);
+        (opens || says_any(GO_TO, opening)).then(|| app_named(&fold_accents(&name.join(" ")), opens, aliases))?
+    })
 }
 
-fn app_named(target: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
+/// The name of an app as the request would carry it. None when no request can: "C++" is not "c", and "o" is
+/// the article in front of a name.
+fn spoken_name(spoken: &str) -> Option<String> {
+    let words: Option<Vec<String>> = compose_accents(spoken).split_whitespace().map(written_word).collect();
+    let words = words?;
+    let names_something = |w: &String| !matches!(w.as_str(), "o" | "a" | "os" | "as" | "um" | "uma" | "app" | "the");
+    words.iter().any(names_something).then(|| fold_accents(&words.join(" ")))
+}
+
+/// `opens` is false for the openings that only take proper names.
+fn app_named(target: &str, opens: bool, aliases: &[AppAlias]) -> Option<ReflexAction> {
     // 1. Check user's configured spoken pronunciation aliases first (e.g., `graphee, grafi -> asterly-graphee`)
     for alias in aliases {
-        let matched = alias.spoken.split(',').any(|tok| {
-            let norm = normalize_pt(tok);
-            !norm.is_empty() && norm == target
-        });
-        if matched && !alias.command.trim().is_empty() {
+        let names: Vec<String> = alias.spoken.split(',').filter_map(spoken_name).collect();
+        if names.iter().any(|n| n == target) && !alias.command.trim().is_empty() {
             let cmd = alias.command.trim().to_string();
             let display = alias
                 .spoken
@@ -484,12 +566,7 @@ fn app_named(target: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&cmd)
                 .to_string();
-            let mut match_tokens: Vec<String> = alias
-                .spoken
-                .split(',')
-                .map(normalize_pt)
-                .filter(|s| !s.is_empty())
-                .collect();
+            let mut match_tokens = names;
             match_tokens.push(cmd.to_ascii_lowercase());
             return Some(ReflexAction::OpenOrFocusApp {
                 reply: format!("Abrindo {display}."),
@@ -507,11 +584,11 @@ fn app_named(target: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
             Some(("Chrome", "chrome", &["chrome", "chromium"]))
         }
         "firefox" => Some(("Firefox", "firefox", &["firefox"])),
-        "arquivos" | "files" | "gerenciador de arquivos" => {
+        "arquivos" | "files" | "gerenciador de arquivos" if opens => {
             Some(("Files", "files", &["lume-files", "nautilus", "dolphin"]))
         }
-        "configuracoes" | "settings" => Some(("Settings", "settings", &["lume-settings"])),
-        "calculadora" | "calc" => Some(("Calculator", "calculator", &["lume-calc"])),
+        "configuracoes" | "settings" if opens => Some(("Settings", "settings", &["lume-settings"])),
+        "calculadora" | "calc" if opens => Some(("Calculator", "calculator", &["lume-calc"])),
         _ => None,
     };
 
@@ -525,13 +602,15 @@ fn app_named(target: &str, aliases: &[AppAlias]) -> Option<ReflexAction> {
 
 /// Lowercases and strips Portuguese accents + punctuation for reliable keyword matching.
 fn normalize_pt(input: &str) -> String {
-    let folded: String = input.chars().map(|ch| if ch.is_alphanumeric() { fold_pt(ch) } else { ' ' }).collect();
-    folded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let is_mark = |c: &char| ('\u{300}'..='\u{36f}').contains(c);
+    let spaced: String =
+        input.chars().filter(|c| !is_mark(c)).map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+    fold_accents(&spaced).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Lowercases one letter and drops its Portuguese accent.
-fn fold_pt(ch: char) -> char {
-    match ch.to_lowercase().next().unwrap_or(ch) {
+/// Lowercases and drops the Portuguese accents.
+fn fold_accents(text: &str) -> String {
+    let fold = |c| match c {
         'á' | 'à' | 'ã' | 'â' => 'a',
         'é' | 'ê' => 'e',
         'í' => 'i',
@@ -539,7 +618,38 @@ fn fold_pt(ch: char) -> char {
         'ú' | 'ü' => 'u',
         'ç' => 'c',
         c => c,
+    };
+    text.to_lowercase().chars().map(fold).collect()
+}
+
+/// Joins a letter and its combining accent ("a" + U+0301) into the one letter the rest of the router knows.
+fn compose_accents(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let letter = out.chars().next_back().map(|c| c.to_ascii_lowercase());
+        let joined = match (letter, ch) {
+            (Some('a'), '\u{301}') => 'á',
+            (Some('a'), '\u{300}') => 'à',
+            (Some('a'), '\u{303}') => 'ã',
+            (Some('a'), '\u{302}') => 'â',
+            (Some('e'), '\u{301}') => 'é',
+            (Some('e'), '\u{302}') => 'ê',
+            (Some('i'), '\u{301}') => 'í',
+            (Some('o'), '\u{301}') => 'ó',
+            (Some('o'), '\u{302}') => 'ô',
+            (Some('o'), '\u{303}') => 'õ',
+            (Some('u'), '\u{301}') => 'ú',
+            (Some('u'), '\u{308}') => 'ü',
+            (Some('c'), '\u{327}') => 'ç',
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        out.pop();
+        out.push(joined);
     }
+    out
 }
 
 #[cfg(test)]
@@ -1019,6 +1129,7 @@ mod tests {
             ("por favor, pode minimizar a janela", "reflex:minimize"),
             ("pode por favor abrir as configurações", "reflex:open_app:settings"),
             ("pode copiar isso", "reflex:copy"),
+            ("pode devagar descer", "reflex:scroll_down_slow"),
         ] {
             assert_eq!(routed(said), wanted, "{said}");
         }
@@ -1032,6 +1143,8 @@ mod tests {
             "pode fechar a aba?",
             "posso fechar a aba",
             "pode ser",
+            "pode devagar desce",
+            "pode bem devagar sobe a página",
         ] {
             assert_no_reflex(said);
         }
@@ -1082,6 +1195,177 @@ mod tests {
                 entry.prompt,
                 entry.expected
             );
+        }
+    }
+
+    fn assert_model_with(aliases: &[(&str, &str)], prompt: &str) {
+        let aliases: Vec<AppAlias> = aliases
+            .iter()
+            .map(|(spoken, command)| AppAlias { spoken: (*spoken).into(), command: (*command).into() })
+            .collect();
+        let label = decision_label(&route_prompt(prompt, true, &aliases));
+        assert!(label.starts_with("model:"), "{prompt:?} fired {label} with {aliases:?}");
+    }
+
+    #[test]
+    fn stray_punctuation_keeps_any_command_from_firing() {
+        for (said, _) in PLAIN_COMMANDS {
+            for tail in [",", ";", ":", "-", " -", " --", " –", "..", ". .", " . . .", ".,", "!!", "!.", "/", ")", "\n-", "\n."] {
+                assert_no_reflex(&format!("{said}{tail}"));
+                assert_no_reflex(&format!("por favor, {said}{tail}"));
+            }
+            for head in ["- ", "-", "* ", "1. ", ", ", ". ", "... ", ": ", "> ", "# "] {
+                assert_no_reflex(&format!("{head}{said}"));
+            }
+            for joint in [" . ", " , ", ": ", "; ", " - ", ",, ", "\n"] {
+                assert_no_reflex(&format!("por favor{joint}{said}"));
+            }
+        }
+    }
+
+    #[test]
+    fn joined_words_are_one_word() {
+        for (said, _) in PLAIN_COMMANDS.iter().filter(|(said, _)| said.contains(' ')) {
+            for joint in ["-", ".", "'", "_", "/", "--"] {
+                assert_no_reflex(&said.replace(' ', joint));
+                assert_no_reflex(&said.replacen(' ', joint, 1));
+            }
+        }
+        for said in ["recarrega-página", "abre.firefox", "abre o google-chrome", "desce-tudo", "por-favor desfaz"] {
+            assert_no_reflex(said);
+        }
+    }
+
+    #[test]
+    fn a_written_accent_has_to_be_right() {
+        for said in ["cópia isso", "CÓPIA", "co\u{301}pia", "pode cópiar", "colá", "désce", "enter é", "fechá a aba"] {
+            assert_no_reflex(said);
+        }
+        for (said, wanted) in [
+            ("copia", "reflex:copy"),
+            ("desca", "reflex:scroll_down"),
+            ("desça", "reflex:scroll_down"),
+            ("dê enter", "reflex:enter"),
+            ("volta à página anterior", "reflex:back"),
+            ("recarrega a pa\u{301}gina", "reflex:reload"),
+            ("SOBE ATE\u{301} O INI\u{301}CIO", "reflex:scroll_top"),
+        ] {
+            assert_eq!(routed(said), wanted, "{said}");
+        }
+    }
+
+    #[test]
+    fn an_alias_is_matched_as_written_or_not_at_all() {
+        for (spoken, said) in [
+            ("Notepad++", "abre o notepad"),
+            ("F#", "abre o f"),
+            ("50%", "abre o 50"),
+            ("@home", "abre home"),
+            ("Paint!", "abre o paint"),
+            ("draw.io", "abre o draw io"),
+            ("a", "abre a"),
+            ("os, app", "abre os app"),
+            ("o app", "abre o app"),
+        ] {
+            assert_model_with(&[(spoken, "some-app")], said);
+        }
+        // The good spellings of an entry still work, and the bad one is no token to look for in window titles.
+        let aliases = [AppAlias { spoken: "C++, cê mais mais".into(), command: "clion".into() }];
+        let RouteDecision::Reflex(ReflexAction::OpenOrFocusApp { match_tokens, .. }) =
+            route_prompt("abre o ce mais mais", true, &aliases)
+        else {
+            panic!("the plain spelling is a reflex")
+        };
+        assert_eq!(match_tokens, ["ce mais mais", "clion"]);
+    }
+
+    #[test]
+    fn an_alias_never_takes_a_command_over() {
+        for (spoken, said) in [
+            ("topo da página", "vai pro topo da página"),
+            ("fim", "vai pro fim"),
+            ("começo", "ir para o começo"),
+            ("aba nova, nova aba", "abra nova aba"),
+            ("new tab", "open new tab"),
+        ] {
+            assert_model_with(&[(spoken, "some-app")], said);
+        }
+        // The rest of the commands do not change because of the alias.
+        let aliases = [AppAlias { spoken: "topo, copiar, aba".into(), command: "some-app".into() }];
+        let with = |said: &str| decision_label(&route_prompt(said, true, &aliases));
+        assert_eq!(with("sobe até o topo"), "reflex:scroll_top");
+        assert_eq!(with("copiar"), "reflex:copy");
+        assert_eq!(with("fecha a aba"), "reflex:close_tab");
+        assert_eq!(with("abre o topo"), "reflex:open_app:some-app");
+    }
+
+    #[test]
+    fn only_proper_names_are_places_to_go() {
+        for said in [
+            "vai pra calculadora",
+            "ir para os arquivos",
+            "foca nas configurações",
+            "focus settings",
+            "vai pro terminal",
+            "abre o term",
+            "focus term",
+        ] {
+            assert_no_reflex(said);
+        }
+        assert_eq!(routed("vai pro firefox"), "reflex:open_app:firefox");
+        assert_eq!(routed("foca no graphee"), "reflex:open_app:asterly-graphee");
+        assert_eq!(routed("open settings"), "reflex:open_app:settings");
+    }
+
+    #[test]
+    fn long_text_never_reaches_the_reflexes() {
+        for text in [
+            format!("{}fecha a aba", "por favor ".repeat(20_000)),
+            format!("fecha a aba{}", " por favor".repeat(40)),
+            format!("abre {}", "x ".repeat(100_000)),
+            format!("fecha{}a aba", " ".repeat(300)),
+        ] {
+            assert!(Command::parse(&text).is_none());
+            assert_no_reflex(&text);
+        }
+    }
+
+    #[test]
+    fn work_beyond_handling_stays_deep() {
+        for said in [
+            "copia o código porém arruma a indentação",
+            "abre o relatório enquanto eu confiro os totais",
+            "pega o documento para tradução",
+            "salva o código onde ficou o erro",
+            "baixa o relatório com um resumo",
+            "abre o código corrige",
+            "copia o código de validar cpf",
+            "abre o documento e me explica",
+            "abre o documento: preciso de um parecer",
+            "abre o documento?",
+            "lê o relato\u{301}rio",
+            "melhora o co\u{301}digo",
+            "faz uma ana\u{301}lise disso",
+        ] {
+            assert_eq!(routed(said), "model:deep", "{said}");
+        }
+        for said in [
+            "salve o relatório do cliente na pasta de vendas",
+            "baixa o último relatório em PDF",
+            "copie o co\u{301}digo do cupom e cole no campo",
+        ] {
+            assert_eq!(routed(said), "model:fast", "{said}");
+        }
+    }
+
+    #[test]
+    fn phrases_read_brackets_wherever_they_stand() {
+        assert!(says("[a][b]c", &["a", "b", "c"]));
+        assert!(says("[a][b]c", &["c"]));
+        assert!(says("a[b [c]]", &["a", "b", "c"]));
+        assert!(!says("a[b [c]]", &["a", "c"]));
+        for broken in ["a ]", "a [b", "] a"] {
+            assert!(!says(broken, &["a", "]"]) && !says(broken, &["a"]), "{broken}");
         }
     }
 }
