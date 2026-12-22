@@ -411,10 +411,10 @@ struct Menu {
     /// The row whose submenu is open.
     sub: Option<usize>,
     /// The right button that opened it is still held (as macOS's: let go
-    /// on a row, it chooses it): where it was pressed, where the pointer
-    /// is, whether it went further than a click, and the row under it
-    /// (`true` in the submenu).
-    held: bool,
+    /// on a row, it chooses it), and where (what keeps the pointer): where
+    /// it was pressed, where the pointer is, whether it went further than a
+    /// click, and the row under it (`true` in the submenu).
+    held: Option<Hold>,
     from: Point,
     now: Point,
     moved: bool,
@@ -433,15 +433,24 @@ impl Menu {
                 .sum::<f32>()
     }
 
-    /// A menu at `rect` with `rows`, opened by a right press at `from`,
-    /// the button still held.
+    /// A menu at `rect` with `rows`, opened by a right press at `from`
+    /// (held: see [`Desktop::pressed`]).
     fn new(surface: window::Id, rect: Rectangle, rows: Vec<Row>, from: Point) -> Menu {
-        Menu { surface, rect, rows, sub: None, held: true, from, now: from, moved: false, lit: None }
+        Menu { surface, rect, rows, sub: None, held: None, from, now: from, moved: false, lit: None }
+    }
+
+    /// The widget it is the menu of.
+    fn widget(&self) -> Option<u64> {
+        self.rows.iter().find_map(|r| match r {
+            Row::Item(_, MenuAction::Remove(w)) => Some(*w),
+            _ => None,
+        })
     }
 
     /// The row of `rows` (laid out in `rect`) at `p`, but a separator.
     fn row_at(rows: &[Row], rect: Rectangle, p: Point) -> Option<usize> {
-        if !rect.contains(p) {
+        // The rows, not the card's edge around them.
+        if !rect.contains(p) || p.x < rect.x + tm::CARD_PAD || p.x >= rect.x + rect.width - tm::CARD_PAD {
             return None;
         }
         let mut y = rect.y + tm::CARD_PAD;
@@ -488,6 +497,15 @@ impl Menu {
         let y = (top - tm::CARD_PAD).min(screen.height - h - 4.0).max(4.0);
         Some((rows, Rectangle::new(Point::new(x, y), Size::new(MENU_W, h))))
     }
+}
+
+/// What keeps the pointer while the right button that opened a menu is
+/// held: a surface of ours (a widget's card, the files' surface), or the
+/// cover of `bare` on a screen (its connector).
+#[derive(Debug, Clone, PartialEq)]
+enum Hold {
+    Surface(window::Id),
+    Bare(String),
 }
 
 /// How far a submenu goes over its menu's edge (macOS's: they touch).
@@ -894,7 +912,7 @@ impl Application for Desktop {
         let pointer = matches!(&message, Message::Mouse(_, mouse::Event::CursorMoved { .. }, _));
         let band = self.press.as_ref().is_some_and(|p| matches!(p.grab, Grab::Band { .. }));
         // The pointer, the right button held since it opened the menu: only the menus.
-        let menu_held = self.menu.as_ref().is_some_and(|m| m.held) && (pointer || matches!(&message, Message::Bare(bare::Event::Drag { .. })));
+        let menu_held = self.menu.as_ref().is_some_and(|m| m.held.is_some()) && (pointer || matches!(&message, Message::Bare(bare::Event::Drag { .. })));
         if !menu_held && (matches!(&message, Message::Bare(bare::Event::Drag { .. })) || (pointer && (band || self.taken.is_some()))) {
             return self.step(message);
         }
@@ -991,7 +1009,25 @@ impl Desktop {
         if self.press.is_none() {
             self.bare_press = false;
         }
-        let held = self.menu.as_ref().is_some_and(|m| m.held);
+        // What held the menu's button gone (a widget's card, its screen):
+        // its release will not come. A widget's menu goes with the widget.
+        if let Some(m) = self.menu.as_mut() {
+            let gone = match &m.held {
+                Some(Hold::Surface(s)) => self.screens.iter().all(|sc| sc.base.as_ref().is_none_or(|b| b.id != *s) && sc.cards.iter().all(|c| c.id != *s)),
+                Some(Hold::Bare(name)) => !self.screens.iter().any(|sc| sc.connector.as_deref() == Some(name.as_str())),
+                None => false,
+            };
+            if gone {
+                (m.held, m.lit) = (None, None);
+            }
+        }
+        if let Some(w) = self.menu.as_ref().and_then(Menu::widget)
+            && let Some(i) = self.menu.as_ref().and_then(|m| self.screen_of(m.surface))
+            && (!self.config.widgets || self.placed(i, w).is_none())
+        {
+            self.menu = None;
+        }
+        let held = self.menu.as_ref().is_some_and(|m| m.held.is_some());
         TRACKING.store(self.press.is_some() || self.taken.is_some() || held, Ordering::Relaxed);
     }
 
@@ -2048,7 +2084,8 @@ impl Desktop {
             return self.on_taken(event);
         }
         let Some((i, origin)) = self.origin(id) else { return Task::none() };
-        let held = self.menu.as_ref().is_some_and(|m| m.held);
+        // Only the surface that keeps the pointer for the menu's button.
+        let held = self.menu.as_ref().is_some_and(|m| m.held == Some(Hold::Surface(id)));
         match event {
             mouse::Event::CursorMoved { position } if held => {
                 self.menu_drag(position + origin);
@@ -2063,7 +2100,7 @@ impl Desktop {
             // will not come. The menu stays, as after a click.
             mouse::Event::CursorLeft if held => {
                 if let Some(m) = self.menu.as_mut() {
-                    (m.held, m.lit) = (false, None);
+                    (m.held, m.lit) = (None, None);
                 }
                 Task::none()
             }
@@ -2092,6 +2129,11 @@ impl Desktop {
         self.let_go(false)
     }
 
+    /// The menu's button is held on the cover of `bare` on `screen`.
+    fn menu_held_on(&self, screen: &str) -> bool {
+        self.menu.as_ref().is_some_and(|m| matches!(&m.held, Some(Hold::Bare(s)) if s == screen))
+    }
+
     /// The pointer, the right button held since it opened the menu, at `p`
     /// (the screen's): the row under it lights, a submenu opens on its row
     /// and closes on another of the menu's, as with the pointer on the menu.
@@ -2118,7 +2160,7 @@ impl Desktop {
             self.menu_drag(p);
         }
         let Some(m) = self.menu.as_mut() else { return Task::none() };
-        m.held = false;
+        m.held = None;
         let lit = m.lit.take();
         if !m.moved {
             return Task::none();
@@ -2162,6 +2204,11 @@ impl Desktop {
             mouse::Button::Left => self.left_press(i, id, at),
             mouse::Button::Right => {
                 self.right_press(i, at);
+                // Held, what was pressed keeps the pointer (a cover of
+                // `bare` says so itself: see `on_bare`).
+                if let Some(m) = self.menu.as_mut() {
+                    m.held = Some(Hold::Surface(id));
+                }
                 Task::none()
             }
             _ => Task::none(),
@@ -2188,25 +2235,41 @@ impl Desktop {
                 };
                 let task = self.pressed(i, base, Point::new(x, y), button);
                 self.bare_press = self.press.as_ref().is_some_and(|p| p.surface == base);
+                if let Some(m) = self.menu.as_mut().filter(|m| m.held.is_some()) {
+                    m.held = Some(Hold::Bare(screen.to_string()));
+                }
                 task
             }
             bare::Event::Drag { screen, x, y } => {
                 let Some(base) = screen_named(self, &screen).and_then(|i| self.base_id(i)) else { return Task::none() };
                 if self.bare_press {
                     let _ = self.drag_to(base, Point::new(x, y));
-                } else if self.menu.as_ref().is_some_and(|m| m.held) {
+                } else if self.menu_held_on(&screen) {
                     self.menu_drag(Point::new(x, y));
                 }
                 Task::none()
             }
-            bare::Event::Release { .. } => {
+            bare::Event::Release { screen } => {
                 if !std::mem::take(&mut self.bare_press) {
-                    if self.menu.as_ref().is_some_and(|m| m.held) {
+                    if self.menu_held_on(&screen) {
                         return self.menu_let_go(None);
                     }
                     return Task::none();
                 }
                 self.release()
+            }
+            // The press there is over without a release (the pointer taken,
+            // the cover gone): nothing is chosen nor dropped.
+            bare::Event::Cancel { screen } => {
+                if std::mem::take(&mut self.bare_press) {
+                    return self.cancel_press();
+                }
+                if self.menu_held_on(&screen)
+                    && let Some(m) = self.menu.as_mut()
+                {
+                    (m.held, m.lit) = (None, None);
+                }
+                Task::none()
             }
             // A press out of the menu, on its net: the menu closes (the nets
             // are down already) and the press goes no further, as macOS's;
@@ -2223,12 +2286,9 @@ impl Desktop {
                     // lume-comp does not tell as windows).
                     && !self.on_overlay(i, at)
                 {
-                    self.right_press(i, at);
                     // Pressed on the net, which went with the press: its
-                    // release is nobody's, and chooses nothing.
-                    if let Some(m) = self.menu.as_mut() {
-                        m.held = false;
-                    }
+                    // release is nobody's, and chooses nothing (never held).
+                    self.right_press(i, at);
                 }
                 Task::none()
             }
@@ -5053,7 +5113,7 @@ mod tests {
         let _ = d.pressed(0, base, at, mouse::Button::Right);
         assert!(TRACKING.load(Ordering::Relaxed) || { d.track(); TRACKING.load(Ordering::Relaxed) }, "the pointer is followed while held");
         let _ = d.menu_let_go(Some(at));
-        assert!(d.menu.as_ref().is_some_and(|m| !m.held), "a click leaves it open");
+        assert!(d.menu.as_ref().is_some_and(|m| m.held.is_none()), "a click leaves it open");
         // Held, dragged onto «Remove widget», let go: chosen.
         d.menu = None;
         let _ = d.pressed(0, base, at, mouse::Button::Right);
@@ -5091,6 +5151,99 @@ mod tests {
         let _ = d.menu_let_go(Some(p));
         assert!(d.menu.is_none());
         assert_eq!(d.store.sort, store::Sort::Name);
+    }
+
+    /// A click near the screen's corner (the menu moved to stay on it) with
+    /// a tremor, a drag let go on a separator, on a submenu's row: as macOS's.
+    #[test]
+    fn a_menu_let_go_on_nothing_to_choose_chooses_nothing() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        d.config.files = true;
+        let base = d.base_id(0).unwrap();
+        let size = d.size(0).unwrap();
+        // At the bottom right corner: the menu goes up and left of the pointer.
+        let corner = Point::new(size.width - 3.0, size.height - 3.0);
+        let _ = d.pressed(0, base, corner, mouse::Button::Right);
+        d.menu_drag(Point::new(corner.x - 2.0, corner.y - 1.0));
+        let _ = d.menu_let_go(None);
+        let m = d.menu.as_ref().expect("a click with a tremor leaves it open");
+        assert!(m.held.is_none() && m.lit.is_none());
+        assert_eq!(d.store.sort, store::Sort::None);
+        // Dragged onto a separator, let go: closed, nothing chosen.
+        d.menu = None;
+        let at = Point::new(300.0, 200.0);
+        let _ = d.pressed(0, base, at, mouse::Button::Right);
+        let (rows, rect) = d.menu.as_ref().map(|m| (m.rows.clone(), m.rect)).unwrap();
+        let sep = rows.iter().position(|r| matches!(r, Row::Sep)).expect("a separator");
+        let p = Point::new(rect.center_x(), rect.y + tm::CARD_PAD + Menu::height(&rows[..sep]) - 2.0 * tm::CARD_PAD + 2.0);
+        let _ = d.menu_let_go(Some(p));
+        assert!(d.menu.is_none());
+        // Let go on «Sort By»: it and its submenu stay open.
+        let _ = d.pressed(0, base, at, mouse::Button::Right);
+        let sort = rows.iter().position(|r| matches!(r, Row::Sub(..))).expect("Sort By");
+        let _ = d.menu_let_go(Some(row_point(&rows, rect, sort)));
+        let m = d.menu.as_ref().expect("open");
+        assert_eq!(m.sub, Some(sort));
+        assert!(m.submenu(size).is_some());
+        // On the card's edge beside a row: no row.
+        assert_eq!(Menu::row_at(&rows, rect, Point::new(rect.x + 2.0, row_point(&rows, rect, 0).y)), None);
+    }
+
+    /// A second right click (on a net, which goes with the press) opens a
+    /// menu no release will choose from.
+    #[test]
+    fn a_menu_opened_on_its_net_is_never_held() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        let _ = d.on_bare(bare::Event::Outside { screen: "A".into(), button: bare::Button::Right, x: 300.0, y: 150.0, on_desk: true });
+        let m = d.menu.as_ref().expect("opened there");
+        assert!(m.held.is_none());
+        let _ = d.on_bare(bare::Event::Release { screen: "A".into() });
+        assert!(d.menu.is_some());
+    }
+
+    /// The press on the bare desk over without its release (the pointer
+    /// taken, the cover gone): the menu stays, nothing chosen, nothing held.
+    #[test]
+    fn a_held_menu_whose_press_is_cancelled_chooses_nothing() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        let _ = d.on_bare(bare::Event::Press { screen: "A".into(), button: bare::Button::Right, x: 300.0, y: 200.0, shift: false, ctrl: false });
+        assert_eq!(d.menu.as_ref().and_then(|m| m.held.clone()), Some(Hold::Bare("A".into())));
+        let (rows, rect) = d.menu.as_ref().map(|m| (m.rows.clone(), m.rect)).unwrap();
+        let p = row_point(&rows, rect, 0);
+        let _ = d.on_bare(bare::Event::Drag { screen: "A".into(), x: p.x, y: p.y });
+        assert!(d.menu.as_ref().unwrap().lit.is_some());
+        let _ = d.on_bare(bare::Event::Cancel { screen: "A".into() });
+        d.track();
+        let m = d.menu.as_ref().expect("still open");
+        assert!(m.held.is_none() && m.lit.is_none());
+        assert!(!TRACKING.load(Ordering::Relaxed));
+        // A release that comes after, from anywhere: nothing.
+        let _ = d.on_bare(bare::Event::Release { screen: "A".into() });
+        assert!(d.menu.is_some());
+    }
+
+    /// The widget's card pressed goes while its menu's button is held: no
+    /// release will come; with the widgets turned off, its menu goes too.
+    #[test]
+    fn a_held_menu_lets_go_of_a_card_that_went() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[(0, Kind::System, Span::S, 0, 0)]);
+        let card = d.screens[0].cards[0].id;
+        let at = d.widget_rects(0)[0].1.center();
+        let _ = d.pressed(0, card, at, mouse::Button::Right);
+        d.track();
+        assert_eq!(d.menu.as_ref().and_then(|m| m.held.clone()), Some(Hold::Surface(card)));
+        assert!(TRACKING.load(Ordering::Relaxed));
+        d.screens[0].cards.clear();
+        d.track();
+        assert!(d.menu.as_ref().is_some_and(|m| m.held.is_none()));
+        assert!(!TRACKING.load(Ordering::Relaxed));
+        d.config.widgets = false;
+        d.track();
+        assert!(d.menu.is_none(), "the widget's menu goes with the widgets");
     }
 
     #[test]
