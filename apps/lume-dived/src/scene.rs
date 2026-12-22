@@ -305,6 +305,14 @@ impl Words {
     }
 }
 
+/// What tells one page of a shop from another, whatever their titles say. `None` for what the app does not tell.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct About {
+    pub address: Option<String>,
+    /// The main heading.
+    pub heading: Option<String>,
+}
+
 /// What a window says besides its controls: see [`SceneClient::words_shown`].
 #[derive(Debug, Clone, Default)]
 pub struct WordsShown {
@@ -474,6 +482,12 @@ impl Scene {
     }
 
     /// The field that has the keyboard, if the app says so.
+    /// Which one it is of those that are called the same, and how many there are.
+    pub(crate) fn among(&self, role: &str, name: &str, at: (f64, f64)) -> Option<(usize, usize)> {
+        let same: Vec<&Element> = self.elements.iter().filter(|e| e.role == role && e.name == name).collect();
+        Some((same.iter().position(|e| e.rect.contains(at.0, at.1))?, same.len()))
+    }
+
     pub fn focused_field(&self) -> Option<&Element> {
         self.elements.iter().find(|e| e.has(STATE_FOCUSED) && e.is_editable())
     }
@@ -974,34 +988,40 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
-    /// The headings of the pages that the window of `scene` shows: what they are about, whatever their title says.
-    /// Empty when nobody can tell.
-    pub async fn headings(&self, scene: &Scene) -> Vec<String> {
+    /// What the page in the window of `scene` is about.
+    pub async fn about(&self, scene: &Scene) -> About {
         #[cfg(test)]
-        if let Some(headings) = tests::HEADINGS.with_borrow(Clone::clone) {
-            return headings;
+        if let Some(about) = tests::ABOUT.with_borrow(Clone::clone) {
+            return about;
         }
-        const HEADING: u32 = 83;
+        const HEADING: &[u32] = &[83];
         const MOST: usize = 12;
         let find = async {
             let conn = self.connection().await.ok()?;
             let frame = scene.frame.clone()?;
-            let (mut seen, mut level, mut found) = (HashSet::from([frame.clone()]), vec![frame], Vec::new());
-            // Searches stop at document borders, as in `find_interactive`.
-            for _ in 0..4 {
-                let of = |roles: &'static [u32]| join_all(level.iter().map(|page| matches(&conn, page, roles.iter().copied(), STATE_SHOWING)).collect::<Vec<_>>());
-                let (headings, pages) = tokio::join!(of(&[HEADING]), of(DOCUMENT_ROLES));
-                found.extend(headings.into_iter().flatten().flatten());
-                level = pages.into_iter().flatten().flatten().filter(|page| seen.insert(page.clone())).collect();
-                if level.is_empty() {
-                    break;
-                }
-            }
-            found.truncate(MOST);
-            Some(join_all(found.iter().map(|obj| property(&conn, obj, "Name"))).await)
+            // The page itself, and not what is framed in it.
+            let page = matches(&conn, &frame, DOCUMENT_ROLES.iter().copied(), STATE_SHOWING).await?.into_iter().next()?;
+            let address = async {
+                let reply = call(&conn, &page, "org.a11y.atspi.Document", "GetAttributeValue", &("DocURL",)).await?;
+                reply.body().deserialize::<String>().ok().filter(|address| !address.is_empty())
+            };
+            let headings = async {
+                let found = matches(&conn, &page, HEADING.iter().copied(), STATE_SHOWING).await.unwrap_or_default();
+                let read = found.iter().take(MOST).map(|obj| async {
+                    let level = async {
+                        let reply = call(&conn, obj, ACCESSIBLE, "GetAttributes", &()).await?;
+                        reply.body().deserialize::<HashMap<String, String>>().ok()?.get("level")?.parse::<u32>().ok()
+                    };
+                    let (level, name) = tokio::join!(level, property(&conn, obj, "Name"));
+                    Some((level.unwrap_or(9), name.filter(|name| !name.trim().is_empty())?))
+                });
+                // The first of the highest.
+                join_all(read).await.into_iter().flatten().min_by_key(|(level, _)| *level).map(|(_, name)| name)
+            };
+            let (address, heading) = tokio::join!(address, headings);
+            Some(About { address, heading })
         };
-        let names = tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten().unwrap_or_default();
-        names.into_iter().flatten().filter(|name| !name.trim().is_empty()).collect()
+        tokio::time::timeout(WORDS_TIMEOUT, find).await.ok().flatten().unwrap_or_default()
     }
 
     /// Which texts and notices the window of `scene` shows, and what its notices say: the others are not read. `None`
@@ -1772,8 +1792,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
-        /// The headings of the page of a test.
-        pub(crate) static HEADINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+        /// What the page of a test is about.
+        pub(crate) static ABOUT: std::cell::RefCell<Option<About>> = const { std::cell::RefCell::new(None) };
         /// What the window of a test says besides its controls. Nothing, unless this is set.
         pub(crate) static WORDS: std::cell::RefCell<Option<Box<dyn FnMut() -> Vec<Words>>>> = const { std::cell::RefCell::new(None) };
     }

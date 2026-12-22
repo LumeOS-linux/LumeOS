@@ -31,7 +31,7 @@ use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
+use crate::scene::{About, Element, Rect, Scene, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::titles::same_title;
 use crate::trace;
@@ -93,8 +93,9 @@ fn bare(name: &str) -> String {
 pub(crate) enum Presses {
     /// It looks, goes on, opens or closes. On another page of the same window it is another button.
     Opens,
-    /// It keeps what was edited: once for each page, and again when something was pressed elsewhere meanwhile.
-    Saves,
+    /// It keeps what was edited, puts something away, or is a link of whatever name: again only when something was
+    /// pressed on another page meanwhile. A title that changed may be its own doing.
+    Leaves,
     /// It adds one more of a thing: once for each thing, whatever the title says.
     Adds,
     /// It may send, buy or erase, or nobody knows: once for each request.
@@ -109,20 +110,23 @@ impl Presses {
             "expandir", "recolher", "next", "next page", "next step", "previous", "previous page", "back", "search", "home", "view", "show more", "show less", "see more", "load more", "details", "view details",
             "read more", "open", "close", "edit", "skip", "expand", "collapse",
         ];
-        const SAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes"];
-        const ADDS: &[&str] = &["adicionar", "adicionar ao carrinho", "adicionar a sacola", "colocar no carrinho", "por no carrinho", "add", "add to cart", "add to bag"];
+        const LEAVES: &[&str] = &["salvar", "salvar alteracoes", "save", "save changes", "arquivar", "archive"];
+        /// How these begin: the name of the thing may follow.
+        const ADDS: &[&str] = &["adicionar ", "add ", "colocar no ", "colocar na ", "por no ", "por na "];
         /// Links whose name says too little, or that change something without a word of it.
-        const UNSURE: &[&str] = &["ok", "okay", "sim", "yes", "continuar", "continue", "prosseguir", "proceed", "aplicar", "apply", "curtir", "like", "seguir", "follow", "arquivar", "archive"];
+        const UNSURE: &[&str] = &["ok", "okay", "sim", "yes", "continuar", "continue", "prosseguir", "proceed", "aplicar", "apply", "curtir", "like", "seguir", "follow"];
+        /// In the name of a link these are what it leads to.
+        const THINGS: &[&str] = &["pedido", "pedidos", "agenda", "assinatura", "pagamento", "pagamentos", "transferencia", "payment", "order"];
         let name = bare(name);
         let is = |names: &[&str]| names.contains(&name.as_str());
         if is(OPENS) {
             Self::Opens
-        } else if is(SAVES) {
-            Self::Saves
-        } else if is(ADDS) {
+        } else if is(LEAVES) {
+            Self::Leaves
+        } else if ADDS.iter().any(|begins| format!("{name} ").starts_with(begins)) {
             Self::Adds
-        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name) {
-            Self::Opens
+        } else if role == "link" && !name.is_empty() && !is(UNSURE) && !asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" ")) {
+            Self::Leaves
         } else {
             Self::Once
         }
@@ -417,6 +421,8 @@ pub struct Saw {
     /// The app says what has the keyboard, and that takes no text: a button, a link, a tab. Saying nothing
     /// is another thing, as a page that draws itself does.
     pub nowhere: bool,
+    /// The page that a text was typed in.
+    pub typed_on: Option<About>,
 }
 
 /// The spot a step ended up at, and what is there.
@@ -433,8 +439,11 @@ pub struct Aim {
     pub under: Option<(&'static str, String, Rect)>,
     /// Nobody knows what that window shows.
     pub blank: bool,
-    /// What the page is about, read only for what [`Presses::Adds`].
-    pub headings: Vec<String>,
+    /// What is there takes a text.
+    pub editable: bool,
+    /// What the page is about, and which one it is of how many of the same name. Read only for what [`Presses::Adds`].
+    pub about: Option<About>,
+    pub among: Option<(usize, usize)>,
 }
 
 impl Aim {
@@ -522,7 +531,9 @@ impl Hand {
             page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
             under: under.map(|e| (e.role, e.name.clone(), e.rect)),
             blank: element.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
-            headings: Vec::new(),
+            editable: element.or(under).is_some_and(Element::is_editable),
+            about: None,
+            among: None,
         });
     }
 }
@@ -2145,7 +2156,11 @@ async fn describe(shared: &Arc<Mutex<SharedState>>, step: &Step) -> String {
         async move {
             match at.element {
                 Some(id) => match client.lookup(id).await {
-                    Some((_, e)) => format!("{} {:?}", e.role, e.name),
+                    // Two of one name are two: the price of each product, the address of each form.
+                    Some((scene, e)) => match scene.among(e.role, &e.name, e.rect.center()).filter(|(_, all)| *all > 1) {
+                        Some((which, all)) => format!("{} {:?} {} of {all}", e.role, e.name, which + 1),
+                        None => format!("{} {:?}", e.role, e.name),
+                    },
                     None => at.label(),
                 },
                 None => at.label(),
@@ -2181,7 +2196,10 @@ async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &A
     hand.aims(aimed, &shared.lock().await.wm_state, scene.as_deref());
     let Some(aim) = &mut hand.saw.aim else { return false };
     if let Some(scene) = scene.filter(|_| aim.presses() == Presses::Adds) {
-        aim.headings = client.headings(&scene).await;
+        aim.about = Some(client.about(&scene).await);
+        if let Some((role, name, area)) = aim.known() {
+            aim.among = scene.among(role, name, area.center());
+        }
     }
     shared.lock().await.was_pressed(aim)
 }
@@ -2254,7 +2272,7 @@ async fn run_step(
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
                 let pressed = aims_again(shared, hand, &aimed).await;
-                if pressed && !aimed.element.as_ref().is_some_and(Element::is_editable) {
+                if pressed && !hand.saw.aim.as_ref().is_some_and(|aim| aim.editable) {
                     return Err(REPEATED.into());
                 }
                 if actor == Actor::Voice && !is_address(text) && in_address_bar(shared, &aimed).await {
@@ -2333,7 +2351,18 @@ async fn run_step(
                 let scene = scene.filter(|scene| *submit && !element.is_password() && scene.window_id == window.id)?;
                 client.words_shown(&scene).await
             };
-            let (shown, words) = tokio::join!(type_into(shared, &window, &element, text), words);
+            // The page may be another one once Enter went out.
+            let on = async {
+                const AT_MOST: Duration = Duration::from_millis(150);
+                let client = { shared.lock().await.scene_client.clone() };
+                let scene = client.latest().await;
+                #[cfg(test)]
+                let scene = tests::described().or(scene);
+                let scene = scene.filter(|scene| scene.window_id == window.id)?;
+                tokio::time::timeout(AT_MOST, client.about(&scene)).await.ok()
+            };
+            let (shown, words, on) = tokio::join!(type_into(shared, &window, &element, text), words, on);
+            hand.saw.typed_on = on;
             // Nobody asked for an Enter: that it was not pressed is no news.
             let shown = shown.map_err(|err| if *submit { err } else { err.strip_suffix(NOT_PRESSED).map_or_else(|| err.clone(), String::from) }).map_err(said)?;
             hand.saw.read = shown.is_some();
@@ -2724,10 +2753,11 @@ pub(crate) mod tests {
 
     #[test]
     fn what_a_button_is_comes_from_its_name_and_a_link_says_more() {
-        use Presses::{Adds, Once, Opens, Saves};
+        use Presses::{Adds, Leaves, Once, Opens};
         for (role, name, presses) in [
-            ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Saves), ("link", "Salvar", Saves),
-            ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Produtos", Opens), ("link", "Caixa de entrada", Opens), ("link", "Página 3", Opens),
+            ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Leaves), ("link", "Salvar", Leaves), ("button", "Arquivar", Leaves), ("link", "Archive", Leaves),
+            ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Adicionar “Feijão” ao carrinho", Adds), ("button", "Adicionar à cesta", Adds), ("link", "Produtos", Leaves), ("link", "Página 3", Leaves), ("link", "Reenviar convite", Leaves), ("link", "Candidatar-se", Leaves),
+            ("link", "Meus pedidos", Leaves), ("link", "Agenda", Leaves), ("link", "Assinatura", Leaves), ("link", "Agende agora", Once), ("button", "Fazer pedido", Once),
             ("button", "Produtos", Once), ("button", "", Once), ("link", "", Once), ("button", "Próximo e pagar", Once), ("link", "Enviar mensagem", Once), ("link", "Curtir", Once),
         ].into_iter().chain(["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().flat_map(|name| [("button", name, Once), ("link", name, Once)])) {
             assert_eq!(Presses::of(role, name), presses, "{role} {name}");
