@@ -1237,6 +1237,33 @@ exit 0
     proc.kill(); proc.wait()
     assert_all_dead(list(pids) + [(keeper, "keeper"), (script_pid, "session script")], "comp_killed")
 
+    # lume-comp killed before setpriv is set to be told: the script starts under another parent,
+    # with the socket still there, and runs nothing.
+    _, env, rec, fbin = setup_ui_slice("comp_early", srun_ok)
+    early = rec / "early.pid"
+    (fbin / "lume-comp").write_text(f'''#!/usr/bin/env bash
+bash -c 'echo $$ > "$0.new"; mv "$0.new" "$0"; while [[ -d /proc/$1 ]]; do sleep 0.02; done; shift; exec "$@"' "{early}" $$ "$@" &
+wait
+''')
+    env["WAYLAND_DISPLAY"] = "wayland-t"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(str(Path(env["XDG_RUNTIME_DIR"]) / "wayland-t")); wl_socks.append(s)
+    with open(rec / "early.err", "w") as err:
+        proc = subprocess.Popen([str(script)], env=env, stdout=err, stderr=err, preexec_fn=reset_signals)
+    deadline = time.monotonic() + 5.0
+    while not early.exists() and time.monotonic() < deadline: time.sleep(0.02)
+    script_pid = int(early.read_text()); extra_pids.append(script_pid)
+    proc.kill(); proc.wait()
+    try:
+        assert_all_dead([(script_pid, "session script")], "comp_early")
+    except AssertionError:
+        os.kill(script_pid, signal.SIGTERM)  # it takes down what it started
+        time.sleep(1.0)
+        raise
+    assert "is gone" in (rec / "early.err").read_text(), (rec / "early.err").read_text()
+    log = rec / "pids.log"
+    assert not log.exists() or not log.read_text().strip(), log.read_text()
+
     # The same with no setpriv to tell it: the script stays, but no bar is brought back.
     (work / "fake_comp").write_text("self")
     proc, pids, rec, runs, blog = desktop_case("bar_nocomp", 'while [[ -d /proc/$FAKE_COMP ]]; do sleep 0.1; done\nexit 1'.replace("$FAKE_COMP", "$(cat %s)" % (work / "fake_comp")), prog="lume-bar", comp=True)
