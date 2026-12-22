@@ -28,6 +28,51 @@ pub(crate) struct IslandGlass {
     pub tone: f32,
 }
 
+/// Whether the island has a lens of lume-comp's under it, as Settings has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lensing {
+    /// No glass: blur is off.
+    None,
+    /// Its card opaque (island transparency 0 %): no lens, the theme's tone.
+    Opaque,
+    /// A lens, whose tone lume-comp measures.
+    Lens,
+}
+
+impl Lensing {
+    pub(crate) fn of(config: Option<IslandGlassConfig>) -> Self {
+        match config {
+            None => Lensing::None,
+            // Read clamped to 1 at most (`IslandGlassConfig::from_json`); not a
+            // number, the default.
+            Some(c) if !(c.transparency < 1.0) => Lensing::Opaque,
+            Some(_) => Lensing::Lens,
+        }
+    }
+}
+
+/// Settings went from `before` to `after`: when the island's lens comes or
+/// goes, the tone lume-comp last told for it (in `namespaces`) is forgotten,
+/// as it no longer says what is behind: opaque, the island takes the
+/// theme's; back on a lens, the theme's until lume-comp tells it again.
+/// `true` when there is a lens again, to be asked for its tone at once
+/// (an older lume-comp kept measuring under the opaque card and does not
+/// tell a tone that did not change).
+pub(crate) fn lensing_changed(
+    before: Option<IslandGlassConfig>,
+    after: Option<IslandGlassConfig>,
+    namespaces: &[&str],
+) -> bool {
+    let (was, is) = (Lensing::of(before), Lensing::of(after));
+    if was == is {
+        return false;
+    }
+    for namespace in namespaces {
+        lume_ui::tone::forget(namespace);
+    }
+    is == Lensing::Lens
+}
+
 /// The gray of the light glass's card and the dark one's, lume-comp's
 /// (`lume::glass::Tint`: 246 and 34).
 const LIGHT_INK: f32 = 246.0 / 255.0;
@@ -36,10 +81,16 @@ const DARK_INK: f32 = 34.0 / 255.0;
 impl IslandGlass {
     /// The island's glass where it has one: `config` as Settings has it
     /// (`None` without blur), its lens told its tone by `namespace`, the
-    /// theme's tone until then.
+    /// theme's tone until then. Opaque (island transparency 0 %), it has no
+    /// lens (lume-comp draws none under it) and its tone is the theme's.
     pub(crate) fn now(config: Option<IslandGlassConfig>, namespace: &str, theme_dark: bool) -> Option<Self> {
         let config = config.filter(|_| lens::is_supported())?;
-        let tone = lume_ui::tone::of(namespace).unwrap_or(if theme_dark { 1.0 } else { 0.0 });
+        let theme = if theme_dark { 1.0 } else { 0.0 };
+        let tone = if Lensing::of(Some(config)) == Lensing::Opaque {
+            theme
+        } else {
+            lume_ui::tone::of(namespace).unwrap_or(theme)
+        };
         Some(Self { opacity: config.transparency, tone: tone.clamp(0.0, 1.0) })
     }
 
@@ -372,6 +423,65 @@ mod tests {
         assert_eq!(r.opacities.last().copied(), Some(0.5));
         let notch = soft(&mut r, true, 1.0);
         assert!(notch < floating, "{notch} pieces for a notch, {floating} floating");
+    }
+
+    fn cfg(transparency: f32) -> Option<IslandGlassConfig> {
+        Some(IslandGlassConfig { transparency, ..IslandGlassConfig::default() })
+    }
+
+    /// R-25A: opaque, the island takes the theme's tone, whatever lume-comp
+    /// last told; through 0.99 → 1.0 → the theme turning → 0.26, the tone
+    /// told before is never used again, and back on a lens it is the
+    /// theme's until lume-comp tells it.
+    #[test]
+    fn opaque_it_takes_the_theme_s_tone_and_forgets_the_lens_s() {
+        if !lens::is_supported() {
+            // `now` is None without the protocol; `Lensing` and the forgetting are still checked.
+        }
+        for (ns, theme_from, told) in [("test_opaca_a/lens", false, true), ("test_opaca_b/lens", true, false)] {
+            let tone = |c, dark| {
+                let theme = if dark { 1.0 } else { 0.0 };
+                match Lensing::of(c) {
+                    Lensing::Opaque => theme,
+                    _ => lume_ui::tone::of(ns).unwrap_or(theme),
+                }
+            };
+            let as_f = |dark: bool| if dark { 1.0 } else { 0.0 };
+            // At 0.99 lume-comp measured the other tone than the theme's.
+            lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
+            assert_eq!(tone(cfg(0.99), theme_from), as_f(told));
+            // 0 % transparency: the theme's, and what was told is forgotten.
+            assert!(!lensing_changed(cfg(0.99), cfg(1.0), &[ns]));
+            assert_eq!(lume_ui::tone::of(ns), None);
+            assert_eq!(tone(cfg(1.0), theme_from), as_f(theme_from));
+            // The theme turns while it is opaque: it follows.
+            let theme_to = !theme_from;
+            assert_eq!(tone(cfg(1.0), theme_to), as_f(theme_to));
+            // Back to 26 %: the theme's until lume-comp tells, and it is asked to.
+            assert!(lensing_changed(cfg(1.0), cfg(0.26), &[ns]));
+            assert_eq!(tone(cfg(0.26), theme_to), as_f(theme_to));
+            lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
+            assert_eq!(tone(cfg(0.26), theme_to), as_f(told));
+            lume_ui::tone::forget(ns);
+        }
+    }
+
+    #[test]
+    fn lensing_reads_what_settings_has() {
+        let read = |v| Lensing::of(Some(IslandGlassConfig::from_json(&v)));
+        assert_eq!(read(serde_json::json!({"island_transparency": 1.0})), Lensing::Opaque);
+        assert_eq!(read(serde_json::json!({"island_transparency": 3})), Lensing::Opaque, "above 1 is 1");
+        assert_eq!(read(serde_json::json!({"island_transparency": "x"})), Lensing::Lens, "not a number: the default");
+        assert_eq!(read(serde_json::json!({"island_transparency": 0.99})), Lensing::Lens);
+        assert_eq!(Lensing::of(cfg(f32::NAN)), Lensing::Opaque, "never a lens of nothing");
+        assert_eq!(Lensing::of(None), Lensing::None);
+        // Blur off and on again: forgotten and asked again, as any lens that comes back.
+        let ns = "test_opaca_c/lens";
+        lume_ui::tone::set(ns, true, std::time::Duration::ZERO);
+        assert!(!lensing_changed(cfg(0.5), None, &[ns]));
+        assert_eq!(lume_ui::tone::of(ns), None);
+        assert!(lensing_changed(None, cfg(0.5), &[ns]));
+        assert!(!lensing_changed(cfg(0.5), cfg(0.6), &[ns]), "the same lens: nothing");
     }
 
     #[test]

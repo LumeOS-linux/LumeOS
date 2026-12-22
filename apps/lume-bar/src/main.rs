@@ -255,6 +255,8 @@ pub enum Message {
     /// What lume-comp says of the popups' material (F70): whether it has it,
     /// and each surface's tone (`popup_tone`).
     ToneNews(lume_wm::ToneNews),
+    /// The tones lume-comp has now, asked for when the island's lens came back.
+    LensTones(Vec<lume_wm::PopupTone>),
     /// `--preview` with LUME_BAR_DEMO: the n-th step of the open/close cycle.
     Demo(u32),
     /// `--preview --shot`: draw it, write it, leave.
@@ -1159,6 +1161,7 @@ impl Application for Bar {
                 }
             }
             Message::SettingsChanged => {
+                let prev_glass = self.config.island_glass;
                 let prev_clock = (
                     self.config.topbar_clock_24h,
                     self.config.topbar_clock_seconds,
@@ -1166,6 +1169,20 @@ impl Application for Bar {
                     self.config.topbar_clock_weekday,
                 );
                 self.take_settings();
+                // The island's lens came or went (R-25A): its last tone is forgotten, and
+                // back on a lens lume-comp is asked for it at once.
+                let lens_tones = if surfaces::island::glass::lensing_changed(
+                    prev_glass,
+                    self.config.island_glass,
+                    &[surfaces::island::glass::BAR_LENS, surfaces::island::glass::ISLAND_LENS],
+                ) {
+                    cosmic::task::future(async {
+                        let path = lume_wm::lume_comp::socket_path();
+                        Message::LensTones(lume_wm::lume_comp::popup_tones_at(&path).await.unwrap_or_default())
+                    })
+                } else {
+                    Task::none()
+                };
                 if prev_clock
                     != (
                         self.config.topbar_clock_24h,
@@ -1183,6 +1200,7 @@ impl Application for Bar {
                     Task::none()
                 };
                 return Task::batch([
+                    lens_tones,
                     close_if_off,
                     self.sync_scrim_surface(),
                     self.surfaces(surfaces::Event::Services("settings")),
@@ -1314,6 +1332,15 @@ impl Application for Bar {
                     self.sync_bar_glyphs();
                 }
                 return Task::batch([boot, task]);
+            }
+            Message::LensTones(tones) => {
+                // Only the island's lenses: the popups' tones come as they always did.
+                for tone in tones.iter().filter(|t| {
+                    [surfaces::island::glass::BAR_LENS, surfaces::island::glass::ISLAND_LENS].contains(&t.namespace.as_str())
+                }) {
+                    surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::ZERO);
+                }
+                self.sync_bar_glyphs();
             }
             Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
