@@ -402,6 +402,10 @@ struct Overlay {
     /// It takes the pointer (a notice only with an undo).
     input: bool,
     id: window::Id,
+    /// Its layer has its size (it is about to show): only then is it a hole
+    /// in a menu's net. Before, a press let go there (a quick right click,
+    /// a two-finger tap) would go through to the desk under it.
+    ready: bool,
 }
 
 struct Menu {
@@ -999,6 +1003,9 @@ impl Desktop {
                 if let Some(l) = self.lift.as_mut().filter(|l| l.id == id) {
                     l.ready = true;
                 }
+                if let Some(o) = self.overlays.iter_mut().find(|o| o.id == id) {
+                    o.ready = true;
+                }
                 Task::none()
             }
             Message::Mouse(id, event, status) => self.on_mouse(id, event, status),
@@ -1223,7 +1230,7 @@ impl Desktop {
             self.menu = None;
         }
         if self.gallery.is_some_and(|g| self.screen_of(g).is_none()) {
-            self.gallery = None;
+            self.close_gallery();
         }
         if self.notice.as_ref().is_some_and(|(on, ..)| self.screen_of(*on).is_none()) {
             self.notice = None;
@@ -2124,6 +2131,15 @@ impl Desktop {
         }
     }
 
+    /// The holes in a menu's net: its cards, once their layers are there.
+    fn menu_holes(&self) -> Vec<bare::Rect> {
+        self.overlays
+            .iter()
+            .filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu) && o.ready)
+            .map(|o| bare::Rect::around(o.card.x, o.card.y, o.card.width, o.card.height))
+            .collect()
+    }
+
     /// Whether `at` of screen `i` is on one of its overlays that take the
     /// pointer, but a menu's.
     fn on_overlay(&self, i: usize, at: Point) -> bool {
@@ -2157,13 +2173,7 @@ impl Desktop {
             if let Some(m) = &self.menu
                 && let Some(name) = self.screen_of(m.surface).and_then(|i| self.screens[i].connector.clone())
             {
-                let holes = self
-                    .overlays
-                    .iter()
-                    .filter(|o| matches!(o.kind, Over::Menu | Over::SubMenu))
-                    .map(|o| bare::Rect::around(o.card.x, o.card.y, o.card.width, o.card.height))
-                    .collect();
-                wanted.net = Some(bare::Net { screen: name, holes, menu: self.menus });
+                wanted.net = Some(bare::Net { screen: name, holes: self.menu_holes(), menu: self.menus });
             }
         }
         (wanted.band, wanted.drag_band) = self.wanted_band();
@@ -2254,6 +2264,14 @@ impl Desktop {
             return Task::none();
         };
         match event {
+            // The gallery keeps the pointer while the button is held: it
+            // leaving says the compositor took it (the lock, the overview),
+            // and the release will not come. Nothing is put.
+            mouse::Event::CursorLeft => {
+                TRACKING.store(false, Ordering::Relaxed);
+                self.taken = None;
+                Task::none()
+            }
             mouse::Event::CursorMoved { position } => {
                 t.now = position + Vector::new(area.x, area.y);
                 if !t.moved && (t.now - t.at).x.hypot((t.now - t.at).y) >= DRAG_START {
@@ -3238,7 +3256,7 @@ impl Desktop {
             if kind == Over::Ghost {
                 tasks.push(lens(id, material));
             }
-            self.overlays.push(Overlay { kind, owner, card, area, input, id });
+            self.overlays.push(Overlay { kind, owner, card, area, input, id, ready: false });
         }
         Task::batch(tasks)
     }
@@ -4860,6 +4878,21 @@ mod tests {
         assert_eq!(new.position(), clock.position(), "on the grid, where the clock was");
         assert!(!layout::overlaps(old, new), "the clock made room: {old:?} {new:?}");
         assert_ne!(old.position(), clock.position());
+    }
+
+    /// A quick right click (a two-finger tap) lets go before the menu's
+    /// layer is there: no hole for it in the net yet, so the release falls
+    /// on the net and the menu stays.
+    #[test]
+    fn a_menu_is_a_hole_in_its_net_only_once_its_layer_is_there() {
+        let _one = DESK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = desk(true, true, &["A"], &[]);
+        d.right_press(0, Point::new(600.0, 400.0));
+        let _ = d.sync_overlays();
+        let menu = d.overlays.iter().find(|o| o.kind == Over::Menu).map(|o| (o.id, o.area.size())).expect("a menu");
+        assert!(d.menu_holes().is_empty());
+        let _ = d.on_message(Message::Resized(menu.0, menu.1));
+        assert_eq!(d.menu_holes().len(), 1);
     }
 
     #[test]
