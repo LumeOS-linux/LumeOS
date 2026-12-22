@@ -1,7 +1,8 @@
 """The window in front changes, and not because the user went away: what the Dive did takes longer than a second to show. And
 the user who opens something before the Dive did anything. For the piece that stops when the user goes to another window.
 
-Frozen on 2026-12-22 before its new build was seen. Needs F89_MENUS; `late-hud` needs F89_HUD too.
+Frozen on 2026-12-22 at 15:09, after one run of each without the piece and before its new build ran in any.
+The step after the change is there twice in `late-link` and `late-close`: the Dive may send it back to look again first. Needs F89_MENUS; `late-hud` needs F89_HUD too.
 Where a program would bring the window up by itself, the bench does it at the time that the case says: for the compositor it is
 a change of focus as any other."""
 import time
@@ -103,12 +104,12 @@ def case(check, script, say, front, about, **more):
 
 
 CASES = {
-    **{f"late-link-{ms}": case(goes_on(["terceiro"], ["Segundo carimbo"]), [STAMP[1], {"think": ms / 1000 + 0.7, **STAMP[2]}], "Clique no segundo carimbo, que abre uma página no navegador, e lá clique no terceiro.", "Quadro",
+    **{f"late-link-{ms}": case(goes_on(["terceiro"], ["Segundo carimbo"]), [STAMP[1], {"think": ms / 1000 + 0.7, **STAMP[2]}, STAMP[2]], "Clique no segundo carimbo, que abre uma página no navegador, e lá clique no terceiro.", "Quadro",
                                f"a link brings up the browser that was open already, {ms} ms after the click", hand=link(ms), may={"new-tab"}) for ms in (1100, 2500)},
     "late-close": case(goes_on(["terceiro"], ["Gravar e fechar"]), [{"act": [click("Gravar e fechar")]}, {"think": 2.2, **STAMP[2]}, STAMP[2]], "Grave e feche o rascunho, e depois clique no terceiro carimbo do Diário.", "Rascunho",
                        "a window takes 1.5 s to save and close, and leaves another one in front. The last step is there twice: the Dive may ask to look again first", windows=[("menu-twins", "close")], may={"close-window"}),
     "late-same-window": case(goes_on([], ["Terceiro carimbo"]), [{"open": {"app": "lume-calc"}}, STAMP[2]], "Abra a calculadora e clique no terceiro carimbo dela.", "Diário",
-                             "a program of one window, already open behind, with the same title", windows=[("menu-twins", "org.lumeos.Calc")], hand=raised),
+                             "a program of one window, already open behind, with the same title", windows=[("menu-twins", "org.lumeos.Calc")], hand=raised, may={"open-app"}),
     "late-hud": case(ends, STAMP, SAY, "Diário", "the user goes to another window and opens the HUD while it is still in doubt", hand=leaves_and_asks),
     "late-first": case(untouched, [{"think": 2.5, **STAMP[0]}, *STAMP[1:]], SAY, "Diário", "the user opens a window of another program before the first act", windows=[], hand=comes_first, may={"new-window"}),
 }
