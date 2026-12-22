@@ -825,6 +825,11 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::SetGeminiKey { key } => {
             let mut st = shared.lock().await;
             let done = st.gemini.set_key(key.as_ref());
+            if done.is_ok() && key.is_some() && st.config.engine == DiveEngine::Gemini {
+                // The first request does not wait for the connection.
+                let gemini = st.gemini.clone();
+                tokio::spawn(async move { gemini.warm().await });
+            }
             st.status.gemini_ready = st.gemini.has_key();
             st.broadcast_status();
             match done {
@@ -4534,16 +4539,82 @@ mod tests {
         panic!("it never came");
     }
 
+    /// What went to the service as text, question by question.
+    fn asked_of(fake: &FakeGemini) -> Vec<String> {
+        let seen = fake.seen.lock().unwrap();
+        let bodies = seen.iter().filter(|s| s.head.starts_with("POST ")).map(|s| serde_json::from_str::<Value>(&s.body).unwrap());
+        bodies.map(|b| b["input"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().to_string()).collect()
+    }
+
     #[tokio::test]
-    async fn a_month_that_is_spent_and_a_request_that_is_too_long_end_with_what_was_done() {
+    async fn each_look_of_a_request_tells_gemini_all_that_came_before() {
+        let plan = |plan: Value| crate::gemini::tests::answer(&plan.to_string());
+        let (shared, fake, others, dir) = with_gemini("whole-loop", vec![
+            // a window that is not there: turned down
+            plan(json!({ "window": { "type": "focus_window", "id": "9" }, "continue_loop": true })),
+            // a click nobody knows the end of, and one that never went out
+            plan(json!({ "ops": [{ "type": "click", "x": 500, "y": 500 }], "continue_loop": true })),
+            plan(json!({ "ops": [{ "type": "click", "x": 100, "y": 900 }], "continue_loop": true })),
+            plan(json!({ "say": "Não deu.", "done": false, "continue_loop": false })),
+        ])
+        .await;
+        let ended = |fate: Fate| Report { error: Some("element no longer exists".into()), fates: vec![fate], ..Report::default() };
+        STAGED.with(|s| *s.borrow_mut() = [ended(Fate::Unknown), ended(Fate::Nothing)].into());
+        let (ok, _) = ask(&shared, "clica no botão azul").await;
+        let asked = asked_of(&fake);
+        assert!(!ok && asked.len() == 4, "{asked:#?}");
+        let line = |text: &str, start: &str, end: &str| text.lines().any(|l| l.starts_with(start) && l.contains(end));
+        assert!(!asked[0].contains("1. "), "nothing yet: {}", asked[0]);
+        for later in &asked[1..] {
+            assert!(line(later, "1. ", ": NOT done") || line(later, "1. ", ": REFUSED"), "{later}");
+        }
+        for later in &asked[2..] {
+            assert!(line(later, "2. ", ": UNKNOWN"), "{later}");
+        }
+        assert!(line(&asked[3], "3. ", ": NOT done"), "{}", asked[3]);
+        assert_eq!(others.each_ref().map(FakeCli::count), [0, 0]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_takes_too_much_ends_with_what_was_done() {
+        let plan = json!({ "window": { "type": "focus_window", "id": "1" }, "continue_loop": true }).to_string();
+        let whole = crate::gemini::tests::answer_of(&plan, 150_000, "gemini-helium");
+        let good = crate::gemini::tests::answer(r#"{"say":"Oi.","continue_loop":false}"#);
+        let (shared, fake, _others, dir) = with_gemini("too-much", vec![whole, good]).await;
+        let (ok, told) = ask(&shared, "abre e arruma a janela").await;
+        assert!(!ok && told.starts_with("Não terminei: o pedido ficou longo demais. O que fiz: "), "{told}");
+        assert_eq!(fake.questions(), 1, "no second look goes out");
+        assert_eq!(ask(&shared, "o que tem nessa tela?").await, (true, "Oi.".into()), "the next request has its own");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_month_that_is_spent_stops_the_request_and_says_why() {
         let (shared, fake, _others, dir) = with_gemini("spent", vec![]).await;
         shared.lock().await.config.gemini_month_limit = Some(0);
         let told = ask(&shared, "o que tem nessa tela?").await;
         assert_eq!(told, (false, "O Gemini chegou ao teto de gasto do mês. Mude o teto nos ajustes do Dive.".into()));
         assert_eq!(fake.questions(), 0);
-        let log = TurnLog { done: vec!["abri o app".into()], ..TurnLog::default() };
-        let told = log.failed(Fault::TooMuch.why());
-        assert!(told.starts_with("Não terminei: o pedido ficou longo demais. O que fiz: "), "{told}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn another_model_in_its_place_is_told_with_the_answer() {
+        let by_neon = crate::gemini::tests::answer_of(r#"{"say":"Oi.","continue_loop":false}"#, 10, "gemini-4-neon");
+        let (shared, _fake, _others, dir) = with_gemini("instead", vec![by_neon]).await;
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert_eq!(ask(&shared, "o que tem nessa tela?").await, (true, "Oi.".into()));
+        let mut notes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::StepLog { step } = event
+                && step.kind == "engine"
+            {
+                notes.push(step.detail);
+            }
+        }
+        assert_eq!(notes, ["O Google respondeu com outro modelo do Gemini: gemini-4-neon."]);
+        assert_eq!(shared.lock().await.status.gemini_instead.as_deref(), Some("gemini-4-neon"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
