@@ -8,6 +8,7 @@ pub mod edge_fade;
 pub mod fast_wheel;
 pub mod menu_plate;
 pub mod row;
+pub mod segmented;
 pub mod select;
 pub mod slider;
 pub mod stepper;

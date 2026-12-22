@@ -121,9 +121,20 @@ circle_radius = 17.0
 inactive_tab = 0.6
 label = 0.55
 
-# The segmented control (`segmented`).
+# The segmented control (`shell::segmented`, and `segmented` until its last
+# program moves): a sunken track, the item in use raised in it.
 [segmented]
 height = 32.0
+radius = 16.0
+thumb_radius = 14.0
+gap = 0.0
+text = 13.0
+# In a row that has less room.
+small_height = 26.0
+small_radius = 13.0
+small_thumb_radius = 11.0
+small_pad_x = 10.0
+small_text = 11.5
 # Between the track and the thumb, all round.
 inset = 2.0
 # An item's left and right room.
@@ -791,6 +802,18 @@ value_min_w = 52.0
 value_pad_x = 4.0
 gap = 0.0
 off = 0.35
+
+[nevoa.segmented]
+height = 30.0
+radius = 12.0
+thumb_radius = 10.0
+item_pad_x = 12.0
+gap = 2.0
+text = 12.0
+small_radius = 12.0
+small_thumb_radius = 9.0
+small_pad_x = 9.0
+small_text = 11.0
 
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
