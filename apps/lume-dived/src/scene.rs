@@ -26,6 +26,8 @@ const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
 const ACTION: &str = "org.a11y.atspi.Action";
 const TEXT: &str = "org.a11y.atspi.Text";
+const DOCUMENT: &str = "org.a11y.atspi.Document";
+const HYPERLINK: &str = "org.a11y.atspi.Hyperlink";
 const COLLECTION: &str = "org.a11y.atspi.Collection";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
@@ -58,6 +60,9 @@ const ROLE_PASSWORD: u32 = 40;
 const DOCUMENT_ROLES: &[u32] = &[82, 94, 95, 96];
 /// Alert, dialog, menu, popup menu, window, list box: surfaces that open above the page.
 const POPUP_ROLES: &[u32] = &[2, 16, 33, 41, 69, 98];
+/// Alert, label, list item, status bar, table cell, text, paragraph, heading, section, static: where
+/// a page keeps the words that are not controls.
+const TEXT_ROLES: &[u32] = &[2, 29, 32, 54, 56, 61, 73, 83, 85, 116];
 /// Filler, layered pane, panel, root pane: views that only hold other views.
 const CONTAINER_ROLES: &[u32] = &[20, 30, 39, 46];
 
@@ -255,6 +260,17 @@ pub struct Scene {
     frame: Option<ObjRef>,
     #[serde(skip)]
     toolkit: Option<String>,
+    /// The web documents on screen, iframes too.
+    #[serde(skip)]
+    pages: Vec<ObjRef>,
+}
+
+/// A clicked link whose page has not come yet. Chromium shows nothing of a page it is waiting for:
+/// no busy state, no other button, until the first byte arrives.
+#[derive(Debug, Clone)]
+pub struct Leaving {
+    /// Addresses of the documents that were on screen at the click, sorted.
+    from: Vec<String>,
 }
 
 /// An element whose position shows how far a page went.
@@ -299,7 +315,18 @@ impl Scene {
             build_ms: 0,
             frame: None,
             toolkit: None,
+            pages: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn blank(title: &str) -> Self {
+        Self { title: title.into(), ..Self::empty(0, None, "test") }
+    }
+
+    /// Whether the app described its window at all. Without it, a missing name means nothing.
+    pub fn is_described(&self) -> bool {
+        self.frame.is_some()
     }
 
     /// Elements to follow while the page under `point` scrolls: the closest ones, because far
@@ -444,6 +471,27 @@ impl Scene {
         }
     }
 
+    /// The one element called exactly `wanted`, with that role when it is known. For a list that is
+    /// read again: what was meant is known, and something similar is something else.
+    pub fn find_exact(&self, wanted: &str, role: Option<&str>) -> Option<&Element> {
+        let wanted = normalize(wanted);
+        let mut same = self
+            .elements
+            .iter()
+            .filter(|e| role.is_none_or(|r| r == e.role) && normalize(&e.name) == wanted);
+        match (same.next(), same.next()) {
+            (Some(one), None) if !wanted.is_empty() => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Whether this is still the page of `before`, by its document and not by its title, which may
+    /// count unread messages. Apps without documents have one page per window.
+    pub fn is_page_of(&self, before: &Scene) -> bool {
+        self.window_id == before.window_id
+            && (before.pages.is_empty() || before.pages.iter().any(|page| self.pages.contains(page)))
+    }
+
     /// Elements under a global point, smallest first.
     fn elements_at(&self, x: f64, y: f64) -> Vec<&Element> {
         let mut under: Vec<&Element> =
@@ -512,6 +560,27 @@ impl Scene {
         }
         out
     }
+}
+
+/// Whether an object got another label since it was listed: apps reuse a button for something else.
+/// Numbers alone are a counter, and an object that says nothing now is not evidence.
+fn renamed(listed: &str, now: &str) -> bool {
+    let letters = |s: &str| -> String {
+        listed_name(s).chars().filter(|c| c.is_alphabetic()).flat_map(char::to_lowercase).collect()
+    };
+    let (listed, now) = (letters(listed), letters(now));
+    !listed.is_empty() && !now.is_empty() && listed != now
+}
+
+/// A label as it goes into the list: one line, cut where it gets long.
+fn listed_name(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(90).collect()
+}
+
+/// Whether two addresses are the same document: the part after `#` is a place inside it.
+fn same_document(a: &str, b: &str) -> bool {
+    let page = |s: &str| s.split('#').next().unwrap_or_default().trim_end_matches('/').to_string();
+    page(a) == page(b)
 }
 
 fn names(elements: &[&Element], with_ids: bool) -> String {
@@ -602,32 +671,42 @@ impl SceneClient {
 
     /// Builds the scene for the focused window. Never fails: problems end up in `Scene::note`.
     pub async fn build(&self, wm: &WmState) -> Arc<Scene> {
+        let scene = self.glance(wm).await;
+        self.remember(scene).await
+    }
+
+    /// [`Self::build`] without keeping the scene, for a wait that looks many times: the lists the
+    /// model still answers with would be forgotten. Its ids are valid only after [`Self::remember`].
+    pub async fn glance(&self, wm: &WmState) -> Scene {
         let started = Instant::now();
-        let rev = {
-            let mut st = self.inner.lock().await;
-            st.rev += 1;
-            st.rev
-        };
         let win = wm
             .focused_window
             .as_deref()
             .and_then(|fid| wm.windows.iter().find(|w| w.id == fid))
             .or_else(|| wm.windows.iter().find(|w| w.focused));
         let mut scene = match win {
-            None => Scene::empty(rev, None, "no focused window"),
-            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(rev, win, output_scale(wm, win))).await {
+            None => Scene::empty(0, None, "no focused window"),
+            Some(win) => match tokio::time::timeout(BUILD_TIMEOUT, self.build_for(0, win, output_scale(wm, win))).await {
                 Ok(Ok(scene)) => scene,
-                Ok(Err(note)) => Scene::empty(rev, Some(win), note),
-                Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
+                Ok(Err(note)) => Scene::empty(0, Some(win), note),
+                Err(_) => Scene::empty(0, Some(win), "accessibility query timed out"),
             },
         };
         scene.build_ms = started.elapsed().as_millis() as u64;
-        let scene = Arc::new(scene);
-        let mut st = self.inner.lock().await;
         if scene.note.as_deref().is_some_and(|n| n.contains("bus")) {
             // Reconnect next time: the accessibility bus may have restarted.
-            st.conn = None;
+            self.inner.lock().await.conn = None;
         }
+        scene
+    }
+
+    /// Gives a scene its revision and ids, and keeps it for [`Self::lookup`].
+    pub async fn remember(&self, mut scene: Scene) -> Arc<Scene> {
+        let mut st = self.inner.lock().await;
+        st.rev += 1;
+        scene.rev = st.rev;
+        number(&mut scene.elements, st.rev);
+        let scene = Arc::new(scene);
         st.recent.push(Arc::clone(&scene));
         if st.recent.len() > RECENT_SCENES {
             st.recent.remove(0);
@@ -691,7 +770,48 @@ impl SceneClient {
             build_ms: 0,
             frame: Some(frame),
             toolkit,
+            pages,
         })
+    }
+
+    /// Reads where a link goes before it is clicked. `None` when it stays on the page, or when the
+    /// app does not say.
+    pub async fn leads_away(&self, scene: &Scene, element: &Element) -> Option<Leaving> {
+        let conn = self.connection().await.ok()?;
+        let reply = call(&conn, &element.obj, HYPERLINK, "GetURI", &(0i32,)).await?;
+        let to: String = reply.body().deserialize().ok()?;
+        let web = ["http:", "https:", "file:"].iter().any(|s| to.starts_with(s));
+        let from = addresses(&conn, &scene.pages).await;
+        (web && !from.is_empty() && !from.iter().any(|a| same_document(a, &to))).then_some(Leaving { from })
+    }
+
+    /// Whether the page of the clicked link is still the one on screen.
+    pub async fn still_leaving(&self, scene: &Scene, leaving: &Leaving) -> bool {
+        let Ok(conn) = self.connection().await else { return false };
+        addresses(&conn, &scene.pages).await == leaving.from
+    }
+
+    /// Whether the window shows `wanted`, in a control or in plain text such as a countdown. What
+    /// it reads stays here: page text goes to no log and no model.
+    pub async fn shows(&self, scene: &Scene, wanted: &str) -> bool {
+        let wanted = normalize(wanted);
+        let holds = |s: &str| normalize(s).contains(&wanted);
+        if wanted.is_empty() || scene.elements.iter().any(|e| !e.offscreen && holds(&e.name)) {
+            return !wanted.is_empty();
+        }
+        let (Ok(conn), Some(frame)) = (self.connection().await, scene.frame.as_ref()) else { return false };
+        let roots = scene.pages.iter().chain([frame]);
+        let found = join_all(roots.map(|root| matches(&conn, root, TEXT_ROLES.iter().copied(), STATE_SHOWING))).await;
+        let holds = &holds;
+        let conn = &conn;
+        let mut hits = stream::iter(found.into_iter().flatten().flatten())
+            .map(|obj| async move {
+                property(conn, &obj, "Name").await.is_some_and(|n| holds(&n))
+                    || plain_text(conn, &obj).await.is_some_and(|t| holds(&t))
+            })
+            .buffer_unordered(PARALLEL_CALLS)
+            .filter(|hit| std::future::ready(*hit));
+        std::pin::pin!(&mut hits).next().await.is_some()
     }
 
     /// The element that really is under a global point. Boxes overlap: on amazon.com.br the category
@@ -732,11 +852,15 @@ impl SceneClient {
             .find(|w| w.id == scene.window_id)
             .ok_or_else(|| "the target window was closed".to_string())?;
         let frame = scene.frame.as_ref().ok_or("scene has no frame")?;
-        let states = read_states(&conn, &element.obj)
-            .await
-            .ok_or_else(|| "element no longer exists (page changed)".to_string())?;
+        let (states, label) =
+            tokio::join!(read_states(&conn, &element.obj), property(&conn, &element.obj, "Name"));
+        let states = states.ok_or_else(|| "element no longer exists (page changed)".to_string())?;
         if states >> STATE_DEFUNCT & 1 == 1 {
             return Err("element no longer exists (page changed)".into());
+        }
+        // A field may rotate its hint, but a button with another label does something else.
+        if !element.is_editable() && label.is_some_and(|now| renamed(&element.name, &now)) {
+            return Err(format!("what was \"{}\" is something else now", element.name));
         }
         let outer = extents(&conn, frame).await.ok_or("frame has no extents")?;
         let mapping = WindowMapping::derive(win, outer)
@@ -893,8 +1017,7 @@ impl SceneClient {
     /// is rich (embedded objects) and cannot be compared as plain text.
     pub async fn read_text(&self, element: &Element) -> Option<String> {
         let conn = self.connection().await.ok()?;
-        let reply = call(&conn, &element.obj, TEXT, "GetText", &(0i32, -1i32)).await?;
-        let text: String = reply.body().deserialize().ok()?;
+        let text = plain_text(&conn, &element.obj).await?;
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
@@ -940,6 +1063,21 @@ async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<S
     let reply = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, name)).await?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     String::try_from(value).ok()
+}
+
+async fn plain_text(conn: &zbus::Connection, obj: &ObjRef) -> Option<String> {
+    call(conn, obj, TEXT, "GetText", &(0i32, -1i32)).await?.body().deserialize().ok()
+}
+
+/// Addresses of the documents on screen, sorted.
+async fn addresses(conn: &zbus::Connection, pages: &[ObjRef]) -> Vec<String> {
+    let asked = pages.iter().map(|page| async move {
+        let reply = call(conn, page, DOCUMENT, "GetAttributeValue", &("DocURL",)).await?;
+        reply.body().deserialize::<String>().ok().filter(|a| !a.is_empty())
+    });
+    let mut found: Vec<String> = join_all(asked).await.into_iter().flatten().collect();
+    found.sort();
+    found
 }
 
 async fn action_count(conn: &zbus::Connection, obj: &ObjRef) -> i32 {
@@ -1315,13 +1453,17 @@ fn arrange(mut found: Vec<Element>, rev: u32) -> Vec<Element> {
     });
     // Ids are spaced by 1000 per revision.
     found.truncate(999);
+    number(&mut found, rev);
+    found
+}
+
+fn number(elements: &mut [Element], rev: u32) {
     // Ids carry the scene revision, so an id from an older list can never hit a new element. Five
     // digits cost a model as many tokens as four, and do not come back while a scene is remembered.
     let base = (rev % 90 + 10) * 1000;
-    for (i, e) in found.iter_mut().enumerate() {
+    for (i, e) in elements.iter_mut().enumerate() {
         e.id = base + i as u32;
     }
-    found
 }
 
 enum HitTest {
@@ -1586,5 +1728,66 @@ mod tests {
         assert_eq!(scene.find_by_name("buscar  PRODUTOS").unwrap().name, "Buscar produtos");
         assert_eq!(scene.find_by_name("buscar").unwrap().name, "Buscar produtos");
         assert!(scene.find_by_name("comprar").is_none());
+    }
+
+    #[test]
+    fn a_button_with_another_label_is_another_button() {
+        assert!(renamed("Confirmar presença", "Cancelar inscrição"));
+        assert!(renamed("Play", "Pause"));
+        assert!(!renamed("Curtir 10", "Curtir 11"));
+        assert!(!renamed("Baixar  Proposta.pdf", "Baixar Proposta.pdf"));
+        assert!(renamed("Seguir", "Seguindo"));
+        let long = "uma palavra ".repeat(20);
+        assert!(!renamed(&listed_name(&long), &long), "the list cuts long labels");
+        assert!(!renamed("Enviar", "") && !renamed("(campo sem nome)", ""));
+    }
+
+    #[test]
+    fn a_place_inside_the_page_is_not_another_page() {
+        assert!(same_document("http://app.test/a?x=1#top", "http://app.test/a?x=1#end"));
+        assert!(same_document("http://app.test", "http://app.test/#"));
+        assert!(!same_document("http://app.test/a?x=1", "http://app.test/a?x=2"));
+    }
+
+    #[tokio::test]
+    async fn glances_do_not_push_out_the_list_the_model_answers_with() {
+        let client = SceneClient::default();
+        let mut listed = Scene::empty(0, None, "test");
+        listed.elements = vec![element("Comprar", 1.0, 1.0, false)];
+        let id = client.remember(listed).await.elements[0].id;
+        for _ in 0..RECENT_SCENES * 3 {
+            client.glance(&WmState::default()).await;
+        }
+        assert_eq!(client.lookup(id).await.unwrap().1.name, "Comprar");
+        let mut next = Scene::empty(0, None, "test");
+        next.elements = vec![element("Vender", 1.0, 1.0, false)];
+        assert_ne!(client.remember(next).await.elements[0].id, id, "every kept list has ids of its own");
+    }
+
+    #[test]
+    fn a_list_read_again_gives_the_same_thing_or_nothing() {
+        let named = |name: &str, role: &'static str| Element { role, ..element(name, 1.0, 1.0, false) };
+        let mut scene = Scene::blank("t");
+        scene.elements = vec![named("Salvar", "link"), named("Salvar como", "button"), named("Excluir", "button")];
+        assert!(scene.find_exact("Salvar", Some("button")).is_none(), "another role, or a similar name");
+        assert_eq!(scene.find_exact(" salvar ", Some("link")).unwrap().role, "link");
+        assert_eq!(scene.find_exact("Excluir", None).unwrap().name, "Excluir");
+        scene.elements.push(named("Excluir", "button"));
+        assert!(scene.find_exact("Excluir", Some("button")).is_none(), "two of them");
+    }
+
+    #[test]
+    fn the_page_is_known_by_its_document() {
+        let page = |window: &str, paths: &[&str]| {
+            let mut scene = Scene::blank("t");
+            scene.window_id = window.into();
+            scene.pages = paths.iter().map(|p| ObjRef { bus: ":1.1".into(), path: (*p).into() }).collect();
+            scene
+        };
+        let before = page("1", &["/doc", "/ad"]);
+        assert!(page("1", &["/doc", "/other-ad"]).is_page_of(&before));
+        assert!(!page("1", &["/next"]).is_page_of(&before), "another tab or address");
+        assert!(!page("2", &["/doc"]).is_page_of(&before));
+        assert!(page("1", &[]).is_page_of(&page("1", &[])), "an app without documents");
     }
 }
