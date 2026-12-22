@@ -48,6 +48,9 @@ use panel::{Drag, HoldCursor, Panel};
 const PILL_H: f32 = 40.0;
 const SETTINGS_W: f32 = 468.0;
 const SETTINGS_H: f32 = 550.0;
+/// The rows of the settings: the card without its padding (16 above and below), the footer and the gap to it.
+const SETTINGS_ROWS_H: f32 = SETTINGS_H + 56.0 - 32.0 - SETTINGS_FOOTER_H - 9.0;
+const SETTINGS_FOOTER_H: f32 = 34.0;
 const BUBBLE_MAX_W: f32 = 420.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
 /// On top of that, the time it takes to read a longer answer.
@@ -186,6 +189,8 @@ enum Msg {
     SaveGeminiKey,
     RemoveGeminiKey,
     RestartGeminiCount,
+    /// What the daemon said to one of the three above, for the settings to show.
+    GeminiDone(Result<&'static str, String>),
     SelectGeminiLimit(Option<u32>),
     SelectLanguage(String),
     SelectVoiceProvider(VoiceProvider),
@@ -268,6 +273,8 @@ struct DiveApp {
     alias_cmd_input: String,
     /// The key being pasted, until it is sent.
     gemini_key_input: String,
+    /// What became of the last thing done to the key, shown in the settings.
+    gemini_note: Option<String>,
     active_task: Option<String>,
     bubble_text: String,
     bubble_updated_at: Option<Instant>,
@@ -442,6 +449,7 @@ impl DiveApp {
         if !self.settings_open {
             // A key that was typed and not saved does not wait there.
             self.gemini_key_input.clear();
+            self.gemini_note = None;
         }
         let Some(monitor) = self.hud_monitor().cloned() else {
             self.drag = None;
@@ -730,6 +738,11 @@ impl DiveApp {
     }
 }
 
+/// Asks the daemon something of the Gemini settings, and tells `done` there or why not.
+fn gemini_request(req: ClientRequest, done: &'static str) -> Task<Msg> {
+    cosmic::task::future(async move { Msg::GeminiDone(ask_daemon(req).await.map(|()| done)) })
+}
+
 /// How long an answer stays: long enough to read it.
 fn bubble_ttl(text: &str) -> Duration {
     BUBBLE_TTL + READING * u32::try_from(text.chars().count()).unwrap_or(u32::MAX).min(10_000)
@@ -844,6 +857,7 @@ impl Application for DiveApp {
             alias_spoken_input: String::new(),
             alias_cmd_input: String::new(),
             gemini_key_input: String::new(),
+            gemini_note: None,
             active_task: None,
             bubble_text: String::new(),
             bubble_updated_at: None,
@@ -1014,17 +1028,16 @@ impl Application for DiveApp {
                 let key = std::mem::take(&mut self.gemini_key_input);
                 if !key.trim().is_empty() {
                     let req = ClientRequest::SetGeminiKey { key: Some(Secret::new(key.trim())) };
-                    return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+                    return gemini_request(req, "The key was saved.");
                 }
             }
             Msg::RemoveGeminiKey => {
-                let req = ClientRequest::SetGeminiKey { key: None };
-                return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+                return gemini_request(ClientRequest::SetGeminiKey { key: None }, "The key was removed.");
             }
             Msg::RestartGeminiCount => {
-                let req = ClientRequest::RestartGeminiCount;
-                return cosmic::task::future(async move { Msg::RequestResult(ask_daemon(req).await) });
+                return gemini_request(ClientRequest::RestartGeminiCount, "The count started over.");
             }
+            Msg::GeminiDone(told) => self.gemini_note = Some(told.map_or_else(|why| why, str::to_string)),
             Msg::SelectGeminiLimit(limit) => {
                 self.config.gemini_month_limit = limit;
                 return self.push_config_update();
@@ -1923,7 +1936,7 @@ impl DiveApp {
         }
 
         let gemini = (self.config.engine == DiveEngine::Gemini)
-            .then(|| gemini_settings::view(&self.config, &self.status, &self.gemini_key_input));
+            .then(|| gemini_settings::view(&self.config, &self.status, &self.gemini_key_input, self.gemini_note.as_deref()));
 
         let mut content = column![
             prompt_bar,
@@ -1942,7 +1955,9 @@ impl DiveApp {
         if self.outputs.iter().filter(|o| !o.name.starts_with("Virtual")).count() > 1 {
             content = content.push(display_row);
         }
-        let content = content.push(aliases_col).push(footer);
+        // What does not fit scrolls; the way out stays in place under it.
+        let rows = container(cosmic::widget::scrollable(content.push(aliases_col))).max_height(SETTINGS_ROWS_H);
+        let content = column![rows, footer].spacing(9);
 
         container(content)
             .width(Length::Fixed(SETTINGS_W))
@@ -2085,6 +2100,23 @@ mod tests {
         }
         assert_eq!(panel::size(false, 0.0), panel::size(false, answer_height("ok")), "a short one needs no resize");
         assert!(bubble_ttl("ok") < Duration::from_secs(10) && bubble_ttl(&"x".repeat(1000)) > Duration::from_secs(60));
+    }
+
+    #[test]
+    fn what_became_of_the_key_is_told_where_it_was_pasted() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        hud.settings_open = true;
+        let _ = hud.update(Msg::GeminiKeyTyped(Secret::new("a-key-that-is-refused")));
+        let _ = hud.update(Msg::SaveGeminiKey);
+        assert!(hud.gemini_key_input.is_empty(), "sent, it is dropped");
+        let _ = hud.update(Msg::GeminiDone(Err("That does not look like a Gemini API key.".into())));
+        assert_eq!(hud.gemini_note.as_deref(), Some("That does not look like a Gemini API key."));
+        assert!(hud.settings_open && hud.bubble_text.is_empty(), "not in the bubble, which the settings hide");
+        let _ = hud.update(Msg::GeminiDone(Ok("The key was saved.")));
+        assert_eq!(hud.gemini_note.as_deref(), Some("The key was saved."));
+        let _ = hud.update(Msg::GeminiKeyTyped(Secret::new("half a key")));
+        let _ = hud.update(Msg::ToggleSettings);
+        assert!(hud.gemini_note.is_none() && hud.gemini_key_input.is_empty(), "closed, nothing waits there");
     }
 
     #[test]

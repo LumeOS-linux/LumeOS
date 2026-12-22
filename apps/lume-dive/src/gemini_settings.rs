@@ -74,12 +74,13 @@ fn dollars(cents: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-fn spent_line(status: &DiveStatus) -> String {
+fn spent_line(status: &DiveStatus, config: &DiveConfig) -> String {
     if status.gemini_count_lost {
         return "The count of this month was lost, so Gemini is stopped. See the cost at Google, then start over.".into();
     }
     let least = if status.gemini_uncounted > 0 { "at least " } else { "" };
-    format!("Spent this month: {least}{} (estimate, prices of {})", dollars(status.gemini_spent_cents), gemini::PRICES_OF)
+    let limit = config.gemini_month_limit.map(|limit| format!(" of ${limit}")).unwrap_or_default();
+    format!("Spent this month: {least}{}{limit} (estimate, prices of {})", dollars(status.gemini_spent_cents), gemini::PRICES_OF)
 }
 
 fn limit_line(config: &DiveConfig) -> String {
@@ -95,7 +96,8 @@ fn small<'a>(words: String) -> Element<'a, Msg> {
     text(words).size(11.5).class(cosmic::theme::Text::Color(muted)).into()
 }
 
-pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str) -> Element<'a, Msg> {
+/// `note` is what became of the last thing done here.
+pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str, note: Option<&str>) -> Element<'a, Msg> {
     let ask = if status.gemini_ready { "A key is saved. Paste to replace it" } else { "Paste your Gemini API key" };
     let mut key = row![
         section_label("Gemini key"),
@@ -119,7 +121,10 @@ pub fn view<'a>(config: &DiveConfig, status: &DiveStatus, typed: &'a str) -> Ele
         limits = limits.push(chip(label, config.gemini_month_limit == limit, Msg::SelectGeminiLimit(limit)));
     }
     let start_over = status.gemini_count_lost.then(|| chip("Start over", false, Msg::RestartGeminiCount));
-    column![small(models_line(config)), key, limits, small(spent_line(status))]
+    column![small(models_line(config)), key]
+        .push_maybe(note.map(|note| small(note.to_string())))
+        .push(limits)
+        .push(small(spent_line(status, config)))
         .push_maybe(start_over)
         .push(small(limit_line(config)))
         .spacing(6)
@@ -168,10 +173,11 @@ mod tests {
     #[test]
     fn what_was_spent_is_an_estimate_and_never_says_more_than_it_knows() {
         let status = |gemini_spent_cents, gemini_uncounted| DiveStatus { gemini_spent_cents, gemini_uncounted, ..DiveStatus::default() };
-        assert_eq!(spent_line(&status(305, 0)), "Spent this month: $3.05 (estimate, prices of 2026-12-22)");
+        let none = DiveConfig { gemini_month_limit: None, ..DiveConfig::default() };
+        assert_eq!(spent_line(&status(305, 0), &none), "Spent this month: $3.05 (estimate, prices of 2026-12-22)");
         let lost = DiveStatus { gemini_count_lost: true, ..status(0, 0) };
-        assert!(spent_line(&lost).contains("lost") && !spent_line(&lost).contains('$'), "no zero is shown");
-        assert_eq!(spent_line(&status(320, 2)), "Spent this month: at least $3.20 (estimate, prices of 2026-12-22)");
+        assert!(spent_line(&lost, &none).contains("lost") && !spent_line(&lost, &none).contains('$'), "no zero is shown");
+        assert_eq!(spent_line(&status(320, 2), &DiveConfig::default()), "Spent this month: at least $3.20 of $20 (estimate, prices of 2026-12-22)");
         for config in [DiveConfig::default(), DiveConfig { gemini_month_limit: None, ..DiveConfig::default() }] {
             assert!(limit_line(&config).contains("Only a limit set at Google is certain."));
         }
