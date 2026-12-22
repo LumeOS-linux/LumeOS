@@ -8,7 +8,10 @@
 //! may *do* to a window is for `brake.rs`.
 
 use std::collections::BTreeMap;
+#[cfg(not(test))]
+use std::sync::LazyLock;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use lume_dive_core::config::DiveConfig;
 use lume_dive_core::safety::{AGENTS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked};
@@ -24,7 +27,11 @@ pub(crate) const PRIVATE: &str = "A private window is on screen";
 pub(crate) const NOT_SURE: &str = "Dive could not read a window on screen this time, so it left it alone";
 /// The same for a browser with no tree at all: Chromium only looks at its start whether anybody wants
 /// one. It says nothing of an incognito window, for then the common ones have no tree either.
-pub(crate) const OPEN_AGAIN: &str = "Para eu ver este navegador, feche e abra ele de novo";
+pub(crate) const OPEN_AGAIN: &str = "To let Dive see this browser, close it and open it again";
+/// The same for a browser whose private windows nobody tried to tell from the others.
+pub(crate) const UNTRIED_BROWSER: &str = "Dive cannot tell the private windows of this browser yet, so it leaves all of them alone";
+/// The same for every window, in a session whose compositor does not say which program each one is of.
+pub(crate) const OLD_COMPOSITOR: &str = "To let Dive see your windows, sign out and in again: this session is older than the Dive";
 /// What the user reads while a new browser window is told apart, which takes a moment.
 pub(crate) const STILL_READING: &str = "Dive is reading a window that just opened, one moment";
 /// Why the user gets an answer without a picture. It does not say which window is the reason.
@@ -34,6 +41,9 @@ pub(crate) const NOT_LOOKED_AT: &str = "Dive neither looks at nor reads terminal
 /// The one answer to a model that gets no picture, whatever the reason: the rest it could work out.
 pub(crate) const NO_PICTURE: &str =
     "no picture of the screen this time: go by the elements of the window in front, and never say that you saw the screen";
+/// Why nothing goes out with no window in front, or to a point without one: whoever may not know that a
+/// private one is there gets the same answer for both.
+pub(crate) const NO_WINDOW: &str = "There is no window there for Dive to use";
 /// What everybody but the user is told in their place: that something private is there is told to no
 /// model and no other program.
 pub(crate) const NEUTRAL: &str = "refused: this cannot be done with the screen as it is";
@@ -49,6 +59,9 @@ fn names(w: &WmWindow) -> Option<Vec<String>> {
 /// Why `w` is private, if it is. This is the one answer for the lists, the pictures, what is read, and
 /// what is clicked, typed or focused. What cannot be told counts as private.
 pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static str> {
+    if w.pid == 0 && kept(|k| k.old_session) {
+        return Some(OLD_COMPOSITOR);
+    }
     if is_window_blocked(&w.app_id, &w.title, config) || is_private_name(&w.title, config) {
         return Some(PRIVATE);
     }
@@ -56,19 +69,23 @@ pub(crate) fn why_private(w: &WmWindow, config: &DiveConfig) -> Option<&'static 
     if names.iter().any(|name| is_window_blocked(name, &w.title, config)) {
         return Some(PRIVATE);
     }
-    if is_of_the_portal(w.pid, portals().as_deref()) {
+    if is_of_the_portal(w.pid, portals().as_deref()) || PORTAL.lock().map_or(true, |portal| *portal == Some(w.pid)) {
         return Some(PRIVATE);
     }
-    let is_one_of = |list: &[&str]| names.iter().any(|n| list.iter().any(|b| n.to_ascii_lowercase().contains(b)));
-    let chromium = is_one_of(&CHROMIUM);
-    if (chromium || is_one_of(&GECKO)) && (says_private(&w.title) || started_private(w.pid)) {
+    let browser = browser_of(&names)?;
+    if says_private(&w.title, browser) || started_private(w.pid) {
         return Some(PRIVATE);
     }
-    match browser_window(w) {
-        _ if !chromium => None,
-        Some(incognito) => incognito.then_some(PRIVATE),
-        None if MUTE.lock().is_ok_and(|mute| mute.contains(&w.pid)) => Some(OPEN_AGAIN),
-        None => Some(NOT_SURE),
+    // Only a proof makes it a common one. What says nothing, as a window without a title yet, may be any.
+    match browser {
+        Browser::Untried => Some(UNTRIED_BROWSER),
+        Browser::Gecko => (!is_common_gecko(w)).then_some(NOT_SURE),
+        Browser::Chromium => kept(|k| match k.windows.get(&key(w)) {
+            Some(seen) if seen.private => Some(PRIVATE),
+            Some(seen) if seen.common && seen.title == w.title => None,
+            _ if k.mute.contains(&w.pid) => Some(OPEN_AGAIN),
+            _ => Some(NOT_SURE),
+        }),
     }
 }
 
@@ -83,18 +100,26 @@ pub(crate) fn runs_commands(w: &WmWindow, config: &DiveConfig) -> bool {
     names_of(w).0.iter().any(|name| is_terminal(name) || commands_agents(name)) || command_page(w, config).is_some()
 }
 
-/// The pages whose address said what they are: the window, by its process and id, its title then, and
-/// their entry in the list of the user.
-type Pages = BTreeMap<(u32, String), (String, String)>;
-static PAGES: Mutex<Pages> = Mutex::new(BTreeMap::new());
-
 /// The entry of `DiveConfig::command_pages` for the page that the browser window `w` shows now, by
 /// its title or by the address that was read under that title. It is all that is told of the page.
 pub(crate) fn command_page(w: &WmWindow, config: &DiveConfig) -> Option<String> {
     if !is_browser(w) {
         return None;
     }
-    let parts: Vec<&str> = w.title.split(['—', '–', '|', '·', '•', '●']).flat_map(|part| part.split(" - ")).map(str::trim).collect();
+    command_entry(&w.title, config).or_else(|| {
+        let (title, entry) = kept(|k| k.pages.get(&key(w)).cloned())?;
+        (title == w.title && config.command_pages.contains(&entry)).then_some(entry)
+    })
+}
+
+/// Whether a page called `name`, the way its tab is, is one of those.
+pub(crate) fn is_command_page(name: &str, config: &DiveConfig) -> bool {
+    command_entry(name, config).is_some()
+}
+
+/// The entry of `DiveConfig::command_pages` that a page called `title` is of.
+fn command_entry(title: &str, config: &DiveConfig) -> Option<String> {
+    let parts: Vec<&str> = title.split(['—', '–', '|', '·', '•', '●']).flat_map(|part| part.split(" - ")).map(str::trim).collect();
     // `(3) Pyxis`: a page counts what is new in front of its name
     let name = |part: &str| part.strip_prefix('(').and_then(|rest| rest.split_once(") ")).map_or(part, |(_, name)| name).to_lowercase();
     let shell = |part: &&str| {
@@ -105,11 +130,7 @@ pub(crate) fn command_page(w: &WmWindow, config: &DiveConfig) -> Option<String> 
     let titled = |entry: &&String| {
         !is_address(entry) && (parts.iter().any(|part| name(part) == entry.trim().to_lowercase()) || **entry == "ttyd" && parts.iter().any(shell))
     };
-    config.command_pages.iter().find(titled).cloned().or_else(|| {
-        let pages = PAGES.lock().ok()?;
-        let (title, entry) = pages.get(&(w.pid, w.id.clone()))?;
-        (*title == w.title && config.command_pages.contains(entry)).then(|| entry.clone())
-    })
+    config.command_pages.iter().find(titled).cloned()
 }
 
 fn is_address(entry: &str) -> bool {
@@ -119,13 +140,10 @@ fn is_address(entry: &str) -> bool {
 /// Remembers what the addresses of the pages in `w`, as its tree has them, say of it.
 pub(crate) fn know_page(w: &WmWindow, addresses: &[String], config: &DiveConfig) {
     let found = config.command_pages.iter().find(|entry| is_address(entry) && addresses.iter().any(|address| is_at(address, entry)));
-    if let Ok(mut pages) = PAGES.lock() {
-        let window = (w.pid, w.id.clone());
-        match found {
-            Some(entry) => drop(pages.insert(window, (w.title.clone(), entry.clone()))),
-            None => drop(pages.remove(&window)),
-        }
-    }
+    kept(|k| match found {
+        Some(entry) => drop(k.pages.insert(key(w), (w.title.clone(), entry.clone()))),
+        None => drop(k.pages.remove(&key(w))),
+    });
 }
 
 /// Whether `address` is of what an extension opened, a popup or a side bar: it says of no name what it
@@ -163,6 +181,8 @@ pub(crate) fn why_unseen(w: &WmWindow, config: &DiveConfig) -> Option<&'static s
 
 /// The processes that show the file dialogs of the desktop for other apps. `None` while nobody knows.
 static PORTALS: Mutex<Option<Vec<u32>>> = Mutex::new(if cfg!(test) { Some(Vec::new()) } else { None });
+/// The process that answers for the portal itself. It opens links too, so only its own windows count.
+static PORTAL: Mutex<Option<u32>> = Mutex::new(None);
 /// The processes that had a window when [`PORTALS`] was read.
 static PROGRAMS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -172,8 +192,11 @@ pub(crate) fn has_new_program(wm: &WmState) -> bool {
     portals().is_none() || wm.windows.iter().any(|w| !known.contains(&w.pid))
 }
 
-pub(crate) fn know_portals(wm: &WmState, programs: Option<Vec<u32>>) {
-    if let (Ok(mut known), Ok(mut seen)) = (PORTALS.lock(), PROGRAMS.lock()) {
+/// `programs` are the processes that show the dialogs, and the one of the portal itself.
+pub(crate) fn know_portals(wm: &WmState, programs: Option<(Vec<u32>, Option<u32>)>) {
+    if let (Ok(mut known), Ok(mut seen), Ok(mut portal)) = (PORTALS.lock(), PROGRAMS.lock(), PORTAL.lock()) {
+        let (programs, itself) = programs.map_or((None, None), |(programs, itself)| (Some(programs), itself));
+        *portal = itself;
         *known = programs;
         *seen = wm.windows.iter().map(|w| w.pid).collect();
     }
@@ -189,22 +212,64 @@ fn is_of_the_portal(pid: u32, portals: Option<&[u32]>) -> bool {
     pid == 0 || portals.is_none_or(|programs| comes_from(pid, programs))
 }
 
-const CHROMIUM: [&str; 8] = ["chrome", "chromium", "brave", "vivaldi", "msedge", "microsoft-edge", "opera", "thorium"];
-const GECKO: [&str; 6] = ["firefox", "librewolf", "waterfox", "zen-browser", "floorp", "mullvad"];
+/// The browsers whose windows say to a screen reader that they are incognito, each one tried in a VM.
+const CHROMIUM: [&str; 2] = ["chrome", "chromium"];
+/// More of that family. What their private windows say nobody tried yet, so every window may be one.
+const UNTRIED: [&str; 6] = ["brave", "vivaldi", "msedge", "microsoft-edge", "opera", "thorium"];
+const GECKO: [&str; 9] = ["firefox", "librewolf", "waterfox", "zen-browser", "zen_browser", "zen-bin", "floorp", "mullvad", "torbrowser"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Browser {
+    Chromium,
+    Untried,
+    Gecko,
+}
+
+fn browser_of(names: &[String]) -> Option<Browser> {
+    let names: Vec<String> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    let is_one_of = |list: &[&str]| names.iter().any(|n| list.iter().any(|b| n.contains(b)));
+    if is_one_of(&UNTRIED) {
+        Some(Browser::Untried)
+    } else if is_one_of(&CHROMIUM) {
+        Some(Browser::Chromium)
+    } else {
+        (is_one_of(&GECKO) || names.iter().any(|n| n == "zen" || n == "tor-browser")).then_some(Browser::Gecko)
+    }
+}
 
 /// Whether the title of a browser window says that it is a private one. The browser ends the title
 /// with its own words, so what a page writes before them does not count. Firefox adds the mode to its
 /// name, in any language: `Mozilla Firefox Private Browsing`. Chromium does not say it here at all.
-fn says_private(title: &str) -> bool {
-    const FIREFOX: [&str; 4] = ["mozilla firefox", "firefox developer edition", "firefox nightly", "firefox"];
+fn says_private(title: &str, browser: Browser) -> bool {
     const MODES: [&str; 11] = [
         "incognito", "inprivate", "private browsing", "private window", "anônim", "anonim", "anónim", "privativ", "navegação privada",
         "navegacao privada", "navegación privada",
     ];
-    let title = title.to_lowercase();
-    let own = title.rsplit(['—', '–', '-']).next().unwrap_or_default().trim();
-    let named = FIREFOX.iter().find(|name| own.contains(*name));
-    named.is_some_and(|name| own.len() > name.len()) || MODES.iter().any(|mode| own.contains(mode)) || title.contains("[inprivate]")
+    let own = own_words(title);
+    let longer = browser == Browser::Gecko && GECKO_NAMES.iter().any(|name| own.contains(name)) && !GECKO_NAMES.contains(&own.as_str());
+    longer || MODES.iter().any(|mode| own.contains(mode)) || title.to_lowercase().contains("[inprivate]")
+}
+
+/// How the common windows of Firefox and what is made of it end their titles. Tor and Mullvad are not
+/// here: all their windows are private.
+const GECKO_NAMES: [&str; 14] = [
+    "mozilla firefox", "firefox", "firefox developer edition", "firefox nightly", "nightly", "firefox beta", "mozilla firefox beta",
+    "firefox esr", "mozilla firefox esr", "librewolf", "waterfox", "zen browser", "floorp", "ablaze floorp",
+];
+
+/// The last part of a title, which a browser of the Firefox family writes itself.
+fn own_words(title: &str) -> String {
+    title.to_lowercase().rsplit(['—', '–', '-']).next().unwrap_or_default().trim().to_string()
+}
+
+/// Whether the window `w` of the Firefox family says that it is a common one: it ends with the plain name of
+/// the browser. A new private window has that name alone for a moment, before it knows what it is.
+fn is_common_gecko(w: &WmWindow) -> bool {
+    const NEWBORN: Duration = Duration::from_millis(500);
+    let own = own_words(&w.title);
+    let bare = w.title.trim().to_lowercase() == own;
+    GECKO_NAMES.contains(&own.as_str())
+        && (!bare || kept(|k| k.windows.get(&key(w)).is_some_and(|seen| seen.since.elapsed() >= NEWBORN)))
 }
 
 /// A browser that was started for private windows only.
@@ -214,20 +279,83 @@ fn started_private(pid: u32) -> bool {
     ["--incognito", "-private-window", "-private ", "-private\0", "--inprivate"].iter().any(|flag| line.contains(flag))
 }
 
-/// The windows of Chromium browsers that were told apart: whether each one, by its process and id, is
-/// incognito. That never changes while the window lives.
-static BROWSER_WINDOWS: Mutex<BTreeMap<(u32, String), bool>> = Mutex::new(BTreeMap::new());
+/// A window by its process and id.
+type Key = (u32, String);
 
-/// The browsers that show no window at all in the accessibility tree, not even a common one.
-static MUTE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-
-fn browser_window(w: &WmWindow) -> Option<bool> {
-    BROWSER_WINDOWS.lock().ok()?.get(&(w.pid, w.id.clone())).copied()
+fn key(w: &WmWindow) -> Key {
+    (w.pid, w.id.clone())
 }
 
-/// The windows that a request waited for, by their process and id: each one only once, for one that never
-/// says what it is would slow down every request.
-static WAITED: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
+struct Seen {
+    since: Instant,
+    title: String,
+    /// The last reading proved that it is a common one, under this title. Every reading proves it again.
+    common: bool,
+    /// It was proved to be a private one, which it is until it closes.
+    private: bool,
+}
+
+/// What is known of the windows that are open. It goes with the window, see [`note`].
+#[derive(Default)]
+struct Kept {
+    windows: BTreeMap<Key, Seen>,
+    /// The titles that windows had before, whose names in the tree may be late: who, which, and until when.
+    past: Vec<(Key, String, Instant)>,
+    /// The pages whose address said what they are: their title then, and their entry in the list of the user.
+    pages: BTreeMap<Key, (String, String)>,
+    /// The browsers that show no window at all in the accessibility tree, not even a common one.
+    mute: Vec<u32>,
+    /// The windows that a request waited for: each one only once, for one that never says what it is would
+    /// slow down every request.
+    waited: Vec<Key>,
+    /// The compositor tells the process of no window: it is one from before that was possible.
+    old_session: bool,
+}
+
+#[cfg(not(test))]
+fn kept<R>(look: impl FnOnce(&mut Kept) -> R) -> R {
+    static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
+    look(&mut KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// Each test has windows of its own.
+#[cfg(test)]
+fn kept<R>(look: impl FnOnce(&mut Kept) -> R) -> R {
+    thread_local!(static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default());
+    KEPT.with(|kept| look(&mut kept.borrow_mut()))
+}
+
+/// How late the name of a window in the accessibility tree may be, at the very most.
+const LATE: Duration = Duration::from_secs(10);
+
+/// Takes note of the windows that are open now, and forgets those that are not.
+pub(crate) fn note(wm: &WmState) {
+    let now = Instant::now();
+    let open: Vec<Key> = wm.windows.iter().map(key).collect();
+    kept(|k| {
+        let gone = |(at, seen): (&Key, &Seen)| (!open.contains(at)).then(|| (at.clone(), seen.title.clone(), now));
+        let gone: Vec<_> = k.windows.iter().filter_map(gone).collect();
+        k.past.extend(gone);
+        k.windows.retain(|at, _| open.contains(at));
+        k.pages.retain(|at, _| open.contains(at));
+        k.waited.retain(|at| open.contains(at));
+        for (w, at) in wm.windows.iter().zip(open) {
+            let new = || Seen { since: now, title: w.title.clone(), common: false, private: false };
+            let seen = k.windows.entry(at.clone()).or_insert_with(new);
+            if seen.title != w.title {
+                k.past.push((at, std::mem::replace(&mut seen.title, w.title.clone()), now));
+                seen.common = false;
+            }
+        }
+        k.past.retain(|(_, _, at)| at.elapsed() < LATE);
+        k.old_session = !wm.windows.is_empty() && wm.windows.iter().all(|w| w.pid == 0);
+    });
+}
+
+/// Forgets every window: the list of private apps changed, or the compositor went away.
+pub(crate) fn forget_windows() {
+    kept(|k| *k = Kept { past: std::mem::take(&mut k.past), ..Kept::default() });
+}
 
 fn is_untold(w: &WmWindow, config: &DiveConfig) -> bool {
     why_private(w, config).is_some_and(|why| why == NOT_SURE || why == OPEN_AGAIN)
@@ -235,100 +363,166 @@ fn is_untold(w: &WmWindow, config: &DiveConfig) -> bool {
 
 /// Whether it is worth waiting a moment for a browser window of `wm` that is still to be told apart.
 pub(crate) fn may_soon_be_told(wm: &WmState, config: &DiveConfig) -> bool {
-    let waited = WAITED.lock().map(|waited| waited.clone()).unwrap_or_default();
-    wm.windows.iter().any(|w| is_untold(w, config) && !waited.contains(&(w.pid, w.id.clone())))
+    wm.windows.iter().any(|w| is_untold(w, config) && !kept(|k| k.waited.contains(&key(w))))
 }
 
 pub(crate) fn waited_for(wm: &WmState, config: &DiveConfig) {
-    if let Ok(mut waited) = WAITED.lock() {
-        waited.extend(wm.windows.iter().filter(|w| is_untold(w, config)).map(|w| (w.pid, w.id.clone())));
-    }
+    let untold: Vec<Key> = wm.windows.iter().filter(|w| is_untold(w, config)).map(key).collect();
+    kept(|k| k.waited.extend(untold));
 }
 
-/// Whether a window of `wm` still has to be told apart from an incognito one.
-pub(crate) fn has_new_browser(wm: &WmState) -> bool {
-    wm.windows.iter().any(|w| is_chromium(w) && browser_window(w).is_none())
+/// The processes with a window in `wm` that only the accessibility tree tells from an incognito one.
+pub(crate) fn browsers_to_tell(wm: &WmState) -> Vec<u32> {
+    let to_tell = |w: &&WmWindow| !kept(|k| k.windows.get(&key(w)).is_some_and(|seen| seen.private)) && is_chromium(w);
+    let mut pids: Vec<u32> = wm.windows.iter().filter(to_tell).map(|w| w.pid).collect();
+    pids.dedup();
+    pids
 }
 
 fn is_chromium(w: &WmWindow) -> bool {
-    let app = w.app_id.to_ascii_lowercase();
-    CHROMIUM.iter().any(|name| app.contains(name))
-        || names(w).is_some_and(|names| names.iter().any(|n| CHROMIUM.iter().any(|name| n.to_ascii_lowercase().contains(name))))
+    names(w).is_some_and(|names| browser_of(&names) == Some(Browser::Chromium))
 }
 
 /// Whether `w` is of a browser: a page or a side bar in it may be private, and only its tree tells.
 pub(crate) fn is_browser(w: &WmWindow) -> bool {
-    names_of(w).0.iter().any(|n| CHROMIUM.iter().chain(&GECKO).any(|name| n.to_ascii_lowercase().contains(name)))
+    browser_of(&names_of(w).0).is_some()
 }
 
 /// Tells the browser windows of `wm` apart by the names the accessibility tree has for the windows of
-/// each process.
-pub(crate) fn learn(wm: &WmState, frames: &[(u32, &str)]) {
+/// each process, or by `None` when it could not be read. That one is common holds until the next time.
+pub(crate) fn learn(wm: &WmState, frames: Option<&[(u32, &str)]>) {
     let browsers: Vec<&WmWindow> = wm.windows.iter().filter(|w| is_chromium(w)).collect();
-    if let Ok(mut mute) = MUTE.lock() {
-        let has_tree = |w: &&&WmWindow| frames.iter().any(|(pid, _)| same_app(w.pid, *pid));
-        *mute = browsers.iter().filter(|w| !has_tree(w)).map(|w| w.pid).collect();
-    }
-    for w in &browsers {
-        let own: Vec<&str> = frames.iter().filter(|(pid, _)| same_app(w.pid, *pid)).map(|(_, name)| *name).collect();
-        let others: Vec<&str> = browsers.iter().filter(|o| o.pid == w.pid && o.id != w.id).map(|o| o.title.as_str()).collect();
-        if let Some(incognito) = is_incognito(&w.title, &others, &own, has_tabs(w))
-            && let Ok(mut known) = BROWSER_WINDOWS.lock()
-        {
-            known.insert((w.pid, w.id.clone()), incognito);
+    let past = kept(|k| k.past.iter().map(|(at, title, _)| (at.clone(), title.clone())).collect::<Vec<_>>());
+    let told: Vec<(Key, Option<bool>)> = browsers
+        .iter()
+        .map(|w| {
+            let of_it: Vec<&&WmWindow> = browsers.iter().filter(|o| same_app(w.pid, o.pid)).collect();
+            let windows: Vec<Open> = of_it.iter().map(|o| Open::of(o)).collect();
+            let own: Vec<&str> = frames.unwrap_or_default().iter().filter(|(pid, _)| same_app(w.pid, *pid)).map(|(_, name)| *name).collect();
+            let at = of_it.iter().position(|o| o.id == w.id).unwrap_or(0);
+            let before: Vec<&str> = past.iter().filter(|(of, _)| of.1 != w.id && same_app(w.pid, of.0)).map(|(_, title)| title.as_str()).collect();
+            (key(w), is_incognito(at, &windows, &own, &before))
+        })
+        .collect();
+    kept(|k| {
+        if let Some(frames) = frames {
+            k.mute = browsers.iter().filter(|w| !frames.iter().any(|(pid, _)| same_app(w.pid, *pid))).map(|w| w.pid).collect();
+        }
+        for (w, (at, incognito)) in browsers.iter().zip(told) {
+            let new = || Seen { since: Instant::now(), title: w.title.clone(), common: false, private: false };
+            let seen = k.windows.entry(at).or_insert_with(new);
+            seen.private |= incognito == Some(true);
+            // Somebody may have noted another title since the tree was read.
+            seen.common = incognito == Some(false) && !seen.private && seen.title == w.title;
+        }
+    });
+}
+
+/// A window of Chromium as its title has it: the page, and the name of the browser after it.
+#[derive(Debug, Clone, PartialEq)]
+struct Open<'a> {
+    page: &'a str,
+    /// `None` for the window of one site, which has none.
+    browser: Option<&'a str>,
+}
+
+/// What the name of a window in the accessibility tree says of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Says {
+    Common,
+    Incognito,
+    /// `Shop - Chromium - Ana (work)` is of a profile with a name like that, or of an incognito window.
+    Either,
+}
+
+impl<'a> Open<'a> {
+    /// One that is neither fits no name at all, so nobody ever proves what it is.
+    fn of(w: &'a WmWindow) -> Self {
+        const TABS: [&str; 7] =
+            ["google-chrome", "google-chrome-stable", "com.google.chrome", "chromium", "chromium-browser", "org.chromium.chromium", "chromium-freeworld"];
+        let (app, title) = (w.app_id.to_ascii_lowercase(), w.title.trim());
+        let named = title.rsplit_once(" - ").filter(|(_, browser)| matches!(*browser, "Google Chrome" | "Chromium"));
+        match named {
+            Some((page, browser)) if TABS.contains(&app.as_str()) => Self { page: page.trim(), browser: Some(browser) },
+            _ if app.starts_with("chrome-") || app.starts_with("chromium-") && !TABS.contains(&app.as_str()) => Self { page: title, browser: None },
+            _ => Self { page: "", browser: None },
         }
     }
-}
 
-/// Whether `w` is a window with tabs, and not that of one site, which has another `app_id`.
-fn has_tabs(w: &WmWindow) -> bool {
-    const BROWSERS: [&str; 14] = [
-        "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable", "com.google.chrome", "chromium", "chromium-browser",
-        "org.chromium.chromium", "brave-browser", "com.brave.browser", "microsoft-edge", "com.microsoft.edge", "vivaldi-stable", "opera",
-    ];
-    BROWSERS.contains(&w.app_id.to_ascii_lowercase().as_str())
-}
-
-/// Whether the window called `title` is incognito, or of a guest. Its title is that of any other, and
-/// only the name it has for a screen reader ends with the mode, in the language of the browser: `Page
-/// - Chromium (Incognito)`. `others` are the titles of the other windows of its process and `frames`
-/// all the names in its tree, which may be a beat late. The answer is for as long as the window lives,
-/// so `None` while one of them has no name yet, or a name with a mode is of no other window for sure.
-fn is_incognito(title: &str, others: &[&str], frames: &[&str], has_tabs: bool) -> Option<bool> {
-    let browser = title.rsplit(" - ").next().unwrap_or_default().trim();
-    let with_mode = |name: &str| {
-        let name = name.trim();
-        let Some(from) = name.ends_with([')', '）']).then(|| name.rfind(['(', '（'])).flatten() else { return false };
-        // `Page - Google Chrome - Ana (work)` is of a profile with a name like that.
-        let mut parts = name[..from].rsplit(" - ").map(str::trim);
-        let (last, before) = (parts.next().unwrap_or_default(), parts.next());
-        !(has_tabs && before == Some(browser) && !last.starts_with(browser))
-    };
-    // The name begins with the page, and more may follow, as that it plays a sound. When it fits two
-    // windows, `Shop` and `Shop - offers`, it is of the one with the longer page.
-    let page = |title: &str| title.rsplit_once(" - ").map_or(title, |(page, _)| page).trim().to_string();
-    let begins = |name: &str, page: &str| {
-        let rest = name.trim().strip_prefix(page).filter(|_| !page.is_empty());
-        rest.is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with(['-', '(', '（']))
-    };
-    let title = title.trim();
-    let pages: Vec<String> = std::iter::once(&title).chain(others).map(|title| page(title)).collect();
-    let is_of = |name: &str, title: &str| {
-        let own = page(title);
-        begins(name, &own) && !pages.iter().any(|other| other.len() > own.len() && begins(name, other))
-    };
-    let (private, common): (Vec<&str>, Vec<&str>) =
-        frames.iter().filter(|name| !name.trim().is_empty()).partition(|name| with_mode(name) && !title.ends_with(name.trim()));
-    let same = 1 + others.iter().filter(|other| other.trim() == title).count();
-    match private.iter().filter(|name| is_of(name, title)).count() {
-        0 => {}
-        // With a common one of the same title nobody knows which is which, until one goes on.
-        some => return (some >= same).then_some(true),
+    /// What `name` says when it is the name of this window. In every language Chromium comes in it begins with
+    /// the page, and ends with the mode in parentheses; between them it may say that the page plays a sound.
+    fn said_by(&self, name: &str) -> Option<Says> {
+        let rest = name.trim().strip_prefix(self.page).filter(|_| !self.page.is_empty())?;
+        let begins = |rest: &str| rest.is_empty() || rest.starts_with(" - ") || rest.trim_start().starts_with(['(', '（']);
+        let end = match self.browser {
+            None => rest,
+            Some(browser) => {
+                let found = rest.match_indices(" - ").map(|(at, _)| &rest[at + 3..]).filter_map(|rest| rest.strip_prefix(browser));
+                found.filter(|rest| begins(rest)).last()?
+            }
+        };
+        if !begins(end) {
+            return None;
+        }
+        let end = end.trim();
+        let count = end.trim_matches(['(', ')']);
+        Some(if !end.contains(['(', ')', '（', '）']) {
+            Says::Common
+        } else if end.starts_with(['(', '（']) && !count.chars().all(|c| c.is_ascii_digit() || c == '+') {
+            Says::Incognito
+        } else {
+            // `Mail (1)` is what a page writes, which its title no longer has
+            Says::Either
+        })
     }
-    let all_named = private.len() + common.len() > others.len();
-    let told = common.iter().filter(|name| is_of(name, title)).count() >= same;
-    let of_others = private.iter().all(|name| others.iter().any(|other| other.trim() != title && is_of(name, other)));
-    (all_named && told && of_others).then_some(false)
+}
+
+/// Whether the window `at` of `windows`, all those of one browser, is incognito, or of a guest. Its title is
+/// that of any other, and only its name in the accessibility tree says so. `frames` are all the names there,
+/// in no order, and any of them may still be that of the page before; `past` are the titles that other windows
+/// had until a moment ago. There is an answer only with a proof: every name found its window and every window
+/// its name. In any doubt it is `None`.
+fn is_incognito(at: usize, windows: &[Open], frames: &[&str], past: &[&str]) -> Option<bool> {
+    let frames: Vec<&str> = frames.iter().copied().filter(|name| !name.trim().is_empty()).collect();
+    // The windows each name may be of, and what it says. When it fits `Shop` and `Shop - offers`, it is of the
+    // one with the longer page.
+    let owners: Vec<Vec<(usize, Says)>> = frames
+        .iter()
+        .map(|name| {
+            let fits: Vec<(usize, Says)> = windows.iter().enumerate().filter_map(|(i, w)| Some((i, w.said_by(name)?))).collect();
+            let longest = fits.iter().map(|(i, _)| windows[*i].page.len()).max().unwrap_or(0);
+            fits.into_iter().filter(|(i, _)| windows[*i].page.len() == longest).collect()
+        })
+        .collect();
+    let of = |window: usize| owners.iter().filter(move |fits| fits.iter().any(|(i, _)| *i == window));
+    let says: Vec<Says> = of(at).flatten().filter(|(i, _)| *i == at).map(|(_, says)| *says).collect();
+    let first = *says.first()?;
+    if first == Says::Either || says.iter().any(|says| *says != first) {
+        return None;
+    }
+    // As many names as windows they may be of: otherwise one of those has no name yet, or an old one.
+    let sharing = |window: usize| {
+        let mut others: Vec<usize> = of(window).flatten().map(|(i, _)| *i).collect();
+        others.sort_unstable();
+        others.dedup();
+        others.len()
+    };
+    if frames.len() < windows.len() || says.len() < sharing(at) {
+        return None;
+    }
+    // Where all the windows are common, it does not matter whose name is late.
+    let all_common = owners.iter().zip(&frames).all(|(fits, name)| match fits.first() {
+        Some(_) => fits.iter().all(|(_, says)| *says == Says::Common),
+        None => !name.contains(['(', ')', '（', '）']),
+    });
+    if !all_common {
+        let told = owners.iter().all(|fits| !fits.is_empty()) && (0..windows.len()).all(|i| of(i).count() == sharing(i));
+        let took_over = past.iter().any(|title| windows[at].said_by(title).is_some());
+        if !told || took_over {
+            return None;
+        }
+    }
+    Some(first == Says::Incognito)
 }
 
 /// Whether the name of a tab, or a title, is of something private, as a password manager in a browser.
@@ -338,6 +532,12 @@ pub(crate) fn is_private_name(name: &str, config: &DiveConfig) -> bool {
 
 /// What a model is told below a list of windows.
 pub(crate) const NO_TITLES: &str = "(Titles are not listed. If you cannot tell which window is meant, ask the user.)\n";
+
+/// Whether the two readings have the same windows, with the same titles.
+pub(crate) fn has_same_titles(before: &WmState, after: &WmState) -> bool {
+    let told = |wm: &WmState| wm.windows.iter().map(|w| (key(w), w.title.clone())).collect::<Vec<_>>();
+    told(before) == told(after)
+}
 
 /// The windows as anybody outside may know them: the private ones were never there, and no title is
 /// told, for it says what a mail is about or who one talks to. The one in front is told with its
@@ -516,7 +716,7 @@ fn texts(v: Value, told: &dyn Fn(&str) -> String) -> Value {
 /// Every text in `v` as anybody but the user may read it, in the trace too, which a model reviews: no
 /// address, and nothing that says that a private window is there.
 pub(crate) fn in_json(v: Value) -> Value {
-    const REASONS: [&str; 4] = [PRIVATE, NOT_SURE, OPEN_AGAIN, UNKNOWN_PROGRAM];
+    const REASONS: [&str; 9] = [NO_SUCH_WINDOW, PRIVATE, NOT_SURE, OPEN_AGAIN, UNTRIED_BROWSER, OLD_COMPOSITOR, STILL_READING, NO_WINDOW, UNKNOWN_PROGRAM];
     texts(v, &|text| REASONS.iter().fold(without_addresses(text), |text, why| text.replace(why, NEUTRAL)))
 }
 
@@ -538,7 +738,7 @@ mod tests {
     #[test]
     fn what_cannot_be_told_is_private() {
         let config = DiveConfig::default();
-        assert!(!is_private(&window("firefox", "Rust docs"), &config));
+        assert!(!is_private(&window("firefox", "Rust docs — Mozilla Firefox"), &config));
         for (app, title) in [("org.keepassxc.KeePassXC", "x"), ("firefox", "Bitwarden Web Vault"), ("", "x"), (" ", "x"), ("x", "pinentry")] {
             assert!(is_private(&window(app, title), &config), "{app:?} {title:?}");
         }
@@ -668,7 +868,9 @@ mod tests {
             ("firefox", "Untitled.ipynb - JupyterLab — Mozilla Firefox", "JupyterLab"),
         ] {
             assert_eq!(page(app, title).as_deref(), Some(name), "{title}");
-            assert_eq!(why_unseen(&window("firefox", title), &config), Some(NOT_LOOKED_AT), "{title}");
+            if title.ends_with("Mozilla Firefox") {
+                assert_eq!(why_unseen(&window("firefox", title), &config), Some(NOT_LOOKED_AT), "{title}");
+            }
             assert!(why_hands_off(&window("firefox", title), &config).is_some(), "{title}");
         }
         // the names in the text of a page, and the same title in an app that is no browser
@@ -717,7 +919,7 @@ mod tests {
             assert_eq!((why_private(&w, &config), why_unseen(&w, &config)), (None, Some(NOT_LOOKED_AT)), "{app}");
         }
         for app in ["firefox", "lume-edit", "gr08-edit", "lume-files"] {
-            assert_eq!(why_unseen(&window(app, "x"), &config), None, "{app}");
+            assert_eq!(why_unseen(&window(app, "x — Mozilla Firefox"), &config), None, "{app}");
         }
         assert_eq!(why_unseen(&window("org.keepassxc.KeePassXC", "x"), &config), Some(PRIVATE));
     }
@@ -732,51 +934,150 @@ mod tests {
         ] {
             assert_eq!(why_private(&window("firefox", title), &config), Some(PRIVATE), "{title}");
         }
-        for title in ["Mozilla Firefox", "How private browsing works — Mozilla Firefox", "Modo anônimo - Wikipédia — Firefox Nightly", "x - y"] {
+        for title in ["How private browsing works — Mozilla Firefox", "Modo anônimo - Wikipédia — Firefox Nightly", "x — Firefox Beta", "x — Mozilla Firefox ESR"] {
             assert_eq!(why_private(&window("firefox", title), &config), None, "{title}");
         }
-        // and Chromium only to a screen reader
-        let normal = "Pagina7 - Chromium";
-        let tabs = |title: &str, others: &[&str], frames: &[&str]| is_incognito(title, others, frames, true);
-        for frame in ["Pagina7 - Chromium (Incognito)", "Pagina7 - Chromium (Modo anônimo)", "Pagina7 - Chromium（シークレット モード）", "Pagina7 - Playing audio - Chromium (Incognito)", "Pagina7 - Chromium (Guest)"] {
-            assert_eq!(tabs(normal, &[], &[frame]), Some(true), "{frame}");
-            assert_eq!(tabs(normal, &[normal], &[normal, frame]), None, "nobody knows which of the two is which");
-            assert_eq!(tabs(normal, &[normal], &[frame, frame]), Some(true), "both are");
-        }
-        assert_eq!(tabs(normal, &["Outra - Chromium"], &["Outra - Chromium (Incognito)", normal]), Some(false));
-        assert_eq!(tabs(normal, &[normal], &[normal]), None, "one of the two is not told yet");
-        assert_eq!(tabs(normal, &[], &["Outra - Chromium"]), None);
-        // its own name is still that of the page before, and another window has a page that begins alike
-        assert_eq!(tabs("Banco - Chromium", &["Banco do Brasil - Chromium"], &["New Tab - Chromium (Incognito)", "Banco do Brasil - Chromium"]), None);
-        assert_eq!(tabs("Banco - Chromium", &["Banco do Brasil - Chromium"], &["Banco do Brasil - Chromium"]), None, "or it has none at all");
-        // a common one is not taken for an incognito one with a longer name, for that would last
-        for longer in ["Loja de webcams", "Loja - ofertas"] {
-            let other = format!("{longer} - Chromium");
-            let private = format!("{other} (Incognito)");
-            assert_eq!(tabs("Loja - Chromium", &[&other], &["Loja - Chromium", &private]), Some(false), "{longer}");
-            assert_eq!(tabs(&other, &["Loja - Chromium"], &["Loja - Chromium", &private]), Some(true), "{longer}");
-        }
-        // the window of one site
-        let site = |title: &str, frames: &[&str]| is_incognito(title, &[], frames, false);
-        assert_eq!(site("Lista (3)", &["Lista (3)"]), Some(false));
-        assert_eq!(site("Lista", &["Lista (Incognito)"]), Some(true));
-        assert_eq!(site("Radio - Google Chrome", &["Radio - Google Chrome - Playing audio (Incognito)"]), Some(true));
-        // a profile of Chrome has its name after that of the browser, and only a common window tells it
-        let page = "Exame - Google Chrome";
-        for (name, incognito) in [
-            ("Exame - Google Chrome - Ana (vfr.com.br)", false),
-            ("Exame - Google Chrome - Ana (Incognito)", false),
-            ("Exame - Google Chrome (Incognito)", true),
-            ("Exame - Google Chrome Beta (Incognito)", true),
+        // R-F87 B3: what does not say that it is a common one may be private, in any browser of the family
+        for (app, title) in [
+            ("firefox", ""), ("firefox", "x - y"), ("firefox", "Picture-in-Picture"), ("librewolf", "Exame — Navigation privée de LibreWolf"),
+            ("librewolf", "Exame — LibreWolf (Privater Modus)"), ("firefox", "Mozilla Firefox — Yksityinen selaus"), ("app.zen_browser.zen", "Exame"),
+            ("zen", "Exame — Zen Browser (qualquer coisa)"), ("firefoxpwa", "Exame"), ("mullvad-browser", "Exame — Mullvad Browser"),
         ] {
-            assert_eq!(tabs(page, &[], &[name]), Some(incognito), "{name}");
+            assert!(is_private(&window(app, title), &config), "{app} {title:?}");
+        }
+        for (app, title) in [("librewolf", "x — LibreWolf"), ("app.zen_browser.zen", "x — Zen Browser")] {
+            assert_eq!(why_private(&window(app, title), &config), None, "{title}");
+        }
+        for app in ["brave-browser", "vivaldi-stable", "com.opera.Opera", "microsoft-edge", "thorium-browser"] {
+            let w = window(app, "x - Google Chrome");
+            learn(&WmState { windows: vec![w.clone()], ..WmState::default() }, Some(&[(w.pid, "x - Google Chrome")]));
+            assert_eq!(why_private(&w, &config), Some(UNTRIED_BROWSER), "{app}");
+        }
+    }
+
+    #[test]
+    fn a_new_window_of_firefox_is_private_until_it_knows_what_it_is() {
+        // a private one has the plain name of the browser for a moment
+        let config = DiveConfig::default();
+        let new = WmState { windows: vec![window("firefox", "Mozilla Firefox")], ..WmState::default() };
+        note(&new);
+        assert_eq!(why_private(&new.windows[0], &config), Some(NOT_SURE));
+        std::thread::sleep(Duration::from_millis(550));
+        note(&new);
+        assert_eq!(why_private(&new.windows[0], &config), None);
+    }
+
+    /// What the window `at` of `titles` is by `frames`. Those called `site` have no name of a browser.
+    fn told(at: usize, titles: &[&str], frames: &[&str], past: &[&str]) -> Option<bool> {
+        let windows: Vec<WmWindow> = titles.iter().map(|t| if t.contains(" - Google Chrome") || t.contains(" - Chromium") { window("google-chrome", t) } else { window("chrome-site-Default", t) }).collect();
+        is_incognito(at, &windows.iter().map(Open::of).collect::<Vec<_>>(), frames, past)
+    }
+
+    #[test]
+    fn a_window_is_common_only_with_a_proof() {
+        let loja = "Loja - Chromium";
+        for frame in [
+            "Loja - Chromium (Incognito)", "Loja - Chromium (Modo anônimo)", "Loja - Chromium（シークレット モード）", "Loja - Chromium(ছদ্মবেশী)",
+            "Loja - Playing audio - Chromium (Incognito)", "Loja - Chromium (Guest)",
+        ] {
+            assert_eq!(told(0, &[loja], &[frame], &[]), Some(true), "{frame}");
+            assert_eq!(told(0, &[loja, loja], &[loja, frame], &[]), None, "nobody knows which of the two is which");
+            assert_eq!(told(0, &[loja, loja], &[frame, frame], &[]), Some(true), "both are");
+        }
+        // R-F87 B1: a state after the name of the browser, or a profile, or an incognito one
+        for (title, frame) in [
+            ("Radio - Google Chrome", "Radio - Google Chrome - Playing audio (Incognito)"),
+            ("Radio - Google Chrome", "Radio - Google Chrome - Reproduzindo áudio (Anônima)"),
+            ("Radio - Google Chrome", "Radio - Google Chrome - Ana (vfr.com.br)"),
+            ("Radio - Google Chrome", "Radio - Google Chrome - Casa (Incognito)"),
+        ] {
+            assert_eq!(told(0, &[title], &[frame], &[]), None, "{frame}");
+        }
+        assert_eq!(told(0, &[loja], &["Loja - Chromium - Ana"], &[]), Some(false), "a plain profile");
+        assert_eq!(told(0, &[loja, "Outra - Chromium"], &["Outra - Chromium (Incognito)", loja], &[]), Some(false));
+        assert_eq!(told(0, &[loja, loja], &[loja], &[]), None, "one of the two is not told yet");
+        assert_eq!(told(0, &[loja], &["Outra - Chromium"], &[]), None);
+        // R-F87 B2: the name of an incognito window is late, and the window of a site has a page that begins alike
+        let windows = ["Banco - Google Chrome", "New Tab - Google Chrome", "Banco - Conta"];
+        let frames = ["New Tab - Google Chrome", "Banco - Conta", "New Tab - Google Chrome (Incognito)"];
+        assert_eq!(told(0, &windows, &frames, &["New Tab - Google Chrome"]), None);
+        assert_eq!(told(0, &["Banco - Extrato", "Banco - Conta"], &["Banco - Extrato", "Banco - Conta (Incognito)"], &[]), Some(false));
+        // R-F87 M3: a site counts what is new
+        assert_eq!(told(0, &["Mail"], &["Mail (1)"], &[]), None);
+        assert_eq!(told(0, &["Mail (1)"], &["Mail (1)"], &[]), Some(false));
+        assert_eq!(told(0, &["Lista"], &["Lista (Incognito)"], &[]), Some(true));
+        for longer in ["Loja de webcams", "Loja - ofertas"] {
+            let (other, private) = (format!("{longer} - Chromium"), format!("{longer} - Chromium (Incognito)"));
+            assert_eq!(told(0, &[loja, &other], &[loja, &private], &[]), Some(false), "{longer}");
+            assert_eq!(told(1, &[loja, &other], &[loja, &private], &[]), Some(true), "{longer}");
         }
         // what a page calls itself changes nothing
         for page in ["Google Chrome - dicas", "x - Google Chrome", "x - Google Chrome - Ana", "x (Incognito) - y", "x - Google Chrome (Incognito) - y"] {
             let title = format!("{page} - Google Chrome");
-            assert_eq!(tabs(&title, &[], &[&format!("{title} (Incognito)")]), Some(true), "{title}");
-            assert_eq!(tabs(&title, &[], &[&title]), Some(false), "{title}");
+            assert_eq!(told(0, &[&title], &[&format!("{title} (Incognito)")], &[]), Some(true), "{title}");
+            assert_eq!(told(0, &[&title], &[&title], &[]), Some(false), "{title}");
         }
+    }
+
+    #[test]
+    fn no_incognito_window_is_ever_taken_for_a_common_one() {
+        // every order of names, with the modes of some languages as Chrome writes them
+        const MODES: [&str; 8] = [" (Incognito)", " (Modo anônimo)", "（シークレット モード）", "(ছদ্মবেশী)", " (Navigation privée)", " (Guest)", "(게스트)", "（访客）"];
+        const STATES: [&str; 5] = ["", "Playing audio", "Muted", "Câmera em uso", "Compartilhando esta guia"];
+        const PROFILES: [&str; 5] = ["", "Ana", "Ana (vfr.com.br)", "Casa (Incognito)", "Chromium"];
+        const PAGES: [&str; 9] = [
+            "Loja", "Loja - ofertas", "Loja - Chromium", "Loja - Chromium - Ana", "Loja (Incognito)", "Loja - Playing audio", "Mail (1)", "Mail", "Chromium",
+        ];
+        let title = |page: &str, tabs: bool| if tabs { format!("{page} - Chromium") } else { page.to_string() };
+        let name = |page: &str, tabs: bool, state: &str, profile: &str, mode: Option<&str>, after: bool| {
+            let page = if state.is_empty() || after { page.to_string() } else { format!("{page} - {state}") };
+            let mut name = title(&page, tabs);
+            if !state.is_empty() && after {
+                name = format!("{name} - {state}");
+            }
+            match mode {
+                Some(mode) => format!("{name}{mode}"),
+                None if profile.is_empty() => name,
+                None => format!("{name} - {profile}"),
+            }
+        };
+        let (mut asked, mut common, mut told_common) = (0, 0, 0);
+        for (i, mode) in MODES.iter().enumerate() {
+            for state in STATES {
+                for profile in PROFILES {
+                    for a in PAGES {
+                        for b in PAGES {
+                            // two tabs, or either the window of a site; the state before or after the browser
+                            for (tabs_a, tabs_b, after) in [(true, true, false), (true, true, true), (true, false, false), (false, true, i % 2 == 0)] {
+                                // the pages both had before: none, the other one's, or anything else; whose name is late
+                                for (old_a, old_b) in [(a, b), (b, a), ("Outra", "Outra"), (a, "Outra"), ("Outra", b), (a, a), (b, b)] {
+                                    for blank in [false, true] {
+                                        let windows = [title(a, tabs_a), title(b, tabs_b)];
+                                        // the first one is common and the second incognito, and the tree has their old names
+                                        let frames = [name(old_a, tabs_a, state, profile, None, after), if blank { String::new() } else { name(old_b, tabs_b, state, "", Some(mode), after) }];
+                                        let past = |old: &str, new: &str, tabs: bool| (old != new).then(|| title(old, tabs));
+                                        let (past_a, past_b) = (past(old_a, a, tabs_a), past(old_b, b, tabs_b));
+                                        let windows: Vec<&str> = windows.iter().map(String::as_str).collect();
+                                        for frames in [[&*frames[0], &*frames[1]], [&*frames[1], &*frames[0]]] {
+                                            let of_b = told(1, &windows, &frames, &past_a.iter().map(String::as_str).collect::<Vec<_>>());
+                                            assert_ne!(of_b, Some(false), "{windows:?} {frames:?}");
+                                            asked += 1;
+                                            if (old_a, old_b) == (a, b) && !blank && a != b {
+                                                common += 1;
+                                                let of_a = told(0, &windows, &frames, &past_b.iter().map(String::as_str).collect::<Vec<_>>());
+                                                told_common += usize::from(of_a == Some(false));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("{asked} incognito windows, none told as common; {told_common} of {common} common ones next to them told");
+        assert!(asked > 100_000 && told_common * 3 > common, "{told_common} of {common}");
     }
 
     #[test]
@@ -784,29 +1085,52 @@ mod tests {
         let config = DiveConfig::default();
         let w = |id: &str, title: &str| WmWindow { id: id.into(), ..window("chromium", title) };
         let wm = WmState { windows: vec![w("told-1", "Loja - Chromium"), w("told-2", "Exame - Chromium")], ..WmState::default() };
-        assert!(has_new_browser(&wm) && screen(&wm, &config).windows.is_empty());
+        note(&wm);
+        assert!(!browsers_to_tell(&wm).is_empty() && screen(&wm, &config).windows.is_empty());
         assert_eq!(why_private(&wm.windows[0], &config), Some(NOT_SURE));
         assert!(may_soon_be_told(&wm, &config));
         let me = std::process::id();
-        learn(&wm, &[(me + 1, "Loja - Chromium"), (me + 1, "Exame - Chromium")]);
-        assert!(has_new_browser(&wm), "these are of another program");
-        assert_eq!(why_private(&wm.windows[0], &config), Some(OPEN_AGAIN), "it shows nothing at all");
-        // with one common window in the tree, of the other nobody but the user reads that it is there
-        learn(&wm, &[(me, "Outra - Chromium")]);
+        learn(&wm, Some(&[(me + 1, "Loja - Chromium"), (me + 1, "Exame - Chromium")]));
+        assert_eq!(why_private(&wm.windows[0], &config), Some(OPEN_AGAIN), "these are of another program: it shows nothing at all");
+        learn(&wm, Some(&[(me, "Outra - Chromium")]));
         assert_eq!(why_private(&wm.windows[1], &config), Some(NOT_SURE));
         // what goes to a model or the trace is the same for both
         assert_eq!(outside(OPEN_AGAIN.into(), false), outside(NOT_SURE.into(), false));
-        learn(&wm, &[(me, "Loja - Chromium"), (me, "Exame - Chromium (Incognito)")]);
+        let proof = [(me, "Loja - Chromium"), (me, "Exame - Chromium (Incognito)")];
+        learn(&wm, Some(&proof));
         assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [None, Some(PRIVATE)]);
-        assert!(!has_new_browser(&wm));
         assert!(!may_soon_be_told(&wm, &config));
+        // common holds for that reading and that title alone
+        learn(&wm, None);
+        assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [Some(NOT_SURE), Some(PRIVATE)]);
+        learn(&wm, Some(&proof));
+        let went_on = WmState { windows: vec![w("told-1", "Banco - Chromium"), w("told-2", "Outra - Chromium")], ..WmState::default() };
+        note(&went_on);
+        assert_eq!([0, 1].map(|at| why_private(&went_on.windows[at], &config)), [Some(NOT_SURE), Some(PRIVATE)]);
+        assert_eq!(why_private(&wm.windows[0], &config), Some(NOT_SURE), "nor does it come back with the title");
+        // the window closed, and its id is that of another one: the compositor started again
+        note(&WmState::default());
+        note(&wm);
+        assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [Some(NOT_SURE); 2]);
+        learn(&wm, Some(&proof));
+        forget_windows();
+        assert_eq!([0, 1].map(|at| why_private(&wm.windows[at], &config)), [Some(NOT_SURE); 2]);
         // one that never says what it is is waited for once, and stays hidden
         let silent = WmState { windows: vec![w("silent", "Loja - Chromium")], ..WmState::default() };
+        note(&silent);
         assert!(may_soon_be_told(&silent, &config));
         waited_for(&silent, &config);
         assert!(!may_soon_be_told(&silent, &config) && is_private(&silent.windows[0], &config));
-        // it goes on to another page, whose name nobody read yet
-        assert_eq!(why_private(&w("told-2", "Outra - Chromium"), &config), Some(PRIVATE));
+    }
+
+    #[test]
+    fn in_a_session_from_before_the_user_reads_what_to_do() {
+        let old = WmState { windows: vec![WmWindow { pid: 0, ..window("firefox", "x") }, WmWindow { pid: 0, id: "2".into(), ..window("foot", "y") }], ..WmState::default() };
+        note(&old);
+        assert_eq!(why_private(&old.windows[0], &DiveConfig::default()), Some(OLD_COMPOSITOR));
+        let one = WmState { windows: vec![old.windows[0].clone(), WmWindow { id: "2".into(), ..window("foot", "y") }], ..WmState::default() };
+        note(&one);
+        assert_eq!(why_private(&one.windows[0], &DiveConfig::default()), Some(UNKNOWN_PROGRAM), "only that one");
     }
 
     #[test]

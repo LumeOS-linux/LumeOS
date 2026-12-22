@@ -133,7 +133,7 @@ fn marked(pid: u32) -> Option<bool> {
 
 /// Whether `pid` is one of `programs`, or was started by one.
 pub(crate) fn comes_from(pid: u32, programs: &[u32]) -> bool {
-    std::iter::successors(Some(pid), |at| parent(*at)).take(64).take_while(|at| *at > 1).any(|at| programs.contains(&at))
+    !programs.is_empty() && std::iter::successors(Some(pid), |at| parent(*at)).take(64).take_while(|at| *at > 1).any(|at| programs.contains(&at))
 }
 
 /// Whether two processes are of one app: the same one, or both in the sandbox of one Flatpak, where

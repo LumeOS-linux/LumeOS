@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::actions::eyes_picture;
+use crate::brake::Brake;
 use crate::capture::CapturedFrame;
 use crate::daemon::SharedState;
 use crate::trace;
@@ -227,6 +228,8 @@ fn place(answer: Answer, frame: &CapturedFrame, marks: &mut Marks, window_id: St
 /// Answers `question` about the focused window.
 pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: bool) -> Value {
     let started = Instant::now();
+    let brake = Brake::of_now(shared).await;
+    let before = shared.lock().await.lists;
     let (frame, window_id) = match eyes_picture(shared).await {
         Ok(found) => found,
         Err(error) => return json!({ "ok": false, "error": error }),
@@ -235,9 +238,15 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
         let st = shared.lock().await;
         (st.config.clone(), st.eyes.clone(), st.lists)
     };
+    if lists != before {
+        return json!({ "ok": false, "error": crate::privacy::NEUTRAL });
+    }
     let asked = format!("Image {}x{}. Question: {question}", frame.width, frame.height);
     let patience = if careful { CAREFUL_TIMEOUT } else { LOOK_TIMEOUT };
-    let reply = tokio::time::timeout(patience, eyes.ask(&config, &frame, &asked, careful)).await;
+    let reply = match brake.or_stopped(tokio::time::timeout(patience, eyes.ask(&config, &frame, &asked, careful))).await {
+        Ok(reply) => reply,
+        Err(error) => return json!({ "ok": false, "error": error }),
+    };
     let refill = eyes.clone();
     tokio::spawn(async move { refill.prewarm(&config, careful).await });
     let answer = match reply {

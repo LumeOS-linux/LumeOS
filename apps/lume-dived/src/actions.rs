@@ -24,7 +24,9 @@ use tokio::sync::Mutex;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, PICTURES_OFF, capture_screen};
-use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, refresh_windows, settled_windows, task_gen};
+use crate::daemon::{
+    DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, Meant, STOPPED, SharedState, as_task, dispatch_to, remap_point, refresh_windows, settled_windows, task_gen,
+};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::privacy::{self, is_private};
@@ -311,6 +313,10 @@ struct Aimed {
     element: Option<Element>,
     method: String,
     hit_test: &'static str,
+    /// The window the point was read from, and where it was. `None` for a point the caller gave by itself.
+    window: Option<Meant>,
+    /// Where `element` was read from.
+    scene: Option<Arc<Scene>>,
 }
 
 #[derive(Debug, Default)]
@@ -330,6 +336,16 @@ impl Report {
 
     fn fail(error: impl Into<String>) -> Self {
         Self { error: Some(error.into()), ..Self::default() }
+    }
+}
+
+/// Records `what` a step did or found, unless everything read before was forgotten since the step began: it may
+/// be of an app that is private by now.
+async fn record(shared: &Arc<Mutex<SharedState>>, name: &str, what: Value) {
+    let epoch = task_gen(shared).await;
+    let st = shared.lock().await;
+    if epoch >= st.forgot_at {
+        trace::emit(name, what);
     }
 }
 
@@ -377,21 +393,25 @@ pub async fn picture(
         let st = shared.lock().await;
         (st.comp.clone(), st.config.clone(), st.lists)
     };
-    let taken = match capture_screen(&comp, wm, &config, window_id, max_dim).await {
+    let brake = Brake::of_now(shared).await;
+    let taken = match brake.or_stopped(capture_screen(&comp, wm, &config, window_id, max_dim)).await.and_then(|taken| taken) {
         Ok(frame) => {
             let now = fresh_wm(shared).await;
             let scene = read_scene(shared, &now).await;
             let front = focused_window(&now).filter(|w| w.id == frame.window && privacy::why_unseen(w, &config).is_none());
-            let unread = |w: &WmWindow| privacy::is_browser(w) && scene.mapping.is_none() && !cfg!(test);
+            let unread = |w: &WmWindow| privacy::is_browser(w) && (scene.mapping.is_none() || scene.unsure);
             let shown = front.is_some_and(|w| !unread(w)) && !private_tab(&scene, &config) && shared.lock().await.lists == lists;
             if shown { Ok((frame, scene)) } else { Err(privacy::NO_PICTURE.to_string()) }
         }
         Err(err) => Err(err),
     };
     if let Err(err) = &taken {
-        let unseen = focused_window(wm).is_some_and(|w| privacy::why_private(w, &config).is_none() && privacy::runs_commands(w, &config));
+        let private = focused_window(wm).and_then(|w| privacy::why_private(w, &config));
+        let unseen = private.is_none() && focused_window(wm).is_some_and(|w| privacy::runs_commands(w, &config));
         let why = if err == PICTURES_OFF {
             PICTURES_OFF
+        } else if private == Some(privacy::OLD_COMPOSITOR) {
+            privacy::OLD_COMPOSITOR
         } else if unseen {
             privacy::NOT_LOOKED_AT
         } else {
@@ -509,21 +529,34 @@ pub async fn scene_for_lookup(shared: &Arc<Mutex<SharedState>>, wm: &WmState) ->
     };
     if let Some(scene) = client.latest().await
         && built_at.is_some_and(|t| t.elapsed() < SCENE_FRESH)
-        && focused_window(wm)
-            .is_some_and(|w| w.id == scene.window_id && privacy::title(w) == scene.title && !is_private(w, &config))
+        && !private_tab(&scene, &config)
+        && focused_window(wm).is_some_and(|w| {
+            w.id == scene.window_id && privacy::title(w) == scene.title && privacy::why_unseen(w, &config).is_none()
+        })
     {
         return scene;
     }
     refresh_scene(shared, "lookup").await
 }
 
+fn meant(wm: &WmState, id: &str) -> Option<Meant> {
+    wm.windows.iter().find(|w| w.id == id).map(Meant::at)
+}
+
+/// The windows as they are now, when `id` is still in front.
+async fn window_as_read(shared: &Arc<Mutex<SharedState>>, id: &str) -> Result<WmState, String> {
+    let wm = refresh_windows(shared).await.ok_or(FRONT_UNREAD)?;
+    if focused_window(&wm).is_some_and(|w| w.id == id) { Ok(wm) } else { Err(FRONT_CHANGED.into()) }
+}
+
 async fn aim_at_element(
     shared: &Arc<Mutex<SharedState>>,
-    scene: &Scene,
+    scene: &Arc<Scene>,
     element: &Element,
-    wm: &WmState,
+    _: &WmState,
     method: &str,
 ) -> Result<Aimed, String> {
+    let wm = &window_as_read(shared, &scene.window_id).await?;
     let client = { shared.lock().await.scene_client.clone() };
     let reveal = Action::Element { element, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
@@ -539,24 +572,31 @@ async fn aim_at_element(
         element: Some(Element { rect: live.rect, ..element.clone() }),
         method,
         hit_test: live.hit_test,
+        window: meant(wm, &scene.window_id),
+        scene: Some(Arc::clone(scene)),
     })
 }
 
 async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
-    scene: &Scene,
+    scene: &Arc<Scene>,
     description: &str,
     wm: &WmState,
 ) -> Result<Aimed, String> {
-    let (config, aimer) = {
+    let (config, aimer, lists) = {
         let st = shared.lock().await;
-        (st.config.clone(), st.aimer.clone())
+        (st.config.clone(), st.aimer.clone(), st.lists)
     };
+    let brake = Brake::of_now(shared).await;
     let started = Instant::now();
     let (frame, _) = picture(shared, wm, None, Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
-    let aim = aimer.locate(&config, &frame, description).await;
-    trace::emit(
+    if shared.lock().await.lists != lists {
+        return Err(privacy::NEUTRAL.into());
+    }
+    let aim = brake.or_stopped(aimer.locate(&config, &frame, description)).await?;
+    record(
+        shared,
         "aim.vision",
         json!({
             "target": description,
@@ -568,7 +608,8 @@ async fn aim_visually(
             "image_point": aim.as_ref().ok().and_then(|a| a.point),
             "error": aim.as_ref().err(),
         }),
-    );
+    )
+    .await;
     let aim = aim?;
     let (ix, iy) =
         aim.point.ok_or_else(|| format!("\"{description}\" is not visible on this window"))?;
@@ -589,6 +630,8 @@ async fn aim_visually(
         element: None,
         method: format!("vision:{}", aim.model),
         hit_test: "unknown",
+        window: meant(wm, &frame.window),
+        scene: None,
     })
 }
 
@@ -611,7 +654,8 @@ async fn resolve(
     };
     let ms = started.elapsed().as_millis() as u64;
     match &outcome {
-        Ok(a) => trace::emit(
+        Ok(a) => record(
+            shared,
             "aim.resolved",
             json!({
                 "target": target.label(),
@@ -625,8 +669,10 @@ async fn resolve(
                 "hit_test": a.hit_test,
                 "ms": ms,
             }),
-        ),
-        Err(err) => trace::emit(
+        )
+        .await,
+        Err(err) => record(
+            shared,
             "aim.failed",
             json!({
                 "target": target.label(),
@@ -635,7 +681,8 @@ async fn resolve(
                 "error": err,
                 "ms": ms,
             }),
-        ),
+        )
+        .await,
     }
     outcome
 }
@@ -662,7 +709,8 @@ async fn resolve_inner(
         }
         let method = if target.cell.is_some() { "look:cell" } else { "look:mark" };
         trace::emit("aim.mark", json!({ "id": id, "label": label, "point": point }));
-        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown" });
+        let window = window.and_then(|id| meant(wm, id));
+        return Ok(Aimed { point, element: None, method: method.into(), hit_test: "unknown", window, scene: None });
     }
     if let Some(id) = target.element {
         match client.lookup(id).await {
@@ -717,10 +765,16 @@ async fn resolve_inner(
         return aim_visually(shared, &scene, text, wm).await;
     }
     if let Some((mut x, mut y)) = target.point {
-        let capture = { shared.lock().await.last_capture };
+        let capture = { shared.lock().await.last_capture.clone() };
+        let mut window = None;
         match (space, capture) {
             (Some("global"), _) => {}
-            (_, Some(cap)) => remap_point(&cap, space, &mut x, &mut y),
+            (_, Some(cap)) => {
+                let asked = (x, y);
+                remap_point(&cap, space, &mut x, &mut y);
+                // A point of the picture is of the window in it.
+                window = if (x, y) == asked { None } else { Some(meant(wm, &cap.window).ok_or(FRONT_CHANGED)?) };
+            }
             (_, None) => return Err("coordinates need a dive_see capture first".into()),
         }
         return Ok(Aimed {
@@ -728,6 +782,8 @@ async fn resolve_inner(
             element: None,
             method: format!("coords:{}", space.unwrap_or("auto")),
             hit_test: "unknown",
+            window,
+            scene: None,
         });
     }
     Err("step has no target".into())
@@ -764,9 +820,9 @@ async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label
 
 /// Sends input and traces it. Typed text never reaches the trace: a field that does not say it is
 /// a password (web apps, Electron, "show password") may still hold one.
-async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(), String> {
+async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: Option<&Meant>) -> Result<(), String> {
     let started = Instant::now();
-    let outcome = dispatch_ops(shared, ops).await;
+    let outcome = dispatch_to(shared, ops, only).await;
     trace::emit(
         "input.sent",
         json!({
@@ -785,7 +841,18 @@ async fn press(
     button: DiveMouseButton,
     count: u8,
 ) -> Result<(), String> {
-    send(shared, &[click_op(aimed.point, button, count)]).await
+    send_at(shared, aimed, click_op(aimed.point, button, count)).await
+}
+
+/// Sends a pointer `op` for what was aimed at. What came from a tree is read again right before, with its
+/// window, and the input is for that window alone.
+async fn send_at(shared: &Arc<Mutex<SharedState>>, aimed: &Aimed, op: DiveInputOp) -> Result<(), String> {
+    if let (Some(scene), Some(element)) = (&aimed.scene, &aimed.element) {
+        let wm = window_as_read(shared, &scene.window_id).await?;
+        let client = { shared.lock().await.scene_client.clone() };
+        client.is_still_at(scene, element, &wm, aimed.point).await?;
+    }
+    send(shared, &[op], aimed.window.as_ref()).await
 }
 
 fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInputOp {
@@ -796,20 +863,27 @@ fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInput
 /// second click in the same place would be a double click, which maximizes a window by its titlebar.
 async fn ensure_focus(
     shared: &Arc<Mutex<SharedState>>,
+    scene: &Scene,
     element: &Element,
 ) -> Result<(), String> {
     let client = { shared.lock().await.scene_client.clone() };
+    let wm = window_as_read(shared, &scene.window_id).await?;
+    client.is_proven(scene, &wm).await?;
     let started = Instant::now();
     let mut focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     let mut retried = false;
     if !focused {
         retried = true;
+        // The window may be another one, or private, since the field was found.
+        let wm = window_as_read(shared, &scene.window_id).await?;
+        client.is_proven(scene, &wm).await?;
         let focus = Action::Element { element, touch: Touch::Focus };
         client.focus(element, &Brake::admit(shared, &focus).await?.brake).await;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
     let error = (!focused).then(|| format!("\"{}\" did not receive keyboard focus", element.name));
-    trace::emit(
+    record(
+        shared,
         "focus.checked",
         json!({
             "element": element.name,
@@ -818,13 +892,15 @@ async fn ensure_focus(
             "ms": started.elapsed().as_millis() as u64,
             "error": error,
         }),
-    );
+    )
+    .await;
     error.map_or(Ok(()), Err)
 }
 
 /// Types into a focused field and reads it back, so a wrong text is never submitted.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
+    window: &Meant,
     element: &Element,
     text: &str,
 ) -> Result<(), String> {
@@ -838,7 +914,7 @@ async fn type_into(
 
     let empty = client.read_text(element).await.is_some_and(|t| t.is_empty());
     let first = if replace && !empty { vec![select_all(), typing()] } else { vec![typing()] };
-    send(shared, &first).await?;
+    send(shared, &first, Some(window)).await?;
     if secret {
         return Ok(());
     }
@@ -858,10 +934,11 @@ async fn type_into(
             break shown;
         }
         retried = true;
-        send(shared, &[select_all(), typing()]).await?;
+        send(shared, &[select_all(), typing()], Some(window)).await?;
     };
     let error = shown.as_deref().filter(|s| !holds_text(s, text, replace)).map(|s| not_shown(&element.name, s));
-    trace::emit(
+    record(
+        shared,
         "text.checked",
         json!({
             "element": element.name,
@@ -870,7 +947,8 @@ async fn type_into(
             "ms": started.elapsed().as_millis() as u64,
             "error": error,
         }),
-    );
+    )
+    .await;
     error.map_or(Ok(()), Err)
 }
 
@@ -911,7 +989,7 @@ const ADDRESS_BAR_ONLY: &str = "the address bar only takes the address of a site
 
 /// The text field that got the keyboard after a click on something that is not one: the label of a
 /// field, or a point the visual specialist found.
-async fn field_after_click(shared: &Arc<Mutex<SharedState>>) -> Option<Element> {
+async fn field_after_click(shared: &Arc<Mutex<SharedState>>) -> Option<(Arc<Scene>, Element)> {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     loop {
         let wm = fresh_wm(shared).await;
@@ -921,8 +999,8 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>) -> Option<Element> 
             tokio::time::sleep(Duration::from_millis(140)).await;
             return None;
         }
-        if let Some(field) = scene.focused_field() {
-            return Some(field.clone());
+        if let Some(field) = scene.focused_field().cloned() {
+            return Some((scene, field));
         }
         if Instant::now() >= deadline {
             return None;
@@ -986,7 +1064,11 @@ async fn steps_now(
         if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
-        if let Some(why) = focused_window(&wm).and_then(|w| privacy::why_private(w, &st.config)) {
+        // To a model or a client the two are the same.
+        let Some(front) = focused_window(&wm) else {
+            return Report::fail(if st.halt.load(Ordering::Acquire) == halted_before { privacy::NO_WINDOW } else { STOPPED });
+        };
+        if let Some(why) = privacy::why_private(front, &st.config) {
             return Report::fail(why);
         }
         if st.halt.load(Ordering::Acquire) != halted_before {
@@ -1041,17 +1123,17 @@ async fn steps_now(
     }
 
     let after = settle(shared, &now, expect).await;
-    trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
     }
-    trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
     if st.lists != lists {
-        // What was read is of an app that may be private by now.
+        // What was read is of an app that may be private by now: it is not even recorded.
         return Report::fail(privacy::NEUTRAL);
     }
+    trace::emit("scene.built", scene_event(&after, "after_action"));
+    trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
@@ -1147,24 +1229,21 @@ async fn run_step(
             let name = name_of(&aimed, at);
             show_cursor(shared, aimed.point, reason.unwrap_or(&name), false).await;
             let (x, y) = aimed.point;
-            send(shared, &[DiveInputOp::PointerMoveAbs { x, y }]).await?;
+            send_at(shared, &aimed, DiveInputOp::PointerMoveAbs { x, y }).await?;
             Ok(format!("pointed at \"{name}\""))
         }
         Step::Scroll { at, reach, pace } => {
-            let point = if at.is_empty() {
-                let st = shared.lock().await;
-                focused_window(&st.wm_state).map(|w| {
-                    (
-                        f64::from(w.x) + f64::from(w.width) * 0.5,
-                        f64::from(w.y) + f64::from(w.height) * 0.55,
-                    )
-                })
+            let ((x, y), window) = if at.is_empty() {
+                let wm = refresh_windows(shared).await.ok_or(FRONT_UNREAD)?;
+                let w = focused_window(&wm).ok_or(privacy::NO_WINDOW)?;
+                let point = (f64::from(w.x) + f64::from(w.width) * 0.5, f64::from(w.y) + f64::from(w.height) * 0.55);
+                (point, Some(Meant::at(w)))
             } else {
-                Some(resolve(shared, at, space).await?.point)
+                let aimed = resolve(shared, at, space).await?;
+                (aimed.point, aimed.window)
             };
-            let (x, y) = point.ok_or("no focused window to scroll")?;
             show_cursor(shared, (x, y), reason.unwrap_or("Scroll"), false).await;
-            glide::scroll(shared, (x, y), *reach, *pace).await
+            glide::scroll(shared, (x, y), window.as_ref(), *reach, *pace).await
         }
         Step::Type { at, text, submit } => {
             if !at.is_empty() {
@@ -1178,27 +1257,30 @@ async fn run_step(
             }
             let typing = DiveInputOp::TypeText { text: text.clone() };
             let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
-            let clicked = last_click.as_ref().and_then(|aimed| aimed.element.clone());
-            let field = match clicked.filter(Element::is_editable) {
+            let clicked = last_click.as_ref().and_then(|aimed| aimed.scene.clone().zip(aimed.element.clone()));
+            let field = match clicked.filter(|(_, element)| element.is_editable()) {
                 Some(field) => Some(field),
                 None => field_after_click(shared).await,
             };
-            let Some(element) = field else {
+            let window = |id: &str| Meant { id: id.into(), place: None };
+            let Some((scene, element)) = field else {
+                let clicked = last_click.as_ref().and_then(|aimed| aimed.window.as_ref()).map(|w| window(&w.id));
                 let ops = if *submit { vec![typing, enter] } else { vec![typing] };
-                send(shared, &ops).await?;
+                send(shared, &ops, clicked.as_ref()).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
                 // Announced as done, this was a search in a list of categories.
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
-            ensure_focus(shared, &element).await?;
-            type_into(shared, &element, text).await?;
+            ensure_focus(shared, &scene, &element).await?;
+            let window = window(&scene.window_id);
+            type_into(shared, &window, &element, text).await?;
             if *submit {
-                send(shared, &[enter]).await?;
+                send(shared, &[enter], Some(&window)).await?;
             }
             Ok(typed_line(*submit))
         }
         Step::Keys { keys } => {
-            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }]).await?;
+            send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], None).await?;
             Ok(format!("pressed {}", keys.join("+")))
         }
     }

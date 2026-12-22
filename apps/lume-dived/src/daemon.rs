@@ -71,7 +71,7 @@ pub(crate) struct TimedOverlay {
     expires_at: Instant,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct LastCaptureBounds {
     image_w: f64,
     image_h: f64,
@@ -79,6 +79,8 @@ pub(crate) struct LastCaptureBounds {
     logical_y: f64,
     logical_w: f64,
     logical_h: f64,
+    /// The window it shows.
+    pub(crate) window: String,
     captured_at: Instant,
 }
 
@@ -112,6 +114,8 @@ pub(crate) struct SharedState {
     pub(crate) hud_visible: bool,
     pub(crate) agent_cursor_pos: (f32, f32),
     pub(crate) last_capture: Option<LastCaptureBounds>,
+    /// The generation in which everything read before was forgotten.
+    pub(crate) forgot_at: u64,
     /// The user already read why another engine answers.
     pub(crate) engine_notice_given: bool,
     /// Prompts so far, and the one that asked to only look, while it runs.
@@ -191,6 +195,7 @@ impl SharedState {
             hud_visible: true,
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
+            forgot_at: 0,
             engine_notice_given: false,
             turns: 0,
             only_looks: None,
@@ -357,6 +362,8 @@ impl SharedState {
     async fn forget_the_screen(&mut self) {
         self.lists += 1;
         self.stop_all(LIST_CHANGED);
+        self.forgot_at = self.halt.load(Ordering::Acquire);
+        privacy::forget_windows();
         self.scene_client = self.scene_client.forgetting().await;
         self.scene_built_at = None;
         self.worker_pool = WarmWorkerPool::new();
@@ -495,6 +502,7 @@ fn bind_socket(path: &Path) -> io::Result<UnixListener> {
 
 pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
     st.status.compositor_connected = true;
+    privacy::note(&wm);
     st.wm_state = wm;
 }
 
@@ -992,6 +1000,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                             logical_y: f64::from(frame.logical_y),
                             logical_w: f64::from(frame.logical_width),
                             logical_h: f64::from(frame.logical_height),
+                            window: frame.window.clone(),
                             captured_at: Instant::now(),
                         });
                     }
@@ -1485,21 +1494,56 @@ pub(crate) fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Opti
 
 /// The windows as they are now, and not as the last event left them. When they cannot be read there are
 /// none, here and in the state: what was there before may be hidden behind something private by now.
+/// A stop ends the reading, and there are none for whoever asked.
 pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> Option<WmState> {
+    let brake = Brake::of_now(shared).await;
     let (comp, scenes) = {
         let st = shared.lock().await;
         (st.comp.clone(), st.scene_client.clone())
     };
-    let now = comp.snapshot().await.ok();
-    if let Some(now) = &now {
-        scenes.learn(now).await;
-    }
+    let now = brake.or_stopped(read_windows(&comp, &scenes)).await.ok()?;
     let mut st = shared.lock().await;
     match &now {
         Some(now) => update_wm_state(&mut st, now.clone()),
-        None => st.wm_state = WmState::default(),
+        None => {
+            // A compositor that starts again gives the same ids to other windows.
+            privacy::forget_windows();
+            st.wm_state = WmState::default();
+        }
     }
     now
+}
+
+/// The windows, once the browsers said which of them are private. They are read before and after that, and
+/// what was said holds only when they are the same: a page may go on meanwhile.
+async fn read_windows(comp: &LumeCompBackend, scenes: &crate::scene::SceneClient) -> Option<WmState> {
+    let mut now = comp.snapshot().await.ok()?;
+    for _ in 0..3 {
+        privacy::note(&now);
+        if !scenes.learn(&now).await {
+            break;
+        }
+        let after = comp.snapshot().await.ok()?;
+        let same = privacy::has_same_titles(&now, &after);
+        now = after;
+        if same {
+            break;
+        }
+    }
+    Some(now)
+}
+
+/// A last look at the windows, right before the input goes out: only the compositor is asked, and not for
+/// long. A page that went on since they were read has another title, and is private until it is read again.
+async fn look_again(shared: &Arc<Mutex<SharedState>>) -> bool {
+    const PATIENCE: Duration = Duration::from_millis(300);
+    let comp = { shared.lock().await.comp.clone() };
+    let now = tokio::time::timeout(PATIENCE, comp.snapshot()).await.ok().and_then(Result::ok);
+    let mut st = shared.lock().await;
+    // The window of a program nobody read yet may be a file dialog of the portal.
+    let known = now.as_ref().is_some_and(|now| session::reach("session bus").is_err() || !privacy::has_new_program(now));
+    update_wm_state(&mut st, now.filter(|_| known).unwrap_or_default());
+    known
 }
 
 /// [`refresh_windows`] for the start of a request. A browser window that just opened takes a moment until
@@ -1671,8 +1715,8 @@ fn hold_shortcut(route: RouteDecision, wm: Option<&WmState>, config: &DiveConfig
 
 /// Why the keys of a shortcut stay in when the window the user had in front is no longer there. It does not
 /// name the new one, which may be private.
-const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
-const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
+pub(crate) const FRONT_CHANGED: &str = "refused: the window in front changed after the user asked, so nothing was sent";
+pub(crate) const FRONT_UNREAD: &str = "refused: the window in front could not be read, so nothing was sent";
 
 async fn start_prompt_turn(
     shared: &Arc<Mutex<SharedState>>,
@@ -1723,6 +1767,16 @@ async fn start_prompt_turn(
         st.turn_gen = epoch;
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
+        // These three are for the window that was in front when the user asked, a private one too, and for no
+        // other. They never go to a model instead.
+        if matches!(route, RouteDecision::Reflex(ReflexAction::FocusedWindow { .. })) {
+            let front = in_front(&st.wm_state).map(|w| w.id.clone());
+            if !focus_read || front.is_none() || front != asked {
+                drop(st);
+                let why = if asked.is_none() { FRONT_UNREAD } else { FRONT_CHANGED };
+                return finish_reflex_turn(shared, turn, false, why.into()).await;
+            }
+        }
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
@@ -1801,7 +1855,7 @@ async fn start_prompt_turn(
 
                 let (ok, err_msg) = if let Some(id) = existing_id {
                     let focus = lume_wm::WmAction::FocusWindow { id };
-                    let done = window_action(shared, epoch, &comp, Action::Shortcut(&focus)).await;
+                    let done = window_action(shared, epoch, &comp, Action::Window(&focus)).await;
                     if done.is_ok() {
                         show_done(shared, epoch, vec![cursor]).await;
                     }
@@ -2008,6 +2062,7 @@ async fn run_claude_skydive_loop(
             logical_y: f64::from(frame.logical_y),
             logical_w: f64::from(frame.logical_width),
             logical_h: f64::from(frame.logical_height),
+            window: frame.window.clone(),
             captured_at: Instant::now(),
         });
         if *cancel_rx.borrow() {
@@ -2176,7 +2231,7 @@ async fn act_batch_now(
         if let Some(why) = front.and_then(|w| privacy::why_private(w, &st.config)) {
             return DaemonReply::err(why);
         }
-        st.last_capture
+        st.last_capture.clone()
     };
 
     // 1b. Resolve coordinates into exact global logical desktop coordinates:
@@ -2211,7 +2266,7 @@ async fn act_batch_now(
         }
     }
 
-    let result = dispatch_to(shared, &ops, Some(window)).await;
+    let result = dispatch_to(shared, &ops, Some(&Meant { id: window.into(), place: None })).await;
 
     // 2. The animated GhostCursor and the live action badge, of what was done.
     let mut st = shared.lock().await;
@@ -2466,28 +2521,73 @@ pub(crate) async fn dispatch_ops(
     dispatch_to(shared, ops, None).await
 }
 
+/// The window that something was read from, and where it was then.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Meant {
+    pub(crate) id: String,
+    /// `None` for keys, which go to the window wherever it is.
+    pub(crate) place: Option<[i32; 4]>,
+}
+
+impl Meant {
+    pub(crate) fn at(w: &lume_wm::WmWindow) -> Self {
+        Self { id: w.id.clone(), place: Some([w.x, w.y, w.width, w.height]) }
+    }
+
+    /// Whether `front` is that window, in the same place.
+    fn is(&self, front: Option<&lume_wm::WmWindow>) -> bool {
+        front.is_some_and(|w| w.id == self.id && self.place.is_none_or(|place| place == [w.x, w.y, w.width, w.height]))
+    }
+}
+
+/// Reads the windows, and then waits for the turn to use the controls: nobody else waits while a program
+/// takes its time to answer. After a long wait they are read again. `None` when they cannot be read.
+pub(crate) async fn read_for_turn(
+    shared: &Arc<Mutex<SharedState>>,
+    brake: &Brake,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, bool), String> {
+    const FRESH: Duration = Duration::from_millis(300);
+    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let read = refresh_windows(shared).await.is_some();
+        brake.check()?;
+        let at = Instant::now();
+        let turn = brake.or_stopped(Arc::clone(&gate).lock_owned()).await?;
+        if at.elapsed() < FRESH {
+            let read = read && brake.or_stopped(look_again(shared)).await?;
+            return Ok((turn, read));
+        }
+        if tries == 5 {
+            return Ok((turn, false));
+        }
+    }
+}
+
 /// [`dispatch_ops`], and when `only` names a window, to that one or to none. `lume-comp` gets its id with the
 /// batch, for a focus that changes after this.
-async fn dispatch_to(
+pub(crate) async fn dispatch_to(
     shared: &Arc<Mutex<SharedState>>,
     ops: &[DiveInputOp],
-    only: Option<&str>,
+    only: Option<&Meant>,
 ) -> Result<&'static str, String> {
-    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
-    let _turn = gate.lock().await;
     // An off or stopped Dive asks lume-comp for nothing.
-    Brake::admit(shared, &Action::Lease).await?;
-    // The tab in front may be another one since the last step. Whoever stops the Dive meanwhile is
-    // heard: the door comes after this.
-    let read = refresh_windows(shared).await.is_some();
+    let first = Brake::admit(shared, &Action::Lease).await?.brake;
+    // The tab in front may be another one since the last step.
+    let (_turn, read) = read_for_turn(shared, &first).await?;
     let asked = if read { Action::Input(ops) } else { Action::Lease };
     let admitted = Brake::admit(shared, &asked).await;
-    if let Some(only) = only.filter(|_| read)
-        && !admitted.as_ref().is_ok_and(|a| a.target.as_deref() == Some(only))
-        && in_front(&shared.lock().await.wm_state).is_none_or(|w| w.id != only)
-    {
-        // Before the reason of the door, which may name the app that is there now.
-        return Err(FRONT_CHANGED.into());
+    if let Some(only) = only.filter(|_| read) {
+        let st = shared.lock().await;
+        let lands = match &admitted {
+            Ok(admitted) => st.wm_state.windows.iter().find(|w| Some(&w.id) == admitted.target.as_ref()),
+            Err(_) => in_front(&st.wm_state),
+        };
+        if !only.is(lands) {
+            // Before the reason of the door, which may name the app that is there now.
+            return Err(FRONT_CHANGED.into());
+        }
     }
     let target = admitted?.target;
     let mut lease = match take_lease(shared).await {
@@ -2519,8 +2619,8 @@ const PRESSED_ALONE: &str = "refused: a key or a button never goes down without 
 
 /// The window a batch is for, checked against the blocklist where it lands: a pointer op on a
 /// sensitive window, or keys while one has the focus, refuse the whole batch. The window under the
-/// first point wins. Keys, pointer ops without a point (a wheel, a click where the pointer is) and points on no known window (a popup past its parent's box) go to the focused window,
-/// and with none the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
+/// first point wins. Keys and pointer ops without a point (a wheel, a click where the pointer is) go to the focused window,
+/// and with none, or with a point on no window, the batch is refused: `lume-comp` then refuses it if the pointer or the focus is
 /// somewhere else when it arrives. A batch never goes out without a window (R2-B6b).
 pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp]) -> Result<Option<String>, String> {
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
@@ -2574,14 +2674,13 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
         if let Some(why) = under.and_then(refused).or(floating.filter(|_| !under.is_some_and(on_top))) {
             return Err(why.into());
         }
-        if target.is_none() {
-            target = under;
-            needs_focused |= target.is_none();
-        }
+        // Not even with a popup past the edge of its window there: a private window is refused the same way.
+        let under = under.ok_or(privacy::NO_WINDOW)?;
+        target = target.or(Some(under));
     }
     if keys || needs_focused {
         let Some(win) = focused else {
-            return Err("refused: no focused window to send this input to".into());
+            return Err(privacy::NO_WINDOW.into());
         };
         if let Some(why) = private(win) {
             return Err(why.into());
@@ -3786,7 +3885,7 @@ pub(crate) mod tests {
                 st.wm_state.focused_window = Some("grabbed".into());
             }
             let reach = crate::glide::Reach::By { dx: 0.0, dy: 300.0 };
-            let said = crate::glide::scroll(&shared, (100.0, 100.0), reach, crate::glide::Pace::default()).await;
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), None, reach, crate::glide::Pace::default()).await;
             assert!(said.unwrap_err().contains("took the mouse"));
             assert_eq!(shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id), Some(armed));
             assert_eq!(acquired(&seen), 1);
@@ -4131,9 +4230,12 @@ pub(crate) mod tests {
     }
 
     fn window(id: &str, app: &str, rect: (i32, i32, i32, i32), focused: bool) -> WmWindow {
+        // One without the name of its browser may be a private one.
+        let title = if app == "firefox" { "Mercado — Mozilla Firefox" } else { "" };
         WmWindow {
             id: id.into(),
             app_id: app.into(),
+            title: title.into(),
             pid: installed_app(),
             workspace_id: 1,
             x: rect.0,
@@ -4268,7 +4370,7 @@ pub(crate) mod tests {
         assert!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).is_none());
         both.windows.push(WmWindow { title: "Loja - Google Chrome".into(), ..window("11", "google-chrome", (0, 0, 800, 600), false) });
         assert!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).is_none(), "it may be an incognito one");
-        privacy::learn(&both, &[(installed_app(), "Loja - Google Chrome")]);
+        privacy::learn(&both, Some(&[(installed_app(), "Loja - Google Chrome")]));
         both.windows.push(window("12", "asterly-pyxis", (0, 0, 800, 600), false));
         assert_eq!(open_window(&both, &DiveConfig::default(), &["chrome".into()]).unwrap().id, "11");
         assert_eq!(open_window(&both, &DiveConfig::default(), &["pyxis".into()]).unwrap().id, "12", "Pyxis still comes up");
@@ -4916,10 +5018,11 @@ sys.stdin.read()
 
     /// Two windows, `front` before the other.
     fn two_windows(front: &str) -> WmState {
-        let at = |id: &str, app: &str| WmWindow { title: format!("Loja - {app}"), ..window(id, app, (0, 0, 800, 600), id == front) };
+        let browser = |app: &str| if app == "firefox" { "Mozilla Firefox" } else { "Google Chrome" };
+        let at = |id: &str, app: &str| WmWindow { title: format!("Loja - {}", browser(app)), ..window(id, app, (0, 0, 800, 600), id == front) };
         let windows = vec![at("1", "firefox"), at("2", "google-chrome"), at("3", "bitwarden")];
         // no incognito one
-        privacy::learn(&WmState { windows: windows.clone(), ..WmState::default() }, &[(installed_app(), "Loja - google-chrome")]);
+        privacy::learn(&WmState { windows: windows.clone(), ..WmState::default() }, Some(&[(installed_app(), "Loja - Google Chrome")]));
         WmState { windows, focused_window: Some(front.into()), ..WmState::default() }
     }
 
@@ -5055,6 +5158,7 @@ sys.stdin.read()
             logical_y: 0.0,
             logical_w: 2560.0,
             logical_h: 1440.0,
+            window: String::new(),
             captured_at: Instant::now(),
         };
         let mut x = 711.3;

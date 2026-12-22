@@ -262,6 +262,9 @@ pub struct Scene {
     /// Where its pages are.
     #[serde(skip)]
     addresses: Vec<String>,
+    /// A page or a popup in it did not say where it is, and may be of an extension: there is no picture of it.
+    #[serde(skip)]
+    pub(crate) unsure: bool,
     /// Something private is open in the window: a tab, a side bar, a popup or a menu. Then nothing of the
     /// window is here, and there is no picture of it. The button of a password manager that is always
     /// in the bar is only left out of the list.
@@ -321,6 +324,7 @@ impl Scene {
             loading: false,
             documents: Vec::new(),
             addresses: Vec::new(),
+            unsure: false,
             private_tab: false,
             build_ms: 0,
             frame: None,
@@ -444,7 +448,23 @@ impl Scene {
 
     /// Whether the window shows something private, such as a password manager in the side bar.
     pub fn shows_tab(&self, matches: impl Fn(&str) -> bool) -> bool {
-        self.elements.iter().any(|e| e.role == "tab" && e.has(STATE_SELECTED) && matches(&e.name))
+        // Whatever its role: a side bar with the tabs has items.
+        self.elements.iter().any(|e| e.has(STATE_SELECTED) && matches(&e.name))
+    }
+
+    /// Of a browser only the page in front is told, and of its own controls only what a tab behind it has no
+    /// name on. A second page on the screen, next to the one the title is of, hides both when it runs commands.
+    pub(crate) fn only_the_page_in_front(&mut self, config: &DiveConfig) {
+        const OWN: [&str; 9] = ["button", "toggle", "switch", "entry", "password", "checkbox", "radio", "combo", "menuitem"];
+        if self.shows_tab(|name| privacy::is_command_page(name, config)) {
+            *self = Self { private_tab: true, ..Self::empty(self.rev, None, "no focused window") };
+            return;
+        }
+        let all = self.elements.len();
+        self.elements.retain(|e| e.page.is_some() || OWN.contains(&e.role) || e.role == "tab" && e.has(STATE_SELECTED));
+        if self.elements.len() < all {
+            number(&mut self.elements, self.rev);
+        }
     }
 
     /// Takes out what is private: a button or a tab nobody looks at loses its place in the list, which is
@@ -596,6 +616,8 @@ struct ClientState {
     recent: Vec<Arc<Scene>>,
     /// Unit of the hit tests of each app (bus name) at each output scale.
     hit_scales: HashMap<(String, u64), f64>,
+    /// Until when the browsers are not asked which of their windows are incognito.
+    browsers_rest_until: Option<Instant>,
     /// What a test puts in every window that is read.
     #[cfg(test)]
     made_up: Option<(Vec<Element>, Vec<String>)>,
@@ -628,7 +650,8 @@ impl SceneClient {
 
     /// The processes that show the file dialogs of the desktop: whoever answers for the portal owns
     /// its name on the session bus, whatever the program is called. `None` when the bus does not say.
-    pub async fn portal_programs() -> Option<Vec<u32>> {
+    /// With the process of the portal itself, when it runs.
+    pub async fn portal_programs() -> Option<(Vec<u32>, Option<u32>)> {
         static BUS: Mutex<Option<zbus::Connection>> = Mutex::const_new(None);
         crate::session::reach("session bus").ok()?;
         let owners = async {
@@ -646,8 +669,9 @@ impl SceneClient {
                 }
             }
             let owners = owners_of(owners)?;
+            let portal = owners_of(vec![names.get_connection_unix_process_id("org.freedesktop.portal.Desktop".try_into().ok()?).await])?;
             *kept = Some(bus);
-            Some(owners)
+            Some((owners, portal.first().copied()))
         };
         tokio::time::timeout(BUILD_TIMEOUT, owners).await.ok().flatten()
     }
@@ -657,24 +681,12 @@ impl SceneClient {
         if cfg!(test) {
             return Err("no accessibility bus in tests".into());
         }
-        let mut st = self.inner.lock().await;
-        if let Some(conn) = &st.conn {
+        if let Some(conn) = &self.inner.lock().await.conn {
             return Ok(conn.clone());
         }
-        let session = zbus::Connection::session()
-            .await
-            .map_err(|e| format!("session bus unavailable: {e}"))?;
-        let reply = session
-            .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &())
-            .await
-            .map_err(|e| format!("org.a11y.Bus unavailable: {e}"))?;
-        let addr: String = reply.body().deserialize().map_err(|e| e.to_string())?;
-        let conn = zbus::connection::Builder::address(addr.as_str())
-            .map_err(|e| e.to_string())?
-            .build()
-            .await
-            .map_err(|e| format!("accessibility bus connect failed: {e}"))?;
-        st.conn = Some(conn.clone());
+        // Nobody waits for the state meanwhile, and a bus that does not answer holds up nobody for long.
+        let conn = tokio::time::timeout(BUILD_TIMEOUT, connect()).await.map_err(|_| "accessibility bus does not answer")??;
+        self.inner.lock().await.conn = Some(conn.clone());
         Ok(conn)
     }
 
@@ -704,12 +716,15 @@ impl SceneClient {
                 Err(_) => Scene::empty(rev, Some(win), "accessibility query timed out"),
             },
         };
-        if let Some(win) = win.filter(|_| scene.mapping.is_some() || cfg!(test)) {
+        if let Some(win) = win.filter(|_| scene.mapping.is_some()) {
             // The tab may be another one by now, and its address says what its title did not.
             privacy::know_page(win, &scene.addresses, config);
             if privacy::runs_commands(win, config) {
                 scene = Scene::unread(rev, win, config);
             }
+        }
+        if win.is_some_and(privacy::is_browser) {
+            scene.only_the_page_in_front(config);
         }
         scene.hide_private(config);
         scene.build_ms = started.elapsed().as_millis() as u64;
@@ -744,26 +759,34 @@ impl SceneClient {
     }
 
     /// Finds out what the compositor does not say of the windows of `wm`: which are of the portal, and
-    /// which browser windows are incognito.
-    pub async fn learn(&self, wm: &WmState) {
-        if crate::session::reach("session bus").is_ok() {
-            if privacy::has_new_program(wm) {
-                privacy::know_portals(wm, Self::portal_programs().await);
-            }
+    /// which browser windows are incognito. Returns whether it had to ask the browsers, which takes a moment.
+    pub async fn learn(&self, wm: &WmState) -> bool {
+        if crate::session::reach("session bus").is_ok() && privacy::has_new_program(wm) {
+            privacy::know_portals(wm, Self::portal_programs().await);
         }
-        self.learn_browsers(wm).await;
+        self.learn_browsers(wm).await
     }
 
-    /// Tells new browser windows from incognito ones, which only the accessibility tree does.
-    async fn learn_browsers(&self, wm: &WmState) {
-        if !privacy::has_new_browser(wm) {
-            return;
+    /// Tells common browser windows from incognito ones, which only the accessibility tree does. Only the
+    /// browsers are asked. One that lets it run out of time is left alone for a moment, and stays private.
+    async fn learn_browsers(&self, wm: &WmState) -> bool {
+        const REST: Duration = Duration::from_secs(2);
+        let pids = privacy::browsers_to_tell(wm);
+        // A test must never read the windows of whoever runs it.
+        if pids.is_empty() || cfg!(test) {
+            return false;
         }
-        let Ok(conn) = self.connection().await else { return };
-        if let Ok(Ok(frames)) = tokio::time::timeout(BUILD_TIMEOUT, frames_of(&conn)).await {
-            let named: Vec<(u32, &str)> = frames.iter().map(|(_, name, pid)| (*pid, name.as_str())).collect();
-            privacy::learn(wm, &named);
+        if self.inner.lock().await.browsers_rest_until.is_some_and(|until| Instant::now() < until) {
+            privacy::learn(wm, None);
+            return false;
         }
+        let read = async { frames_of(&self.connection().await?, Some(&pids)).await };
+        let read = tokio::time::timeout(BUILD_TIMEOUT, read).await;
+        self.inner.lock().await.browsers_rest_until = read.is_err().then(|| Instant::now() + REST);
+        let frames = read.ok().and_then(Result::ok);
+        let named = frames.as_ref().map(|frames| frames.iter().map(|(_, name, pid)| (*pid, name.as_str())).collect::<Vec<_>>());
+        privacy::learn(wm, named.as_deref());
+        true
     }
 
     pub async fn latest(&self) -> Option<Arc<Scene>> {
@@ -783,10 +806,12 @@ impl SceneClient {
         #[cfg(test)]
         if let Some((elements, documents)) = self.inner.lock().await.made_up.clone() {
             let addresses = documents.iter().filter(|d| d.contains("://")).cloned().collect();
-            return Ok(Scene { elements: arrange(elements, rev), documents, addresses, note: None, ..Scene::empty(rev, Some(win), "") });
+            let mapping = WindowMapping::derive(win, (0, 0, win.width, win.height));
+            let unsure = documents.iter().any(|d| d == "no address");
+            return Ok(Scene { elements: arrange(elements, rev), documents, addresses, unsure, mapping, note: None, ..Scene::empty(rev, Some(win), "") });
         }
         let conn = self.connection().await?;
-        let frames = frames_of(&conn).await?;
+        let frames = frames_of(&conn, None).await?;
         let frame = find_frame(&frames, win, wm, hidden)
             .ok_or_else(|| format!("'{}' exposes no accessibility tree", win.app_id))?;
         let outer = extents(&conn, &frame)
@@ -833,6 +858,7 @@ impl SceneClient {
             note,
             loading,
             documents,
+            unsure: browser && (pages.is_empty() || addresses.len() < pages.len()),
             addresses,
             private_tab: false,
             build_ms: 0,
@@ -874,12 +900,8 @@ impl SceneClient {
         brake: Option<&Brake>,
     ) -> Result<LiveTarget, String> {
         let conn = self.connection().await?;
-        let win = wm
-            .windows
-            .iter()
-            .find(|w| w.id == scene.window_id)
-            .ok_or_else(|| "the target window was closed".to_string())?;
-        let frame = scene.frame.as_ref().ok_or("scene has no frame")?;
+        let win = window_in_sight(wm, &scene.window_id)?;
+        let frame = proven_frame(&conn, scene, win, wm).await?;
         let states = read_states(&conn, &element.obj)
             .await
             .ok_or_else(|| "element no longer exists (page changed)".to_string())?;
@@ -962,6 +984,26 @@ impl SceneClient {
         })
     }
 
+    /// Whether `point` is still on `element`, in the window that `scene` was read from. The window and the
+    /// tree are read again, for this comes right before the click.
+    pub async fn is_still_at(&self, scene: &Scene, element: &Element, wm: &WmState, (x, y): (f64, f64)) -> Result<(), String> {
+        let conn = self.connection().await?;
+        let win = window_in_sight(wm, &scene.window_id)?;
+        let frame = proven_frame(&conn, scene, win, wm).await?;
+        let (outer, inner, states) =
+            tokio::join!(extents(&conn, frame), extents(&conn, &element.obj), read_states(&conn, &element.obj));
+        let mapping = outer.and_then(|outer| WindowMapping::derive(win, outer)).ok_or(MOVED)?;
+        let there = states.is_some_and(|states| states >> STATE_DEFUNCT & 1 == 0)
+            && inner.is_some_and(|inner| mapping.to_global(inner, element.unit()).contains(x, y));
+        if there { Ok(()) } else { Err(MOVED.into()) }
+    }
+
+    /// Whether the tree of `scene` is that of its window without a doubt, and that window is in front.
+    pub async fn is_proven(&self, scene: &Scene, wm: &WmState) -> Result<(), String> {
+        let conn = self.connection().await?;
+        proven_frame(&conn, scene, window_in_sight(wm, &scene.window_id)?, wm).await.map(|_| ())
+    }
+
     /// Unit an app expects in a hit test. On a scaled monitor Firefox and Chromium want the question
     /// in device pixels, and answer for another element when it comes in logical ones. Other
     /// toolkits may differ, so ask about elements whose place is known and keep the unit that
@@ -1042,6 +1084,17 @@ impl SceneClient {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+async fn connect() -> Result<zbus::Connection, String> {
+    let session = zbus::Connection::session().await.map_err(|e| format!("session bus unavailable: {e}"))?;
+    let reply = session
+        .call_method(Some("org.a11y.Bus"), "/org/a11y/bus", Some("org.a11y.Bus"), "GetAddress", &())
+        .await
+        .map_err(|e| format!("org.a11y.Bus unavailable: {e}"))?;
+    let addr: String = reply.body().deserialize().map_err(|e| e.to_string())?;
+    let bus = zbus::connection::Builder::address(addr.as_str()).map_err(|e| e.to_string())?;
+    bus.build().await.map_err(|e| format!("accessibility bus connect failed: {e}"))
 }
 
 async fn call<B>(
@@ -1133,12 +1186,42 @@ fn may_be_of(hidden: &[&WmWindow], pid: u32, name: &str) -> bool {
     })
 }
 
+const MOVED: &str = "the page or its window moved before the click: look again";
+const NOT_PROVEN: &str = "this window cannot be told from another one of its app, so nothing was clicked by its list";
+
+/// The window `id`, which has to be in front and in sight for a click.
+fn window_in_sight<'a>(wm: &'a WmState, id: &str) -> Result<&'a WmWindow, String> {
+    let win = wm.windows.iter().find(|w| w.id == id).ok_or("the target window was closed")?;
+    let workspace = wm.workspaces.iter().find(|ws| ws.id == win.workspace_id);
+    let front = wm.focused_window.as_deref().map_or(win.focused, |front| front == id);
+    if win.minimized || !front || workspace.is_some_and(|ws| !ws.active) {
+        return Err("the target window is not in front any more".into());
+    }
+    Ok(win)
+}
+
+/// The toplevel that `scene` was read from, when it is still that of `win` without a doubt.
+async fn proven_frame<'a>(conn: &zbus::Connection, scene: &'a Scene, win: &WmWindow, wm: &WmState) -> Result<&'a ObjRef, String> {
+    let frames = frames_of(conn, Some(&[win.pid])).await?;
+    let read = scene.frame.as_ref().ok_or("scene has no frame")?;
+    if frame_to_click(&frames, win, wm).as_ref() == Some(read) { Ok(read) } else { Err(NOT_PROVEN.into()) }
+}
+
+/// [`exact_frame`] for a click, which must never land where another window has something. It is of the very
+/// process of `win`, and no window of the app, whichever its process, has the same title.
+fn frame_to_click(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: &WmState) -> Option<ObjRef> {
+    let title = win.title.trim();
+    let twin = wm.windows.iter().any(|w| w.id != win.id && w.app_id == win.app_id && w.title.trim() == title);
+    let frame = exact_frame(frames, win, wm).filter(|_| !twin && win.pid != 0)?;
+    frames.iter().any(|(f, _, pid)| *f == frame && *pid == win.pid).then_some(frame)
+}
+
 /// The toplevel of `win`, when there is no doubt: the only one of its process with its whole title, and
 /// `win` the only one of `wm` like that.
 pub(crate) fn exact_frame(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: &WmState) -> Option<ObjRef> {
     let wanted = win.title.trim();
     let mut named = frames.iter().filter(|(_, name, pid)| name.trim() == wanted && crate::peer::same_app(win.pid, *pid));
-    let twins = wm.windows.iter().filter(|w| w.id != win.id && w.pid == win.pid && w.title.trim() == wanted).count();
+    let twins = wm.windows.iter().filter(|w| w.id != win.id && crate::peer::same_app(win.pid, w.pid) && w.title.trim() == wanted).count();
     match (named.next(), named.next()) {
         (Some((frame, ..)), None) if twins == 0 && !wanted.is_empty() => Some(frame.clone()),
         _ => None,
@@ -1146,7 +1229,8 @@ pub(crate) fn exact_frame(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: 
 }
 
 /// Finds the toplevel of `win` to read. One that may be of a window of `hidden` is not taken. Titles
-/// update a beat apart on each side (`Loading…`), so with none of its title the only close one is.
+/// update a beat apart on each side (`Loading…`), so with none of its title the only close one is, unless it
+/// is as close to another window. That is good for reading: a click needs [`frame_to_click`].
 fn find_frame(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: &WmState, hidden: &[&WmWindow]) -> Option<ObjRef> {
     let wanted = win.title.trim();
     let own = |(_, name, pid): &&(ObjRef, String, u32)| crate::peer::same_app(win.pid, *pid) && !may_be_of(hidden, *pid, name);
@@ -1154,7 +1238,8 @@ fn find_frame(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: &WmState, hi
     if frames.iter().any(|(_, name, _)| name == wanted) {
         return exact_frame(&frames, win, wm);
     }
-    let mut close = frames.iter().filter(|(_, n, _)| n.len() > 3 && (wanted.contains(n.as_str()) || n.contains(wanted)));
+    let others: Vec<&WmWindow> = wm.windows.iter().filter(|w| w.id != win.id).collect();
+    let mut close = frames.iter().filter(|(_, n, pid)| n.len() > 3 && !may_be_of(&others, *pid, n) && (wanted.contains(n.as_str()) || n.contains(wanted)));
     match (close.next(), close.next()) {
         (Some((f, ..)), None) if !wanted.is_empty() => Some(f.clone()),
         _ => None,
@@ -1162,8 +1247,8 @@ fn find_frame(frames: &[(ObjRef, String, u32)], win: &WmWindow, wm: &WmState, hi
 }
 
 /// The toplevels of every app, with their names and the process of the app. An app whose process the
-/// bus does not tell is left out.
-async fn frames_of(conn: &zbus::Connection) -> Result<Vec<(ObjRef, String, u32)>, String> {
+/// bus does not tell is left out. With `of`, only those of these processes are asked.
+async fn frames_of(conn: &zbus::Connection, of: Option<&[u32]>) -> Result<Vec<(ObjRef, String, u32)>, String> {
     let root = ObjRef { bus: REGISTRY.into(), path: ROOT.into() };
     let apps = children(conn, &root).await;
     if apps.is_empty() {
@@ -1171,7 +1256,11 @@ async fn frames_of(conn: &zbus::Connection) -> Result<Vec<(ObjRef, String, u32)>
     }
     Ok(stream::iter(apps)
         .map(|app| async move {
-            let (Some(pid), frames) = tokio::join!(process_of(conn, &app.bus), children(conn, &app)) else { return Vec::new() };
+            let Some(pid) = process_of(conn, &app.bus).await else { return Vec::new() };
+            if of.is_some_and(|of| !of.iter().any(|one| crate::peer::same_app(*one, pid))) {
+                return Vec::new();
+            }
+            let frames = children(conn, &app).await;
             stream::iter(frames)
                 .map(|f| async move {
                     let name = property(conn, &f, "Name").await.unwrap_or_default();

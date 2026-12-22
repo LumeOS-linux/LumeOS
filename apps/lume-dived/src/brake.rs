@@ -97,6 +97,22 @@ impl Brake {
         if self.halt.load(Ordering::Acquire) == self.epoch { Ok(()) } else { Err(STOPPED.into()) }
     }
 
+    /// The brake of the task that runs now, for what only looks.
+    pub(crate) async fn of_now(shared: &Arc<Mutex<SharedState>>) -> Self {
+        let epoch = task_gen(shared).await;
+        Self { halt: Arc::clone(&shared.lock().await.halt), epoch }
+    }
+
+    /// `work`, unless the task is stopped before it is done: then it ends there.
+    pub(crate) async fn or_stopped<T>(&self, work: impl Future<Output = T>) -> Result<T, String> {
+        self.check()?;
+        tokio::select! {
+            biased;
+            () = self.pulled() => Err(STOPPED.into()),
+            done = work => Ok(done),
+        }
+    }
+
     /// Returns once the task is stopped.
     async fn pulled(&self) {
         while self.check().is_ok() {
@@ -132,12 +148,15 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, St
         Action::Element { touch, .. } => {
             let wm = &st.wm_state;
             let named = wm.focused_window.as_deref().and_then(|id| wm.windows.iter().find(|w| w.id == id));
-            let front = named.or_else(|| wm.windows.iter().find(|w| w.focused));
-            if let Some(why) = front.and_then(|w| privacy::why_private(w, &st.config)) {
+            // Without one the element may be of any window, a private one too.
+            let Some(front) = named.or_else(|| wm.windows.iter().find(|w| w.focused)) else {
+                return Err(privacy::NOT_SURE.into());
+            };
+            if let Some(why) = privacy::why_private(front, &st.config) {
                 return Err(why.into());
             }
             // An app that only takes no orders may still scroll.
-            let why = front.and_then(|w| privacy::why_hands_off(w, &st.config)).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
+            let why = privacy::why_hands_off(front, &st.config).filter(|why| !(*touch == Touch::Reveal && may_be_shown(why)));
             why.map_or(Ok(None), |why| Err(why.into()))
         }
         Action::Lease | Action::Shortcut(_) | Action::Open => Ok(None),

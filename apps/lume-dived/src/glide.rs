@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
 use crate::brake::{Action, Brake};
-use crate::daemon::{OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
+use crate::daemon::{FRONT_CHANGED, FRONT_UNREAD, Meant, OLD_SESSION, SharedState, read_for_turn, refresh_windows, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::trace;
@@ -100,6 +100,9 @@ impl Motion {
     }
 }
 
+/// How often a scroll asks whether its window may still be used. It is a whole reading each time.
+const STILL_ALLOWED: Duration = Duration::from_millis(80);
+
 /// Splits a distance into wheel units without losing the fractions. The compositor sends them in
 /// eighths.
 struct Wheel {
@@ -126,21 +129,26 @@ enum Stop {
     /// The compositor took the control back: the user moved the mouse or pressed a key.
     Takeover,
     TooLong,
+    /// The window may not be touched any more: another one is there, or nobody can tell.
+    Left,
 }
 
 /// Scrolls at `point` and says in one line what really happened.
 pub async fn scroll(
     shared: &Arc<Mutex<SharedState>>,
     point: (f64, f64),
+    only: Option<&Meant>,
     reach: Reach,
     pace: Pace,
 ) -> Result<String, String> {
-    let (halt, wm) = {
-        let st = shared.lock().await;
-        (Arc::clone(&st.halt), st.wm_state.clone())
-    };
+    let halt = Arc::clone(&shared.lock().await.halt);
     // The generation of the task this scroll is part of: a stop before it started counts too.
     let halted_before = task_gen(shared).await;
+    let brake = Brake::admit(shared, &Action::Lease).await?.brake;
+    // The step before may have opened another window.
+    let read = refresh_windows(shared).await;
+    brake.check()?;
+    let wm = read.ok_or(FRONT_UNREAD)?;
     let scene = scene_for_lookup(shared, &wm).await;
     let marks = scene.marks_near(point);
     let (direction, distance) = match reach {
@@ -154,10 +162,17 @@ pub async fn scroll(
     let horizontal = direction.0.abs() > direction.1.abs();
 
     // The lease is this scroll's alone until it gives it back (`lease_gate`).
-    let gate = { Arc::clone(&shared.lock().await.lease_gate) };
-    let turn = gate.lock_owned().await;
+    let (turn, read) = read_for_turn(shared, &brake).await?;
+    if !read {
+        return Err(FRONT_UNREAD.into());
+    }
     let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
     let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
+    let lands = |st: &SharedState| st.wm_state.windows.iter().find(|w| Some(&w.id) == target.as_ref()).map(Meant::at);
+    let window = lands(&*shared.lock().await);
+    if window.is_none() || only.is_some_and(|only| Some(only) != window.as_ref()) {
+        return Err(FRONT_CHANGED.into());
+    }
     let lease = match take_lease(shared).await {
         Ok(lease) => lease,
         Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
@@ -169,6 +184,7 @@ pub async fn scroll(
         finished: AtomicBool::new(false),
         at_edge: AtomicBool::new(false),
         blind: AtomicBool::new(marks.is_empty()),
+        left: AtomicBool::new(false),
     };
 
     // The task was stopped, or the compositor took the controls back.
@@ -200,6 +216,8 @@ pub async fn scroll(
             last = Instant::now();
             stop = if halt.load(Ordering::Acquire) != halted_before {
                 Some(Stop::Halted)
+            } else if view.left.load(Ordering::Acquire) {
+                Some(Stop::Left)
             } else if view.at_edge.load(Ordering::Acquire) {
                 Some(Stop::Edge)
             } else if started.elapsed() > view.limit(distance) {
@@ -224,19 +242,33 @@ pub async fn scroll(
         (stop, ticks, sent)
     };
     let watch = follow(shared, marks, point, horizontal, &view);
-    tokio::pin!(drive, watch);
+    // The page may open something private on the way: whether the window may still be used is asked all along.
+    let guard = async {
+        loop {
+            tokio::time::sleep(STILL_ALLOWED).await;
+            let read = refresh_windows(shared).await.is_some();
+            let admitted = Brake::admit(shared, &Action::Input(&aim)).await;
+            let same = admitted.is_ok_and(|now| now.target == target) && lands(&*shared.lock().await) == window;
+            if !(read && same) {
+                view.left.store(true, Ordering::Release);
+                return;
+            }
+        }
+    };
+    tokio::pin!(drive, watch, guard);
     let mut seen = None;
     let (stop, ticks, sent) = loop {
         tokio::select! {
             biased;
             end = &mut drive => break end,
             moved = &mut watch, if seen.is_none() => seen = Some(moved),
+            () = &mut guard, if !view.left.load(Ordering::Acquire) => {}
         }
     };
     let moved = match seen {
         Some(moved) => moved,
         // Taken back by the user: nothing more is looked at.
-        None if matches!(stop, Stop::Halted | Stop::Takeover) => None,
+        None if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Left) => None,
         None => watch.await,
     };
 
@@ -253,13 +285,15 @@ pub async fn scroll(
         }),
     );
     let line = describe(stop, distance, moved, direction);
-    if matches!(stop, Stop::Halted | Stop::Takeover) { Err(line) } else { Ok(line) }
+    if matches!(stop, Stop::Halted | Stop::Takeover | Stop::Left) { Err(line) } else { Ok(line) }
 }
 
 /// What the one that scrolls and the one that watches tell each other.
 struct View {
     finished: AtomicBool,
     at_edge: AtomicBool,
+    /// See [`Stop::Left`].
+    left: AtomicBool,
     /// Nobody knows where the page is.
     blind: AtomicBool,
 }
@@ -341,6 +375,8 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
             "scrolled {way} {far}, then stopped because the user took the mouse or the keyboard. \
              Do not scroll again unless they ask"
         ),
+        // Nothing was looked at after it, and what is there now is not said.
+        Stop::Left => format!("scrolled {way} some way, then stopped: the window in front changed"),
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
         }
