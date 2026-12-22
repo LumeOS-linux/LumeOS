@@ -316,9 +316,9 @@ class LumeShellService : ILumeShellService.Stub() {
         val cb = clipCallback ?: return
         runCatching {
             when (val out = clipFilter.decide(msg, System.currentTimeMillis())) {
-                is ClipFilter.Out.Text -> cb.onLocalTextClip(out.text, out.hash, out.secret)
-                is ClipFilter.Out.Image ->
-                    if (out.secret) cb.onLocalSecretImageClip() else cb.onLocalImageClip(out.uri, out.mime)
+                is ClipFilter.Out.Text -> cb.onLocalTextClip(out.text, out.hash, false)
+                is ClipFilter.Out.Image -> cb.onLocalImageClip(out.uri, out.mime)
+                is ClipFilter.Out.Secret -> cb.onLocalSecretClip()
                 is ClipFilter.Out.Skip -> {}
             }
         }

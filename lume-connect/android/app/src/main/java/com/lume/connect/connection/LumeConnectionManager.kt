@@ -111,11 +111,12 @@ class LumeConnectionManager(
     private val clipboardCallback = object : ILumeClipboardCallback.Stub() {
         override fun onLocalTextClip(text: String, hash: String, secret: Boolean) {
             if (!settings.load().clipSyncEnabled) return
+            // The service tells of a marked one by onLocalSecretClip; one of an older version, here.
             val msg = LocalClip.text(text, hash, secret) ?: return secretStays()
             if (sendRaw(msg.toString())) appendClipLog("out", "hub", text.take(80), false)
         }
 
-        override fun onLocalSecretImageClip() {
+        override fun onLocalSecretClip() {
             if (settings.load().clipSyncEnabled) secretStays()
         }
 
@@ -126,7 +127,7 @@ class LumeConnectionManager(
                 if (bytes.isEmpty() || bytes.size > ClipLimits.MAX_IMAGE_BYTES) return@launch
                 val hash = shaHex(bytes)
                 val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                // A marked one comes by onLocalSecretImageClip.
+                // A marked one comes by onLocalSecretClip.
                 val clip = LocalClip.image(mime, b64, hash, secret = false) ?: return@launch
                 val incoming = JSONObject()
                     .put("t", "clip_incoming")

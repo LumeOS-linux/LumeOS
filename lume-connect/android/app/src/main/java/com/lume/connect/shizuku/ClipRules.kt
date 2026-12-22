@@ -53,8 +53,10 @@ internal object ClipLimits {
  */
 internal class ClipFilter(private val repeatMs: Long = 3_000) {
     sealed class Out {
-        data class Text(val text: String, val hash: String, val secret: Boolean) : Out()
-        data class Image(val uri: String, val mime: String, val secret: Boolean = false) : Out()
+        data class Text(val text: String, val hash: String) : Out()
+        data class Image(val uri: String, val mime: String) : Out()
+        /** Marked by its app: what it is stays where it was read. */
+        object Secret : Out()
         data class Skip(val why: String) : Out()
     }
 
@@ -63,10 +65,17 @@ internal class ClipFilter(private val repeatMs: Long = 3_000) {
     var lastTextHash = ""
     private var lastImage: String? = null
     private var lastImageAt = 0L
+    private var lastSecretAt: Long? = null
 
     fun decide(msg: JSONObject, nowMs: Long): Out {
         if (msg.optString("t") != "clip") return Out.Skip("not a clip")
         if (msg.optString("label") == ClipLimits.APP_LABEL) return Out.Skip("ours")
+        if (msg.optBoolean("secret")) {
+            // With nothing to compare: what comes right after one is the same, told again.
+            val again = lastSecretAt?.let { nowMs - it < repeatMs } == true
+            lastSecretAt = nowMs
+            return if (again) Out.Skip("repeat") else Out.Secret
+        }
         val uri = msg.optString("uri", "")
         val mime = msg.optString("mime", "")
         if (uri.isNotEmpty() && mime.startsWith("image/")) {
@@ -75,7 +84,7 @@ internal class ClipFilter(private val repeatMs: Long = 3_000) {
             if (key == lastImage && nowMs - lastImageAt < repeatMs) return Out.Skip("repeat")
             lastImage = key
             lastImageAt = nowMs
-            return Out.Image(uri, mime, msg.optBoolean("secret"))
+            return Out.Image(uri, mime)
         }
         if (!msg.has("text")) return Out.Skip("no text")
         val text = msg.optString("text", "")
@@ -84,7 +93,7 @@ internal class ClipFilter(private val repeatMs: Long = 3_000) {
         val hash = ClipLimits.shaHex(text)
         if (hash == lastTextHash) return Out.Skip("repeat")
         lastTextHash = hash
-        return Out.Text(text, hash, msg.optBoolean("secret"))
+        return Out.Text(text, hash)
     }
 }
 

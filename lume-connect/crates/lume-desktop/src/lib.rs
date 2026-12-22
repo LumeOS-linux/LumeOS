@@ -12,6 +12,7 @@ use clipboard::{ClipboardManager, spawn_wayland_watcher};
 use futures_util::{SinkExt, StreamExt};
 use lume_protocol::{
     BtOp, ClipKind, DeviceRole, LocalRequest, LocalResponse, Message, PeerInfo, content_hash,
+    parse_error,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -27,12 +28,6 @@ const PING_INTERVAL_SECS: u64 = 25;
 /// Why a secret clip goes nowhere: neither link proves who is at the other end. The relay reads
 /// what it carries, and a direct peer only shows the token, which the relay has too.
 const SECRET_STAYS: &str = "a secret clip is not sent: no link proves the other device yet";
-
-/// A frame that did not parse, for the log: where and what kind, never what was in it (serde's
-/// own message quotes the value).
-fn parse_error(e: &serde_json::Error) -> String {
-    format!("{:?} error at column {}", e.classify(), e.column())
-}
 
 #[derive(Clone)]
 pub struct DaemonConfig {
@@ -292,7 +287,6 @@ impl DaemonState {
                 from,
                 kind,
                 text,
-                mime,
                 data_b64,
                 hash,
                 secret,
@@ -301,7 +295,7 @@ impl DaemonState {
                 info!(%from, ?kind, secret, "received clip from peer");
                 let applied = self
                     .clipboard
-                    .apply_remote_clip(&from, kind, text, mime, data_b64, hash.clone(), secret)
+                    .apply_remote_clip(&from, kind, text, data_b64, hash.clone(), secret)
                     .await;
                 if let Err(reason) = applied {
                     warn!(%from, reason, "clip not applied");
@@ -691,10 +685,6 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
     let state = DaemonState::new(cfg.clone());
     state.persist_state_file().await;
 
-    if cfg.enable_clipboard_watcher {
-        spawn_wayland_watcher(state.clone(), state.clipboard.clone());
-    }
-
     // 1. Direct WS listener (Tailscale / Bluetooth PAN).
     if let Some(bind_addr) = cfg.direct_bind.clone() {
         let listener = TcpListener::bind(&bind_addr).await?;
@@ -715,6 +705,12 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
                 }
             }
         });
+    }
+
+    // Only now: a second lumed ends at the port above, before it touches the first one's files.
+    if cfg.enable_clipboard_watcher {
+        state.clipboard.forget_last_run().await;
+        spawn_wayland_watcher(state.clone(), state.clipboard.clone());
     }
 
     // 2. Outbound VPS WSS Relay client (auto-reconnecting).

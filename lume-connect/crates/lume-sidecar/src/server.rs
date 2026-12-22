@@ -1533,21 +1533,34 @@ fn encode_worker(
     stop_puller(&mut pull_stop, &mut pull_join);
 }
 
-/// Commits arbitrary UTF-8 text (including accents/emoji from Android soft keyboard)
-/// by placing it in the Wayland clipboard and sending `Ctrl+V` via `uinput`.
-async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
-    let Ok(mut child) = tokio::process::Command::new("wl-copy")
+/// Puts `text`, typed on the device, on the clipboard, marked as secret: it may be a password,
+/// and the mark keeps it out of the clipboard's history and off the other devices.
+async fn copy_typed(program: &str, text: &str) -> bool {
+    let Ok(mut child) = tokio::process::Command::new(program)
+        .arg("--sensitive")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     else {
-        return;
+        return false;
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes()).await;
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(text.as_bytes()).await.is_err()
+    {
+        return false;
     }
-    let _ = child.wait().await;
+    child.wait().await.is_ok_and(|s| s.success())
+}
+
+/// Commits arbitrary UTF-8 text (including accents/emoji from Android soft keyboard)
+/// by placing it in the Wayland clipboard and sending `Ctrl+V` via `uinput`.
+async fn commit_utf8_text(text: &str, injector: Option<&mut InputInjector>) {
+    if !copy_typed("wl-copy", text).await {
+        // Pasting now would type whatever the clipboard had before.
+        warn!("wl-copy did not take the text typed on the device: not typed");
+        return;
+    }
     if let Some(inj) = injector {
         // KEY_LEFTCTRL = 29, KEY_V = 47
         use crate::protocol::KeyPacket;
@@ -1756,6 +1769,30 @@ fn with_size(old: &str, width: u32, height: u32, scale: f32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Text typed on the device may be a password: it goes on the clipboard marked, or it does
+    /// not go at all, and then nothing is pasted.
+    #[tokio::test]
+    async fn text_typed_on_the_device_is_copied_as_a_secret() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lume-sidecar-typed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = |name: &str, end: &str| {
+            let p = dir.join(name);
+            let script = format!("#!/bin/sh\necho \"$*\" > '{0}/args'\ncat > '{0}/text'\n{end}\n", dir.display());
+            std::fs::write(&p, script).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        assert!(copy_typed(&tool("new", "exit 0"), "açaí").await);
+        assert_eq!(std::fs::read_to_string(dir.join("args")).unwrap().trim(), "--sensitive");
+        assert_eq!(std::fs::read_to_string(dir.join("text")).unwrap(), "açaí");
+        // A wl-copy that does not know the mark.
+        assert!(!copy_typed(&tool("old", "exit 1"), "x").await);
+        assert!(!copy_typed("/nonexistent/wl-copy", "x").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The R-F25e 2nd round handshake, from the side of a client (the app, or someone else).
     mod handshake {

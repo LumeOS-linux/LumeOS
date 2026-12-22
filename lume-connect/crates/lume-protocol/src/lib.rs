@@ -12,6 +12,12 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// The most pixels an image from another device may claim: a phone's 50 MP photo fits.
 pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 
+/// A message that did not parse, for the log: where and what kind, never what was in it
+/// (serde's own words quote the value).
+pub fn parse_error(e: &serde_json::Error) -> String {
+    format!("{:?} error at column {}", e.classify(), e.column())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceRole {

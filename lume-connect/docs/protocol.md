@@ -53,7 +53,7 @@
   ```
   For images: `"kind": "image"`, `"mime": "image/png"`, `"data_b64": "..."`.
 - `clip_incoming`: notifies peers before sending a large image (`{"t": "clip_incoming", "from": "phone", "kind": "image", "size": 620000, "hash": "..."}`).
-- `clip_ack`: `{"t": "clip_ack", "hash": "...", "delivered_to": ["desktop"], "reason": null}`. A clip that was left out has nobody in `delivered_to`, and the `reason`: `too-big`, `unsupported`, `invalid`, `no-display` or `not-copied`.
+- `clip_ack`: `{"t": "clip_ack", "hash": "...", "delivered_to": ["desktop"], "reason": null}`. A clip that was left out has nobody in `delivered_to`, and the `reason`: `too-big`, `unsupported`, `invalid`, `no-display` or `not-copied`. An image that cannot be converted stays out too.
 
 **Secrets stay where they were copied.** A copy its app marked as secret (`x-kde-passwordManagerHint` on the desktop, `IS_SENSITIVE` on Android), text or image, is not sent at all, by the relay or directly: the relay reads what it carries, and a direct peer only shows the token, which the relay has too. The person is told that it was not sent, and nothing about it. This holds until the two sides share a key the relay does not have. A clip with `"secret": true` from an older version is still applied, marked, and is not answered: its hash would be enough to find a short password.
 

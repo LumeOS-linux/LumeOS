@@ -17,11 +17,11 @@ class ClipRulesTest {
 
     @Test
     fun theHelperDescribesTextAndImagesAndLeavesOutWhatIsTooBig() {
-        val t = text("olá", label = "Chrome", secret = true)
+        val t = text("olá", label = "Chrome")
         assertEquals("clip", t.getString("t"))
         assertEquals("olá", t.getString("text"))
         assertEquals("Chrome", t.getString("label"))
-        assertTrue(t.getBoolean("secret"))
+        assertFalse(t.getBoolean("secret"))
         assertFalse(t.has("uri"))
         val i = image("content://media/external/images/media/31")
         assertEquals("content://media/external/images/media/31", i.getString("uri"))
@@ -39,9 +39,8 @@ class ClipRulesTest {
     fun ourOwnClipsAndRepeatsDoNotGoBack() {
         val f = ClipFilter(repeatMs = 3_000)
         assertEquals(ClipFilter.Out.Skip("ours"), f.decide(text("do pc", label = ClipLimits.APP_LABEL), 0))
-        val first = f.decide(text("copiado", secret = true), 0) as ClipFilter.Out.Text
+        val first = f.decide(text("copiado"), 0) as ClipFilter.Out.Text
         assertEquals("copiado", first.text)
-        assertTrue(first.secret)
         assertEquals(ClipLimits.shaHex("copiado"), first.hash)
         // The same text again (Android tells a change twice): nothing.
         assertEquals(ClipFilter.Out.Skip("repeat"), f.decide(text("copiado"), 5))
@@ -106,12 +105,21 @@ class ClipRulesTest {
     @Test
     fun aSecretClipHasNoWayOut() {
         val f = ClipFilter()
-        val t = f.decide(text("MARK-hunter2-f92", secret = true), 0) as ClipFilter.Out.Text
-        assertNull(LocalClip.text(t.text, t.hash, t.secret))
-        assertNull(LocalClip.image("image/png", "iVBO", "h", secret = true))
-        // A QR code marked by its app keeps the mark, and its image is not even read.
+        // Neither its text nor where its image is leaves the process that read it.
+        val password = text("MARK-hunter2-f92", label = "KeePass", secret = true)
+        assertEquals("""{"label":"KeePass","secret":true,"t":"clip"}""", sorted(password))
         val qr = ClipHelperMain.describeParts("", null, "content://x/qr", "image/png", true)!!
-        assertEquals(ClipFilter.Out.Image("content://x/qr", "image/png", secret = true), f.decide(qr, 0))
+        assertEquals("""{"label":"","secret":true,"t":"clip"}""", sorted(qr))
+        assertNull(ClipHelperMain.describeParts("", "", null, null, true))
+        assertEquals(ClipFilter.Out.Secret, f.decide(password, 0))
+        // Told twice by Android: one word to the person. Copied again later: another.
+        assertEquals(ClipFilter.Out.Skip("repeat"), f.decide(password, 8))
+        assertEquals(ClipFilter.Out.Secret, f.decide(qr, 9_000))
+        // Ours, from the computer: no news.
+        assertEquals(ClipFilter.Out.Skip("ours"), f.decide(text("x", label = ClipLimits.APP_LABEL, secret = true), 20_000))
+        // And from a service of an older version, which still tells the text, there is no message.
+        assertNull(LocalClip.text("MARK-hunter2-f92", "h", secret = true))
+        assertNull(LocalClip.image("image/png", "iVBO", "h", secret = true))
         // What is no secret goes as before.
         val plain = LocalClip.text("olá", "h", secret = false)!!
         assertEquals("""{"hash":"h","kind":"text","secret":false,"t":"clip","text":"olá"}""", sorted(plain))

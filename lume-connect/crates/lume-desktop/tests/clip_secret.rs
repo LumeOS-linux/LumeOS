@@ -31,13 +31,19 @@ case "$1" in
     shift; last=$(cat "$d/seq")
     while [ -d "$d" ]; do
         now=$(cat "$d/seq" 2>/dev/null)
-        [ "$now" = "$last" ] || { last=$now; "$@" </dev/null; }
+        if [ "$now" != "$last" ]; then
+            last=$now
+            for _ in $(cat "$d/told" 2>/dev/null || echo once); do "$@" </dev/null; done
+        fi
         sleep 0.05
     done ;;
---list-types) cat "$d/types" ;;
+--list-types) echo looked >> "$XDG_RUNTIME_DIR/looks"; cat "$d/types" ;;
 *)
     cat "$d/data"
     # The same text offered again a moment later, marked this time.
+    if [ -e "$d/later-data" ]; then
+        (sleep 0.05; mv "$d/later-data" "$d/data"; echo later > "$d/seq") >/dev/null 2>&1 &
+    fi
     if [ -e "$d/later" ]; then
         (sleep 0.05; mv "$d/later" "$d/types"; echo later > "$d/seq") >/dev/null 2>&1 &
     fi ;;
@@ -50,7 +56,7 @@ cat > "$d/$n.tmp"
 echo "$*" > "$XDG_RUNTIME_DIR/copy-args"
 mv "$d/$n.tmp" "$d/$n"
 "#;
-const PYTHON: &str = "#!/bin/sh\necho called >> \"$XDG_RUNTIME_DIR/python-called\"\nexit 1\n";
+const PYTHON: &str = "#!/bin/sh\necho called >> \"$XDG_RUNTIME_DIR/python-called\"\n[ -e \"$XDG_RUNTIME_DIR/fake/python\" ] && . \"$XDG_RUNTIME_DIR/fake/python\"\nexit 1\n";
 
 type Frames = Arc<Mutex<Vec<String>>>;
 
@@ -107,6 +113,11 @@ async fn relay(listener: TcpListener, frames: Frames, mut out: mpsc::UnboundedRe
 
 impl Bench {
     async fn new(name: &str, fake_python: bool) -> Self {
+        Self::after(name, fake_python, |_| {}).await
+    }
+
+    /// [`Self::new`], with what `before` leaves in the runtime directory already there.
+    async fn after(name: &str, fake_python: bool, before: impl FnOnce(&Path)) -> Self {
         let dir = std::env::temp_dir().join(format!("lume-clip-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["bin", "fake", "copies", "home"] {
@@ -124,6 +135,7 @@ impl Bench {
         for f in ["seq", "types", "data"] {
             std::fs::write(dir.join("fake").join(f), "").unwrap();
         }
+        before(&dir);
         // What lumed takes for a compositor: a socket by that name, and no more.
         drop(UnixListener::bind(dir.join("wayland-9")).unwrap());
 
@@ -435,6 +447,89 @@ async fn what_comes_in_wrong_is_refused_and_lumed_goes_on() {
     b.no_secret_left(&[MARK.as_bytes()]);
 }
 
+/// What Pillow refuses, or fails at, stays out; without Pillow an image goes as what it is, never
+/// as what the sender says.
+#[tokio::test]
+async fn an_image_that_cannot_be_converted_stays_out() {
+    let b = Bench::new("convert", true).await;
+    let jpeg = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x30\0\x40\x01\x01\x11\0".to_vec();
+    let heic = [b"\0\0\0\x18ftypheic".as_slice(), b"ispe\0\0\0\0", &64u32.to_be_bytes(), &48u32.to_be_bytes()].concat();
+    let cases: [(&str, &str, &[u8]); 8] = [
+        ("too-big", "exit 3", &jpeg),
+        ("invalid", "exit 1", &jpeg),
+        ("invalid", "kill -9 $$", &jpeg),
+        ("invalid", "echo no picture; exit 0", &jpeg),
+        ("too-big", "head -c 70000000 /dev/zero; exit 0", &jpeg),
+        ("unsupported", "exit 5", &heic),
+        // No Pillow: nobody can look at this one, and few programs could read it.
+        ("unsupported", "exit 4", &heic),
+        ("", "exit 4", &jpeg),
+    ];
+    for (i, (reason, python, bytes)) in cases.into_iter().enumerate() {
+        std::fs::write(b.dir.join("fake/python"), python).unwrap();
+        let _ = std::fs::remove_file(b.dir.join("clipsync-event.json"));
+        b.push(json!({"t": "clip", "from": "phone", "kind": "image", "mime": "text/plain", "data_b64": B64.encode(bytes), "hash": format!("case-{i}")}));
+        until(&format!("case {i} is told of"), || b.event()["state"] != Value::Null).await;
+        let e = b.event();
+        if reason.is_empty() {
+            assert_eq!(e["state"], "received", "{python}: {e}");
+            assert_eq!(b.copies(), [bytes.to_vec()]);
+            assert_eq!(b.read("copy-args").trim(), "--type image/jpeg");
+        } else {
+            let sizes: Vec<usize> = b.copies().iter().map(Vec::len).collect();
+            assert_eq!(sizes, [0; 0], "{python}: put on the clipboard as {}", b.read("copy-args"));
+            assert_eq!((&e["state"], &e["reason"]), (&json!("refused"), &json!(reason)), "{python}: {e}");
+        }
+    }
+}
+
+/// An older lumed kept the size of a password, and a secret image whole. What it left goes when
+/// this one starts; what is not lumed's stays, also behind a link.
+#[tokio::test]
+async fn what_an_older_lumed_left_goes_at_the_start() {
+    let b = Bench::after("last-run", true, |d| {
+        for f in ["clipsync-historico.json", "clipsync-event.json", "clipsync-event.json.tmp", "clipsync-img-17.png"] {
+            std::fs::write(d.join(f), MARK).unwrap();
+        }
+        for f in ["clipsync-img-.png", "clipsync-img-1x.png", "clipsync-img-1.png.txt", "other.png", "home/kept.png"] {
+            std::fs::write(d.join(f), "not lumed's").unwrap();
+        }
+        std::os::unix::fs::symlink(d.join("home/kept.png"), d.join("clipsync-img-18.png")).unwrap();
+        std::fs::create_dir(d.join("clipsync-img-19.png")).unwrap();
+    })
+    .await;
+    let there = |f: &str| b.dir.join(f).symlink_metadata().is_ok();
+    for f in ["clipsync-historico.json", "clipsync-event.json", "clipsync-event.json.tmp", "clipsync-img-17.png", "clipsync-img-18.png"] {
+        assert!(!there(f), "{f} is still there");
+    }
+    for f in ["clipsync-img-.png", "clipsync-img-1x.png", "clipsync-img-1.png.txt", "other.png", "home/kept.png", "clipsync-img-19.png"] {
+        assert!(there(f), "{f} is gone");
+    }
+}
+
+/// Another text offered in the same way right after: the one that goes is the one that stayed.
+#[tokio::test]
+async fn a_text_replaced_at_once_does_not_go() {
+    let mut b = Bench::new("replaced", true).await;
+    std::fs::write(b.dir.join("fake/later-data"), "the-second").unwrap();
+    b.offer(&[TEXT], b"the-first");
+    until("the second text arrives", || has(&b.relay, "the-second")).await;
+    assert!(!has(&b.relay, "the-first"), "a text no longer on the clipboard was sent");
+}
+
+/// Twenty changes told at once are one look at the clipboard or two, not twenty in a row.
+#[tokio::test]
+async fn changes_that_come_together_are_looked_at_together() {
+    let mut b = Bench::new("burst", true).await;
+    let _ = std::fs::remove_file(b.dir.join("looks"));
+    std::fs::write(b.dir.join("fake/told"), "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20").unwrap();
+    b.copy(&[TEXT], b"told-often").await;
+    until("the text arrives", || has(&b.relay, "told-often")).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let looks = b.read("looks").lines().count();
+    assert!(looks <= 8, "{looks} looks at the clipboard for one copy");
+}
+
 /// A photo from the phone still becomes a PNG, by the real Pillow.
 #[tokio::test]
 async fn a_jpeg_from_the_phone_still_becomes_a_png() {
@@ -452,4 +547,10 @@ async fn a_jpeg_from_the_phone_still_becomes_a_png() {
     assert!(got.starts_with(b"\x89PNG\r\n\x1a\n"), "not a PNG");
     assert_eq!((&got[16..20], &got[20..24]), (&64u32.to_be_bytes()[..], &48u32.to_be_bytes()[..]));
     assert_eq!(b.read("copy-args").trim(), "--type image/png");
+
+    // A photo cut short is refused by it, and stays out.
+    let cut = &jpeg[..jpeg.len() / 2];
+    b.push(json!({"t": "clip", "from": "phone", "kind": "image", "mime": "image/jpeg", "data_b64": B64.encode(cut), "hash": "cut"}));
+    until("the broken photo is refused", || b.event()["state"] == "refused").await;
+    assert_eq!(b.copies().len(), 1);
 }

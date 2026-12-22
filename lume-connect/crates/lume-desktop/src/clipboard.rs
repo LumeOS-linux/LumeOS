@@ -12,7 +12,7 @@ use lume_protocol::{
 };
 use serde::Serialize;
 use serde_json::json;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
@@ -32,6 +32,11 @@ const SETTLE: Duration = Duration::from_millis(150);
 const MASKED: &str = "••••••••";
 /// How long an image from another device may take to become a PNG.
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The biggest PNG taken from it: the runtime directory, where one is kept, is memory.
+const MAX_PNG_BYTES: usize = 64 * 1024 * 1024;
+/// Changes that come together are looked at once: the watcher tells of each, and only the
+/// clipboard as it is now can still be read.
+const TOGETHER: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryEntry {
@@ -77,6 +82,19 @@ impl ClipboardManager {
         }
     }
 
+    /// Removes what an earlier lumed left in the runtime directory: its history, its last event
+    /// and its images. An older version kept the size of a password there, and a secret image
+    /// whole. Only the names lumed gives, and of a link only the link.
+    pub(crate) async fn forget_last_run(&self) {
+        let Ok(mut dir) = tokio::fs::read_dir(&self.runtime_dir).await else { return };
+        while let Ok(Some(entry)) = dir.next_entry().await {
+            if entry.file_name().to_str().is_some_and(is_ours) {
+                // Never follows a link, and fails on a directory.
+                let _ = tokio::fs::remove_file(entry.path()).await;
+            }
+        }
+    }
+
     pub async fn write_hub_compat(&self, self_id: &str, online_peers: &[PeerInfo]) {
         let mut online_ids = vec![self_id.to_string()];
         let mut aparelhos = serde_json::Map::new();
@@ -117,7 +135,6 @@ impl ClipboardManager {
         from: &str,
         kind: ClipKind,
         text: Option<String>,
-        mime: Option<String>,
         data_b64: Option<String>,
         hash: String,
         secret: bool,
@@ -126,7 +143,7 @@ impl ClipboardManager {
             ClipKind::Text => "text",
             ClipKind::Image => "image",
         };
-        let applied = self.apply_checked(from, kind, text, mime, data_b64, hash, secret).await;
+        let applied = self.apply_checked(from, kind, text, data_b64, hash, secret).await;
         if let Err(reason) = applied {
             let now_ms = chrono::Utc::now().timestamp_millis();
             self.record_event(now_ms, "in", kind_str, 0, "", from, &[], "refused", "", reason)
@@ -141,7 +158,6 @@ impl ClipboardManager {
         from: &str,
         kind: ClipKind,
         text: Option<String>,
-        mime: Option<String>,
         data_b64: Option<String>,
         hash: String,
         secret: bool,
@@ -226,19 +242,23 @@ impl ClipboardManager {
                     return Err("too-big");
                 }
                 // Convert non-PNG/GIF images to PNG via python Pillow if available (Chrome/Electron require image/png).
+                // What it refuses stays out. Without it, the image goes as what we found it to
+                // be, whatever the sender calls it: its size was checked above.
                 let (copy_mime, copy_bytes) = if found == "image/png" || found == "image/gif" {
-                    (found.to_string(), bytes)
+                    (found, bytes)
                 } else {
-                    match convert_to_png(found, &bytes).await {
-                        Some(png) => ("image/png".to_string(), png),
-                        None => (mime.unwrap_or_else(|| found.into()), bytes),
+                    match convert_to_png(found, &bytes).await? {
+                        Some(png) => ("image/png", png),
+                        // Few programs read these two, and here nothing could.
+                        None if matches!(found, "image/heic" | "image/avif") => return Err("unsupported"),
+                        None => (found, bytes),
                     }
                 };
                 // Store hash of the bytes actually placed on Wayland so wl-paste --watch doesn't echo back.
                 let applied_hash = content_hash(&copy_bytes);
                 *self.echo_hash.write().await = Some(applied_hash);
                 if let Err(e) =
-                    wl_copy_bytes(&self.runtime_dir, &wd, &copy_mime, &copy_bytes, secret).await
+                    wl_copy_bytes(&self.runtime_dir, &wd, copy_mime, &copy_bytes, secret).await
                 {
                     *self.echo_hash.write().await = None;
                     warn!(error = %e, wayland_display = %wd, "wl-copy image failed");
@@ -267,7 +287,7 @@ impl ClipboardManager {
                     de: from.to_string(),
                     para: vec![self.self_device_id.clone()],
                     kind: "image".into(),
-                    mime: copy_mime,
+                    mime: copy_mime.into(),
                     size,
                     previa: preview.into(),
                     segredo: secret,
@@ -363,7 +383,7 @@ impl ClipboardManager {
             if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
                 return;
             }
-            if !self.still_offers(wayland_display, &types).await {
+            if !self.still_offers(wayland_display, &types, &mime, &bytes).await {
                 return;
             }
             let hash = content_hash(&bytes);
@@ -434,10 +454,11 @@ impl ClipboardManager {
         }
 
         if has_text {
-            let bytes = match wl_paste_bytes(&self.runtime_dir, wayland_display, "text/plain;charset=utf-8").await {
-                Ok(b) => b,
+            let utf8 = "text/plain;charset=utf-8";
+            let (mime, bytes) = match wl_paste_bytes(&self.runtime_dir, wayland_display, utf8).await {
+                Ok(b) => (utf8, b),
                 Err(_) => match wl_paste_bytes(&self.runtime_dir, wayland_display, "text/plain").await {
-                    Ok(b) => b,
+                    Ok(b) => ("text/plain", b),
                     Err(_) => return,
                 },
             };
@@ -445,7 +466,7 @@ impl ClipboardManager {
             if text.is_empty() || text.chars().count() > MAX_CLIP_CHARS {
                 return;
             }
-            if !self.still_offers(wayland_display, &types).await {
+            if !self.still_offers(wayland_display, &types, mime, &bytes).await {
                 return;
             }
             let hash = content_hash(text.as_bytes());
@@ -504,13 +525,14 @@ impl ClipboardManager {
         }
     }
 
-    /// Whether the clipboard still offers what it did when it was read ([`SETTLE`]). When it
-    /// does not, the watcher tells of the new offer by itself.
-    async fn still_offers(&self, wayland_display: &str, types: &[String]) -> bool {
+    /// Whether the clipboard still holds what was read from it ([`SETTLE`]): the same types, and
+    /// the same `bytes` behind `mime`. When not, the watcher tells of the new offer by itself.
+    async fn still_offers(&self, wayland_display: &str, types: &[String], mime: &str, bytes: &[u8]) -> bool {
         tokio::time::sleep(SETTLE).await;
-        list_wayland_mime_types(&self.runtime_dir, wayland_display)
-            .await
-            .is_ok_and(|now| now == types)
+        let again = wl_paste_bytes(&self.runtime_dir, wayland_display, mime).await;
+        // The types last: a mark that came while the bytes were read is seen.
+        again.is_ok_and(|b| b == bytes)
+            && list_wayland_mime_types(&self.runtime_dir, wayland_display).await.is_ok_and(|now| now == types)
     }
 
     async fn push_history(&self, entry: HistoryEntry) {
@@ -577,6 +599,14 @@ impl ClipboardManager {
         });
         atomic_write_json(&self.runtime_dir.join("clipsync-event.json"), &payload).await;
     }
+}
+
+/// Whether lumed gives this name to a file of the clipboard's in the runtime directory.
+fn is_ours(name: &str) -> bool {
+    let image = name.strip_prefix("clipsync-img-").and_then(|n| n.strip_suffix(".png"));
+    let list = name.strip_suffix(".tmp").unwrap_or(name);
+    image.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || matches!(list, "clipsync-historico.json" | "clipsync-event.json")
 }
 
 /// What the shell may show of a text, and its size: neither, for a secret.
@@ -654,6 +684,7 @@ pub fn spawn_wayland_watcher(state: DaemonState, clip: Arc<ClipboardManager>) {
                 let mut reader = BufReader::new(stdout).lines();
                 while let Ok(Some(_line)) = reader.next_line().await {
                     let is_boot = started.elapsed() < WATCHER_BOOT_SUPPRESS;
+                    while let Ok(Ok(Some(_))) = tokio::time::timeout(TOGETHER, reader.next_line()).await {}
                     clip.handle_local_wayland_change(&state, &wd, is_boot).await;
                 }
             }
@@ -754,35 +785,63 @@ async fn wl_copy_with(
 
 /// `bytes`, an image whose head says `mime`, as a PNG. Pillow opens it as that format and no
 /// other (it knows some that run programs), measures it again before it decodes, and has a limit
-/// of memory and of time.
-async fn convert_to_png(mime: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+/// of memory, of time and of what it gives back. `Err`: it is not to be used. `Ok(None)`: there
+/// is no python3 or no Pillow here, so nobody looked.
+async fn convert_to_png(mime: &str, bytes: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
     const SCRIPT: &str = "\
 import sys,io,resource
+try:
+    from PIL import Image,ImageOps
+except ImportError:
+    sys.exit(4)
 resource.setrlimit(resource.RLIMIT_AS,(2<<30,2<<30))
-from PIL import Image,ImageOps
-im=Image.open(io.BytesIO(sys.stdin.buffer.read()),formats=[sys.argv[1]])
-if im.size[0]*im.size[1]>int(sys.argv[2]): sys.exit(3)
-o=io.BytesIO()
-ImageOps.exif_transpose(im).save(o,'PNG')
-sys.stdout.buffer.write(o.getvalue())
+f,pixels,most=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
+Image.init()
+if f not in Image.OPEN: sys.exit(5)
+try:
+    im=Image.open(io.BytesIO(sys.stdin.buffer.read()),formats=[f])
+    if im.size[0]*im.size[1]>pixels: sys.exit(3)
+    o=io.BytesIO()
+    ImageOps.exif_transpose(im).save(o,'PNG')
+except (MemoryError,Image.DecompressionBombError):
+    sys.exit(3)
+if o.tell()>most: sys.exit(3)
+sys.stdout.buffer.write(o.getbuffer())
 ";
-    let format = mime.strip_prefix("image/")?.to_ascii_uppercase();
-    let mut child = Command::new("python3")
-        .args(["-c", SCRIPT, &format, &MAX_IMAGE_PIXELS.to_string()])
+    let format = mime.trim_start_matches("image/").to_ascii_uppercase();
+    let spawned = Command::new("python3")
+        .args(["-c", SCRIPT, &format, &MAX_IMAGE_PIXELS.to_string(), &MAX_PNG_BYTES.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()
-        .ok()?;
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("invalid"),
+    };
     let converted = async {
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(bytes).await.ok()?;
+            // It may end before it reads all: its exit code says why.
+            let _ = stdin.write_all(bytes).await;
         }
-        let out = child.wait_with_output().await.ok()?;
-        (out.status.success() && !out.stdout.is_empty()).then_some(out.stdout)
+        let mut png = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            stdout.take(MAX_PNG_BYTES as u64 + 1).read_to_end(&mut png).await.map_err(|_| "invalid")?;
+        }
+        if png.len() > MAX_PNG_BYTES {
+            return Err("too-big");
+        }
+        match child.wait().await.map_err(|_| "invalid")?.code() {
+            Some(0) if image_head::head(&png).is_some_and(|(m, ..)| m == "image/png") => Ok(Some(png)),
+            Some(3) => Err("too-big"),
+            Some(4) => Ok(None),
+            Some(5) => Err("unsupported"),
+            _ => Err("invalid"),
+        }
     };
-    tokio::time::timeout(CONVERT_TIMEOUT, converted).await.ok()?
+    tokio::time::timeout(CONVERT_TIMEOUT, converted).await.unwrap_or(Err("too-big"))
 }
 
 async fn atomic_write_json(path: &Path, val: &serde_json::Value) -> bool {
