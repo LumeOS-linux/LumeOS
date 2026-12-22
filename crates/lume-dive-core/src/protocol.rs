@@ -70,6 +70,16 @@ pub struct DiveStatus {
 pub enum Accessibility {
     /// The Dive is off, and what it turned on is not: the user may take it back.
     StillOn,
+    /// The same, but only the setting of the desktop is on: this session came up without it.
+    SettingOn,
+    /// The user asked for it, and it goes off right now.
+    GoingOff,
+    /// The user asked for it, and nobody could see that it is off. They may try again.
+    NotOff,
+    /// The user asked for it, and it stays: the screen reader is on.
+    ReaderOn,
+    /// It stays, for nobody can tell whether a screen reader needs it.
+    ReaderUnknown,
     /// The Dive turned it on and could not write down what it was like: it will not offer to take it back.
     NoWayBack,
 }

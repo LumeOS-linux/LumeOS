@@ -976,9 +976,9 @@ async fn awake(shared: &Arc<Mutex<SharedState>>, req: &ClientRequest, at_most: D
 
 async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     // Without this flag no app publishes where its buttons are. It outlives the Dive (`a11y.rs`).
-    let came_on = shared.lock().await.came_on;
+    let (came_on, clicked) = { let st = shared.lock().await; (st.came_on, st.clicks > 0) };
     let flag = async {
-        match crate::a11y::light_up(shared).await {
+        match crate::a11y::light_up(shared, clicked).await {
             // How long an app that opened with the session had to ask in vain.
             Ok(()) => trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64) })),
             Err(err) => {

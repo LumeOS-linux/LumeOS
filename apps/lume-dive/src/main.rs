@@ -793,13 +793,14 @@ impl DiveApp {
         let off = self.daemon_connected && !self.config.enabled;
         off.then(|| {
             let why = self.status.off_notice.as_deref();
-            [Some(DIVE_OFF), why, self.offers_a11y_off().then_some(A11Y_STILL_ON)].into_iter().flatten().collect::<Vec<_>>().join("\n")
+            [Some(DIVE_OFF), why, self.status.accessibility.and_then(a11y_text)].into_iter().flatten().collect::<Vec<_>>().join("\n")
         })
     }
 
     /// Whether the user may take back the accessibility that the Dive turned on.
     fn offers_a11y_off(&self) -> bool {
-        self.daemon_connected && !self.config.enabled && self.status.accessibility == Some(Accessibility::StillOn)
+        self.daemon_connected && !self.config.enabled
+            && matches!(self.status.accessibility, Some(Accessibility::StillOn | Accessibility::SettingOn | Accessibility::NotOff))
     }
 
     /// What the user reads while the Dive is on and something about it is not as it should be.
@@ -852,8 +853,24 @@ const OUTSIDE_SHUT: &str = "Other programs may not act now: you pressed Esc twic
 const DIVE_OFF: &str = "Dive is off. Nothing on your screen is read or sent.\nTurning it on also turns on accessibility: apps then \
      describe what their windows show, and every program of your account can read that.";
 
-/// `Accessibility::StillOn`, under the notice that the Dive is off, over the button that takes it back.
-const A11Y_STILL_ON: &str = "Accessibility is still on. It was off before Dive turned it on, and it stays on after you sign out.";
+/// What there is to say of accessibility under the notice that the Dive is off, over the button that takes it back.
+const fn a11y_text(what: Accessibility) -> Option<&'static str> {
+    Some(match what {
+        Accessibility::StillOn => A11Y_STILL_ON,
+        Accessibility::SettingOn => A11Y_SETTING_ON,
+        Accessibility::GoingOff => "Turning accessibility off…",
+        Accessibility::NotOff => "Could not confirm that accessibility is off. Try again.",
+        Accessibility::ReaderOn => "Accessibility stays on: the screen reader is on and needs it.",
+        Accessibility::ReaderUnknown => "Accessibility stays on: Dive could not check whether a screen reader needs it.",
+        Accessibility::NoWayBack => return None,
+    })
+}
+
+const A11Y_STILL_ON: &str = "Accessibility is still on. It was off before Dive turned it on, and the setting stays on after you sign out. \
+     If you use a screen reader or another tool that needs it, leave it on.";
+
+const A11Y_SETTING_ON: &str = "The accessibility setting is still on, but this session does not use it. It was off before Dive turned it on. \
+     If you use a screen reader or another tool that needs it, leave it on.";
 
 /// `Accessibility::NoWayBack`, while the Dive is on.
 const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not write down how it was before (~/.config/lumeos), so it cannot offer \
@@ -2337,6 +2354,19 @@ mod tests {
         let _ = hud.update(event(a11y(Some(Accessibility::StillOn))));
         assert!(hud.offers_a11y_off() && hud.current_bubble().is_some_and(|said| said.ends_with(A11Y_STILL_ON)));
         assert!(hud.bubble_height() >= room + TURN_ON_H, "with room for its button");
+        // the click says what comes of it, and there is no button for what cannot be done
+        for (what, says, again) in [
+            (Accessibility::SettingOn, "this session does not use it", true),
+            (Accessibility::GoingOff, "Turning accessibility off", false),
+            (Accessibility::NotOff, "Could not confirm", true),
+            (Accessibility::ReaderOn, "the screen reader is on", false),
+            (Accessibility::ReaderUnknown, "could not check", false),
+        ] {
+            let _ = hud.update(event(a11y(Some(what))));
+            assert!(hud.current_bubble().is_some_and(|said| said.contains(says)), "{what:?}: {:?}", hud.current_bubble());
+            assert_eq!(hud.offers_a11y_off(), again, "{what:?}");
+        }
+        assert!([A11Y_STILL_ON, A11Y_SETTING_ON].iter().all(|text| text.contains("another tool that needs it, leave it on")));
         let _ = hud.update(event(a11y(None)));
         assert_eq!((hud.offers_a11y_off(), hud.current_bubble().as_deref()), (false, Some(DIVE_OFF)));
         assert!(DIVE_OFF.contains("also turns on accessibility") && DIVE_OFF.contains("every program of your account"));
