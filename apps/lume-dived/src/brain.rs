@@ -8,20 +8,20 @@
 //! context. A step takes 1.0–1.2 s with Sonnet and 0.7–1.0 s with Haiku (December 2026).
 
 use std::collections::VecDeque;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use lume_dive_core::config::{DiveConfig, DiveEngine};
+use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::{SharedState, finish_voice_reply, in_task, run_voice_tool};
 use crate::eleven_realtime::{RealtimeToolResult, View, remembered, same_screen};
+use crate::model_cli::{Reach, claude, claude_bin};
 use crate::trace;
 
 /// Answers for one request: a 9x9 board is about 20 batches of moves, and a few looks.
@@ -132,7 +132,7 @@ fn model(config: &DiveConfig) -> String {
 }
 
 /// A warm `claude` that keeps the conversation.
-struct Session {
+pub(crate) struct Session {
     _child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
@@ -140,20 +140,13 @@ struct Session {
 }
 
 impl Session {
-    fn spawn(config: &DiveConfig) -> Result<Self, String> {
-        let bin = config.resolved_bin(DiveEngine::Claude);
-        let mut child = Command::new(&bin)
-            .args(["--print", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
-            // No tools, MCP servers, hooks or project files: it only decides, and Dive acts.
-            .args(["--strict-mcp-config", "--mcp-config", r#"{"mcpServers":{}}"#])
-            .args(["--tools", "", "--setting-sources", "", "--no-session-persistence"])
+    pub(crate) fn spawn(config: &DiveConfig) -> Result<Self, String> {
+        let bin = claude_bin(config);
+        // It only decides, and Dive acts.
+        let mut child = claude(&bin, Reach::Nothing)?
+            .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--system-prompt", RULES])
             .args(["--model", &model(config), "--effort", "low"])
-            .current_dir(std::env::temp_dir())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("cannot start {bin}: {e}"))?;
         let stdin = child.stdin.take().ok_or("claude has no stdin")?;

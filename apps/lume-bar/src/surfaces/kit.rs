@@ -750,7 +750,9 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
 /// from `Palette::popup_look`: the 246 or 34 gray at Popup transparency, the
 /// light of lume-comp's lens inside its edge, a dark wire outside) and it
 /// casts the material's two short contact shadows instead of the wide one,
-/// light enough for lume-comp to never take them for card.
+/// light enough for lume-comp to never take them for card. The lens is
+/// drawn as the material says (`PopupGlass::card_edge`): a topbar popup's
+/// softer one, the widget's elsewhere.
 pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
     let framed = lume_ui::frame::framed(
@@ -761,7 +763,7 @@ pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look,
         card_shadow(look),
     );
     match look.glass {
-        Some(g) => framed.and_shadow(g.contact[1]).lens(g.tone).into(),
+        Some(g) => framed.and_shadow(g.contact[1]).lens(g.tone).edge(g.card_edge).into(),
         None => framed.into(),
     }
 }

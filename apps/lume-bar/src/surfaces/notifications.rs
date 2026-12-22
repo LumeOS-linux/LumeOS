@@ -508,7 +508,8 @@ impl Surface for NotificationCenter {
                     card_shadow,
                 )
                 .and_shadow(look.glass.map_or(Shadow::default(), |g| g.contact[1]))
-                .lens(look.glass.map(|g| g.tone)))
+                .lens(look.glass.map(|g| g.tone))
+                .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge)))
                 .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
                 .width(Length::Fill)
                 .into(),
@@ -947,6 +948,7 @@ impl NotificationCenter {
         )
         .and_shadow(look.glass.map_or(Shadow::default(), |g| g.contact[1]))
         .lens(look.glass.map(|g| g.tone))
+        .edge(look.glass.map_or(lume_ui::relief::Edge::Widget, |g| g.card_edge))
         .into()
     }
 }

@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! 100% subscription-only AI runner driving local `agy` (Gemini / Google AI subscription)
-//! and `claude` (Claude subscription) in streaming JSON mode.
+//! Deep turns: `claude` on the user's subscription, in streaming JSON mode.
 //!
-//! Zero paid API keys are required: both CLIs run with the user's existing subscription login
-//! and automatically receive the embedded `lume-dive` MCP server alongside all user MCPs.
+//! No paid API key is needed. The model gets Dive's own MCP tools and nothing else (`model_cli.rs`).
 
-use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use lume_dive_core::config::{DiveConfig, DiveEngine};
+use lume_dive_core::config::DiveConfig;
 use lume_dive_core::protocol::StepEntry;
 use lume_wm::{DiveMode, WmState};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{mpsc, watch};
 
-static AGY_MCP_REGISTERED: AtomicBool = AtomicBool::new(false);
+use crate::model_cli::{Reach, claude, claude_bin};
+
+/// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
+/// A batch on the screen counts as silence, and one scroll alone may take two minutes.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
+const LONGEST: Duration = Duration::from_secs(600);
+const LEAVE: Duration = Duration::from_secs(5);
+pub const NO_ANSWER: &str = "Claude took too long to answer, so Dive stopped the task.";
 
 /// Execution tier selected by the complexity router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,54 +42,12 @@ impl ExecutionTier {
 /// Live events emitted while a subscription AI turn is running.
 #[derive(Debug, Clone)]
 pub enum TurnEvent {
-    SessionId(String),
     Delta(String),
     Step(StepEntry),
     Finished { ok: bool, summary: String },
 }
 
-/// Ensures `lume-dive` MCP server is registered with `agy` (idempotent, run once per daemon lifetime).
-async fn ensure_agy_mcp_registered(agy_bin: &str, self_exe: &PathBuf) {
-    if AGY_MCP_REGISTERED.load(Ordering::Relaxed) {
-        return;
-    }
-    let status = Command::new(agy_bin)
-        .args([
-            "mcp",
-            "add",
-            "lume-dive",
-            "--",
-            &self_exe.to_string_lossy(),
-            "--mcp",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    if status.is_ok_and(|s| s.success()) {
-        AGY_MCP_REGISTERED.store(true, Ordering::Relaxed);
-    }
-}
-
-/// Writes a temporary Claude `--mcp-config` JSON pointing to `self_exe --mcp`.
-fn write_claude_mcp_config(self_exe: &PathBuf) -> Result<PathBuf, String> {
-    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let path = PathBuf::from(runtime).join("lume-dive-claude-mcp.json");
-    let cfg = json!({
-        "mcpServers": {
-            "lume-dive": {
-                "command": self_exe.to_string_lossy(),
-                "args": ["--mcp"]
-            }
-        }
-    });
-    std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap_or_default())
-        .map_err(|e| format!("failed to write Claude MCP config: {e}"))?;
-    Ok(path)
-}
-
-pub(crate) fn format_desktop_summary(wm: &WmState) -> String {
+fn format_desktop_summary(wm: &WmState) -> String {
     let mut out = String::new();
     if let Some(mon) = wm.focused_output_ref() {
         let (lw, lh) = mon.logical_size();
@@ -113,22 +75,14 @@ pub(crate) fn format_desktop_summary(wm: &WmState) -> String {
     out
 }
 
-pub(crate) fn build_prompt_envelope(
+fn build_prompt_envelope(
     user_prompt: &str,
     mode: DiveMode,
     tier: ExecutionTier,
     config: &DiveConfig,
     wm: &WmState,
-    continuing_session: bool,
 ) -> String {
     let desktop = format_desktop_summary(wm);
-
-    // On follow-up turns in an existing `agy` conversation, keep the envelope tiny to maximize cache hit!
-    if continuing_session {
-        return format!(
-            "<desktop_state mode=\"{mode:?}\" tier=\"{tier:?}\">\n{desktop}</desktop_state>\n\n{user_prompt}"
-        );
-    }
 
     let mode_rules = match mode {
         DiveMode::Guide => {
@@ -147,14 +101,14 @@ pub(crate) fn build_prompt_envelope(
                 - {\"type\":\"click\",\"target\":\"blue New note button at the top\"}  (only when the element is not listed)\n\
                 - {\"type\":\"scroll\",\"dy\":600}  (pixels, positive = down; one step, it glides by itself)  |  {\"type\":\"scroll\",\"to\":\"end\",\"speed\":\"slow\"}  (to: start|end, speed: slow|normal|fast)  |  {\"type\":\"key_combo\",\"keys\":[\"ctrl\",\"t\"]}\n\
              4. Batch steps that do not depend on each other's result. The reply says what was done, what failed and lists the screen afterwards.\n\
-             5. Never waste turns reading random workspace files unless the task actually asks about code/company/KB data."
+             5. You have only these Dive tools: no shell, files or web search. When a task needs one of those, say so."
         }
     };
 
     let tier_note = match tier {
         ExecutionTier::Fast => "TIER: FAST — act immediately with minimal tool calls.",
         ExecutionTier::Deep => {
-            "TIER: DEEP — think through the structure first; use available MCPs (KB/Omni/Jira/etc.) if real domain facts are needed, then execute cleanly."
+            "TIER: DEEP — think through the structure first, then execute cleanly."
         }
     };
 
@@ -183,117 +137,37 @@ pub(crate) fn build_prompt_envelope(
     )
 }
 
-/// Runs one interactive turn against the selected subscription CLI (`agy` or `claude`),
+/// Runs one turn on `claude`,
 /// streaming NDJSON events to the HUD and cancellable via `cancel_rx`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_subscription_turn(
     config: DiveConfig,
-    engine: DiveEngine,
     mode: DiveMode,
     tier: ExecutionTier,
-    conversation_id: Option<String>,
     wm_state: WmState,
     user_prompt: String,
     mut cancel_rx: watch::Receiver<bool>,
     tx: mpsc::Sender<TurnEvent>,
 ) {
-    let self_exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(err) => {
-            let _ = tx
-                .send(TurnEvent::Finished {
-                    ok: false,
-                    summary: format!("Failed to locate lume-dived executable: {err}"),
-                })
-                .await;
+    let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state);
+    let bin = claude_bin(&config);
+    let mut cmd = match claude(&bin, Reach::DiveTools) {
+        Ok(cmd) => cmd,
+        Err(summary) => {
+            let _ = tx.send(TurnEvent::Finished { ok: false, summary }).await;
             return;
         }
     };
-
-    let continuing = engine == DiveEngine::Gemini && conversation_id.is_some();
-    let full_prompt = build_prompt_envelope(&user_prompt, mode, tier, &config, &wm_state, continuing);
-    let bin = config.resolved_bin(engine);
-    let mut cmd = Command::new(&bin);
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let tier_effort = match tier {
-        ExecutionTier::Fast => "low",
-        ExecutionTier::Deep => "medium",
+    cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
+        .stderr(Stdio::piped());
+    let (model, effort) = match tier {
+        ExecutionTier::Fast => (config.claude_model.as_deref(), "low"),
+        ExecutionTier::Deep => (config.claude_smart_model.as_deref().or(config.claude_model.as_deref()), "medium"),
     };
-
-    let uses_stdin_ndjson = match engine {
-        DiveEngine::Gemini => {
-            ensure_agy_mcp_registered(&bin, &self_exe).await;
-            cmd.stdin(Stdio::null());
-            cmd.args([
-                "--output-format",
-                "stream-json",
-                "--dangerously-skip-permissions",
-                "--disable-slash-commands",
-            ]);
-            if let Some(conv_id) = conversation_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                cmd.args(["--conversation", conv_id]);
-            }
-            let model = match tier {
-                ExecutionTier::Fast => config.gemini_model.as_deref(),
-                ExecutionTier::Deep => config
-                    .gemini_smart_model
-                    .as_deref()
-                    .or(config.gemini_model.as_deref()),
-            };
-            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                cmd.args(["--model", m]);
-            }
-            cmd.args(["--effort", tier_effort]);
-            // In `agy`, `-p` / `--print` takes the prompt directly as its flag argument.
-            cmd.args(["-p", &full_prompt]);
-            false
-        }
-        DiveEngine::Claude => {
-            let mcp_cfg = match write_claude_mcp_config(&self_exe) {
-                Ok(p) => p,
-                Err(err) => {
-                    let _ = tx
-                        .send(TurnEvent::Finished {
-                            ok: false,
-                            summary: err,
-                        })
-                        .await;
-                    return;
-                }
-            };
-            cmd.stdin(Stdio::piped());
-            cmd.args([
-                "--print",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--dangerously-skip-permissions",
-                "--mcp-config",
-            ]);
-            cmd.arg(&mcp_cfg);
-            // Fast tier isolates to lume-dive MCP only; Deep tier unlocks all user MCPs!
-            if config.strict_mcp && tier == ExecutionTier::Fast {
-                cmd.arg("--strict-mcp-config");
-            }
-            let model = match tier {
-                ExecutionTier::Fast => config.claude_model.as_deref(),
-                ExecutionTier::Deep => config
-                    .claude_smart_model
-                    .as_deref()
-                    .or(config.claude_model.as_deref()),
-            };
-            if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-                cmd.args(["--model", m]);
-            }
-            cmd.args(["--effort", tier_effort]);
-            true
-        }
-    };
+    if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--model", m]);
+    }
+    cmd.args(["--effort", effort]);
 
     let mut child: Child = match cmd.spawn() {
         Ok(c) => c,
@@ -302,8 +176,7 @@ pub async fn run_subscription_turn(
                 .send(TurnEvent::Finished {
                     ok: false,
                     summary: format!(
-                        "Failed to start {} ({bin}): {err}. Make sure you are signed in with your subscription CLI.",
-                        engine.label()
+                        "Failed to start Claude ({bin}): {err}. Make sure you are signed in with your subscription CLI."
                     ),
                 })
                 .await;
@@ -311,39 +184,38 @@ pub async fn run_subscription_turn(
         }
     };
 
-    if uses_stdin_ndjson {
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill().await;
-            let _ = tx
-                .send(TurnEvent::Finished {
-                    ok: false,
-                    summary: "Failed to open CLI stdin".to_string(),
-                })
-                .await;
-            return;
-        };
-        let input_msg = json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": full_prompt
-            }
-        });
-        let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
-        payload.push('\n');
-        if let Err(err) = stdin.write_all(payload.as_bytes()).await {
-            let _ = child.kill().await;
-            let _ = tx
-                .send(TurnEvent::Finished {
-                    ok: false,
-                    summary: format!("Failed to send prompt to {}: {err}", engine.label()),
-                })
-                .await;
-            return;
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill().await;
+        let _ = tx
+            .send(TurnEvent::Finished {
+                ok: false,
+                summary: "Failed to open CLI stdin".to_string(),
+            })
+            .await;
+        return;
+    };
+    let input_msg = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": full_prompt
         }
-        let _ = stdin.flush().await;
-        drop(stdin);
+    });
+    let mut payload = serde_json::to_string(&input_msg).unwrap_or_default();
+    payload.push('\n');
+    let sent = tokio::time::timeout(SILENCE, stdin.write_all(payload.as_bytes())).await;
+    if let Err(err) = sent.unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())) {
+        let _ = child.kill().await;
+        let _ = tx
+            .send(TurnEvent::Finished {
+                ok: false,
+                summary: format!("Failed to send prompt to Claude: {err}"),
+            })
+            .await;
+        return;
     }
+    let _ = stdin.flush().await;
+    drop(stdin);
 
     let stdout = match child.stdout.take() {
         Some(s) => s,
@@ -372,9 +244,16 @@ pub async fn run_subscription_turn(
     let mut final_text = String::new();
     let mut stream_error: Option<String> = None;
     let mut aborted = false;
+    let ends_at = tokio::time::Instant::now() + LONGEST;
 
     loop {
+        let quiet_until = tokio::time::Instant::now() + SILENCE;
         tokio::select! {
+            () = tokio::time::sleep_until(quiet_until.min(ends_at)) => {
+                stream_error = Some(NO_ANSWER.into());
+                let _ = child.kill().await;
+                break;
+            }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     aborted = true;
@@ -399,6 +278,8 @@ pub async fn run_subscription_turn(
                             kind: "error".into(),
                             detail: format!("stream read error: {err}"),
                         })).await;
+                        stream_error = Some(format!("lost the answer of Claude: {err}"));
+                        let _ = child.kill().await;
                         break;
                     }
                 }
@@ -416,9 +297,17 @@ pub async fn run_subscription_turn(
         return;
     }
 
-    let status = child.wait().await;
+    // The answer is complete here: a process that will not leave, or one that kept its stderr open,
+    // must not hold the turn.
+    let status = match tokio::time::timeout(LEAVE, child.wait()).await {
+        Ok(status) => status,
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await
+        }
+    };
     let stderr_text = match stderr_handle {
-        Some(h) => h.await.unwrap_or_default(),
+        Some(h) => tokio::time::timeout(LEAVE, h).await.ok().and_then(Result::ok).unwrap_or_default(),
         None => String::new(),
     };
 
@@ -440,8 +329,7 @@ pub async fn run_subscription_turn(
         "Done.".to_string()
     } else {
         format!(
-            "{} exited with code {:?}",
-            engine.label(),
+            "Claude exited with code {:?}",
             status.ok().and_then(|s| s.code())
         )
     };
@@ -459,83 +347,17 @@ fn step_name(tool: &str, input: &Value) -> String {
         "dive_see" | "dive_context" => "olhando a tela".into(),
         "dive_act_batch" => "agindo na tela".into(),
         "dive_open" => "abrindo uma página".into(),
-        "Bash" => "calculando".into(),
-        "WebSearch" | "WebFetch" => "pesquisando na web".into(),
         other => format!("usando {other}"),
     }
 }
 
-/// Extracts text deltas, tool calls, and final result from BOTH `agy` (`event`-tagged)
-/// and `claude` (`type`-tagged) `stream-json` NDJSON lines.
-pub(crate) async fn process_stream_json_line(
+/// Extracts text deltas, tool calls and the final result from `claude`'s `stream-json` lines.
+async fn process_stream_json_line(
     val: &Value,
     final_text: &mut String,
     stream_error: &mut Option<String>,
     tx: &mpsc::Sender<TurnEvent>,
 ) {
-    // 1. `agy` stream-json schema (`"event": "step_update" | "result" | "init"`).
-    if let Some(ev) = val.get("event").and_then(Value::as_str) {
-        match ev {
-            "init" => {
-                if let Some(cid) = val
-                    .get("conversation_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    let _ = tx.send(TurnEvent::SessionId(cid.to_string())).await;
-                }
-            }
-            "step_update" => {
-                if let Some(su) = val.get("step_update") {
-                    if let Some(delta) = su.get("text_delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        final_text.push_str(delta);
-                        let _ = tx.send(TurnEvent::Delta(delta.to_string())).await;
-                    }
-                    let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
-                    if !matches!(step_type, "" | "user_input" | "agent_response") {
-                        let tool_name = su
-                            .get("tool_name")
-                            .or_else(|| su.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(step_type);
-                        let _ = tx
-                            .send(TurnEvent::Step(StepEntry {
-                                kind: "tool".into(),
-                                detail: format!("Running {tool_name}"),
-                            }))
-                            .await;
-                    }
-                }
-            }
-            "result" => {
-                if let Some(res) = val.get("result") {
-                    if res.get("status").and_then(Value::as_str) == Some("ERROR") {
-                        if let Some(err) = res
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            *stream_error = Some(err.trim().to_string());
-                        }
-                    } else if let Some(resp) = res
-                        .get("response")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        && final_text.trim().is_empty()
-                    {
-                        final_text.push_str(resp);
-                        let _ = tx.send(TurnEvent::Delta(resp.to_string())).await;
-                    }
-                }
-            }
-            _ => {}
-        }
-        return;
-    }
-
-    // 2. `claude` stream-json schema (`"type": "assistant" | "content_block_delta" | "result"`).
     let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     match msg_type {
         "assistant" => {
@@ -603,40 +425,40 @@ pub(crate) async fn process_stream_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model_cli::tests::FakeCli;
 
     #[tokio::test]
-    async fn parses_agy_step_update_and_result_events() {
+    async fn a_model_that_hangs_is_killed_and_the_turn_ends() {
+        let cli = FakeCli::mute("hang-deep");
+        let config = DiveConfig { claude_bin: Some(cli.bin.clone()), ..DiveConfig::default() };
         let (tx, mut rx) = mpsc::channel(8);
-        let mut final_text = String::new();
-        let mut err = None;
-
-        let line1: Value = serde_json::from_str(
-            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hello "}}"#,
-        )
-        .unwrap();
-        let line2: Value = serde_json::from_str(
-            r#"{"event":"result","result":{"status":"SUCCESS","response":"Hello world"}}"#,
-        )
-        .unwrap();
-
-        process_stream_json_line(&line1, &mut final_text, &mut err, &tx).await;
-        process_stream_json_line(&line2, &mut final_text, &mut err, &tx).await;
-
-        assert_eq!(final_text, "Hello ");
-        assert!(err.is_none());
-        assert!(matches!(rx.recv().await, Some(TurnEvent::Delta(s)) if s == "Hello "));
+        let (_keep, cancel) = watch::channel(false);
+        run_subscription_turn(config, DiveMode::Act, ExecutionTier::Deep, WmState::default(), "x".into(), cancel, tx).await;
+        let mut end = None;
+        while let Some(event) = rx.recv().await {
+            if let TurnEvent::Finished { ok, summary } = event {
+                end = Some((ok, summary));
+            }
+        }
+        assert_eq!(end, Some((false, NO_ANSWER.to_string())));
+        assert!(cli.all_gone().await);
     }
 
     #[tokio::test]
-    async fn parses_agy_error_result() {
-        let (tx, _rx) = mpsc::channel(8);
-        let mut final_text = String::new();
-        let mut err = None;
-        let line: Value = serde_json::from_str(
-            r#"{"event":"result","result":{"status":"ERROR","error":"auth expired"}}"#,
-        )
-        .unwrap();
-        process_stream_json_line(&line, &mut final_text, &mut err, &tx).await;
+    async fn the_last_message_is_the_answer_and_an_error_is_an_error() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut text, mut err) = (String::new(), None);
+        for line in [
+            json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": "Hello " }] } }),
+            json!({ "type": "result", "result": "Hello world" }),
+        ] {
+            process_stream_json_line(&line, &mut text, &mut err, &tx).await;
+        }
+        assert_eq!((text.as_str(), &err), ("Hello world", &None));
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Delta(s)) if s == "Hello "));
+
+        let failed = json!({ "type": "result", "is_error": true, "result": "auth expired" });
+        process_stream_json_line(&failed, &mut text, &mut err, &tx).await;
         assert_eq!(err.as_deref(), Some("auth expired"));
     }
 }
