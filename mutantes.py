@@ -24,6 +24,8 @@ M = [
 ]
 def test(args, limit):
     t = time.time()
+    # Nunca os testes de integração do lume-dive-core: este roteiro é um deles.
+    if "--lib" not in args: args = [*args[:0], *(["--lib"] if C in args or W in args else []), *(["--bins"] if D in args else []), *args]
     try:
         p = subprocess.run(["cargo", "test", "--no-fail-fast", *args], capture_output=True, text=True, timeout=limit)
         return p.returncode, p.stdout + p.stderr, time.time() - t
@@ -33,7 +35,7 @@ ruim = 0
 if "--ensaio" in sys.argv:
     for n, f, a, b, _ in M: print(open(f).read().count(a), n)
     sys.exit()
-rc, out, s = test(["-p", C, "-p", D, "-p", W, "-p", "lume-dive", "--lib", "--bins"], 1500)
+rc, out, s = test(["-p", C, "-p", D, "-p", W, "-p", "lume-dive", "--lib", "--bins", "--test", "no_session"], 1500)
 print("SUÍTE", rc, f"{s:.0f}s", *re.findall(r"^(?:     Running .*|test result.*|test .*FAILED|error.*)$", out, re.M), sep="\n  ", flush=True); ruim += rc != 0
 if rc: print(out[-6000:]); sys.exit(1)
 rc, out, s = test(["-p", D, "a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click"], 900)
