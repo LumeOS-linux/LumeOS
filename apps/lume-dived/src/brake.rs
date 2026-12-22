@@ -21,7 +21,7 @@ use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::actions::{MENU_OPEN, MENU_STAYED, lists_a_menu};
+use crate::actions::{MENU_OF_ANOTHER, MENU_OPEN, MENU_STAYED, lists_a_menu};
 use crate::daemon::{
     Brings, DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, LOOK_AGAIN, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
@@ -47,9 +47,9 @@ pub(crate) enum Escaped {
     No,
     /// It went out just now.
     Just,
-    /// The menu of this window is still open. Only another Escape goes out until it is gone: lume-comp does not say
-    /// where the menu is, so nobody knows of a click that it is on it.
-    Stayed(String),
+    /// A menu is still open. Only another Escape goes out until none is: lume-comp does not say where the menu is, so
+    /// nobody knows of a click that it is on it.
+    Stayed,
 }
 
 /// Whether a window whose menu has the keyboard, and whose app lists no menu, gets a click, a key or a text
@@ -173,28 +173,31 @@ impl Brake {
                 asked = Instant::now();
                 continue;
             }
-            if st.escaped != Escaped::No && matches!(action, Action::Input { ops, .. } if !escapes(ops)) && may_go(&st, epoch).is_ok() {
+            if st.escaped != Escaped::No
+                && let Action::Input { ops, only } = action
+                && !escapes(ops)
+                && may_go(&st, epoch).is_ok()
+            {
                 // Only as lume-comp tells it. One that does not tell, and the menus of Chrome, are left to the list of
                 // the app (`left_menu` in `steps_now`), which has looked by now where there was one to look at.
                 let open = st.wm_state.popup_window.clone().flatten();
                 let since = *closing.get_or_insert_with(Instant::now);
-                let stayed = matches!(&st.escaped, Escaped::Stayed(of) if Some(of) == open.as_ref());
+                let why = if open.as_ref() == Some(&only.id) { MENU_STAYED } else { MENU_OF_ANOTHER };
                 match open {
-                    Some(_) if stayed => return Err(MENU_STAYED.into()),
-                    Some(_) if st.escaped == Escaped::Just && since.elapsed() < MENU_GONE_WITHIN => {
+                    Some(_) if st.escaped == Escaped::Stayed => return Err(why.into()),
+                    Some(_) if since.elapsed() < MENU_GONE_WITHIN => {
                         drop(st);
                         tokio::time::sleep(Duration::from_millis(10)).await;
                         asked = Instant::now();
                         continue;
                     }
-                    Some(of) if st.escaped == Escaped::Just => {
+                    Some(_) => {
                         trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": false }));
                         // Whatever is sent now goes into that menu, and lume-comp says that all went well.
-                        st.escaped = Escaped::Stayed(of);
-                        return Err(MENU_STAYED.into());
+                        st.escaped = Escaped::Stayed;
+                        return Err(why.into());
                     }
-                    // It is gone, or there is another one, which something else opened.
-                    _ => {
+                    None => {
                         if since.elapsed() >= Duration::from_millis(10) {
                             trace::emit("escape.waited", json!({ "ms": since.elapsed().as_millis() as u64, "gone": true }));
                         }
