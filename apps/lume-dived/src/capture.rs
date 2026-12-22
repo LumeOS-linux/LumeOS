@@ -66,6 +66,12 @@ impl ScreenCache {
         *guard = Some((frame, Instant::now()));
     }
 
+    /// Nobody else gets to the picture until this is dropped.
+    #[cfg(test)]
+    pub(crate) async fn held(&self) -> tokio::sync::OwnedMutexGuard<Option<(CapturedFrame, Instant)>> {
+        Arc::clone(&self.latest).lock_owned().await
+    }
+
     pub async fn invalidate(&self) {
         let mut guard = self.latest.lock().await;
         *guard = None;
