@@ -22,9 +22,10 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
+use crate::brake::Brake;
+
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
 const COMPONENT: &str = "org.a11y.atspi.Component";
-const ACTION: &str = "org.a11y.atspi.Action";
 const TEXT: &str = "org.a11y.atspi.Text";
 const COLLECTION: &str = "org.a11y.atspi.Collection";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
@@ -36,7 +37,6 @@ const SCROLL_ANYWHERE: u32 = 6;
 
 /// One slow application must never hold a turn hostage.
 const CALL_TIMEOUT: Duration = Duration::from_millis(250);
-const ACTIONS_TIMEOUT: Duration = Duration::from_millis(300);
 const BUILD_TIMEOUT: Duration = Duration::from_millis(1200);
 const MAX_MATCHES: i32 = 600;
 const MAX_LISTED: usize = 180;
@@ -722,12 +722,13 @@ impl SceneClient {
     }
 
     /// Re-reads an element right before clicking: the page may have moved since the scene was
-    /// built. Scrolls it into view when needed and picks a point that really belongs to it.
+    /// built. Scrolls it into view when needed, unless there is no `brake` to do it under, and picks a point that really belongs to it.
     pub async fn resolve_live(
         &self,
         scene: &Scene,
         element: &Element,
         wm: &WmState,
+        brake: Option<&Brake>,
     ) -> Result<LiveTarget, String> {
         let conn = self.connection().await?;
         let win = wm
@@ -757,11 +758,14 @@ impl SceneClient {
         let mut scrolled = false;
         let (cx, cy) = rect.center();
         if !mapping.content.contains(cx, cy) || states >> STATE_SHOWING & 1 == 0 {
+            let brake = brake.ok_or("element is out of view")?;
+            brake.check()?;
             let _ = call(&conn, &element.obj, COMPONENT, "ScrollTo", &(SCROLL_ANYWHERE,)).await;
             scrolled = true;
             // Wait for smooth scrolling to settle: two identical consecutive reads.
             for _ in 0..12 {
                 tokio::time::sleep(Duration::from_millis(40)).await;
+                brake.check()?;
                 let next = read_rect().await.ok_or("element vanished while scrolling")?;
                 let settled = next == rect;
                 rect = next;
@@ -862,35 +866,11 @@ impl SceneClient {
     }
 
     /// Moves the keyboard focus to an element without clicking.
-    pub async fn focus(&self, element: &Element) -> bool {
+    pub async fn focus(&self, element: &Element, brake: &Brake) -> bool {
         let Ok(conn) = self.connection().await else { return false };
+        let Ok(()) = brake.check() else { return false };
         let reply = call(&conn, &element.obj, COMPONENT, "GrabFocus", &()).await;
         reply.is_some_and(|r| r.body().deserialize::<bool>().unwrap_or(false))
-    }
-
-    /// Asks the app itself to press the element, without any pointer. Used when the compositor
-    /// cannot inject input: `uinput` lands on whichever monitor holds the user's mouse, while
-    /// this always reaches the right widget. Returns the action that ran.
-    pub async fn activate(&self, element: &Element) -> Result<&'static str, String> {
-        let conn = self.connection().await?;
-        let accepted = |reply: Option<zbus::Message>| {
-            reply.and_then(|r| r.body().deserialize::<bool>().ok()).unwrap_or(false)
-        };
-        if element.is_editable() {
-            let reply = call(&conn, &element.obj, COMPONENT, "GrabFocus", &()).await;
-            return if accepted(reply) { Ok("focus") } else { Err("app refused focus".into()) };
-        }
-        // Firefox loads its actions only once someone asks for them, and until then it accepts
-        // `DoAction` and silently drops it, so wait until it admits having one.
-        let deadline = Instant::now() + ACTIONS_TIMEOUT;
-        while action_count(&conn, &element.obj).await == 0 {
-            if Instant::now() >= deadline {
-                return Err("app has no press action".into());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let reply = call(&conn, &element.obj, ACTION, "DoAction", &(0i32,)).await;
-        if accepted(reply) { Ok("press") } else { Err("app has no press action".into()) }
     }
 
     /// What a text field holds right now. `None` when the app does not say, or when the content
@@ -944,14 +924,6 @@ async fn property(conn: &zbus::Connection, obj: &ObjRef, name: &str) -> Option<S
     let reply = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACCESSIBLE, name)).await?;
     let value: OwnedValue = reply.body().deserialize().ok()?;
     String::try_from(value).ok()
-}
-
-async fn action_count(conn: &zbus::Connection, obj: &ObjRef) -> i32 {
-    let reply = call(conn, obj, "org.freedesktop.DBus.Properties", "Get", &(ACTION, "NActions")).await;
-    reply
-        .and_then(|r| r.body().deserialize::<OwnedValue>().ok())
-        .and_then(|v| i32::try_from(v).ok())
-        .unwrap_or(0)
 }
 
 async fn children(conn: &zbus::Connection, obj: &ObjRef) -> Vec<ObjRef> {
@@ -1454,14 +1426,14 @@ pub fn scene_event(scene: &Scene, trigger: &str) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {
         WmWindow { id: "w".into(), x, y, width, height, ..WmWindow::default() }
     }
 
-    fn element(name: &str, x: f64, y: f64, offscreen: bool) -> Element {
+    pub(crate) fn element(name: &str, x: f64, y: f64, offscreen: bool) -> Element {
         Element {
             id: 0,
             role: "button",

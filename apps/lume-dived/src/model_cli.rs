@@ -23,7 +23,8 @@ pub enum Reach {
     /// Nothing: it answers, and Dive acts.
     Nothing,
     /// Dive's own MCP tools.
-    DiveTools,
+    /// They work only while the turn that began with this generation runs.
+    DiveTools { turn: u64 },
 }
 
 /// The MCP tools a model may call. A new one is out until it is added here.
@@ -59,7 +60,7 @@ const ENVIRONMENT: [&str; 18] = [
     "NODE_EXTRA_CA_CERTS",
 ];
 
-/// Marks a model process and everything it starts (see `peer.rs`).
+/// Marks a model process and everything it starts, with the turn it may act in (see `peer.rs`).
 pub const MARK: &str = "LUME_DIVE_MODEL";
 
 /// The `claude` of the user's settings.
@@ -74,9 +75,9 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     let mut cmd = Command::new(bin);
     let servers = match reach {
         Reach::Nothing => json!({}),
-        Reach::DiveTools => {
+        Reach::DiveTools { turn } => {
             let exe = crate::peer::own_exe().ok_or("cannot find lume-dived")?;
-            json!({ "lume-dive": { "command": exe.to_string_lossy(), "args": ["--mcp"], "env": mcp_environment() } })
+            json!({ "lume-dive": { "command": exe.to_string_lossy(), "args": ["--mcp"], "env": mcp_environment(turn) } })
         }
     };
     cmd.args(["--print", "--strict-mcp-config", "--mcp-config", &json!({ "mcpServers": servers }).to_string()])
@@ -85,13 +86,13 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
         .arg("--restricted")
         // Whatever is not allowed is refused at once: nobody is there to answer a question.
         .args(["--no-session-persistence", "--permission-mode", "dontAsk"]);
-    if reach == Reach::DiveTools {
+    if reach != Reach::Nothing {
         let allowed = DIVE_TOOLS.map(|tool| format!("mcp__lume-dive__{tool}")).join(",");
         cmd.arg(format!("--allowedTools={allowed}"));
     }
     cmd.env_clear()
         .envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))))
-        .env(MARK, "1")
+        .env(MARK, mark(reach))
         // The seven tools go to the model as they are, not behind a search it does not have.
         .env("ENABLE_TOOL_SEARCH", "false")
         .current_dir(empty_dir()?)
@@ -102,10 +103,17 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     Ok(cmd)
 }
 
+fn mark(reach: Reach) -> String {
+    match reach {
+        Reach::Nothing => "none".into(),
+        Reach::DiveTools { turn } => turn.to_string(),
+    }
+}
+
 /// What `lume-dived --mcp` needs to find the daemon.
-fn mcp_environment() -> serde_json::Value {
+fn mcp_environment(turn: u64) -> serde_json::Value {
     let mut env = serde_json::Map::new();
-    env.insert(MARK.into(), json!("1"));
+    env.insert(MARK.into(), json!(turn.to_string()));
     for name in ["XDG_RUNTIME_DIR", "LUME_DIVE_SOCK"] {
         if let Ok(value) = std::env::var(name) {
             env.insert(name.into(), json!(value));
@@ -182,7 +190,7 @@ pub(crate) mod tests {
             false
         }
 
-        fn saying(name: &str, answer: &str) -> Self {
+        pub(crate) fn saying(name: &str, answer: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("lume-dived-cli-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -258,7 +266,8 @@ pub(crate) mod tests {
                 assert!(servers.is_empty());
                 assert_eq!(allowed, None);
             }
-            Reach::DiveTools => {
+            Reach::DiveTools { turn } => {
+                assert_eq!(servers["lume-dive"]["env"][MARK], turn.to_string());
                 assert_eq!(servers.keys().collect::<Vec<_>>(), ["lume-dive"]);
                 assert_eq!(servers["lume-dive"]["args"], json!(["--mcp"]));
                 assert_eq!(
@@ -271,7 +280,7 @@ pub(crate) mod tests {
         }
         assert_eq!(std::fs::read_dir(&call.cwd).unwrap().count(), 0, "{} is empty", call.cwd);
         assert!(call.cwd.contains("/lume-dive-model"));
-        assert!(call.env.contains(&format!("{MARK}=1")));
+        assert!(call.env.contains(&format!("{MARK}={}", mark(reach))));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
             assert!(matches!(name, MARK | "ENABLE_TOOL_SEARCH") || ENVIRONMENT.contains(&name), "the model got {name}");
@@ -314,10 +323,11 @@ pub(crate) mod tests {
             lume_wm::WmState::default(),
             "x".into(),
             cancelled,
+            7,
             tx,
         )
         .await;
-        deep.calls(1).await.iter().for_each(|c| check(c, Reach::DiveTools));
+        deep.calls(1).await.iter().for_each(|c| check(c, Reach::DiveTools { turn: 7 }));
         let mut done = false;
         while let Some(event) = rx.recv().await {
             done |= matches!(event, crate::engine::TurnEvent::Finished { ok: true, .. });
@@ -328,7 +338,7 @@ pub(crate) mod tests {
     #[test]
     fn nothing_else_in_dive_starts_a_model() {
         // every program Dive starts, by file; a new one must be looked at before it is added here
-        const PROGRAMS: [(&str, &str); 11] = [
+        const PROGRAMS: [(&str, &str); 10] = [
             ("model_cli.rs", "bin"),
             ("capture.rs", "\"grim\""),
             ("daemon.rs", "bin"), // an app, chosen by `open::plan`
@@ -336,7 +346,6 @@ pub(crate) mod tests {
             ("ears.rs", "\"pw-record\""),
             ("ears.rs", "\"pipewire\""),
             ("ears.rs", "\"pw-dump\""),
-            ("input_fallback.rs", "\"wtype\""),
             ("speaker.rs", "\"pw-play\""),
             ("tray.rs", "\"systemctl\""),
             ("main.rs", "\"systemctl\""), // the HUD: quit
