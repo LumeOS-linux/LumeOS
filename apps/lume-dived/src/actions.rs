@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
+use crate::daemon::{known_front, CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
@@ -1781,7 +1781,13 @@ async fn steps_now(
     cache.invalidate().await;
 
     let entered = hand.entered.take().filter(|_| report.ok());
-    let after = settle(shared, &now, expect, entered.as_ref()).await;
+    known_front(shared).await;
+    let mut after = settle(shared, &now, expect, entered.as_ref()).await;
+    if shared.lock().await.doubts_the_front().is_some() {
+        // It came to the front while the screen was read.
+        known_front(shared).await;
+        after = settle(shared, &now, Expect::Little, None).await;
+    }
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
@@ -1797,7 +1803,9 @@ async fn steps_now(
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
     if let Some(last) = steps[..report.done.len()].iter().rposition(presses) {
-        report.fates[last] = proof::fate_of_change(&changed);
+        // A request that ended meanwhile shows what the user did, and not the press.
+        let ended = shared.lock().await.halt.load(Ordering::Acquire) != halted_before;
+        report.fates[last] = if ended { Fate::Ran } else { proof::fate_of_change(&changed) };
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;

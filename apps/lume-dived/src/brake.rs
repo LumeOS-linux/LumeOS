@@ -186,7 +186,7 @@ impl Brake {
             Action::Element { on, .. } => st.acts(Brings::This((*on).into())),
             Action::Window(WmAction::FocusWindow { id } | WmAction::RestoreWindow { id }) => st.acts(Brings::This(id.clone())),
             Action::Window(_) | Action::Shortcut(_) => st.acts(Brings::Any),
-            Action::Open => st.acts(Brings::Opened(Vec::new())),
+            Action::Open => st.acts(Brings::Opened { bin: String::new(), site: None }),
         }
         Ok(Admitted { brake: self.clone(), ops })
     }

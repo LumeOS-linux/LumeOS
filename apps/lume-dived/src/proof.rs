@@ -118,6 +118,8 @@ pub fn of_the_page(name: &str) -> String {
 #[derive(Debug, Default)]
 pub struct Proof {
     acts: Vec<Act>,
+    /// How much had gone out when the newest action began.
+    sent_before: u64,
 }
 
 impl Proof {
@@ -128,6 +130,30 @@ impl Proof {
         let id = act.id;
         self.acts.push(act);
         id
+    }
+
+    /// An action is about to begin, with `sent` things that went out before it.
+    pub fn sent_before(&mut self, sent: u64) {
+        self.sent_before = sent;
+    }
+
+    /// What went out before the request broke off that the user would send twice by asking again. `sent` is how much
+    /// went out so far.
+    pub fn what_went(&self, sent: u64) -> Option<&'static str> {
+        let out = |act: &&Act| match act.fate {
+            Some(Fate::Nothing | Fate::Refused) => false,
+            // Still on its way, or it never left.
+            None => sent != self.sent_before,
+            Some(_) => true,
+        };
+        let act = self.acts.iter().rfind(|act| matches!(act.kind, Kind::Type | Kind::TypeAndEnter | Kind::Steps) && out(act))?;
+        Some(match (act.kind, act.fate) {
+            (Kind::Steps, _) => "Talvez parte do pedido já tenha sido feita: confira na tela antes de pedir de novo.",
+            (Kind::Type, None | Some(Fate::Unknown)) => "Antes disso, escrevi o texto, ou só parte dele.",
+            (_, None | Some(Fate::Unknown)) => "Talvez o texto já tenha ido: confira na tela antes de pedir de novo.",
+            (Kind::TypeAndEnter, _) => "Antes disso, digitei o texto e apertei Enter.",
+            _ => "Antes disso, escrevi o texto.",
+        })
     }
 
     /// The result of the action reached whoever asked for it.
@@ -567,6 +593,32 @@ mod tests {
             assert!(!of(&[(kind, Some(Fate::Refused))]).may_climb());
         }
         assert!(Proof::default().may_climb());
+    }
+
+    #[test]
+    fn a_request_that_broke_off_says_which_text_went_out() {
+        let after = |kind: Kind, fate: Option<Fate>, sent: u64| {
+            let mut proof = of(&[(Kind::Click, Some(Fate::Seen)), (kind, fate)]);
+            proof.sent_before(3);
+            proof.what_went(sent)
+        };
+        for (kind, fate, sent, says) in [
+            (Kind::TypeAndEnter, Some(Fate::Seen), 5, Some("digitei o texto e apertei Enter")),
+            (Kind::TypeAndEnter, Some(Fate::Ran), 5, Some("digitei o texto e apertei Enter")),
+            (Kind::TypeAndEnter, Some(Fate::Unknown), 5, Some("Talvez o texto já tenha ido")),
+            (Kind::TypeAndEnter, None, 5, Some("Talvez o texto já tenha ido")),
+            (Kind::TypeAndEnter, None, 3, None),
+            (Kind::TypeAndEnter, Some(Fate::Nothing), 5, None),
+            (Kind::TypeAndEnter, Some(Fate::Refused), 5, None),
+            (Kind::Type, Some(Fate::Ran), 4, Some("Antes disso, escrevi o texto.")),
+            (Kind::Type, Some(Fate::Unknown), 4, Some("ou só parte dele")),
+            (Kind::Steps, None, 4, Some("parte do pedido")),
+            (Kind::Steps, None, 3, None),
+            (Kind::Click, Some(Fate::Ran), 4, None),
+        ] {
+            let said = after(kind, fate, sent);
+            assert!(said.is_some() == says.is_some() && says.is_none_or(|says| said.unwrap().contains(says)), "{kind:?} {fate:?} {sent}: {said:?}");
+        }
     }
 
     #[test]
