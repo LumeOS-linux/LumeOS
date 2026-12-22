@@ -360,29 +360,32 @@ fn down_to<'a>(path: &'a Path, root: &'a Path) -> impl Iterator<Item = &'a Path>
 fn items(folder: &Path) -> Vec<Item> {
     let Ok(read) = std::fs::read_dir(folder) else { return Vec::new() };
     let real = std::cell::LazyCell::new(|| std::fs::canonicalize(folder).ok());
-    let mut items: Vec<_> = read
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+    let named = read.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            return None;
+        }
+        let path = entry.path();
+        let mut kind = entry.file_type().ok()?;
+        if kind.is_symlink() {
+            kind = std::fs::metadata(&path).ok()?.file_type();
+            if kind.is_dir() && real.as_ref()?.starts_with(std::fs::canonicalize(&path).ok()?) {
                 return None;
             }
-            let path = entry.path();
-            let mut kind = entry.file_type().ok()?;
-            if kind.is_symlink() {
-                kind = std::fs::metadata(&path).ok()?.file_type();
-                if kind.is_dir() && real.as_ref()?.starts_with(std::fs::canonicalize(&path).ok()?) {
-                    return None;
-                }
-            }
-            Some(((!kind.is_dir(), name.to_lowercase()), Item { folder: kind.is_dir(), name, path }))
-        })
-        .collect();
-    if items.len() > MOST {
-        items.select_nth_unstable_by(MOST, |a, b| a.0.cmp(&b.0));
-        items.truncate(MOST);
+        }
+        Some(((!kind.is_dir(), name.to_lowercase()), Item { folder: kind.is_dir(), name, path }))
+    });
+    // The first ones so far, and no more than twice as many are ever held.
+    let mut items = Vec::new();
+    for item in named {
+        items.push(item);
+        if items.len() == 2 * MOST {
+            items.select_nth_unstable_by(MOST, |a, b| a.0.cmp(&b.0));
+            items.truncate(MOST);
+        }
     }
     items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    items.truncate(MOST);
     items.into_iter().map(|(_, item)| item).collect()
 }
 
@@ -447,7 +450,7 @@ mod tests {
         }
         let many = top.join("many");
         std::fs::create_dir(&many).unwrap();
-        for i in 0..MOST + 50 {
+        for i in 0..3 * MOST {
             std::fs::write(many.join(format!("{i:04}")), "").unwrap();
         }
         std::fs::create_dir(many.join("zz")).unwrap();
