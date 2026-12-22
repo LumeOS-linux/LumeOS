@@ -9,7 +9,6 @@ use std::io;
 use std::path::Path;
 
 use lume_dive_core::overlay::OverlayItem;
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{ClientRequest, DaemonReply};
 use lume_wm::WmAction;
 use serde_json::{Value, json};
@@ -20,7 +19,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Runs the MCP JSON-RPC 2.0 server on stdin/stdout until EOF.
 pub async fn run_stdio_server() -> io::Result<()> {
-    let sock = socket_path();
+    let sock = crate::session::daemon_socket();
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();

@@ -765,7 +765,7 @@ mod tests {
         let status = Command::new(&exe)
             .args(["--exact", "gsettings::tests::read_test_helper"])
             .env(READ_HELPER_MODE, "hung")
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("PATH", &dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -898,7 +898,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lume-files-watch-multi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _fake = write_fake_dconf(&dir);
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
 
         let modes = ["return", "return", "return", "exit", "exit", "exit", "sigkill", "sigkill", "sigkill"];
@@ -1002,7 +1003,7 @@ mod tests {
                  echo $$ > '{}'\n\
                  i=0\n\
                  while [ ! -f '{}' ] && [ $i -lt 100 ]; do\n\
-                   sleep 0.05\n\
+                   /bin/sleep 0.05\n\
                    i=$((i + 1))\n\
                  done\n",
                 gio_started.display(),
@@ -1024,7 +1025,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_gsettings, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
         let mut child = Command::new(&exe)
             .args(["--exact", "gsettings::tests::write_queue_test_helper"])
@@ -1115,7 +1117,7 @@ mod tests {
         let fake_gs = dir.join("gsettings");
         std::fs::write(
             &fake_gs,
-            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gs_log.display()),
+            format!("#!/bin/sh\n/bin/sleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gs_log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_gs, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1123,12 +1125,13 @@ mod tests {
         let fake_gio = dir.join("gio");
         std::fs::write(
             &fake_gio,
-            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gio_log.display()),
+            format!("#!/bin/sh\n/bin/sleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gio_log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_gio, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(&exe)
             .args(["--exact", "gsettings::tests::flush_queue_test_helper"])

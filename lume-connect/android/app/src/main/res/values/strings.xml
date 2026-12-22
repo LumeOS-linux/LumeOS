@@ -4,4 +4,7 @@
     <string name="perm_bridge_label">Ponte do Lume</string>
     <string name="widget_buds_desc">Passa o fone entre computador, celular e tablet</string>
     <string name="widget_clipsync_desc">Conexão com o computador e a chave da área de transferência</string>
+    <string name="pointer_label">Lume: mouse e teclado do computador</string>
+    <string name="pointer_summary">Usa o mouse e o teclado do seu computador nesta tela, pelo Wi‑Fi</string>
+    <string name="pointer_description">Quando você empurra o ponteiro do computador para além da borda da tela, ele aparece aqui: o Lume desenha a seta, toca onde você clica e escreve o que você digita no campo aberto.\n\nSó funciona com o computador pareado, por uma conexão cifrada, e só enquanto o ponteiro está neste aparelho. O Lume não lê o que aparece na tela.</string>
 </resources>

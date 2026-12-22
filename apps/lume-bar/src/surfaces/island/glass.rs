@@ -28,6 +28,110 @@ pub(crate) struct IslandGlass {
     pub tone: f32,
 }
 
+/// Whether the island has a lens of lume-comp's under it, as Settings has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lensing {
+    /// No glass: blur is off.
+    None,
+    /// Its card opaque (island transparency 0 %): no lens, the theme's tone.
+    Opaque,
+    /// A lens, whose tone lume-comp measures.
+    Lens,
+}
+
+impl Lensing {
+    pub(crate) fn of(config: Option<IslandGlassConfig>) -> Self {
+        match config {
+            None => Lensing::None,
+            // Read clamped to 1 at most (`IslandGlassConfig::from_json`); not a
+            // number, the default.
+            Some(c) if !(c.transparency < 1.0) => Lensing::Opaque,
+            Some(_) => Lensing::Lens,
+        }
+    }
+}
+
+/// Settings went from `before` to `after`: when the island's lens comes or
+/// goes, the tone lume-comp last told for it (in `namespaces`) is forgotten,
+/// as it no longer says what is behind: opaque, the island takes the
+/// theme's; back on a lens, the theme's until lume-comp tells it again.
+/// `true` when there is a lens again, to be asked for its tone at once
+/// (an older lume-comp kept measuring under the opaque card and does not
+/// tell a tone that did not change).
+pub(crate) fn lensing_changed(
+    before: Option<IslandGlassConfig>,
+    after: Option<IslandGlassConfig>,
+    namespaces: &[&str],
+) -> bool {
+    let (was, is) = (Lensing::of(before), Lensing::of(after));
+    if was == is {
+        return false;
+    }
+    for namespace in namespaces {
+        lume_ui::tone::forget(namespace);
+    }
+    is == Lensing::Lens
+}
+
+/// Back on a lens, lume-comp is asked for its tones (`Message::LensTones`)
+/// over a connection of its own, beside the one its tones come by as they
+/// change: an answer can come after a newer tone, or after the theme turned,
+/// the lens went and came again, or lume-comp went or came back (R-25A B2).
+/// Each question has a number, and only the answer to the last one is taken.
+#[derive(Debug, Default)]
+pub(crate) struct LensAsk {
+    asked: u64,
+    waiting: bool,
+}
+
+impl LensAsk {
+    /// A new question, to be sent with the number it returns: the answer to an
+    /// older one is no longer taken.
+    pub(crate) fn ask(&mut self) -> u64 {
+        self.asked = self.asked.wrapping_add(1);
+        self.waiting = true;
+        self.asked
+    }
+
+    /// The theme turned, or lume-comp went or came back, while a question was
+    /// on its way: its answer may tell what was before; asked again.
+    pub(crate) fn again(&mut self) -> Option<u64> {
+        self.waiting.then(|| self.ask())
+    }
+
+    /// The answer to question `asked`, with `config` and the island as they are
+    /// now; `lenses` are the namespaces of the pill's lens and of the open
+    /// island's. Taken only when it answers the last question, the island is
+    /// still on a lens, and only for a lens lume-comp has told nothing of
+    /// since it was forgotten: what it told since is newer. The open island's
+    /// only while it is open (closing forgets it). `true` when a tone was set.
+    pub(crate) fn answer(
+        &mut self,
+        asked: u64,
+        tones: &[lume_shell_core::monitors::lume_wm::PopupTone],
+        config: Option<IslandGlassConfig>,
+        island_open: bool,
+        (bar, island): (&str, &str),
+    ) -> bool {
+        if !self.waiting || asked != self.asked {
+            return false;
+        }
+        self.waiting = false;
+        if Lensing::of(config) != Lensing::Lens {
+            return false;
+        }
+        let mut set = false;
+        for tone in tones {
+            let ours = tone.namespace == bar || (island_open && tone.namespace == island);
+            if ours && lume_ui::tone::of(&tone.namespace).is_none() {
+                lume_ui::tone::set(&tone.namespace, tone.dark, std::time::Duration::ZERO);
+                set = true;
+            }
+        }
+        set
+    }
+}
+
 /// The gray of the light glass's card and the dark one's, lume-comp's
 /// (`lume::glass::Tint`: 246 and 34).
 const LIGHT_INK: f32 = 246.0 / 255.0;
@@ -36,11 +140,23 @@ const DARK_INK: f32 = 34.0 / 255.0;
 impl IslandGlass {
     /// The island's glass where it has one: `config` as Settings has it
     /// (`None` without blur), its lens told its tone by `namespace`, the
-    /// theme's tone until then.
+    /// theme's tone until then. Opaque (island transparency 0 %), it has no
+    /// lens (lume-comp draws none under it) and its tone is the theme's.
     pub(crate) fn now(config: Option<IslandGlassConfig>, namespace: &str, theme_dark: bool) -> Option<Self> {
         let config = config.filter(|_| lens::is_supported())?;
-        let tone = lume_ui::tone::of(namespace).unwrap_or(if theme_dark { 1.0 } else { 0.0 });
-        Some(Self { opacity: config.transparency, tone: tone.clamp(0.0, 1.0) })
+        Some(Self { opacity: config.transparency, tone: Self::tone_of(config, namespace, theme_dark) })
+    }
+
+    /// The tone of the island with `config`: the theme's when opaque, else the
+    /// one lume-comp told for its lens by `namespace`, the theme's until then.
+    pub(crate) fn tone_of(config: IslandGlassConfig, namespace: &str, theme_dark: bool) -> f32 {
+        let theme = if theme_dark { 1.0 } else { 0.0 };
+        let tone = if Lensing::of(Some(config)) == Lensing::Opaque {
+            theme
+        } else {
+            lume_ui::tone::of(namespace).unwrap_or(theme)
+        };
+        tone.clamp(0.0, 1.0)
     }
 
     pub(crate) fn dark(&self) -> bool {
@@ -97,6 +213,67 @@ pub(crate) fn set_lens(area: Rectangle, shape: Rectangle, radius: f32, notch: bo
         shape
     };
     lens::set(Lens { area, rect, radius });
+}
+
+/// Draws the light of the island's edge on its card at `bounds` with
+/// corners of `radius`, where it is on this frame, at `tone` (0 light, 1
+/// dark): the bar's popups' and its orbs' (`Edge::Soft`), inside its rim of
+/// one physical pixel, so that the island and its orbs have the same edge.
+/// lume-comp's lens under it bends without a light of its own (F73): lit
+/// there, under a card that hides it but where it is smoothed, it was twice
+/// as bright. A notch's top corners are above the screen, where nothing is
+/// drawn, as [`set_lens`] has them: their light is not even made.
+///
+/// `grown` is how far it is out of the dormant handle, which has none: the
+/// light comes and goes with it (`Shape::p`). `moving`, its corners are on
+/// whole physical pixels: a frame of its way rasterizes the light of no
+/// corner another frame, or another opening, already did, and the popups'
+/// stay kept.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_edge<R>(
+    renderer: &mut R,
+    bounds: Rectangle,
+    radius: f32,
+    notch: bool,
+    tone: f32,
+    scale: f32,
+    moving: bool,
+    grown: f32,
+) where
+    R: cosmic::iced::core::renderer::Renderer
+        + cosmic::iced::core::image::Renderer<Handle = cosmic::iced::core::image::Handle>,
+{
+    if !(grown > 0.0) {
+        return;
+    }
+    let radius = if moving { on_grid(radius, scale) } else { radius };
+    let (lit, radius) = edge_of(bounds, radius, notch, scale);
+    let light = lume_ui::relief::Lens::raised(tone).with_edge(lume_ui::relief::Edge::Soft);
+    renderer.with_layer(bounds, |renderer| {
+        renderer.with_opacity(grown.min(1.0), |renderer| {
+            lume_ui::relief::draw_lens_within(renderer, lit, radius, light, scale, bounds);
+        });
+    });
+}
+
+/// `v` on the physical pixel grid at `scale`.
+fn on_grid(v: f32, scale: f32) -> f32 {
+    let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    (v * s).round() / s
+}
+
+/// Where [`draw_edge`] draws the light of the card at `bounds` with corners
+/// of `radius`: on the pixel grid, as the card at rest and the orbs'
+/// (`lume_ui::frame::FrameGeometry`), inside its rim of one physical pixel,
+/// and for a notch from above the screen.
+fn edge_of(bounds: Rectangle, radius: f32, notch: bool, scale: f32) -> (Rectangle, f32) {
+    let (x0, y0) = (on_grid(bounds.x, scale), on_grid(bounds.y, scale));
+    let (x1, y1) = (on_grid(bounds.x + bounds.width, scale), on_grid(bounds.y + bounds.height, scale));
+    let px = lume_ui::frame::physical_px(scale).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0).max(0.0);
+    let inner = Rectangle { x: x0 + px, y: y0 + px, width: (x1 - x0 - 2.0 * px).max(0.0), height: (y1 - y0 - 2.0 * px).max(0.0) };
+    let radius = (radius - px).max(0.0);
+    let lit = if notch { Rectangle { y: inner.y - radius - px, height: inner.height + radius + px, ..inner } } else { inner };
+    (lit, radius)
 }
 
 /// How wide the band the pill's lens is captured in is, at least: wider than
@@ -181,6 +358,250 @@ mod tests {
 
     fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
         Rectangle { x, y, width, height }
+    }
+
+    #[test]
+    fn the_edge_is_lit_inside_its_rim() {
+        let card = rect(100.0, 5.0, 220.0, 30.0);
+        // At 1.6 a physical pixel is 0.625 logical ones.
+        let (lit, radius) = edge_of(card, 16.0, false, 1.6);
+        assert_eq!(lit, rect(100.625, 5.625, 218.75, 28.75));
+        assert_eq!(radius, 15.375);
+        // A notch's square top corners are above the screen: so is its light.
+        let (lit, radius) = edge_of(card, 16.0, true, 1.6);
+        assert_eq!((lit.x, lit.width, lit.y + lit.height), (100.625, 218.75, 34.375));
+        assert_eq!(lit.y, -10.375, "a radius and a pixel above its rim");
+        assert_eq!(radius, 15.375);
+        // Smaller than its rim: nothing inside, nothing to light.
+        let (lit, _) = edge_of(rect(0.0, 0.0, 1.0, 1.0), 0.5, false, 1.0);
+        assert_eq!((lit.width, lit.height), (0.0, 0.0));
+        // Off the grid, on it, as the card at rest.
+        let (lit, _) = edge_of(rect(100.3, 4.1, 220.45, 32.2), 15.37, false, 1.6);
+        for v in [lit.x, lit.y, lit.x + lit.width, lit.y + lit.height] {
+            assert!(((v * 1.6) - (v * 1.6).round()).abs() < 1e-3, "{v}");
+        }
+    }
+
+    /// What the edge draws: nothing but its images, counted, and its fades.
+    #[derive(Default)]
+    struct Recorder {
+        images: usize,
+        opacities: Vec<f32>,
+    }
+
+    impl cosmic::iced::core::renderer::Renderer for Recorder {
+        fn start_layer(&mut self, _bounds: Rectangle) {}
+        fn end_layer(&mut self) {}
+        fn start_transformation(&mut self, _transformation: cosmic::iced::Transformation) {}
+        fn end_transformation(&mut self) {}
+        fn fill_quad(&mut self, _quad: cosmic::iced::core::renderer::Quad, _background: impl Into<cosmic::iced::Background>) {}
+        fn reset(&mut self, _new_bounds: Rectangle) {}
+        fn start_opacity(&mut self, opacity: f32) {
+            self.opacities.push(opacity);
+        }
+        fn allocate_image(
+            &mut self,
+            _handle: &cosmic::iced::core::image::Handle,
+            _callback: impl FnOnce(Result<cosmic::iced::core::image::Allocation, cosmic::iced::core::image::Error>) + Send + 'static,
+        ) {
+        }
+    }
+
+    impl cosmic::iced::core::image::Renderer for Recorder {
+        type Handle = cosmic::iced::core::image::Handle;
+        fn load_image(
+            &self,
+            _handle: &Self::Handle,
+        ) -> Result<cosmic::iced::core::image::Allocation, cosmic::iced::core::image::Error> {
+            Err(cosmic::iced::core::image::Error::Empty)
+        }
+        fn measure_image(&self, _handle: &Self::Handle) -> Option<cosmic::iced::Size<u32>> {
+            None
+        }
+        fn draw_image(&mut self, _image: cosmic::iced::core::image::Image, _bounds: Rectangle, _clip: Rectangle) {
+            self.images += 1;
+        }
+    }
+
+    /// Opens the island out of its pill and closes it back, drawing its edge
+    /// on every frame as the island does, at 1.6 and 60 Hz.
+    fn open_and_close(r: &mut Recorder, now: &mut std::time::Instant) {
+        use super::super::morph::{Feel, Morph, Pill};
+        use crate::topbar::IslandPhysics;
+        let pill = Pill { w: 220.0, h: 32.0, r: 15.0, y: 0.0, dx: 12.0 };
+        let mut morph = Morph::open(pill, 468.0, 0.0, IslandPhysics::Ios, Feel::of(IslandPhysics::Ios), true);
+        let frame = |r: &mut Recorder, morph: &mut Morph, now: &mut std::time::Instant| {
+            let mut frames = 0;
+            while morph.is_moving() {
+                *now += std::time::Duration::from_secs_f64(1.0 / 60.0);
+                morph.advance(*now, 236.0);
+                let s = morph.shape(236.0);
+                let card = rect(700.0 + s.dx - s.w / 2.0, 4.0 + s.y, s.w, s.h);
+                draw_edge(r, card, s.r, false, 1.0, 1.6, morph.is_moving(), s.p);
+                frames += 1;
+                assert!(frames < 600, "never at rest");
+            }
+        };
+        frame(r, &mut morph, now);
+        morph.close(pill);
+        frame(r, &mut morph, now);
+    }
+
+    /// Opening and closing the island rasterizes the light of its edge once:
+    /// the second time it is all kept, and so are a popup's pieces.
+    #[test]
+    fn the_island_rasterizes_its_edge_once() {
+        let mut r = Recorder::default();
+        let mut now = std::time::Instant::now();
+        let soft = lume_ui::relief::Lens::raised(1.0).with_edge(lume_ui::relief::Edge::Soft);
+        let popup = |r: &mut Recorder| lume_ui::relief::draw_lens(r, rect(400.0, 60.0, 360.0, 420.0), 16.0, soft, 1.6);
+        popup(&mut r);
+        let (_, before) = lume_ui::relief::lens_pieces();
+        open_and_close(&mut r, &mut now);
+        let (kept, first) = lume_ui::relief::lens_pieces();
+        let first = first - before;
+        eprintln!("the first opening and closing made {first} pieces, {kept} kept");
+        assert!(r.images > 0, "the edge is drawn");
+        assert!(first <= 160, "{first} pieces for an opening");
+        for _ in 0..5 {
+            open_and_close(&mut r, &mut now);
+        }
+        let (_, after) = lume_ui::relief::lens_pieces();
+        assert_eq!(after - before, first, "nothing new after the first time");
+        popup(&mut r);
+        assert_eq!(lume_ui::relief::lens_pieces().1 - before, first, "the popup's pieces are still kept");
+    }
+
+    /// Out of the dormant handle the light comes with the pill, not at once;
+    /// and a notch's top corners, above the screen, are not even made.
+    #[test]
+    fn the_edge_grows_out_of_the_handle_and_hangs_from_the_top() {
+        let soft = |r: &mut Recorder, notch: bool, grown: f32| {
+            let before = r.images;
+            draw_edge(r, rect(300.0, 0.0, 220.0, 32.0), 15.0, notch, 1.0, 1.6, false, grown);
+            r.images - before
+        };
+        let mut r = Recorder::default();
+        assert_eq!(soft(&mut r, false, 0.0), 0, "the handle has no light");
+        let floating = soft(&mut r, false, 0.5);
+        assert!(floating > 0);
+        assert_eq!(r.opacities.last().copied(), Some(0.5));
+        let notch = soft(&mut r, true, 1.0);
+        assert!(notch < floating, "{notch} pieces for a notch, {floating} floating");
+    }
+
+    fn cfg(transparency: f32) -> Option<IslandGlassConfig> {
+        Some(IslandGlassConfig { transparency, ..IslandGlassConfig::default() })
+    }
+
+    /// R-25A: opaque, the island takes the theme's tone, whatever lume-comp
+    /// last told; through 0.99 → 1.0 → the theme turning → 0.26, the tone
+    /// told before is never used again, and back on a lens it is the
+    /// theme's until lume-comp tells it.
+    #[test]
+    fn opaque_it_takes_the_theme_s_tone_and_forgets_the_lens_s() {
+        for (ns, theme_from, told) in [("test_opaca_a/lens", false, true), ("test_opaca_b/lens", true, false)] {
+            let tone = |t: f32, dark| IslandGlass::tone_of(cfg(t).unwrap(), ns, dark);
+            let as_f = |dark: bool| if dark { 1.0 } else { 0.0 };
+            // At 0.99 lume-comp measured the other tone than the theme's.
+            lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
+            assert_eq!(tone(0.99, theme_from), as_f(told));
+            // Opaque: the theme's, even before what was told is forgotten.
+            assert_eq!(tone(1.0, theme_from), as_f(theme_from));
+            assert!(!lensing_changed(cfg(0.99), cfg(1.0), &[ns]));
+            assert_eq!(lume_ui::tone::of(ns), None);
+            assert_eq!(tone(1.0, theme_from), as_f(theme_from));
+            // The theme turns while it is opaque: it follows.
+            let theme_to = !theme_from;
+            assert_eq!(tone(1.0, theme_to), as_f(theme_to));
+            // Back to 26 %: the theme's until lume-comp tells, and it is asked to.
+            assert!(lensing_changed(cfg(1.0), cfg(0.26), &[ns]));
+            assert_eq!(tone(0.26, theme_to), as_f(theme_to));
+            lume_ui::tone::set(ns, told, std::time::Duration::ZERO);
+            assert_eq!(tone(0.26, theme_to), as_f(told));
+            lume_ui::tone::forget(ns);
+        }
+    }
+
+    fn told(namespace: &str, dark: bool) -> lume_shell_core::monitors::lume_wm::PopupTone {
+        lume_shell_core::monitors::lume_wm::PopupTone { namespace: namespace.into(), dark, target: 0.0, luma: None, fade_ms: 0 }
+    }
+
+    /// R-25A B2: answers that come out of order, late, or after a newer tone
+    /// are not taken.
+    #[test]
+    fn only_the_answer_to_the_last_question_is_taken_and_never_over_a_newer_tone() {
+        let (bar, island) = ("test_pergunta_a/lens", "test_pergunta_b/lens");
+        let lenses = (bar, island);
+        let answer = |dark| vec![told(bar, dark), told(island, dark), told("lume_control_centre", dark)];
+        let forget = || {
+            lume_ui::tone::forget(bar);
+            lume_ui::tone::forget(island);
+        };
+        let mut ask = LensAsk::default();
+
+        // Back to a lens twice before the first answer came: the first is old.
+        forget();
+        let first = ask.ask();
+        let second = ask.ask();
+        assert!(!ask.answer(first, &answer(false), cfg(0.26), true, lenses), "an older question's");
+        assert_eq!(lume_ui::tone::of(bar), None);
+        assert!(ask.answer(second, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!((lume_ui::tone::of(bar), lume_ui::tone::of(island)), (Some(1.0), Some(1.0)));
+        assert_eq!(lume_ui::tone::of("lume_control_centre"), None, "only the island's lenses");
+        // The same answer again, or a late one, after it was answered: nothing.
+        lume_ui::tone::set(bar, false, std::time::Duration::ZERO);
+        assert!(!ask.answer(second, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), Some(0.0));
+
+        // lume-comp told a tone live before the answer came: the answer is older.
+        forget();
+        let asked = ask.ask();
+        lume_ui::tone::set(bar, true, std::time::Duration::ZERO);
+        assert!(ask.answer(asked, &answer(false), cfg(0.26), true, lenses), "the island's still unknown");
+        assert_eq!(lume_ui::tone::of(bar), Some(1.0), "not over the live one");
+        assert_eq!(lume_ui::tone::of(island), Some(0.0));
+
+        // The theme turned while it was asked: asked again, and only that one is taken.
+        forget();
+        let before = ask.ask();
+        let after = ask.again().expect("asked again");
+        assert!(!ask.answer(before, &answer(false), cfg(0.26), true, lenses), "from before the theme turned");
+        assert_eq!(lume_ui::tone::of(bar), None);
+        assert!(ask.answer(after, &answer(true), cfg(0.26), true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), Some(1.0));
+        assert_eq!(ask.again(), None, "nothing on its way: nothing to ask again");
+
+        // Opaque again (or blur off) when it comes: not taken.
+        forget();
+        let asked = ask.ask();
+        assert!(!ask.answer(asked, &answer(true), cfg(1.0), true, lenses));
+        assert!(!ask.answer(asked, &answer(true), None, true, lenses));
+        assert_eq!(lume_ui::tone::of(bar), None);
+
+        // The island closed while it was asked: only the pill's.
+        let asked = ask.ask();
+        assert!(ask.answer(asked, &answer(true), cfg(0.26), false, lenses));
+        assert_eq!((lume_ui::tone::of(bar), lume_ui::tone::of(island)), (Some(1.0), None));
+        forget();
+    }
+
+    #[test]
+    fn lensing_reads_what_settings_has() {
+        let read = |v| Lensing::of(Some(IslandGlassConfig::from_json(&v)));
+        assert_eq!(read(serde_json::json!({"island_transparency": 1.0})), Lensing::Opaque);
+        assert_eq!(read(serde_json::json!({"island_transparency": 3})), Lensing::Opaque, "above 1 is 1");
+        assert_eq!(read(serde_json::json!({"island_transparency": "x"})), Lensing::Lens, "not a number: the default");
+        assert_eq!(read(serde_json::json!({"island_transparency": 0.99})), Lensing::Lens);
+        assert_eq!(Lensing::of(cfg(f32::NAN)), Lensing::Opaque, "never a lens of nothing");
+        assert_eq!(Lensing::of(None), Lensing::None);
+        // Blur off and on again: forgotten and asked again, as any lens that comes back.
+        let ns = "test_opaca_c/lens";
+        lume_ui::tone::set(ns, true, std::time::Duration::ZERO);
+        assert!(!lensing_changed(cfg(0.5), None, &[ns]));
+        assert_eq!(lume_ui::tone::of(ns), None);
+        assert!(lensing_changed(None, cfg(0.5), &[ns]));
+        assert!(!lensing_changed(cfg(0.5), cfg(0.6), &[ns]), "the same lens: nothing");
     }
 
     #[test]

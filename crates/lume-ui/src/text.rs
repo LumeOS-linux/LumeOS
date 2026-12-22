@@ -210,6 +210,23 @@ fn face(display: bool, weight: Weight) -> Font {
     Font { family, weight, ..base }
 }
 
+/// `font` with figures of one width (OpenType `tnum`), for numbers that stand
+/// in a column or change in place.
+pub fn tabular(font: Font) -> Font {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    static NAMES: Mutex<BTreeMap<&'static str, &'static str>> = Mutex::new(BTreeMap::new());
+    let Family::Name(name) = font.family else { return font };
+    let suffix = cosmic::iced::advanced::graphics::text::TABULAR;
+    if name.ends_with(suffix) {
+        return font;
+    }
+    // A family is one of a few, for the life of the process.
+    let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = names.entry(name).or_insert_with(|| format!("{name}{suffix}").leak());
+    Font { family: Family::Name(name), ..font }
+}
+
 /// The thin face of large figures (the Calculator's display): SF Pro Display Light.
 pub fn figures() -> Font {
     face(true, Weight::Light)

@@ -19,7 +19,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
+use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -56,6 +56,7 @@ fn url(config: &DiveConfig) -> String {
 }
 
 async fn open(url: String, key: String) -> Result<Ws, String> {
+    crate::session::reach("voice service")?;
     let mut req = url.into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&key).map_err(|_| "bad ElevenLabs key".to_string())?;
     req.headers_mut().insert("xi-api-key", auth);
@@ -159,7 +160,7 @@ pub async fn run_scribe_loop(
     event_tx: mpsc::Sender<LiveVoiceEvent>,
 ) {
     let notice = |message: String, is_error: bool| LiveVoiceEvent::Voice(VoiceEvent::Notice { message, is_error });
-    let Some(key) = resolve_elevenlabs_key() else {
+    let Some(key) = crate::session::voice_key() else {
         let _ = event_tx.send(notice("ElevenLabs API key not found (~/.config/mt/elevenlabs.key)".into(), true)).await;
         let _ = event_tx.send(LiveVoiceEvent::Voice(VoiceEvent::Stopped)).await;
         return;
@@ -352,5 +353,11 @@ mod tests {
         config.voice_language = "auto".into();
         assert!(url(&config).ends_with("commit_strategy=manual"));
         assert!(url(&config).contains("audio_format=pcm_24000"));
+    }
+
+    #[tokio::test]
+    async fn a_test_never_calls_the_voice_service() {
+        let refused = open("wss://localhost/".into(), "key".into()).await;
+        assert_eq!(refused.err().as_deref(), Some("no voice service in tests"));
     }
 }

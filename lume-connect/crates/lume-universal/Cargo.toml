@@ -27,5 +27,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 sha2.workspace = true
 libc = "0.2"
+lume-secure = { path = "../lume-secure" }
+# The desktop's keyboard layout, for a device that takes text and not keys.
+wayland-client = "0.31"
+xkbcommon = { version = "0.8", default-features = false }
 futures-util = { workspace = true, optional = true }
 zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }

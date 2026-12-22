@@ -4,13 +4,13 @@
 mod actions;
 mod aim;
 mod brain;
+mod brake;
 mod capture;
 mod daemon;
 mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
-mod input_fallback;
 mod look;
 mod mcp_server;
 mod model_cli;
@@ -20,6 +20,9 @@ mod review;
 mod router;
 mod scene;
 mod scribe;
+mod session;
+#[cfg(test)]
+mod sources;
 mod speaker;
 mod trace;
 mod tray;
@@ -29,7 +32,6 @@ mod worker_pool;
 
 use lume_dive_core::config::DiveEngine;
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::ClientRequest;
 use lume_wm::DiveMode;
 
@@ -84,7 +86,7 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--stop") {
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::Stop).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::Stop).await {
             Ok(_) => println!("Stopped."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -95,7 +97,7 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--voice-toggle") {
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::VoiceToggle).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::VoiceToggle).await {
             Ok(_) => println!("Toggled ElevenLabs voice."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -144,7 +146,7 @@ async fn main() {
                 ttl_ms: 8000,
             },
         ];
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::OverlayAdd { items }).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::OverlayAdd { items }).await {
             Ok(_) => println!("Sent demo click-through overlay."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -178,7 +180,7 @@ async fn main() {
                 _ => None,
             });
         match mcp_server::daemon_request(
-            &socket_path(),
+            &session::daemon_socket(),
             &ClientRequest::Prompt { text, mode, engine },
         )
         .await
@@ -208,7 +210,7 @@ async fn main() {
 /// `lume-dived --scene [--check]`: shows what Dive can click in the focused window. With
 /// `--check`, also asks the app what is really under every visible element (no input is sent).
 async fn print_scene(check: bool) {
-    let wm = match lume_wm::lume_comp::LumeCompBackend::new().snapshot().await {
+    let wm = match session::comp().snapshot().await {
         Ok(wm) => wm,
         Err(err) => {
             eprintln!("cannot read lume-comp state: {err}");
@@ -224,7 +226,7 @@ async fn print_scene(check: bool) {
     }
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for e in scene.elements.iter().filter(|e| !e.offscreen) {
-        let verdict = match client.resolve_live(&scene, e, &wm).await {
+        let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
                     println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, e.name, live.covered_by);

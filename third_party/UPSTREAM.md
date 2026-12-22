@@ -33,6 +33,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **Smooth scroll physics:** Calibrated wheel scrolling to a 40 px notch with a 120 ms glide curve and up to 2.5× momentum acceleration while keeping touchpad scrolling strictly 1:1.
 - **SVG & small-image rendering:** Uploaded rasterized SVGs with straight alpha to eliminate dark fringes on colored icons, avoided loading system fonts for SVGs without `<text>` elements, and resampled small raster images to exact physical pixels.
 - **Optical text tracking:** Added size-sensitive tracking adjustments in `iced/graphics/src/text.rs` and `paragraph.rs`.
+- **Tabular figures:** a font whose family name ends with ` +tnum` (`iced_graphics::text::TABULAR`) is shaped with OpenType `tnum`; asked for through `lume_ui::text::tabular`.
 - **Wayland clipboard persistence:** Re-homed Wayland clipboard offers on window close in `iced/winit` so copied contents persist after closing an app.
 - **Widgets & polish:** Added `Motion` animation widget, thin overlay scrollbars (`Minimal` style), bounded dropdown popovers with pointer beak and consumer ink color, accurate `mouse_area` `on_exit` semantics (`CursorLeft` only), logical-size layer surfaces, and `visible_bounds` traversal fix.
 - **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again.

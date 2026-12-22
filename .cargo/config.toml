@@ -1,0 +1,9 @@
+# Tests run without the session of whoever runs them: see scripts/cargo-runner.sh.
+[target.'cfg(target_os = "linux")']
+runner = "scripts/cargo-runner.sh"
+
+# By name too: a runner for one of these in ~/.cargo/config.toml would win over the one above.
+[target.x86_64-unknown-linux-gnu]
+runner = "scripts/cargo-runner.sh"
+[target.aarch64-unknown-linux-gnu]
+runner = "scripts/cargo-runner.sh"

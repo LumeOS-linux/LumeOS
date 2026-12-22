@@ -16,7 +16,8 @@ use serde_json::json;
 use tokio::sync::Mutex;
 
 use crate::actions::{refresh_scene, scene_for_lookup};
-use crate::daemon::{SharedState, dispatch_ops, input_target, return_lease, take_lease, task_gen};
+use crate::brake::{Action, Brake};
+use crate::daemon::{OLD_SESSION, SharedState, settle_lease, take_lease, task_gen};
 use lume_wm::lume_comp::{DiveFailure, classify_dive_error};
 use crate::scene::{Mark, travel};
 use crate::trace;
@@ -155,24 +156,11 @@ pub async fn scroll(
     // The lease is this scroll's alone until it gives it back (`lease_gate`).
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let turn = gate.lock_owned().await;
-    let target = {
-        let st = shared.lock().await;
-        let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
-        input_target(&st.wm_state, &st.config, &aim)?
-    };
-    let mut lease = match take_lease(shared).await {
+    let aim = [DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 }];
+    let target = Brake::admit(shared, &Action::Input(&aim)).await?.target;
+    let lease = match take_lease(shared).await {
         Ok(lease) => lease,
-        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => {
-            // Without the compositor there is only a real wheel, which has its own steps and pauses.
-            drop(turn);
-            let by = distance.unwrap_or(960.0);
-            let ops = [
-                DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 },
-                DiveInputOp::PointerScroll { dx: direction.0 * by, dy: direction.1 * by },
-            ];
-            dispatch_ops(shared, &ops).await?;
-            return Ok("scrolled (how far is unknown)".into());
-        }
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
         // A refusal (the user stopped, the screen is locked) is final.
         Err(err) => return Err(format!("lume-comp refused the scroll: {err}")),
     };
@@ -183,7 +171,10 @@ pub async fn scroll(
         blind: AtomicBool::new(marks.is_empty()),
     };
 
+    // The task was stopped, or the compositor took the controls back.
+    let refused = || if halt.load(Ordering::Acquire) == halted_before { Stop::Takeover } else { Stop::Halted };
     let drive = async {
+        let (mut lease, _turn) = (lease, turn);
         let mut motion = Motion::new(pace.cruise(), distance);
         let mut wheel = Wheel { pixels_per_unit: scene.pixels_per_wheel_unit(), owed: 0.0 };
         let mut ticks = 0u32;
@@ -192,10 +183,8 @@ pub async fn scroll(
         clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last = Instant::now();
         let aim = DiveInputOp::PointerMoveAbs { x: point.0, y: point.1 };
-        let mut stop = match lease.send_input_to(vec![aim], target.clone()).await {
-            Ok(()) => None,
-            Err(_) => Some(Stop::Takeover),
-        };
+        let mut answer = lease.send(vec![aim], target.clone()).await;
+        let mut stop = answer.is_err().then(refused);
         trace::emit(
             "input.sent",
             json!({
@@ -220,20 +209,36 @@ pub async fn scroll(
                 let op = DiveInputOp::PointerScroll { dx: direction.0 * units, dy: direction.1 * units };
                 sent += pixels;
                 ticks += 1;
-                let ok = units == 0.0 || lease.send_input_to(vec![op], target.clone()).await.is_ok();
-                (!ok).then_some(Stop::Takeover)
+                if units != 0.0 {
+                    answer = lease.send(vec![op], target.clone()).await;
+                }
+                answer.is_err().then(refused)
             } else {
                 Some(Stop::Arrived)
             };
         }
+        let stop = stop.unwrap_or(Stop::Arrived);
+        // The controls go back at once, before anybody looks at how far it went.
+        settle_lease(shared, lease, &answer).await;
         view.finished.store(true, Ordering::Release);
-        (stop.unwrap_or(Stop::Arrived), ticks, sent)
+        (stop, ticks, sent)
     };
     let watch = follow(shared, marks, point, horizontal, &view);
-    let ((stop, ticks, sent), moved) = tokio::join!(drive, watch);
-    // Halted means the user spoke or stopped: the lease does not outlive that.
-    return_lease(shared, matches!(stop, Stop::Arrived | Stop::Edge | Stop::TooLong).then_some(lease)).await;
-    drop(turn);
+    tokio::pin!(drive, watch);
+    let mut seen = None;
+    let (stop, ticks, sent) = loop {
+        tokio::select! {
+            biased;
+            end = &mut drive => break end,
+            moved = &mut watch, if seen.is_none() => seen = Some(moved),
+        }
+    };
+    let moved = match seen {
+        Some(moved) => moved,
+        // Taken back by the user: nothing more is looked at.
+        None if matches!(stop, Stop::Halted | Stop::Takeover) => None,
+        None => watch.await,
+    };
 
     trace::emit(
         "scroll.done",
@@ -329,7 +334,7 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
     let short = asked.zip(moved).is_some_and(|(asked, moved)| moved < asked * 0.6);
     match stop {
         Stop::Halted => format!(
-            "scrolled {way} {far}, then stopped because the user started talking or pressed Stop. \
+            "scrolled {way} {far}, then the user stopped it. \
              Go on only if they did not ask for something else"
         ),
         Stop::Takeover => format!(

@@ -120,16 +120,6 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_dim: Option<u32>,
     },
-    /// Internal/MCP: execute a validated batch of synthetic inputs in `lume-comp`.
-    McpActBatch {
-        ops: Vec<DiveInputOp>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        /// `"capture"` maps `(x, y)` from the most recent `dive_see` image pixels into global
-        /// logical monitor coordinates; `"global"` (or omitted with global coords) uses global px.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coord_space: Option<String>,
-    },
     /// Internal/MCP: run high-level steps (`click`, `type_text`, ...) that name a scene element or
     /// describe a target. The daemon resolves, re-checks and confirms each one.
     McpSteps {

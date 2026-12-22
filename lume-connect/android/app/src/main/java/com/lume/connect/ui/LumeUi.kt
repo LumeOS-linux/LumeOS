@@ -7,6 +7,8 @@ import com.lume.connect.connection.OnlinePeer
 import com.lume.connect.health.CheckState
 import com.lume.connect.health.HealthCheckItem
 import com.lume.connect.health.SystemHealthReport
+import com.lume.connect.remote.Inject
+import com.lume.connect.remote.UniversalState
 import com.lume.connect.sidecar.SidecarTransport
 import com.lume.routines.ui.RoutinesActions
 import com.lume.routines.ui.RoutinesUi
@@ -14,7 +16,7 @@ import com.lume.routines.ui.RoutinesUi
 enum class Tab { HOME, ROUTINES, SETTINGS }
 
 /** A page over a tab; the system's back closes it. */
-enum class Page { CLIPBOARD, HEALTH, CONNECTION, CONSOLE }
+enum class Page { CLIPBOARD, UNIVERSAL, HEALTH, CONNECTION, CONSOLE }
 
 data class SidecarUi(
     val mode: String = "extend",
@@ -35,6 +37,7 @@ data class LumeUi(
     val clips: List<ClipLogItem> = emptyList(),
     val clipSync: Boolean = true,
     val dragAllowed: Boolean = false,
+    val universal: UniversalState = UniversalState(),
     val sidecar: SidecarUi = SidecarUi(),
     val headset: HeadsetUi = HeadsetUi(),
     /** Null until looked at. */
@@ -55,6 +58,7 @@ interface LumeActions {
     fun reconnect() {}
     fun clipSync(on: Boolean) {}
     fun allowDrag() {}
+    fun allowPointer() {}
     fun sidecar(to: SidecarUi) {}
     fun startSidecar() {}
     fun moveHeadset(to: String) {}
@@ -98,6 +102,12 @@ internal fun HeadsetUi.say(): String = when {
     error != null -> error
     with != null -> "No ${placeName(with)}"
     else -> "Escolha onde ouvir"
+}
+
+internal fun UniversalState.say(): String = when (inject) {
+    Inject.HID -> "Mouse e teclado completos"
+    Inject.TOUCH -> "Toque e texto"
+    Inject.NONE -> "Só pelo cabo"
 }
 
 internal fun SystemHealthReport?.say(): String {

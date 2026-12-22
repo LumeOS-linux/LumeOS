@@ -55,15 +55,15 @@ pub const UNKNOWN_PROGRAM: &str = "Dive cannot tell which program this window be
 /// typed or pasted into it, so this list is fixed: no setting, old or new, takes a name off it.
 pub fn is_terminal(name: &str) -> bool {
     const PARTS: [&str; 39] = [
-        "terminal", "terminator", "terminology", "terminix", "termit", "termius", "electerm", "windterm", "xterm",
+        "terminal", "terminator", "terminology", "terminix", "termite", "termius", "electerm", "windterm", "xterm",
         "wezterm", "lxterm", "mlterm", "roxterm", "lilyterm",
         "extraterm", "waveterm", "cool-retro-term", "ddterm", "domterm", "stterm", "stjerm", "evilvte", "zutty", "putty",
         "asbru", "lume-term", "lumeos.term", "cosmic-term", "cosmicterm", "ghostty", "kitty", "alacritty", "konsole",
         "ptyxis", "rxvt", "tilix", "yakuake", "dev.warp", "gnome.console",
     ];
     // Too short, or too common, to look for inside other names.
-    const WORDS: [&str; 20] = [
-        "foot", "footclient", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
+    const WORDS: [&str; 21] = [
+        "foot", "footclient", "termit", "pterm", "wterm", "kterm", "kgx", "rio", "tabby", "hyper", "blackbox", "contour", "havoc",
         "sakura", "guake", "tilda",
         "aterm", "eterm", "vte", "xst", "urxvt",
     ];
@@ -125,7 +125,7 @@ mod tests {
         }
         for name in [
             "", "firefox", "google-chrome", "lume-files", "lume-edit", "lume-calc", "asterly-pyxis", "org.gnome.TextEditor", "steam", "footage",
-            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "com.example.console-games", "determined",
+            "com.mattermost.Desktop", "Mattermost", "app.drey.Warp", "com.st.stm32cubeprog", "com.example.console-games", "determined", "intermittent",
         ] {
             assert!(!is_terminal(name), "{name}");
         }

@@ -71,6 +71,10 @@ static TRACER: OnceLock<Tracer> = OnceLock::new();
 
 /// Directory holding the daily trace files (`$XDG_STATE_HOME/lumeos/dive`).
 pub fn trace_dir() -> PathBuf {
+    // A test neither reads nor adds to what the user did.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("lume-dived-no-trace-{}", std::process::id()));
+    }
     std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

@@ -36,6 +36,7 @@ class LumeForegroundService : Service() {
         }
 
         app.connectionManager.start()
+        app.universal.start()
         if (app.runsRoutines) app.routines.engine.start()
 
         scope.launch {
@@ -63,6 +64,7 @@ class LumeForegroundService : Service() {
 
     override fun onDestroy() {
         (application as LumeApp).routines.engine.stop()
+        (application as LumeApp).universal.stop()
         scope.cancel()
         super.onDestroy()
     }

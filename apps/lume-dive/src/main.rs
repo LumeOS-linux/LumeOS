@@ -6,6 +6,7 @@ mod canvas;
 mod ipc;
 mod orb;
 mod panel;
+mod session;
 
 use std::io::Write;
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -98,7 +99,7 @@ struct BootFlags {
 }
 
 fn send_sync_cli_request(req: &ClientRequest) -> bool {
-    let sock = lume_dive_core::paths::socket_path();
+    let sock = session::daemon_socket();
     let Ok(mut stream) = StdUnixStream::connect(&sock) else {
         return false;
     };
@@ -110,6 +111,9 @@ fn send_sync_cli_request(req: &ClientRequest) -> bool {
 }
 
 fn ensure_systemd_services_started() {
+    if session::reach().is_err() {
+        return;
+    }
     let _ = StdCommand::new("systemctl")
         .args(["--user", "start", "lume-dived.service", "lume-dive.service"])
         .stdin(Stdio::null())
@@ -338,7 +342,7 @@ impl DiveApp {
     }
 
     fn refresh_output_geometries(&mut self) {
-        if let Ok(snap) = lume_wm::lume_comp::snapshot_blocking() {
+        if let Ok(snap) = session::snapshot() {
             for out in &mut self.outputs {
                 if let Some(wm_out) = snap.outputs.iter().find(|m| m.name == out.name) {
                     let (lw, lh) = wm_out.logical_size();
@@ -355,7 +359,7 @@ impl DiveApp {
 
     fn snap_hud_to_focused_output(&mut self) {
         self.refresh_output_geometries();
-        if let Ok(snap) = lume_wm::lume_comp::snapshot_blocking()
+        if let Ok(snap) = session::snapshot()
             && let Some(focused) = snap.focused_output_ref()
             && let Some(out) = self.outputs.iter().find(|o| o.name == focused.name)
         {
@@ -786,7 +790,7 @@ impl Application for DiveApp {
     }
 
     fn init(core: Core, flags: BootFlags) -> (Self, Task<Msg>) {
-        let inputs = lume_ui::theme::read();
+        let inputs = session::look();
         let palette = Palette::new_with_blur(
             inputs.dark,
             inputs.accent,
@@ -795,7 +799,7 @@ impl Application for DiveApp {
         );
 
         // Prefer the currently focused monitor (or largest non-virtual monitor, e.g. 4K HDMI-A-1).
-        let (initial_output, initial_w) = lume_wm::lume_comp::snapshot_blocking()
+        let (initial_output, initial_w) = session::snapshot()
             .ok()
             .and_then(|s| {
                 let chosen = s
@@ -817,7 +821,7 @@ impl Application for DiveApp {
             .unwrap_or((None, 1920.0));
 
         let (anchor_cx, anchor_top) = Self::default_anchor(initial_w);
-        let config = DiveConfig::load();
+        let config = session::config();
         let hud_visible = !flags.start_hidden;
 
         let overlays = if flags.demo {
@@ -922,7 +926,7 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::Aborted { reason } => {
                     self.active_task = None;
-                    self.bubble_text = format!("Stopped ({reason})");
+                    self.bubble_text = reason;
                     self.bubble_updated_at = Some(Instant::now());
                     return self.sync_panel();
                 }
@@ -1096,7 +1100,7 @@ impl Application for DiveApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| format!("output-{}", self.outputs.len() + 1));
 
-                let wm_match = lume_wm::lume_comp::snapshot_blocking()
+                let wm_match = session::snapshot()
                     .ok()
                     .and_then(|s| {
                         s.outputs
@@ -1244,6 +1248,9 @@ impl Application for DiveApp {
                 return cosmic::task::future(async move {
                     let _ = send_request(ClientRequest::VoiceStop).await;
                     let _ = send_request(ClientRequest::Stop).await;
+                    if let Err(refused) = session::reach() {
+                        return Msg::RequestResult(Err(refused));
+                    }
                     let _ = StdCommand::new("systemctl")
                         .args(["--user", "stop", "lume-dive.service", "lume-dived.service"])
                         .stdin(Stdio::null())
