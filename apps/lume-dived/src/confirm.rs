@@ -220,10 +220,10 @@ impl Subject {
     /// Whether a text still goes where it went when `asked` was shown. A chat gets messages while the user
     /// reads, and those only add to what is there: all that was there still is, in the same order. When one of
     /// them is gone it may be another conversation with the same title and address, however many labels of the
-    /// app stay. Headings and names of controls prove no conversation, nor do clocks and counts: where nothing
-    /// else was read, or the text was not, nothing is let through.
+    /// app stay. Headings and names of controls prove no conversation, nor do clocks, counts and the
+    /// hints that every chat shows: where nothing else was read, or the text was not, nothing is let through.
     fn goes_where(&self, asked: &Self) -> bool {
-        let proves = asked.near.iter().any(|text| !asked.heads.contains(text) && !goes_by(text));
+        let proves = asked.near.iter().any(|text| !asked.heads.contains(text) && !goes_by(text) && !is_hint(text));
         let mut are = self.near.iter();
         self.kind == Kind::Send
             && self.keys.is_none()
@@ -795,6 +795,20 @@ fn bare_title<'a>(title: &'a str, closes: bool) -> (String, Vec<(u32, bool)>) {
 fn goes_by(text: &str) -> bool {
     let (bare, _) = bare_title(text, false);
     bare.contains("\u{0}news") || bare.split(' ').all(|word| word == "\u{0}clock")
+}
+
+/// Whether a text is a hint that a chat shows in every conversation. One that is not on the list counts as a
+/// message.
+fn is_hint(text: &str) -> bool {
+    const HINTS: &[&str] = &[
+        "criptografia de ponta a ponta", "criptografadas de ponta a ponta", "criptografada de ponta a ponta", "protegidas com criptografia", "enter para enviar", "enter envia", "digite uma mensagem",
+        "escreva uma mensagem", "digite sua mensagem", "escreva sua mensagem", "envie uma mensagem",
+        "end to end encrypted", "end to end encryption", "enter to send", "return to send", "type a message", "write a message", "send a message", "type your message",
+        "cifrado de extremo a extremo", "cifrados de extremo a extremo", "cifradas de extremo a extremo", "encriptacion de extremo a extremo", "enter para mandar", "escribe un mensaje", "escriba un mensaje",
+        "escribir un mensaje", "envia un mensaje",
+    ];
+    let text = risk::plain(text);
+    HINTS.iter().any(|hint| text.contains(&format!(" {hint} ")))
 }
 
 fn same_said(a: &str, b: &str) -> bool {
@@ -1559,6 +1573,12 @@ pub(crate) mod tests {
         assert!(asked_then.covers(&news("12:05", "4 novas mensagens", &["oi", "vem?"])));
         assert!(!asked_then.covers(&news("15:30", "3 novas mensagens", &["oi"])));
         assert!(!Yes(news("12:04", "3 novas", &[])).covers(&news("12:05", "3 novas", &["oi"])));
+        // nor does what every conversation shows, and beside a message it takes nothing away
+        for hint in ["As mensagens são protegidas com a criptografia de ponta a ponta.", "Pressione Enter para enviar", "Digite uma mensagem…", "Messages are end-to-end encrypted.",
+            "Press Enter to send", "Type a message", "Los mensajes están cifrados de extremo a extremo.", "Pulsa Enter para enviar", "Escribe un mensaje"] {
+            assert!(!Yes(chat(&[hint], &[])).covers(&chat(&[hint, "oi"], &[])), "{hint}");
+            assert!(Yes(chat(&["oi", hint], &[])).covers(&chat(&["oi", "vem?", hint], &[])), "{hint}");
+        }
         assert!(!Yes(chat(&["chego 12:04"], &[])).covers(&chat(&["chego 12:05"], &[])), "a message is no clock");
         // the text is still what the user read, and all of it was read
         assert!(!covers(Subject { text: words("Chego às 9"), ..asked.clone() }));
