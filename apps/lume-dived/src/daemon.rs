@@ -41,7 +41,7 @@ use crate::actions::{
 };
 use crate::aim::VisionAimer;
 use crate::capture::{CapturedFrame, ScreenCache, capture_screen, still_shareable};
-use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
+use crate::engine::{CANCELLED, ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::input_fallback::execute_fallback_batch;
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -105,6 +105,10 @@ pub(crate) struct SharedState {
     pub(crate) lease: Option<DiveLeaseClient>,
     pub(crate) overlays: Vec<TimedOverlay>,
     pub(crate) hud_visible: bool,
+    /// The user opened the HUD, so its prompt is up. After login only the pill is there.
+    hud_opened: bool,
+    /// What the HUD was asked while it was still starting: it gets it when it connects.
+    hud_pending: Option<DaemonEvent>,
     pub(crate) agent_cursor_pos: (f32, f32),
     pub(crate) last_capture: Option<LastCaptureBounds>,
     pub(crate) agy_conversation_id: Option<String>,
@@ -129,6 +133,10 @@ pub(crate) struct SharedState {
     /// What the last look marked to click.
     pub(crate) marks: Marks,
     pub(crate) turn_guard: TurnGuard,
+    /// Counts the typed prompts. What an older one still says or ends is not of the current turn.
+    prompt_seq: u64,
+    /// The current turn was refused control because the Dive is off: its answer has to say so.
+    refused_off: bool,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -153,8 +161,8 @@ impl SharedState {
             compositor_connected: false,
             lease_active: false,
             voice_listening: false,
-            voice_reply: config.voice_reply,
-            elevenlabs_ready: resolve_elevenlabs_key().is_some(),
+            voice_reply: config.speaks(),
+            elevenlabs_ready: config.voice_enabled && resolve_elevenlabs_key().is_some(),
             active_window_title: None,
             last_message: None,
         };
@@ -165,6 +173,8 @@ impl SharedState {
             lease: None,
             overlays: Vec::new(),
             hud_visible: true,
+            hud_opened: false,
+            hud_pending: None,
             agent_cursor_pos: (640.0, 420.0),
             last_capture: None,
             agy_conversation_id: None,
@@ -185,6 +195,8 @@ impl SharedState {
             eyes: VisionAimer::with(look::INSTRUCTIONS),
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
+            prompt_seq: 0,
+            refused_off: false,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -206,6 +218,21 @@ impl SharedState {
         let _ = self
             .events_tx
             .send(DaemonEvent::OverlayUpdated { items });
+    }
+
+    /// Tells the HUD to open, or keeps it for when the HUD connects.
+    fn open_hud(&mut self, how: DaemonEvent) {
+        self.hud_visible = true;
+        self.hud_opened = true;
+        if self.events_tx.send(how.clone()).is_err() {
+            self.hud_pending = Some(how);
+        }
+    }
+
+    /// The refusal of anything that acts while the Dive is off, remembered for the answer.
+    fn refuse_off(&mut self) -> &'static str {
+        self.refused_off = true;
+        DIVE_OFF
     }
 
     pub(crate) fn push_overlays(&mut self, incoming: Vec<OverlayItem>) {
@@ -315,6 +342,7 @@ pub async fn run_daemon() -> io::Result<()> {
     }
 
     let config = DiveConfig::load();
+    let voice = config.voice_enabled;
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
     let shared = Arc::new(Mutex::new(SharedState::new(config, events_tx)));
 
@@ -334,7 +362,7 @@ pub async fn run_daemon() -> io::Result<()> {
     spawn_overlay_sweeper(Arc::clone(&shared));
 
     // Background task: register native StatusNotifierItem + DBusMenu tray icon in `lume-bar`.
-    crate::tray::spawn_tray_icon();
+    crate::tray::spawn_tray_icon(voice);
 
     // Pre-warm the persistent Fast-tier AI worker in the background at boot (0ms cold start!).
     {
@@ -513,8 +541,8 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
 
         if matches!(req, ClientRequest::Subscribe) {
             // Stream live DaemonEvents until client disconnects.
-            let (mut rx, initial_status, initial_config, initial_overlays, hud_visible) = {
-                let st = shared.lock().await;
+            let (mut rx, initial_status, initial_config, initial_overlays, hud_visible, pending) = {
+                let mut st = shared.lock().await;
                 let items = st.overlays.iter().map(|t| t.item.clone()).collect();
                 (
                     st.events_tx.subscribe(),
@@ -522,6 +550,7 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                     st.config.clone(),
                     items,
                     st.hud_visible,
+                    st.hud_pending.take(),
                 )
             };
             send_event(&mut write_half, &DaemonEvent::Status { status: initial_status }).await?;
@@ -534,6 +563,9 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
                 },
             )
             .await?;
+            if let Some(event) = pending {
+                send_event(&mut write_half, &event).await?;
+            }
 
             loop {
                 match rx.recv().await {
@@ -555,7 +587,51 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     Ok(())
 }
 
+/// The tool an MCP request is, as the model knows it, and its arguments.
+fn mcp_tool(req: &ClientRequest) -> Option<(&'static str, serde_json::Value)> {
+    let name = match req {
+        ClientRequest::McpContext { .. } => "dive_context",
+        ClientRequest::McpCapture { .. } => "dive_see",
+        ClientRequest::McpActBatch { .. } | ClientRequest::McpSteps { .. } => "dive_act_batch",
+        ClientRequest::McpWindowAction { .. } => "dive_window_action",
+        ClientRequest::McpOpen { .. } => "dive_open",
+        _ => return None,
+    };
+    let mut arguments = serde_json::to_value(req).unwrap_or_default();
+    if let Some(map) = arguments.as_object_mut() {
+        map.remove("op");
+    }
+    Some((name, arguments))
+}
+
+/// Runs a tool of a typed prompt between its `tool.call` and its `tool.result`. What it would type
+/// is hidden, and of a result only what was done is kept, never a picture or a list of the screen.
+async fn traced(
+    tool: &str,
+    arguments: &serde_json::Value,
+    work: impl std::future::Future<Output = DaemonReply>,
+) -> DaemonReply {
+    let started = Instant::now();
+    trace::emit("tool.call", json!({ "tool": tool, "arguments": trace::without_typing(arguments) }));
+    let reply = work.await;
+    let mut output = json!({ "ok": reply.ok, "error": reply.error });
+    for key in ["done", "changed", "launched"] {
+        if let Some(value) = reply.payload.as_ref().and_then(|p| p.get(key)) {
+            output[key] = value.clone();
+        }
+    }
+    trace::emit("tool.result", json!({ "tool": tool, "ms": started.elapsed().as_millis() as u64, "output": output }));
+    reply
+}
+
 async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
+    match mcp_tool(&req) {
+        Some((tool, arguments)) => traced(tool, &arguments, carry_out(req, shared)).await,
+        None => carry_out(req, shared).await,
+    }
+}
+
+async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     match req {
         ClientRequest::Subscribe => DaemonReply::ok(),
         ClientRequest::GetStatus => {
@@ -574,14 +650,20 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 || st.config.strict_mcp != config.strict_mcp;
             st.status.engine = config.engine;
             st.status.mode = config.default_mode;
-            st.status.voice_reply = config.voice_reply;
+            st.status.voice_reply = config.speaks();
+            if !config.voice_enabled {
+                st.status.elevenlabs_ready = false;
+                if let Some(stop) = st.voice_stop.take() {
+                    let _ = stop.send(true);
+                }
+            }
             if config.default_mode == DiveMode::Guide || !config.enabled {
                 // What was under way loses the controls now, as with `SetMode`.
                 st.halt_motion();
                 st.lease = None;
                 st.status.lease_active = false;
             }
-            if !config.voice_reply
+            if !config.speaks()
                 && let Some(tts) = st.tts_cancel.take()
             {
                 let _ = tts.send(true);
@@ -638,6 +720,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::SetVoiceReply { enabled } => {
             let mut st = shared.lock().await;
+            if !st.config.voice_enabled {
+                return DaemonReply::err(VOICE_OFF);
+            }
             st.status.voice_reply = enabled;
             st.config.voice_reply = enabled;
             if !enabled
@@ -652,13 +737,17 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         ClientRequest::HudToggle => {
             let visible = {
                 let mut st = shared.lock().await;
-                st.hud_visible = !st.hud_visible;
-                let vis = st.hud_visible;
-                if !vis {
+                // The bare pill of the login counts as closed: the first toggle brings the prompt.
+                let vis = !(st.hud_visible && st.hud_opened);
+                if vis {
+                    st.open_hud(DaemonEvent::HudVisibility { visible: true });
+                } else {
+                    st.hud_visible = false;
+                    st.hud_opened = false;
                     st.cancel_turn_and_drop_lease(DivePhase::Idle, None);
                     st.clear_overlays();
+                    let _ = st.events_tx.send(DaemonEvent::HudVisibility { visible: false });
                 }
-                let _ = st.events_tx.send(DaemonEvent::HudVisibility { visible: vis });
                 vis
             };
             if !visible {
@@ -668,21 +757,18 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
         }
         ClientRequest::HudShow => {
             let mut st = shared.lock().await;
-            st.hud_visible = true;
-            let _ = st
-                .events_tx
-                .send(DaemonEvent::HudVisibility { visible: true });
+            st.open_hud(DaemonEvent::HudVisibility { visible: true });
             DaemonReply::ok_payload(json!({ "visible": true }))
         }
         ClientRequest::HudSettings => {
             let mut st = shared.lock().await;
-            st.hud_visible = true;
-            let _ = st.events_tx.send(DaemonEvent::HudOpenSettings);
+            st.open_hud(DaemonEvent::HudOpenSettings);
             DaemonReply::ok_payload(json!({ "visible": true, "settings": true }))
         }
         ClientRequest::HudHide => {
             let mut st = shared.lock().await;
             st.hud_visible = false;
+            st.hud_opened = false;
             let _ = st
                 .events_tx
                 .send(DaemonEvent::HudVisibility { visible: false });
@@ -830,34 +916,54 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             coord_space,
         } => execute_mcp_act_batch(shared, ops, reason, coord_space).await,
         ClientRequest::McpSteps { steps, reason, coord_space } => {
-            let report = run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await;
-            let payload = report_payload(&report, true);
-            DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
+            run_batch(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await
         }
-        ClientRequest::McpWindowAction { action } => {
-            let comp = {
-                let st = shared.lock().await;
-                if !st.config.enabled {
-                    // "Off: only looks" holds for windows too (R3-D1).
-                    return DaemonReply::err(DIVE_OFF);
-                }
-                if st.status.mode != DiveMode::Act {
-                    return DaemonReply::err("window actions need Act mode: Guide only looks");
-                }
-                st.comp.clone()
-            };
-            if !is_allowed_window_action(&action) {
-                trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
-                return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
-            }
-            match comp.send_action(action).await {
-                Ok(()) => DaemonReply::ok(),
-                Err(err) => DaemonReply::err(format!("lume-comp window action failed: {err}")),
-            }
-        }
+        ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
         ClientRequest::McpOpen { url, app, args } => {
             execute_mcp_open(shared, url, app, args).await
         }
+    }
+}
+
+/// A batch of steps of a typed prompt or of an MCP client. With the Dive off it is refused before
+/// anything is aimed, so the user reads that it is off and not that a button was not found.
+async fn run_batch(
+    shared: &Arc<Mutex<SharedState>>,
+    steps: &[serde_json::Value],
+    reason: Option<String>,
+    coord_space: Option<&str>,
+    actor: Actor,
+) -> DaemonReply {
+    {
+        let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return DaemonReply::err(st.refuse_off());
+        }
+    }
+    let report = run_steps(shared, steps, reason, coord_space, actor).await;
+    let payload = report_payload(&report, true);
+    DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
+}
+
+async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
+    let comp = {
+        let mut st = shared.lock().await;
+        if !st.config.enabled {
+            // "Off: only looks" holds for windows too (R3-D1).
+            return DaemonReply::err(st.refuse_off());
+        }
+        if st.status.mode != DiveMode::Act {
+            return DaemonReply::err("window actions need Act mode: Guide only looks");
+        }
+        st.comp.clone()
+    };
+    if !is_allowed_window_action(&action) {
+        trace::emit("window.refused", json!({ "action": format!("{action:?}").chars().take(80).collect::<String>() }));
+        return DaemonReply::err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows");
+    }
+    match comp.send_action(action).await {
+        Ok(()) => DaemonReply::ok(),
+        Err(err) => DaemonReply::err(format!("lume-comp window action failed: {err}")),
     }
 }
 
@@ -882,14 +988,14 @@ async fn execute_mcp_open(
 ) -> DaemonReply {
     let epoch = task_gen(shared).await;
     let config_snapshot = {
-        let st = shared.lock().await;
+        let mut st = shared.lock().await;
         if st.status.mode != DiveMode::Act {
             return DaemonReply::err(
                 "dive_open denied: currently in Guide mode. Switch the HUD to Act mode to open apps or URLs.",
             );
         }
         if !st.config.enabled {
-            return DaemonReply::err(DIVE_OFF);
+            return DaemonReply::err(st.refuse_off());
         }
         if !st.may_act(epoch) {
             return DaemonReply::err(STOPPED);
@@ -1054,7 +1160,7 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
     }
     let speak_cfg = {
         let mut st = shared.lock().await;
-        st.status.voice_reply.then(|| {
+        st.config.speaks().then(|| {
             let (tts_tx, tts_rx) = watch::channel(false);
             if let Some(prev) = st.tts_cancel.replace(tts_tx) {
                 let _ = prev.send(true);
@@ -1076,23 +1182,61 @@ pub(crate) async fn spawn_tts_if_enabled(shared: &Arc<Mutex<SharedState>>, text:
     }
 }
 
+/// The answer of a turn that was refused control because the Dive is off: that it did not act and
+/// how to turn it on, after whatever the model said.
+fn with_off_notice(answer: &str) -> String {
+    if answer.is_empty() || answer.contains(DIVE_OFF) {
+        return OFF_NOTICE.to_string();
+    }
+    format!("{answer}\n\n{OFF_NOTICE}")
+}
+
+/// Ends a typed prompt: its answer goes to the HUD and to the trace. Returns the answer and whether
+/// it went well, or nothing when a newer prompt took its place meanwhile.
+fn end_text_turn(st: &mut SharedState, seq: u64, ok: bool, summary: String) -> Option<(bool, String)> {
+    if st.prompt_seq != seq {
+        return None;
+    }
+    let refused = std::mem::take(&mut st.refused_off);
+    let (ok, summary) = if refused { (false, with_off_notice(&summary)) } else { (ok, summary) };
+    st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
+    st.status.last_message = Some(summary.clone());
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok, summary: summary.clone() });
+    let text = trace::answer_without_typing(&summary);
+    let outcome = match () {
+        () if refused => "refused",
+        () if ok => "completed",
+        () if summary == CANCELLED => "cancelled",
+        () => "error",
+    };
+    trace::emit("assistant.reply", json!({ "ok": ok, "text": text, "error": (!ok).then_some(&text) }));
+    trace::end_turn(outcome);
+    Some((ok, summary))
+}
+
+/// [`end_text_turn`] of a turn that ran a model: it gives the controls back too.
+async fn end_model_turn(shared: &Arc<Mutex<SharedState>>, seq: u64, ok: bool, summary: String) -> Option<(bool, String)> {
+    let mut st = shared.lock().await;
+    if st.prompt_seq == seq {
+        st.active_cancel = None;
+        st.lease = None;
+        st.status.lease_active = false;
+    }
+    end_text_turn(&mut st, seq, ok, summary)
+}
+
 async fn finish_reflex_turn(
     shared: &Arc<Mutex<SharedState>>,
+    seq: u64,
     ok: bool,
     summary: String,
     already_spoke: bool,
 ) -> DaemonReply {
+    let ended = end_text_turn(&mut *shared.lock().await, seq, ok, summary);
+    if let Some((true, summary)) = ended
+        && !already_spoke
     {
-        let mut st = shared.lock().await;
-        st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
-        st.status.last_message = Some(summary.clone());
-        st.broadcast_status();
-        let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-            ok,
-            summary: summary.clone(),
-        });
-    }
-    if ok && !already_spoke {
         spawn_tts_if_enabled(shared, summary).await;
     }
     let st = shared.lock().await;
@@ -1105,9 +1249,16 @@ async fn start_prompt_turn(
     mode_override: Option<DiveMode>,
     engine_override: Option<DiveEngine>,
 ) -> DaemonReply {
-    trace::begin_turn("prompt");
-    trace::emit("prompt.received", json!({ "text": prompt }));
-    shared.lock().await.turn_guard = TurnGuard::default();
+    let seq = {
+        let mut st = shared.lock().await;
+        st.prompt_seq += 1;
+        st.refused_off = false;
+        st.turn_guard = TurnGuard::default();
+        // Under the lock, so what an older prompt still says never lands in this turn.
+        trace::begin_turn("prompt");
+        trace::emit("prompt.received", json!({ "text": prompt }));
+        st.prompt_seq
+    };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
     let (config, engine, mode, wm_state, conv_id, route, cancel_rx, worker_pool, screen_cache) = {
         let comp = { shared.lock().await.comp.clone() };
@@ -1136,6 +1287,7 @@ async fn start_prompt_turn(
         st.last_turn_at = Some(Instant::now());
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
+        trace::emit("turn.routed", routed(&route, &st));
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip + PARALLEL TTS!
         match route {
@@ -1168,7 +1320,7 @@ async fn start_prompt_turn(
                 } else {
                     exec_res.error.unwrap_or_else(|| "Action failed".into())
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, seq, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::Steps { steps, badge, reply }) => {
                 st.status.phase = DivePhase::Acting;
@@ -1180,7 +1332,7 @@ async fn start_prompt_turn(
                 tokio::spawn(async move {
                     let report = run_steps(&shared, &steps, Some(badge), None, Actor::Voice).await;
                     let summary = report.error.clone().unwrap_or(reply);
-                    finish_reflex_turn(&shared, report.ok(), summary, false).await;
+                    finish_reflex_turn(&shared, seq, report.ok(), summary, false).await;
                 });
                 return DaemonReply::ok_status(status);
             }
@@ -1232,7 +1384,7 @@ async fn start_prompt_turn(
                 } else {
                     err_msg.unwrap_or_else(|| format!("Failed to open {display_name}"))
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, seq, ok, summary, true).await;
             }
             RouteDecision::Reflex(ReflexAction::FocusedWindow { kind, badge, reply }) => {
                 let comp = st.comp.clone();
@@ -1262,6 +1414,7 @@ async fn start_prompt_turn(
                 let Some(id) = focused_id else {
                     return finish_reflex_turn(
                         shared,
+                        seq,
                         false,
                         "No focused window.".into(),
                         false,
@@ -1279,7 +1432,7 @@ async fn start_prompt_turn(
                     Ok(()) => (true, reply),
                     Err(err) => (false, format!("Window action failed: {err}")),
                 };
-                return finish_reflex_turn(shared, ok, summary, true).await;
+                return finish_reflex_turn(shared, seq, ok, summary, true).await;
             }
             _ => {}
         }
@@ -1352,6 +1505,7 @@ async fn start_prompt_turn(
         if tier == ExecutionTier::Fast && engine == DiveEngine::Claude {
             run_claude_skydive_loop(
                 shared_clone,
+                seq,
                 worker_pool,
                 screen_cache,
                 config,
@@ -1379,6 +1533,9 @@ async fn start_prompt_turn(
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
+            if st.prompt_seq != seq {
+                break;
+            }
             match ev {
                 TurnEvent::SessionId(cid) => {
                     st.agy_conversation_id = Some(cid);
@@ -1387,21 +1544,12 @@ async fn start_prompt_turn(
                     let _ = st.events_tx.send(DaemonEvent::AssistantDelta { text });
                 }
                 TurnEvent::Step(step) => {
+                    trace::emit("model.step", json!({ "kind": step.kind, "detail": step.detail }));
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
                 TurnEvent::Finished { ok, summary } => {
-                    st.active_cancel = None;
-                    st.lease = None;
-                    st.status.lease_active = false;
-                    st.status.phase = if ok { DivePhase::Idle } else { DivePhase::Error };
-                    st.status.last_message = Some(summary.clone());
-                    st.broadcast_status();
-                    let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-                        ok,
-                        summary: summary.clone(),
-                    });
                     drop(st);
-                    if ok {
+                    if let Some((true, summary)) = end_model_turn(&shared_clone, seq, ok, summary).await {
                         spawn_tts_if_enabled(&shared_clone, summary).await;
                     }
                     break;
@@ -1414,11 +1562,32 @@ async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// How a typed prompt is answered, for the trace: by which model, or by none (a reflex).
+fn routed(route: &RouteDecision, st: &SharedState) -> serde_json::Value {
+    let (engine, config) = (st.status.engine, &st.config);
+    let (fast, deep) = match engine {
+        DiveEngine::Gemini => (&config.gemini_model, &config.gemini_smart_model),
+        DiveEngine::Claude => (&config.claude_model, &config.claude_smart_model),
+    };
+    let (tier, model, reason) = match route {
+        RouteDecision::Reflex(_) => ("reflex", None, None),
+        RouteDecision::Fast { reason } => ("fast", fast.as_deref(), Some(reason)),
+        RouteDecision::Deep { reason } => ("deep", deep.as_deref().or(fast.as_deref()), Some(reason)),
+    };
+    let engine = (tier != "reflex").then_some(engine);
+    json!({
+        "tier": tier, "engine": engine, "model": model, "reason": reason,
+        "mode": st.status.mode, "enabled": config.enabled,
+    })
+}
+
 /// Skydive-style 1-roundtrip inline-vision execution loop on the pre-warmed Claude worker:
 /// captures screen (0ms cache hit if speculative capture finished), sends base64 JPEG inline,
 /// gets compact JSON plan in ~1.9s, and executes actions + ElevenLabs TTS IN PARALLEL!
+#[allow(clippy::too_many_arguments)]
 async fn run_claude_skydive_loop(
     shared: Arc<Mutex<SharedState>>,
+    seq: u64,
     worker_pool: WarmWorkerPool,
     screen_cache: ScreenCache,
     config: DiveConfig,
@@ -1433,7 +1602,7 @@ async fn run_claude_skydive_loop(
     for step_idx in 0..5usize {
         if *cancel_rx.borrow() {
             overall_ok = false;
-            final_say = "Cancelled by user.".into();
+            final_say = CANCELLED.into();
             break;
         }
 
@@ -1485,6 +1654,7 @@ async fn run_claude_skydive_loop(
             }
         };
 
+        let asked = Instant::now();
         let plan = match worker_pool
             .run_claude_inline_vision_step(
                 &config,
@@ -1505,6 +1675,20 @@ async fn run_claude_skydive_loop(
                 break;
             }
         };
+
+        if shared.lock().await.prompt_seq != seq {
+            return;
+        }
+        trace::emit(
+            "model.plan",
+            json!({
+                "step": step_idx,
+                "ms": asked.elapsed().as_millis() as u64,
+                "say": plan.say.as_deref().map(trace::answer_without_typing),
+                "reason": plan.reason,
+                "continue": plan.continue_loop,
+            }),
+        );
 
         // Start speaking IMMEDIATELY in parallel while executing desktop ops!
         if let Some(ref say) = plan.say
@@ -1531,43 +1715,39 @@ async fn run_claude_skydive_loop(
 
         // Stop or Esc twice while the model answered: nothing it planned happens.
         let epoch = task_gen(&shared).await;
-        if *cancel_rx.borrow() || !shared.lock().await.may_act(epoch) {
+        // Guide mode does not act either, but its answer stands.
+        if *cancel_rx.borrow() || shared.lock().await.halt.load(Ordering::Acquire) != epoch {
             overall_ok = false;
-            final_say = "Cancelled by user.".into();
+            final_say = CANCELLED.into();
             break;
         }
 
         // Execute window action / open app / pointer+keyboard ops in Act mode
         let mut mutated_ui = false;
         if mode == DiveMode::Act {
+            let mut replies = Vec::new();
             if let Some(ref open) = plan.open {
-                let _ = execute_mcp_open(
-                    &shared,
-                    open.url.clone(),
-                    open.app.clone(),
-                    open.args.clone(),
-                )
-                .await;
-                mutated_ui = true;
+                let arguments = json!({ "app": open.app, "url": open.url });
+                let work = execute_mcp_open(&shared, open.url.clone(), open.app.clone(), open.args.clone());
+                replies.push(traced("dive_open", &arguments, work).await);
             }
             if let Some(ref win_val) = plan.window
                 && let Ok(act) = serde_json::from_value::<lume_wm::WmAction>(win_val.clone())
-                && is_allowed_window_action(&act)
                 && shared.lock().await.may_act(epoch)
             {
-                let comp = { shared.lock().await.comp.clone() };
-                let _ = comp.send_action(act).await;
-                mutated_ui = true;
+                replies.push(traced("dive_window_action", win_val, execute_window_action(&shared, act)).await);
             }
-            if !plan.ops.is_empty() {
-                let res =
-                    run_steps(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice).await;
-                mutated_ui = true;
-                if let Some(err) = res.error {
-                    overall_ok = false;
-                    final_say = err;
-                    break;
-                }
+            if !plan.ops.is_empty() && replies.iter().all(|r| r.ok) {
+                let arguments = json!({ "steps": plan.ops, "reason": plan.reason });
+                let work = run_batch(&shared, &plan.ops, plan.reason.clone(), Some("capture"), Actor::Voice);
+                replies.push(traced("dive_act_batch", &arguments, work).await);
+            }
+            mutated_ui = !replies.is_empty();
+            // What could not be done is the answer, never the confirmation written before trying.
+            if let Some(failed) = replies.into_iter().find(|r| !r.ok) {
+                overall_ok = false;
+                final_say = failed.error.unwrap_or_else(|| "Action failed".into());
+                break;
             }
         }
 
@@ -1590,26 +1770,10 @@ async fn run_claude_skydive_loop(
         };
     }
 
+    if let Some((true, words)) = end_model_turn(&shared, seq, overall_ok, final_say).await
+        && !spoke_early
     {
-        let mut st = shared.lock().await;
-        st.active_cancel = None;
-        st.lease = None;
-        st.status.lease_active = false;
-        st.status.phase = if overall_ok {
-            DivePhase::Idle
-        } else {
-            DivePhase::Error
-        };
-        st.status.last_message = Some(final_say.clone());
-        st.broadcast_status();
-        let _ = st.events_tx.send(DaemonEvent::TurnFinished {
-            ok: overall_ok,
-            summary: final_say.clone(),
-        });
-    }
-
-    if overall_ok && !spoke_early {
-        spawn_tts_if_enabled(&shared, final_say).await;
+        spawn_tts_if_enabled(&shared, words).await;
     }
 }
 
@@ -1819,6 +1983,13 @@ pub(crate) const STOPPED: &str = "refused: stopped by the user";
 pub(crate) const DIVE_OFF: &str =
     "refused: the Dive is off; the user turns it on in the HUD settings (Control)";
 
+/// What the user reads after a turn that got [`DIVE_OFF`].
+const OFF_NOTICE: &str = "The Dive is off, so it did not act on the screen. To turn it on, open the settings \
+     (the sliders icon) and click \"Off: only looks\" in Control.";
+
+/// What asking for voice gets while `voice_enabled` is off.
+const VOICE_OFF: &str = "Voice is off for now: type to the Dive instead.";
+
 /// The generation of the running task, or the current one outside a task.
 pub(crate) async fn task_gen(shared: &Arc<Mutex<SharedState>>) -> u64 {
     match TASK_GEN.try_with(|g| *g) {
@@ -1890,7 +2061,7 @@ pub(crate) async fn take_lease(shared: &Arc<Mutex<SharedState>>) -> io::Result<D
     let (held, socket) = {
         let mut st = shared.lock().await;
         if !st.config.enabled {
-            return Err(io::Error::other(DIVE_OFF));
+            return Err(io::Error::other(st.refuse_off()));
         }
         if !st.may_act(epoch) {
             return Err(io::Error::other(STOPPED));
@@ -2058,6 +2229,10 @@ async fn send_event(writer: &mut tokio::net::unix::OwnedWriteHalf, event: &Daemo
 async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     let (config, mic_gate, stop_rx, realtime) = {
         let mut st = shared.lock().await;
+        // The one door to the microphone and to ElevenLabs, whoever asks.
+        if !st.config.voice_enabled {
+            return DaemonReply::err(VOICE_OFF);
+        }
         st.status.elevenlabs_ready = resolve_elevenlabs_key().is_some();
         if !st.status.elevenlabs_ready {
             st.broadcast_status();
@@ -2768,6 +2943,200 @@ mod tests {
         wm.windows.iter_mut().for_each(|w| w.focused = false);
         assert!(input_target(&wm, &config, &bare[0]).unwrap_err().contains("no focused window"));
         assert_eq!(input_target(&wm, &config, &[]), Ok(None));
+    }
+
+    /// The trace and its open turn belong to the whole process: one test with prompts at a time.
+    static PROMPTS: Mutex<()> = Mutex::const_new(());
+
+    /// Starts the trace in a folder of this run, and reads what is in it.
+    fn traced_events() -> Vec<Value> {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("lume-dived-trace-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            trace::init_in(dir.clone());
+            dir
+        });
+        let files = fs::read_dir(dir).into_iter().flatten().flatten();
+        let text: String = files.filter_map(|f| fs::read_to_string(f.path()).ok()).collect();
+        text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    }
+
+    /// A Gemini CLI that answers `reply` once the file it waits for exists.
+    fn fake_brain(name: &str, reply: &str) -> (String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lume-dived-brain-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (bin, go) = (dir.join("agy"), dir.join("go"));
+        let _ = fs::remove_file(&go);
+        let result = json!({ "event": "result", "result": { "status": "SUCCESS", "response": reply } });
+        let script = format!(
+            "#!/bin/sh\n[ \"$1\" = mcp ] && exit 0\necho '{{\"event\":\"init\"}}'\nwhile read -r line; do\n\
+             while [ ! -e '{}' ]; do sleep 0.02; done\necho '{result}'\ndone\n",
+            go.display()
+        );
+        // Copied by a child: a file this process has just written can be busy when it is run.
+        let draft = dir.join("agy.sh");
+        fs::write(&draft, script).unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(std::process::Command::new("cp").arg("-p").args([&draft, &bin]).status().unwrap().success());
+        (bin.display().to_string(), go)
+    }
+
+    async fn finished(events: &mut broadcast::Receiver<DaemonEvent>) -> (bool, String) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(20), events.recv()).await;
+            match event.expect("the turn ends") {
+                Ok(DaemonEvent::TurnFinished { ok, summary }) => return (ok, summary),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(err) => panic!("{err}"),
+            }
+        }
+    }
+
+    async fn ask(shared: &Arc<Mutex<SharedState>>, text: &str) {
+        let prompt = ClientRequest::Prompt { text: text.into(), mode: None, engine: None };
+        assert!(dispatch_request(prompt, shared).await.ok);
+    }
+
+    #[tokio::test]
+    async fn no_request_starts_the_voice_while_it_is_off() {
+        let (sock, _) = fake_comp("voice", "ok");
+        let shared = acting(&sock);
+        {
+            let mut st = shared.lock().await;
+            // The user's own choices from before: they stay, and change nothing.
+            st.config.voice_reply = true;
+            st.config.voice_provider = VoiceProvider::ElevenRealtime;
+        }
+        for ask in [
+            ClientRequest::VoiceStart,
+            ClientRequest::VoiceToggle,
+            ClientRequest::SetVoiceReply { enabled: true },
+            ClientRequest::SetVoiceReply { enabled: false },
+        ] {
+            let reply = dispatch_request(ask.clone(), &shared).await;
+            assert_eq!(reply.error.as_deref(), Some(VOICE_OFF), "{ask:?}");
+        }
+        spawn_tts_if_enabled(&shared, "nada".into()).await;
+        let st = shared.lock().await;
+        assert!(st.config.voice_reply, "the saved choice was not touched");
+        assert!(!st.status.voice_listening && st.voice_stop.is_none());
+        assert!(st.brain_tx.is_none() && st.realtime_input.is_none());
+        assert!(st.tts_cancel.is_none(), "nothing is read aloud");
+        drop(st);
+        let config = DiveConfig { voice_reply: true, ..DiveConfig::default() };
+        let fresh = SharedState::new(config, broadcast::channel(1).0);
+        assert!(!fresh.status.voice_reply && !fresh.status.elevenlabs_ready);
+    }
+
+    #[tokio::test]
+    async fn the_first_toggle_opens_the_prompt_and_a_starting_hud_hears_of_it() {
+        let (sock, _) = fake_comp("hud", "ok");
+        let shared = acting(&sock);
+        let toggle = || dispatch_request(ClientRequest::HudToggle, &shared);
+        assert!(shared.lock().await.hud_visible, "the pill of the login");
+        // nobody listens yet: kept for the HUD that is starting
+        assert_eq!(toggle().await.payload.unwrap()["visible"], true);
+        assert_eq!(shared.lock().await.hud_pending.take(), Some(DaemonEvent::HudVisibility { visible: true }));
+        let mut events = shared.lock().await.events_tx.subscribe();
+        assert_eq!(toggle().await.payload.unwrap()["visible"], false);
+        assert_eq!(toggle().await.payload.unwrap()["visible"], true);
+        assert!(shared.lock().await.hud_pending.is_none());
+        let mut seen = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let DaemonEvent::HudVisibility { visible } = event {
+                seen.push(visible);
+            }
+        }
+        assert_eq!(seen, [false, true]);
+    }
+
+    #[tokio::test]
+    async fn a_typed_turn_is_whole_in_the_trace_and_never_what_it_types() {
+        let _one = PROMPTS.lock().await;
+        traced_events();
+        let (sock, _) = fake_comp("typed", "ok");
+        let shared = acting(&sock);
+        let (bin, go) = fake_brain("typed", "Escrevi no campo.");
+        shared.lock().await.config.agy_bin = Some(bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        ask(&shared, "qual a capital da França, turno um?").await;
+        // what the model asks through MCP meanwhile
+        let steps = vec![json!({ "type": "type_text", "text": "s3gr3do-digitado" })];
+        dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared).await;
+        let open = ClientRequest::McpOpen { url: None, app: Some("not-an-app".into()), args: vec![] };
+        assert!(!dispatch_request(open, &shared).await.ok);
+        fs::write(&go, "").unwrap();
+        assert_eq!(finished(&mut events).await, (true, "Escrevi no campo.".into()));
+
+        let mut turn = Vec::new();
+        for _ in 0..100 {
+            let all = traced_events();
+            assert!(!all.iter().any(|e| e.to_string().contains("s3gr3do")), "typed text in the trace");
+            let id = all.iter().find(|e| e["text"] == "qual a capital da França, turno um?").map(|e| e["turn"].clone());
+            turn = all.into_iter().filter(|e| Some(&e["turn"]) == id.as_ref()).collect();
+            if turn.iter().any(|e| e["ev"] == "turn.summary") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let event = |ev: &str| turn.iter().find(|e| e["ev"] == ev).unwrap_or_else(|| panic!("no {ev}: {turn:?}"));
+        assert_eq!(event("turn.routed")["model"], "gemini-4-hydrogen-low");
+        assert_eq!(event("turn.routed")["tier"], "fast");
+        let calls: Vec<&Value> = turn.iter().filter(|e| e["ev"] == "tool.call").collect();
+        assert!(calls.iter().any(|c| c["tool"] == "dive_act_batch" && c.to_string().contains("redacted")), "{calls:?}");
+        let failed = turn.iter().find(|e| e["ev"] == "tool.result" && e["tool"] == "dive_open").unwrap();
+        assert!(failed["output"]["error"].is_string() && failed["ms"].is_u64(), "{failed}");
+        assert_eq!(event("assistant.reply")["text"], "Escrevi no campo.");
+        let summary = event("turn.summary");
+        assert_eq!(summary["outcome"], "completed");
+        assert_eq!(summary["heard"], "qual a capital da França, turno um?");
+        assert_eq!(summary["model"], "gemini-4-hydrogen-low");
+        assert_eq!(summary["reply"], "Escrevi no campo.");
+        assert!(summary["total_ms"].is_u64() && summary["to_first_reply_ms"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn an_off_dive_says_so_and_how_to_turn_it_on() {
+        let _one = PROMPTS.lock().await;
+        let (sock, seen) = fake_comp("notice", "ok");
+        let shared = acting(&sock);
+        let (bin, go) = fake_brain("notice", "Pronto, abri.");
+        {
+            let mut st = shared.lock().await;
+            st.config.agy_bin = Some(bin);
+            st.config.enabled = false;
+        }
+        let mut events = shared.lock().await.events_tx.subscribe();
+        ask(&shared, "que app você abre?").await;
+        let steps = vec![json!({ "type": "click", "target": "a button" })];
+        let act = ClientRequest::McpSteps { steps, reason: None, coord_space: None };
+        assert_eq!(dispatch_request(act, &shared).await.error.as_deref(), Some(DIVE_OFF));
+        fs::write(&go, "").unwrap();
+        let (ok, answer) = finished(&mut events).await;
+        assert!(!ok, "a refusal never looks like success");
+        assert!(answer.starts_with("Pronto, abri.") && answer.ends_with(OFF_NOTICE), "{answer}");
+        assert!(!seen.lock().unwrap().iter().any(|r| r["op"] == "dive_input" || r["op"] == "dive_acquire"));
+        // the next turn, without a refusal, has a plain answer
+        ask(&shared, "e agora, tudo bem?").await;
+        assert_eq!(finished(&mut events).await, (true, "Pronto, abri.".into()));
+        assert_eq!(with_off_notice(DIVE_OFF), OFF_NOTICE);
+    }
+
+    #[tokio::test]
+    async fn an_older_prompt_does_not_end_the_newer_one() {
+        let _one = PROMPTS.lock().await;
+        let (sock, _) = fake_comp("newer", "ok");
+        let shared = acting(&sock);
+        let (bin, go) = fake_brain("newer", "A segunda.");
+        shared.lock().await.config.agy_bin = Some(bin);
+        let mut events = shared.lock().await.events_tx.subscribe();
+        ask(&shared, "pergunta um").await;
+        ask(&shared, "pergunta dois").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        fs::write(&go, "").unwrap();
+        assert_eq!(finished(&mut events).await, (true, "A segunda.".into()));
+        assert!(events.try_recv().is_err(), "the first one ended without a word");
     }
 
     #[test]

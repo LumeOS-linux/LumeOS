@@ -10,7 +10,7 @@ use std::time::Duration;
 use cosmic::iced::widget::canvas::{self, Geometry};
 use cosmic::iced::{Event, Point, Rectangle, Size, Vector, mouse, window};
 
-use crate::{Msg, PILL_H, SETTINGS_H, SETTINGS_W};
+use crate::{ANSWER_MAX_H, GAP, Msg, PILL_H, PROMPT_H, SETTINGS_H, SETTINGS_W};
 
 /// Room around the pill and the cards for their shadows.
 const SHADOW: f32 = 28.0;
@@ -19,13 +19,27 @@ pub const TOP: f32 = 16.0;
 pub const WIDTH: f32 = SETTINGS_W + 2.0 * SHADOW;
 /// The pill with a two line speech bubble under it.
 const COMPACT: Size = Size::new(WIDTH, 156.0);
+/// The pill, the prompt and the longest answer.
+const TALK: Size = Size::new(WIDTH, TOP + PILL_H + GAP + PROMPT_H + GAP + ANSWER_MAX_H + SHADOW);
 const EXPANDED: Size = Size::new(WIDTH, TOP + PILL_H + 10.0 + SETTINGS_H + 56.0 + SHADOW + 12.0);
 
 /// Pointer positions arrive at the rate of the mouse, up to 1000 per second. No monitor needs that.
 pub const MOVE_EVERY: Duration = Duration::from_millis(6);
 
-pub const fn size(settings_open: bool) -> Size {
-    if settings_open { EXPANDED } else { COMPACT }
+/// What is under the pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    Nothing,
+    Talk,
+    Settings,
+}
+
+pub const fn size(under: Under) -> Size {
+    match under {
+        Under::Nothing => COMPACT,
+        Under::Talk => TALK,
+        Under::Settings => EXPANDED,
+    }
 }
 
 /// One surface showing the pill.

@@ -52,6 +52,9 @@ struct TurnState {
     started: Option<Instant>,
     origin: String,
     heard: String,
+    /// Who answers a typed prompt, and the answer.
+    model: String,
+    reply: String,
     speech_stopped: Option<Instant>,
     first_tool: Option<Instant>,
     first_input: Option<Instant>,
@@ -87,7 +90,10 @@ fn file_for_today(dir: &Path) -> PathBuf {
 
 /// Starts the background writer. Safe to skip (CLI modes, tests): `emit` is then a no-op.
 pub fn init() {
-    let dir = trace_dir();
+    init_in(trace_dir());
+}
+
+pub(crate) fn init_in(dir: PathBuf) {
     if let Err(err) = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
         log::warn!("trace disabled: cannot create {}: {err}", dir.display());
         return;
@@ -198,8 +204,10 @@ pub fn end_turn(outcome: &str) {
             "origin": turn.origin,
             "outcome": outcome,
             "heard": turn.heard,
+            "model": turn.model,
+            "reply": turn.reply,
             "total_ms": turn.started.map(|s| s.elapsed().as_millis() as u64),
-            // All three are measured from the moment the user stopped speaking.
+            // All three are measured from the moment the user stopped speaking, or sent the prompt.
             "to_first_tool_ms": since_speech(turn.first_tool),
             "to_first_input_ms": since_speech(turn.first_input),
             "to_first_reply_ms": since_speech(turn.first_reply),
@@ -330,7 +338,9 @@ fn note_event(turn: &mut TurnState, ev: &str, f: &Value) {
         "input.sent" => {
             turn.first_input.get_or_insert(now);
         }
+        "turn.routed" => turn.model = f["model"].as_str().unwrap_or_default().to_string(),
         "assistant.reply" => {
+            turn.reply = f["text"].as_str().unwrap_or_default().to_string();
             turn.first_reply.get_or_insert(now);
         }
         "aim.resolved" | "aim.failed" => turn.aims.push(json!({

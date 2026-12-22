@@ -17,6 +17,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
+/// The answer of a turn that the user stopped.
+pub(crate) const CANCELLED: &str = "Cancelled by user.";
+
 static AGY_MCP_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Execution tier selected by the complexity router.
@@ -158,6 +161,8 @@ pub(crate) fn build_prompt_envelope(
         }
     };
 
+    let spoken = if config.speaks() { "spoken " } else { "" };
+
     let aliases_note = if config.app_aliases.is_empty() {
         String::new()
     } else {
@@ -174,7 +179,7 @@ pub(crate) fn build_prompt_envelope(
          You are Lume Dive, LumeOS's real-time native desktop co-pilot.\n\
          {tier_note}\n\
          {mode_rules}{aliases_note}\n\
-         Keep your final reply to 1 short spoken sentence in the user's language.\n\
+         Keep your final reply to 1 short {spoken}sentence in the user's language.\n\
          </lume_dive_system>\n\
          <desktop_state>\n\
          {desktop}\
@@ -410,7 +415,7 @@ pub async fn run_subscription_turn(
         let _ = tx
             .send(TurnEvent::Finished {
                 ok: false,
-                summary: "Cancelled by user.".to_string(),
+                summary: CANCELLED.to_string(),
             })
             .await;
         return;
@@ -603,6 +608,19 @@ pub(crate) async fn process_stream_json_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_reply_is_not_asked_for_as_speech() {
+        let mut config = DiveConfig::default();
+        let ask = |c: &DiveConfig| {
+            build_prompt_envelope("oi", DiveMode::Act, ExecutionTier::Fast, c, &WmState::default(), false)
+        };
+        assert!(ask(&config).contains("reply to 1 short sentence in"));
+        config.voice_reply = true;
+        assert!(ask(&config).contains("reply to 1 short sentence in"));
+        config.voice_enabled = true;
+        assert!(ask(&config).contains("reply to 1 short spoken sentence in"));
+    }
 
     #[tokio::test]
     async fn parses_agy_step_update_and_result_events() {

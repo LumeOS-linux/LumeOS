@@ -27,7 +27,7 @@ use cosmic::iced::{
     Alignment, Background, Border, Color, Event, Length, Padding, Point, Rectangle, Shadow, Size,
     Subscription, Vector, event, mouse, time, window,
 };
-use cosmic::widget::{Canvas, mouse_area, svg, text_input};
+use cosmic::widget::{Canvas, mouse_area, scrollable, svg, text_input};
 use cosmic::{Application, Element, executor};
 use lume_dive_core::config::{AppAlias, DiveConfig, DiveEngine, REALTIME_MODELS, VoiceProvider};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
@@ -40,13 +40,26 @@ type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 use canvas::GuideCanvas;
 use ipc::{DaemonSignal, daemon_subscription, send_request};
 use orb::{PillIconKind, VoiceWave, svg_handle};
-use panel::{Drag, HoldCursor, Panel};
+use panel::{Drag, HoldCursor, Panel, Under};
 
 const PILL_H: f32 = 40.0;
 const SETTINGS_W: f32 = 468.0;
 const SETTINGS_H: f32 = 550.0;
+/// What the settings card is shorter by without its four voice rows.
+const VOICE_ROWS_H: f32 = 140.0;
 const BUBBLE_MAX_W: f32 = 420.0;
 const BUBBLE_TTL: Duration = Duration::from_secs(9);
+/// Between the pill and the cards under it.
+const GAP: f32 = 8.0;
+const PROMPT_H: f32 = 52.0;
+/// A longer answer scrolls.
+const ANSWER_MAX_H: f32 = 320.0;
+const ANSWER_LINE_H: f32 = 18.0;
+const ANSWER_PAD: f32 = 14.0;
+/// Characters that surely fit in one line of an answer.
+const ANSWER_COLS: usize = 50;
+/// How long a prompt waits for the window to have the keyboard back, at most.
+const SEND_LATEST: Duration = Duration::from_millis(500);
 /// Time for a new surface to reach the screen before the one it replaces goes away.
 const HANDOVER: Duration = Duration::from_millis(30);
 /// Guide surfaces outlive their last item this long, since a turn draws many in a row.
@@ -101,6 +114,17 @@ fn send_sync_cli_request(req: &ClientRequest) -> bool {
     stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
 }
 
+/// Starts the services and asks again until the daemon hears it.
+fn start_and_request(req: &ClientRequest) {
+    ensure_systemd_services_started();
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if send_sync_cli_request(req) {
+            return;
+        }
+    }
+}
+
 fn ensure_systemd_services_started() {
     let _ = StdCommand::new("systemctl")
         .args(["--user", "start", "lume-dived.service", "lume-dive.service"])
@@ -119,26 +143,32 @@ fn main() -> cosmic::iced::Result {
         match cmd {
             "toggle" => {
                 if !send_sync_cli_request(&ClientRequest::HudToggle) {
-                    ensure_systemd_services_started();
+                    start_and_request(&ClientRequest::HudShow);
                 }
                 return Ok(());
             }
             "show" => {
                 if !send_sync_cli_request(&ClientRequest::HudShow) {
-                    ensure_systemd_services_started();
+                    start_and_request(&ClientRequest::HudShow);
                 }
                 return Ok(());
             }
             "open" | "settings" => {
                 if !send_sync_cli_request(&ClientRequest::HudSettings) {
-                    ensure_systemd_services_started();
-                    std::thread::sleep(Duration::from_millis(450));
-                    let _ = send_sync_cli_request(&ClientRequest::HudSettings);
+                    start_and_request(&ClientRequest::HudSettings);
                 }
                 return Ok(());
             }
             "hide" | "close" => {
                 let _ = send_sync_cli_request(&ClientRequest::HudHide);
+                return Ok(());
+            }
+            // The shortcut of the voice brings the prompt while voice is off.
+            "voice" if !DiveConfig::load().voice_enabled => {
+                eprintln!("Voice is off for now: type to the Dive instead.");
+                if !send_sync_cli_request(&ClientRequest::HudShow) {
+                    start_and_request(&ClientRequest::HudShow);
+                }
                 return Ok(());
             }
             "voice" => {
@@ -176,6 +206,8 @@ enum Msg {
     Daemon(DaemonSignal),
     PromptChanged(String),
     SubmitPrompt,
+    /// The prompt goes to the daemon now, if it did not go yet.
+    SendPrompt,
     SelectEngine(DiveEngine),
     SelectMode(DiveMode),
     SelectFastModel(String),
@@ -262,7 +294,22 @@ struct DiveApp {
     alias_cmd_input: String,
     active_task: Option<String>,
     bubble_text: String,
+    /// When the bubble goes away by itself. The answer of a turn has no such time: it stays until
+    /// the next prompt.
     bubble_updated_at: Option<Instant>,
+    /// The bubble tells an error or a refusal.
+    bubble_bad: bool,
+    /// The prompt under the pill is up.
+    composer: bool,
+    /// The next surface takes the keyboard by itself: the user has just opened the HUD.
+    grab: bool,
+    /// A prompt of this HUD is being answered: the keyboard belongs to the windows, where the Dive
+    /// may have to type.
+    answering: bool,
+    /// The prompt waiting for the windows to have the keyboard back.
+    outbox: Option<ClientRequest>,
+    /// The daemon said how the HUD was when we connected: from then on, showing it is the user.
+    greeted: bool,
     voice_partial: String,
     voice_level: f32,
     anim_phase: f32,
@@ -367,6 +414,32 @@ impl DiveApp {
         (chars * 7.4 + 168.0 + wave_extra).clamp(218.0, 410.0)
     }
 
+    fn under(&self) -> Under {
+        if self.settings_open {
+            Under::Settings
+        } else if self.composer || self.current_bubble().is_some() {
+            Under::Talk
+        } else {
+            Under::Nothing
+        }
+    }
+
+    /// Brings the prompt up, ready to type.
+    fn open_composer(&mut self) {
+        self.composer = true;
+        self.grab = true;
+        self.answering = false;
+    }
+
+    /// Shows `text` until the next prompt.
+    fn answer(&mut self, text: String, bad: bool) {
+        self.active_task = None;
+        self.answering = false;
+        self.bubble_text = text;
+        self.bubble_updated_at = None;
+        self.bubble_bad = bad;
+    }
+
     /// Parts of the panel that take the pointer. The rest lets clicks through.
     fn interactive_rects(&self) -> Vec<Rectangle> {
         let centred = |top: f32, width: f32, height: f32| {
@@ -376,12 +449,22 @@ impl DiveApp {
             )
         };
         let mut rects = vec![centred(panel::TOP, self.capsule_width(), PILL_H + 6.0)];
+        let mut top = panel::TOP + PILL_H + GAP;
         if self.settings_open {
-            rects.push(centred(
-                panel::TOP + PILL_H + 10.0,
-                SETTINGS_W,
-                SETTINGS_H + 56.0,
-            ));
+            let voice_rows = if self.config.voice_enabled { 0.0 } else { VOICE_ROWS_H };
+            rects.push(centred(top + 2.0, SETTINGS_W, SETTINGS_H + 56.0 - voice_rows));
+            return rects;
+        }
+        if self.composer {
+            rects.push(centred(top, BUBBLE_MAX_W, PROMPT_H));
+            top += PROMPT_H + GAP;
+        }
+        // Only a long answer takes the pointer, to scroll.
+        if let Some(answer) = self.current_bubble() {
+            let height = answer_height(&answer);
+            if height >= ANSWER_MAX_H {
+                rects.push(centred(top, BUBBLE_MAX_W, height));
+            }
         }
         rects
     }
@@ -394,7 +477,8 @@ impl DiveApp {
         )
     }
 
-    fn open_panel(monitor: &Monitor, at: Point, size: Size) -> (Panel, Task<Msg>) {
+    /// `keyboard`: the compositor gives a new surface that takes the keyboard the focus at once.
+    fn open_panel(monitor: &Monitor, at: Point, size: Size, keyboard: bool) -> (Panel, Task<Msg>) {
         let new = Panel {
             id: window::Id::unique(),
             output: monitor.name.clone(),
@@ -402,7 +486,7 @@ impl DiveApp {
             size,
             margin: panel::margin(monitor.area().size(), at, size),
             zone: Vec::new(),
-            keyboard: false,
+            keyboard,
             opened: false,
             shown: false,
             blank: false,
@@ -417,6 +501,7 @@ impl DiveApp {
                 bottom,
                 left,
             },
+            keyboard_interactivity: keyboard_mode(keyboard),
             ..overlay_surface(monitor)
         });
         (new, open)
@@ -445,7 +530,7 @@ impl DiveApp {
             tasks.push(self.drop_leaving());
         }
         let at = self.panel_at();
-        let size = panel::size(self.settings_open);
+        let size = panel::size(self.under());
         // Hidden, it stays as an empty surface: without any, iced drops the GPU context and takes
         // half a second to show the pill again.
         let blank = !self.hud_visible;
@@ -454,10 +539,14 @@ impl DiveApp {
         } else {
             self.interactive_rects()
         };
-        let keyboard = self.settings_open && !blank;
+        let keyboard = (self.settings_open || self.composer) && !blank && !self.answering;
+        let grab = std::mem::take(&mut self.grab) && keyboard;
 
-        if self.panel.as_ref().is_none_or(|p| p.output != monitor.name) {
-            let (new, open) = Self::open_panel(&monitor, at, size);
+        // A surface gets the keyboard by itself only when it appears, and gives it back for sure
+        // only when it goes. In both cases a new one takes its place.
+        let swap = |p: &Panel| p.output != monitor.name || grab || (p.keyboard && !keyboard);
+        if self.panel.as_ref().is_none_or(swap) {
+            let (new, open) = Self::open_panel(&monitor, at, size, keyboard);
             self.leaving.extend(self.panel.replace(new));
             tasks.push(open);
         }
@@ -478,14 +567,7 @@ impl DiveApp {
                 tasks.push(set_input_zone(panel.id, Some(zone.clone())));
             }
             if panel.keyboard != keyboard {
-                tasks.push(set_keyboard_interactivity(
-                    panel.id,
-                    if keyboard {
-                        KeyboardInteractivity::OnDemand
-                    } else {
-                        KeyboardInteractivity::None
-                    },
-                ));
+                tasks.push(set_keyboard_interactivity(panel.id, keyboard_mode(keyboard)));
             }
             *panel = Panel {
                 at,
@@ -521,7 +603,7 @@ impl DiveApp {
             // Most presses on the orb are clicks.
             return Task::none();
         }
-        let (mut ghost, open) = Self::open_panel(monitor, panel.at, panel.size);
+        let (mut ghost, open) = Self::open_panel(monitor, panel.at, panel.size, false);
         ghost.blank = true;
         self.ghost = Some(ghost);
         open
@@ -556,7 +638,7 @@ impl DiveApp {
         self.anchor_top = spot.y;
 
         let at = self.panel_at();
-        let size = panel::size(self.settings_open);
+        let size = panel::size(self.under());
         if let Some(ghost) = self.ghost.as_mut().filter(|g| g.output == monitor.name) {
             let mut tasks = Vec::new();
             let margin = panel::margin(monitor.area().size(), at, size);
@@ -571,7 +653,7 @@ impl DiveApp {
             }
             return Task::batch(tasks);
         }
-        let (new, open) = Self::open_panel(&monitor, at, size);
+        let (new, open) = Self::open_panel(&monitor, at, size, false);
         self.leaving.extend(self.ghost.replace(new));
         open
     }
@@ -690,7 +772,7 @@ impl DiveApp {
                 .bubble_updated_at
                 .is_none_or(|t| t.elapsed() <= BUBBLE_TTL)
         {
-            return Some(truncate_chars(self.bubble_text.trim(), 72));
+            return Some(self.bubble_text.trim().to_string());
         }
         None
     }
@@ -701,6 +783,20 @@ impl DiveApp {
             Msg::RequestResult(send_request(ClientRequest::UpdateConfig { config: cfg }).await)
         })
     }
+}
+
+const fn keyboard_mode(on: bool) -> KeyboardInteractivity {
+    if on { KeyboardInteractivity::OnDemand } else { KeyboardInteractivity::None }
+}
+
+fn prompt_id() -> cosmic::widget::Id {
+    cosmic::widget::Id::new("dive-prompt")
+}
+
+/// At least as tall as the card of `text`, up to where it scrolls.
+fn answer_height(text: &str) -> f32 {
+    let lines: usize = text.lines().map(|l| l.chars().count().div_ceil(ANSWER_COLS).max(1)).sum();
+    (lines as f32 * ANSWER_LINE_H + ANSWER_PAD).min(ANSWER_MAX_H)
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -808,6 +904,12 @@ impl Application for DiveApp {
             active_task: None,
             bubble_text: String::new(),
             bubble_updated_at: None,
+            bubble_bad: false,
+            composer: false,
+            grab: false,
+            answering: false,
+            outbox: None,
+            greeted: false,
             voice_partial: String::new(),
             voice_level: 0.0,
             anim_phase: 0.0,
@@ -832,10 +934,14 @@ impl Application for DiveApp {
         match msg {
             Msg::Daemon(DaemonSignal::Connected) => {
                 self.daemon_connected = true;
+                self.greeted = false;
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Disconnected) => {
                 self.daemon_connected = false;
+                if self.answering {
+                    self.answer("lume-dived stopped before the answer came.".into(), true);
+                }
                 return self.sync_panel();
             }
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
@@ -867,23 +973,23 @@ impl Application for DiveApp {
                 DaemonEvent::AssistantDelta { text } => {
                     self.bubble_text.push_str(&text);
                     self.bubble_updated_at = Some(Instant::now());
+                    self.bubble_bad = false;
+                    return self.sync_panel();
                 }
                 DaemonEvent::StepLog { step } => {
                     if step.kind == "fast" || step.kind == "deep" || step.kind == "prompt" {
                         self.active_task = Some(step.detail);
+                        // The answer of the turn before is not the beginning of this one.
+                        self.bubble_text.clear();
                         return self.sync_panel();
                     }
                 }
-                DaemonEvent::TurnFinished { summary, .. } => {
-                    self.active_task = None;
-                    self.bubble_text = summary;
-                    self.bubble_updated_at = Some(Instant::now());
+                DaemonEvent::TurnFinished { ok, summary } => {
+                    self.answer(summary, !ok);
                     return self.sync_panel();
                 }
                 DaemonEvent::Aborted { reason } => {
-                    self.active_task = None;
-                    self.bubble_text = format!("Stopped ({reason})");
-                    self.bubble_updated_at = Some(Instant::now());
+                    self.answer(format!("Stopped ({reason})"), true);
                     return self.sync_panel();
                 }
                 DaemonEvent::VoicePartial { text } => {
@@ -894,10 +1000,15 @@ impl Application for DiveApp {
                 }
                 DaemonEvent::HudVisibility { visible } => {
                     self.hud_visible = visible;
+                    let by_user = std::mem::replace(&mut self.greeted, true);
                     if visible {
                         self.snap_hud_to_focused_output();
+                        if by_user {
+                            self.open_composer();
+                        }
                     } else {
                         self.settings_open = false;
+                        self.composer = false;
                     }
                     self.drag = None;
                     return self.sync_panel();
@@ -905,6 +1016,7 @@ impl Application for DiveApp {
                 DaemonEvent::HudOpenSettings => {
                     self.hud_visible = true;
                     self.settings_open = true;
+                    self.open_composer();
                     self.drag = None;
                     self.snap_hud_to_focused_output();
                     return self.sync_panel();
@@ -920,23 +1032,26 @@ impl Application for DiveApp {
                 }
                 self.prompt.clear();
                 self.bubble_text.clear();
+                self.bubble_bad = false;
                 self.active_task = Some(prompt.clone());
                 self.settings_open = false;
-                let mode = self.status.mode;
-                let engine = self.status.engine;
-                return Task::batch([
-                    self.sync_panel(),
-                    cosmic::task::future(async move {
-                        Msg::RequestResult(
-                            send_request(ClientRequest::Prompt {
-                                text: prompt,
-                                mode: Some(mode),
-                                engine: Some(engine),
-                            })
-                            .await,
-                        )
-                    }),
-                ]);
+                self.composer = true;
+                self.answering = true;
+                // It leaves once the surface with the keyboard is gone (`PillShown`), so that a
+                // reflex finds the window with the focus.
+                self.outbox = Some(ClientRequest::Prompt {
+                    text: prompt,
+                    mode: Some(self.status.mode),
+                    engine: Some(self.status.engine),
+                });
+                return Task::batch([self.sync_panel(), after(SEND_LATEST, Msg::SendPrompt)]);
+            }
+            Msg::SendPrompt => {
+                if let Some(prompt) = self.outbox.take() {
+                    return cosmic::task::future(async move {
+                        Msg::RequestResult(send_request(prompt).await)
+                    });
+                }
             }
             Msg::SelectEngine(engine) => {
                 self.config.engine = engine;
@@ -1164,6 +1279,9 @@ impl Application for DiveApp {
                 self.overlays.clear();
                 self.active_task = None;
                 self.voice_partial.clear();
+                if self.outbox.take().is_some() {
+                    self.answering = false;
+                }
                 if self.status.voice_listening && !self.is_busy() {
                     self.status.voice_listening = false;
                     return Task::batch([
@@ -1183,9 +1301,12 @@ impl Application for DiveApp {
             Msg::HideHud => {
                 self.hud_visible = false;
                 self.settings_open = false;
+                self.composer = false;
                 self.drag = None;
                 self.overlays.clear();
                 self.active_task = None;
+                self.outbox = None;
+                self.answering = false;
                 self.voice_partial.clear();
                 let was_listening = self.status.voice_listening;
                 self.status.voice_listening = false;
@@ -1203,6 +1324,7 @@ impl Application for DiveApp {
             Msg::QuitApp => {
                 self.hud_visible = false;
                 self.settings_open = false;
+                self.composer = false;
                 self.drag = None;
                 return cosmic::task::future(async move {
                     let _ = send_request(ClientRequest::VoiceStop).await;
@@ -1242,6 +1364,12 @@ impl Application for DiveApp {
             Msg::PointerReleased(at) => {
                 let from_orb = self.drag.as_ref().is_some_and(|d| d.from_orb);
                 let (click, settle) = self.end_drag(at);
+                if click && from_orb && !self.config.voice_enabled {
+                    let show = cosmic::task::future(async move {
+                        Msg::RequestResult(send_request(ClientRequest::HudShow).await)
+                    });
+                    return Task::batch([settle, show]);
+                }
                 if click && from_orb {
                     let toggle = cosmic::task::future(async move {
                         Msg::RequestResult(send_request(ClientRequest::VoiceToggle).await)
@@ -1270,7 +1398,15 @@ impl Application for DiveApp {
                 }
                 if let Some(panel) = self.panel.as_mut().filter(|p| p.id == id) {
                     panel.shown = true;
-                    return self.drop_leaving();
+                    let mut tasks = Vec::new();
+                    if panel.keyboard {
+                        tasks.push(text_input::focus(prompt_id()));
+                    }
+                    tasks.push(self.drop_leaving());
+                    if self.outbox.is_some() {
+                        tasks.push(after(HANDOVER, Msg::SendPrompt));
+                    }
+                    return Task::batch(tasks);
                 }
             }
             Msg::GuideSweep => return self.sweep_guides(),
@@ -1294,11 +1430,12 @@ impl Application for DiveApp {
                 {
                     self.bubble_text.clear();
                     self.bubble_updated_at = None;
+                    return self.sync_panel();
                 }
             }
             Msg::RequestResult(Err(err)) => {
-                self.bubble_text = err;
-                self.bubble_updated_at = Some(Instant::now());
+                self.answer(err, true);
+                return self.sync_panel();
             }
             Msg::RequestResult(Ok(())) => {}
         }
@@ -1344,7 +1481,7 @@ impl Application for DiveApp {
         // waits to expire, and nothing otherwise.
         if !self.overlays.is_empty() || self.status.voice_listening {
             subs.push(time::every(Duration::from_millis(16)).map(|_| Msg::AnimTick));
-        } else if !self.bubble_text.is_empty() {
+        } else if self.bubble_updated_at.is_some() && !self.bubble_text.is_empty() {
             subs.push(time::every(Duration::from_millis(500)).map(|_| Msg::AnimTick));
         }
 
@@ -1478,23 +1615,22 @@ impl DiveApp {
             );
         }
 
-        // 4. Crisp monochrome vector Mic / Stop button (zero emoji!)
-        let action_btn = if is_live {
-            pill_icon_button(
+        // 4. Crisp monochrome vector Mic / Stop button (zero emoji!). Without voice, only Stop.
+        if is_live {
+            pill_row = pill_row.push(pill_icon_button(
                 PillIconKind::Stop,
                 Color::WHITE,
                 Color::from_rgba(0.92, 0.28, 0.30, 0.92),
                 Msg::Stop,
-            )
-        } else {
-            pill_icon_button(
+            ));
+        } else if self.config.voice_enabled {
+            pill_row = pill_row.push(pill_icon_button(
                 PillIconKind::Mic,
                 Color::from_rgba(0.92, 0.96, 1.0, 0.92),
                 Color::from_rgba(0.14, 0.56, 1.0, 0.85),
                 Msg::ToggleVoice,
-            )
-        };
-        pill_row = pill_row.push(action_btn);
+            ));
+        }
 
         // 5. Minimalist Settings sliders icon
         let settings_btn = pill_icon_button(
@@ -1554,47 +1690,55 @@ impl DiveApp {
         let mut col = column![header]
             .width(Length::Fixed(cluster_w))
             .align_x(Alignment::Center)
-            .spacing(8);
+            .spacing(GAP);
 
         if self.settings_open {
-            col = col.push(self.view_settings_card());
-        } else if let Some(bubble) = self.current_bubble() {
-            let speech = container(
-                text(bubble)
-                    .size(13.0)
-                    .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, 0.96))),
-            )
-            .padding(Padding::from([7, 14]))
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.05, 0.06, 0.09, 0.90))),
-                border: Border {
-                    radius: 16.0.into(),
-                    width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                },
-                shadow: Shadow {
-                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
-                    offset: Vector::new(0.0, 6.0),
-                    blur_radius: 16.0,
-                },
-                ..container::Style::default()
-            });
+            return col.push(self.view_settings_card()).into();
+        }
+        if self.composer {
+            let prompt = container(self.view_prompt())
+                .width(Length::Fixed(BUBBLE_MAX_W))
+                .center_y(Length::Fixed(PROMPT_H))
+                .padding(Padding::from([0, 8]))
+                .style(|_| speech_style(false));
+            col = col.push(prompt);
+        }
+        if let Some(bubble) = self.current_bubble() {
+            let bad = self.bubble_bad;
+            let words = text(bubble)
+                .size(13.0)
+                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(ANSWER_LINE_H.into()))
+                .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, 0.96)));
+            let speech = container(scrollable(
+                container(words).padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
+            ))
+            .max_width(BUBBLE_MAX_W)
+            .max_height(ANSWER_MAX_H)
+            .style(move |_| speech_style(bad));
             col = col.push(speech);
         }
 
         col.into()
     }
 
-    fn view_settings_card(&self) -> Element<'_, Msg> {
-        let muted = Color::from_rgba(0.74, 0.80, 0.88, 0.78);
-
-        let prompt_bar = text_input("Ask Lume Dive or press Enter...", &self.prompt)
+    fn view_prompt(&self) -> Element<'_, Msg> {
+        text_input("Ask Lume Dive or press Enter...", &self.prompt)
+            .id(prompt_id())
             .on_input(Msg::PromptChanged)
             .on_submit(|_| Msg::SubmitPrompt)
             .style(glass_input_style())
             .padding([8, 12])
             .size(13.5)
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn view_settings_card(&self) -> Element<'_, Msg> {
+        let muted = Color::from_rgba(0.74, 0.80, 0.88, 0.78);
+
+        let voice = self.config.voice_enabled;
+        let prompt_bar = self.view_prompt();
 
         // Provider row
         let engine_row = row![
@@ -1786,7 +1930,11 @@ impl DiveApp {
 
         // Spoken App Aliases ("graphee, grafi" -> "asterly-graphee")
         let mut aliases_col = column![
-            text("App pronunciation aliases (how you speak -> command)")
+            text(if voice {
+                "App pronunciation aliases (how you speak -> command)"
+            } else {
+                "App aliases (what you call it -> command)"
+            })
                 .size(11.5)
                 .class(cosmic::theme::Text::Color(muted))
         ]
@@ -1808,7 +1956,7 @@ impl DiveApp {
         }
 
         let add_alias_row = row![
-            text_input("Spoken (ex: graphee, grafi)", &self.alias_spoken_input)
+            text_input(if voice { "Spoken (ex: graphee, grafi)" } else { "Name (ex: graphee, grafi)" }, &self.alias_spoken_input)
                 .on_input(Msg::AliasSpokenChanged)
                 .style(glass_input_style())
                 .padding([5, 9])
@@ -1863,15 +2011,16 @@ impl DiveApp {
             mode_row,
             fast_row,
             deep_row,
-            voice_provider_row,
-            voice_row,
-            control_row,
-            pictures_row,
-            tts_voice_row,
-            tts_model_row,
-            mcp_row,
         ]
         .spacing(9);
+        if voice {
+            content = content.push(voice_provider_row).push(voice_row);
+        }
+        content = content.push(control_row).push(pictures_row);
+        if voice {
+            content = content.push(tts_voice_row).push(tts_model_row);
+        }
+        content = content.push(mcp_row);
         if self.outputs.iter().filter(|o| !o.name.starts_with("Virtual")).count() > 1 {
             content = content.push(display_row);
         }
@@ -1895,6 +2044,29 @@ impl DiveApp {
                 ..container::Style::default()
             })
             .into()
+    }
+}
+
+/// The dark cards under the pill. An error or a refusal has a red edge.
+fn speech_style(bad: bool) -> container::Style {
+    let edge = if bad {
+        Color::from_rgba(0.92, 0.28, 0.30, 0.92)
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+    };
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.05, 0.06, 0.09, 0.90))),
+        border: Border {
+            radius: 16.0.into(),
+            width: 1.0,
+            color: edge,
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.28),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 16.0,
+        },
+        ..container::Style::default()
     }
 }
 
@@ -1999,5 +2171,81 @@ fn glass_input_style() -> cosmic::theme::TextInput {
         focused: make(Color::from_rgba(0.32, 0.72, 1.0, 0.78), 0.11),
         error: make(Color::from_rgba(0.96, 0.32, 0.36, 0.85), 0.08),
         disabled: make(Color::from_rgba(1.0, 1.0, 1.0, 0.08), 0.03),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hud() -> DiveApp {
+        let flags = BootFlags { demo: false, start_hidden: false, open_settings: false };
+        let mut hud = DiveApp::init(Core::default(), flags).0;
+        hud.config = DiveConfig::default();
+        hear(&mut hud, DaemonSignal::Connected);
+        hud
+    }
+
+    fn hear(hud: &mut DiveApp, signal: DaemonSignal) {
+        let _ = hud.update(Msg::Daemon(signal));
+    }
+
+    fn shown(visible: bool) -> DaemonSignal {
+        DaemonSignal::Event(DaemonEvent::HudVisibility { visible })
+    }
+
+    #[test]
+    fn opening_the_hud_brings_the_prompt_but_the_login_does_not() {
+        let mut hud = hud();
+        hear(&mut hud, shown(true));
+        assert!(hud.hud_visible && !hud.composer, "the login takes no keyboard");
+        hear(&mut hud, shown(true));
+        assert!(hud.composer && hud.under() == Under::Talk);
+        hear(&mut hud, shown(false));
+        assert!(!hud.composer);
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::HudOpenSettings));
+        assert!(hud.settings_open && hud.composer);
+    }
+
+    #[test]
+    fn a_typed_prompt_goes_once_and_its_whole_answer_stays() {
+        let mut hud = hud();
+        hear(&mut hud, shown(true));
+        hear(&mut hud, shown(true));
+        let _ = hud.update(Msg::PromptChanged("  que horas são? ".into()));
+        let _ = hud.update(Msg::SubmitPrompt);
+        assert!(hud.answering && hud.composer && hud.prompt.is_empty());
+        assert!(matches!(&hud.outbox, Some(ClientRequest::Prompt { text, .. }) if text == "que horas são?"));
+        let _ = hud.update(Msg::SendPrompt);
+        assert!(hud.outbox.is_none(), "the late timer sends nothing again");
+        let answer = format!("Primeira linha.\n{}\nÚltima linha.", "palavra ".repeat(60));
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::AssistantDelta { text: "Prim".into() }));
+        let summary = answer.clone();
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::TurnFinished { ok: true, summary }));
+        assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
+        assert!(hud.bubble_updated_at.is_none(), "it does not go away by itself");
+        assert!(!hud.answering && !hud.bubble_bad);
+    }
+
+    #[test]
+    fn errors_and_refusals_stay_and_look_different() {
+        let mut hud = hud();
+        let summary = "The Dive is off".to_string();
+        hear(&mut hud, DaemonSignal::Event(DaemonEvent::TurnFinished { ok: false, summary }));
+        assert!(hud.bubble_bad && hud.current_bubble().is_some());
+        let _ = hud.update(Msg::RequestResult(Err("Voice is off for now".into())));
+        assert_eq!(hud.current_bubble().as_deref(), Some("Voice is off for now"));
+        hud.answering = true;
+        hear(&mut hud, DaemonSignal::Disconnected);
+        assert!(!hud.answering && hud.current_bubble().unwrap().contains("lume-dived stopped"));
+    }
+
+    #[test]
+    fn an_answer_never_needs_more_room_than_it_gets() {
+        assert_eq!(answer_height("ok"), ANSWER_LINE_H + ANSWER_PAD);
+        assert_eq!(answer_height("a\n\nb"), 3.0 * ANSWER_LINE_H + ANSWER_PAD);
+        assert_eq!(answer_height(&"palavra ".repeat(400)), ANSWER_MAX_H);
+        let talk = panel::size(Under::Talk).height;
+        assert!(talk >= panel::TOP + PILL_H + 2.0 * GAP + PROMPT_H + ANSWER_MAX_H);
     }
 }
