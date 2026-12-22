@@ -12,11 +12,21 @@ use tokio::net::UnixStream;
 use tokio::sync::{broadcast, watch};
 
 use crate::protocol::{
-    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
+    DiveAbortReason, DiveInputOp, DiveLeaseSnapshot, DiveMode, DiveReason, PopupTone, PopupTonesReply, TouchGesture, WmAction, WmEvent,
     WmLayerGeometry, WmOutput, WmRequest, WmResponse, WmState,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// A text is answered once it is typed: `lume-comp` means to take 1.2 s for any, and waits 1 s more for a key
+/// that the user holds.
+const TYPING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for the answer to `ops`. A busy `lume-comp` may type slower than it means to (some
+/// 2500 letters had come when 2 s were over), so each byte of text gives it 1 ms more. A stop does not wait for any of this.
+fn answer_within(ops: &[DiveInputOp]) -> Duration {
+    let texts = ops.iter().filter_map(|op| if let DiveInputOp::TypeText { text } = op { Some(text.len() as u64) } else { None });
+    texts.map(Duration::from_millis).reduce(|all, more| all + more).map_or(IO_TIMEOUT, |typing| TYPING_TIMEOUT + typing)
+}
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
 const FIRST_RECONNECT: Duration = Duration::from_millis(50);
 
@@ -59,10 +69,63 @@ pub fn classify_dive_error(err: &io::Error) -> DiveFailure {
     }
 }
 
+/// The one refusal over the lease itself that comes without a reason.
+const NOT_AN_ACT_LEASE: &str = "refused: dive_input requires an 'act' lease";
+
+/// What `lume-comp` answered to a `dive_input` that it turned down or broke off.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputRefused {
+    /// None for a batch that is wrong in itself: an unknown key, over a limit.
+    pub reason: Option<DiveReason>,
+    pub error: String,
+    pub ops_done: u64,
+    pub typed: u64,
+    /// It said both numbers: only then is 0 the word of `lume-comp` that nothing went out.
+    pub counted: bool,
+}
+
+impl InputRefused {
+    /// The answer inside an error of [`DiveLeaseClient::send_input_to`]. None when no answer came, and then
+    /// nobody knows how much of the batch went out.
+    pub fn of(err: &io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref()
+    }
+
+    pub fn reason_of(err: &io::Error) -> Option<DiveReason> {
+        Self::of(err)?.reason
+    }
+}
+
+impl std::fmt::Display for InputRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)?;
+        // Who reads this must not send again what is already there.
+        if self.ops_done + self.typed > 0 {
+            write!(f, " (after {} operations and {} characters, which already went out)", self.ops_done, self.typed)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InputRefused {}
+
 /// Whether the lease is still good after `dive_input` failed: a batch `lume-comp` turned down
 /// (a bad op, another window) leaves it held, while a broken socket, a timeout or any word about
-/// the lease itself (revoked, unknown) means it is gone.
+/// the lease itself (revoked, unknown) means it is gone. The reason says it when there is one; one that
+/// this version does not know, or a batch without its window, ends it too. Without any reason the batch was wrong
+/// in itself (an unknown key, over a limit): it is not sent again, and Esc twice is still watched for.
 pub fn lease_survives(err: &io::Error) -> bool {
+    use DiveReason as R;
+    if let Some(reason) = InputRefused::reason_of(err) {
+        return match reason {
+            R::TargetGone | R::FocusElsewhere | R::PointerElsewhere | R::PointerGrabbed | R::BatchRunning | R::KeyHeld => true,
+            R::TargetNotPinned | R::LeaseLost | R::SessionLocked | R::Unknown => false,
+        };
+    }
+    if let Some(refused) = InputRefused::of(err) {
+        // The sentence may repeat what was asked for: "unknown keysym 'release'" has a lease in it.
+        return !refused.error.starts_with(NOT_AN_ACT_LEASE);
+    }
     err.kind() == io::ErrorKind::Other && !err.to_string().to_ascii_lowercase().contains("lease")
 }
 
@@ -705,7 +768,7 @@ impl DiveLeaseClient {
         let mut reader = BufReader::new(read_half);
 
         let req = WmRequest::DiveAcquire { mode, holder: holder.to_string(), turn };
-        let answer = exchange(&mut reader, &mut write_half, &req).await?;
+        let answer = exchange(IO_TIMEOUT, &mut reader, &mut write_half, &req).await?;
         let resp = read_response(&answer)?;
         if !resp.ok {
             return Err(io::Error::other(
@@ -735,22 +798,24 @@ impl DiveLeaseClient {
         self.mode
     }
 
-    /// Sends a batch of synthetic input operations under this active `Act` lease.
-    pub async fn send_input(&mut self, ops: Vec<DiveInputOp>) -> io::Result<()> {
-        self.send_input_to(ops, None).await
-    }
-
-    /// Like [`Self::send_input`], for one window: `lume-comp` refuses the batch when a pointer op
-    /// would land elsewhere or the keyboard focus is on another window.
-    pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: Option<String>) -> io::Result<()> {
-        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id };
-        let resp = roundtrip_persistent(&mut self.reader, &mut self.writer, &req).await?;
+    /// Sends a batch of synthetic input under this active `Act` lease, for the window that the step chose
+    /// when it began: `lume-comp` refuses the batch when a pointer op would land elsewhere or the keyboard
+    /// focus is on another window. There is no way to send one without a window.
+    pub async fn send_input_to(&mut self, ops: Vec<DiveInputOp>, target_window_id: &str) -> io::Result<()> {
+        let limit = answer_within(&ops);
+        let target_window_id = Some(target_window_id.to_string());
+        let req = WmRequest::DiveInput { lease_id: self.lease_id, ops, target_window_id, target_pinned: true };
+        let resp = roundtrip_within(limit, &mut self.reader, &mut self.writer, &req).await?;
         if resp.ok {
             Ok(())
         } else {
-            Err(io::Error::other(
-                resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
-            ))
+            Err(io::Error::other(InputRefused {
+                reason: resp.reason,
+                error: resp.error.unwrap_or_else(|| "lume-comp dive_input failed".into()),
+                ops_done: resp.ops_done.unwrap_or(0),
+                typed: resp.typed.unwrap_or(0),
+                counted: resp.ops_done.is_some() && resp.typed.is_some(),
+            }))
         }
     }
 
@@ -785,7 +850,16 @@ async fn roundtrip_persistent(
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
 ) -> io::Result<WmResponse> {
-    read_response(&exchange(reader, writer, req).await?)
+    roundtrip_within(IO_TIMEOUT, reader, writer, req).await
+}
+
+async fn roundtrip_within(
+    limit: Duration,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    req: &WmRequest,
+) -> io::Result<WmResponse> {
+    read_response(&exchange(limit, reader, writer, req).await?)
 }
 
 fn read_response(line: &str) -> io::Result<WmResponse> {
@@ -795,6 +869,7 @@ fn read_response(line: &str) -> io::Result<WmResponse> {
 
 /// Sends `req` and gives back the line that answers it.
 async fn exchange(
+    limit: Duration,
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     req: &WmRequest,
@@ -802,7 +877,7 @@ async fn exchange(
     let mut payload = serde_json::to_string(req).map_err(io::Error::other)?;
     payload.push('\n');
 
-    tokio::time::timeout(IO_TIMEOUT, async {
+    tokio::time::timeout(limit, async {
         writer.write_all(payload.as_bytes()).await?;
         writer.flush().await?;
 
@@ -1055,6 +1130,56 @@ mod tests {
     }
 
     #[test]
+    fn what_lume_comp_turned_down_is_told_by_its_reason() {
+        let refused = |answer: &str| {
+            let resp: WmResponse = serde_json::from_str(answer).unwrap();
+            io::Error::other(InputRefused {
+                reason: resp.reason,
+                error: resp.error.unwrap(),
+                ops_done: resp.ops_done.unwrap_or(0),
+                typed: resp.typed.unwrap_or(0),
+                counted: resp.ops_done.is_some() && resp.typed.is_some(),
+            })
+        };
+        // the sentence says the opposite each time
+        for (reason, keeps) in [
+            ("target_gone", true),
+            ("focus_elsewhere", true),
+            ("pointer_elsewhere", true),
+            ("pointer_grabbed", true),
+            ("batch_running", true),
+            ("key_held", true),
+            ("target_not_pinned", false),
+            ("lease_lost", false),
+            ("session_locked", false),
+            ("one_from_the_future", false),
+        ] {
+            let error = if keeps { "refused: the lease" } else { "refused: no" };
+            let err = refused(&format!(r#"{{"ok":false,"error":"{error}","reason":"{reason}","ops_done":0,"typed":0}}"#));
+            assert_eq!(lease_survives(&err), keeps, "{reason}");
+            assert_eq!(err.to_string(), error);
+        }
+        // no reason at all: the batch was wrong, not the lease
+        assert!(lease_survives(&refused(r#"{"ok":false,"error":"refused: limits: 65 ops","ops_done":0,"typed":0}"#)));
+        assert!(lease_survives(&refused(r#"{"ok":false,"error":"unknown keysym 'release'","ops_done":0,"typed":0}"#)));
+        assert!(!lease_survives(&refused(
+            r#"{"ok":false,"error":"refused: dive_input requires an 'act' lease (current mode is 'guide')","ops_done":0,"typed":0}"#
+        )));
+        let half = refused(r#"{"ok":false,"error":"refused: x","reason":"key_held","ops_done":1,"typed":7,"focused_window_id":"3"}"#);
+        assert!(half.to_string().contains("7 characters"), "{half}");
+    }
+
+    #[test]
+    fn the_wait_for_a_text_grows_with_it() {
+        let text = |len: usize| DiveInputOp::TypeText { text: "a".repeat(len) };
+        let key = || DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
+        assert_eq!(answer_within(&[key()]), IO_TIMEOUT);
+        assert_eq!(answer_within(&[key(), text(0), key()]), TYPING_TIMEOUT);
+        // the most in one batch, at 2500 letters in 2 s
+        assert!(answer_within(&[key(), text(8192)]) > Duration::from_millis(8192 * 1000 / 1250));
+    }
+
+    #[test]
     fn a_batch_names_its_window_and_a_lock_is_a_user_stop() {
         let req = WmRequest::DiveInput { lease_id: 3, ops: vec![], target_window_id: Some("42".into()) };
         let line = serde_json::to_value(&req).unwrap();
@@ -1286,7 +1411,7 @@ mod tests {
                         }
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     } else if line.contains("snapshot") {
-                        let resp = WmResponse { ok: true, state: Some(WmState::default()), lease_id: None, error: None };
+                        let resp = WmResponse { ok: true, state: Some(WmState::default()), ..WmResponse::default() };
                         let _ = w.write_all(format!("{}\n", serde_json::to_string(&resp).unwrap()).as_bytes()).await;
                     }
                 });

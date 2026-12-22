@@ -21,9 +21,11 @@ pub(crate) fn program(bin: &str) -> Result<(), String> {
     if Path::new(bin).starts_with(std::env::temp_dir()) && !bin.contains("..") { Ok(()) } else { reach(bin) }
 }
 
+const NO_COMP: &str = "/dev/null/no-lume-comp-in-tests";
+
 /// The compositor of the session. A test gets a socket that can never exist.
 pub(crate) fn comp() -> LumeCompBackend {
-    if cfg!(test) { LumeCompBackend::with_socket("/dev/null/no-lume-comp-in-tests") } else { LumeCompBackend::new() }
+    if cfg!(test) { LumeCompBackend::with_socket(NO_COMP) } else { LumeCompBackend::new() }
 }
 
 /// The socket of the daemon that runs in the session.
