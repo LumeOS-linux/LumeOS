@@ -503,18 +503,18 @@ async fn in_front(shared: &Arc<Mutex<SharedState>>) -> Option<String> {
 /// everything again. A window that comes to the front after the answer ends it: the user moved on, or a program
 /// took the focus, and neither was asked about.
 async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Option<String>) -> Result<(), String> {
-    // Nobody is in front while the HUD has the keyboard. It lets go of it with the answer.
+    // The HUD lets go of the keyboard with the answer, and then the window comes back by itself.
     let there = async || match in_front(shared).await {
-        Some(id) if id == asked.window => Ok(true),
+        Some(id) if id == asked.window => Ok(Some(true)),
         Some(id) if Some(&id) != front.as_ref() => Err(CHANGED.to_string()),
-        _ => Ok(false),
+        Some(_) => Ok(Some(false)),
+        None => Ok(None),
     };
     for _ in 0..WINDOW_COMES_BACK {
-        if there().await? {
-            return Ok(());
-        }
-        if front.is_some() {
-            break;
+        match there().await? {
+            Some(true) => return Ok(()),
+            Some(false) => break,
+            None => {}
         }
         tokio::time::sleep(CHECK_EVERY).await;
     }
@@ -526,7 +526,7 @@ async fn bring_back(shared: &Arc<Mutex<SharedState>>, asked: &Subject, front: Op
     };
     trace::emit("confirm.window_back", json!({ "error": done.err() }));
     for _ in 0..WINDOW_COMES_BACK {
-        if there().await? {
+        if there().await? == Some(true) {
             return Ok(());
         }
         tokio::time::sleep(CHECK_EVERY).await;
@@ -541,20 +541,19 @@ async fn ask(shared: &Arc<Mutex<SharedState>>, subject: &Subject) -> Result<(Yes
     arm_kill_switch(shared).await;
     let (asked, mut answer) = open(shared, epoch, subject).await?;
     let started = Instant::now();
-    let mut front = None;
+    let mut front = in_front(shared).await;
     let outcome = loop {
         tokio::select! {
             biased;
             said = &mut answer => break match said {
-                Ok(true) => {
-                    front = in_front(shared).await;
-                    Ok(())
-                }
+                Ok(true) => Ok(()),
                 Ok(false) => Err(SAID_NO),
                 Err(_) => Err(TAKEN_BACK),
             },
             () = tokio::time::sleep(CHECK_EVERY) => {}
         }
+        // Nobody is in front while the HUD has the keyboard, so the last one that was counts.
+        front = in_front(shared).await.or(front);
         if let Err(why) = may_ask(&*shared.lock().await, epoch) {
             break Err(why);
         }

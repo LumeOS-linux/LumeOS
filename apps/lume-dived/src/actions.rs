@@ -2681,7 +2681,7 @@ mod tests {
                 pid: std::process::id() as _,
                 ..WmWindow::default()
             };
-            WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()), ..WmState::default() }
+            WmState { windows: vec![window("1"), window("2")], focused_window: Some(front.into()).filter(|_: &String| !front.is_empty()), ..WmState::default() }
         }
 
         /// The half of a connection that zbus reads whole messages from.
@@ -4060,7 +4060,7 @@ mod tests {
                 for (go, meanwhile) in answers {
                     let (question, answer) = tokio::time::timeout(Duration::from_secs(8), hud.recv()).await.expect("a question").unwrap();
                     meanwhile();
-                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    tokio::time::sleep(Duration::from_millis(260)).await;
                     answer.send(go).unwrap();
                     asked.push(question);
                 }
@@ -4126,7 +4126,17 @@ mod tests {
                 let desk = Desk::new(None, vec![widget("Excluir", BUTTON, "")]);
                 on("asked::the_window_comes_back_before_the_click", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let away = page_does(&desk, |desk| desk.front = "2");
+                    // they went to another window, and then to the HUD, which leaves nobody in front
+                    let hands = Arc::clone(&desk);
+                    let away: Meanwhile = Box::new(move || {
+                        hands.lock().unwrap().front = "2";
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            hands.lock().unwrap().front = "";
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                            hands.lock().unwrap().front = "2";
+                        });
+                    });
                     let (report, _) = tokio::join!(clicks(&shared, "Excluir"), user(&mut hud, vec![(true, away)]));
                     assert_eq!((report.error, desk.lock().unwrap().front), (None, "1"));
                     assert_eq!(desk.lock().unwrap().acted, ["clicked Excluir"]);
