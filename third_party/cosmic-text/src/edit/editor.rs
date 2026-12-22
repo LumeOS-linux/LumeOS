@@ -394,7 +394,8 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             } else {
                 line.append(&after);
             }
-            // Add middle lines
+            // Add middle lines, all at once: one by one, each moves those after it
+            let mut middle = Vec::new();
             for (range, ending) in lines_iter.rev() {
                 let data_line = &data[range];
                 remaining_split_len -= data_line.len() + ending.as_str().len();
@@ -404,9 +405,10 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                     final_attrs.split_off(remaining_split_len),
                     Shaping::Advanced,
                 );
-                buffer.lines.insert(insert_line, tmp);
+                middle.push(tmp);
                 cursor.line += 1;
             }
+            buffer.lines.splice(insert_line..insert_line, middle.into_iter().rev());
 
             assert_eq!(remaining_split_len, 0);
 
