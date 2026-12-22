@@ -268,8 +268,8 @@ impl Surface for TrayQuit {
 
         let can_quit = self.target.is_some() && !self.quitting;
         let buttons = widget::row::with_children(vec![
-            cancel_button(look),
-            quit_button(look, can_quit),
+            cancel_button(look, Msg::Cancel, false),
+            destructive_button(look, "Quit", can_quit.then_some(Msg::Confirm)),
         ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
@@ -335,17 +335,23 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
     open_task(target, anchor_id(index))
 }
 
-fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
+/// An alert's Cancel, ringed in the accent when it is the one Enter presses (`default`).
+pub(super) fn cancel_button<'a, M: Clone + 'a>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
     let bg_rest = over(look.card.bg, ink, a_rest);
     let bg_hover = over(look.card.bg, ink, a_hover);
     let bg_press = over(look.card.bg, ink, a_press);
     let fg = over(bg_rest, look.fg, 0.85);
+    let ring = look.accent;
     let style = move |bg: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
         s.border_radius = BUTTON_RADIUS.into();
+        if default {
+            s.border_width = 2.0;
+            s.border_color = ring;
+        }
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
         s
@@ -371,11 +377,16 @@ fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press(Msg::Cancel)
+    .on_press(on_press)
     .into()
 }
 
-fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
+/// An alert's button that does what cannot be undone (Quit, Log Out); inactive without `on_press`.
+pub(super) fn destructive_button<'a, M: Clone + 'a>(
+    look: &Look,
+    label: &'static str,
+    on_press: Option<M>,
+) -> Element<'a, M> {
     let bg_rest = DESTRUCTIVE;
     let bg_hover = scale_rgb(DESTRUCTIVE, 1.06);
     let bg_press = scale_rgb(DESTRUCTIVE, 1.0 / 1.15);
@@ -391,7 +402,7 @@ fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
     };
     widget::button::custom(
         container(
-            text("Quit")
+            text(label)
                 .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
@@ -410,7 +421,7 @@ fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press_maybe(enabled.then_some(Msg::Confirm))
+    .on_press_maybe(on_press)
     .into()
 }
 
