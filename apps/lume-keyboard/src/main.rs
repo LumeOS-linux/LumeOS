@@ -75,7 +75,7 @@ enum Message {
     /// its place.
     Left(u64),
     /// The screens had time to be told, or to go.
-    Settled,
+    Settled(u64),
     /// Where the surface ended up after it was dragged.
     Dragged(window::Id, Option<lume_wm::WmLayerGeometry>),
     Recents(Vec<String>),
@@ -119,8 +119,9 @@ struct App {
     surface: Option<Surface>,
     leaving: Option<Leaving>,
     departures: u64,
-    /// [`Message::Settled`] is on its way.
-    settling: bool,
+    /// The [`Message::Settled`] on its way, and how many there were.
+    settling: Option<u64>,
+    settles: u64,
     /// settings.json `shell_animations`, as it was when it opened.
     animated: bool,
 }
@@ -168,12 +169,16 @@ impl App {
     }
 
     fn settle(&mut self) -> Task<Message> {
-        if std::mem::replace(&mut self.settling, true) {
+        // Nothing to wait for: put away it has no timer.
+        if !self.state.show || self.settling.is_some() {
             return Task::none();
         }
-        cosmic::task::future(async {
+        self.settles += 1;
+        let nth = self.settles;
+        self.settling = Some(nth);
+        cosmic::task::future(async move {
             tokio::time::sleep(SETTLE).await;
-            Message::Settled
+            Message::Settled(nth)
         })
     }
 
@@ -345,6 +350,7 @@ impl App {
     }
 
     fn hide(&mut self) -> Task<Message> {
+        self.settling = None;
         if let Some(l) = &mut self.leaving {
             l.then = None;
         }
@@ -364,7 +370,8 @@ impl App {
             Some((output, size, at)) => gone.chain(self.open(output, size, at)),
             None => {
                 self.is_away();
-                gone
+                // Wanted again meanwhile, on a screen that was not there.
+                if self.state.show { gone.chain(self.show()) } else { gone }
             }
         }
     }
@@ -558,7 +565,8 @@ impl Application for App {
             surface: None,
             leaving: None,
             departures: 0,
-            settling: false,
+            settling: None,
+            settles: 0,
             animated: true,
         };
         (app, Task::none())
@@ -600,13 +608,18 @@ impl Application for App {
                 if self.surface.take_if(|s| s.id == id).is_some() {
                     self.is_away();
                 }
+                if self.surface.is_some() {
+                    return Task::none();
+                }
                 // Its screen went away, and is told to be gone only after. On
                 // another one then, if it is wanted.
                 self.settle()
             }
             Message::Left(nth) => self.left(nth),
-            Message::Settled => {
-                self.settling = false;
+            Message::Settled(nth) => {
+                if self.settling.take_if(|n| *n == nth).is_none() {
+                    return Task::none();
+                }
                 if self.state.show && self.surface.is_none() && self.leaving.is_none() {
                     return self.show_on(true);
                 }
