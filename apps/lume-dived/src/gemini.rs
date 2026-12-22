@@ -31,6 +31,8 @@ const PAUSE: Duration = Duration::from_millis(300);
 const TAIL_LIMIT: Duration = Duration::from_millis(200);
 /// No plan is this long: what is, is not a plan.
 const LONGEST_ANSWER: usize = 1 << 20;
+/// At the finest resolution there is; Dive asks for the usual one, 1,120.
+const MOST_FOR_A_PICTURE: u64 = 2_240;
 const LONGEST_ERROR: usize = 64 << 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +49,21 @@ impl Effort {
             Self::Low => "low",
             Self::Medium => "medium",
         }
+    }
+}
+
+impl Took {
+    fn sent(&mut self, most: Tokens) {
+        self.sends += 1;
+        self.untold += 1;
+        self.untold_most.add(most);
+    }
+
+    fn told(&mut self, most: Tokens, tokens: Tokens) {
+        self.untold -= 1;
+        self.untold_most.sent -= most.sent;
+        self.untold_most.answer -= most.answer;
+        self.tokens.add(tokens);
     }
 }
 
@@ -69,6 +86,14 @@ pub struct Question<'a> {
 }
 
 impl Question<'_> {
+    /// No answer to this can cost more: a token is at least one byte of text, and the thought is
+    /// inside `most_tokens`.
+    fn most(&self) -> Tokens {
+        let text = self.rules.len() + self.text.len() + self.shape.to_string().len();
+        let picture = if self.picture.is_some() { MOST_FOR_A_PICTURE } else { 0 };
+        Tokens { sent: text as u64 + picture, answer: u64::from(self.most_tokens), ..Tokens::default() }
+    }
+
     fn body(&self) -> Value {
         let mut input = Vec::new();
         if let Some(picture) = &self.picture {
@@ -79,6 +104,9 @@ impl Question<'_> {
             "model": self.model,
             "store": false,
             "stream": true,
+            // Each question has a new picture, so next to nothing would be read back, and from
+            // 2027-01-12 on a write costs a quarter more than the tokens themselves.
+            "cache_control": "off",
             "system_instruction": self.rules,
             "input": input,
             "generation_config": {
@@ -101,13 +129,30 @@ pub struct Tokens {
     pub thought: u64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Answer {
-    pub text: String,
+impl Tokens {
+    fn add(&mut self, more: Self) {
+        self.sent += more.sent;
+        self.cached += more.cached;
+        self.answer += more.answer;
+        self.thought += more.thought;
+    }
+}
+
+/// What one question took. It is written as it happens, so it also holds for a question that failed,
+/// and for one that a stop dropped half way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Took {
+    pub sends: u32,
+    /// Sends that Google began to answer.
+    pub begun: u32,
+    /// Sends whose tokens Google never told. It may charge them all the same.
+    pub untold: u32,
+    /// The most those can have taken.
+    pub untold_most: Tokens,
+    /// What Google told.
     pub tokens: Tokens,
     /// From the first send to the first words, another try included.
-    pub first_piece: Duration,
-    pub tries: u32,
+    pub first_piece: Option<Duration>,
 }
 
 /// Why there is no answer. It carries nothing of what the service said, which may repeat what it was
@@ -135,9 +180,9 @@ impl Fault {
     /// For the user, in the HUD.
     pub const fn say(self) -> &'static str {
         match self {
-            Self::Key(NoKey::Missing) => "Falta a chave do Gemini. Cole nos ajustes do Dive.",
-            Self::Key(NoKey::Unsafe) => "A chave do Gemini está num arquivo aberto a outros. Cole de novo nos ajustes.",
-            Self::Key(NoKey::Unreadable) => "Não consegui ler a chave do Gemini. Cole de novo nos ajustes.",
+            Self::Key(NoKey::Missing) => "Falta a chave do Gemini. Cole-a nos ajustes do Dive.",
+            Self::Key(NoKey::Unsafe) => "A chave do Gemini está num arquivo aberto a outros. Cole-a de novo nos ajustes.",
+            Self::Key(NoKey::Unreadable) => "Não consegui ler a chave do Gemini. Cole-a de novo nos ajustes.",
             Self::KeyRefused => "O Google recusou a chave do Gemini.",
             Self::NoCredit => "O Gemini está sem saldo ou sem cobrança ativa.",
             Self::Limit => "O Gemini chegou ao limite de uso.",
@@ -236,26 +281,23 @@ impl Gemini {
     }
 
     /// Asks once, and once more if the service failed before a word of the answer came. Never past
-    /// `limit`, both tries together.
-    pub async fn ask(&self, key: &Secret, question: &Question<'_>, limit: Duration) -> Result<Answer, Fault> {
-        let body = question.body();
+    /// `limit`, both tries together. The answer is whole.
+    pub async fn ask(
+        &self,
+        key: &Secret,
+        question: &Question<'_>,
+        limit: Duration,
+        took: &mut Took,
+    ) -> Result<String, Fault> {
+        let (body, most) = (question.body(), question.most());
         let started = Instant::now();
         let asking = async {
-            let mut tries = 1;
-            loop {
-                let mut spoke = None;
-                match self.once(key, &body, started, &mut spoke).await {
-                    Ok((text, tokens)) => {
-                        let first_piece = spoke.unwrap_or_else(|| started.elapsed());
-                        return Ok(Answer { text, tokens, first_piece, tries });
-                    }
-                    Err(fault) if tries == 1 && spoke.is_none() && fault.may_pass() => {
-                        tries += 1;
-                        tokio::time::sleep(PAUSE).await;
-                    }
-                    Err(fault) => return Err(fault),
-                }
+            match self.once(key, &body, most, started, took).await {
+                Err(fault) if took.first_piece.is_none() && fault.may_pass() => {}
+                done => return done,
             }
+            tokio::time::sleep(PAUSE).await;
+            self.once(key, &body, most, started, took).await
         };
         tokio::time::timeout(limit, asking).await.unwrap_or(Err(Fault::TooSlow))
     }
@@ -264,9 +306,10 @@ impl Gemini {
         &self,
         key: &Secret,
         body: &Value,
+        most: Tokens,
         started: Instant,
-        spoke: &mut Option<Duration>,
-    ) -> Result<(String, Tokens), Fault> {
+        took: &mut Took,
+    ) -> Result<String, Fault> {
         if body["store"] != json!(false) {
             return Err(Fault::Misfit);
         }
@@ -277,22 +320,36 @@ impl Gemini {
         headers.insert(KEY_HEADER, secret);
         headers.insert(REVISION.0, HeaderValue::from_static(REVISION.1));
         let post = self.http.post(format!("{}{QUESTION}", self.service));
-        let reply = self.go(post.headers(headers).json(body)).await?;
+        took.sent(most);
+        let reply = match self.go(post.headers(headers).json(body)).await {
+            Err(Fault::NoNetwork) => {
+                // It never got there.
+                took.told(most, Tokens::default());
+                return Err(Fault::NoNetwork);
+            }
+            reply => reply?,
+        };
         let status = reply.status();
         if status != StatusCode::OK {
             let said: Value = serde_json::from_slice(&start_of(reply).await).unwrap_or_default();
             return Err(Fault::of(Some(status), &said["error"]));
         }
+        took.begun += 1;
         let mut read = Reading::default();
         let mut pieces = reply.bytes_stream();
         while let Some(piece) = pieces.next().await {
-            read.take(&piece.map_err(|e| Fault::of_transport(&e))?)?;
+            let sound = read.take(&piece.map_err(|e| Fault::of_transport(&e))?);
             if !read.text.is_empty() {
-                spoke.get_or_insert_with(|| started.elapsed());
+                took.first_piece.get_or_insert_with(|| started.elapsed());
             }
-            if let Some(tokens) = read.done {
+            // Also when it ended badly: an answer that was too long is the dearest of all.
+            if let Some(tokens) = read.tokens.take() {
+                took.told(most, tokens);
+            }
+            sound?;
+            if read.done {
                 let _ = tokio::time::timeout(TAIL_LIMIT, async { while let Some(Ok(_)) = pieces.next().await {} }).await;
-                return Ok((read.text, tokens));
+                return Ok(read.text);
             }
         }
         // Cut off: half a plan is no plan.
@@ -319,7 +376,8 @@ struct Reading {
     line: Vec<u8>,
     size: usize,
     text: String,
-    done: Option<Tokens>,
+    tokens: Option<Tokens>,
+    done: bool,
 }
 
 impl Reading {
@@ -352,18 +410,18 @@ impl Reading {
             }
             "interaction.completed" => {
                 let whole = &event["interaction"];
+                let count = |name: &str| whole["usage"][name].as_u64();
+                // Without the two that cost, nothing was told.
+                if let (Some(sent), Some(answer)) = (count("total_input_tokens"), count("total_output_tokens")) {
+                    let or_none = |name: &str| count(name).unwrap_or_default();
+                    let (cached, thought) = (or_none("total_cached_tokens"), or_none("total_thought_tokens"));
+                    self.tokens = Some(Tokens { sent, cached, answer, thought });
+                }
                 match whole["status"].as_str() {
-                    Some("completed") => {}
+                    Some("completed") => self.done = true,
                     Some("incomplete") => return Err(Fault::TooLong),
                     _ => return Err(Fault::Misfit),
                 }
-                let count = |name: &str| whole["usage"][name].as_u64().unwrap_or_default();
-                self.done = Some(Tokens {
-                    sent: count("total_input_tokens"),
-                    cached: count("total_cached_tokens"),
-                    answer: count("total_output_tokens"),
-                    thought: count("total_thought_tokens"),
-                });
             }
             "error" => return Err(Fault::of(None, &event["error"])),
             _ => {}
@@ -529,11 +587,18 @@ pub(crate) mod tests {
         Does::Refuse(status, json!({ "error": { "code": code, "message": format!("no: {KEY}") } }).to_string())
     }
 
-    async fn ask(client: &Gemini) -> Result<Answer, Fault> {
-        ask_within(client, LIMIT).await
+    const COUNTED: Tokens = Tokens { sent: 3000, cached: 1000, answer: 90, thought: 245 };
+
+    async fn ask(client: &Gemini) -> Result<String, Fault> {
+        ask_within(client, LIMIT, &mut Took::default()).await
     }
 
-    async fn ask_within(client: &Gemini, limit: Duration) -> Result<Answer, Fault> {
+    async fn ask_and_tell(client: &Gemini) -> (Result<String, Fault>, Took) {
+        let mut took = Took::default();
+        (ask_within(client, LIMIT, &mut took).await, took)
+    }
+
+    async fn ask_within(client: &Gemini, limit: Duration, took: &mut Took) -> Result<String, Fault> {
         let shape = json!({ "type": "object", "properties": { "say": { "type": "string" } }, "required": ["say"] });
         let question = Question {
             model: "gemini-helium",
@@ -544,7 +609,7 @@ pub(crate) mod tests {
             shape: &shape,
             most_tokens: 4096,
         };
-        client.ask(&Secret::new(KEY), &question, limit).await
+        client.ask(&Secret::new(KEY), &question, limit, took).await
     }
 
     #[tokio::test]
@@ -557,6 +622,7 @@ pub(crate) mod tests {
         assert!(seen.head.contains(&format!("{KEY_HEADER}: {KEY}\r\n")) && !seen.body.contains(KEY));
         let body: Value = serde_json::from_str(&seen.body).unwrap();
         assert_eq!(body["store"], json!(false));
+        assert_eq!(body["cache_control"], "off");
         assert_eq!(body["model"], "gemini-helium");
         assert_eq!(body["system_instruction"], "the rules");
         assert_eq!(body["input"][0], json!({ "type": "image", "mime_type": "image/jpeg", "data": "AAAA" }));
@@ -571,8 +637,9 @@ pub(crate) mod tests {
     async fn a_question_google_could_keep_never_leaves() {
         let fake = FakeGemini::that(vec![]).await;
         for body in [json!({}), json!({ "store": true }), json!({ "store": null })] {
-            let sent = fake.client().once(&Secret::new(KEY), &body, Instant::now(), &mut None).await;
-            assert_eq!(sent, Err(Fault::Misfit));
+            let mut took = Took::default();
+            let sent = fake.client().once(&Secret::new(KEY), &body, Tokens::default(), Instant::now(), &mut took).await;
+            assert_eq!((sent, took), (Err(Fault::Misfit), Took::default()));
         }
         assert_eq!(fake.seen.lock().unwrap().len(), 0);
     }
@@ -582,11 +649,10 @@ pub(crate) mod tests {
         let whole = words("{\"say\":\"Pronto, já ") + &words("está aí\"}") + &end("completed");
         // cut anywhere, also inside a letter
         let fake = FakeGemini::that(vec![Does::Say(whole.as_bytes().chunks(7).map(<[u8]>::to_vec).collect())]).await;
-        let got = ask(&fake.client()).await.unwrap();
-        assert_eq!(got.text, "{\"say\":\"Pronto, já está aí\"}");
-        assert_eq!(got.tokens, Tokens { sent: 3000, cached: 1000, answer: 90, thought: 245 });
-        assert_eq!(got.tries, 1);
-        assert!(got.first_piece > Duration::ZERO && got.first_piece < LIMIT);
+        let (got, took) = ask_and_tell(&fake.client()).await;
+        assert_eq!(got.unwrap(), "{\"say\":\"Pronto, já está aí\"}");
+        assert_eq!((took.sends, took.begun, took.untold, took.tokens), (1, 1, 0, COUNTED));
+        assert!(took.first_piece.unwrap() < LIMIT);
     }
 
     #[tokio::test]
@@ -594,7 +660,7 @@ pub(crate) mod tests {
         let fake = FakeGemini::that(vec![answer("a"), answer("b")]).await;
         let client = fake.client();
         client.warm().await;
-        assert_eq!((ask(&client).await.unwrap().text, ask(&client).await.unwrap().text), ("a".into(), "b".into()));
+        assert_eq!((ask(&client).await.unwrap(), ask(&client).await.unwrap()), ("a".into(), "b".into()));
         let seen = fake.seen.lock().unwrap();
         assert_eq!(seen.iter().map(|s| s.connection).collect::<Vec<_>>(), [1, 1, 1]);
         assert!(!seen[0].head.contains(KEY) && seen[0].body.is_empty(), "opening it says nothing");
@@ -604,9 +670,10 @@ pub(crate) mod tests {
     async fn a_passing_failure_gets_one_more_try_and_no_other_does() {
         for bad in [refusal(503, "service_unavailable"), refusal(500, "api_error"), Does::HangUp] {
             let fake = FakeGemini::that(vec![bad.clone(), answer("ok")]).await;
-            let got = ask(&fake.client()).await.unwrap();
-            assert_eq!((got.text.as_str(), got.tries), ("ok", 2));
-            assert!(got.first_piece >= PAUSE, "counted from the first send");
+            let (got, took) = ask_and_tell(&fake.client()).await;
+            assert_eq!((got.as_deref(), took.sends, took.begun), (Ok("ok"), 2, 1));
+            assert_eq!((took.untold, took.tokens), (1, COUNTED), "what the first one cost is not known");
+            assert!(took.first_piece.unwrap() >= PAUSE, "counted from the first send");
             let fake = FakeGemini::that(vec![bad.clone(), bad]).await;
             assert_eq!(ask(&fake.client()).await, Err(Fault::Down));
             assert_eq!(fake.questions(), 2);
@@ -642,12 +709,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_bad_ending_cost_is_counted() {
+        let fake = FakeGemini::that(vec![Does::Say(vec![words("{").into(), end("incomplete").into()])]).await;
+        let (got, took) = ask_and_tell(&fake.client()).await;
+        assert_eq!((got, took.untold, took.tokens), (Err(Fault::TooLong), 0, COUNTED));
+        assert_eq!(took.untold_most, Tokens::default());
+        let silent = data(&json!({ "interaction": { "status": "completed" }, "event_type": "interaction.completed" }));
+        let fake = FakeGemini::that(vec![Does::Say(vec![words("{}").into(), silent.into()])]).await;
+        let (got, took) = ask_and_tell(&fake.client()).await;
+        assert_eq!((got.as_deref(), took.untold, took.tokens), (Ok("{}"), 1, Tokens::default()), "not told is not zero");
+        let fake = FakeGemini::that(vec![Does::Nothing]).await;
+        let mut took = Took::default();
+        let _ = ask_within(&fake.client(), Duration::from_millis(200), &mut took).await;
+        assert_eq!((took.sends, took.begun, took.untold), (1, 0, 1), "nor is one that was dropped");
+        assert_eq!(took.untold_most.answer, 4096);
+        assert!(took.untold_most.sent > MOST_FOR_A_PICTURE, "{took:?}");
+    }
+
+    #[tokio::test]
     async fn without_a_network_it_says_so() {
         let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", taken.local_addr().unwrap());
         drop(taken);
         let client = Gemini::to(&address, Client::builder().no_proxy()).unwrap();
-        assert_eq!(ask(&client).await, Err(Fault::NoNetwork));
+        let (got, took) = ask_and_tell(&client).await;
+        assert_eq!((got, took.sends, took.untold), (Err(Fault::NoNetwork), 2, 0), "it cost nothing");
     }
 
     #[tokio::test]
@@ -662,7 +748,8 @@ pub(crate) mod tests {
     async fn a_service_that_says_nothing_is_left_in_time() {
         let fake = FakeGemini::that(vec![Does::Nothing]).await;
         let started = Instant::now();
-        assert_eq!(ask_within(&fake.client(), Duration::from_millis(200)).await, Err(Fault::TooSlow));
+        let limit = Duration::from_millis(200);
+        assert_eq!(ask_within(&fake.client(), limit, &mut Took::default()).await, Err(Fault::TooSlow));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 

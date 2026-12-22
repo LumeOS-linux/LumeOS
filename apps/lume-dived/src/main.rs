@@ -28,6 +28,8 @@ mod session;
 #[cfg(test)]
 mod sources;
 mod speaker;
+#[allow(dead_code)] // the fast path starts to use it with the engine choice
+mod spend;
 mod trace;
 mod tray;
 mod usage;
