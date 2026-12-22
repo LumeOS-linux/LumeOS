@@ -5114,7 +5114,8 @@ pub(crate) mod tests {
     async fn esc_twice_before_the_lease_ends_the_turn() {
         // lume-comp counted the Esc, and says so when the turn asks for the controls: once is enough
         for (name, prompt) in [("turn-esc-1", "rola pra baixo"), ("turn-esc-2", "compara os dois projetos"), ("turn-esc-3", "copia")] {
-            let (sock, seen) = fake_comp(name, "ok");
+            // it tells its windows, or "copia" is refused before the controls are asked for
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(focused_on("firefox"))]);
             seen.lock().unwrap().push(json!({ "op": "esc_twice" }));
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
