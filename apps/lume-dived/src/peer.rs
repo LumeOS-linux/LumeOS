@@ -22,6 +22,7 @@ pub enum Peer {
 }
 
 pub const NOT_FOR_MODELS: &str = "refused: a model may only use the Dive tools";
+pub const ONLY_THE_USER: &str = "refused: only the user answers a question of Lume Dive, on its HUD";
 pub const ONLY_THE_HUD: &str = "refused: the settings of Lume Dive only change in its own window";
 
 impl Peer {
@@ -62,6 +63,7 @@ impl Peer {
                 Self::Other,
                 R::UpdateConfig { .. } | R::SetControl { .. } | R::SetMode { .. } | R::SetEngine { .. } | R::SetVoiceReply { .. },
             ) => Some(ONLY_THE_HUD),
+            (Self::Other, R::Answer { .. }) => Some(ONLY_THE_USER),
             _ => None,
         }
     }
@@ -258,6 +260,12 @@ mod tests {
             R::SetVoiceReply { enabled: false },
         ] {
             assert_eq!(Peer::Other.refusal(&req), Some(ONLY_THE_HUD), "{req:?}");
+        }
+        for go in [true, false] {
+            let answer = R::Answer { id: 1, go };
+            assert_eq!(Peer::Hud.refusal(&answer), None);
+            assert_eq!(Peer::Other.refusal(&answer), Some(ONLY_THE_USER));
+            assert_eq!(Peer::Model.refusal(&answer), Some(NOT_FOR_MODELS));
         }
         let ask = R::Prompt { text: "x".into(), mode: None, engine: None };
         assert_eq!(Peer::Other.refusal(&ask), None, "the command line still asks");

@@ -21,14 +21,15 @@ use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use serde_json::json;
 use tokio::sync::Mutex;
 
-use crate::actions::{Seen, only_moves, only_the_user};
+use crate::actions::{Seen, only_moves};
+use crate::confirm::{self, ASKING, Subject, Yes};
 use crate::daemon::{
     DEAF, DIVE_OFF, FRONT_CHANGED, FRONT_UNREAD, NO_FRONT, OLD_SESSION, PICTURE_OLD, Pinned, STOPPED, SharedState, covers, end_without_controls,
     first_point, hands_off, in_front, input_lands, is_allowed_window_action, left_alone, may_be_shown, only_scrolls, shifted, shows_a_terminal, task_gen,
     update_wm_state,
 };
 use crate::glide::Halt;
-use crate::risk::{Kind, Verdict, is_unsaved, lets_go, is_window_asked_for};
+use crate::risk::{is_unsaved, is_window_asked_for, lets_go};
 use crate::scene::Element;
 use crate::terminals;
 use crate::trace;
@@ -46,12 +47,13 @@ pub(crate) enum Action<'a> {
     /// Any input before it is looked at: its window is checked, and nothing goes out by this alone.
     Aim { ops: &'a [DiveInputOp], only: &'a Pinned },
     /// Clicks, text and keys, and what `actions::gate` saw on the screen right before.
-    Seen { ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a Seen },
-    Window(&'a WmAction),
+    /// With the user's yes, when it needs one.
+    Seen { ops: &'a [DiveInputOp], only: &'a Pinned, seen: &'a Seen, yes: Option<&'a Yes> },
+    Window(&'a WmAction, Option<&'a Yes>),
     /// A window action the user named in a shortcut, on the window they see in front.
-    Shortcut(&'a WmAction),
-    /// An app opens: which one is for `open.rs`.
-    Open,
+    Shortcut(&'a WmAction, Option<&'a Yes>),
+    /// An app opens: which one is for `open.rs`. With what the user has to be asked about it, and their yes.
+    Open(Option<&'a Subject>, Option<&'a Yes>),
     /// The app does it itself, asked through the accessibility tree.
     Element {
         /// For the rules of the field and of its risk.
@@ -163,23 +165,28 @@ impl Brake {
     fn decide(&self, st: &SharedState, action: &Action<'_>, looked: &[terminals::Looked]) -> Result<Admitted, String> {
         // 1 and 2: the Dive is on, it may act, nobody stopped the task, and Esc twice would be heard.
         may_go(st, self.epoch)?;
+        // The user is being asked about something, and only that goes on.
+        if st.confirm.is_open() {
+            return Err(ASKING.into());
+        }
         // 3. The window and its program.
         let (ops, programs) = window_of(st, action)?;
         if let Some(why) = terminals::refusal(&programs, looked) {
+            // A yes to the keyboard was for what was no terminal then.
+            st.confirm.no_more_typing();
             return Err(why.into());
         }
         // 3 to 5. The window the step began with, the field that has the keyboard and the risk of the
         // target. What a model asks to close may not be saved.
         match action {
             Action::Input { ops, .. } if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
-            Action::Seen { seen, .. } => seen.holds(&st.wm_state)?,
-            Action::Window(WmAction::CloseWindow { id }) if !closes_what_was_asked(st, id) => {
-                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            Action::Seen { seen, yes, .. } => {
+                seen.holds(&st.wm_state)?;
+                confirm::allows(seen.asks.as_ref(), *yes)?;
             }
-            // The user named the act, and maybe did not see that something is not saved.
-            Action::Shortcut(WmAction::CloseWindow { id }) if st.wm_state.windows.iter().any(|w| w.id == *id && is_unsaved(&w.title)) && !lets_go(&st.asked) => {
-                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
-            }
+            Action::Window(action, yes) => confirm::allows(confirm::closing(&st, action, false)?.as_ref(), *yes)?,
+            Action::Shortcut(action, yes) => confirm::allows(confirm::closing(&st, action, true)?.as_ref(), *yes)?,
+            Action::Open(asks, yes) => confirm::allows(*asks, *yes)?,
             _ => {}
         }
         //
@@ -228,7 +235,7 @@ fn may_go(st: &SharedState, epoch: u64) -> Result<(), String> {
 
 /// Whether the request is to close the window with this id, and no other could be meant. A terminal may have
 /// something running in it.
-fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
+pub(crate) fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
     let meant = |w: &&WmWindow| is_window_asked_for(&st.asked, &w.app_id, &w.title, st.asked_in.as_deref() == Some(w.id.as_str()));
     let mut found = st.wm_state.windows.iter().filter(meant);
     let losing = |w: &WmWindow| is_unsaved(&w.title) && !lets_go(&st.asked);
@@ -264,10 +271,10 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             }
             Ok((ops, programs))
         }
-        Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
+        Action::Window(action, _) | Action::Shortcut(action, _) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
-        Action::Window(action) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
+        Action::Window(action, _) => shows_a_terminal(&st.wm_state, action).map_or(nothing, |why| Err(why.into())),
         Action::Element { on, touch, .. } => {
             let wm = &st.wm_state;
             // Without one nobody knows which window the element is of.
@@ -286,7 +293,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
                 None => nothing,
             }
         }
-        Action::Lease | Action::Shortcut(_) | Action::Open => nothing,
+        Action::Lease | Action::Shortcut(..) | Action::Open(..) => nothing,
     }
 }
 

@@ -89,6 +89,7 @@ pub(crate) fn needs_dive_on(req: &ClientRequest) -> bool {
         | R::HudSettings
         | R::HudHide
         | R::Stop
+        | R::Answer { .. }
         | R::OverlayClear => false,
     }
 }

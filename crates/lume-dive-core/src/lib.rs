@@ -11,6 +11,7 @@ pub mod keys;
 pub mod overlay;
 pub mod paths;
 pub mod protocol;
+pub mod question;
 pub mod safety;
 
 pub use config::{

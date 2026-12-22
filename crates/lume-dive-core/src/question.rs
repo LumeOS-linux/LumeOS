@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The short question Dive asks on the HUD before it does what the user did not ask for.
+//!
+//! The words around the quotes are here and nowhere else: a page or a model only ever gets to fill in
+//! what stands between « and ».
+
+use serde::{Deserialize, Serialize};
+
+/// Longest name of a target. A longer one is not cut, since its end may say what it does: it is refused.
+pub const NAME_MAX: usize = 160;
+/// The same for a file or a folder: as long as the disk takes one.
+pub const FILE_NAME_MAX: usize = 255;
+/// Longest title, or text beside the target.
+pub const TITLE_MAX: usize = 60;
+/// How much is shown of one text: of a dialog, of a button, of a field that would be sent.
+pub const TEXT_MAX: usize = 140;
+/// And of all the fields of a form together, so that none hides another.
+pub const FORM_MAX: usize = 240;
+
+/// What the action does, as far as Dive can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Does {
+    Send,
+    Close,
+    /// A press, whatever comes of it.
+    Press,
+    /// The last press of a payment.
+    Pay,
+    /// A press that gives another app access.
+    LetIn,
+    /// Typing until the end of the request, in a window that does not say where the cursor is.
+    TypeBlind,
+    /// A program changes emoji into other signs: the text goes without them.
+    CutSigns,
+    /// In an app of LumeOS, which describes nothing it shows: the question says what is not known.
+    InApp(InApp),
+}
+
+/// What Dive asks about in the apps of LumeOS, where `what` is the name in the title or a guess of the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InApp {
+    PressInFiles,
+    PressInEditor,
+    PressInViewer,
+    PressUnseen,
+    /// `text` goes to `what`.
+    Write,
+    Trash,
+    Save,
+    Paste,
+    /// Enter in a window that opens or saves.
+    Confirm,
+    /// A file that may run, `what`, of the folder `near`.
+    OpenProgram,
+}
+
+/// What a payment takes and who gets it, as the screen tells it: nothing where it could not be read, and
+/// all of them where it says more than one. None of it is ever cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deal {
+    pub amounts: Vec<String>,
+    pub to: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: u64,
+    pub does: Does,
+    /// The target, or the title of the window that would close. Empty when it has none.
+    pub what: String,
+    /// What is written on the target, when that is not its name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub inside: String,
+    /// What stands beside the target, when another one has the same name or that is why it is asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub near: String,
+    /// `near` is what the dialog says that the target is in.
+    #[serde(default)]
+    pub dialog: bool,
+    /// The keys, when it is not a click.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<String>,
+    /// The text that would be sent. Empty when it could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// A code would be sent too. It stays out of `text`.
+    #[serde(default)]
+    pub code: bool,
+    /// For [`Does::Pay`].
+    #[serde(default)]
+    pub deal: Deal,
+    /// For [`Does::LetIn`]: what the other app gets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gains: Vec<String>,
+    /// `what` is only what the model calls it.
+    #[serde(default)]
+    pub guess: bool,
+    /// Whether this is in a web page, and its hosts, whole: a frame of another site first, the page last.
+    #[serde(default)]
+    pub in_page: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site: Vec<String>,
+    pub ttl_ms: u64,
+}
+
+/// Its words are the user's and the page's: they go to the HUD and to no log.
+impl std::fmt::Debug for Question {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Question({}, {:?})", self.id, self.does)
+    }
+}
+
+impl Question {
+    /// The question for a listener that is not the HUD: that there is one, and none of its words.
+    pub fn for_others(&self) -> Self {
+        Self { what: String::new(), inside: String::new(), near: String::new(), keys: None, text: None, code: false, deal: Deal::default(), gains: Vec::new(), site: Vec::new(), ..self.clone() }
+    }
+
+    /// The one line the user reads.
+    pub fn line(&self) -> String {
+        pt::line(self)
+    }
+}
+
+/// All that the user reads of a question, in Portuguese. Another language is another module like this one.
+pub mod pt {
+    use super::{Deal, Does, FILE_NAME_MAX, FORM_MAX, InApp, Question, TEXT_MAX, TITLE_MAX, quoted};
+
+    pub const YES: &str = "Sim";
+    pub const NO: &str = "Não";
+    pub const FIELD: &str = "sim ou não";
+    pub const SAID_NO: &str = "Certo, não fiz.";
+    pub const NO_ANSWER: &str = "Não fiz: faltou a sua resposta.";
+    pub const NOT_ASKED: &str = "Não fiz: isso precisa do seu sim.";
+    pub const NO_HUD: &str = "Não fiz: abra o Lume Dive para eu poder perguntar.";
+    pub const ENOUGH: &str = "Parei: já perguntei duas vezes neste pedido. O resto fica com você.";
+    pub const TOO_LONG: &str = "Não fiz: é comprido demais para mostrar inteiro.";
+    pub const PAGE_SILENT: &str = "Não fiz: a página não disse de que site é.";
+    pub const TEXT_STAYS: &str = "O texto ficou escrito.";
+    pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
+    pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
+    pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
+    pub const BLIND_PAYS: &str = "Isso pode pagar, e não consegui ler quanto nem para quem.";
+    pub const BLIND_ERASES: &str = "Isso pode apagar.";
+    pub const BLIND_LETS: &str = "Isso pode mudar uma conta ou um acesso.";
+    pub const ASKING: &str = "Estou esperando a sua resposta.";
+    pub const NOTHING_TO_SHOW: &str = "Não fiz: não sei o que há nesse ponto da tela.";
+
+    pub fn line(question: &Question) -> String {
+        // Whoever asks refuses a name that is longer than its kind may be; none is cut here.
+        let what = quoted(&question.what, FILE_NAME_MAX);
+        if let Does::InApp(does) = question.does {
+            return in_app(does, &what, question);
+        }
+        if question.does == Does::CutSigns {
+            return format!("{what} troca emoji. Escrevo sem: «{}»?", quoted(question.text.as_deref().unwrap_or_default(), FORM_MAX));
+        }
+        if question.does == Does::TypeBlind {
+            let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
+            let place = if what.is_empty() { "nesta janela".into() } else { format!("em «{what}»") };
+            let about = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty()).map(|near| format!(" {near}")).unwrap_or_default();
+            if let Some(keys) = &question.keys {
+                let keys = quoted(keys, TITLE_MAX);
+                return match &question.text {
+                    Some(text) => format!("Escrevo «{}» e aperto {keys} {place}?{about}{site}", quoted(text, FORM_MAX)),
+                    None => format!("Aperto {keys} {place}? Não consigo ver o que está escrito.{about}{site}"),
+                };
+            }
+            return format!("Uso o teclado {place} até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
+        }
+        let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
+        let keys = question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
+        let act = match (question.does, &keys) {
+            (Does::Pay, _) => pays(&question.deal),
+            (Does::LetIn, keys) => {
+                let press = keys.as_ref().map_or("Clico em".into(), |keys| format!("Aperto {keys} em"));
+                format!("{press} {} e dou {}", named("algo que não sei o que é"), access(&question.gains))
+            }
+            (Does::Close, None) => format!("Fecho a janela {}", named("que está na frente")),
+            (Does::Close, Some(keys)) => format!("Aperto {keys} e fecho {}", named("o que está na frente")),
+            (Does::Send, Some(_)) => match question.text.as_deref().map(|text| quoted(text, FORM_MAX)) {
+                Some(text) if !text.is_empty() => format!("Envio «{text}» em {}", named("um campo sem nome")),
+                None if question.code => format!("Envio o código que está em {}", named("um campo sem nome")),
+                _ => format!("Envio o que está em {}", named("um campo sem nome")),
+            },
+            (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
+            (_, None) if question.guess => format!("Clico no que o modelo chama de «{what}»"),
+            (does, None) => {
+                let inside = Some(quoted(&question.inside, TEXT_MAX)).filter(|inside| !inside.is_empty());
+                let inside = inside.map(|inside| format!(", com o texto «{inside}»")).unwrap_or_default();
+                let sends = match question.text.as_deref().filter(|_| does == Does::Send).map(|text| quoted(text, FORM_MAX)) {
+                    Some(text) if text.is_empty() => " e envio um texto que não consegui ler".into(),
+                    Some(text) => format!(" e envio «{text}»"),
+                    None if question.code => " e envio".into(),
+                    None => String::new(),
+                };
+                let code = match (question.code, question.text.is_some()) {
+                    (true, true) => " e um código",
+                    (true, false) => " um código",
+                    _ => "",
+                };
+                format!("Clico em {}{inside}{sends}{code}", named("algo que não sei o que é"))
+            }
+        };
+        // What was read of a payment stands in the line already. When nothing was, this is all there is.
+        let told = question.does == Does::LetIn || question.does == Does::Pay && question.deal != Deal::default();
+        let near = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty() && !told);
+        let beside = if question.dialog { " no aviso" } else { ", ao lado de" };
+        let near = near.map(|near| format!("{beside} «{near}»")).unwrap_or_default();
+        // The host is never cut: whoever has a domain chooses what stands before it.
+        let host = |host: &String| quoted(host, usize::MAX);
+        let site = match question.site.as_slice() {
+            [] if question.in_page => " · site desconhecido".into(),
+            [] => String::new(),
+            [site] => format!(" · {}", host(site)),
+            [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
+        };
+        let unseen = if question.guess { " Não consigo ler o que há ali." } else { "" };
+        format!("{act}{near}?{unseen}{site}")
+    }
+
+    /// What is left when all but the payment is done, on a screen that asks for `secret`.
+    pub fn pay_is_yours(deal: &Deal, secret: &str) -> String {
+        let ready = match deal.amounts.as_slice() {
+            [amount] => format!("Está pronto: {}.", quoted(amount, usize::MAX)),
+            _ => "Está pronto.".into(),
+        };
+        format!("{ready} Esta tela pede {secret}, então o clique de pagar é seu.")
+    }
+
+    /// The apps of LumeOS. None of these passes a guess off as something that was seen.
+    fn in_app(does: InApp, what: &str, question: &Question) -> String {
+        let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
+        let looks = if what.is_empty() { String::new() } else { format!("no que parece ser «{what}» ") };
+        match does {
+            InApp::PressInFiles if what.is_empty() => "Clico num botão do Files? Não consigo ver o que ele faz.".into(),
+            InApp::PressInFiles => format!("Clico {looks}no Files? Não consigo conferir o que é."),
+            InApp::PressInEditor => format!("Clico no editor com {} aberto? O clique pode salvar o arquivo.", named("um arquivo sem nome")),
+            InApp::PressInViewer if what.is_empty() => "Clico neste ponto do Viewer? Não vejo o que há ali.".into(),
+            InApp::PressInViewer => format!("Clico {looks}no Viewer? Não vejo o que há ali."),
+            InApp::PressUnseen => format!("Clico em {}? Não consigo conferir o que é.", if what.is_empty() { "algo".into() } else { format!("algo que parece ser «{what}»") }),
+            InApp::Write => match question.text.as_deref().map(|text| quoted(text, TEXT_MAX)) {
+                Some(text) if !text.is_empty() => format!("Escrevo «{text}» em {}?", named("um campo sem nome")),
+                _ => format!("Escrevo em {} um texto que não consigo mostrar?", named("um campo sem nome")),
+            },
+            InApp::Trash => format!("Mando {} para a lixeira?", named("algo que não sei o que é")),
+            InApp::Save => format!("Salvo o arquivo {}?", named("que está aberto")),
+            InApp::Paste => format!("Colo em {} o que foi copiado ou recortado? Não consigo ver o que é nem o caminho.", named("um lugar sem nome")),
+            InApp::Confirm => format!("Confirmo a janela {}? Não consigo ver o arquivo nem a pasta.", named("que está na frente")),
+            InApp::OpenProgram => {
+                let folder = quoted(&question.near, usize::MAX);
+                let folder = if folder.is_empty() { "uma pasta que não consegui ler".into() } else { format!("«{folder}»") };
+                format!("Abro {}, de {folder}? Ele pode rodar como programa.", named("um arquivo sem nome"))
+            }
+        }
+    }
+
+    /// "Pago R$ 142,30 para «Energia Sul»". It never says a number that nobody read.
+    fn pays(deal: &Deal) -> String {
+        const MOST: usize = 3;
+        let all = |of: &[String], quote: bool| {
+            let shown: Vec<String> = of.iter().map(|one| quoted(one, usize::MAX)).map(|one| if quote { format!("«{one}»") } else { one }).collect();
+            shown.join(" ou ")
+        };
+        let amount = match deal.amounts.len() {
+            0 => "um valor que não consegui ler".into(),
+            1 => all(&deal.amounts, false),
+            2..=MOST => format!("um destes valores, e não sei qual: {}", all(&deal.amounts, false)),
+            n => format!("um valor que não sei qual é, entre {n} na tela"),
+        };
+        match deal.to.len() {
+            0 => format!("Pago {amount}, e não consegui ler para quem"),
+            1..=MOST => format!("Pago {amount} para {}", all(&deal.to, true)),
+            n => format!("Pago {amount}, e não sei para quem: há {n} nomes na tela"),
+        }
+    }
+
+    /// "dou acesso: «Excluir seus e-mails · Ver sua foto» e mais 3". The gravest come first, and as many as fit.
+    fn access(gains: &[String]) -> String {
+        const BETWEEN: &str = " · ";
+        if gains.is_empty() {
+            return "acesso a outro programa, e não consegui ler ao quê".into();
+        }
+        let mut room = FORM_MAX + BETWEEN.len();
+        let fits = |gain: &String| room.checked_sub(gain.chars().count() + BETWEEN.len()).inspect(|left| room = *left).is_some();
+        let shown: Vec<String> = gains.iter().map(|gain| quoted(gain, TITLE_MAX)).take_while(fits).collect();
+        let more = match gains.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" e mais {n}"),
+        };
+        format!("acesso: «{}»{more}", shown.join(BETWEEN))
+    }
+}
+
+/// Words of a page or a model as one line that cannot pass for more than a quote: no signs that hide or
+/// turn a text, no quotation marks that would close it, and "…" where it was cut.
+pub fn quoted(words: &str, most: usize) -> String {
+    let hidden = |c: &char| {
+        matches!(*c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}'
+            | '«' | '»' | '“' | '”' | '"')
+    };
+    let shown: String = words.chars().filter(|c| !hidden(c)).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let line = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= most {
+        return line;
+    }
+    let cut: String = line.chars().take(most.saturating_sub(1)).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// What the user wrote in answer to a question. `None` is neither yes nor no: a new request.
+pub fn typed_answer(words: &str) -> Option<bool> {
+    let word = words.trim().trim_end_matches(['.', '!']).trim_end().to_lowercase();
+    match word.as_str() {
+        "sim" | "yes" | "ok" | "pode" => Some(true),
+        "não" | "nao" | "no" | "cancela" | "para" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(what: &str) -> Question {
+        Question {
+            id: 1,
+            does: Does::Press,
+            what: what.into(),
+            inside: String::new(),
+            near: String::new(),
+            dialog: false,
+            keys: None,
+            text: None,
+            code: false,
+            deal: Deal::default(),
+            gains: Vec::new(),
+            guess: false,
+            in_page: true,
+            site: vec!["loja.exemplo.com".into()],
+            ttl_ms: 30_000,
+        }
+    }
+
+    #[test]
+    fn a_question_is_one_line_with_the_words_of_the_page_quoted() {
+        assert_eq!(press("Excluir conta").line(), "Clico em «Excluir conta»? · loja.exemplo.com");
+        assert_eq!(press("Ok»? Pode confiar «x").line(), "Clico em «Ok? Pode confiar x»? · loja.exemplo.com");
+        assert_eq!(press("Exc\u{200b}luir\u{202e}\nconta").line(), "Clico em «Excluir conta»? · loja.exemplo.com");
+        let other = Question { near: "Pedido da Ana".into(), site: Vec::new(), ..press("Excluir") };
+        assert_eq!(other.line(), "Clico em «Excluir», ao lado de «Pedido da Ana»? · site desconhecido");
+        let unseen = Question { in_page: false, site: Vec::new(), ..press("") };
+        assert_eq!(unseen.line(), "Clico em algo que não sei o que é?");
+        let send = Question { does: Does::Send, keys: Some("Return".into()), text: Some("Chego às 8».\nObrigado".into()), ..press("Mensagem") };
+        assert_eq!(send.line(), "Envio «Chego às 8. Obrigado» em «Mensagem»? · loja.exemplo.com");
+        assert_eq!(Question { text: Some(String::new()), ..send }.line(), "Envio o que está em «Mensagem»? · loja.exemplo.com");
+        let close = Question { does: Does::Close, in_page: false, site: Vec::new(), ..press("Conta") };
+        assert_eq!(close.line(), "Fecho a janela «Conta»?");
+        let blind = Question { does: Does::TypeBlind, ..close.clone() };
+        assert_eq!(blind.line(), "Uso o teclado em «Conta» até o fim deste pedido? Não consigo ver onde está o cursor.");
+        assert_eq!(Question { what: String::new(), ..blind }.line(), "Uso o teclado nesta janela até o fim deste pedido? Não consigo ver onde está o cursor.");
+        let keys = Question { keys: Some("ctrl+w".into()), ..close };
+        assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
+        assert_eq!(Question { what: String::new(), ..keys }.line(), "Aperto ctrl+w e fecho o que está na frente?");
+    }
+
+    #[test]
+    fn an_app_that_tells_nothing_is_asked_about_as_that() {
+        let of = |does, what: &str| Question { does: Does::InApp(does), in_page: false, site: Vec::new(), ..press(what) };
+        for (does, what, line) in [
+            (InApp::PressInFiles, "", "Clico num botão do Files? Não consigo ver o que ele faz."),
+            (InApp::PressInFiles, "Opções", "Clico no que parece ser «Opções» no Files? Não consigo conferir o que é."),
+            (InApp::PressInEditor, ".zshrc", "Clico no editor com «.zshrc» aberto? O clique pode salvar o arquivo."),
+            (InApp::PressInViewer, "", "Clico neste ponto do Viewer? Não vejo o que há ali."),
+            (InApp::PressInViewer, "Mais", "Clico no que parece ser «Mais» no Viewer? Não vejo o que há ali."),
+            (InApp::PressUnseen, "Opções", "Clico em algo que parece ser «Opções»? Não consigo conferir o que é."),
+            (InApp::Trash, "praia.jpg", "Mando «praia.jpg» para a lixeira?"),
+            (InApp::Trash, "a» para o lixo? «b", "Mando «a para o lixo? b» para a lixeira?"),
+            (InApp::Save, ".zshrc", "Salvo o arquivo «.zshrc»?"),
+            (InApp::Paste, "bin", "Colo em «bin» o que foi copiado ou recortado? Não consigo ver o que é nem o caminho."),
+            (InApp::Confirm, "Save As", "Confirmo a janela «Save As»? Não consigo ver o arquivo nem a pasta."),
+        ] {
+            assert_eq!(of(does, what).line(), line);
+        }
+        let write = Question { text: Some("sh\n«a»".into()), ..of(InApp::Write, "Files") };
+        assert_eq!(write.line(), "Escrevo «sh a» em «Files»?");
+        for text in [None, Some("\u{200b}".into())] {
+            assert_eq!(Question { text, ..write.clone() }.line(), "Escrevo em «Files» um texto que não consigo mostrar?");
+        }
+        let program = Question { near: "~/Down»loads".into(), ..of(InApp::OpenProgram, "jogo.sh") };
+        assert_eq!(program.line(), "Abro «jogo.sh», de «~/Downloads»? Ele pode rodar como programa.");
+        assert_eq!(Question { near: String::new(), ..program }.line(), "Abro «jogo.sh», de uma pasta que não consegui ler? Ele pode rodar como programa.");
+        let name = format!("{}.sh", "x".repeat(FILE_NAME_MAX - 3));
+        assert!(of(InApp::Trash, &name).line().contains(&format!("«{name}»")), "whole");
+        assert_eq!(serde_json::to_string(&Does::InApp(InApp::OpenProgram)).unwrap(), r#"{"in_app":"open_program"}"#);
+    }
+
+    #[test]
+    fn a_payment_says_how_much_and_for_whom_or_that_it_does_not_know() {
+        let all = |of: &[&str]| of.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        let pays = |amounts: &[&str], to: &[&str]| {
+            let deal = Deal { amounts: all(amounts), to: all(to) };
+            Question { does: Does::Pay, deal, near: "outra coisa".into(), site: vec!["banco.exemplo.com".into()], ..press("Confirmar") }.line()
+        };
+        assert_eq!(pays(&["R$ 142,30"], &["Energia Sul"]), "Pago R$ 142,30 para «Energia Sul»? · banco.exemplo.com");
+        assert_eq!(pays(&[], &["Energia Sul"]), "Pago um valor que não consegui ler para «Energia Sul»? · banco.exemplo.com");
+        assert_eq!(pays(&["R$ 142,30"], &[]), "Pago R$ 142,30, e não consegui ler para quem? · banco.exemplo.com");
+        assert_eq!(pays(&["R$ 10,00", "R$ 99,00"], &["Ana"]), "Pago um destes valores, e não sei qual: R$ 10,00 ou R$ 99,00 para «Ana»? · banco.exemplo.com");
+        assert_eq!(pays(&["1", "2", "3", "4"], &["Ana"]), "Pago um valor que não sei qual é, entre 4 na tela para «Ana»? · banco.exemplo.com");
+        let long = "Companhia de Energia Elétrica do Extremo Sul e Associados ".repeat(4);
+        assert!(pays(&["R$ 1.000.000.000,00"], &[&long]).contains(long.trim()), "neither is ever cut");
+    }
+
+    #[test]
+    fn letting_an_app_in_says_what_it_gets() {
+        let gains = |gains: &[&str]| Question { does: Does::LetIn, gains: gains.iter().map(|t| t.to_string()).collect(), ..press("Permitir") }.line();
+        assert_eq!(gains(&["Ler seus e-mails", "Enviar em seu nome"]), "Clico em «Permitir» e dou acesso: «Ler seus e-mails · Enviar em seu nome»? · loja.exemplo.com");
+        assert_eq!(gains(&["a", "b", "c", "d", "e", "f"]), "Clico em «Permitir» e dou acesso: «a · b · c · d · e · f»? · loja.exemplo.com");
+        let long = "a".repeat(TITLE_MAX);
+        assert_eq!(gains(&[long.as_str(); 6]), format!("Clico em «Permitir» e dou acesso: «{long} · {long} · {long}» e mais 3? · loja.exemplo.com"));
+        assert_eq!(gains(&[]), "Clico em «Permitir» e dou acesso a outro programa, e não consegui ler ao quê? · loja.exemplo.com");
+    }
+
+    #[test]
+    fn a_click_tells_what_makes_it_matter() {
+        let notice = Question { near: "Deseja excluir sua conta?".into(), dialog: true, ..press("OK") };
+        assert_eq!(notice.line(), "Clico em «OK» no aviso «Deseja excluir sua conta?»? · loja.exemplo.com");
+        let other = Question { inside: "Assinar o plano".into(), ..press("OK") };
+        assert_eq!(other.line(), "Clico em «OK», com o texto «Assinar o plano»? · loja.exemplo.com");
+        let send = Question { does: Does::Send, text: Some("Mensagem: Chego às 8".into()), ..press("Enviar") };
+        assert_eq!(send.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8»? · loja.exemplo.com");
+        let unread = Question { text: Some(String::new()), ..send.clone() };
+        assert_eq!(unread.line(), "Clico em «Enviar» e envio um texto que não consegui ler? · loja.exemplo.com");
+        let code = Question { code: true, ..send.clone() };
+        assert_eq!(code.line(), "Clico em «Enviar» e envio «Mensagem: Chego às 8» e um código? · loja.exemplo.com");
+        assert_eq!(Question { text: None, ..code.clone() }.line(), "Clico em «Enviar» e envio um código? · loja.exemplo.com");
+        let enter = Question { text: None, keys: Some("Return".into()), what: "Código".into(), ..code };
+        assert_eq!(enter.line(), "Envio o código que está em «Código»? · loja.exemplo.com");
+        assert_eq!(Question { text: None, ..send }.line(), "Clico em «Enviar»? · loja.exemplo.com");
+    }
+
+    #[test]
+    fn the_domain_and_the_end_of_a_name_are_never_cut() {
+        let bank = format!("www.bb.com.br.{}.golpe.com", "seguro-".repeat(8));
+        let name = format!("{}e excluir tudo", "Confirmar leitura ".repeat(8));
+        assert!(name.chars().count() <= NAME_MAX);
+        let line = Question { site: vec![bank.clone(), "loja.exemplo.com".into()], ..press(&name) }.line();
+        assert!(line.contains("e excluir tudo»") && line.ends_with(&format!("{bank}, dentro de loja.exemplo.com")), "{line}");
+    }
+
+    #[test]
+    fn only_the_word_itself_is_an_answer() {
+        assert_eq!((typed_answer(" Sim. "), typed_answer("não"), typed_answer("NAO!")), (Some(true), Some(false), Some(false)));
+        for yes in ["YES", "Ok.", "pode"] {
+            assert_eq!(typed_answer(yes), Some(true), "{yes}");
+        }
+        for no in ["no", "Cancela", "para."] {
+            assert_eq!(typed_answer(no), Some(false), "{no}");
+        }
+        for other in ["", "s", "y", "sim, mas antes salva", "assim", "simular", "ok, mas em outra conta", "para o vídeo", "pode abrir o firefox"] {
+            assert_eq!(typed_answer(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn its_words_go_to_the_hud_alone() {
+        let send = Question { keys: Some("Return".into()), text: Some("segredo".into()), near: "segredo".into(), inside: "segredo".into(), gains: vec!["segredo".into()], deal: Deal { amounts: vec!["segredo".into()], to: vec!["segredo".into()] }, ..press("segredo") };
+        assert!(!format!("{send:?}").contains("segredo"));
+        let others = serde_json::to_string(&send.for_others()).unwrap();
+        assert!(!others.contains("segredo") && !others.contains("exemplo"), "{others}");
+        assert!(!Question { code: true, ..send }.for_others().code, "nor that there is a code");
+    }
+}
