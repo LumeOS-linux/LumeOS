@@ -514,8 +514,6 @@ pub struct SctkState {
     pub(crate) corner_radius_manager: Option<CosmicCornerRadiusManagerV1>,
     pub(crate) pending_corner_radius: HashMap<core::window::Id, CornerRadius>,
     pub(crate) pending_blur: HashMap<core::window::Id, Vec<Rectangle>>,
-    /// lume: the opaque part of the windows that are not opaque all over.
-    pub(crate) opaque_windows: HashMap<core::window::Id, Vec<Rectangle>>,
 
     pub(crate) text_input_manager: Option<TextInputManager>,
     pub(crate) text_input: Option<Arc<ZwpTextInputV3>>,
@@ -2048,31 +2046,6 @@ impl SctkState {
                     }
                 }
             }
-            Action::OpaqueWindow(id, rectangles) => {
-                let was = match rectangles {
-                    Some(rectangles) => {
-                        let same = self.opaque_windows.get(&id) == Some(&rectangles);
-                        let was = self.opaque_windows.insert(id, rectangles);
-                        if same {
-                            return Ok(());
-                        }
-                        was
-                    }
-                    None => match self.opaque_windows.remove(&id) {
-                        Some(was) => Some(was),
-                        None => return Ok(()),
-                    },
-                };
-                // Not there yet: once it is tracked.
-                if let Some(w) = self.windows.iter().find(|w| w.id == id) {
-                    let see_through = self.opaque_windows.contains_key(&id);
-                    if was.is_some() != see_through {
-                        // winit declares all or nothing on every resize.
-                        w.window.set_transparent(see_through);
-                    }
-                    self.apply_opaque(id, true);
-                }
-            },
             Action::BlurSurface(id, rectangles) => {
                 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1;
 
@@ -2264,42 +2237,6 @@ impl SctkState {
             );
         }
         None
-    }
-
-    /// lume: declares again the opaque part of a window that is not opaque all
-    /// over, as winit takes it back on every resize. Without `commit` it waits
-    /// for the frame that is sure to follow: in the middle of a resize a
-    /// commit would show the new size with the old frame.
-    pub(crate) fn apply_opaque(&mut self, id: core::window::Id, commit: bool) {
-        let Some(w) = self.windows.iter().find(|w| w.id == id) else {
-            return;
-        };
-        let surface = w.wl_surface(&self.connection);
-        if let Some(rectangles) = self.opaque_windows.get(&id) {
-            let region = self
-                .compositor_state
-                .wl_compositor()
-                .create_region(&self.queue_handle, ());
-            for r in rectangles {
-                region.add(
-                    r.x.round() as i32,
-                    r.y.round() as i32,
-                    r.width.round() as i32,
-                    r.height.round() as i32,
-                );
-            }
-            surface.set_opaque_region(Some(&region));
-            region.destroy();
-        }
-        // As in `apply_blur`: a frame on its way takes it along.
-        if commit
-            && !matches!(
-                self.frame_status.get(&surface.id()),
-                Some(FrameStatus::RequestedRedraw | FrameStatus::Ready)
-            )
-        {
-            surface.commit();
-        }
     }
 
     fn apply_blur(

@@ -288,6 +288,10 @@ impl Page {
     }
 
     fn queue_lua(&mut self, stmt: String) -> Task<Msg> {
+        // Nobody there runs it.
+        if hypr::is_lume_comp() {
+            return Task::none();
+        }
         self.pending_lua.push(stmt);
         self.lua_gen += 1;
         later(80, Msg::FlushLua(self.lua_gen))
@@ -876,7 +880,7 @@ impl Page {
 
         if !Self::overrides(ctx).is_empty() || !self.staged.is_empty() {
             let reset_sub = if is_lume {
-                "Discards this page's tweaks and restores LumeOS defaults"
+                "Discards this page's tweaks and restores LumeOS defaults, but for the sidebars' opacity"
             } else {
                 "Discards this page's tweaks and returns to defaults"
             };
@@ -897,7 +901,8 @@ impl Page {
     /// by their exceptions (`lume_ui::sidebar`).
     fn sidebars_card<'a>(ctx: &'a Ctx) -> Element<'a, Msg> {
         let look: &Look = &ctx.look;
-        let blur = ctx.store.bool("blur_enabled", false);
+        // On unless it says otherwise, as for lume-comp.
+        let blur = ctx.store.bool("blur_enabled", true);
         let list = Self::exceptions(ctx);
         let rows = deco::SIDEBARS
             .iter()

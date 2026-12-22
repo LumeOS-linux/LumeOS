@@ -50,9 +50,6 @@ pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
     if dark(theme) { Color::from_rgb8(0x1E, 0x20, 0x28) } else { Color::from_rgb8(0xEB, 0xF0, 0xF7) }
 }
 
-/// The widest the sidebar gets.
-pub const SIDEBAR_MAX_W: f32 = 260.0;
-
 fn button_style(theme: &cosmic::Theme, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
     s.background = (bg > 0.0).then(|| Background::Color(fg_a(theme, bg)));

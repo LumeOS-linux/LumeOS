@@ -12,14 +12,14 @@
 //! with a compositor that has no glass for windows
 //! ([`crate::tone::window_glass_confirmed`]).
 //!
-//! One sidebar per process: [`init`] at start, [`reload`] when settings.json
-//! changed (`theme::subscription` does it, and sends a palette if that changed
-//! anything), and [`Glass::sync`] tells the compositor.
+//! One sidebar per process. The app's `view` draws it ([`plate`]) and declares
+//! it ([`declare`]) from the same state, so the compositor has the blur and the
+//! opaque part in the very commit of the frame that draws them.
 
 use std::sync::{Mutex, PoisonError};
 
-use cosmic::iced::platform_specific::shell::commands::{blur::blur, opaque::opaque};
-use cosmic::iced::{Color, Rectangle, Task, window};
+use cosmic::iced::platform_specific::shell::commands::glass::{Glass, set_glass};
+use cosmic::iced::{Color, Event, Rectangle, event, window};
 use serde_json::Value;
 
 /// How opaque the sidebar is, focused and not.
@@ -32,20 +32,20 @@ pub struct Opacity {
 impl Opacity {
     pub const SOLID: Self = Self { active: 1.0, inactive: 1.0 };
 
-    /// What settings.json says for `app_id`.
-    pub fn from_settings(settings: &Value, app_id: &str) -> Self {
-        if settings.get("blur_enabled").and_then(Value::as_bool) != Some(true) {
+    /// What settings.json (`get`, by key) says for `app_id`.
+    pub fn from_settings<'a>(get: impl Fn(&str) -> Option<&'a Value>, app_id: &str) -> Self {
+        // On unless it says otherwise, as for lume-comp.
+        if get("blur_enabled").and_then(Value::as_bool) == Some(false) {
             return Self::SOLID;
         }
         // The steps Settings offers: 50 to 100 %.
         let read = |v: Option<&Value>| v.and_then(Value::as_f64).map(|o| o.clamp(0.5, 1.0) as f32);
-        let exception = settings
-            .get("opacity_exceptions")
+        let exception = get("opacity_exceptions")
             .and_then(Value::as_array)
             .and_then(|list| list.iter().find(|e| e.get("class").and_then(Value::as_str) == Some(app_id)));
         let (of, active, inactive) = match exception {
             Some(e) => (Some(e), "active", "inactive"),
-            None => (settings.get("hypr_decorations"), "activeOpacity", "inactiveOpacity"),
+            None => (get("hypr_decorations"), "activeOpacity", "inactiveOpacity"),
         };
         let part = |key: &str| read(of.and_then(|o| o.get(key))).unwrap_or(1.0);
         Self { active: part(active), inactive: part(inactive) }
@@ -56,11 +56,22 @@ impl Opacity {
     }
 }
 
-/// The process's app and its opacity as last read.
-static CURRENT: Mutex<Option<(&'static str, Opacity)>> = Mutex::new(None);
+/// The process's sidebar.
+#[derive(Debug)]
+struct Sidebar {
+    /// Who follows settings.json by [`reload`].
+    app_id: Option<&'static str>,
+    opacity: Opacity,
+    fullscreen: bool,
+}
 
-fn read(app_id: &str) -> Opacity {
-    let opacity = crate::theme::settings().map_or(Opacity::SOLID, |v| Opacity::from_settings(&v, app_id));
+static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false });
+
+fn sidebar() -> std::sync::MutexGuard<'static, Sidebar> {
+    SIDEBAR.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn confirmed(opacity: Opacity) -> Opacity {
     // Nobody is asked while there is nothing to be clear.
     if opacity != Opacity::SOLID && !crate::tone::window_glass_confirmed() {
         return Opacity::SOLID;
@@ -68,68 +79,94 @@ fn read(app_id: &str) -> Opacity {
     opacity
 }
 
-/// The app whose sidebar is glass. Before its window opens.
+fn read(app_id: &str) -> Opacity {
+    crate::theme::settings()
+        .map_or(Opacity::SOLID, |v| confirmed(Opacity::from_settings(|key| v.get(key), app_id)))
+}
+
+/// For an app that has settings.json at hand: what it says now.
+pub fn apply<'a>(app_id: &str, get: impl Fn(&str) -> Option<&'a Value>) {
+    let opacity = confirmed(Opacity::from_settings(get, app_id));
+    sidebar().opacity = opacity;
+}
+
+/// For one that has not: reads it, and `theme::subscription` tells when to
+/// [`reload`]. Before its window opens.
 pub fn init(app_id: &'static str) {
-    let opacity = read(app_id);
-    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some((app_id, opacity));
+    sidebar().app_id = Some(app_id);
+    reload();
 }
 
-/// Reads settings.json again. Whether the opacity changed; never without
-/// [`init`].
-pub fn reload() -> bool {
-    let Some((app_id, was)) = *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) else { return false };
-    let now = read(app_id);
-    *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some((app_id, now));
-    now != was
+/// Reads settings.json again. In the app's `update`: what is drawn changes
+/// with it.
+pub fn reload() {
+    let app_id = sidebar().app_id;
+    if let Some(app_id) = app_id {
+        let opacity = read(app_id);
+        sidebar().opacity = opacity;
+    }
 }
 
-/// How opaque the sidebar of this process is.
-pub fn opacity() -> Opacity {
-    CURRENT.lock().unwrap_or_else(PoisonError::into_inner).map_or(Opacity::SOLID, |(_, o)| o)
+/// Whether settings.json says something new to who called [`init`].
+pub(crate) fn is_outdated() -> bool {
+    let app_id = sidebar().app_id;
+    app_id.is_some_and(|app_id| read(app_id) != sidebar().opacity)
+}
+
+/// The window is in full screen or not: there the compositor draws nothing
+/// behind it, and the sidebar is solid.
+pub fn set_fullscreen(fullscreen: bool) {
+    sidebar().fullscreen = fullscreen;
+}
+
+/// The window's new state, whether it is in full screen: for
+/// [`set_fullscreen`].
+pub fn fullscreen_event(event: &Event) -> Option<bool> {
+    use cosmic::cctk::sctk::reexports::csd_frame::WindowState;
+    match event {
+        Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+            event::wayland::WindowEvent::WindowState(state),
+        ))) => Some(state.contains(WindowState::FULLSCREEN)),
+        _ => None,
+    }
+}
+
+/// How opaque the sidebar is now.
+pub fn alpha(focused: bool) -> f32 {
+    let sidebar = sidebar();
+    if sidebar.fullscreen { 1.0 } else { sidebar.opacity.of(focused) }
 }
 
 /// Farther than any window reaches, and far from overflowing.
 const FAR: f32 = 32767.0;
 
-/// What a window told the compositor of its sidebar.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Glass {
-    told: Option<(window::Id, f32)>,
+/// Tells the compositor of the sidebar, `width` wide, with the next frame.
+/// From the `view` that draws it.
+pub fn declare(id: window::Id, width: f32, focused: bool) {
+    set_glass(id, (alpha(focused) < 1.0).then(|| regions(width)));
 }
 
-impl Glass {
-    /// Tells the compositor, if there is anything new to tell. `width`: what
-    /// the sidebar covers at most. Neither region ends where the window does,
-    /// nor moves with the sidebar while it is resized, so none is ever of a
-    /// size before: past the window there is nothing, and past the sidebar
-    /// the window covers the glass.
-    pub fn sync(&mut self, id: window::Id, width: f32, focused: bool) -> Task<()> {
-        let want = (opacity().of(focused) < 1.0).then_some((id, width));
-        if self.told == want {
-            return Task::none();
-        }
-        self.told = want;
-        let [under, solid] = regions(width);
-        let clear = want.is_some();
-        Task::batch([
-            blur(id, clear.then(|| vec![under])),
-            opaque(id, clear.then(|| vec![solid])),
-        ])
+/// Where the glass is and where the window is opaque. Neither ends where the
+/// window does: past it there is nothing.
+fn regions(width: f32) -> Glass {
+    let width = width.ceil();
+    Glass {
+        blur: vec![Rectangle { x: 0.0, y: 0.0, width, height: FAR }],
+        opaque: vec![Rectangle { x: width, y: 0.0, width: FAR, height: FAR }],
     }
 }
 
-/// Where the glass is and where the window is opaque.
-fn regions(width: f32) -> [Rectangle; 2] {
-    let width = width.ceil();
-    [
-        Rectangle { x: 0.0, y: 0.0, width, height: FAR },
-        Rectangle { x: width, y: 0.0, width: FAR, height: FAR },
-    ]
+/// `width` on a whole pixel, never wider: nothing is under where a glass
+/// sidebar and the page meet, and it would shine through.
+pub fn whole(width: f32, scale: f32) -> f32 {
+    let scale = scale.max(1.0);
+    // Not a pixel less for what it is a hair under.
+    (width * scale + 1e-3).floor() / scale
 }
 
 /// `color` of the sidebar, as clear as it is now.
 pub fn plate(color: Color, focused: bool) -> Color {
-    Color { a: color.a * opacity().of(focused), ..color }
+    Color { a: color.a * alpha(focused), ..color }
 }
 
 #[cfg(test)]
@@ -140,7 +177,7 @@ mod tests {
     const FILES: &str = "org.lumeos.Files";
 
     fn of(settings: Value) -> Opacity {
-        Opacity::from_settings(&settings, FILES)
+        Opacity::from_settings(|key| settings.get(key), FILES)
     }
 
     #[test]
@@ -164,8 +201,9 @@ mod tests {
     #[test]
     fn it_is_solid_without_blur_or_a_word_in_settings() {
         let list = json!([{"class": FILES, "active": 0.7, "inactive": 0.7}]);
+        // Blur is on where nothing is said of it, as in lume-comp and in Appearance.
+        assert_eq!(of(json!({"opacity_exceptions": list})), Opacity { active: 0.7, inactive: 0.7 });
         assert_eq!(of(json!({"blur_enabled": false, "opacity_exceptions": list})), Opacity::SOLID);
-        assert_eq!(of(json!({"opacity_exceptions": list})), Opacity::SOLID);
         assert_eq!(of(json!({"blur_enabled": true})), Opacity::SOLID);
         assert_eq!(of(json!({"blur_enabled": true, "opacity_exceptions": [{"class": FILES}]})), Opacity::SOLID);
     }
@@ -179,11 +217,44 @@ mod tests {
 
     #[test]
     fn the_glass_and_the_opaque_part_meet_and_never_cross() {
-        for width in [248.0, 215.6, 261.0] {
-            let [under, solid] = regions(width);
-            assert_eq!(under.x + under.width, solid.x);
-            assert!(solid.x >= width && under.height >= 16384.0 && solid.width >= 16384.0);
-            assert_eq!(solid.x.fract(), 0.0);
+        for width in [248.0, 215.6, 260.0] {
+            let Glass { blur, opaque } = regions(width);
+            let ([blur], [opaque]) = (&blur[..], &opaque[..]) else { panic!() };
+            assert_eq!(blur.x + blur.width, opaque.x);
+            assert!(opaque.x >= width && opaque.x - width < 1.0 && opaque.x.fract() == 0.0);
+            assert!(blur.height >= 16384.0 && opaque.width >= 16384.0);
         }
+    }
+
+    #[test]
+    fn a_width_on_a_whole_pixel_is_never_wider() {
+        for scale in [1.0, 1.125, 1.2, 1.25, 4.0 / 3.0, 1.5, 1.6, 1.75, 2.0, 2.5] {
+            for width in [180.0, 195.8, 215.6, 259.9, 260.0] {
+                let w = whole(width, scale);
+                assert!(w <= width + 1e-3 && width - w < 1.0 / scale + 1e-3, "{width} at {scale}: {w}");
+                assert!(((w * scale) - (w * scale).round()).abs() < 1e-2, "{width} at {scale}: {w}");
+            }
+        }
+        assert_eq!(whole(260.0, 1.6), 260.0);
+    }
+
+    #[test]
+    fn it_is_declared_as_it_is_drawn() {
+        use cosmic::iced::platform_specific::shell::commands::glass::glass;
+        let id = window::Id::unique();
+        sidebar().opacity = Opacity { active: 0.7, inactive: 1.0 };
+        declare(id, 215.6, true);
+        assert_eq!(glass(id), Some(regions(215.6)));
+        assert_eq!(plate(Color::WHITE, true).a, 0.7);
+        // Solid without the focus, and in full screen: nothing is asked for.
+        declare(id, 215.6, false);
+        assert_eq!((glass(id), plate(Color::WHITE, false).a), (None, 1.0));
+        set_fullscreen(true);
+        declare(id, 215.6, true);
+        assert_eq!((glass(id), plate(Color::WHITE, true).a), (None, 1.0));
+        set_fullscreen(false);
+        declare(id, 215.6, true);
+        assert!(glass(id).is_some());
+        sidebar().opacity = Opacity::SOLID;
     }
 }

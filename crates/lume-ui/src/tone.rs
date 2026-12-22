@@ -177,13 +177,18 @@ static WINDOW_GLASS: AtomicU8 = AtomicU8::new(UNKNOWN);
 /// Whether the lume-comp running puts its glass under the region a window of
 /// the shell asks for (`crate::sidebar`), whatever the theme says of windows:
 /// `window_glass` in its answer to `popup_tones`. An older one would leave
-/// what is behind sharp. Asked until it answers, then never again: with another
-/// lume-comp comes another session.
+/// what is behind sharp. Asked until it answers, at most every 10 s, then never
+/// again: with another lume-comp comes another session.
 pub fn window_glass_confirmed() -> bool {
-    if WINDOW_GLASS.load(Ordering::Relaxed) == UNKNOWN
-        && let Some(line) = ask_tones()
-    {
-        WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    if WINDOW_GLASS.load(Ordering::Relaxed) == UNKNOWN {
+        let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_none_or(|at| at.elapsed() >= ASK_AGAIN) {
+            if let Some(line) = ask_tones() {
+                WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
+            }
+            *last = Some(Instant::now());
+        }
     }
     WINDOW_GLASS.load(Ordering::Relaxed) == HAS
 }

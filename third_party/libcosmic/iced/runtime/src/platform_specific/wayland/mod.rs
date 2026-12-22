@@ -41,9 +41,6 @@ pub enum Action {
     RoundedCorners(iced_core::window::Id, Option<CornerRadius>),
     /// Blur effect for a surface
     BlurSurface(Id, Option<Vec<Rectangle>>),
-    /// lume: where a window is opaque (`wl_surface.set_opaque_region`), the
-    /// rest of it see-through; `None`: all of it. Kept over its resizes.
-    OpaqueWindow(Id, Option<Vec<Rectangle>>),
     /// lume: motion of a surface, run by the compositor. Told when it ends;
     /// dropped when another one takes its place or the compositor cannot.
     Motion(Id, motion::Motion, oneshot::Sender<()>),
@@ -84,11 +81,6 @@ impl Debug for Action {
             }
             Action::BlurSurface(id, rectangles) => f
                 .debug_tuple("BlurSurface")
-                .field(id)
-                .field(rectangles)
-                .finish(),
-            Action::OpaqueWindow(id, rectangles) => f
-                .debug_tuple("OpaqueWindow")
                 .field(id)
                 .field(rectangles)
                 .finish(),

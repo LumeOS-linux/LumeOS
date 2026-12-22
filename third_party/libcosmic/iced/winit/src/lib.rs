@@ -1388,6 +1388,12 @@ async fn run_instance<P>(
                     window.raw.rwh_06_window_handle(),
                     window.state.logical_size(),
                 );
+                #[cfg(wayland_platform)]
+                if platform_specific_handler
+                    .glass_before_commit(id, window.raw.as_ref())
+                {
+                    window.raw.request_redraw();
+                }
 
                 // lume: the frame on screen is this very one. The surface is
                 // committed all the same: the frame callback that paces the
@@ -2430,6 +2436,7 @@ where
                         platform_specific::Action::RemoveWindow(id),
                     );
                     platform_specific.window_closed(id);
+                    platform_specific::commands::glass::set_glass(id, None);
                 }
                 if let Some(window) = window_manager.remove(id) {
                     clipboard.register_dnd_destination(

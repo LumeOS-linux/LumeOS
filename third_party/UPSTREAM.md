@@ -28,7 +28,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 
 ### 1. `third_party/libcosmic` (+ embedded `iced`)
 - **Wayland backdrop blur (`ext-background-effect-v1`):** Added `wayland::commands::blur` and per-window `ExtBackgroundEffectSurfaceV1` lifecycle management in `iced/winit` so windows and layer surfaces can declare hardware-blurred regions to Hyprland.
-- **Partly opaque windows:** `wayland::commands::opaque` declares which part of a window is opaque (`wl_surface.set_opaque_region`) and keeps it over resizes, so a window with a glass sidebar still hides what is behind the rest of it.
+- **Partly opaque windows:** `wayland::commands::glass` declares where a window is blurred (`ext-background-effect`) and where it is opaque (`wl_surface.set_opaque_region`), on the thread that presents and in the commit of the frame, so a window with a glass sidebar still hides what is behind the rest of it, over resizes too.
 - **Smooth scroll physics:** Calibrated wheel scrolling to a 40 px notch with a 120 ms glide curve and up to 2.5× momentum acceleration while keeping touchpad scrolling strictly 1:1.
 - **SVG & small-image rendering:** Uploaded rasterized SVGs with straight alpha to eliminate dark fringes on colored icons, avoided loading system fonts for SVGs without `<text>` elements, and resampled small raster images to exact physical pixels.
 - **Optical text tracking:** Added size-sensitive tracking adjustments in `iced/graphics/src/text.rs` and `paragraph.rs`.
