@@ -873,7 +873,7 @@ const A11Y_SETTING_ON: &str = "The accessibility setting is still on, but this s
      If you use a screen reader or another tool that needs it, leave it on.";
 
 /// `Accessibility::NoWayBack`, while the Dive is on.
-const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not write down how it was before (~/.config/lumeos), so it cannot offer \
+const A11Y_NO_WAY_BACK: &str = "Accessibility is on, but Dive could not tell or write down how it was before, so it cannot offer \
      to turn it off later. By hand: gsettings set org.gnome.desktop.interface toolkit-accessibility false, and sign in again.";
 
 const NOT_RUNNING: &str = "Not running: its service is stopped or locked.";

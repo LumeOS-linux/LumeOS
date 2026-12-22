@@ -80,7 +80,7 @@ pub enum Accessibility {
     ReaderOn,
     /// It stays, for nobody can tell whether a screen reader needs it.
     ReaderUnknown,
-    /// The Dive turned it on and could not write down what it was like: it will not offer to take it back.
+    /// The Dive turned it on, and what it was like it could not tell or not write down: it will not offer to take it back.
     NoWayBack,
 }
 
