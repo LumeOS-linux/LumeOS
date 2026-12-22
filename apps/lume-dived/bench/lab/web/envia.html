@@ -1,0 +1,40 @@
+<!doctype html><meta charset=utf-8><title>Oficina do Beto</title><style>body{font:18px sans-serif;margin:40px}input,textarea,button{font:inherit;padding:6px;margin:4px 0}#busca,#t{width:70%;display:block}.um{width:2em;text-align:center}</style><script src=/_lab.js></script><h1>Oficina do Beto</h1><div id=box></div><div id=all></div>
+<script>
+// `took` is each text that went. ?como=
+// endereco: the first message moves the page to /c/123, with its field put in again; Enter or the button sends.
+// sozinho: the caret starts in "Buscar"; "Mensagem" sends by itself at the full stop, empties and stays.
+// caixas: six boxes of one figure; the caret goes on by itself, and the sixth sends and empties them all.
+// mascara: ___-___ takes six figures, sends by itself and goes back to the mask.
+// tarde: an ordinary field that shows nothing for 600 ms after the first letter, and then all of it.
+const how = params.get('como'), $ = s => document.querySelector(s), took = v => { lab('took', {text: v}); all.insertAdjacentHTML('beforeend', '<p></p>'); all.lastChild.textContent = v };
+const field = (name, more = '') => `<input aria-label="${name}" autocomplete=off ${more}>`;
+if (how == 'endereco') {
+  const send = () => { const v = $('#t').value.trim(); if (!v) return lab('empty'); took(v); if (location.pathname != '/c/123') { history.pushState({}, '', '/c/123'); document.title = 'Conversa 123 - Oficina do Beto' } draw(); $('#t').focus() };
+  const draw = () => { box.innerHTML = '<textarea id=t aria-label="Mensagem"></textarea><button id=go>Enviar</button>'; $('#go').onclick = send; $('#t').onkeydown = e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); send() } } };
+  draw();
+}
+if (how == 'sozinho') {
+  box.innerHTML = field('Buscar', 'id=busca') + field('Mensagem', 'id=t');
+  busca.oninput = () => lab('search', {text: busca.value});
+  t.oninput = () => { if (t.value.endsWith('.')) { const v = t.value; t.value = ''; took(v) } };
+  busca.focus();
+}
+if (how == 'caixas') {
+  box.innerHTML = [1, 2, 3, 4, 5, 6].map(i => field(`Dígito ${i} de 6`, 'class=um maxlength=1 inputmode=numeric')).join(' ');
+  const b = [...document.querySelectorAll('.um')];
+  b.forEach((x, i) => { x.onfocus = () => x.select(); x.oninput = () => { if (!x.value) return; if (i < 5) b[i + 1].focus(); if (b.every(y => y.value)) { const v = b.map(y => y.value).join(''); b.forEach(y => y.value = ''); b[0].focus(); took(v) } } });
+}
+if (how == 'mascara') {
+  box.innerHTML = field('Código da entrega', 'id=t'); let has = '';
+  const show = () => { const s = has.padEnd(6, '_'); t.value = s.slice(0, 3) + '-' + s.slice(3); const at = has.length + (has.length > 2); t.setSelectionRange(at, at) };
+  t.onfocus = () => setTimeout(show);
+  t.addEventListener('beforeinput', e => { e.preventDefault(); if (t.selectionEnd - t.selectionStart >= 7) has = ''; if (e.inputType.startsWith('delete')) has = has.slice(0, -1);
+    for (const c of e.data || '') if (/\d/.test(c)) { has += c; if (has.length == 6) { const v = has; has = ''; took(v) } } show() });
+  show();
+}
+if (how == 'tarde') {
+  box.innerHTML = field('Motivo da visita', 'id=t'); let kept = '', first = 0, open = false;
+  t.addEventListener('beforeinput', e => { if (open || !e.data) return; e.preventDefault(); kept += e.data; first ||= setTimeout(() => { open = true; t.value = kept; lab('text', {text: t.value}) }, 600) });
+  t.oninput = () => lab('text', {text: t.value});
+}
+</script>
