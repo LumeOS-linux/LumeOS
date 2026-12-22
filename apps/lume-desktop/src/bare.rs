@@ -209,11 +209,16 @@ pub enum Event {
     /// A press on a screen's bare wallpaper, at that point, with Shift and
     /// Control as they are.
     Press { screen: Arc<str>, button: Button, x: f32, y: f32, shift: bool, ctrl: bool },
-    /// The pointer moved, the left button held since a press here.
+    /// The pointer moved, a button held since a press here (the left one
+    /// once it is a drag; the right one at once: a menu it opened lights
+    /// the row under it).
     Drag { screen: Arc<str>, x: f32, y: f32 },
-    /// The left button let go after a press here, or that press is over
-    /// (its screen went).
+    /// The button pressed here let go.
     Release { screen: Arc<str> },
+    /// The press here is over without a release: the pointer taken away
+    /// (the lock, a grab of the compositor's), the cover gone (its screen
+    /// went). Nothing is chosen nor dropped.
+    Cancel { screen: Arc<str> },
     /// A key, the keyboard on a cover (on a net, only Esc, which dismisses).
     Key(Key),
     /// A press on a net, out of the menu: the nets are down already. At
@@ -415,6 +420,7 @@ struct Held {
     screen: Arc<str>,
     at: (f64, f64),
     dragged: bool,
+    button: Button,
 }
 
 /// What the pointer is over: a cover or a net, and where on it.
@@ -737,7 +743,7 @@ impl State {
             c.destroy();
         }
         if let Some(h) = self.held.take_if(|h| *h.screen == *screen) {
-            send(Event::Release { screen: h.screen });
+            send(Event::Cancel { screen: h.screen });
         }
     }
 
@@ -1035,16 +1041,18 @@ impl State {
                 let net = self.net_of(&surface).is_some();
                 self.over = (net || self.cover_of(&surface).is_some()).then_some(Hover { surface, at: (surface_x, surface_y), net });
             }
-            wl_pointer::Event::Leave { .. } => {
-                // Held, the pointer stays with the cover (it does not leave).
-                if self.held.is_none() {
-                    self.over = None;
-                }
-            }
+            // Held, the pointer stays with the cover: it leaving says the
+            // compositor took it, and the release will not come.
+            wl_pointer::Event::Leave { .. } => self.pointer_gone(qh),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 let Some(o) = self.over.as_mut() else { return };
                 o.at = (surface_x, surface_y);
                 let Some(h) = self.held.as_mut() else { return };
+                // The right button held since it opened a menu: the app lights its rows.
+                if h.button == Button::Right {
+                    send(Event::Drag { screen: h.screen.clone(), x: surface_x as f32, y: surface_y as f32 });
+                    return;
+                }
                 if !h.dragged && (surface_x - h.at.0).hypot(surface_y - h.at.1) >= DRAG_START {
                     h.dragged = true;
                 }
@@ -1070,8 +1078,8 @@ impl State {
                 }
                 let Some(screen) = self.cover_of(&o.surface).map(|c| c.screen.clone()) else { return };
                 if pressed {
-                    if which == Button::Left {
-                        self.held = Some(Held { screen: screen.clone(), at: o.at, dragged: false });
+                    if self.held.is_none() {
+                        self.held = Some(Held { screen: screen.clone(), at: o.at, dragged: false, button: which });
                     }
                     send(Event::Press {
                         screen,
@@ -1081,12 +1089,25 @@ impl State {
                         shift: self.mods & MOD_SHIFT != 0,
                         ctrl: self.mods & MOD_CTRL != 0,
                     });
-                } else if which == Button::Left && self.held.take().is_some() {
-                    self.sync_band(qh);
+                } else if self.held.take_if(|h| h.button == which).is_some() {
+                    if which == Button::Left {
+                        self.sync_band(qh);
+                    }
                     send(Event::Release { screen });
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The pointer left, or went: a press held is over, without a release.
+    fn pointer_gone(&mut self, qh: &QueueHandle<State>) {
+        self.over = None;
+        if let Some(h) = self.held.take() {
+            if h.button == Button::Left {
+                self.sync_band(qh);
+            }
+            send(Event::Cancel { screen: h.screen });
         }
     }
 
@@ -1230,6 +1251,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 state.pointer = Some(pointer);
             }
         } else if let Some(p) = state.pointer.take() {
+            state.pointer_gone(qh);
             if let Some(s) = state.shape.take() {
                 s.destroy();
             }
