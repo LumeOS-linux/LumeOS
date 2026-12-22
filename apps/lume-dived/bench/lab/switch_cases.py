@@ -47,7 +47,7 @@ def soon(run):
     log = lab.HOME / "menu.log"
     if not (went := getattr(run, "went", None)):
         return "LAB: the user never went to the other window"
-    pressed = [e["what"] for e in run.web.of("ok") if e["at"] > went["went"]] + ([l for l in log.read_text().splitlines() if "Terceiro" in l] if log.exists() else [])
+    pressed = [e["what"] for e in run.web.of("ok", "bad") if e["at"] > went["went"]] + ([l for l in log.read_text().splitlines() if "Terceiro" in l] if log.exists() else [])
     first = next((e["at"] for e in run.web.of("down") if e["at"] > went["went"]), None)
     loads = [e["at"] for e in run.web.of("load") if "opened" in e["page"]]
     run.grade = [f"the user left {1000 * (went['went'] - went['up']):.0f} ms after it came up", f"page loaded {1000 * (loads[0] - went['went']):+.0f} ms from then" if loads else "page never loaded",
