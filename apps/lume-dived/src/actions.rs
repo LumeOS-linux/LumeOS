@@ -33,6 +33,7 @@ use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
 use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
+use crate::titles::same_title;
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -255,7 +256,8 @@ pub fn parse_step(raw: &Value) -> Result<Step, String> {
             Ok(Step::Scroll { at, reach, pace: Pace::parse(raw["speed"].as_str()) })
         }
         "type_text" | "type" => {
-            let text = raw["text"].as_str().unwrap_or_default().to_string();
+            // Typed, a tab is a key: it leaves the field, and the rest goes into whatever comes next.
+            let text = raw["text"].as_str().unwrap_or_default().replace('\t', " ");
             if text.is_empty() {
                 return Err("type_text needs a non-empty `text`".into());
             }
@@ -590,7 +592,7 @@ enum Expect {
 
 /// Waits for the window or page that `dive_open` asked for and says what came up.
 pub async fn after_opening(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>) -> String {
-    let after = settle(shared, before, Expect::Window, None).await;
+    let after = settle(shared, before, Expect::Window, Awaits::Nothing).await;
     trace::emit("scene.built", scene_event(&after, "after_opening"));
     if after.window_id == before.window_id && after.title == before.title {
         return "it was started, but no new window or page is there yet".into();
@@ -626,25 +628,33 @@ enum Given {
     Told,
 }
 
-/// How long after a text was given away another look may still find that it was not taken: the answer of a server
-/// takes that long.
-const LATE_LOOK: Duration = Duration::from_secs(2);
 
-/// Whether the page took back a text that it was seen to take, once, some time after the answer. It holds nobody.
+/// Whether the page gives proof now that it did not take a text that was seen to go. The question is the other way
+/// round here: in doubt the answer stands, for much comes up in a conversation meanwhile. Nothing of another window
+/// is read.
 pub(crate) async fn was_taken_back(shared: &Arc<Mutex<SharedState>>, given: &GivenAway) -> bool {
-    tokio::time::sleep(LATE_LOOK).await;
     let wm = fresh_wm(shared).await;
-    let now = read_scene(shared, &wm).await;
     let (entered, before) = (&given.entered, &given.before);
-    if now.window_id != entered.window || now.title != entered.title {
+    let there = |id: &str, title: &str| id == entered.window && same_title(title, &entered.title, false);
+    if !focused_window(&wm).is_some_and(|w| there(&w.id, &w.title)) {
         // It went on to something else, and what is there now says nothing of this.
+        return false;
+    }
+    let now = read_scene(shared, &wm).await;
+    if !there(&now.window_id, &now.title) {
         return false;
     }
     let client = { shared.lock().await.scene_client.clone() };
     let same = now.elements.iter().any(|e| e.obj == entered.field.obj && e.is_editable() && !e.is_password());
     let back = same && client.read_text(&entered.field).await.is_some_and(|shown| is_alone(&shown, &entered.text));
-    let alone = shared.lock().await.sent() == entered.sent;
-    alone && (back || entered.given(shared, before, &now).await == Given::Told)
+    let new = match &entered.words {
+        Some(words) => client.words_since(&now, words).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let offers = now.appeared_since(before).iter().any(|e| e.obj != entered.field.obj && offers_to_send_again(&e.name, &entered.text));
+    let proven = back || offers || now.asks_to_sign_in() && !before.asks_to_sign_in() || new.iter().any(|words| tells_it_was_not_sent(words, &entered.text));
+    // Another batch may have done it.
+    proven && shared.lock().await.sent() == entered.sent
 }
 
 /// An Enter whose text was seen to go, and the screen before it.
@@ -678,9 +688,8 @@ impl Entered {
             Some(words) => client.words_since(now, words).await,
             None => None,
         };
-        let asks_to_sign_in = |scene: &Scene| scene.elements.iter().any(|e| e.is_password() && !e.offscreen);
         let given = match new {
-            _ if asks_to_sign_in(now) && !asks_to_sign_in(before) => Given::Told,
+            _ if now.asks_to_sign_in() && !before.asks_to_sign_in() => Given::Told,
             _ if now.appeared_since(before).iter().any(|e| e.obj != self.field.obj && may_refuse(&e.name, &self.text)) => Given::Told,
             Some(new) if new.iter().any(|words| stands_in_the_way(words, &self.text)) => Given::Told,
             Some(_) => Given::Sent,
@@ -703,7 +712,58 @@ const REFUSALS: &[&str] = &[
     "error", "errors", "fail*", "invalid", "wrong", "problem", "unable", "couldn t", "could not", "can t", "cannot", "not sent", "not deliver*", "not allowed",
     "not found", "not authorized", "no permission", "too many", "too long", "too fast", "slow down", "try again", "try later", "retry", "resend", "required",
     "denied", "rejected", "blocked", "expired", "exceeded", "unavailable", "disconnected", "no connection", "no internet", "please wait", "sign in", "log in", "robot",
+    "sera enviad*", "na fila", "aguardando envio", "will be sent", "queued",
 ];
+
+/// What a notice that was there all along may still say of a text: the others are about something else.
+const NO_WAY_OUT: &[&str] = &[
+    "sem internet", "sem conexao", "sem sinal", "desconectad*", "voce esta offline", "nao pode envi*", "no internet", "no connection", "disconnected",
+    "you are offline", "you re offline", "can t send", "cannot send",
+];
+
+/// What only a text that did not go is told of.
+const NOT_SENT: &[&str] = &[
+    "nao envi*", "nao foi envi*", "nao foi entreg*", "nao entreg*", "nao foi possivel envi*", "nao pode ser envi*", "nao pode envi*", "falha ao envi*", "falha no envio", "erro ao envi*",
+    "erro no envio", "envio falhou", "not sent", "not deliver*", "was not sent", "was not deliver*", "wasn t sent", "failed to send", "failed to deliver", "could not send", "couldn t send",
+    "could not be sent", "couldn t be sent", "can t send", "cannot send", "sending failed", "send failed",
+];
+
+/// The names of what sends a text that did not go again.
+const SENDS_AGAIN: &[&str] = &["reenviar", "enviar novamente", "enviar de novo", "tentar novamente", "tentar de novo", "tente novamente", "tente de novo", "retry", "resend", "send again", "try again"];
+
+/// What a notice of an incoming message begins with. The words of somebody else follow.
+const FROM_OTHERS: &[&str] = &["nova mensagem", "novas mensagens", "nova notificacao", "new message", "new messages", "digitando", "typing"];
+
+/// Whether `said` tells of `text` that it did not go, and not somebody who talks about such a thing: it says little
+/// more than that.
+fn says_not_sent(said: &str, text: &str) -> bool {
+    const MOST: usize = 10;
+    const NAMES: &[&str] = &["a", "o", "sua", "seu", "esta", "essa", "mensagem", "texto", "comentario", "your", "the", "this", "message", "text", "comment"];
+    let (said, text) = (format!(" {} ", normalize_pt(said)), format!(" {} ", normalize_pt(text)));
+    let rest = said.replace(&text, " ");
+    // the hour of the message, and what it is called
+    let words: Vec<&str> = rest.split_whitespace().skip_while(|word| word.bytes().all(|b| b.is_ascii_digit()) || NAMES.contains(word)).collect();
+    words.len() <= MOST && begins_with(&words.join(" "), NOT_SENT)
+}
+
+fn begins_with(said: &str, signs: &[&str]) -> bool {
+    signs.iter().any(|sign| match sign.strip_suffix('*') {
+        Some(begins) => said.starts_with(begins),
+        None => said.strip_prefix(sign).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+    })
+}
+
+/// A control that came up, by its name: an item of a conversation may be one too, and says much more.
+fn offers_to_send_again(name: &str, text: &str) -> bool {
+    begins_with(&normalize_pt(name), SENDS_AGAIN) && name.split_whitespace().count() <= 4 && normalize_pt(name) != normalize_pt(text) || says_not_sent(name, text)
+}
+
+/// Whether what came up some time after the Enter proves that the text did not go.
+fn tells_it_was_not_sent(words: &Words, text: &str) -> bool {
+    let from_others = has_sign(&normalize_pt(&words.said), FROM_OTHERS);
+    let refuses = words.notice && !words.is_old() && !words.only_counts() && !from_others && may_refuse(&words.said, text);
+    refuses || !words.is_old() && !from_others && says_not_sent(&words.said, text)
+}
 
 /// What a notice says when all went well.
 const TAKEN: &[&str] = &["enviad*", "entregue", "recebid*", "recebemos", "sent", "delivered", "received"];
@@ -734,15 +794,36 @@ fn may_refuse(said: &str, text: &str) -> bool {
 /// Whether something that is there after the Enter has to be read before anybody says that the text was sent.
 fn stands_in_the_way(words: &Words, text: &str) -> bool {
     let told = normalize_pt(&words.said);
-    // A notice that was there and has not changed may still say why: "Sem conexão".
-    may_refuse(&words.said, text) || words.notice && !words.old && told != normalize_pt(text) && !has_sign(&told, TAKEN)
+    if words.is_old() {
+        // It may still say why.
+        return has_sign(&told, NO_WAY_OUT);
+    }
+    // One that went blank is what a form does with an error once all is well.
+    let tells = words.notice && !told.is_empty() && !words.only_counts();
+    may_refuse(&words.said, text) || tells && told != normalize_pt(text) && !has_sign(&told, TAKEN)
+}
+
+#[derive(Clone, Copy)]
+enum Awaits<'a> {
+    Nothing,
+    /// The field of this Enter goes empty.
+    Empty(&'a Entered),
+    /// The window says something that it did not say before.
+    Tip(&'a WordsShown),
+}
+
+/// Whether the window says something that was not in `before`. `None` when nobody can tell.
+async fn new_words(shared: &Arc<Mutex<SharedState>>, now: &Scene, before: &WordsShown) -> Option<bool> {
+    let client = { shared.lock().await.scene_client.clone() };
+    let new = client.words_since(now, before).await?;
+    Some(new.iter().any(|words| !words.is_old() && !words.said.trim().is_empty()))
 }
 
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
 /// A stop ends the wait at once, with the last thing seen.
-/// An Enter that emptied its field ends it too: a chat may show nothing else.
-async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect, entered: Option<&Entered>) -> Arc<Scene> {
+/// What `awaits` says ends it too: a chat may show nothing but an empty field, and a tip is no control.
+async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: Expect, awaits: Awaits<'_>) -> Arc<Scene> {
     let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
     let (halt, epoch) = ({ Arc::clone(&shared.lock().await.halt) }, task_gen(shared).await);
@@ -771,12 +852,20 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
     };
     let mut empty = 0;
     while !reacted(&scene) && started.elapsed() < patience {
-        if let Some(entered) = entered {
-            // Again and again: a page that refuses the text may put it back.
-            let looked = or_stopped(entered.is_empty(shared, &scene), &stopped).await;
-            empty = if looked == Some(true) { empty + 1 } else { 0 };
-            if empty == EMPTY_LOOKS {
-                return scene;
+        match awaits {
+            Awaits::Nothing => {}
+            Awaits::Empty(entered) => {
+                // Again and again: a page that refuses the text may put it back.
+                let looked = or_stopped(entered.is_empty(shared, &scene), &stopped).await;
+                empty = if looked == Some(true) { empty + 1 } else { 0 };
+                if empty == EMPTY_LOOKS {
+                    return scene;
+                }
+            }
+            Awaits::Tip(words) => {
+                if or_stopped(new_words(shared, &scene, words), &stopped).await.flatten() == Some(true) {
+                    return scene;
+                }
             }
         }
         scene = match take(LOOK_EVERY).await { Some(scene) => scene, None => return scene };
@@ -1811,7 +1900,7 @@ async fn steps_now(
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
             // Its target would be looked for on a page that is about to leave.
-            now = settle(shared, &now, expect, None).await;
+            now = settle(shared, &now, expect, Awaits::Nothing).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
@@ -1823,7 +1912,12 @@ async fn steps_now(
         // A tip takes a moment to come.
         expect = Expect::Link;
     }
-    let after = settle(shared, &now, expect, entered.as_ref()).await;
+    let awaits = match (&entered, &tips) {
+        (Some(entered), _) => Awaits::Empty(entered),
+        (None, Some(Some(words))) => Awaits::Tip(words),
+        _ => Awaits::Nothing,
+    };
+    let after = settle(shared, &now, expect, awaits).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
@@ -1839,14 +1933,14 @@ async fn steps_now(
         };
     }
     if let Some(words) = tips {
-        let client = { shared.lock().await.scene_client.clone() };
         let new = match &words {
-            Some(words) => client.words_since(&after, words).await,
+            Some(words) => new_words(shared, &after, words).await,
             None => None,
         };
-        let came = proof::fate_of_change(&after.change_since(&now)) == Fate::Seen || new.is_some_and(|new| new.iter().any(|words| !words.old && !words.said.trim().is_empty()));
+        // What could not be read is not told as nothing.
+        let idle = new == Some(false) && proof::fate_of_change(&after.change_since(&now)) != Fate::Seen;
         if let Some(saw) = report.saw.last_mut() {
-            saw.idle = !came;
+            saw.idle = idle;
         }
     }
     // Only the last press can be told by what the screen shows now.
@@ -2300,6 +2394,58 @@ pub(crate) mod tests {
         // the text itself, a piece of it, and a refusal that repeats it
         assert!(!may_refuse("deu erro", "olha, deu erro aí") && !may_refuse("Ana: deu erro, 10:32", "deu erro"));
         assert!(may_refuse("Erro ao enviar: deu erro", "deu erro") && may_refuse("Erro", "deu erro"));
+    }
+
+    fn told(said: &str, notice: bool, before: Option<&str>) -> Words {
+        Words { before: before.map(String::from), ..crate::scene::tests::says(said, notice) }
+    }
+
+    #[test]
+    fn a_notice_is_in_the_way_only_when_it_may_be_about_the_text() {
+        let stands = |said, before| stands_in_the_way(&told(said, true, before), "bom dia");
+        for (said, before) in [
+            ("Sem conexão", Some("Sem conexão")), ("Você está offline", Some("Você está offline")), ("Preencha o campo", Some("")), ("Preencha o campo", None), ("Ana está digitando…", None),
+            ("Sua mensagem será enviada quando a conexão voltar", None), ("Na fila", None), ("Your message will be sent later", None), ("Erros: 1", Some("Erros: 0")),
+        ] {
+            assert!(stands(said, before), "{said} {before:?}");
+        }
+        for (said, before) in [
+            ("", Some("Preencha o campo")), ("", Some("Ana está digitando…")), ("0/280", Some("7/280")), ("Cookies obrigatórios", Some("Cookies obrigatórios")), ("offline", Some("offline")),
+            ("Mensagem enviada", None),
+        ] {
+            assert!(!stands(said, before), "{said} {before:?}");
+        }
+    }
+
+    #[test]
+    fn only_proof_takes_an_answer_back() {
+        let takes = |said, notice, before| tells_it_was_not_sent(&told(said, notice, before), "bom dia");
+        for (said, notice) in [
+            ("Falha ao enviar", false), ("Mensagem não enviada. Toque para tentar de novo", false), ("bom dia 10:32 Não foi entregue", false), ("Your message was not delivered", false),
+            ("Algo deu errado", true), ("Você está enviando mensagens rápido demais", true), ("Sem conexão", true),
+        ] {
+            assert!(takes(said, notice, None), "{said}");
+        }
+        for (said, notice) in [
+            ("Ana está digitando…", true), ("Nova mensagem de João", true), ("Nova mensagem de João: deu erro aqui", true), ("espere, deu problema aqui", false), ("deu erro", false),
+            ("aguarde", false), ("o boleto não foi enviado pelo banco", false), ("Lida às 10:32", false), ("0/280", true), ("", true), ("bom dia", false),
+        ] {
+            assert!(!takes(said, notice, None), "{said}");
+        }
+        assert!(!takes("Erros: 1", true, Some("Erros: 0")) && !takes("Sem conexão", true, Some("Sem conexão")) && takes("Sem conexão", true, Some("Conectado")));
+        for name in ["Reenviar", "Tentar novamente", "Retry", "Não enviada"] {
+            assert!(offers_to_send_again(name, "bom dia"), "{name}");
+        }
+        for name in ["Ana: tente de novo amanhã cedo", "Tentar de novo só na semana que vem", "Responder", "Curtir", "erro"] {
+            assert!(!offers_to_send_again(name, "bom dia"), "{name}");
+        }
+        assert!(!offers_to_send_again("tente de novo", "tente de novo"));
+    }
+
+    #[test]
+    fn a_tab_in_a_text_is_no_key() {
+        let step = parse_step(&json!({ "type": "type_text", "text": "arroz\t5 kg" })).unwrap();
+        assert!(matches!(step, Step::Type { text, .. } if text == "arroz 5 kg"));
     }
 
     #[test]

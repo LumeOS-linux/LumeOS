@@ -4,7 +4,7 @@
 //! the text is cut or watched.
 
 use super::*;
-use crate::actions::tests::describe_screen;
+use crate::actions::tests::{WHILE_READING, describe_screen};
 use crate::proof::{GIVEN, GIVEN_AND_TOLD};
 use crate::scene::tests::{FIELD, WORDS, element, says};
 use crate::scene::{Element, Scene};
@@ -12,7 +12,12 @@ use crate::scene::{Element, Scene};
 const PLACE: (i32, i32, i32, i32) = (0, 0, 800, 600);
 
 fn in_front_is(id: &str) -> WmState {
-    WmState { windows: vec![window(id, "firefox", PLACE, true)], focused_window: Some(id.into()), ..WmState::default() }
+    titled(id, "Conversa")
+}
+
+fn titled(id: &str, title: &str) -> WmState {
+    let shown = lume_wm::WmWindow { title: title.into(), ..window(id, "firefox", PLACE, true) };
+    WmState { windows: vec![shown], focused_window: Some(id.into()), ..WmState::default() }
 }
 
 /// An app that takes in what it is sent at its own pace.
@@ -60,8 +65,8 @@ enum AfterEnter {
     Says(&'static str, bool),
     /// The status bar, which was there, said the first and now says the second.
     Status(&'static str, &'static str),
-    /// The server refuses it a second later: the text comes back, or this is said.
-    Later(Option<&'static str>),
+    /// A second later the text comes back, or this is said, as a notice or in the page.
+    Later(Option<(&'static str, bool)>),
     /// A button of this name comes up.
     Button(&'static str),
 }
@@ -82,7 +87,7 @@ impl Typing {
     fn into_an(app: App, name: &str) -> Self {
         let (sock, seen) = fake_comp_showing(&format!("typing-{name}"), "ok", vec![Some(in_front_is("1"))]);
         let shared = acting(&sock);
-        let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
         // an editor that has the keyboard, or a field of one line, which is typed again when it shows something else
         let line = if app.moves == Some(Moves::BeforeTheSecondTry) { 1 << 26 } else { 1 << 17 };
         scene.elements = vec![Element { id: 8, role: "text", states: 1 << 7 | 1 << 12 | line, ..element("Mensagem", 80.0, 200.0, false) }];
@@ -106,7 +111,7 @@ impl Typing {
                 let mut now = scene.clone();
                 match app.after {
                     AfterEnter::Later(None) if since > Duration::from_millis(1000) => return Some(all),
-                    AfterEnter::Later(Some(said)) if since > Duration::from_millis(1000) => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), says(said, false)]))),
+                    AfterEnter::Later(Some((said, notice))) if since > Duration::from_millis(1000) => WORDS.set(Some(Box::new(move || vec![says("Bom dia!", false), says(said, notice)]))),
                     AfterEnter::ComesBack if since > Duration::from_millis(100) => return Some(all),
                     AfterEnter::AnotherBatch if first => _ = way_out.fetch_add(1, Ordering::AcqRel),
                     AfterEnter::FieldLeaves => now.elements.clear(),
@@ -511,8 +516,8 @@ async fn a_text_of_many_lines_is_not_sent_in_pieces() {
     }
 }
 
-/// What the user reads last, up to 3 s after the answer, and how long the answer took.
-async fn reads_last(name: &str, after: AfterEnter, then: impl AsyncFnOnce(&Arc<Mutex<SharedState>>)) -> (Vec<(bool, String)>, usize) {
+/// All that the user reads up to 3 s after the answer, how many Enters went out, and whether the screen was read again.
+async fn reads_last(name: &str, prompt: &str, after: AfterEnter, then: impl AsyncFnOnce(&Typing)) -> (Vec<(bool, String)>, usize, bool) {
     let typing = Typing::into_an(App { after, ..SLOW }, name);
     let plan = json!({ "ops": [{ "type": "type_text", "text": "bom dia", "submit": true }] }).to_string();
     let claude = FakeCli::saying(name, &format!("while read -r l; do cat <<'END'\n{}\nEND\ndone", json!({ "type": "result", "result": plan })));
@@ -523,10 +528,13 @@ async fn reads_last(name: &str, after: AfterEnter, then: impl AsyncFnOnce(&Arc<M
         st.events_tx.subscribe()
     };
     picture_taken(&typing.shared).await;
-    assert!(start_prompt_turn(&typing.shared, "manda bom dia na conversa".into(), None, None).await.ok);
+    assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
     let mut said = vec![finished(&mut events).await];
     assert!(!typing.shared.lock().await.turn_open, "the answer holds nobody");
-    then(&typing.shared).await;
+    then(&typing).await;
+    let read = std::rc::Rc::new(std::cell::Cell::new(false));
+    let seen = std::rc::Rc::clone(&read);
+    WHILE_READING.set(Some(Box::new(move || seen.set(true))));
     let more = async {
         loop {
             if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
@@ -538,23 +546,56 @@ async fn reads_last(name: &str, after: AfterEnter, then: impl AsyncFnOnce(&Arc<M
     FIELD.set(None);
     WORDS.set(None);
     describe_screen(None);
-    (said, typing.enters())
+    WHILE_READING.set(None);
+    (said, typing.enters(), read.get())
 }
 
 #[tokio::test]
 async fn a_refusal_that_comes_after_the_answer_takes_it_back() {
     let sent = (true, "Enviei o texto. O campo ficou vazio depois do Enter.".to_string());
     let back = (false, "Parece que não foi enviado: confira na tela.".to_string());
-    for (name, after) in [("later-back", AfterEnter::Later(None)), ("later-says", AfterEnter::Later(Some("Falha ao enviar")))] {
-        assert_eq!(reads_last(name, after, async |_| {}).await, (vec![sent.clone(), back.clone()], 1), "{name}");
+    let later = |said, notice| AfterEnter::Later(Some((said, notice)));
+    for (name, after) in [("later-back", AfterEnter::Later(None)), ("later-says", later("Falha ao enviar", false)), ("later-tells", later("Algo deu errado", true))] {
+        assert_eq!(reads_last(name, MESSAGE, after, async |_| {}).await, (vec![sent.clone(), back.clone()], 1, true), "{name}");
     }
-    // nothing came of it, or only a message
-    for (name, after) in [("later-none", AfterEnter::Leaves), ("later-talk", AfterEnter::Later(Some("Lida às 10:32")))] {
-        assert_eq!(reads_last(name, after, async |_| {}).await, (vec![sent.clone()], 1), "{name}");
+    // nothing came of it, or only what comes up in any conversation
+    for (name, after) in [
+        ("later-none", AfterEnter::Leaves), ("later-talk", later("Lida às 10:32", false)), ("later-types", later("Ana está digitando…", true)),
+        ("later-friend", later("espere, deu problema aqui", false)), ("later-count", later("0/280", true)), ("later-news", later("Nova mensagem de João", true)),
+    ] {
+        assert_eq!(reads_last(name, MESSAGE, after, async |_| {}).await, (vec![sent.clone()], 1, true), "{name}");
     }
-    // the user stopped the Dive meanwhile: nobody looks at the screen for them
-    let stop = async |shared: &Arc<Mutex<SharedState>>| assert!(dispatch_request(ClientRequest::Stop, shared).await.ok);
-    assert_eq!(reads_last("later-stop", AfterEnter::Later(None), stop).await, (vec![sent], 1));
+    // the count of what is new in its title makes it no other window
+    let news = async |typing: &Typing| after_inputs(&typing.sock, 0, titled("1", "(1) Conversa"));
+    assert_eq!(reads_last("later-title", MESSAGE, AfterEnter::Later(None), news).await, (vec![sent, back], 1, true));
+}
+
+const MESSAGE: &str = "manda bom dia na conversa";
+
+#[tokio::test]
+async fn nobody_looks_at_a_screen_that_the_user_went_away_from() {
+    let sent = || vec![(true, "Enviei o texto. O campo ficou vazio depois do Enter.".to_string())];
+    let back = AfterEnter::Later(None);
+    let stop = async |typing: &Typing| assert!(dispatch_request(ClientRequest::Stop, &typing.shared).await.ok);
+    assert_eq!(reads_last("away-stop", MESSAGE, back, stop).await, (sent(), 1, false));
+    let elsewhere = async |typing: &Typing| after_inputs(&typing.sock, 0, in_front_is("2"));
+    assert_eq!(reads_last("away-window", MESSAGE, back, elsewhere).await, (sent(), 1, false));
+    for (name, why) in [("away-esc", DiveAbortReason::DoubleEscape), ("away-lock", DiveAbortReason::SessionLocked)] {
+        let pressed = async |typing: &Typing| aborted(&mut *typing.shared.lock().await, 0, why);
+        assert_eq!(reads_last(name, MESSAGE, back, pressed).await, (sent(), 1, false), "{name}");
+    }
+    // it was locked before anybody could be told
+    let locked = async |typing: &Typing| LOCKED_SCREENS.lock().unwrap().push(typing.sock.clone());
+    assert_eq!(reads_last("away-locked", MESSAGE, back, locked).await, (sent(), 1, false));
+}
+
+#[tokio::test]
+async fn a_correction_denies_only_what_was_said() {
+    let said = vec![
+        (true, "Digitei o texto e apertei Enter. O campo aceitou o texto.".to_string()),
+        (false, "Parece que o campo não aceitou o texto: confira na tela.".to_string()),
+    ];
+    assert_eq!(reads_last("later-tag", "põe urgente nas etiquetas", AfterEnter::Later(None), async |_| {}).await, (said, 1, true));
 }
 
 #[tokio::test]
@@ -608,14 +649,19 @@ async fn pointing_at_something_says_whether_anything_came_up() {
         describe_screen(Some(scene));
     };
     let nothing = || ();
-    let shows: [(&str, &(dyn Fn() + Sync), &str); 3] = [
+    let shows: [(&str, &(dyn Fn() + Sync), &str); 4] = [
         ("tip", &tip, "Apontei para \"Salvar\"."),
         ("menu", &menu, "Apontei para \"Salvar\". Algo novo apareceu na tela."),
         ("nothing", &nothing, "Apontei para \"Salvar\", mas não vi nada aparecer."),
+        // its texts cannot be read, so nobody knows
+        ("unread", &nothing, "Apontei para \"Salvar\"."),
     ];
     for (name, comes, told) in shows {
         let typing = Typing::into_an(SLOW, &format!("points-{name}"));
         FIELD.set(None);
+        if name == "unread" {
+            WORDS.set(None);
+        }
         let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
         scene.elements = vec![Element { id: 8, ..element("Salvar", 80.0, 200.0, false) }];
         describe_screen(Some(scene));
@@ -631,11 +677,14 @@ async fn pointing_at_something_says_whether_anything_came_up() {
             while batches(&typing.seen).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            // half a second, as most of them take
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            // a menu takes half a second, and a tip ends the wait
+            tokio::time::sleep(Duration::from_millis(if name == "tip" { 100 } else { 500 })).await;
             comes();
+            Instant::now()
         };
-        let ((ok, said), ()) = tokio::join!(finished(&mut events), end);
+        let ((end, ended), came) = tokio::join!(async { (finished(&mut events).await, Instant::now()) }, end);
+        let ((ok, said), took) = (end, ended.saturating_duration_since(came));
+        assert!(name != "tip" || took < Duration::from_millis(500), "{took:?}");
         WORDS.set(None);
         describe_screen(None);
         assert_eq!((ok, said.as_str()), (true, told), "{name}");

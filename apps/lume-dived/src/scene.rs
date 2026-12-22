@@ -278,9 +278,22 @@ pub struct Words {
     pub obj: ObjRef,
     /// It is a notice or a dialog, or in one.
     pub notice: bool,
-    /// A notice that said the same before.
-    pub old: bool,
+    /// What a notice that was there said before.
+    pub before: Option<String>,
     pub said: String,
+}
+
+impl Words {
+    /// A notice that said the same before.
+    pub fn is_old(&self) -> bool {
+        self.before.as_deref() == Some(self.said.as_str())
+    }
+
+    /// Only the numbers of a notice changed: letters that are left, a clock.
+    pub fn only_counts(&self) -> bool {
+        let bare = |said: &str| said.chars().filter(|c| !c.is_ascii_digit()).collect::<String>();
+        self.before.as_deref().is_some_and(|before| bare(before) == bare(&self.said))
+    }
 }
 
 /// What a window says besides its controls: see [`SceneClient::words_shown`].
@@ -419,6 +432,10 @@ impl Scene {
             out.push_str(". The page is still loading");
         }
         out
+    }
+
+    pub fn asks_to_sign_in(&self) -> bool {
+        self.elements.iter().any(|e| e.is_password() && !e.offscreen)
     }
 
     /// Visible elements that were not there before. When a name exists twice, as a difficulty in a
@@ -973,7 +990,7 @@ impl SceneClient {
         if let Some(words) = tests::words() {
             let stood = |words: &Words| before.all.contains(&words.obj) && !words.notice;
             let new = words.into_iter().filter(|words| !stood(words));
-            return Some(new.map(|words| Words { old: before.notices.get(&words.obj) == Some(&Some(words.said.clone())), ..words }).collect());
+            return Some(new.map(|words| Words { before: before.notices.get(&words.obj).cloned().flatten(), ..words }).collect());
         }
         let now = self.words_shown(scene).await?;
         let new: Vec<ObjRef> = now.all.into_iter().filter(|obj| !before.all.contains(obj) && !now.notices.contains_key(obj)).collect();
@@ -984,12 +1001,12 @@ impl SceneClient {
         let read = join_all(new.into_iter().map(|obj| words_of(&conn, obj)));
         let mut out: Vec<Words> = tokio::time::timeout(WORDS_TIMEOUT, read).await.ok()?.into_iter().collect::<Option<_>>()?;
         for (obj, said) in now.notices {
-            let old = before.notices.get(&obj) == Some(&said);
-            // One that never says anything, such as a dialog that only holds others, is in the way of nothing.
-            if let (None, false) = (&said, old || !before.all.contains(&obj)) {
+            let stood = before.notices.get(&obj);
+            // One that never could be read is in the way of nothing.
+            if said.is_none() && stood != Some(&None) {
                 return None;
             }
-            out.push(Words { obj, notice: true, old, said: said.unwrap_or_default() });
+            out.push(Words { obj, notice: true, before: stood.cloned().flatten(), said: said.unwrap_or_default() });
         }
         Some(out)
     }
@@ -1063,17 +1080,29 @@ async fn words_of(conn: &zbus::Connection, obj: ObjRef) -> Option<Words> {
         role = read_role(conn, &above).await?;
         at = above;
     }
-    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), old: false, said })
+    Some(Words { obj, notice: NOTICE_ROLES.contains(&role), before: None, said })
 }
 
-/// The words of one object: its text and its name, which is all that some have.
+/// The words of one object: its text and its name, which is all that some have. `None` when it did not answer, and
+/// nothing when it did and has neither, as a picture that nobody described.
 async fn said_by(conn: &zbus::Connection, obj: &ObjRef) -> Option<String> {
     let (name, reply) = tokio::join!(property(conn, obj, "Name"), call(conn, obj, TEXT, "GetText", &(0i32, -1i32)));
     let text = reply.and_then(|reply| reply.body().deserialize::<String>().ok());
-    let name = name.filter(|name| !name.trim().is_empty());
-    match (name, text) {
+    let holds_text = if text.is_none() && name.as_ref().is_some_and(|name| name.trim().is_empty()) {
+        let reply = call(conn, obj, ACCESSIBLE, "GetInterfaces", &()).await?;
+        reply.body().deserialize::<Vec<String>>().ok()?.iter().any(|iface| iface == TEXT)
+    } else {
+        true
+    };
+    both_words(name, text, holds_text)
+}
+
+/// `None` for what was not read. One that `holds_text` has one to read.
+fn both_words(name: Option<String>, text: Option<String>, holds_text: bool) -> Option<String> {
+    match (name.filter(|name| !name.trim().is_empty()), text) {
         (Some(name), Some(text)) if text.trim() != name.trim() => Some(format!("{name}\n{text}")),
         (Some(name), _) => Some(name),
+        (None, None) if !holds_text => Some(String::new()),
         (None, text) => text,
     }
 }
@@ -1659,11 +1688,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn says(said: &str, notice: bool) -> Words {
-        Words { obj: element(said, 0.0, 0.0, false).obj, notice, old: false, said: said.into() }
+        Words { obj: element(said, 0.0, 0.0, false).obj, notice, before: None, said: said.into() }
     }
 
     pub(super) fn field_reading() -> Option<Option<String>> {
         FIELD.with_borrow_mut(|field| field.as_mut().map(|read| read()))
+    }
+
+    #[test]
+    fn a_picture_that_nobody_described_was_read() {
+        let some = |said: &str| Some(said.to_string());
+        assert_eq!(both_words(some(""), None, false), some(""));
+        assert_eq!(both_words(some(" "), None, true), None, "its text did not come");
+        assert_eq!(both_words(None, None, true), None, "it did not answer");
+        assert_eq!(both_words(some("Foto"), None, true), some("Foto"));
+        assert_eq!(both_words(some(""), some("oi"), true), some("oi"));
+        assert_eq!(both_words(some("Ana"), some("oi"), true), some("Ana\noi"));
     }
 
     fn window(x: i32, y: i32, width: i32, height: i32) -> WmWindow {

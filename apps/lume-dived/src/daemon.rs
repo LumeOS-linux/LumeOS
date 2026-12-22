@@ -3476,10 +3476,19 @@ enum Effect {
 }
 
 /// Whether the user spoke of telling somebody something. Only then "enviei" is the word for a text that a field took:
-/// one with tags takes a name the same way.
+/// one with tags takes a name the same way. In doubt it is not: what is said then is true as well.
 fn asks_to_send(prompt: &str) -> bool {
-    const TELLS: &[&str] = &["mand", "envi", "respond", "dig", "diz", "fal", "avis", "pergunt", "post", "coment", "public", "cont", "send", "repl", "tell", "say", "answer", "ask"];
-    crate::router::normalize_pt(prompt).split(' ').any(|word| TELLS.iter().any(|begins| word.starts_with(begins)))
+    const TELLS: &[&str] = &[
+        "manda", "mande", "mandar", "mandem", "envia", "envie", "enviar", "enviem", "responde", "responda", "responder", "diz", "diga", "dizer", "dizendo", "fala", "fale", "falar", "falando",
+        "avisa", "avise", "avisar", "avisando", "pergunte", "perguntar", "perguntando", "poste", "postar", "comente", "comentar", "publique", "publicar", "conte",
+        "send", "reply", "tell", "say", "answer", "ask", "post",
+    ];
+    // These are things too, or done to them: "a conta", "a pergunta".
+    const TO_SOMEBODY: &[&str] = &["conta", "contar", "pergunta", "escreve", "escreva", "escrever", "comenta", "posta", "publica", "write"];
+    const WHOM: &[&str] = &["pra", "pro", "pras", "pros", "para", "ao", "aos", "que", "to"];
+    let prompt = crate::router::normalize_pt(prompt);
+    let words: Vec<&str> = prompt.split(' ').collect();
+    words.iter().any(|word| TELLS.contains(word)) || words.windows(2).any(|two| TO_SOMEBODY.contains(&two[0]) && WHOM.contains(&two[1]))
 }
 
 /// An e-mail address, which goes into the field for whom a message is for.
@@ -3823,6 +3832,10 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         is_as_asked(&st.wm_state, action, was) && st.proof.came()
     } else {
         if app.as_ref().is_some_and(|bin| if *site { !may_show_site(&now.app_id, bin) } else { !may_be_of(&now.app_id, bin) }) {
+            return false;
+        }
+        if *site && page_of(&now.title).is_empty() {
+            // A browser that has just opened shows nothing yet.
             return false;
         }
         let changed = now.change_since(before);
@@ -4768,20 +4781,50 @@ async fn run_claude_skydive_loop(
     if end_turn(&mut st, turn, overall_ok, &written) == Some(true) {
         speak(&mut st, &written);
         if let Some(given) = st.given.take() {
-            tokio::spawn(corrects(Arc::clone(&shared), turn, given));
+            tokio::spawn(corrects(Arc::clone(&shared), turn, given, takes_back(&written)));
         }
     }
     None
 }
 
-const TAKEN_BACK: &str = "Parece que não foi enviado: confira na tela.";
+/// What corrects an answer: it denies what that one said, and nothing else.
+fn takes_back(answer: &str) -> &'static str {
+    if answer.to_lowercase().contains("enviei o texto") {
+        "Parece que não foi enviado: confira na tela."
+    } else {
+        "Parece que o campo não aceitou o texto: confira na tela."
+    }
+}
 
-/// Takes the answer back when the page refuses the text a moment after it. Only in writing, and not once the user
-/// asked for something else, stopped the Dive or turned it off.
-async fn corrects(shared: Arc<Mutex<SharedState>>, turn: u64, given: crate::actions::GivenAway) {
+/// How long after the answer another look may still find that the text was not taken: a server takes that long.
+const LATE_LOOK: Duration = Duration::from_secs(2);
+
+/// Takes the answer back when the page refuses the text a moment after it. Only in writing. Once the user asked for
+/// something else, pressed Esc twice, locked the screen, stopped the Dive or turned it off, nothing is read.
+async fn corrects(shared: Arc<Mutex<SharedState>>, turn: u64, given: crate::actions::GivenAway, says: &'static str) {
     let stands = |st: &SharedState| (st.turns == turn && st.mode() == DiveMode::Act && st.config.enabled).then(|| (st.stops, st.halt.load(Ordering::Acquire)));
-    let Some(then) = stands(&*shared.lock().await) else { return };
-    if !crate::actions::was_taken_back(&shared, &given).await {
+    let (then, socket) = {
+        let st = shared.lock().await;
+        let Some(then) = stands(&st) else { return };
+        (then, st.comp.socket_path().to_path_buf())
+    };
+    let until = Instant::now() + LATE_LOOK;
+    // While it is open lume-comp tells of Esc and of the lock screen, and it opens none under that one.
+    let watch = match DiveTurnClient::open_at(&socket, turn).await {
+        Ok(watch) => Some(watch),
+        Err(err) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => None,
+        Err(_) => return,
+    };
+    let goes_on = async || stands(&*shared.lock().await) == Some(then);
+    while Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if !goes_on().await {
+            return;
+        }
+    }
+    let taken_back = crate::actions::was_taken_back(&shared, &given).await;
+    drop(watch);
+    if !taken_back {
         return;
     }
     let mut st = shared.lock().await;
@@ -4789,9 +4832,9 @@ async fn corrects(shared: Arc<Mutex<SharedState>>, turn: u64, given: crate::acti
         return;
     }
     trace::emit("turn.corrected", json!({}));
-    st.status.last_message = Some(TAKEN_BACK.into());
+    st.status.last_message = Some(says.into());
     st.broadcast_status();
-    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: false, summary: TAKEN_BACK.into() });
+    let _ = st.events_tx.send(DaemonEvent::TurnFinished { ok: false, summary: says.into() });
 }
 
 /// Sends the keys of a shortcut to `window`, the one the user had in front.
@@ -6052,6 +6095,9 @@ pub(crate) mod tests {
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+    /// The sockets of compositors whose screen is locked: no turn begins there.
+    static LOCKED_SCREENS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
     fn after_inputs(socket: &Path, count: usize, state: WmState) {
         TURNS.lock().unwrap().push((socket.to_path_buf(), count, state));
     }
@@ -6125,7 +6171,7 @@ pub(crate) mod tests {
                                 Some(state) => json!({ "ok": true, "state": state }),
                                 None => json!({ "ok": false, "error": "no answer" }),
                             },
-                            Some("dive_turn") if refused => json!({ "ok": false, "error": "refused: session locked" }),
+                            Some("dive_turn") if refused || LOCKED_SCREENS.lock().unwrap().contains(&socket) => json!({ "ok": false, "error": "refused: session locked" }),
                             Some("dive_turn") if !new => json!({ "ok": false, "error": "invalid request: unknown variant `dive_turn`" }),
                             Some("dive_acquire") if log.lock().unwrap().iter().any(|r| r["op"] == "esc_twice") => {
                                 json!({ "ok": false, "error": STOPPED })
@@ -14030,10 +14076,13 @@ sys.stdin.read()
 
         #[test]
         fn a_text_is_said_to_be_sent_only_where_the_user_spoke_of_sending() {
-            for prompt in ["manda bom dia pro João", "responde que sim", "diga que já vou", "avisa a Ana", "send hi to Ana"] {
+            for prompt in ["manda bom dia pro João", "responde que sim", "diga que já vou", "avisa a Ana", "send hi to Ana", "conta pra Ana que deu certo", "conte ao grupo", "escreve pro João que sim"] {
                 assert!(asks_to_send(prompt), "{prompt}");
             }
-            for prompt in ["põe a Ana no campo Para", "coloca a etiqueta urgente", "busca tênis"] {
+            for prompt in [
+                "põe a Ana no campo Para", "coloca a etiqueta urgente", "busca tênis", "digita urgente nas etiquetas e aperta Enter", "põe o que falta na lista", "abre a conta e digita 12",
+                "escreve o contato no campo", "põe na pasta pública", "digita a pergunta 3",
+            ] {
                 assert!(!asks_to_send(prompt), "{prompt}");
             }
             assert!(is_an_address("ana@loja.com.br") && !is_an_address("oi @ana") && !is_an_address("fala com ana@loja.com") && !is_an_address("@ana"));
@@ -14457,6 +14506,14 @@ sys.stdin.read()
                 let mut waiting = Some(opened(bin, site));
                 assert_eq!(settle(&shared, &mut waiting, &titled(app)).await, settles, "{bin} {site} {app}");
                 assert_eq!(shared.lock().await.proof.standing() == Fate::Seen, settles);
+            }
+            // another window of the browser, which has just opened and shows no page yet
+            for (title, settles) in [("Mozilla Firefox", false), ("Loja — Mozilla Firefox", true)] {
+                shared.lock().await.proof = Proof::default();
+                shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o site".into(), Some(Fate::Ran)));
+                let mut now = titled("firefox");
+                (now.window_id, now.title) = ("new".into(), title.into());
+                assert_eq!(settle(&shared, &mut Some(opened("firefox", true)), &now).await, settles, "{title}");
             }
         }
 
