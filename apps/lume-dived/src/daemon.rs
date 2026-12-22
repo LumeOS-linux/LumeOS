@@ -4538,6 +4538,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_picture_with_a_window_that_came_before_it_and_went_after_it_is_taken_again() {
+        // whoever asks read the windows before the tree, and the window that came meanwhile is no news any more
+        let [_, out, dropped] = dragged("behind");
+        let (sock, _) = fake_comp_showing("came-before", "ok", vec![Some(dropped.clone())]);
+        let shared = acting(&sock);
+        told(&shared, &[&out, &dropped]).await;
+        a_picture();
+        let closes = { let (sock, out) = (sock.clone(), out.clone()); move || {
+            after_inputs(&sock, 0, out);
+            crate::capture::PICTURE.with_borrow_mut(|given| given.as_mut().unwrap().base64 = "newer".into());
+        } };
+        crate::capture::AFTER_SHOT.set(Some(Box::new(closes)));
+        let (comp, arrivals, config) = {
+            let st = shared.lock().await;
+            (st.comp.clone(), st.arrivals.clone(), st.config.clone())
+        };
+        let frame = picture_of_now(&comp, &arrivals, &out, &config, None, None).await.unwrap();
+        assert_eq!((frame.base64.as_str(), frame.sight.is_some()), ("newer", true), "the first one shows the window that is gone");
+    }
+
+    #[tokio::test]
     async fn what_comes_up_before_the_model_gets_the_picture_counts() {
         // reading the tree takes a while after the picture is taken
         let [_, out, dropped] = dragged("behind");

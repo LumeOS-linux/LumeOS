@@ -597,13 +597,14 @@ async fn aim_visually(
     shared: &Arc<Mutex<SharedState>>,
     scene: &Scene,
     description: &str,
-    wm: &WmState,
 ) -> Result<Aimed, String> {
     let (config, aimer, comp, arrivals) = {
         let st = shared.lock().await;
         (st.config.clone(), st.aimer.clone(), st.comp.clone(), st.arrivals.clone())
     };
     let started = Instant::now();
+    // Reading the tree took a while.
+    let wm = &fresh_wm(shared).await;
     let window_id = focused_window(wm).map(|w| w.id.clone());
     if private_tab(scene, &config) {
         return Err("a private tab is open, so Dive does not look".into());
@@ -780,7 +781,7 @@ async fn resolve_inner(
                 other => return other,
             }
         }
-        return aim_visually(shared, &scene, text, wm).await;
+        return aim_visually(shared, &scene, text).await;
     }
     if let Some((mut x, mut y)) = target.point {
         let space = space.map(|space| space.trim().to_ascii_lowercase());

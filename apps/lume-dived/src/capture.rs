@@ -164,8 +164,9 @@ fn same_windows(a: &WmState, b: &WmState) -> bool {
 /// How often a picture is taken while the windows move, before it is one that no click can go by.
 const TRIES: usize = 2;
 
-/// [`capture_screen`], with the windows that were there as it was taken: they are read again after it, and a picture
-/// from between two states is taken once more. `wm` is what was read before it.
+/// [`capture_screen`], with the windows that were there as it was taken: they are read right before and after it, and
+/// a picture from between two states is taken once more. Whoever asks may have read them a while ago, so `wm` only
+/// serves when lume-comp does not answer.
 pub async fn picture_of_now(
     comp: &LumeCompBackend,
     arrivals: &Arrivals,
@@ -174,25 +175,27 @@ pub async fn picture_of_now(
     window_id: Option<&str>,
     max_dim_override: Option<u32>,
 ) -> Result<CapturedFrame, String> {
-    let mut before = wm.clone();
     let mut tries = 1;
     loop {
+        // This first: what comes up from here on is news, whether the reading has it or not.
         let at = arrivals.now();
-        let mut frame = capture_screen(&before, config, window_id, max_dim_override).await?;
+        let asked = Instant::now();
+        let before = comp.snapshot().await.ok();
+        let mut us = asked.elapsed();
+        let mut frame = capture_screen(before.as_ref().unwrap_or(wm), config, window_id, max_dim_override).await?;
         let asked = Instant::now();
         let after = comp.snapshot().await.ok();
-        let us = asked.elapsed().as_micros() as u64;
-        let same = after.as_ref().is_some_and(|after| same_windows(&before, after));
-        let count = after.as_ref().map(|after| after.windows.len());
-        trace::emit("picture.windows", json!({ "us": us, "windows": count, "same": same, "try": tries }));
+        us += asked.elapsed();
+        let (Some(before), Some(after)) = (before, after) else { return Ok(frame) };
+        let same = same_windows(&before, &after);
+        let count = after.windows.len();
+        trace::emit("picture.windows", json!({ "us": us.as_micros() as u64, "windows": count, "same": same, "try": tries }));
         if same {
             frame.sight = Some(Arc::new(Sight { windows: before, at, confirmed: AtomicBool::new(false) }));
             return Ok(frame);
         }
-        let there = |after: &WmState| window_id.is_none_or(|id| after.windows.iter().any(|w| w.id == id));
-        match after.filter(there) {
-            Some(after) if tries < TRIES => before = after,
-            _ => return Ok(frame),
+        if tries >= TRIES || window_id.is_some_and(|id| !after.windows.iter().any(|w| w.id == id)) {
+            return Ok(frame);
         }
         tries += 1;
     }
@@ -283,6 +286,8 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame)
 thread_local! {
     /// What a test gets for a picture, when it has one to give.
     pub(crate) static PICTURE: std::cell::RefCell<Option<CapturedFrame>> = const { std::cell::RefCell::new(None) };
+    /// What happens right after the next one is taken.
+    pub(crate) static AFTER_SHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
@@ -300,7 +305,11 @@ pub async fn capture_screen(
     // A test must never take a picture of the screen of whoever runs it.
     #[cfg(test)]
     if true {
-        return PICTURE.with_borrow(|given| given.clone().ok_or_else(|| "no pictures in tests".into()));
+        let shot = PICTURE.with_borrow(|given| given.clone().ok_or_else(|| "no pictures in tests".into()));
+        if let Some(then) = AFTER_SHOT.take() {
+            then();
+        }
+        return shot;
     }
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)
