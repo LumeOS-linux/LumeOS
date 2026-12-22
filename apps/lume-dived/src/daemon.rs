@@ -3602,21 +3602,6 @@ async fn run_plan(
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
     // before gave the keyboard, and the text goes without it. Not with an Enter, which would press a button.
-    // An Enter that comes with a text presses the button that has the keyboard, as one of its own does. A click
-    // or a target in this plan gives the keyboard to something else first.
-    let goes_elsewhere = |step: &Step| match step {
-        Step::Click { .. } | Step::Keys { .. } => true,
-        Step::Type { at, .. } => !at.is_empty(),
-        _ => false,
-    };
-    let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
-    if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
-        let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
-        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
-            turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
-            return Err(Halted::before_anything(REPEATED, plan));
-        }
-    }
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
         let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
@@ -3635,6 +3620,21 @@ async fn run_plan(
             raw.as_object_mut().map(|raw| raw.remove(key));
         }
         *at = Target::default();
+    }
+    // An Enter that comes with a text presses the button that has the keyboard, as one of its own does. A click
+    // or a target in this plan gives the keyboard to something else first, unless it was just taken off above.
+    let goes_elsewhere = |step: &Step| match step {
+        Step::Click { .. } | Step::Keys { .. } => true,
+        Step::Type { at, .. } => !at.is_empty(),
+        _ => false,
+    };
+    let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
+    if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
+        let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
+        if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
+            turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
+            return Err(Halted::before_anything(REPEATED, plan));
+        }
     }
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
@@ -13271,6 +13271,9 @@ sys.stdin.read()
                 let types = format!(r#"{{"ops":[{text}]}}"#);
                 turned_down_after_a_click(&format!("types-button{i}"), None, &types).await;
             }
+            // the first text is at the place of the click, which is taken off, for it is not pressed again
+            let two = r#"{"ops":[{"type":"type_text","x":5,"y":5,"text":"o"},{"type":"type_text","text":"k","submit":true}]}"#;
+            turned_down_after_a_click("types-button-there", undescribed(), two).await;
             // a field that has the keyboard is no button
             crate::actions::tests::describe_screen(screen(true));
             let turn = run("types-in-field", &[CLICKS, r#"{"ops":[{"type":"type_text","text":"ok","submit":true}]}"#, GIVES_UP], vec![]).await;

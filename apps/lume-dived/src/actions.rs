@@ -389,9 +389,9 @@ struct Hand {
 
 /// Sends the Enter of a text when it may go, and keeps for a later one whether it may.
 async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, window: &Pinned) -> Result<(), String> {
-    // Where it cannot be read, what was in doubt before it is still there, and would go along.
+    // What was in doubt before it may still be there, and would go along: seen to be there is not seen to be alone.
     let doubted = hand.unsure_text || shared.lock().await.holds_enter();
-    let may = enter_may_follow(typed, BLIND_ENTER) && (typed.read || !doubted);
+    let may = enter_may_follow(typed, BLIND_ENTER) && (typed.alone || !doubted);
     trace::emit("enter.judged", json!({ "read": typed.read, "no_tree": typed.no_tree, "letters": typed.letters, "may": may, "asked": enter.is_some() }));
     hand.unsure_text = !may;
     shared.lock().await.text_is_unsure(!may);
@@ -1023,6 +1023,8 @@ fn click_op((x, y): (f64, f64), button: DiveMouseButton, count: u8) -> DiveInput
 
 /// Confirms that typing will reach `element`. If focus did not arrive, asks the app for it: a
 /// second click in the same place would be a double click, which maximizes a window by its titlebar.
+/// With another window than `window` in front there is nothing to wait for, nor to ask: the elements that are
+/// listed are of the one that was in front already.
 async fn ensure_focus(
     shared: &Arc<Mutex<SharedState>>,
     window: &Pinned,
@@ -1030,7 +1032,13 @@ async fn ensure_focus(
 ) -> Result<(), String> {
     let client = { shared.lock().await.scene_client.clone() };
     let started = Instant::now();
-    let mut focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
+    let mut focused = client.wait_focused(element, Duration::ZERO).await;
+    if !focused {
+        if focused_window(&fresh_wm(shared).await).is_none_or(|front| front.id != window.id) {
+            return Err(FRONT_CHANGED.into());
+        }
+        focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
+    }
     let mut retried = false;
     if !focused {
         retried = true;
@@ -1078,6 +1086,8 @@ const BLIND_ENTER: bool = true;
 struct Typed {
     /// The field was read, and all of the text is in it.
     read: bool,
+    /// And nothing else is: it took the place of what was there, or there was nothing.
+    alone: bool,
     /// The window has no accessibility at all. One that was slow to answer has.
     no_tree: bool,
     letters: usize,
@@ -1259,26 +1269,35 @@ async fn type_all(
     Ok(())
 }
 
-/// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Says whether that
-/// showed the text: a password is never read, and some fields cannot be.
+/// Whether a text takes the place of what the field holds: in those of a single line only, and never in an editor.
+fn replaces(element: &Element) -> bool {
+    let state = |bit: u32| element.states >> bit & 1 == 1;
+    state(STATE_SINGLE_LINE) && !state(STATE_MULTI_LINE)
+}
+
+/// Whether a field that shows `shown` holds `text` and nothing else.
+fn is_alone(shown: &str, text: &str) -> bool {
+    shown.split_whitespace().eq(text.split_whitespace())
+}
+
+/// Types into a focused field of `window` and reads it back, so a wrong text is never submitted. Gives what the
+/// field shows, with the text in it, or nothing: a password is never read, and some fields cannot be.
 async fn type_into(
     shared: &Arc<Mutex<SharedState>>,
     window: &Pinned,
     element: &Element,
     text: &str,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     let client = { shared.lock().await.scene_client.clone() };
     let secret = element.is_password();
-    let state = |bit: u32| element.states >> bit & 1 == 1;
-    // Old text is replaced in single-line fields only. Never select-all in an editor.
-    let replace = state(STATE_SINGLE_LINE) && !state(STATE_MULTI_LINE);
+    let replace = replaces(element);
     let select_all = || DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "a".into()] };
 
     let before = client.read_text(element).await;
     let empty = before.as_ref().is_some_and(String::is_empty);
     type_all(shared, (replace && !empty).then(select_all), text, window).await?;
     if secret {
-        return Ok(false);
+        return Ok(None);
     }
 
     let started = Instant::now();
@@ -1297,7 +1316,7 @@ async fn type_into(
             // It is still coming in: nobody can say yet, and typing again would double it.
             Field::Growing => {
                 trace::emit("text.checked", json!({ "element": element.name, "verified": null, "growing": true, "ms": started.elapsed().as_millis() as u64 }));
-                return Ok(false);
+                return Ok(None);
             }
             Field::Unread => break None,
             Field::Holds(shown) => break Some(shown),
@@ -1321,7 +1340,7 @@ async fn type_into(
             "error": error,
         }),
     );
-    error.map_or(Ok(shown.is_some()), Err)
+    error.map_or(Ok(shown), Err)
 }
 
 /// Compares letters and digits only: fields may reformat what is typed (phone masks, case).
@@ -1769,6 +1788,7 @@ async fn run_step(
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
                 let typed = Typed {
                     read: false,
+                    alone: false,
                     no_tree: latest.is_some_and(|scene| scene.no_tree && scene.window_id == window.id),
                     letters: text.chars().count(),
                 };
@@ -1777,8 +1797,10 @@ async fn run_step(
                 return Ok(format!("{}, but no known text field had the keyboard: check with dive_look", typed_line(*submit)));
             };
             ensure_focus(shared, &window, &element).await.map_err(said)?;
-            hand.saw.read = type_into(shared, &window, &element, text).await.map_err(said)?;
-            let typed = Typed { read: hand.saw.read, no_tree: false, letters: text.chars().count() };
+            let shown = type_into(shared, &window, &element, text).await.map_err(said)?;
+            hand.saw.read = shown.is_some();
+            let alone = shown.is_some_and(|shown| replaces(&element) || is_alone(&shown, text));
+            let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters: text.chars().count() };
             enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
             Ok(typed_line(*submit))
         }
@@ -1899,10 +1921,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_text_is_alone_when_the_field_shows_nothing_else() {
+        assert!(is_alone("oi, tudo bem?", "oi, tudo bem?") && is_alone(" oi\n", "oi") && is_alone("a\n\nb", "a b"));
+        for (shown, text) in [("oi, tudo", "tudo"), ("oi.", "."), ("ação ação a", "a"), ("", "oi")] {
+            assert!(!is_alone(shown, text), "{shown:?} {text:?}");
+        }
+    }
+
+    #[test]
     fn enter_follows_a_text_in_sight_or_a_short_one_where_nothing_can_be_read() {
-        let blind = Typed { read: false, no_tree: true, letters: LONG - 1 };
+        let blind = Typed { read: false, alone: false, no_tree: true, letters: LONG - 1 };
         let may = |typed| enter_may_follow(typed, true);
-        assert!(may(blind) && may(Typed { read: true, no_tree: false, letters: 20_000 }));
+        assert!(may(blind) && may(Typed { read: true, alone: false, no_tree: false, letters: 20_000 }));
         assert!(!may(Typed { letters: LONG, ..blind }), "a long one");
         assert!(!may(Typed { no_tree: false, ..blind }), "an app that has a tree and did not answer");
         // the other side of the rule: one line changes it
