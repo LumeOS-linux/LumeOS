@@ -21,7 +21,9 @@ use lume_wm::{DiveInputOp, WmAction, WmWindow};
 use tokio::sync::Mutex;
 
 use crate::daemon::{DEAF, DIVE_OFF, STOPPED, SharedState, end_without_controls, hands_off, input_lands, input_target, is_allowed_window_action, may_be_shown, shows_a_terminal, task_gen, update_wm_state};
+use crate::actions::{Seen, only_moves, only_the_user};
 use crate::glide::Halt;
+use crate::risk::{Kind, Verdict, is_unsaved, lets_go, is_window_asked_for};
 use crate::scene::Element;
 use crate::terminals;
 
@@ -30,7 +32,10 @@ use crate::terminals;
 pub(crate) enum Action<'a> {
     /// The controls are taken, and nothing is sent yet.
     Lease,
+    /// The pointer moves or scrolls. Anything else has to be looked at first, see `Seen`.
     Input(&'a [DiveInputOp]),
+    /// Clicks, text and keys, and what `actions::gate` saw on the screen right before.
+    Seen(&'a [DiveInputOp], &'a Seen),
     Window(&'a WmAction),
     /// A window action the user named in a shortcut, on the window they see in front.
     Shortcut(&'a WmAction),
@@ -73,8 +78,8 @@ impl Brake {
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
         let admitted = Self::rules(shared, action).await?;
-        if matches!(action, Action::Lease | Action::Input(_)) {
-            // It takes the controls next.
+        if matches!(action, Action::Lease | Action::Input(_) | Action::Seen(..)) {
+            // It takes the controls next, or has them.
             return Ok(admitted);
         }
         // What is no input needs them as well: without them Esc twice stops nothing, and only whoever
@@ -114,8 +119,20 @@ impl Brake {
         if let Some(why) = terminals::refusal(&programs_of(&st, action), &looked) {
             return Err(why.into());
         }
-        // 4. The focus and the field: `field_of(&st, action)?` goes here.
-        // 5. The risk of the target: `risk_of(&st, action)?` goes here.
+        // 3 to 5. The window the step began with, the field that has the keyboard and the risk of the
+        // target. What a model asks to close may not be saved.
+        match action {
+            Action::Input(ops) if !only_moves(ops) => return Err("refused: nobody looked at what this would press".into()),
+            Action::Seen(_, seen) => seen.holds(&st.wm_state)?,
+            Action::Window(WmAction::CloseWindow { id }) if !closes_what_was_asked(&st, id) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            // The user named the act, and maybe did not see that something is not saved.
+            Action::Shortcut(WmAction::CloseWindow { id }) if st.wm_state.windows.iter().any(|w| w.id == *id && is_unsaved(&w.title)) && !lets_go(&st.asked) => {
+                only_the_user(Verdict::Ask(Kind::Close)).map_or(Ok(()), Err)?;
+            }
+            _ => {}
+        }
         //
         // The state is locked from 1 to here and nothing waits, so 2 and 3 still hold for what 4
         // and 5 say. A rule that has to read the screen reads it before `admit` and hands the
@@ -176,9 +193,10 @@ async fn read_windows_again(shared: &Arc<Mutex<SharedState>>, epoch: u64) {
 /// The programs `action` would give a click, a key or the keyboard. None when it is refused anyway.
 fn programs_of(st: &SharedState, action: &Action<'_>) -> BTreeSet<u32> {
     match action {
-        Action::Input(ops) => input_lands(&st.wm_state, &st.config, ops).map(|(_, programs)| programs).unwrap_or_default(),
+        Action::Input(ops) | Action::Seen(ops, _) => input_lands(&st.wm_state, &st.config, ops).map(|(_, programs)| programs).unwrap_or_default(),
         Action::Element { touch: Touch::Focus, .. } => front_of(st).map(|w| w.pid).into_iter().collect(),
-        _ => BTreeSet::new(),
+        // No click and no key: an app only shows a part of itself, or the compositor moves a window.
+        Action::Element { touch: Touch::Reveal, .. } | Action::Lease | Action::Window(_) | Action::Shortcut(_) | Action::Open => BTreeSet::new(),
     }
 }
 
@@ -189,10 +207,19 @@ fn front_of(st: &SharedState) -> Option<&WmWindow> {
     named.or_else(|| wm.windows.iter().find(|w| w.focused))
 }
 
+/// Whether the request is to close the window with this id, and no other could be meant. A terminal may have
+/// something running in it.
+fn closes_what_was_asked(st: &SharedState, id: &str) -> bool {
+    let meant = |w: &&WmWindow| is_window_asked_for(&st.asked, &w.app_id, &w.title, st.asked_in.as_deref() == Some(w.id.as_str()));
+    let mut found = st.wm_state.windows.iter().filter(meant);
+    let losing = |w: &WmWindow| is_unsaved(&w.title) && !lets_go(&st.asked);
+    matches!((found.next(), found.next()), (Some(w), None) if w.id == id && hands_off(w).is_none() && !losing(w))
+}
+
 /// The window the input of `action` is for, or why the Dive leaves that window alone.
 fn window_of(st: &SharedState, action: &Action<'_>) -> Result<Option<String>, String> {
     match action {
-        Action::Input(ops) => input_target(&st.wm_state, &st.config, ops),
+        Action::Input(ops) | Action::Seen(ops, _) => input_target(&st.wm_state, &st.config, ops),
         Action::Window(action) | Action::Shortcut(action) if !is_allowed_window_action(action) => {
             Err("the Dive only focuses, moves, minimizes, restores, closes, floats or fullscreens windows".into())
         }
