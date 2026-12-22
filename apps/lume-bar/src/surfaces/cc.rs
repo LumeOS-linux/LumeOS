@@ -12,7 +12,7 @@
 //! 54 px tall pills/circles, 26 px radius Display and Sound slider plates,
 //! 375 px tall Audio sub-view). All service state comes from `shared.sv`;
 //! `settings.json` layout keys (`cc_tile_order`, `cc_hidden_tiles`,
-//! `cc_tile_pos`, `cc_tile_spans`, `theme_toggle_cmd`) and `brightness::outputs`
+//! `cc_added_tiles`, `cc_tile_pos`, `cc_tile_spans`, `theme_toggle_cmd`) and `brightness::outputs`
 //! are read only on open, with zero polling at rest. While open, the in-memory
 //! layout is the source of truth and every Edit Controls mutation persists
 //! asynchronously off the UI thread through `lume_settings_core::store::Store`.
@@ -56,6 +56,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_settings_core::store::{self, Store};
+use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::{airplane, audio, bluelight, bluetooth, brightness, caffeine, cast, media, notifications, power};
 use lume_ui::{anim, palette};
 use lume_ui::shell::{fast_wheel, slider as shell_slider};
@@ -152,9 +153,11 @@ pub enum TileId {
     Airplane,
     /// Do Not Disturb toggle (`dndCard`).
     Dnd,
+    /// Shows the on-screen keyboard or puts it away (`keyboardCard`).
+    Keyboard,
 }
 
-const TILE_DEFAULTS: [TileId; 8] = [
+const TILE_DEFAULTS: [TileId; 9] = [
     TileId::Wifi,
     TileId::PowerMode,
     TileId::NightLight,
@@ -163,9 +166,16 @@ const TILE_DEFAULTS: [TileId; 8] = [
     TileId::Caffeine,
     TileId::Airplane,
     TileId::Dnd,
+    TileId::Keyboard,
 ];
 
 impl TileId {
+    /// In "Add Controls" until the user adds it, so that nobody's layout
+    /// changes with an update.
+    fn optional(self) -> bool {
+        self == Self::Keyboard
+    }
+
     fn from_key(s: &str) -> Option<Self> {
         match s {
             "wifiCard" => Some(Self::Wifi),
@@ -176,6 +186,7 @@ impl TileId {
             "caffeineCard" => Some(Self::Caffeine),
             "apCard" => Some(Self::Airplane),
             "dndCard" => Some(Self::Dnd),
+            "keyboardCard" => Some(Self::Keyboard),
             _ => None,
         }
     }
@@ -190,6 +201,7 @@ impl TileId {
             Self::Caffeine => "caffeineCard",
             Self::Airplane => "apCard",
             Self::Dnd => "dndCard",
+            Self::Keyboard => "keyboardCard",
         }
     }
 
@@ -203,11 +215,12 @@ impl TileId {
             Self::Caffeine => "Always Active",
             Self::Airplane => "Airplane Mode",
             Self::Dnd => "Do Not Disturb",
+            Self::Keyboard => "Keyboard",
         }
     }
 }
 
-/// Resolves any Control Center control id (the 8 toggle tiles plus Display and Sound)
+/// Resolves any Control Center control id (the toggle tiles plus Display and Sound)
 /// to its static JSON key string.
 fn control_static_key(s: &str) -> Option<&'static str> {
     match s {
@@ -293,6 +306,8 @@ pub enum Msg {
 struct CcSettings {
     order: Vec<TileId>,
     hidden: Vec<String>,
+    /// The optional tiles ([`TileId::optional`]) the user added.
+    added: Vec<TileId>,
     pos: HashMap<TileId, (usize, usize)>,
     spans: HashMap<TileId, u8>,
     theme_toggle_cmd: Vec<String>,
@@ -327,6 +342,13 @@ impl CcSettings {
                 }
             }
         }
+        if let Some(arr) = get("cc_added_tiles").and_then(|v| v.as_array()) {
+            for id in arr.iter().filter_map(|v| v.as_str()).filter_map(TileId::from_key) {
+                if id.optional() && !out.added.contains(&id) {
+                    out.added.push(id);
+                }
+            }
+        }
         if let Some(obj) = get("cc_tile_pos").and_then(|v| v.as_object()) {
             for (k, v) in obj {
                 let Some(id) = TileId::from_key(k) else { continue };
@@ -355,11 +377,21 @@ impl CcSettings {
     }
 
     fn is_hidden(&self, key: &str) -> bool {
-        self.hidden.iter().any(|h| h == key)
+        match TileId::from_key(key) {
+            Some(id) if id.optional() => !self.added.contains(&id),
+            _ => self.hidden.iter().any(|h| h == key),
+        }
     }
 
     /// Sets whether `key` is hidden (`ControlCenter.qml`: `setTileHidden`).
     fn set_hidden(&mut self, key: &str, hide: bool) {
+        if let Some(id) = TileId::from_key(key).filter(|id| id.optional()) {
+            self.added.retain(|&a| a != id);
+            if !hide {
+                self.added.push(id);
+            }
+            return;
+        }
         self.hidden.retain(|h| h != key);
         if hide {
             self.hidden.push(key.to_string());
@@ -368,7 +400,9 @@ impl CcSettings {
 
     /// Hidden controls offered by the "Add Controls" shelf (`ControlCenter.qml`: `hiddenControls`).
     fn hidden_controls(&self) -> Vec<&'static str> {
-        self.hidden.iter().filter_map(|id| control_static_key(id)).collect()
+        let removed = self.hidden.iter().filter_map(|id| control_static_key(id));
+        let optional = TILE_DEFAULTS.into_iter().filter(|id| id.optional()).map(TileId::as_key);
+        removed.chain(optional.filter(|key| self.is_hidden(key))).collect()
     }
 
     fn span(&self, id: TileId) -> usize {
@@ -391,12 +425,13 @@ impl CcSettings {
     }
 }
 
-/// Which of the four CC layout keys have been modified since opening.
+/// Which of the CC layout keys have been modified since opening.
 #[derive(Debug, Default, Clone, Copy)]
 struct DirtyKeys {
     pos: bool,
     order: bool,
     hidden: bool,
+    added: bool,
     spans: bool,
 }
 
@@ -406,6 +441,7 @@ struct CcPersist {
     pos: Option<Vec<(&'static str, (usize, usize))>>,
     order: Option<Vec<&'static str>>,
     hidden: Option<Vec<String>>,
+    added: Option<Vec<&'static str>>,
     spans: Option<Vec<(&'static str, u8)>>,
 }
 
@@ -439,6 +475,10 @@ fn persist_to_path(path: &Path, patch: &CcPersist) -> Result<(), store::Error> {
         }
         if let Some(hidden) = &patch.hidden {
             m.insert("cc_hidden_tiles".to_string(), hidden.clone().into());
+        }
+        if let Some(added) = &patch.added {
+            let arr: Vec<String> = added.iter().map(|s| (*s).to_string()).collect();
+            m.insert("cc_added_tiles".to_string(), arr.into());
         }
         if let Some(spans) = &patch.spans {
             let mut obj = empty_like(m);
@@ -769,6 +809,9 @@ impl ControlCenter {
         if self.dirty.hidden {
             patch.hidden = Some(self.settings.hidden.clone());
         }
+        if self.dirty.added {
+            patch.added = Some(self.settings.added.iter().map(|id| id.as_key()).collect());
+        }
         if self.dirty.spans {
             let entries: Vec<(&'static str, u8)> = TILE_DEFAULTS
                 .iter()
@@ -791,7 +834,11 @@ impl ControlCenter {
     fn set_tile_hidden(&mut self, key: &str, hide: bool, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         self.cancel_edit_gestures();
         self.settings.set_hidden(key, hide);
-        self.dirty.hidden = true;
+        if TileId::from_key(key).is_some_and(TileId::optional) {
+            self.dirty.added = true;
+        } else {
+            self.dirty.hidden = true;
+        }
         cx.remeasure();
         self.persist_task()
     }
@@ -980,6 +1027,15 @@ impl Surface for ControlCenter {
                         let next = !cx.shared.sv.notifications.dnd;
                         notifications::send(notifications::Command::SetDnd(next));
                     }
+                }
+                // Out of the way of the keyboard and of the field it types in.
+                TileId::Keyboard => {
+                    cx.close();
+                    return run(async {
+                        if let Err(err) = lume_wm::lume_comp::send_action(lume_wm::WmAction::ToggleOnScreenKeyboard).await {
+                            log::warn!("cc: toggle_on_screen_keyboard: {err}");
+                        }
+                    });
                 }
             },
             Msg::BrightnessOutputs(outputs) => {
@@ -2278,6 +2334,7 @@ fn tile_icon(id: TileId, shared: &Shared<'_>, size: f32, color: Color) -> Elemen
             let name = if dnd_on(shared) { "bell_slash" } else { "bell" };
             kit::icon(name, f7, color)
         }
+        TileId::Keyboard => kit::icon("keyboard", f7, color),
     }
 }
 
@@ -2291,6 +2348,7 @@ fn tile_toggled(id: TileId, shared: &Shared<'_>) -> bool {
         TileId::Caffeine => shared.sv.caffeine.active,
         TileId::Airplane => shared.sv.airplane.enabled,
         TileId::Dnd => dnd_on(shared),
+        TileId::Keyboard => false,
     }
 }
 
@@ -2312,6 +2370,8 @@ fn tile_subtitle(id: TileId, shared: &Shared<'_>) -> String {
             }
         }
         TileId::PowerMode => capitalize_profile(&shared.sv.power.profile),
+        // A button, never on or off.
+        TileId::Keyboard => "On-Screen".into(),
         _ => String::new(),
     }
 }
@@ -2791,13 +2851,86 @@ mod tests {
         s.set_hidden("soundCard", true);
         // Re-hiding displayCard moves it to the end without duplicating (QML setTileHidden).
         s.set_hidden("displayCard", true);
-        assert_eq!(s.hidden_controls(), vec!["wifiCard", "soundCard", "displayCard"]);
+        assert_eq!(s.hidden_controls(), vec!["wifiCard", "soundCard", "displayCard", "keyboardCard"]);
         assert_eq!(control_label("displayCard"), "Display");
         assert_eq!(control_label("soundCard"), "Sound");
         assert_eq!(control_label("caffeineCard"), "Always Active");
 
         s.set_hidden("soundCard", false);
-        assert_eq!(s.hidden_controls(), vec!["wifiCard", "displayCard"]);
+        assert_eq!(s.hidden_controls(), vec!["wifiCard", "displayCard", "keyboardCard"]);
+    }
+
+    /// The keyboard waits in "Add Controls": a layout from before it stays as
+    /// it is, and adding it moves no other tile.
+    #[test]
+    fn the_keyboard_is_added_by_the_user_and_moves_nothing() {
+        let path = tmp_settings_path("keyboard");
+        std::fs::write(&path, r#"{"cc_hidden_tiles":["apCard"],"cc_tile_pos":{"wifiCard":[1,2],"dndCard":[0,0]}}"#).unwrap();
+        let load = || {
+            let store = Store::open(&path);
+            CcSettings::from_keys(|key| store.get(key))
+        };
+        let mut cc = ControlCenter { settings: load(), ..Default::default() };
+        let (_, before) = layout_tiles(&cc.settings, true);
+        assert!(!before.iter().any(|sl| sl.id == TileId::Keyboard));
+        assert_eq!(cc.settings.hidden_controls(), vec!["apCard", "keyboardCard"]);
+
+        cc.settings.set_hidden("keyboardCard", false);
+        cc.dirty.added = true;
+        persist_to_path(&path, &cc.build_persist_patch()).unwrap();
+        cc.settings = load();
+        assert_eq!(cc.settings.hidden_controls(), vec!["apCard"]);
+        let (_, mut after) = layout_tiles(&cc.settings, true);
+        assert!(after.iter().any(|sl| sl.id == TileId::Keyboard));
+        after.retain(|sl| sl.id != TileId::Keyboard);
+        assert_eq!(after, before);
+
+        // Removed, it is back in "Add Controls", once.
+        cc.settings.set_hidden("keyboardCard", true);
+        persist_to_path(&path, &cc.build_persist_patch()).unwrap();
+        cc.settings = load();
+        assert_eq!(cc.settings.hidden_controls(), vec!["apCard", "keyboardCard"]);
+        assert_eq!(layout_tiles(&cc.settings, true).1, before);
+    }
+
+    /// `/tmp/lume-cc-snap/<state>-<look>-<w>x<h>.rgba`, on the popups' glass
+    /// over a plain gray (no compositor blurs here).
+    #[test]
+    #[ignore = "writes images for a person to look at"]
+    fn keyboard_tile_snapshot() {
+        use cosmic::iced::core::renderer::{Headless, Style};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Size, mouse::Cursor};
+
+        // cargo-comp forwards no environment: a fixed place on the build machine.
+        let out = "/tmp/lume-cc-snap";
+        std::fs::create_dir_all(out).unwrap();
+        let (sv, media) = (crate::services::Services::default(), media::State::default());
+        for dark in [false, true] {
+            let mut look = Look::new(dark, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0);
+            look.popup_opacity = Some(0.6);
+            let look = look.popup_look(if dark { 1.0 } else { 0.0 });
+            let shared = Shared { look, animations: false, config: Default::default(), sv: &sv, media: &media };
+            for (state, added, compact, edit) in
+                [("before", false, false, false), ("added", true, false, false), ("compact", true, true, false), ("shelf", false, false, true), ("edit", true, false, true)]
+            {
+                let mut cc = ControlCenter { edit_mode: edit, ..Default::default() };
+                cc.settings.set_hidden("keyboardCard", !added);
+                cc.settings.set_span(TileId::Keyboard, if compact { 1 } else { 2 });
+                let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+                let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+                let (size, scale) = (Size::new(CC_W, 760.0), 1.5_f32);
+                let mut ui = UserInterface::build(cc.view(&shared), size, Cache::default(), &mut renderer);
+                let theme = if dark { cosmic::theme::system_dark() } else { cosmic::theme::system_light() };
+                let style = Style { icon_color: look.fg, text_color: look.fg, scale_factor: f64::from(scale) };
+                ui.draw(&mut renderer, &theme, &style, Cursor::Unavailable);
+                let px = Size::new((size.width * scale).round() as u32, (size.height * scale).round() as u32);
+                let gray = if dark { Color::from_rgb8(0x2A, 0x2C, 0x30) } else { Color::from_rgb8(0xD8, 0xDC, 0xE2) };
+                let rgba = renderer.screenshot(px, scale, gray);
+                let tag = if dark { "dark" } else { "light" };
+                std::fs::write(format!("{out}/{state}-{tag}-{}x{}.rgba", px.width, px.height), &rgba).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -2809,6 +2942,7 @@ mod tests {
             pos: Some(vec![("wifiCard", (0, 2)), ("pmCard", (1, 0))]),
             order: Some(vec!["wifiCard", "pmCard", "nlCard"]),
             hidden: Some(vec!["displayCard".into(), "dndCard".into()]),
+            added: None,
             spans: Some(vec![("wifiCard", 1), ("pmCard", 2)]),
         };
         persist_to_path(&path, &patch).unwrap();
@@ -2833,7 +2967,7 @@ mod tests {
         assert_eq!(loaded.pos.get(&TileId::PowerMode), Some(&(1, 0)));
         assert_eq!(loaded.span(TileId::Wifi), 1);
         assert_eq!(loaded.span(TileId::PowerMode), 2);
-        assert_eq!(loaded.hidden_controls(), vec!["displayCard", "dndCard"]);
+        assert_eq!(loaded.hidden_controls(), vec!["displayCard", "dndCard", "keyboardCard"]);
         assert_eq!(&loaded.order[..3], &[TileId::Wifi, TileId::PowerMode, TileId::NightLight]);
 
         // Partial patch leaves untouched CC keys alone.
@@ -2841,7 +2975,7 @@ mod tests {
         persist_to_path(&path, &partial).unwrap();
         let again = Store::open(&path);
         let reloaded = CcSettings::from_keys(|key| again.get(key));
-        assert_eq!(reloaded.hidden_controls(), vec!["soundCard"]);
+        assert_eq!(reloaded.hidden_controls(), vec!["soundCard", "keyboardCard"]);
         assert_eq!(reloaded.pos.get(&TileId::Wifi), Some(&(0, 2)));
         assert_eq!(reloaded.span(TileId::Wifi), 1);
 

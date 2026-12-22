@@ -40,9 +40,11 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `idle_dpms` | `integer` (minutes) | `6` | Inactivity timeout before turning displays off (`0` disables) |
 | `idle_suspend_battery` | `integer` (minutes) | `15` | Auto-suspend timeout on battery (`0` disables) |
 | `idle_suspend_ac` | `integer` (minutes) | `0` | Auto-suspend timeout on AC power (`0` disables) |
+| `on_screen_keyboard` | `"never"` \| `"touch"` \| `"always"` | `"never"` | When the on-screen keyboard comes up on its own |
 | `wallpaper_folder` | `string` | `""` | Custom directory scanned by **Settings → Wallpapers** |
 | `cc_tile_order` | `string[]` | *(built-in)* | Ordering of Control Center quick-setting cards |
 | `cc_hidden_tiles` | `string[]` | `[]` | Control Center cards hidden by the user |
+| `cc_added_tiles` | `string[]` | `[]` | Optional Control Center cards the user added (`keyboardCard`, the on-screen keyboard) |
 | `cc_tile_pos` / `cc_tile_spans` | `object` | `{}` | Custom grid placement and column/row spans for Control Center tiles |
 
 ### Minimal Example
