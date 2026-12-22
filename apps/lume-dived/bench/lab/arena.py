@@ -327,7 +327,8 @@ def programs(folder, web, blind):
 
 
 @contextlib.contextmanager
-def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False):
+def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False):
+    """`late` leaves accessibility off for the daemon to turn on, when the browser is already there."""
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
     for d in (runtime, config / "lumeos", state):
@@ -336,7 +337,7 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False):
     sway = shutil.which("sway") or str(SWAY / "bin/sway")
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "LUME_COMP_SOCK", "SWAYSOCK")}
     env |= {"XDG_RUNTIME_DIR": str(runtime), "XDG_CONFIG_HOME": str(config), "XDG_STATE_HOME": str(state), "GTK_USE_PORTAL": "0",
-            "LUME_DIVE_SOCK": f"{runtime}/lume-dive.sock", "MOZ_ENABLE_WAYLAND": "1", "PATH": f"{programs(root, web, blind)}:{os.environ['PATH']}"}
+            "LUME_DIVE_SOCK": f"{runtime}/lume-dive.sock", "MOZ_ENABLE_WAYLAND": "1", "PATH": f"{programs(root, web, blind or late)}:{os.environ['PATH']}"}
     width, height = (round(v * scale) for v in size)
     (root / "sway.conf").write_text(f"output HEADLESS-1 mode {width}x{height}@60Hz scale 1\nxwayland disable\ndefault_border none\n")
     started = []
@@ -369,7 +370,8 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False):
         address = until(lambda: subprocess.run([*bus, "org.a11y.Bus.GetAddress"], env=env, capture_output=True, text=True).stdout, 6)
         address = (address or "").strip().removeprefix("('").removesuffix("',)")
         start(["/usr/lib/at-spi2-registryd"], "registry", AT_SPI_BUS_ADDRESS=address, DBUS_SESSION_BUS_ADDRESS=address)
-        subprocess.run([*bus, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
+        if not late:
+            subprocess.run([*bus, "org.freedesktop.DBus.Properties.Set", "org.a11y.Status", "IsEnabled", "<true>"], env=env, capture_output=True)
         yield here
     finally:
         for p in reversed(started):

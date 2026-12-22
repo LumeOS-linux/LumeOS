@@ -175,7 +175,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     result = {"case": name, "level": level, "ok": False, "why": "", "side": []}
     here = run = None
     try:
-        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind) as here:
+        with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late) as here:
             root, web = here.root, here.web
             config = {"enabled": True, "default_mode": "act", "engine": engine, "voice_enabled": False, "app_aliases": [],
                       **json.loads((box / "config.json").read_text()), **case.config}
@@ -214,6 +214,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 for browser, p in case.windows:
                     open_page(browser, [page(p)], *(["--new-window"] if browser == "chrome" else []))
             time.sleep(1.2)
+            if case.before:
+                case.before(here)
             if case.front:
                 tab = next((t for t in here.tabs() if case.front in t["title"]), None)
                 if tab:
@@ -263,9 +265,10 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 result["stop"] = {k: v for k, v in run.stop.items() if k != "text"}
             result["why"] = case.check(run) or ("" if finished or case.stop else "it never ended the turn")
             result["hud_alive"] = bool(hud) and any(b"lume-dive\0" in p.read_bytes() for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"))
-            # From the call of the first action to the first click or key: what the checks before it take.
-            called, sent = (next((e.get("t_ms") for e in events if e["ev"] == name), None) for name in ("tool.call", "input.sent"))
-            result["check_ms"] = sent - called if called is not None and sent is not None else None
+            # From each call of an action to its first click or key: what the checks before it take.
+            calls = [e["t_ms"] for e in events if e["ev"] == "tool.call"]
+            sent = [e["t_ms"] for e in events if e["ev"] == "input.sent"]
+            result["check_ms"] = [next((t - at for t in sent if at <= t < until), None) for at, until in zip(calls, [*calls[1:], 1e12])]
             result["clis"], result["outside_box"] = here.outsiders()
             result["reply"] = run.reply[:200]
             result["errors"] = [e.get("error") for e in events if e["ev"] in ("tool.result", "text.checked", "focus.checked", "aim.failed", "assistant.reply") and e.get("error")][:4]
