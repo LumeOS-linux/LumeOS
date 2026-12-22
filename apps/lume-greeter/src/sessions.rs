@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Display server kind for a desktop session entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -384,8 +385,31 @@ pub fn load_last_user() -> Option<String> {
     load_last_session_at(&last_session_state_path().with_file_name("last-user"))
 }
 
-pub fn save_last_user(username: &str) {
-    let _ = save_last_session_at(&last_session_state_path().with_file_name("last-user"), username);
+/// A session that is over sooner than this never got to a desktop.
+const NO_SESSION: Duration = Duration::from_secs(10);
+
+/// Who is logging in now. Whether they are the last one, [`settle_login`] says when they are back.
+pub fn save_login(username: &str) {
+    let _ = save_last_session_at(&last_session_state_path().with_file_name("login"), username);
+}
+
+/// To be called once, as the login screen starts. Returns whose session ended as soon as it began:
+/// an account without a desktop here. It doesn't become the one the login screen starts on.
+pub fn settle_login() -> Option<String> {
+    settle_login_at(&last_session_state_path().with_file_name("login"), SystemTime::now())
+}
+
+fn settle_login_at(login: &Path, now: SystemTime) -> Option<String> {
+    let name = load_last_session_at(login);
+    let began = fs::symlink_metadata(login).and_then(|m| m.modified()).ok();
+    let _ = fs::remove_file(login);
+    let name = name?;
+    // A clock that was set back says nothing about the session.
+    if began.and_then(|t| now.duration_since(t).ok()).is_some_and(|lasted| lasted < NO_SESSION) {
+        return Some(name);
+    }
+    let _ = save_last_session_at(&login.with_file_name("last-user"), &name);
+    None
 }
 
 /// Persists the selected session ID to a specific path, whole or not at all.
@@ -535,6 +559,30 @@ Type=Application
         assert!(save_last_session_at(&taken, "x").is_err());
         assert!(!taken.with_extension("new").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_session_that_ends_at_once_is_not_the_last_one() {
+        let dir = std::env::temp_dir().join(format!("lume-greeter-settle-{}", std::process::id()));
+        let (login, last) = (dir.join("login"), dir.join("last-user"));
+        save_last_session_at(&last, "ana").unwrap();
+        let back_after = |secs: i64| {
+            save_last_session_at(&login, "bia").unwrap();
+            let began = fs::metadata(&login).unwrap().modified().unwrap();
+            let gap = Duration::from_secs(secs.unsigned_abs());
+            let ended = settle_login_at(&login, if secs < 0 { began - gap } else { began + gap });
+            assert!(!login.exists());
+            (ended, load_last_session_at(&last).unwrap())
+        };
+        assert_eq!(back_after(1), (Some("bia".into()), "ana".into()));
+        assert_eq!(back_after(9), (Some("bia".into()), "ana".into()));
+        assert_eq!(back_after(10), (None, "bia".into()));
+        save_last_session_at(&last, "ana").unwrap();
+        assert_eq!(back_after(-60), (None, "bia".into()));
+        // Nobody logged in since.
+        assert_eq!(settle_login_at(&login, SystemTime::now()), None);
+        assert_eq!(load_last_session_at(&last).as_deref(), Some("bia"));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

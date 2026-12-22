@@ -938,6 +938,7 @@ impl Application for GreeterApp {
         let sessions = sessions::discover_sessions();
         let last = sessions::load_last_session();
         let selected_session = last.and_then(|id| sessions.iter().position(|s| s.id == id)).unwrap_or(0);
+        let ended = if flags.mode == RunMode::Greetd { sessions::settle_login() } else { None };
         let who = sessions::load_last_user();
         let selected_user = who.and_then(|name| users.iter().position(|u| u.username == name)).unwrap_or(0);
         let app = Self {
@@ -966,7 +967,8 @@ impl Application for GreeterApp {
             spinner_phase: 0,
             error_message: None,
             refused: 0,
-            notice: std::env::var(NOTICE_ENV).ok().filter(|s| !s.trim().is_empty()),
+            notice: (std::env::var(NOTICE_ENV).ok().filter(|s| !s.trim().is_empty()))
+                .or(ended.map(|name| format!("The desktop of {name} closed as soon as it opened"))),
             power_hover: None,
             clock: ClockSnapshot::now(),
             system_status: SystemStatus::read(),
@@ -1065,7 +1067,7 @@ impl Application for GreeterApp {
                 // greetd starts the session once this process is gone.
                 self.leaving = true;
                 tell_script("login");
-                sessions::save_last_user(&self.current_user().username);
+                sessions::save_login(&self.current_user().username);
                 let bye = Task::perform(tokio::time::sleep(LEAVE), |()| cosmic::Action::App(Message::Leave));
                 return Task::batch([self.sync_glass(), bye]);
             }
