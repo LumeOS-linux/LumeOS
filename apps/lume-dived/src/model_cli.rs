@@ -70,6 +70,7 @@ pub fn claude_bin(config: &DiveConfig) -> String {
 /// A `claude --print` that can do only what `reach` says. The caller adds the model, the prompt and
 /// the stream formats.
 pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
+    crate::session::program(bin)?;
     let mut cmd = Command::new(bin);
     let servers = match reach {
         Reach::Nothing => json!({}),

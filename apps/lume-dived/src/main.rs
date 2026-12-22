@@ -20,6 +20,7 @@ mod review;
 mod router;
 mod scene;
 mod scribe;
+mod session;
 mod speaker;
 mod trace;
 mod tray;
