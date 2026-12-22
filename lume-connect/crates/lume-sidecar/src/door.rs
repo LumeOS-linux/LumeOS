@@ -314,6 +314,29 @@ struct State {
     told: Option<u64>,
 }
 
+impl State {
+    /// Whether `caller` is known or was just allowed; it is remembered from now.
+    fn lets_in(&mut self, caller: &Caller, name: &str, serials: &BTreeSet<String>, now: Now) -> bool {
+        let permit = self.permits.iter().position(|p| {
+            p.until > now.boot && p.caller == *caller && (caller.way != Way::Cable || p.serials == *serials)
+        });
+        if permit.is_none() && !self.list.knows(caller, serials, now) {
+            return false;
+        }
+        if let Some(i) = permit {
+            self.permits.remove(i);
+        }
+        if caller.way == Way::Cable {
+            for serial in serials {
+                self.list.remember(caller, Some(serial), name, now);
+            }
+        } else {
+            self.list.remember(caller, None, name, now);
+        }
+        true
+    }
+}
+
 impl List {
     /// `caller`, by the cable of `serial` if it came by one, was let in now.
     fn remember(&mut self, caller: &Caller, serial: Option<&String>, name: &str, now: Now) {
@@ -550,11 +573,11 @@ impl Door {
             Err(_) => return Err(Why::Allow),
         };
         match answer {
-            Answer::Allow => match self.step(&caller, name, &serials, Now::read()) {
-                Step::In => Ok(self.let_in()),
-                // Forgotten meanwhile, or another cable.
-                _ => Err(Why::Allow),
-            },
+            Answer::Allow => {
+                let into = self.state().lets_in(&caller, name, &serials, Now::read());
+                // Not when forgotten meanwhile, or on another cable.
+                if into { Ok(self.let_in()) } else { Err(Why::Allow) }
+            }
             Answer::Busy => Err(Why::Allow),
             Answer::Locked => Err(Why::Unlock),
             Answer::CannotAsk => Err(Why::CannotAsk),
@@ -583,6 +606,7 @@ impl Door {
         tokio::spawn(async move {
             let ask = (asked.door.0.ask)(question);
             asked.answer = tokio::time::timeout(ANSWER_LIMIT, ask).await.unwrap_or(Answer::Timeout);
+            drop(asked);
         });
     }
 
@@ -591,35 +615,21 @@ impl Door {
             return Step::Out(Why::No);
         }
         let mut st = self.state();
-        let known = st.list.knows(caller, serials, now);
-        let permit = st.permits.iter().position(|p| {
-            p.until > now.boot && p.caller == *caller && (caller.way != Way::Cable || p.serials == *serials)
-        });
-        if !known && permit.is_none() {
-            if st.asking.is_some() || st.asked.is_some() {
-                // Another device's: its turn has not come.
-                let mine = st.asked.as_ref().is_some_and(|a| a.caller == *caller);
-                return if mine { Step::Wait } else { Step::Out(Why::Allow) };
-            }
-            if now.boot < st.wait_until && now.boot >= st.allow_new {
-                return Step::Out(Why::No);
-            }
-            // The two minutes were for one question, not for as many as somebody sends.
-            st.allow_new = 0;
-            st.asking = Some(caller.clone());
-            return Step::Ask;
+        if st.lets_in(caller, name, serials, now) {
+            return Step::In;
         }
-        if let Some(i) = permit {
-            st.permits.remove(i);
+        if st.asking.is_some() || st.asked.is_some() {
+            // Another device's: its turn has not come.
+            let mine = st.asked.as_ref().is_some_and(|a| a.caller == *caller);
+            return if mine { Step::Wait } else { Step::Out(Why::Allow) };
         }
-        if caller.way == Way::Cable {
-            for serial in serials {
-                st.list.remember(caller, Some(serial), name, now);
-            }
-        } else {
-            st.list.remember(caller, None, name, now);
+        if now.boot < st.wait_until && now.boot >= st.allow_new {
+            return Step::Out(Why::No);
         }
-        Step::In
+        // The two minutes were for one question, not for as many as somebody sends.
+        st.allow_new = 0;
+        st.asking = Some(caller.clone());
+        Step::Ask
     }
 
     fn answered(&self, caller: Caller, serials: BTreeSet<String>, answer: Answer, now: Now) {
@@ -919,7 +929,7 @@ mod tests {
         let (on, other) = (b.door.connected(&tab), b.door.connected(&s22));
         let session = tokio::spawn(async move { on.ended().await });
 
-        assert_eq!(b.door.forget("tab", None).await, Ok(1));
+        assert_eq!(b.door.forget("tab", None).await, Ok(2));
         session.await.unwrap();
         assert!(!other.stop.load(Ordering::Relaxed), "another device's goes on");
         assert_eq!(b.step(&s22, &[], at(0)), Step::In);
@@ -930,15 +940,18 @@ mod tests {
         assert_eq!(b.again().step(&tab, "Tab", &cables(&[]), at(0)), Step::Ask, "on the disk too");
     }
 
-    #[tokio::test]
+    /// And the next question can be asked: nothing is left waiting for it.
+    #[tokio::test(start_paused = true)]
     async fn forgotten_while_the_user_is_asked_an_allow_is_of_nobody() {
-        let b = silent("void");
+        let b = bench("void", answers_after(3, Answer::Allow));
         let tab = who("tab", "192.168.0.20", Way::Wifi);
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
+        let (door, caller) = (b.door.clone(), tab.clone());
+        let waits = tokio::spawn(async move { door.enter(caller, "Tab", None).await });
+        tokio::time::sleep(Duration::from_secs(1)).await;
         b.door.forget("tab", None).await.unwrap();
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Out(Why::Allow), "the question is still up");
-        b.answer(&tab, &[], Answer::Allow, at(0));
-        assert_eq!(b.step(&tab, &[], at(0)), Step::Ask);
+        assert_eq!(waits.await.unwrap(), Err(Why::Allow));
+        assert_eq!(b.door.known(), []);
+        assert_eq!(b.door.enter(tab, "Tab", None).await, Ok(()), "asked about again, and allowed");
     }
 
     #[tokio::test(start_paused = true)]
