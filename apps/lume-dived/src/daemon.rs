@@ -64,7 +64,7 @@ use crate::voice::{
 use crate::brake::{Action, Brake, HeldLease, Loan};
 use crate::peer::Peer;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
-use crate::proof::{self, Act, ActId, Fate, Kind, Proof};
+use crate::proof::{self, Act, ActId, Fate, Kind, Proof, Weight};
 use crate::worker_pool::{FastOpenSpec, FastVisionPlan, WarmWorkerPool};
 
 
@@ -165,6 +165,12 @@ pub(crate) struct SharedState {
     ran_once: Vec<Once>,
     /// The last text of the turn may not be whole where it went: no Enter follows it.
     unsure_text: bool,
+    /// Something was sent in this turn and nothing showed it: nothing else is sent in it.
+    sent_unseen: bool,
+    /// What the user asked for in this turn. Of a name on the screen, only one they said is told back.
+    prompt: String,
+    /// The last press of the slower model, while its effect was not seen.
+    waiting: Option<Waiting>,
     pub(crate) agent_guard: TurnGuard,
     agent_guard_at: Instant,
     /// The screen before the last action of the voice model, and when that was.
@@ -261,6 +267,9 @@ impl SharedState {
             sent: Arc::default(),
             ran_once: Vec::new(),
             unsure_text: false,
+            sent_unseen: false,
+            prompt: String::new(),
+            waiting: None,
             agent_guard: TurnGuard::for_agent(),
             agent_guard_at: Instant::now(),
             before_action: None,
@@ -549,6 +558,15 @@ impl SharedState {
     /// What counts what may have gone out, for who has the lease and waits for nothing.
     pub(crate) fn way_out(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.sent)
+    }
+
+    /// What ran is of one turn only.
+    fn forget_what_ran(&mut self) {
+        self.ran_once.clear();
+        self.unsure_text = false;
+        self.sent_unseen = false;
+        self.prompt.clear();
+        self.waiting = None;
     }
 
     /// Something may have gone out from here on.
@@ -1562,15 +1580,231 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             }
         }
         ClientRequest::McpSteps { steps, reason, coord_space } => {
-            let report = run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await;
+            let report = match turn_of_model(shared).await {
+                Some(turn) => model_steps(shared, turn, &steps, reason, coord_space.as_deref()).await,
+                None => run_steps(shared, &steps, reason, coord_space.as_deref(), Actor::Agent).await,
+            };
             let payload = report_payload(&report, true);
             DaemonReply { ok: report.ok(), error: report.error, status: None, payload: Some(payload) }
         }
-        ClientRequest::McpWindowAction { action } => execute_window_action(shared, action).await,
-        ClientRequest::McpOpen { url, app, args } => {
-            execute_mcp_open(shared, url, app, args).await
+        ClientRequest::McpWindowAction { action } => match turn_of_model(shared).await {
+            Some(turn) => model_window_action(shared, turn, action).await,
+            None => execute_window_action(shared, action).await,
+        },
+        ClientRequest::McpOpen { url, app, args } => match turn_of_model(shared).await {
+            Some(turn) => model_open(shared, turn, FastOpenSpec::new(app, url, args)).await,
+            None => execute_mcp_open(shared, url, app, args).await,
+        },
+    }
+}
+
+/// What the slower model hears when it asks once more for what already ran.
+const RAN_ALREADY: &str = "a step of this plan already ran for this request, so nothing of the plan ran: what sends, pays or erases runs \
+    once, and what nobody saw work is not tried again. Look at the screen, and tell the user what you see";
+
+/// The turn whose model asks for this on the socket, while it goes on. Another client acts for no turn, and
+/// nothing of it is written down as done for the user.
+async fn turn_of_model(shared: &Arc<Mutex<SharedState>>) -> Option<u64> {
+    let own = own_task()?;
+    let st = shared.lock().await;
+    (st.turn_open && st.turn_gen == own).then_some(st.turns)
+}
+
+/// Carries out the steps the slower model asks for, and writes down what became of them.
+async fn model_steps(shared: &Arc<Mutex<SharedState>>, turn: u64, raw: &[serde_json::Value], reason: Option<String>, space: Option<&str>) -> Report {
+    let steps: Vec<Step> = raw.iter().filter_map(|raw| parse_step(raw).ok()).collect();
+    if steps.is_empty() || steps.len() < raw.len() {
+        let report = run_steps(shared, raw, reason, space, Actor::Agent).await;
+        if let Some(error) = &report.error {
+            turned_down(shared, Kind::Steps, "fazer um passo".into(), error).await;
+        }
+        return report;
+    }
+    let (client, capture, prompt) = {
+        let st = shared.lock().await;
+        (st.scene_client.clone(), st.last_capture, st.prompt.clone())
+    };
+    // The one the model saw: its numbers are of that one, and nothing is read before the Dive may look.
+    let scene = client.latest().await.unwrap_or_else(|| Arc::new(Scene::empty(0, None, "")));
+    let mut keys = keys_of(&steps, &scene, capture.as_ref().map(|capture| (capture, space)));
+    if already_ran(shared, &keys).await {
+        trace::emit("guard.refused", json!({ "intent": [], "error": REPEATED }));
+        return Report::fail(RAN_ALREADY);
+    }
+    let words: Vec<(Kind, String)> = steps.iter().map(|s| (kind_of(s), step_words(s, &scene, &prompt))).collect();
+    let (act, _) = begin_act(shared, words[0].0, words[0].1.clone()).await;
+    #[cfg(test)]
+    let staged = tests::staged_report();
+    #[cfg(not(test))]
+    let staged = None;
+    let report = match staged {
+        Some(report) => report,
+        None => run_steps(shared, raw, reason, space, Actor::Agent).await,
+    };
+    if report.error.as_ref().is_some_and(|error| report.fates.is_empty() && error.starts_with("already done: ")) {
+        // It worked before, and that is written down.
+        shared.lock().await.proof.withdraw(act);
+        return report;
+    }
+    let count = steps_behind(report.done.len(), &steps);
+    let mut ran = what_ran(&mut keys, &steps, &report, &scene);
+    if report.fates.last().is_some_and(|fate| report.error.is_some() && *fate == Fate::Unknown) {
+        ran.extend(keys.get(count).cloned().flatten());
+    }
+    let last = (0..report.fates.len()).rev().find(|i| words.get(steps_behind(*i, &steps)).is_some_and(|(kind, _)| kind.presses()));
+    let seen = last.is_some_and(|last| report.fates[last] == Fate::Seen);
+    note_steps(shared, act, &steps, &scene, words, &report, report.error.as_deref()).await;
+    spend(shared, turn, ran, !seen).await;
+    if report.saw.last().is_some_and(|saw| saw.typed) && report.error.is_some() {
+        // The text stays where it is, for the user: it is not sent another way, nor typed again.
+        shared.lock().await.sent_unseen = true;
+    }
+    // As the Dive itself read it after the press. The list the model had may be of another window.
+    match report.scene.clone() {
+        Some(before) => waits_for(shared, turn, Waiting { before, app: None, site: false, window: None }).await,
+        None => shared.lock().await.waiting = None,
+    }
+    report
+}
+
+async fn model_window_action(shared: &Arc<Mutex<SharedState>>, turn: u64, action: lume_wm::WmAction) -> DaemonReply {
+    let key = Some(Once::Window(format!("{action:?}")));
+    if already_ran(shared, std::slice::from_ref(&key)).await {
+        return DaemonReply::err(RAN_ALREADY);
+    }
+    refresh_windows(shared).await;
+    let before = { shared.lock().await.wm_state.clone() };
+    let (act, sent) = begin_act(shared, Kind::Window, window_words(&action).into()).await;
+    let reply = act_on_window(shared, action.clone()).await;
+    if let Some(err) = &reply.error {
+        let fate = proof::fate_of_failure(err, shared.lock().await.sent() != sent);
+        end_act(shared, act, fate, Some(err)).await;
+        if fate == Fate::Unknown {
+            spend(shared, turn, key.into_iter().collect(), true).await;
+        }
+        return reply;
+    }
+    let did = window_did(shared, &action, &before).await;
+    end_act(shared, act, if did { Fate::Seen } else { Fate::Ran }, None).await;
+    if !did {
+        // One that was seen can be undone and asked for again; this one may still come.
+        spend(shared, turn, key.into_iter().collect(), true).await;
+        let looked = { shared.lock().await.scene_client.clone() }.latest().await;
+        let screen = looked.unwrap_or_else(|| Arc::new(Scene::empty(0, None, "")));
+        waits_for(shared, turn, Waiting { before: screen, app: None, site: false, window: Some((action, before)) }).await;
+    }
+    reply
+}
+
+async fn model_open(shared: &Arc<Mutex<SharedState>>, turn: u64, open: FastOpenSpec) -> DaemonReply {
+    let (config, prompt, client) = {
+        let st = shared.lock().await;
+        (st.config.clone(), st.prompt.clone(), st.scene_client.clone())
+    };
+    let key = Some(Once::opening(&open, &config));
+    if already_ran(shared, std::slice::from_ref(&key)).await {
+        return DaemonReply::err(RAN_ALREADY);
+    }
+    refresh_windows(shared).await;
+    let before = { shared.lock().await.wm_state.clone() };
+    let scene = client.latest().await;
+    let (act, sent) = begin_act(shared, Kind::Open, open_words(&open, &prompt)).await;
+    aim_act(shared, act, open_target(&open)).await;
+    let reply = execute_mcp_open(shared, open.url.clone(), open.app.clone(), open.args.clone()).await;
+    if let Some(err) = &reply.error {
+        let fate = proof::fate_of_failure(err, shared.lock().await.sent() != sent);
+        end_act(shared, act, fate, Some(err)).await;
+        return reply;
+    }
+    // The model would look for the window anyway.
+    let came = came_up(shared, &before, &open, &config, true).await;
+    end_act(shared, act, if came.is_some() { Fate::Seen } else { Fate::Ran }, None).await;
+    if came.is_none() {
+        spend(shared, turn, key.into_iter().collect(), true).await;
+        if let Some(scene) = scene {
+            let launch = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], &config, &command_exists).ok();
+            waits_for(shared, turn, Waiting { before: scene, app: launch.map(|launch| launch.bin), site: open.url.is_some(), window: None }).await;
         }
     }
+    reply
+}
+
+/// Keeps what was on the screen before the last press, while nobody saw what came of it.
+async fn waits_for(shared: &Arc<Mutex<SharedState>>, turn: u64, waiting: Waiting) {
+    let mut st = shared.lock().await;
+    if st.turns == turn {
+        st.waiting = st.proof.awaited().map(|_| waiting);
+    }
+}
+
+/// Whether one of these would do again, or might, what the turn did already.
+async fn already_ran(shared: &Arc<Mutex<SharedState>>, keys: &[Option<Once>]) -> bool {
+    let st = shared.lock().await;
+    let mut ran = st.ran_once.clone();
+    for key in keys.iter().flatten() {
+        if is_repeated(&ran, key, st.sent_unseen) {
+            return true;
+        }
+        ran.push(key.clone());
+    }
+    false
+}
+
+/// What each step is, to recognize it later. The one after a click on a field goes to that field.
+fn keys_of(steps: &[Step], scene: &Scene, place: Place) -> Vec<Option<Once>> {
+    let mut hand: Option<String> = None;
+    let mut keys = Vec::with_capacity(steps.len());
+    for step in steps {
+        let mut key = Once::of(step, scene, place);
+        if let Step::Click { at, .. } = step {
+            hand = element_at(at, scene, place).filter(|e| e.is_editable()).map(|e| known_as(&e.name));
+        } else if let (Some(Once::Text { field, .. } | Once::Key { field, .. }), Some(hand)) = (&mut key, &hand) {
+            let named = matches!(step, Step::Type { at, .. } if !at.is_empty());
+            if !named {
+                *field = Some(hand.clone());
+            }
+        }
+        if let (Some(Once::Text { field, .. }), Step::Type { at, .. }) = (&mut key, step) && field.is_none() {
+            // not on the last list, and the model says what it is called
+            *field = at.text.as_deref().map(known_as);
+        }
+        keys.push(key);
+    }
+    keys
+}
+
+/// The answer of the slower model, with what the Dive saw of it: whether the request went well, and what the
+/// user reads and hears.
+fn deep_answer(st: &SharedState, ok: bool, answer: &str) -> (bool, String) {
+    let (proof, answer, line) = (&st.proof, answer.trim(), st.proof.line());
+    let all = |parts: [Option<String>; 3], between: &str| parts.into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(between);
+    if !ok {
+        // What was done comes first: the model that broke off may have sent it.
+        return (false, all([line, Some(model_failure(answer)), None], " "));
+    }
+    let standing = proof.standing();
+    if proof.acts().is_empty() {
+        let quiet = proof::asks_to_act(&st.prompt).then(|| proof::UNTOUCHED.to_string());
+        return (true, all([Some(answer.into()), quiet, None], "\n"));
+    }
+    // A text that cannot be read back went out whole. A scroll nobody saw answers a question, and does nothing
+    // that was asked for.
+    if standing == Fate::Seen || proof.is_only_unread() && (proof.has_unread_text() || !proof::asks_to_act(&st.prompt)) {
+        return (true, all([Some(answer.into()), line, None], "\n"));
+    }
+    let last = |wanted: Fate| proof.acts().iter().rfind(|act| act.fate == Some(wanted));
+    let first = match standing {
+        Fate::Unknown => "Não terminei. Confira na tela.".into(),
+        Fate::Refused | Fate::Nothing => {
+            let act = last(standing);
+            let (what, why) = act.map_or(("terminar", None), |act| (act.what.as_str(), act.why));
+            format!("Não consegui {what}: {}.", why.unwrap_or("algo não saiu como o esperado"))
+        }
+        _ => "Não consegui confirmar na tela que funcionou.".into(),
+    };
+    // It may explain what is missing. It is told as what the model says, and never as done.
+    let said = (!answer.is_empty()).then(|| format!("O modelo respondeu: {answer}"));
+    (false, all([Some(first), line, said], " "))
 }
 
 async fn execute_window_action(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmAction) -> DaemonReply {
@@ -2132,8 +2366,7 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
     let stopped = st.stopped_by.take().or(cut.then_some(LOST));
     let (ok, summary) = (ok && stopped.is_none(), stopped.unwrap_or(summary));
     st.halt_motion();
-    st.ran_once.clear();
-    st.unsure_text = false;
+    st.forget_what_ran();
     st.active_cancel = None;
     st.lease = None;
     st.comp_turn = None;
@@ -2257,8 +2490,8 @@ async fn start_prompt_turn(
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
         st.proof = Proof::default();
-        st.ran_once.clear();
-        st.unsure_text = false;
+        st.forget_what_ran();
+        st.prompt.clone_from(&prompt);
         st.turn_guard = TurnGuard::default();
         trace::begin_turn("prompt");
         trace::emit("prompt.received", json!({ "text": prompt }));
@@ -2565,18 +2798,24 @@ async fn start_prompt_turn(
                 }
                 TurnEvent::Finished { ok, summary } => {
                     drop(at_work.take());
-                    let on = still_on(&st, turn, epoch, &cancel_rx);
-                    let ok = ok && on;
-                    let summary = if ok {
-                        summary
-                    } else if on {
-                        log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        model_failure(&summary)
+                    if ok && let Some(mut waiting) = st.waiting.take().map(Some) {
+                        // A page or an app slower than the look after the press: one more look.
+                        drop(st);
+                        let now = refresh_scene(&shared_clone, "deep_last").await;
+                        settle(&shared_clone, &mut waiting, &now).await;
+                        st = shared_clone.lock().await;
+                    }
+                    let (ok, written) = if still_on(&st, turn, epoch, &cancel_rx) {
+                        if !ok {
+                            log::warn!("lume-dived: the Deep turn failed: {summary}");
+                        }
+                        deep_answer(&st, ok, &summary)
                     } else {
-                        not_done(STOPPED, None)
+                        let done = st.proof.line().map(|line| format!(" {line}")).unwrap_or_default();
+                        (false, not_done(STOPPED, None) + &done)
                     };
-                    if end_turn(&mut st, turn, ok, &summary) == Some(true) {
-                        speak(&mut st, &summary);
+                    if end_turn(&mut st, turn, ok, &written) == Some(true) {
+                        speak(&mut st, &written);
                     }
                     break;
                 }
@@ -3002,6 +3241,27 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
     }
 }
 
+/// The picture the points of a step are on, and how they are written.
+type Place<'a> = Option<(&'a LastCaptureBounds, Option<&'a str>)>;
+
+/// The point of a target, on the whole screen.
+fn point_of(at: &Target, place: Place) -> Option<(f64, f64)> {
+    let (mut x, mut y) = at.point?;
+    if let Some((capture, space)) = place {
+        remap_point(capture, space, &mut x, &mut y);
+    }
+    Some((x, y))
+}
+
+/// What the scene knows of a target: by its number, its name or its place.
+fn element_at<'a>(at: &Target, scene: &'a Scene, place: Place) -> Option<&'a Element> {
+    let under = |(x, y)| {
+        let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
+        hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
+    };
+    element_of(at, scene).or_else(|| point_of(at, place).and_then(under))
+}
+
 /// Something that ran. For one request it does not run again.
 #[derive(Debug, Clone, PartialEq)]
 enum Once {
@@ -3019,10 +3279,10 @@ enum Once {
 }
 
 impl Once {
-    fn of(step: &Step, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
+    fn of(step: &Step, scene: &Scene, place: Place) -> Option<Self> {
         let focused = || scene.focused_field().map(|e| known_as(&e.name));
         match step {
-            Step::Click { at, .. } => Self::click(at, scene, capture),
+            Step::Click { at, .. } => Self::click(at, scene, place),
             Step::Type { at, text, submit } => {
                 let field = element_of(at, scene).map(|e| known_as(&e.name)).or_else(focused);
                 Some(Self::Text { text: text.clone(), field, sent: *submit })
@@ -3044,18 +3304,9 @@ impl Once {
 
     /// A click at `at`, also the one that gives a step the keyboard to type. None on a text field, where it
     /// does nothing.
-    fn click(at: &Target, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
-        let point = at.point.map(|(mut x, mut y)| {
-            if let Some(capture) = capture {
-                remap_point(capture, Some("capture"), &mut x, &mut y);
-            }
-            (x, y)
-        });
-        let under = |(x, y)| {
-            let hit = scene.elements.iter().filter(|e| !e.offscreen && e.rect.contains(x, y));
-            hit.min_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)))
-        };
-        let element = element_of(at, scene).or_else(|| point.and_then(under));
+    fn click(at: &Target, scene: &Scene, place: Place) -> Option<Self> {
+        let element = element_at(at, scene, place);
+        let point = point_of(at, place);
         if element.is_some_and(Element::is_editable) {
             return None;
         }
@@ -3092,6 +3343,26 @@ impl Once {
         let launch = crate::open::plan(open.app.as_deref(), open.url.as_deref(), &[], config, &command_exists);
         let app = launch.map_or_else(|_| open.app.clone().unwrap_or_default().trim().to_lowercase(), |launch| launch.bin);
         Self::Open { app, url: open.url.as_deref().map(same_address) }
+    }
+
+    /// What it does that cannot be done twice, as far as its name or its key tells.
+    fn weight(&self) -> Option<Weight> {
+        let field_sends = |field: &str| (!proof::is_search(field)).then_some(Weight::Send);
+        match self {
+            Self::Click { names, .. } => names.iter().find_map(|name| proof::weight_of(name)),
+            Self::Text { sent: true, field, .. } => field.as_ref().map_or(Some(Weight::Send), |field| field_sends(field)),
+            Self::Key { key: "delete", field: None, .. } => Some(Weight::Erase),
+            Self::Key { key: "enter", field: Some(field), .. } => field_sends(field),
+            Self::Key { key: "enter" | "space", field: None, on: Some((name, _)) } => proof::weight_of(name),
+            Self::Key { key: "enter", field: None, on: None } => Some(Weight::Send),
+            _ => None,
+        }
+    }
+
+    /// Whether two clicks were on the same spot.
+    fn same_spot(&self, next: &Self) -> bool {
+        let (Self::Click { at: Some(a), area, .. }, Self::Click { at: Some(b), area: other, .. }) = (self, next) else { return false };
+        (a.0 - b.0).hypot(a.1 - b.1) < 24.0 || area.is_some_and(|r| r.w * r.h < 60_000.0 && r.contains(b.0, b.1)) || other.is_some_and(|r| r.w * r.h < 60_000.0 && r.contains(a.0, a.1))
     }
 
     /// Whether `next` would do once more what this one did.
@@ -3131,6 +3402,47 @@ impl Once {
             },
             _ => self == next,
         }
+    }
+}
+
+/// Whether the slower model asks again for something that must not happen twice. It sees every step it takes,
+/// so what can be taken back it may do again. In doubt, what sends, pays or erases is not repeated, and that
+/// holds until the end of the turn, whatever page is in front by then.
+fn is_repeated(ran: &[Once], next: &Once, sent_unseen: bool) -> bool {
+    let text_of = |once: &Once| match once {
+        Once::Text { text, field, .. } if !field.as_deref().is_some_and(proof::is_search) => Some(known_as(text)),
+        _ => None,
+    };
+    match next.weight() {
+        // Enter in the field and the button next to it send the same text. Only another text is another message.
+        Some(Weight::Send) => {
+            let last = ran.iter().rposition(|old| old.weight() == Some(Weight::Send));
+            let text = text_of(next).or_else(|| ran[last.map_or(0, |last| last + 1)..].iter().rev().find_map(text_of));
+            // Where nobody knows of a field, it presses the button of a click in doubt.
+            let enter = Once::Key { key: "enter", field: None, on: None };
+            let presses = match next {
+                Once::Key { field: None, .. } => ran.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(next)),
+                Once::Text { field: None, .. } => ran.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter)),
+                _ => false,
+            };
+            presses || sent_unseen || last.is_some_and(|last| text.is_none_or(|text| ran[..=last].iter().filter_map(text_of).any(|old| old == text)))
+        }
+        Some(Weight::Pay) => ran.iter().any(|old| old.is_again(next) || next.is_again(old)),
+        // "Excluir" of the next line is another one, once the first was seen to work.
+        Some(Weight::Erase) => ran.iter().any(|old| match (old, next) {
+            (Once::Click { unsure, .. }, Once::Click { .. }) => old.same_spot(next) || *unsure && old.is_again(next),
+            (Once::Key { key: a, on: here, .. }, Once::Key { key: b, on: there, .. }) => a == b && here == there,
+            _ => old.is_again(next),
+        }),
+        None => match next {
+            // Only what nobody saw work is written down of these.
+            Once::Open { .. } | Once::Window(_) => ran.iter().any(|old| old.is_again(next)),
+            // Left written and not sent: it is there.
+            Once::Text { .. } => sent_unseen && ran.iter().any(|old| old.is_again(next)),
+            // Without a name, it may be the button that was there.
+            Once::Click { names, .. } if names.is_empty() => ran.iter().any(|old| old.weight().is_some() && old.same_spot(next)),
+            _ => false,
+        },
     }
 }
 
@@ -3538,6 +3850,7 @@ async fn run_plan(
         let st = shared.lock().await;
         (st.last_capture, st.ran_once.clone(), st.config.clone())
     };
+    let place = capture.as_ref().map(|capture| (capture, Some("capture")));
     // Typing presses its target too. What was pressed is not pressed again, so the plan is turned down.
     // Only where the app describes nothing at all, "click the field, then type there" is one press: the click
     // before gave the keyboard, and the text goes without it. Not with an Enter, which would press a button.
@@ -3550,7 +3863,7 @@ async fn run_plan(
     };
     let enters = |step: &Step| matches!(step, Step::Type { text, submit, .. } if *submit || text.contains(['\n', '\r']));
     if steps.iter().take_while(|step| !goes_elsewhere(step)).any(enters) {
-        let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, capture.as_ref());
+        let enter = Once::of(&Step::Keys { keys: vec!["enter".into()] }, scene, place);
         if enter.is_some_and(|enter| spent.iter().any(|old| matches!(old, Once::Click { .. }) && old.is_again(&enter))) {
             turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
             return Err(Halted::before_anything(REPEATED, plan));
@@ -3558,7 +3871,7 @@ async fn run_plan(
     }
     for (raw, step) in ops.iter_mut().zip(&mut steps) {
         let Step::Type { at, text, submit } = step else { continue };
-        let Some(click) = Once::click(at, scene, capture.as_ref()).filter(|_| !at.is_empty()) else { continue };
+        let Some(click) = Once::click(at, scene, place).filter(|_| !at.is_empty()) else { continue };
         let before: Vec<&Once> = spent.iter().filter(|old| old.is_again(&click)).collect();
         if before.is_empty() {
             continue;
@@ -3577,7 +3890,7 @@ async fn run_plan(
     }
     let open_key = plan.open.as_ref().map(|open| Once::opening(open, &config));
     let window_key = action.as_ref().filter(|a| !matches!(a, lume_wm::WmAction::FocusWindow { .. })).map(|a| Once::Window(format!("{a:?}")));
-    let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
+    let step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, place)).collect();
     let again = |key: &Once| spent.iter().any(|old| old.is_again(key));
     if open_key.iter().chain(&window_key).chain(step_keys.iter().flatten()).any(again) {
         turned_down(shared, Kind::Steps, "repetir um passo".into(), REPEATED).await;
@@ -3679,27 +3992,10 @@ async fn run_plan(
             log.done_raw.push(line.clone());
         }
         let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
-        // Where each click ended up says more than how it was asked for.
         let mut step_keys = step_keys;
-        for (i, saw) in report.saw.iter().enumerate() {
-            let at = steps_behind(i, &steps);
-            if let (Some(Some(once)), Some(aim)) = (step_keys.get_mut(at), &saw.aim) {
-                once.ended_at(aim);
-            }
-        }
-        let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
-        // The click that gave a step the keyboard, on something that is known and no field. The one of
-        // the step that failed too, whatever it was on.
-        for (i, saw) in report.saw.iter().enumerate().filter(|(_, saw)| saw.clicked) {
-            pressed.extend(saw.aim.as_ref().filter(|aim| aim.area.is_some() || i >= report.done.len()).map(Once::clicked));
-        }
-        ran.append(&mut pressed);
+        ran.append(&mut what_ran(&mut step_keys, &steps, &report, scene));
         changed.clone_from(&report.changed);
         if let Some(error) = report.error.clone() {
-            // The text that went out without its Enter does not go out again either.
-            if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
-                ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
-            }
             let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
             log.cross_off(&ran);
@@ -3742,6 +4038,28 @@ async fn run_plan(
     Ok(Outcome { effect, changed })
 }
 
+/// What of a batch ran, to be recognized later. `keys` are the steps as they were asked for, and where each
+/// click ended up says more than that.
+fn what_ran(keys: &mut [Option<Once>], steps: &[Step], report: &Report, scene: &Scene) -> Vec<Once> {
+    let count = steps_behind(report.done.len(), steps);
+    for (i, saw) in report.saw.iter().enumerate() {
+        if let (Some(Some(once)), Some(aim)) = (keys.get_mut(steps_behind(i, steps)), &saw.aim) {
+            once.ended_at(aim);
+        }
+    }
+    let mut ran: Vec<Once> = keys.iter().take(count).flatten().cloned().collect();
+    // The click that gave a step the keyboard, on something that is known and no field. The one of
+    // the step that failed too, whatever it was on.
+    for (i, saw) in report.saw.iter().enumerate().filter(|(_, saw)| saw.clicked) {
+        ran.extend(saw.aim.as_ref().filter(|aim| aim.area.is_some() || i >= report.done.len()).map(Once::clicked));
+    }
+    // The text that went out without its Enter does not go out again either.
+    if let (true, Some(Step::Type { text, at, .. })) = (report.error.is_some() && report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
+        ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
+    }
+    ran
+}
+
 /// Remembers what ran, so that it does not run again in this turn, whatever model asks for it.
 async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doubtful: bool) {
     let mut st = shared.lock().await;
@@ -3749,6 +4067,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         // Another request began meanwhile, and it has done nothing of this.
         return;
     }
+    st.sent_unseen |= doubtful && ran.iter().any(|once| once.weight() == Some(Weight::Send));
     st.ran_once.extend(ran.into_iter().map(|once| match once {
         Once::Click { names, at, area, to_type, .. } => Once::Click { names, at, area, unsure: doubtful, to_type },
         other => other,
@@ -4338,6 +4657,8 @@ async fn run_claude_skydive_loop(
 
     let mut st = shared.lock().await;
     if gave_up && still_on(&st, turn, epoch, &cancel_rx) && st.proof.may_climb() {
+        // They were seen to work, and the next model may need them again.
+        st.ran_once.retain(|once| !matches!(once, Once::Open { .. } | Once::Window(_)));
         return Some(Climb { story: st.proof.story(), told: log.unconfirmed(&st.proof), why: log.trouble });
     }
     // Out of tries, or of looks with something still to do.
@@ -5641,7 +5962,7 @@ pub(crate) mod tests {
                     _ => {}
                 }
             };
-            assert_eq!(summary, "ok", "the answer stays whole");
+            assert_eq!(summary, format!("ok\n{}", proof::UNTOUCHED), "the answer stays whole, over what the Dive did");
             assert_eq!(told, notice, "said once, apart from the answer");
             assert_eq!((claude.count(), agy.count()), (turn, 0));
         }
@@ -8061,7 +8382,9 @@ pub(crate) mod tests {
                     assert_eq!(ended, (false, ASKED.to_string()), "{way}");
                     assert!(cli.all_gone().await, "{way}: the model ends too");
                 } else {
-                    assert_eq!(ended, (true, "Um navegador.".to_string()), "{way}");
+                    // "compara os dois projetos" asks for something, and nothing was done: the answer says so
+                    let under = if way == "deep" { format!("\n{}", proof::UNTOUCHED) } else { String::new() };
+                    assert_eq!(ended, (true, format!("Um navegador.{under}")), "{way}");
                     // the end itself says that it is idle, right before
                     let before = phases.split_last().expect("it says how it goes").1;
                     assert!(before.iter().all(|phase| busy(*phase)), "{way}: {phases:?}");
@@ -10092,7 +10415,8 @@ sys.stdin.read()
         let talks = json!({ "type": "assistant", "message": { "content": [{ "type": "text", "text": CLAIM }, { "type": "tool_use", "name": "dive_act_batch", "input": {} }] } });
         let model = format!("read -r _\ncat <<'END'\n{talks}\n{}\nEND\nexit 0", json!({ "type": "result", "result": "Não deu: o envio é seu." }));
         let turn = told_for("deep-early", deep, &model, None, |_| ()).await;
-        assert_eq!((turn.ok, turn.summary.as_str()), (true, "Não deu: o envio é seu."));
+        assert_eq!((turn.ok, turn.summary.as_str()), (true, "Não deu: o envio é seu.\nNão mexi na tela."));
+        assert_eq!(turn.spoken, [turn.summary]);
         assert!(!format!("{:?}", turn.shown).contains("enviei"), "said before the tool answered");
     }
 
@@ -10426,6 +10750,259 @@ sys.stdin.read()
                 let (reply, ops) = asks(&format!("goes{i}"), says_nothing(true), false, steps).await;
                 assert!(reply.ok && ops.len() == 2, "{:?}", reply.error);
             }
+        }
+    }
+
+    /// What the slower model does on the socket, and the last word of its request.
+    mod deep_turn {
+        use super::*;
+
+        const NOTHING: &str = "nothing changed in the element list";
+        const ASKED: &str = "manda oi para a Ana e compara os dois projetos";
+
+        struct Deep {
+            shared: Arc<Mutex<SharedState>>,
+            events: broadcast::Receiver<DaemonEvent>,
+            seen: Arc<std::sync::Mutex<Vec<Value>>>,
+            epoch: u64,
+            dir: std::path::PathBuf,
+            _claude: FakeCli,
+        }
+
+        impl Deep {
+            /// A request whose model says nothing until [`Deep::says`].
+            async fn begin(name: &str, prompt: &str) -> Self {
+                let (sock, seen) = fake_comp(&format!("deep-{name}"), "ok");
+                let shared = acting(&sock);
+                let dir = std::env::temp_dir().join(format!("lume-dived-deep-{}-{name}", std::process::id()));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                let go = dir.join("go");
+                let claude = FakeCli::saying(&format!("deep-{name}"), &format!("read -r _\nwhile [ ! -e '{0}' ]; do sleep 0.02; done\ncat '{0}'", go.display()));
+                HEARD.with(|h| h.borrow_mut().clear());
+                STAGED.with(|s| s.borrow_mut().clear());
+                let events = {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(claude.bin.clone());
+                    st.events_tx = broadcast::channel(4096).0;
+                    st.status.voice_reply = true;
+                    st.voice_ready = true;
+                    st.events_tx.subscribe()
+                };
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                let epoch = shared.lock().await.turn_gen;
+                Self { shared, events, seen, epoch, dir, _claude: claude }
+            }
+
+            async fn asks(&self, req: ClientRequest) -> DaemonReply {
+                in_task(self.epoch, dispatch_request(req, &self.shared)).await
+            }
+
+            /// Asks for `steps`, which come back with `report`. Says whether they were let through.
+            async fn steps(&self, steps: Value, report: Report) -> bool {
+                STAGED.with(|s| *s.borrow_mut() = [report].into());
+                let steps = steps.as_array().unwrap().clone();
+                let reply = self.asks(ClientRequest::McpSteps { steps, reason: None, coord_space: Some("global".into()) }).await;
+                let ran = STAGED.with(|s| s.borrow_mut().drain(..).count()) == 0;
+                assert_eq!(!ran, reply.error.as_deref() == Some(RAN_ALREADY), "{:?}", reply.error);
+                ran
+            }
+
+            /// The last word of the model, and what the user reads.
+            async fn says(mut self, answer: Value) -> (bool, String) {
+                fs::write(self.dir.join("new"), format!("{answer}\n")).unwrap();
+                fs::rename(self.dir.join("new"), self.dir.join("go")).unwrap();
+                let end = finished(&mut self.events).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let st = self.shared.lock().await;
+                assert!(st.ran_once.is_empty() && !st.sent_unseen && st.waiting.is_none(), "nothing of it stays for the next");
+                end
+            }
+
+            async fn ends(self, answer: &str) -> (bool, String) {
+                self.says(json!({ "type": "result", "result": answer })).await
+            }
+        }
+
+        fn came_back(steps: usize, changed: &str) -> Report {
+            let mut fates = vec![Fate::Ran; steps];
+            *fates.last_mut().unwrap() = proof::fate_of_change(changed);
+            Report { done: vec!["clicked something".into(); steps], fates, changed: Some(changed.into()), ..Report::default() }
+        }
+
+        fn works() -> Report {
+            came_back(1, "appeared: \"Pronto\"")
+        }
+
+        fn broke(error: &str, sent: bool) -> Report {
+            Report { error: Some(error.into()), fates: vec![proof::fate_of_failure(error, sent)], ..Report::default() }
+        }
+
+        /// The text is written, and its Enter did not go.
+        fn left() -> Report {
+            Report { saw: vec![Saw { typed: true, ..Saw::default() }], ..broke(CHECK_BEFORE_ENTER, false) }
+        }
+
+        fn click(name: &str, x: f64) -> Value {
+            json!({ "type": "click", "target": name, "x": x, "y": 50 })
+        }
+
+        fn message(text: &str) -> Value {
+            json!({ "type": "type_text", "target": "Mensagem", "text": text, "submit": true })
+        }
+
+        #[tokio::test]
+        async fn the_last_word_says_what_the_dive_saw() {
+            let heard = || HEARD.with(|h| h.borrow().clone());
+            // seen to work
+            let deep = Deep::begin("seen", ASKED).await;
+            assert!(deep.steps(json!([click("Abrir", 50.0)]), works()).await);
+            let end = deep.ends("Abri os dois.").await;
+            assert_eq!(end, (true, "Abri os dois.\nFiz: clicar num ponto da tela.".into()));
+            assert_eq!(heard(), [end.1]);
+            // nothing was done at all: read and heard
+            let end = Deep::begin("untouched", ASKED).await.ends(CLAIM).await;
+            assert_eq!(end, (true, format!("{CLAIM}\n{}", proof::UNTOUCHED)));
+            assert_eq!(heard(), [end.1]);
+            // it went out, and nobody saw what came of it
+            let deep = Deep::begin("unseen", ASKED).await;
+            assert!(deep.steps(json!([click("Enviar", 50.0)]), came_back(1, NOTHING)).await);
+            let (ok, told) = deep.ends(CLAIM).await;
+            assert!(!ok && told.starts_with("Não consegui confirmar na tela que funcionou. Fiz, sem ver o efeito: ") && told.ends_with(&format!("O modelo respondeu: {CLAIM}")), "{told}");
+            assert!(heard().is_empty());
+            // it may have gone out
+            let deep = Deep::begin("lost", ASKED).await;
+            assert!(deep.steps(json!([click("Enviar", 50.0)]), broke("lume-comp input batch rejected: timed out", true)).await);
+            let (ok, told) = deep.ends(CLAIM).await;
+            assert!(!ok && told.starts_with("Não terminei. Confira na tela. Não consegui confirmar isto: clicar num ponto da tela."), "{told}");
+            // a rule said no, and what worked after it does not hide that
+            let deep = Deep::begin("refused", ASKED).await;
+            assert!(deep.steps(json!([click("Rodar", 50.0)]), broke(TERMINALS_OFF, false)).await);
+            assert!(deep.steps(json!([click("Abrir", 90.0)]), works()).await);
+            let (ok, told) = deep.ends(CLAIM).await;
+            assert!(!ok && told.starts_with("Não consegui clicar num ponto da tela: o Dive não abre nem usa terminais. Fiz: "), "{told}");
+            // the last try did not go out
+            let deep = Deep::begin("missed", ASKED).await;
+            assert!(deep.steps(json!([click("Salvar", 50.0)]), broke("\"Salvar\" is not visible on this window", false)).await);
+            let (ok, told) = deep.ends(CLAIM).await;
+            assert!(!ok && told.starts_with("Não consegui clicar num ponto da tela: "), "{told}");
+            // F89: every step was turned down, and the model says that it is done
+            let deep = Deep::begin("all-refused", ASKED).await;
+            for x in [50.0, 90.0] {
+                assert!(deep.steps(json!([click("Salvar", x)]), broke("\"Salvar\" is covered by \"Aviso\"", false)).await);
+            }
+            let (ok, told) = deep.ends("Pronto.").await;
+            assert!(!ok && told.starts_with("Não consegui clicar num ponto da tela: ") && !told.contains("Fiz: "), "{told}");
+            assert!(heard().is_empty());
+            // the same batch again on the same screen is not needed, and undoes nothing
+            let deep = Deep::begin("needless", ASKED).await;
+            assert!(deep.steps(json!([click("Abrir", 50.0)]), works()).await);
+            let needless = Report::fail("already done: this exact action ran a moment ago and the screen is the same");
+            assert!(deep.steps(json!([click("Abrir", 50.0)]), needless).await);
+            assert!(deep.ends("Abri.").await.0);
+        }
+
+        #[tokio::test]
+        async fn a_model_that_fails_late_does_not_hide_what_it_did() {
+            let deep = Deep::begin("late", ASKED).await;
+            assert!(deep.steps(json!([message("oi")]), works()).await);
+            let (ok, told) = deep.says(json!({ "type": "result", "is_error": true, "result": "limit" })).await;
+            assert!(!ok && told.starts_with("Fiz: digitar o texto e apertar Enter. Não consegui: "), "{told}");
+        }
+
+        #[tokio::test]
+        async fn what_sends_pays_or_erases_runs_once() {
+            let other_page = || came_back(1, "the page changed from \"A\" to \"B\"");
+            let search = |text: &str| json!([{ "type": "type_text", "target": "Pesquisar", "text": text, "submit": true }]);
+            let types = |text: &str| json!([{ "type": "type_text", "target": "Mensagem", "text": text }]);
+            let enter = || json!([{ "type": "key", "key": "Enter" }]);
+            // what ran, what is asked next and whether it goes through
+            let cases: Vec<(&str, Vec<(Value, Report)>, Value, bool)> = vec![
+                ("send-send", vec![(json!([click("Enviar", 50.0)]), works())], json!([click("Enviar", 50.0)]), false),
+                ("other-page", vec![(json!([click("Enviar", 50.0)]), other_page())], json!([click("Enviar", 300.0)]), false),
+                ("enter-send", vec![(json!([message("oi")]), other_page())], json!([click("Enviar", 50.0)]), false),
+                ("enter-enter", vec![(json!([message("oi")]), works())], enter(), false),
+                ("send-enter", vec![(types("oi"), works()), (json!([click("Enviar", 50.0)]), works())], enter(), false),
+                ("same-text", vec![(json!([message("oi")]), works()), (types("oi"), works())], json!([click("Enviar", 50.0)]), false),
+                ("same-again", vec![(json!([message("oi")]), works())], json!([message(" Oi")]), false),
+                ("in-one", vec![], json!([click("Enviar", 50.0), click("Enviar", 50.0)]), false),
+                ("pay", vec![(json!([click("Pagar", 50.0)]), other_page())], json!([click("Pagar", 300.0)]), false),
+                ("erase-there", vec![(json!([click("Excluir", 50.0)]), works())], json!([click("Excluir", 55.0)]), false),
+                ("erase-unseen", vec![(json!([click("Excluir", 50.0)]), came_back(1, NOTHING))], json!([click("Excluir", 300.0)]), false),
+                ("renamed", vec![(json!([click("Enviar", 50.0)]), works())], json!([{ "type": "click", "x": 52, "y": 50 }]), false),
+                ("broke-off", vec![(json!([click("Enviar", 50.0)]), broke("lume-comp input batch rejected: timed out", true))], json!([click("Enviar", 50.0)]), false),
+                ("in-doubt-enter", vec![(json!([click("Avançar", 50.0)]), came_back(1, NOTHING))], json!([{ "type": "type_text", "text": "ok", "submit": true }]), false),
+                ("left-again", vec![(json!([message("oi")]), left())], json!([{ "type": "type_text", "target": "Mensagem", "text": "oi" }]), false),
+                ("left-send", vec![(json!([message("oi")]), left())], json!([click("Enviar", 50.0)]), false),
+                ("unseen-other", vec![(json!([message("oi")]), came_back(1, NOTHING))], json!([message("Olá!")]), false),
+                // what is another act, or can be taken back
+                ("other-text", vec![(json!([message("oi")]), works())], json!([message("tudo bem?")]), true),
+                ("other-text-send", vec![(json!([message("oi")]), works()), (types("tudo bem?"), works())], json!([click("Enviar", 50.0)]), true),
+                ("erase-next", vec![(json!([click("Excluir", 50.0)]), works())], json!([click("Excluir", 300.0)]), true),
+                ("next", vec![(json!([click("Próxima", 50.0)]), works())], json!([click("Próxima", 50.0)]), true),
+                ("search", vec![(search("Ana"), works())], search("Ana"), true),
+                ("search-send", vec![(search("Ana"), works())], json!([click("Enviar", 50.0)]), true),
+                ("never-went", vec![(json!([click("Enviar", 50.0)]), broke("\"Enviar\" is covered by \"Aviso\"", false))], json!([click("Enviar", 50.0)]), true),
+            ];
+            for (name, ran, next, goes) in cases {
+                let deep = Deep::begin(&format!("once-{name}"), ASKED).await;
+                for (steps, report) in ran {
+                    assert!(deep.steps(steps, report).await, "{name}");
+                }
+                let count = next.as_array().unwrap().len();
+                assert_eq!(deep.steps(next, came_back(count, "appeared: \"Pronto\"")).await, goes, "{name}");
+                let _ = deep.ends("ok").await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_window_that_did_not_react_is_not_asked_again() {
+            let deep = Deep::begin("window", ASKED).await;
+            let ask = |id: &str| ClientRequest::McpWindowAction { action: lume_wm::WmAction::MinimizeWindow { id: id.into() } };
+            // the compositor of the test takes it, and its window stays as it was
+            assert!(deep.asks(ask("1")).await.ok);
+            let sent = deep.seen.lock().unwrap().len();
+            assert_eq!(deep.asks(ask("1")).await.error.as_deref(), Some(RAN_ALREADY));
+            let again = deep.seen.lock().unwrap()[sent..].iter().any(|req| req.to_string().contains("minimize"));
+            assert!(!again, "the second one never went out");
+            let focus = || ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "1".into() } };
+            assert!(deep.asks(focus()).await.ok && deep.asks(focus()).await.ok, "one that works may be asked for again");
+            // an app that does not open is told, and nothing is said to have been done
+            assert!(deep.asks(ClientRequest::McpOpen { url: None, app: Some("lume-dived-no-such-app".into()), args: vec![] }).await.error.is_some());
+            let (ok, told) = deep.ends(CLAIM).await;
+            assert!(!ok && told.starts_with("Não consegui abrir"), "{told}");
+        }
+
+        #[tokio::test]
+        async fn another_client_writes_nothing_in_the_request() {
+            let deep = Deep::begin("client", ASKED).await;
+            STAGED.with(|s| s.borrow_mut().clear());
+            for req in [
+                ClientRequest::McpSteps { steps: vec![json!({ "type": "key", "key": "Tab" })], reason: None, coord_space: None },
+                ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "1".into() } },
+            ] {
+                let _ = dispatch_request(req, &deep.shared).await;
+            }
+            assert!(deep.shared.lock().await.proof.acts().is_empty() && deep.shared.lock().await.ran_once.is_empty());
+            assert_eq!(deep.ends("ok").await.1, format!("ok\n{}", proof::UNTOUCHED));
+        }
+
+        #[tokio::test]
+        async fn a_slow_page_is_looked_at_once_more() {
+            let deep = Deep::begin("slow", ASKED).await;
+            // the page was as before right after the click, and is another one at the end
+            let window = deep.shared.lock().await.wm_state.windows[0].clone();
+            let at = |title: &str| {
+                let mut scene = Scene::empty(1, Some(&window), "");
+                scene.title = title.into();
+                Some(Arc::new(scene))
+            };
+            assert!(deep.steps(json!([click("Abrir", 50.0)]), Report { scene: at("Antes"), ..came_back(1, NOTHING) }).await);
+            assert_eq!(deep.ends("Abri.").await, (true, "Abri.\nFiz: clicar num ponto da tela.".into()));
+            // one that stays as it was is still not seen to work
+            let deep = Deep::begin("still", ASKED).await;
+            assert!(deep.steps(json!([click("Abrir", 50.0)]), Report { scene: at(&window.title), ..came_back(1, NOTHING) }).await);
+            assert!(!deep.ends("Abri.").await.0);
         }
     }
 

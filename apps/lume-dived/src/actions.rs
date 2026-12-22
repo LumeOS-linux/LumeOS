@@ -405,7 +405,7 @@ impl Report {
         self.error.is_none()
     }
 
-    fn fail(error: impl Into<String>) -> Self {
+    pub(crate) fn fail(error: impl Into<String>) -> Self {
         Self { error: Some(error.into()), ..Self::default() }
     }
 }

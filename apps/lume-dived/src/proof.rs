@@ -4,8 +4,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lume_dive_core::protocol::ClientRequest;
-
 /// Under an answer that came with no action, on the screen and out loud.
 pub const UNTOUCHED: &str = "Não mexi na tela.";
 pub const ONLY_MARKED: &str = "Só marquei na tela.";
@@ -172,6 +170,11 @@ impl Proof {
         }
     }
 
+    /// It was not needed: what it asked for is done, and written down before it.
+    pub fn withdraw(&mut self, id: ActId) {
+        self.acts.retain(|act| act.id != id);
+    }
+
     pub fn acts(&self) -> &[Act] {
         &self.acts
     }
@@ -298,10 +301,41 @@ impl Proof {
     }
 }
 
-/// Whether the request acts on something. The others look, mark or ask.
-#[cfg_attr(not(test), expect(dead_code, reason = "the socket writes it down, see `D7.md`"))]
-pub fn acts(request: &ClientRequest) -> bool {
-    matches!(request, ClientRequest::McpSteps { .. } | ClientRequest::McpWindowAction { .. } | ClientRequest::McpOpen { .. })
+/// What an act does that cannot be done twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weight {
+    /// Somebody else gets it: a message, a form, a post.
+    Send,
+    Pay,
+    Erase,
+}
+
+/// What a button does that must not happen twice, by its first words. It only tells a repetition: what the
+/// Dive may press at all is decided elsewhere.
+pub fn weight_of(name: &str) -> Option<Weight> {
+    const SEND: &[&str] = &["enviar", "envie", "envia", "mandar", "publicar", "publique", "postar", "tweetar", "send", "submit", "publish", "post", "tweet"];
+    const PAY: &[&str] = &["pagar", "comprar", "compre", "transferir", "finalizar compra", "finalizar pedido", "fazer pedido", "fazer pix", "pay", "buy", "place order", "check out", "checkout"];
+    const ERASE: &[&str] = &["excluir", "exclua", "apagar", "deletar", "remover", "esvaziar", "mover para a lixeira", "delete", "erase", "remove", "empty", "move to trash"];
+    let plain: String = name.to_lowercase().chars().map(without_accent).collect();
+    let words: Vec<&str> = plain.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let text = format!("{} ", words.join(" "));
+    let begins = |list: &[&str]| list.iter().any(|act| text.strip_prefix(act).is_some_and(|rest| rest.starts_with(' ')));
+    // A long name is a line of a list or a headline, and not a button.
+    if words.len() > 6 {
+        None
+    } else if begins(SEND) {
+        Some(Weight::Send)
+    } else if begins(PAY) {
+        Some(Weight::Pay)
+    } else {
+        begins(ERASE).then_some(Weight::Erase)
+    }
+}
+
+/// Whether Enter in this field only looks something up.
+pub fn is_search(field: &str) -> bool {
+    let plain: String = field.to_lowercase().chars().map(without_accent).collect();
+    ["pesquis", "busc", "procur", "localiz", "filtr", "endereco", "search", "find", "filter", "address", "url"].iter().any(|word| plain.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(word)))
 }
 
 /// What a failure means. `sent` says whether anything went out, as the way out itself counted it: no
@@ -715,12 +749,15 @@ mod tests {
     }
 
     #[test]
-    fn only_what_acts_needs_proof() {
-        assert!(!acts(&ClientRequest::McpContext { include_a11y: true }));
-        assert!(!acts(&ClientRequest::McpCapture { window_id: None, max_dim: None }));
-        assert!(!acts(&ClientRequest::OverlayClear));
-        assert!(acts(&ClientRequest::McpSteps { steps: vec![], reason: None, coord_space: None }));
-        assert!(acts(&ClientRequest::McpWindowAction { action: lume_wm::WmAction::FocusWindow { id: "1".into() } }));
-        assert!(acts(&ClientRequest::McpOpen { url: None, app: None, args: vec![] }));
+    fn what_must_not_happen_twice_is_known_by_its_first_words() {
+        for (name, weight) in [
+            ("Enviar", Some(Weight::Send)), ("ENVIAR mensagem", Some(Weight::Send)), ("Post", Some(Weight::Send)), ("Pagar R$ 20,00", Some(Weight::Pay)),
+            ("Finalizar compra", Some(Weight::Pay)), ("Excluir", Some(Weight::Erase)), ("Mover para a lixeira", Some(Weight::Erase)),
+            ("Próxima", None), ("Enviados", None), ("Itens enviados", None), ("Posts", None), ("Finalizar", None), ("", None),
+            ("Enviar é fácil: veja como mandar um arquivo grande", None),
+        ] {
+            assert_eq!(weight_of(name), weight, "{name}");
+        }
+        assert!(is_search("Pesquisar no Google") && is_search("Endereço do site") && !is_search("Mensagem") && !is_search(""));
     }
 }

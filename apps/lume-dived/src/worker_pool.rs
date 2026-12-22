@@ -106,6 +106,10 @@ pub struct FastOpenSpec {
 }
 
 impl FastOpenSpec {
+    pub fn new(app: Option<String>, url: Option<String>, args: Vec<String>) -> Self {
+        Self { app, url, args, extra: serde_json::Map::new() }
+    }
+
     /// Whether it asks for something the Dive would leave out without a word.
     pub fn asks_for_more(&self) -> bool {
         self.extra.values().any(|value| !matches!(value, Value::Null | Value::Bool(false)))
