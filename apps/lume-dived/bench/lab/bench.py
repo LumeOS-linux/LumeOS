@@ -319,6 +319,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                     open_page(browser, [page(p)], *{"chrome": ["--new-window"], "private": ["--incognito", "--new-window"]}.get(browser, []))
             time.sleep(1.2)
             if case.before:
+                here.dived = dived
                 case.before(here)
             if case.front:
                 tab = next((t for t in ([] if case.empty else here.tabs()) if case.front in t["title"]), None)
