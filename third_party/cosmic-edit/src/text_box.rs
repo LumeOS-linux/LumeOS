@@ -649,6 +649,15 @@ impl<'a> cosmic_text::Renderer for CustomRenderer<'a> {
     }
 }
 
+/// Lays out what shows, once the text was given a size: the first draw does.
+/// Brought into view before that, in no width at all, the cursor would scroll
+/// the text sideways for good.
+pub(crate) fn shape_sized(editor: &mut BorrowedWithFontSystem<'_, ViEditor<'static, 'static>>) {
+    if editor.with_buffer(|buffer| buffer.size() != (Some(0.0), Some(0.0))) {
+        editor.shape_as_needed(true);
+    }
+}
+
 impl<'a, Message> Widget<Message, cosmic::Theme, Renderer> for TextBox<'a, Message>
 where
     Message: Clone,
@@ -674,10 +683,7 @@ where
         let limits = limits.width(Length::Fill).height(Length::Fill);
 
         let mut editor = self.editor.lock().unwrap();
-        //TODO: set size?
-        editor
-            .borrow_with(font_system().write().unwrap().raw())
-            .shape_as_needed(true);
+        shape_sized(&mut editor.borrow_with(font_system().write().unwrap().raw()));
 
         editor.with_buffer(|buffer| {
             // Those that show: the rest is not laid out.
@@ -1594,7 +1600,7 @@ where
         let drawing = matches!(event, Event::Window(WindowEvent::RedrawRequested(_)));
         if drawing && (editor.redraw() || editor.highlight_pending()) {
             // What this frame will show.
-            editor.shape_as_needed(true);
+            shape_sized(&mut editor);
             // A long way down a file just opened the lines above are
             // highlighted on a thread, a part at a time; the window looks in
             // now and then until they are done, and not a frame more.

@@ -93,3 +93,32 @@ pub fn init() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::advanced::graphics::text::font_system;
+    use cosmic_text::{Cursor, Edit, Scroll};
+
+    use crate::text_box::shape_sized;
+
+    #[test]
+    fn a_cursor_set_before_the_first_draw_does_not_scroll_the_text_sideways() {
+        crate::init();
+        let tab = crate::tab::EditorTab::new(&crate::Config::default());
+        let mut editor = tab.editor.lock().unwrap();
+        let mut font_system = font_system().write().unwrap();
+        let end = editor.insert_at(Cursor::new(0, 0), "one\nand another line", None);
+        editor.set_cursor(end);
+
+        // Laid out, and only then drawn.
+        shape_sized(&mut editor.borrow_with(font_system.raw()));
+        editor.with_buffer_mut(|buffer| buffer.set_size(Some(800.0), Some(600.0)));
+        editor.shape_as_needed(font_system.raw(), true);
+        assert_eq!(editor.with_buffer(|buffer| buffer.scroll()), Scroll::default());
+
+        // Nor when the cursor goes back to the start, as a restored one may.
+        editor.set_cursor(Cursor::new(0, 1));
+        shape_sized(&mut editor.borrow_with(font_system.raw()));
+        assert_eq!(editor.with_buffer(|buffer| buffer.scroll()), Scroll::default());
+    }
+}
