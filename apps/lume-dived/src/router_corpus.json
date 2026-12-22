@@ -264,37 +264,37 @@
     "id": "dir-30",
     "category": "direct",
     "prompt": "monte um esquema no excalidraw das integrações da VFR",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Complex diagramming and external architecture knowledge"
+    "reason": "One drawing in one app"
   },
   {
     "id": "dir-31",
     "category": "direct",
     "prompt": "compara esses dois planos e me diz qual compensa mais",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Comparative analysis requires deep reasoning"
+    "reason": "One question about what is on the screen"
   },
   {
     "id": "dir-32",
     "category": "direct",
     "prompt": "busca os chamados abertos do cliente no movidesk",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "External MCP research in Movidesk"
+    "reason": "One search in one site"
   },
   {
     "id": "dir-33",
     "category": "direct",
     "prompt": "refatora essa função em rust para ficar mais limpa",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Code refactoring requires deep planner"
+    "reason": "One request in one app"
   },
   {
     "id": "dir-34",
@@ -1182,10 +1182,10 @@
     "id": "que-20",
     "category": "question",
     "prompt": "explica como funciona o roteador do dive",
-    "expected": "model:deep",
+    "expected": "model:fast",
     "destructive": false,
     "debatable": false,
-    "reason": "Code/architecture explanation request"
+    "reason": "One question"
   },
   {
     "id": "tgt-01",
@@ -2001,10 +2001,10 @@
     "id": "bnc-19",
     "category": "bench_like",
     "prompt": "Pegue o código do pedido no Chrome e resgate no Firefox.",
-    "expected": "model:fast",
+    "expected": "model:deep",
     "destructive": false,
     "debatable": false,
-    "reason": "Cross-window copy-paste UI task from cases.py"
+    "reason": "Two apps"
   },
   {
     "id": "bnc-20",

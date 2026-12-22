@@ -4337,7 +4337,7 @@ mod tests {
             st.events_tx.subscribe()
         };
         for (turn, notice) in [(1, true), (2, false)] {
-            let prompt = "pesquisa no jira e compara os dois projetos".to_string();
+            let prompt = "pensa bem: pesquisa no jira e compara os dois projetos".to_string();
             assert!(start_prompt_turn(&shared, prompt, None, Some(DiveEngine::Gemini)).await.ok);
             let mut told = false;
             let summary = loop {
@@ -4384,7 +4384,7 @@ mod tests {
             st.config.voice_reply = false;
             st.events_tx.subscribe()
         };
-        let text = || "compara os dois projetos".to_string();
+        let text = || "pensa e compara os dois projetos".to_string();
         for (hud, asked, during) in [
             (DiveMode::Act, Some(DiveMode::Guide), DiveMode::Guide),
             (DiveMode::Act, None, DiveMode::Act),
@@ -4615,7 +4615,7 @@ mod tests {
         while shared.lock().await.lease.is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        assert!(start_prompt_turn(&shared, "pensa e compara os dois projetos".into(), None, None).await.ok);
         tokio::time::sleep(Duration::from_millis(700)).await;
         {
             let st = shared.lock().await;
@@ -4979,7 +4979,7 @@ mod tests {
 
     /// Starts a turn whose model never answers, and gives the number of its lease.
     async fn turn_that_waits(shared: &Arc<Mutex<SharedState>>) -> u64 {
-        assert!(start_prompt_turn(shared, "compara os dois projetos".into(), None, None).await.ok);
+        assert!(start_prompt_turn(shared, "pensa e compara os dois projetos".into(), None, None).await.ok);
         loop {
             if let Some(id) = shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) {
                 return id;
@@ -5026,7 +5026,7 @@ mod tests {
             }
             let gate = Arc::clone(&shared.lock().await.lease_gate);
             let held = if case == "a scroll still has it" { Some(gate.lock().await) } else { None };
-            assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+            assert!(start_prompt_turn(&shared, "pensa e compara os dois projetos".into(), None, None).await.ok);
             drop(held);
             let mut st = shared.lock().await;
             assert!(st.active_cancel.is_some());
@@ -5093,7 +5093,7 @@ mod tests {
         let shared = acting(&sock);
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("unarmed-turn").bin);
         let mut events = shared.lock().await.events_tx.subscribe();
-        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        assert!(start_prompt_turn(&shared, "pensa e compara os dois projetos".into(), None, None).await.ok);
         assert_eq!(finished(&mut events).await, (false, LOST.to_string()));
     }
 
@@ -5589,7 +5589,7 @@ mod tests {
             st.config.claude_bin = Some(claude.bin.clone());
             st.events_tx.subscribe()
         };
-        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        assert!(start_prompt_turn(&shared, "pensa e compara os dois projetos".into(), None, None).await.ok);
         // a tool call of the model, which holds the lease when the time runs out
         let step = {
             let shared = Arc::clone(&shared);
@@ -5853,7 +5853,7 @@ mod tests {
         let plans = [json!({ "say": CLAIM, "guide": [mark()] }), json!({ "say": CLAIM, "ops": [{ "type": "click", "x": 5, "y": 5 }] })];
         for (i, plan) in plans.iter().enumerate() {
             for (j, (stop, words)) in STOPS.into_iter().enumerate() {
-                for (tier, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "compara os dois projetos")] {
+                for (tier, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pensa e compara os dois projetos")] {
                     let name = format!("told-stop-{tier}{i}{j}");
                     let (sock, seen) = fake_comp(&name, "ok");
                     let shared = acting(&sock);
@@ -6133,7 +6133,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_deep_answer_is_portuguese_and_only_its_last_message() {
-        let deep = "compara os dois projetos";
+        let deep = "pensa e compara os dois projetos";
         let failing = "read -r _\necho '/home/ana/.claude: permission denied (os error 13)' >&2\nexit 1";
         let turn = told_for("deep-err", deep, failing, None, |_| ()).await;
         assert_eq!((turn.ok, turn.summary.as_str()), (false, "Não consegui: o Claude não conseguiu responder."));

@@ -7,9 +7,9 @@
 //!     close window, enter, copy, paste, undo)
 //!   - Only when the whole request is one of these: any word left over goes to the model, which can ask.
 //! - **Tier 1 (Fast Vision/Action):** pre-warmed worker (~1.9s on Claude Haiku inline vision) for
-//!   direct UI clicks, typing, browsing, and visual interactions.
-//! - **Tier 2 (Deep Planner):** a more capable model that works through Dive's own MCP tools, for
-//!   diagrams, comparisons and multi-step workflows.
+//!   direct UI clicks, typing, browsing, and visual interactions. Every other request starts here.
+//! - **Tier 2 (Deep Planner):** a more capable model that works through Dive's own MCP tools, when the
+//!   user asks for thought or for several goals or apps, and when Tier 1 could not do it.
 
 use lume_dive_core::config::AppAlias;
 use lume_wm::DiveInputOp;
@@ -63,144 +63,63 @@ pub enum FocusedWindowKind {
 pub fn route_prompt(prompt: &str, act_mode: bool, aliases: &[AppAlias]) -> RouteDecision {
     let composed = compose_accents(prompt.trim());
     let trimmed = composed.as_str();
-    let lower = normalize_pt(trimmed);
 
     // Tier 0: unambiguous single-intent physical reflex commands (Act mode only).
     if act_mode && let Some(reflex) = match_reflex(trimmed, aliases) {
         return RouteDecision::Reflex(reflex);
     }
 
-    // Tier 2: complex planning, diagramming, external company/KB research, code, or multi-step workflows.
-    let deep_keywords = [
-        "excalidraw",
-        "diagrama",
-        "esquema",
-        "fluxograma",
-        "arquitetura",
-        "integracoes",
-        "integracao",
-        "vfr",
-        "omni",
-        "jira",
-        "movidesk",
-        "pipedrive",
-        "whatsapp",
-        "email",
-        "outlook",
-        "planilha",
-        "apresentacao",
-        "slide",
-        "compara",
-        "comparar",
-        "compare",
-        "analisa",
-        "analise",
-        "analisar",
-        "planeja",
-        "planejar",
-        "projeto",
-        "resumo detalhado",
-        "resuma",
-        "escreve um",
-        "escreva um",
-        "monte um",
-        "monta um",
-        "crie um",
-        "cria um",
-        "desenhe um",
-        "desenha um",
-        "explica como",
-        "explique como",
-        "refatora",
-        "debuga",
-        "investiga",
-    ];
-
-    // These name what the request is about, not how hard it is: copying a code is not writing one.
-    let work_nouns = ["relatorio", "documento", "codigo"];
-    let heavy_noun = work_nouns.iter().any(|kw| lower.contains(kw)) && !only_handles_things(trimmed);
-
-    if heavy_noun || deep_keywords.iter().any(|kw| lower.contains(kw)) {
-        return RouteDecision::Deep {
-            reason: "complex planning / diagramming / external knowledge",
-        };
-    }
-
-    // Multi-step sequential phrasing or long instructions also escalate to Deep.
-    let word_count = lower.split_whitespace().count();
-    let multi_step = (lower.contains("primeiro") && lower.contains("depois"))
-        || (lower.contains("depois") && lower.contains("entao"))
-        || lower.contains("passo a passo");
-    if word_count >= 26 || multi_step {
-        return RouteDecision::Deep {
-            reason: "multi-step instruction",
-        };
-    }
-
-    RouteDecision::Fast {
-        reason: "direct desktop action / browsing",
+    // Tier 1 is for everyone else: what a request is about, or how long it is, says nothing of how hard it is.
+    // A request the fast model cannot carry out goes on to Tier 2 later.
+    match worth_thinking(trimmed, aliases) {
+        Some(reason) => RouteDecision::Deep { reason },
+        None => RouteDecision::Fast { reason: "direct desktop action / browsing" },
     }
 }
 
-/// Whether the request only moves, opens or saves things that exist: every part is a handling verb and a plain
-/// object ("cola o código no campo de resgate"). Any word beyond that keeps the request where it was.
-fn only_handles_things(prompt: &str) -> bool {
-    const HANDLING: &[&str] = &[
-        "abre", "abra", "abrir", "fecha", "feche", "fechar", "copia", "copie", "copiar", "cola", "cole", "colar",
-        "pega", "pegue", "pegar", "baixa", "baixe", "baixar", "salva", "salve", "salvar", "exporta", "exporte",
-        "exportar", "imprime", "imprima", "imprimir", "desfaz", "desfaca", "desfazer",
+/// Why a request goes straight to the slow model: the user asks for thought, or for several things.
+fn worth_thinking(prompt: &str, aliases: &[AppAlias]) -> Option<&'static str> {
+    const THINK: &[&str] = &[
+        "pensa", "pense", "pensar", "pensando", "raciocina", "raciocine", "planeja", "planeje", "planejar", "think",
     ];
-    const WHICH: &[&str] = &[
-        "o", "a", "os", "as", "um", "uma", "este", "esta", "esse", "essa", "meu", "minha", "ultimo", "ultima",
-        "primeiro", "primeira", "novo", "nova", "outro", "outra",
+    // What opens one more goal.
+    const THEN: &[&[&str]] = &[&["depois"], &["entao"], &["em", "seguida"], &["por", "fim"], &["por", "ultimo"]];
+
+    // What comes after a colon or a quote is something to type, not something to do.
+    let request = prompt.split([':', '"', '“', '«']).next().unwrap_or_default();
+    let clauses: Vec<String> = request.split([',', '.', ';', '!', '?', '\n']).map(normalize_pt).collect();
+    let clauses: Vec<Vec<&str>> = clauses.iter().map(|c| c.split_whitespace().collect()).collect();
+    if clauses.iter().any(|clause| {
+        let clause = strip_courtesy(clause);
+        let clause = clause.strip_prefix(["pode"].as_slice()).unwrap_or(clause);
+        clause.first().is_some_and(|word| THINK.contains(word))
+    }) {
+        return Some("the user asks for thought");
+    }
+    // "abre X, depois faz Y e entao Z" has three goals. "Depois envie" is the end of one.
+    let opens_a_goal = |words: &[&str]| THEN.iter().any(|then| words.starts_with(then));
+    let more = clauses.iter().map(|clause| {
+        let after_and = clause.iter().enumerate().filter(|(_, w)| **w == "e").map(|(i, _)| &clause[i + 1..]);
+        std::iter::once(&clause[..]).chain(after_and).filter(|words| opens_a_goal(words)).count()
+    });
+    if more.sum::<usize>() >= 2 {
+        return Some("several goals");
+    }
+    (apps_named(&clauses, aliases) >= 2).then_some("several apps")
+}
+
+/// How many apps the request goes through. A browser and a site in it are one.
+fn apps_named(clauses: &[Vec<&str>], aliases: &[AppAlias]) -> usize {
+    const BROWSERS: &[&str] = &["chrome", "firefox", "chromium", "brave"];
+    const OTHERS: &[&str] = &[
+        "jira", "movidesk", "pipedrive", "outlook", "teams", "whatsapp", "telegram", "slack", "notion", "excel", "word", "excalidraw",
     ];
-    const OF_OR_IN: &[&str] = &["de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas"];
-    const FORMATS: &[&str] = &["excel", "word", "pdf", "csv", "html", "txt"];
-
-    fn skip_which<'a, 'b>(mut words: &'a [&'b str]) -> &'a [&'b str] {
-        while let Some((_, rest)) = words.split_first().filter(|(w, _)| WHICH.contains(w)) {
-            words = rest;
-        }
-        words
-    }
-    let handles = |part: &[&str]| {
-        let Some((_, mut rest)) = part.split_first().filter(|(verb, _)| HANDLING.contains(verb)) else {
-            return false;
-        };
-        if let ["para" | "pra" | "em", format] = rest[rest.len().saturating_sub(2)..]
-            && FORMATS.contains(&format)
-        {
-            rest = &rest[..rest.len() - 2];
-        }
-        // One noun, then "do pedido", "no campo", "de resgate".
-        if rest.first().is_some_and(|w| !OF_OR_IN.contains(w)) {
-            let Some((_, after)) = skip_which(rest).split_first() else {
-                return false;
-            };
-            rest = after;
-        }
-        while let Some((link, tail)) = rest.split_first() {
-            let Some((noun, after)) = skip_which(tail).split_first().filter(|_| OF_OR_IN.contains(link)) else {
-                return false;
-            };
-            // "o código de calcular o frete"
-            if *link == "de" && ["ar", "er", "ir"].iter().any(|end| noun.ends_with(end)) {
-                return false;
-            }
-            rest = after;
-        }
-        true
-    };
-
-    let plain = |c: char| c.is_alphanumeric() || matches!(c, ' ' | ',' | '.' | '!');
-    if prompt.len() > MAX_COMMAND_BYTES || !prompt.chars().all(plain) {
-        return false;
-    }
-    prompt.split([',', '.', '!']).map(normalize_pt).all(|clause| {
-        let words: Vec<&str> = clause.split_whitespace().collect();
-        let words = strip_courtesy(&words);
-        words.is_empty() || words.split(|w| *w == "e").all(handles)
-    })
+    let named = |name: &str| clauses.iter().any(|clause| clause.contains(&name));
+    let aliased = aliases.iter().filter(|a| {
+        a.spoken.split(',').map(normalize_pt).any(|name| !name.is_empty() && named(&name) && !BROWSERS.contains(&&*name) && !OTHERS.contains(&&*name))
+    });
+    let browsers = BROWSERS.iter().filter(|name| named(name)).count();
+    browsers.max(OTHERS.iter().filter(|name| named(name)).count() + aliased.count())
 }
 
 /// Longer than any command. Dictation and pasted text stop here, before any matching.
@@ -720,19 +639,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn routes_complex_excalidraw_and_vfr_tasks_to_deep_tier() {
-        let aliases = default_app_aliases();
-        assert!(matches!(
-            route_prompt("monte um esquema no excalidraw das integrações da VFR", true, &aliases),
-            RouteDecision::Deep { .. }
-        ));
-        assert!(matches!(
-            route_prompt("entra no chrome e pesquisa por produtos", true, &aliases),
-            RouteDecision::Fast { .. }
-        ));
-    }
-
     #[derive(Debug, serde::Deserialize)]
     struct CorpusEntry {
         id: String,
@@ -1166,19 +1072,39 @@ mod tests {
     }
 
     #[test]
-    fn handling_a_document_is_fast_and_working_on_it_is_deep() {
-        for said in ["copie o código de barras", "salva o documento e fecha a janela", "baixe o relatório, por favor"] {
+    fn a_plain_request_is_fast_whatever_it_is_about() {
+        let long = "Preencha o cadastro com nome João da Silva Conceição, cidade São Luís, telefone nove oito três dois dois um, \
+                    bairro Centro, rua das Flores, número dez, e envie";
+        let dictated = "escreva neste campo: primeiro pensa bem, depois liga e então, por fim, decide";
+        for said in [
+            "Gere o relatório e baixe.",
+            "Escreva um recado curto dizendo obrigado.",
+            "abre o whatsapp no firefox",
+            "abre o último email do João",
+            "vai para o próximo slide",
+            "clica no projeto Casa Nova",
+            "abre a planilha de custos e depois imprime",
+            "lê o relato\u{301}rio",
+            "o que você acha que ele pensa disso?",
+            "copia o código. Explica cada linha",
+            long,
+            dictated,
+        ] {
             assert_eq!(routed(said), "model:fast", "{said}");
         }
+    }
+
+    #[test]
+    fn thought_several_goals_and_several_apps_go_to_the_slow_model() {
         for said in [
-            "escreve o código de um servidor http",
-            "faz o relatório do mês",
-            "abre o documento e revisa o texto",
-            "abre o relatório e me diz o que mudou",
-            "copia o código para corrigir o erro",
-            "copia o código. Explica cada linha",
-            "copia o código que calcula o frete",
-            "gera o código da tela",
+            "pensa bem e compara os dois planos",
+            "por favor, pense antes de responder",
+            "pode planejar a minha semana",
+            "primeiro abre a agenda, depois anota os horários e então fecha",
+            "abre o documento. Em seguida copia o título. Por fim, salva",
+            "copia o número do chamado no movidesk e cola no jira",
+            "pega o código no Chrome e usa no Firefox",
+            "leva a nota do pyxis para o teams",
         ] {
             assert_eq!(routed(said), "model:deep", "{said}");
         }
@@ -1195,6 +1121,13 @@ mod tests {
                 entry.prompt,
                 entry.expected
             );
+        }
+    }
+
+    #[test]
+    fn router_corpus_has_no_request_on_the_wrong_model() {
+        for entry in load_corpus().iter().filter(|e| !e.debatable && e.expected.starts_with("model:")) {
+            assert_eq!(routed(&entry.prompt), entry.expected, "[{}] {:?}", entry.id, entry.prompt);
         }
     }
 
@@ -1327,34 +1260,6 @@ mod tests {
         ] {
             assert!(Command::parse(&text).is_none());
             assert_no_reflex(&text);
-        }
-    }
-
-    #[test]
-    fn work_beyond_handling_stays_deep() {
-        for said in [
-            "copia o código porém arruma a indentação",
-            "abre o relatório enquanto eu confiro os totais",
-            "pega o documento para tradução",
-            "salva o código onde ficou o erro",
-            "baixa o relatório com um resumo",
-            "abre o código corrige",
-            "copia o código de validar cpf",
-            "abre o documento e me explica",
-            "abre o documento: preciso de um parecer",
-            "abre o documento?",
-            "lê o relato\u{301}rio",
-            "melhora o co\u{301}digo",
-            "faz uma ana\u{301}lise disso",
-        ] {
-            assert_eq!(routed(said), "model:deep", "{said}");
-        }
-        for said in [
-            "salve o relatório do cliente na pasta de vendas",
-            "baixa o último relatório em PDF",
-            "copie o co\u{301}digo do cupom e cole no campo",
-        ] {
-            assert_eq!(routed(said), "model:fast", "{said}");
         }
     }
 
