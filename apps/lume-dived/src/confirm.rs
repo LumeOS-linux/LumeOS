@@ -26,7 +26,7 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 
 use crate::brake::{Action, Brake, closes_what_was_asked};
 use crate::daemon::{SharedState, as_task, arm_kill_switch, hands_off, refresh_windows, task_gen};
-use crate::actions::{BLIND, BLIND_AND_ENTER, CUTS_SIGNS, ENTER_LEFT, NOTHING_TO_SHOW, UNKNOWN_ENTRY, is_browser, is_left, what_it_does};
+use crate::actions::{CUTS_SIGNS, ENTER_LEFT, NO_NAME, UNKNOWN_TARGET, is_browser, is_left, what_it_does};
 use crate::risk::{self, Kind, Tells};
 use crate::scene::{Element, ObjRef, Scene, SceneClient};
 use crate::times::{self, Part};
@@ -107,8 +107,6 @@ pub struct Subject {
     pub role: String,
     pub name: String,
     pub text: Text,
-    /// Keys for this window, where nobody sees who gets them: until the request ends, or this text and its Enter.
-    pub blind: bool,
     /// `name` is what the model calls it: nothing on the screen says what it is.
     pub guess: bool,
     /// `text` is what is left without the signs that this program would change.
@@ -171,7 +169,6 @@ impl Subject {
             alike: false,
             again: false,
             text: Text::None,
-            blind: false,
             guess: false,
             cut: false,
             app: None,
@@ -274,13 +271,13 @@ pub struct Setting<'a> {
     /// Another one on the screen has the same name.
     pub alike: bool,
     /// What the model calls it, when nobody knows what it is.
-    pub guess: &'a str,
+    pub guess: Option<&'a str>,
 }
 
 impl<'a> Setting<'a> {
     /// Something that nobody describes.
     pub fn new(kind: Kind, window: &'a WmWindow, scene: &'a Scene) -> Self {
-        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: "" }
+        Self { kind, window, scene, element: None, in_page: false, keys: None, near: Vec::new(), heads: Vec::new(), dialog: false, inside: Vec::new(), alike: false, guess: None }
     }
 
     /// Of the text around, what tells why this is asked.
@@ -356,7 +353,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         name: match (at.element, at.kind) {
             (Some(element), _) => element.name.clone(),
             (None, Kind::Close) if at.keys.is_some() => "o que está na frente nessa janela".into(),
-            _ => at.guess.trim().to_string(),
+            _ => at.guess.unwrap_or_default().trim().to_string(),
         },
         keys: at.keys.map(|keys| keys.join("+")),
         about: at.about(),
@@ -370,8 +367,7 @@ pub async fn subject(client: &SceneClient, at: Setting<'_>) -> Result<Subject, S
         again: false,
         alike: at.alike,
         text,
-        blind: false,
-        guess: at.element.is_none() && !at.guess.trim().is_empty(),
+        guess: at.element.is_none() && at.guess.is_some(),
         cut: false,
         app: None,
     })
@@ -579,7 +575,6 @@ struct Inner {
     /// The task that was asked last.
     shown: Option<Shown>,
     /// Where the user let the request type without Dive seeing where the cursor is.
-    typing: Option<Typing>,
     /// The last window that was in front. Nobody is while the HUD has the keyboard.
     front: Option<String>,
 }
@@ -592,20 +587,6 @@ struct Shown {
     acts: usize,
     /// One of them was asked again, because something about it changed.
     again: bool,
-}
-
-/// The one yes that is good for more than one act. It is for text and keys that move around: what sends,
-/// erases, closes or is a password goes by its own rule, whoever has this.
-struct Typing {
-    task: u64,
-    since: Instant,
-    window: String,
-    title: String,
-    page: Page,
-    /// Any text, but no Enter after it.
-    any: bool,
-    /// The one text that goes with its Enter.
-    sends: Option<Text>,
 }
 
 /// The question that is open, if any, and who may answer it.
@@ -657,7 +638,6 @@ impl Desk {
     /// The request ends here. Its question goes now and not when its task wakes up: the next request must not
     /// find it in the way.
     pub fn stop(&self, events: &broadcast::Sender<DaemonEvent>) {
-        self.no_more_typing();
         if let Some(id) = self.close(None) {
             let _ = events.send(DaemonEvent::AskedNoMore { id });
         }
@@ -668,13 +648,6 @@ impl Desk {
         let mut inner = self.inner();
         if let Some(front) = &wm.focused_window {
             inner.front = Some(front.clone());
-        }
-        let holds = |given: &Typing| {
-            let there = wm.windows.iter().any(|w| w.id == given.window && same_title(&w.title, &given.title, false));
-            there && wm.focused_window.as_ref().is_none_or(|front| *front == given.window)
-        };
-        if inner.typing.as_ref().is_some_and(|given| !holds(given)) {
-            inner.typing = None;
         }
     }
 
@@ -695,57 +668,6 @@ impl Desk {
             false => (shown.acts >= MOST_QUESTIONS).then_some(ENOUGH),
         });
         denied.or(enough)
-    }
-
-    /// Whether the user let `task` type blindly in this very window. It ends for good with the request, with a
-    /// stop, and when another window or page comes: one that comes back is asked about again.
-    pub fn may_type(&self, task: u64, in_turn: bool, window: &WmWindow, wants: &Subject) -> bool {
-        let mut inner = self.inner();
-        let holds = inner.typing.as_ref().is_some_and(|given| {
-            given.task == task
-                && (in_turn || given.since.elapsed() < NO_LASTS)
-                && given.window == window.id
-                && same_title(&given.title, &window.title, false)
-                && given.page == wants.page
-        });
-        if !holds {
-            inner.typing = None;
-        }
-        // A yes to the text is none to its Enter, and one to this text is none to another.
-        let given = inner.typing.as_ref();
-        given.is_some_and(|given| if wants.keys.is_none() { given.any } else { wants.text.is_whole() && given.sends.as_ref() == Some(&wants.text) })
-    }
-
-    /// Only once the first of it went out: what changed after the click let nothing in.
-    fn lets_type(&self, task: u64, asked: &Subject) {
-        let enter = asked.keys.is_some();
-        if enter && !asked.text.is_whole() {
-            // An Enter by itself is one act.
-            return;
-        }
-        let mut inner = self.inner();
-        let any = !enter || inner.typing.as_ref().is_some_and(|given| given.task == task && given.any);
-        inner.typing = Some(Typing {
-            any,
-            sends: enter.then(|| asked.text.clone()),
-            task,
-            since: Instant::now(),
-            window: asked.window.clone(),
-            title: asked.title.clone(),
-            page: asked.page.clone(),
-        });
-    }
-
-    /// A yes to a text and its Enter is for one time, whatever came of it.
-    pub fn enter_is_over(&self) {
-        if let Some(given) = &mut self.inner().typing {
-            given.sends = None;
-        }
-    }
-
-    /// Something there may be a terminal.
-    pub fn no_more_typing(&self) {
-        self.inner().typing = None;
     }
 
     fn has_hud(&self) -> bool {
@@ -801,7 +723,6 @@ fn in_portuguese(why: &str) -> Option<&'static str> {
         CHANGED => pt::CHANGED,
         WINDOW_GONE => pt::WINDOW_GONE,
         ASKING => pt::ASKING,
-        NOTHING_TO_SHOW => pt::NOTHING_TO_SHOW,
         _ => return None,
     })
 }
@@ -953,13 +874,6 @@ where
         loop {
             let mut now = match Box::pin(attempt(yes.take())).await? {
                 Try::Done(done) => {
-                    if let Some(asked) = asked.filter(|asked| asked.blind) {
-                        let task = task_gen(shared).await;
-                        let st = shared.lock().await;
-                        if st.may_act(task) {
-                            st.confirm.lets_type(task, &asked);
-                        }
-                    }
                     return Ok(done);
                 }
                 Try::Asks(now) => now,
@@ -1001,33 +915,6 @@ pub fn closing(st: &SharedState, action: &WmAction, by_user: bool) -> Result<Opt
         return Ok(None);
     }
     Ok(Some(Subject { private, role: "window".into(), name: "a janela toda".into(), ..Subject::of_window(Kind::Close, window) }))
-}
-
-/// Keys that would go to `window`, where nobody sees who gets them: any text until the request ends or, with
-/// `enter`, `typed` and its Enter. `does` is what the user ordered that Enter for, when it is never taken back.
-pub async fn blind(client: &SceneClient, window: &WmWindow, scene: &Scene, typed: Option<&str>, enter: bool, does: Option<Kind>) -> Result<Subject, String> {
-    let page = match scene.elements.iter().find(|e| e.page.is_some()) {
-        Some(any) => {
-            let found = client.addresses(any).await.map_err(|_| PAGE_SILENT)?.unwrap_or_default();
-            Page::from_addresses(found.last().map_or(&[], std::slice::from_ref))
-        }
-        None if is_browser(&window.app_id) => Page::Unknown,
-        None => Page::None,
-    };
-    let about = match does {
-        Some(Kind::Pay | Kind::Buy) => pt::BLIND_PAYS,
-        Some(Kind::Erase) => pt::BLIND_ERASES,
-        Some(Kind::Account | Kind::LetIn) => pt::BLIND_LETS,
-        _ => "",
-    };
-    Ok(Subject {
-        blind: true,
-        page,
-        keys: enter.then(|| "Enter".into()),
-        text: typed.filter(|_| enter).map(only_text).unwrap_or_default(),
-        about: about.into(),
-        ..Subject::of_window(does.unwrap_or(Kind::Other), window)
-    })
 }
 
 /// `text`, which goes into `window` without the signs that its program would change.
@@ -1074,12 +961,12 @@ fn left_for_them(why: String, subject: &Subject) -> String {
     }
     let what = match subject.kind {
         _ if subject.cut => CUTS_SIGNS,
-        Kind::Other if subject.blind && subject.keys.is_some() => BLIND_AND_ENTER,
-        Kind::Other if subject.blind => BLIND,
-        Kind::Other if subject.object.is_none() && subject.keys.is_none() => UNKNOWN_ENTRY,
+        Kind::Other if subject.guess => UNKNOWN_TARGET,
         kind => what_it_does(risk::Verdict::Ask(kind)).unwrap_or_default(),
     };
-    is_left(what) + OPEN_IT
+    // As without a question: what the model reads ends with why the click has to be asked about.
+    let unnamed = if subject.guess { format!(". {NO_NAME}") } else { String::new() };
+    is_left(what) + &unnamed + OPEN_IT
 }
 
 /// What the compositor says is in front now.
@@ -1264,11 +1151,9 @@ fn question(id: u64, subject: &Subject) -> Question {
     }
     // A button that closes is a click like any other, and has a name of its own.
     let closes = subject.kind == Kind::Close && (subject.keys.is_some() || subject.role == "window");
-    let window = subject.blind || closes;
     Question {
         does: match subject.kind {
             _ if subject.cut => Does::CutSigns,
-            _ if subject.blind => Does::TypeBlind,
             Kind::Pay => Does::Pay,
             Kind::LetIn => Does::LetIn,
             // What it does is no more than the model says of it.
@@ -1278,7 +1163,7 @@ fn question(id: u64, subject: &Subject) -> Question {
             _ => Does::Press,
         },
         guess: subject.guess,
-        what: match window {
+        what: match closes {
             _ if subject.cut => program_of(&subject.app_id).into(),
             true if subject.private => String::new(),
             true => quoted(&subject.title, TITLE_MAX),
@@ -1384,7 +1269,6 @@ pub(crate) mod tests {
             gains: Vec::new(),
             alike: false,
             again: false,
-            blind: false,
             guess: false,
             cut: false,
             app: None,
@@ -1546,88 +1430,6 @@ pub(crate) mod tests {
         assert_eq!((done, room.sent()), (Err(NO_ANSWER.into()), 0));
     }
 
-    #[tokio::test]
-    async fn a_yes_to_the_keyboard_is_for_one_window_of_one_request() {
-        let mut room = room("blind").await;
-        let shared = Arc::clone(&room.shared);
-        let blind = Subject { blind: true, page: Page::None, object: None, ..delete_album() };
-        let window = |id: &str, title: &str| WmWindow { id: id.into(), title: title.into(), ..WmWindow::default() };
-        let here = window(&blind.window, &blind.title);
-        let task = task_gen(&shared).await;
-        for go in [false, true] {
-            // a no is for the request, so the yes comes in another one
-            let asks = Subject { ..blind.clone() };
-            let user = async {
-                let (question, answer) = room.asked().await;
-                assert!(question.line().starts_with("Uso o teclado em «") && question.line().contains("até o fim deste pedido"));
-                answer.send(go).unwrap();
-            };
-            assert!(!shared.lock().await.confirm.may_type(task, true, &here, &blind));
-            if go {
-                shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
-            }
-            let (done, ()) = tokio::join!(act(&shared, vec![Some(asks)]), user);
-            assert_eq!(done.is_ok(), go, "{done:?}");
-        }
-        let desk = shared.lock().await.confirm.clone();
-        let task = task + 1;
-        let may = |task: u64, window: &WmWindow, page: &Page| desk.may_type(task, true, window, &Subject { page: page.clone(), ..blind.clone() });
-        assert!(may(task, &here, &Page::None), "the yes counts once its first act went out");
-        // it lets nothing else out: the door still wants a yes of its own for an act
-        assert!(allows(Some(&delete_album()), None).is_err());
-        // what an editor and a page count in front of the title is no other window
-        assert!(may(task, &window(&blind.window, "*(2) Fotos"), &Page::None));
-        // a new request, another window, another title and another page end it, also for who comes back
-        let elsewhere = [
-            (task + 1, here.clone(), Page::None),
-            (task, window("other", &blind.title), Page::None),
-            (task, window(&blind.window, "bash"), Page::None),
-            (task, here.clone(), Page::Unknown),
-        ];
-        for (other, window, page) in elsewhere {
-            desk.lets_type(task, &blind);
-            assert!(may(task, &here, &Page::None));
-            assert!(!may(other, &window, &page));
-            assert!(!may(task, &here, &Page::None), "{window:?} came between");
-        }
-        // the compositor tells of another window, and nobody typed meanwhile
-        let shows = |front: Option<&str>, title: &str| WmState {
-            windows: vec![window(&blind.window, title), window("2", "x")],
-            focused_window: front.map(str::to_string),
-            ..WmState::default()
-        };
-        for (state, stays) in [
-            (shows(None, "Fotos"), true),
-            (shows(Some("1"), "* Fotos"), true),
-            (shows(Some("2"), "Fotos"), false),
-            (shows(None, "bash"), false),
-            (WmState::default(), false),
-        ] {
-            desk.lets_type(task, &blind);
-            desk.sees(&state);
-            assert_eq!(may(task, &here, &Page::None), stays, "{state:?}");
-        }
-        desk.lets_type(task, &blind);
-        desk.no_more_typing();
-        assert!(!may(task, &here, &Page::None), "a terminal showed up");
-        desk.lets_type(task, &blind);
-        shared.lock().await.cancel_turn_and_drop_lease(lume_dive_core::protocol::DivePhase::Idle, None);
-        assert!(!may(task, &here, &Page::None), "stopped");
-    }
-
-    #[tokio::test]
-    async fn a_yes_to_the_keyboard_whose_act_did_not_go_out_lets_nothing_in() {
-        let mut room = room("blind-changed").await;
-        let shared = Arc::clone(&room.shared);
-        let blind = Subject { blind: true, page: Page::None, ..delete_album() };
-        let user = async { room.asked().await.1.send(true).unwrap() };
-        let other = Subject { window: "2".into(), ..blind.clone() };
-        let (done, ()) = tokio::join!(act(&shared, vec![Some(blind.clone()), Some(other)]), user);
-        assert_eq!(done, Err(CHANGED.into()));
-        let here = WmWindow { id: blind.window.clone(), title: blind.title.clone(), ..WmWindow::default() };
-        assert!(!room.desk.may_type(task_gen(&shared).await, true, &here, &blind));
-    }
-
     #[test]
     fn a_count_or_a_mark_in_the_title_is_no_other_window() {
         for (a, b) in [("Inbox", "(1) Inbox"), ("(3) Inbox", "(12+) Inbox"), ("nota", "*nota"), ("nota", "nota *"), ("nota", "● nota"), ("(1)", "(1)"),
@@ -1781,7 +1583,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_user_reads_every_refusal_in_portuguese() {
-        for why in [NO_ANSWER, SAID_NO, NOT_ASKED, NO_HUD, ENOUGH, TOO_LONG, PAGE_SILENT, TAKEN_BACK, CHANGED, WINDOW_GONE, ASKING, NOTHING_TO_SHOW] {
+        for why in [NO_ANSWER, SAID_NO, NOT_ASKED, NO_HUD, ENOUGH, TOO_LONG, PAGE_SILENT, TAKEN_BACK, CHANGED, WINDOW_GONE, ASKING] {
             let said = for_the_user(why).expect(why);
             assert!(said.chars().count() <= 70 && !said.contains("refused"), "{said}");
         }

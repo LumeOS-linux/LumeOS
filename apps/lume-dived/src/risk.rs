@@ -101,7 +101,7 @@ pub struct Around<'a> {
 /// Typing one is the only thing here that is the user's alone. The login that they ask for comes with
 /// its own rules, and changes this one line.
 const PASSWORD: &str = "typing a password";
-const TYPES_PASSWORD: Verdict = Verdict::Never(PASSWORD);
+pub const TYPES_PASSWORD: Verdict = Verdict::Never(PASSWORD);
 
 // `*` ends a word that goes on in any way.
 
@@ -705,28 +705,26 @@ fn wants_to_pay(asked: &str) -> bool {
     })
 }
 
-/// Whether the Enter after a text may go where nobody sees what it sends. `None` when the request only says to
-/// write; an act that is never taken back is for the user.
-pub fn enter_unseen(asked: &str) -> Option<Verdict> {
-    let ordered = |verbs: &[&str]| {
-        clauses(asked).iter().any(|clause| {
-            let words: Vec<&str> = clause.split_whitespace().collect();
-            !words.iter().any(|w| NO.contains(w)) && (0..words.len()).any(|at| has(&format!(" {} ", words[at]), verbs) && orders(&words, at))
-        })
-    };
-    if wants_to_pay(asked) {
-        return Some(Verdict::Ask(Kind::Pay));
-    }
-    if ordered(ERASING) || ordered(ENDING) {
-        return Some(Verdict::Ask(Kind::Erase));
-    }
-    if is_ordered(asked, &["autoriz*", "aprov*", "aceit*", "authoriz*", "approv*", "accept*"]) {
-        return Some(Verdict::Ask(Kind::Account));
-    }
-    let said = plain(&clauses(asked).join(" "));
-    let presses = has(&said, &["enter"]) && !has(&said, &["nao", "sem", "not", "without", "don"]);
-    let searches = is_ordered(asked, &["busca", "buscar", "busque", "pesquis*", "procur*", "search", "find", "google"]);
-    (presses || searches || ordered(SENDING)).then_some(Verdict::Free)
+/// Whether the request is to write something into this window, which does not say what is in it: one it was made in, or
+/// one that it names.
+pub fn is_asked_to_write(asked: &str, app_id: &str, title: &str, in_front: bool) -> bool {
+    const WRITES: &[&str] = &["escrev*", "digit*", "preench*", "anot*", "coloc*", "bota", "bote", "poe", "ponha", "cola", "cole", "redig*", "write", "type", "fill", "put", "note", "enter"];
+    const LOOKS: &[&str] = &["busca", "buscar", "busque", "pesquis*", "procur*", "search", "find", "google"];
+    const NO_NAMES: &[&str] = &["org", "com", "net", "app", "desktop", "janela", "window", "the", "para", "uma", "que"];
+    let said = plain(asked);
+    let names = || [app_id, title].iter().any(|text| plain(text).split_whitespace().any(|word| word.chars().count() > 2 && !NO_NAMES.contains(&word) && has(&said, &[word])));
+    let orders = is_ordered(asked, WRITES) || is_ordered(asked, LOOKS) || clauses(asked).iter().any(|clause| {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        !words.iter().any(|w| NO.contains(w)) && (0..words.len()).any(|at| has(&format!(" {} ", words[at]), SENDING) && orders(&words, at))
+    });
+    orders && (in_front || names())
+}
+
+/// Whether anything tells that a window which does not say what is in it takes a password now: its name, its title or
+/// the request.
+pub fn tells_of_a_password(asked: &str, app_id: &str, title: &str) -> bool {
+    const ASKS: &[&str] = &["login", "log in", "sign in", "entrar", "iniciar sessao", "autentic*", "authentic*", "desbloquear", "unlock", "keyring", "chaveiro", "pinentry", "polkit", "askpass", "credentials", "passkey"];
+    [app_id, title].iter().any(|text| has(&plain(text), ASKS) || has(&plain(text), CREDENTIAL)) || has(&plain(asked), CREDENTIAL)
 }
 
 /// Whether the request orders to save.
@@ -735,15 +733,6 @@ pub fn saves(asked: &str) -> bool {
         let words: Vec<&str> = clause.split_whitespace().collect();
         !words.iter().any(|w| NO.contains(w) || *w == "sem" || *w == "without") && words.iter().any(|w| ["salva", "salve", "salvar", "grava", "grave", "gravar", "guarda", "guarde", "guardar", "save"].contains(w))
     })
-}
-
-/// Whether to press Enter is all that the request says.
-pub fn is_enter_alone(asked: &str) -> bool {
-    const PRESSES: &[&str] = &["aperta", "aperte", "apertar", "pressiona", "pressione", "pressionar", "tecla", "tecle", "teclar", "da", "de", "dar", "bate", "bata", "press", "hit"];
-    const AROUND: &[&str] = &["o", "um", "a", "no", "na", "tecla", "enter", "dive", "por", "favor", "agora", "ai", "pra", "mim", "the", "key", "please", "now"];
-    let said = plain(asked);
-    let words = Vec::from_iter(said.split_whitespace());
-    words.contains(&"enter") && words.iter().any(|w| PRESSES.contains(w)) && words.iter().all(|w| PRESSES.contains(w) || AROUND.contains(w))
 }
 
 /// Whether a row is a way to pay with its price, for who wants to pay: "Visa final 1234, R$ 20 à vista".
@@ -1374,21 +1363,6 @@ fn talked(text: &str) -> u8 {
         Kind::Erase | Kind::Buy | Kind::Pay | Kind::LetIn => 4,
     });
     weight.max().unwrap_or_else(|| u8::from(has(&said, WARNS)))
-}
-
-/// Whether what the model calls something in a menu says which entry it is. "A segunda opção" does not.
-pub fn says_which(said: &str) -> bool {
-    const PLACES: &[&str] = &[
-        "menu", "opcao", "opcoes", "option", "options", "item", "itens", "items", "entrada", "entry", "botao", "button", "icone", "icon", "contexto", "context", "de", "do", "da", "no", "na", "of", "in", "aqui", "ali", "here", "there", "isso", "isto",
-        "this", "that", "primeira", "primeiro", "segunda", "segundo", "terceira", "terceiro", "quarta", "quarto", "ultima", "ultimo", "first", "second", "third", "fourth", "last", "linha", "row", "ponto", "point", "lugar", "place", "um", "uma", "an",
-        "que", "usuario", "user", "pediu", "asked", "clique", "click", "em", "on", "coisa", "thing", "algo", "something", "alvo", "target", "os", "as", "the",
-    ];
-    plain(said).split_whitespace().any(|word| word.chars().filter(|c| c.is_alphabetic()).count() > 1 && !PLACES.contains(&word))
-}
-
-/// Whether what the model calls something is a menu, or what opens one.
-pub fn opens_menu(said: &str) -> bool {
-    has(&plain(said), &["menu", "menus", "opcoes", "options", "mais", "more", "tres pontos", "three dots", "hamburguer", "hamburger", "contexto", "context"]) || ["⋮", "⋯", "☰", "…", "..."].iter().any(|dots| said.contains(dots))
 }
 
 /// Whether the user told to press exactly this name: "clica em Salvar", "aperte o botão Gerar relatório".

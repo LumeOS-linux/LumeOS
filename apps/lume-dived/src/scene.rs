@@ -289,6 +289,9 @@ pub struct Scene {
     /// The app was asked and has no tree at all. Empty for any other reason, such as a reading that took too
     /// long, says nothing of the app.
     pub no_tree: bool,
+    /// There is a page with something in it, also when nothing in it can be operated, as with a drawing.
+    #[serde(skip)]
+    pub has_page: bool,
     /// The page is still arriving, so what is listed may be the old page or half of the new one.
     pub loading: bool,
     pub build_ms: u64,
@@ -341,6 +344,7 @@ impl Scene {
             build_ms: 0,
             frame: None,
             toolkit: None,
+            has_page: false,
         }
     }
 
@@ -456,6 +460,11 @@ impl Scene {
     /// Whether the app has a window on the accessibility bus.
     pub fn describes_itself(&self) -> bool {
         self.frame.is_some()
+    }
+
+    /// Whether the app says that it shows pages, as a browser and programs made of one do.
+    pub fn is_web(&self) -> bool {
+        matches!(self.toolkit.as_deref(), Some("Chromium" | "Gecko"))
     }
 
     /// The field that has the keyboard, if the app says so.
@@ -661,7 +670,7 @@ impl SceneClient {
 
     /// Whether there is an app to ask, see [`Self::connection`]. A test may only describe its screen.
     #[cfg(test)]
-    async fn has_app(&self) -> bool {
+    pub(crate) async fn has_app(&self) -> bool {
         self.inner.lock().await.conn.is_some()
     }
 
@@ -771,6 +780,7 @@ impl SceneClient {
         let note = elements.is_empty().then(|| "tree has no interactive elements".to_string());
         let browser = chromium || toolkit.as_deref() == Some("Gecko");
         let busy = join_all(pages.iter().map(|page| read_states(&conn, page))).await;
+        let filled = join_all(pages.iter().map(|page| children(&conn, page))).await;
         let loading = busy.into_iter().flatten().any(|s| s >> STATE_BUSY & 1 == 1)
             || browser && elements.iter().any(is_stop_button);
         Ok(Scene {
@@ -784,6 +794,7 @@ impl SceneClient {
             no_tree: false,
             loading,
             build_ms: 0,
+            has_page: filled.into_iter().any(|kids| !kids.is_empty()),
             frame: Some(frame),
             toolkit,
         })

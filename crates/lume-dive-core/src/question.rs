@@ -29,8 +29,6 @@ pub enum Does {
     Pay,
     /// A press that gives another app access.
     LetIn,
-    /// Typing until the end of the request, in a window that does not say where the cursor is.
-    TypeBlind,
     /// A program changes emoji into other signs: the text goes without them.
     CutSigns,
     /// In an app of LumeOS, which describes nothing it shows: the question says what is not known.
@@ -145,12 +143,8 @@ pub mod pt {
     pub const TAKEN_BACK: &str = "Parei antes da sua resposta.";
     pub const CHANGED: &str = "Não fiz: a tela mudou depois do seu sim.";
     pub const WINDOW_GONE: &str = "Não fiz: a janela já fechou.";
-    pub const BLIND_PAYS: &str = "Isso pode pagar, e não consegui ler quanto nem para quem.";
     pub const LOSES: &str = "O que não foi salvo se perde.";
-    pub const BLIND_ERASES: &str = "Isso pode apagar.";
-    pub const BLIND_LETS: &str = "Isso pode mudar uma conta ou um acesso.";
     pub const ASKING: &str = "Estou esperando a sua resposta.";
-    pub const NOTHING_TO_SHOW: &str = "Não fiz: não sei o que há nesse ponto da tela.";
 
     pub fn line(question: &Question) -> String {
         // Whoever asks refuses a name that is longer than its kind may be; none is cut here.
@@ -160,19 +154,6 @@ pub mod pt {
         }
         if question.does == Does::CutSigns {
             return format!("{what} troca emoji. Escrevo sem: «{}»?", quoted(question.text.as_deref().unwrap_or_default(), FORM_MAX));
-        }
-        if question.does == Does::TypeBlind {
-            let site = question.site.last().map(|host| format!(" · {}", quoted(host, usize::MAX))).unwrap_or_default();
-            let place = if what.is_empty() { "nesta janela".into() } else { format!("em «{what}»") };
-            let about = Some(quoted(&question.near, TEXT_MAX)).filter(|near| !near.is_empty()).map(|near| format!(" {near}")).unwrap_or_default();
-            if let Some(keys) = &question.keys {
-                let keys = quoted(keys, TITLE_MAX);
-                return match &question.text {
-                    Some(text) => format!("Escrevo «{}» e aperto {keys} {place}?{about}{site}", quoted(text, FORM_MAX)),
-                    None => format!("Aperto {keys} {place}? Não consigo ver o que está escrito.{about}{site}"),
-                };
-            }
-            return format!("Uso o teclado {place} até o fim deste pedido? Não consigo ver onde está o cursor.{site}");
         }
         let named = |none: &str| if what.is_empty() { none.to_string() } else { format!("«{what}»") };
         let keys = question.keys.as_deref().map(|keys| quoted(keys, TITLE_MAX));
@@ -190,6 +171,7 @@ pub mod pt {
                 _ => format!("Envio o que está em {}", named("um campo sem nome")),
             },
             (_, Some(keys)) => format!("Aperto {keys} em {}", named("algo sem nome")),
+            (_, None) if question.guess && what.is_empty() => "Clico num ponto da tela".into(),
             (_, None) if question.guess => format!("Clico no que o modelo chama de «{what}»"),
             (does, None) => {
                 let inside = Some(quoted(&question.inside, TEXT_MAX)).filter(|inside| !inside.is_empty());
@@ -221,7 +203,7 @@ pub mod pt {
             [site] => format!(" · {}", host(site)),
             [frame, .., page] => format!(" · {}, dentro de {}", host(frame), host(page)),
         };
-        let unseen = if question.guess { " Não consigo ler o que há ali." } else { "" };
+        let unseen = if question.guess { " Não sei o nome do botão." } else { "" };
         let loses = if question.loses { format!(" {LOSES}") } else { String::new() };
         format!("{act}{near}?{loses}{unseen}{site}")
     }
@@ -366,9 +348,6 @@ mod tests {
         let close = Question { does: Does::Close, in_page: false, site: Vec::new(), ..press("Conta") };
         assert_eq!(close.line(), "Fecho a janela «Conta»?");
         assert_eq!(Question { loses: true, ..close.clone() }.line(), "Fecho a janela «Conta»? O que não foi salvo se perde.");
-        let blind = Question { does: Does::TypeBlind, ..close.clone() };
-        assert_eq!(blind.line(), "Uso o teclado em «Conta» até o fim deste pedido? Não consigo ver onde está o cursor.");
-        assert_eq!(Question { what: String::new(), ..blind }.line(), "Uso o teclado nesta janela até o fim deste pedido? Não consigo ver onde está o cursor.");
         let keys = Question { keys: Some("ctrl+w".into()), ..close };
         assert_eq!(keys.line(), "Aperto ctrl+w e fecho «Conta»?");
         assert_eq!(Question { what: String::new(), ..keys }.line(), "Aperto ctrl+w e fecho o que está na frente?");

@@ -426,8 +426,8 @@ impl Kept {
 async fn enter_after(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, typed: Typed, enter: Option<DiveInputOp>, window: &Pinned) -> Result<(), String> {
     // What was in doubt before it may still be there, and would go along: seen to be there is not seen to be alone.
     let doubted = hand.unsure_text || shared.lock().await.holds_enter();
-    let may = enter_may_follow(typed, BLIND_ENTER) && (typed.alone || !doubted);
-    trace::emit("enter.judged", json!({ "read": typed.read, "no_tree": typed.no_tree, "letters": typed.letters, "may": may, "asked": enter.is_some() }));
+    let may = enter_may_follow(typed) && (typed.alone || !doubted);
+    trace::emit("enter.judged", json!({ "read": typed.read, "ruled": typed.ruled, "letters": typed.letters, "may": may, "asked": enter.is_some() }));
     hand.unsure_text = !may;
     shared.lock().await.text_is_unsure(!may);
     match enter {
@@ -1136,10 +1136,6 @@ const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here 
      If the user asked for lines, a list or paragraphs, do NOT put it all in one line: answer that it could not be written \
      here. Only when they did not, write it without line breaks";
 
-/// Whether Enter may also go where nothing on the screen can be read. The rule of the 22nd of December:
-/// it stands while no letter is ever missing there. With `false`, only a text that was read is sent.
-const BLIND_ENTER: bool = true;
-
 /// What is known of a text that was typed, before Enter sends it.
 #[derive(Debug, Clone, Copy)]
 struct Typed {
@@ -1147,16 +1143,16 @@ struct Typed {
     read: bool,
     /// And nothing else is: it took the place of what was there, or there was nothing.
     alone: bool,
-    /// The window has no accessibility at all. One that was slow to answer has.
-    no_tree: bool,
+    /// It is in a program with a rule of its own, which judges the Enter: see [`has_rule`].
+    ruled: bool,
     letters: usize,
 }
 
-/// The one place that decides whether Enter may follow a text: when all of it is in sight, or, in a window
-/// that says nothing of itself, when it is short. A key that lume-comp did not confirm is an error before
-/// this, and the Enter goes to the window the text went to, or to none.
-fn enter_may_follow(typed: Typed, blind: bool) -> bool {
-    typed.read || blind && typed.no_tree && typed.letters < LONG
+/// The one place that decides whether Enter may follow a text: when all of it is in sight. A short one also in a program
+/// with a rule of its own. A key that lume-comp did not confirm is an error before this, and the Enter goes to the
+/// window the text went to, or to none.
+fn enter_may_follow(typed: Typed) -> bool {
+    typed.read || typed.ruled && typed.letters < LONG
 }
 
 /// Another window took the keyboard, and the text is in the one before.
@@ -1567,6 +1563,21 @@ fn holds_signs(shown: &str, before: Option<&str>, wanted: &str, replaced: bool) 
         && count(shown, CUT) <= count(old, CUT) + count(wanted, CUT)
 }
 
+/// Begins the line of a text that went into a window which shows no field, before the name of its program.
+pub const UNSEEN_IN: &str = "typed the text unseen in ";
+
+/// The program of a window as people call it: "org.mozilla.Thunderbird" is "Thunderbird".
+async fn program_of(shared: &Arc<Mutex<SharedState>>, window: &str) -> String {
+    let app = shared.lock().await.wm_state.windows.iter().find(|w| w.id == window).map(|w| w.app_id.clone()).unwrap_or_default();
+    let last = app.rsplit('.').next().unwrap_or_default().to_string();
+    let mut letters = last.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or(last)
+}
+
+async fn is_ruled(shared: &Arc<Mutex<SharedState>>, window: &str) -> bool {
+    shared.lock().await.wm_state.windows.iter().any(|w| w.id == window && has_rule(w))
+}
+
 fn typed_line(submit: bool, read: bool) -> String {
     let done = if submit { "typed the text and pressed Enter" } else { "typed the text" };
     if read { done.into() } else { format!("{done}, but it was not read back: check with dive_look") }
@@ -1653,14 +1664,6 @@ impl Keyboard {
     }
 }
 
-/// Whether the window `id` has no accessibility at all, and not only a slow one.
-async fn has_no_tree(shared: &Arc<Mutex<SharedState>>, id: &str) -> bool {
-    let latest = { shared.lock().await.scene_client.clone() }.latest().await;
-    #[cfg(test)]
-    let latest = tests::screen().or(latest);
-    latest.is_some_and(|scene| scene.no_tree && scene.window_id == id)
-}
-
 /// Whether an element has the keyboard and takes no text. A scene lists only what can be operated, so
 /// that is a button, a link, an item of a menu: never the page itself.
 fn is_no_place_for_text(element: &Element) -> bool {
@@ -1740,14 +1743,6 @@ struct Meant {
     field: Option<Element>,
     /// The user said this very shortcut, and no model came between.
     by_user: bool,
-    /// Text for a window that says nothing of itself, with the Enter that the user ordered, or that Enter.
-    sends: bool,
-    /// All of that text, when an Enter comes with it.
-    text: Option<String>,
-    /// What the user ordered that Enter for, when that is asked about whatever they said before.
-    does: Option<Kind>,
-    /// That Enter is asked about.
-    asks: bool,
     /// Text for what was clicked right before, which the app does not list.
     clicked: bool,
     /// The pointer moved since anything was read, so nothing read before that counts any more.
@@ -1781,10 +1776,6 @@ pub const ACTS_ON_SELECTION: &str = "refused: outside a text field this key eras
      Tell the user that it is left for them";
 pub const NOTHING_KNOWN_THERE: &str = "refused: no known element is at that point, so nothing was clicked. Look again and give the \
      step an `element`";
-pub const WHICH_ENTRY: &str = "refused: a menu may be open there, so nothing was clicked. Look at it with dive_look and give the \
-     step the `name` of the entry, as it is written";
-/// What the user is asked when nobody can say what an entry does.
-pub const UNKNOWN_ENTRY: &str = "an entry of a menu, and nobody can say which one";
 pub const TARGET_CHANGED: &str = "refused: the target changed or went away since the screen was read, so nothing was clicked. Look \
      again and choose from the new list";
 pub const NOT_THIS_SHORTCUT: &str = "refused: the Dive does not press this shortcut. Click on the screen instead";
@@ -1852,13 +1843,9 @@ pub(crate) async fn gate(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], 
     // On the heap: what it keeps while it waits is large, and it stands at the bottom of every caller.
     let outcome = Box::pin(gated(shared, ops, only, &meant, again)).await;
     if let Err(why) = &outcome {
-        if why == TERMINAL_IN_PAGE {
-            // A yes to the keyboard was for what was no terminal then.
-            shared.lock().await.confirm.no_more_typing();
-        }
         trace::emit("input.refused", json!({ "why": why }));
     }
-    outcome.map(|Found { asks, told, menu }| Seen { window, moves: only_moves(ops), asks, told, menu, looked: Instant::now() })
+    outcome.map(|Found { asks, told }| Seen { window, moves: only_moves(ops), asks, told, looked: Instant::now() })
 }
 
 /// Whether a click at `point` hits `element` and nothing else. An app that does not say what is there is
@@ -1888,8 +1875,6 @@ async fn gate_ahead(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only:
 /// The user is asked about one thing at a time, and what they said yes to is all that goes out.
 const ONE_AT_A_TIME: &str = "refused: a step that erases, sends, buys, or that the Dive does not know goes in a batch of its own. \
      Nothing was done";
-pub const NOTHING_TO_SHOW: &str = "refused: nothing describes what is at that point, so the user could not be shown what would be \
-     erased, sent or bought. It was not done; tell the user that it is left for them";
 /// That a batch was looked at and may go out, to the window that was in front then. Only [`gate`]
 /// makes one.
 #[derive(Debug)]
@@ -1900,8 +1885,6 @@ pub(crate) struct Seen {
     pub(crate) asks: Option<Subject>,
     /// Buttons that go out because the user named them, which counts once.
     pub(crate) told: Vec<String>,
-    /// The window where a press may have opened a menu that nobody describes.
-    pub(crate) menu: Option<String>,
     /// When the last look ended.
     pub(crate) looked: Instant,
 }
@@ -2042,13 +2025,19 @@ fn has_letter(keys: &[String], letter: &str) -> bool {
     key_names(keys).is_some_and(|names| names.len() == 2 && names.iter().any(|k| k == "ctrl") && names.iter().any(|k| k == letter))
 }
 
-/// What the user is asked, before keys go where the Dive cannot see who gets them.
-pub const BLIND: &str = "keys to a program that does not say what has the keyboard";
-pub const BLIND_AND_ENTER: &str = "a text and its Enter to a program that does not say what has the keyboard";
+/// Where a page does not say whether what has the keyboard is a terminal.
+pub const MAY_RUN: &str = "refused: this may be a terminal inside a page, where a key runs or stops something, so none is pressed there. Scroll or click instead";
+/// Into a window that does not say what is in it only what the user wants there is written.
+pub const NOT_ASKED_FOR: &str = "refused: this window does not say what is in it, so the Dive writes there only what the user asked to write in it";
 
 /// Refuses keys that would go to a terminal: to `field`, or to one that is too small to be listed.
 /// `true` when nobody can tell, in a window where it could be one.
 async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Element>) -> Result<bool, String> {
+    // Where a test has no app to ask, what is there is no terminal, unless the test is about that.
+    #[cfg(test)]
+    if !tests::TERMINAL_UNTOLD.get() && !client.has_app().await {
+        return Ok(false);
+    }
     let listed = async {
         match field {
             Some(field) if client.wait_focused(field, Duration::ZERO).await => Some(tokio::join!(client.terminal(field), client.in_page(field))),
@@ -2065,64 +2054,114 @@ async fn may_be_terminal(client: &SceneClient, scene: &Scene, field: Option<&Ele
     }
 }
 
-/// In a program that says nothing of itself, after a press that may have opened a menu: the model has to say
-/// which entry it clicks. It is asked once, and then the user is: `true`.
-async fn entry_of_menu(shared: &Arc<Mutex<SharedState>>, window: &str, said: &str) -> Result<bool, String> {
-    let mut st = shared.lock().await;
-    if st.blind_menu.as_deref() != Some(window) || risk::says_which(said) {
-        return Ok(false);
-    }
-    let asked = format!("{WHICH_ENTRY} {window}");
-    if st.turn_guard.told.contains(&asked) {
-        return Ok(true);
-    }
-    st.turn_guard.told.push(asked);
-    Err(WHICH_ENTRY.into())
+/// Whether a window shows pages: a browser, or a program made of one, as those of Electron are. The file it runs
+/// tells, and where nobody can read which one that is, a window without a tree passes for one.
+fn shows_pages(w: &WmWindow, scene: &Scene) -> bool {
+    is_browser(&w.app_id) || scene.is_web() || is_chromium(w) || !scene.describes_itself() && std::fs::read_link(format!("/proc/{}/exe", w.pid)).is_err()
 }
 
-/// What the user has to be asked before `ops` go to `front`, where nobody sees who gets them. `None`: they said
-/// yes to it already.
-async fn ask_blind(shared: &Arc<Mutex<SharedState>>, client: &SceneClient, front: &WmWindow, scene: &Scene, meant: &Meant) -> Result<Option<Subject>, String> {
-    let subject = confirm::blind(client, front, scene, meant.text.as_deref(), meant.sends, meant.does).await?;
-    let task = task_gen(shared).await;
-    let st = shared.lock().await;
-    #[cfg(test)]
-    if tests::is_agreed(&st.turn_guard.told, &front.id, meant) {
-        return Ok(None);
-    }
-    Ok((!st.confirm.may_type(task, st.active_cancel.is_some(), front, &subject)).then_some(subject))
+/// Whether a window says nothing of what is in it: it has no tree, or an empty one, or, where it shows pages, only the
+/// bars around the page. Not one of a program with a rule of its own.
+pub(crate) fn hides_its_page(front: &WmWindow, scene: &Scene) -> bool {
+    let bars_only = || !scene.elements.is_empty() && !scene.elements.iter().any(|e| e.page.is_some()) && shows_pages(front, scene);
+    scene.window_id == front.id && !scene.has_page && (matches!(Keyboard::of(scene), Keyboard::Untold) || bars_only()) && !has_rule(front)
 }
 
-/// What an Enter that is a step of its own needs in a window that says nothing of itself. After a text it is as the
-/// one of that text, see [`risk::enter_unseen`]. Without one the user has to have asked for this key and nothing
-/// else, which counts once, or is asked.
-async fn blind_enter_alone(shared: &Arc<Mutex<SharedState>>, after_text: bool) -> Result<Meant, String> {
-    const GIVEN: &str = "the Enter that was asked for";
-    let asked = { shared.lock().await.asked.clone() };
-    let order = risk::enter_unseen(&asked);
-    let does = order.and_then(kind_of);
-    if after_text && order.is_none() {
-        return Err(CHECK_BEFORE_ENTER.into());
-    }
-    let mut free = after_text;
-    if risk::is_enter_alone(&asked) && !free {
+/// How long a page gets that may only be slow, once in a request. The tree of a browser that has just opened was
+/// there after 17 ms.
+const PAGE_COMES: Duration = Duration::from_millis(600);
+
+/// The window as it is once its page describes itself, or after [`PAGE_COMES`].
+async fn wait_for_page(shared: &Arc<Mutex<SharedState>>, wm: &WmState, front: &WmWindow, scene: Arc<Scene>) -> Arc<Scene> {
+    let waited = format!("the page of {} was waited for", front.id);
+    {
         let told = &mut shared.lock().await.turn_guard.told;
-        free = !told.iter().any(|told| told == GIVEN);
-        if free {
-            told.push(GIVEN.into());
+        if !hides_its_page(front, &scene) || told.contains(&waited) {
+            return scene;
         }
+        told.push(waited);
     }
-    Ok(Meant { sends: true, does, asks: !free || does.is_some(), ..Meant::default() })
+    let began = Instant::now();
+    let mut scene = scene;
+    while hides_its_page(front, &scene) && began.elapsed() < PAGE_COMES {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        scene = read_scene(shared, wm).await;
+    }
+    trace::emit("page.waited", json!({ "ms": began.elapsed().as_millis() as u64, "hidden": hides_its_page(front, &scene) }));
+    scene
 }
 
-/// What a verdict asks about.
-fn kind_of(verdict: Verdict) -> Option<Kind> {
-    if let Verdict::Ask(kind) = verdict { Some(kind) } else { None }
+/// Where nobody describes the page no button is pressed, by a click or by a key: a question with the wrong name in it
+/// protects nobody. To write and to scroll goes on.
+pub(crate) const NO_PAGE: &str = "refused: the Dive cannot see the buttons there, so it neither clicks nor presses Enter or Space. Do not try it another way";
+/// Ends such a refusal, for the model and for `daemon::not_done`.
+pub(crate) const NO_BUTTONS: &str = "This window does not say where its buttons are";
+/// The same where it is known what brings them back, see [`was_open_before`].
+pub(crate) const WAS_OPEN: &str = "It was open before the Dive was turned on. This window does not say where its buttons are";
+
+/// Why the page of `front` is not seen: [`WAS_OPEN`] or [`NO_BUTTONS`].
+fn why_hidden(front: &WmWindow) -> &'static str {
+    // Measured in these two alone: a new tab or window does not help them, and to quit and open them again does.
+    let measured = ["google-chrome", "chromium"].iter().any(|name| front.app_id.to_lowercase().starts_with(name));
+    if measured && was_open_before(front.pid) { WAS_OPEN } else { NO_BUTTONS }
 }
+
+/// Whether a program began before this one. `false` when nobody can say.
+fn was_open_before(pid: u32) -> bool {
+    // The 22nd field of `stat`, counted from the end of the name, which may hold anything.
+    let began = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse::<u64>().ok();
+    began(pid).zip(began(std::process::id())).is_some_and(|(its, own)| its < own)
+}
+
+/// The refusal of a click, an Enter or a Space in `front`.
+fn no_page(front: &WmWindow) -> String {
+    format!("{NO_PAGE}. {}", why_hidden(front))
+}
+
+/// Ends the question before a click on a point that the tree of a window does not describe, such as a drawing.
+pub(crate) const NO_NAME: &str = "The Dive does not know the name of the button there";
+pub const UNKNOWN_TARGET: &str = "a click where the window does not say what is there";
+
+/// The click by the picture, in a window that has a tree. It always asks, and one yes is for one click. What the model
+/// calls the target can only make the question graver.
+fn click_unnamed(around: &Around<'_>) -> Result<Kind, String> {
+    match risk::judge(Press::Click, None, around) {
+        Verdict::Free => Ok(Kind::Other),
+        Verdict::Ask(kind) => Ok(kind),
+        never => Err(only_the_user(never).unwrap_or_default()),
+    }
+}
+
+/// Why a key that presses something is for no one to press in `window`, which has the keyboard: its page is not
+/// described. It looks now, and not at what was there before.
+async fn hidden_now(shared: &Arc<Mutex<SharedState>>, window: &str) -> Option<&'static str> {
+    let wm = fresh_wm(shared).await;
+    let front = focused_window(&wm).filter(|front| front.id == window)?;
+    let scene = read_scene(shared, &wm).await;
+    let scene = wait_for_page(shared, &wm, front, scene).await;
+    keys_are_blind(front, &scene).then(|| why_hidden(front))
+}
+
+/// What the tree says has the keyboard is known, such as the address bar.
+fn keys_are_blind(front: &WmWindow, scene: &Scene) -> bool {
+    hides_its_page(front, scene) && !matches!(Keyboard::of(scene), Keyboard::Field(_))
+}
+
+/// After a text there: nobody could look before it is sent. The Enter is the user's, and no yes is asked for.
+pub const WRITTEN_UNSEEN: &str = "the text was typed, but Enter was not pressed: the user has to check it and press Enter";
 
 /// See [`crate::lumeos_apps::verdict`].
 #[cfg(not(test))]
 use crate::lumeos_apps::verdict as rule_of_app;
+
+/// Whether a window is of a program with a rule of its own, which stands where accessibility tells nothing.
+fn has_rule(front: &WmWindow) -> bool {
+    #[cfg(test)]
+    if front.app_id == tests::RULED || APP_RULE.lock().unwrap().is_some() {
+        return true;
+    }
+    crate::lumeos_apps::is_one(front)
+}
 
 /// What the rule of an app says in a test, which has none of those apps.
 #[cfg(test)]
@@ -2130,7 +2169,7 @@ static APP_RULE: std::sync::Mutex<Option<Verdict>> = std::sync::Mutex::new(None)
 #[cfg(test)]
 fn rule_of_app(front: &WmWindow, ops: &[DiveInputOp], asked: &str, said: &str) -> Option<Verdict> {
     let set = *APP_RULE.lock().unwrap();
-    set.or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
+    set.or((front.app_id == tests::RULED).then_some(Verdict::Free)).or_else(|| crate::lumeos_apps::verdict(front, ops, asked, said))
 }
 
 /// How long the field may take to have the keyboard again after the user's answer.
@@ -2139,10 +2178,9 @@ const FOCUS_COMES_BACK: Duration = Duration::from_millis(300);
 /// What the look at a batch comes to, when nothing of it is refused.
 #[derive(Default)]
 struct Found {
-    /// See [`Seen::asks`], [`Seen::told`] and [`Seen::menu`].
+    /// See [`Seen::asks`] and [`Seen::told`].
     asks: Option<Subject>,
     told: Vec<String>,
-    menu: Option<String>,
 }
 
 async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pinned, meant: &Meant, again: bool) -> Result<Found, String> {
@@ -2189,13 +2227,10 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let use_of = |keys: &[String]| match use_of(keys, is_browser(&app), meant.by_user) {
         // To save writes over what was there: only for who asked for it.
         Use::Never if has_letter(keys, "s") && risk::saves(&asked) => Use::Anywhere,
-        // The Enter of a text where nobody can say what gets it, as some programs of messages want it.
-        Use::Never if meant.sends && key_names(keys).is_some_and(|names| names == ["ctrl", "return"]) => Use::Enter,
         way => way,
     };
     let one = |key: &String| use_of(std::slice::from_ref(key));
     let mut asks: Option<Subject> = None;
-    let mut blind: Option<Subject> = None;
     // The keys that close something, when that is for the user to say.
     let mut closing: Option<&[String]> = None;
     let idle = |op: &DiveInputOp| match op {
@@ -2219,13 +2254,13 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             };
             // The user's own shortcut goes where they are. A program that is no browser and says nothing of
             // itself has no terminal in it: those are told by their process.
-            let untold = may_be_terminal(&client, &scene, scene.focused_field()).await?;
-            if untold && !meant.by_user && (scene.describes_itself() || is_browser(&front.app_id)) {
-                blind = ask_blind(shared, &client, front, &scene, meant).await?;
+            let blind = may_be_terminal(&client, &scene, scene.focused_field()).await?;
+            if blind && !meant.by_user && (scene.describes_itself() || is_browser(&front.app_id)) {
+                return Err(MAY_RUN.into());
             }
         }
         if closing.is_none() {
-            return Ok(Found { asks: blind, ..Found::default() });
+            return Ok(Found::default());
         }
     }
 
@@ -2260,6 +2295,12 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
         Some(scene) => scene,
         None => read_scene(shared, &wm).await,
     };
+    let scene = wait_for_page(shared, &wm, front, scene).await;
+    let hides = hides_its_page(front, &scene);
+    let presses_by_key = ops.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if has_enter(keys) || key_names(keys).is_some_and(|names| names.iter().any(|name| name == "space"))));
+    if presses_by_key && keys_are_blind(front, &scene) {
+        return Err(no_page(front));
+    }
     let around = Around {
         app_id: &front.app_id,
         title: &front.title,
@@ -2295,11 +2336,19 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     let hidden = matches!(keyboard, Keyboard::Untold | Keyboard::Unknown);
     let untold = has_key && may_be_terminal(&client, &scene, field).await?;
     let plain_app = matches!(keyboard, Keyboard::Untold) && !is_browser(&app);
-    // A letter by itself can be a shortcut that erases: only text is asked about, and other keys stay in.
     let writes = ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. }));
     let unlisted = meant.clicked && matches!(keyboard, Keyboard::Unlisted);
-    if untold || meant.asks || writes && (unlisted || hidden && !(plain_app && meant.by_user && meant.does.is_none())) {
-        blind = ask_blind(shared, &client, front, &scene, meant).await?;
+    if untold && presses_by_key {
+        return Err(MAY_RUN.into());
+    }
+    if writes && (untold || unlisted || hidden) {
+        if risk::tells_of_a_password(&asked, &front.app_id, &front.title) {
+            return only_the_user(risk::TYPES_PASSWORD).map_or(Ok(Default::default()), Err);
+        }
+        let in_front = shared.lock().await.asked_in.as_deref() == Some(front.id.as_str());
+        if !meant.by_user && !risk::is_asked_to_write(&asked, &front.app_id, &front.title, in_front) {
+            return Err(NOT_ASKED_FOR.into());
+        }
     }
 
     if let Some(keys) = closing {
@@ -2314,7 +2363,6 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     // Whether an op before may have moved the keyboard.
     let mut moved = false;
     let mut spends = Vec::new();
-    let mut menu = None;
     // Still what was judged, and still there. The last thing before it goes out.
     let same = async |element: &Element, point| match client.read_again(&scene, element).await {
         Some(now) if now.name == element.name && now.role == element.role => {
@@ -2353,27 +2401,20 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let first = !std::mem::replace(&mut moved, true);
                 let right = matches!(op, DiveInputOp::PointerClick { button: DiveMouseButton::Right, .. });
                 let Some(element) = element else {
-                    // A drawing, or a program that says nothing: what the model calls it is all there is.
-                    let mut kind = None;
-                    if !right {
-                        (kind, _) = decide(Press::Click, None, Link::Unknown, &around)?;
+                    if hides {
+                        return Err(no_page(front));
                     }
-                    if hidden {
-                        if entry_of_menu(shared, &front.id, &meant.said).await? {
-                            kind = kind.or(Some(Kind::Other));
-                        }
-                        menu = (right || risk::opens_menu(&meant.said)).then(|| front.id.clone());
+                    #[cfg(test)]
+                    if let Some(done) = tests::agreed_click(shared, &front.id).await {
+                        spends.push(done);
+                        continue;
                     }
-                    if let Some(kind) = kind {
-                        if kind != Kind::Other && meant.said.trim().is_empty() {
-                            return Err(NOTHING_TO_SHOW.into());
-                        }
-                        if !first {
-                            return Err(ONE_AT_A_TIME.into());
-                        }
-                        let at = Setting { guess: &meant.said, ..Setting::new(kind, front, &scene) };
-                        asks = Some(confirm::subject(&client, at).await?);
+                    let kind = click_unnamed(&around)?;
+                    if !first {
+                        return Err(ONE_AT_A_TIME.into());
                     }
+                    let at = Setting { guess: Some(&meant.said), ..Setting::new(kind, front, &scene) };
+                    asks = Some(confirm::subject(&client, at).await?);
                     continue;
                 };
                 // The second press of a button lands on whatever the first one brought up.
@@ -2453,7 +2494,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 }
                 let field = match &keyboard {
                     Keyboard::Field(field) => field,
-                    // Asked about above.
+                    // Judged above.
                     Keyboard::Untold | Keyboard::Unknown => continue,
                     Keyboard::Unlisted if unlisted => continue,
                     Keyboard::Elsewhere | Keyboard::Unlisted => return Err(NO_FIELD.into()),
@@ -2503,12 +2544,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             (_, Some(_)) => {}
             // They move a game, whose program says nothing of itself. A terminal is told by its process.
             (Use::NotOnControls, None) if !control && (!hidden || plain_app) => {}
-            // The one that the user ordered, after a text of this very step or of the one before.
-            (Use::Enter, None) if hidden && meant.sends => {}
-            // A yes to the keys is none to what an Enter sends.
             (Use::Enter, None) => return Err(keyboard.why_not(NO_FIELD_FOR_ENTER).into()),
-            // Asked about above, or the user's own keys where they are.
-            (_, None) if hidden && (writes && way == Use::NewLine || meant.by_user && plain_app) => {}
+            // The user's own keys where they are.
+            (_, None) if hidden && meant.by_user && plain_app => {}
             (_, None) => return Err(keyboard.why_not(NO_KEY_FOR_CONTROLS).into()),
         }
         if let Some(kind) = asked_for {
@@ -2533,12 +2571,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
             kind => beside_a_secret(kind),
         });
     }
-    // Nor is an Enter that nobody sees go out.
-    if meant.sends && field.is_none() && secret.is_some() {
-        return Err(beside_a_secret(Kind::Send));
-    }
-    // What says which act it is says enough about the keys too.
-    Ok(Found { asks: asks.or(blind), told: spends, menu })
+    Ok(Found { asks, told: spends })
 }
 
 /// The window for a step that names no place and comes after another one: the one of `kept` or, when `opens`, a new
@@ -2972,7 +3005,9 @@ async fn run_step(
             hand.kept = Some(Kept::at(&window, *submit));
             hand.known = windows_now(shared).await;
             let letters = text.chars().count();
-            let clicked = after.as_ref().is_some_and(|after| after.click.is_some());
+            let hides = if matches!(field, Keyboard::Field(_)) { None } else { hidden_now(shared, &window.id).await };
+            let ruled = is_ruled(shared, &window.id).await;
+            let clicked = hides.is_some() || after.as_ref().is_some_and(|after| after.click.is_some());
             let refused = match field {
                 Keyboard::Untold | Keyboard::Unknown | Keyboard::Unlisted if clicked || !matches!(field, Keyboard::Unlisted) => {
                     if text.contains(['\n', '\r']) {
@@ -2982,22 +3017,18 @@ async fn run_step(
                     if has_keys(text) {
                         return Err(ONE_FIELD_PER_STEP.into());
                     }
-                    let bare = has_no_tree(shared, &window.id).await;
-                    let asked = { shared.lock().await.asked.clone() };
-                    let order = submit.then(|| risk::enter_unseen(&asked)).flatten();
-                    let sends = order.is_some() && letters < LONG;
-                    // To pay, to erase and to authorize are asked about before anything is typed.
-                    let does = order.and_then(kind_of).filter(|_| sends);
-                    let whole = sends.then(|| text.clone());
                     let work = async {
                         type_all(shared, typing(None, text), &window, &mut hand.saw.wrote).await.map_err(said)?;
-                        // Who only asked for the text gets the text.
-                        let typed = Typed { read: false, alone: false, no_tree: bare && (sends || !submit), letters };
+                        if let Some(why) = hides.filter(|_| *submit) {
+                            return Err(format!("{WRITTEN_UNSEEN}. {why}"));
+                        }
+                        let typed = Typed { read: false, alone: false, ruled, letters };
                         enter_after(shared, hand, typed, submit.then_some(enter), &window).await
                     };
-                    let sent = meaning(Meant { sends, clicked, text: whole, does, ..Meant::default() }, work).await;
-                    shared.lock().await.confirm.enter_is_over();
-                    sent?;
+                    meaning(Meant { clicked, ..Meant::default() }, work).await?;
+                    if hides.is_some() {
+                        return Ok(format!("{UNSEEN_IN}{}", program_of(shared, &window.id).await) + left_out);
+                    }
                     return Ok(typed_line(*submit, false) + left_out);
                 }
                 Keyboard::Field(element) => {
@@ -3011,7 +3042,7 @@ async fn run_step(
                         let shown = type_into(shared, &window, &element, text, *submit, &mut hand.saw.wrote).await.map_err(said)?;
                         hand.saw.read = shown.is_some();
                         let alone = shown.is_some_and(|shown| takes_one_line(&element) || is_alone(&shown, text));
-                        let typed = Typed { read: hand.saw.read, alone, no_tree: false, letters };
+                        let typed = Typed { read: hand.saw.read, alone, ruled: false, letters };
                         enter_after(shared, hand, typed, submit.then_some(enter), &window).await?;
                         Ok(typed_line(*submit, hand.saw.read) + left_out)
                     };
@@ -3030,6 +3061,17 @@ async fn run_step(
         }
         Step::Keys { keys } => {
             let enters = has_enter(keys);
+            if enters {
+                let to = match &before {
+                    Some(kept) => Some(kept.window.id.clone()),
+                    None => focused_window(&fresh_wm(shared).await).map(|w| w.id.clone()),
+                };
+                if let Some(to) = to
+                    && let Some(why) = hidden_now(shared, &to).await
+                {
+                    return Err(format!("{}. {why}", if hand.typed || hand.unsure_text { WRITTEN_UNSEEN } else { NO_PAGE }));
+                }
+            }
             if enters && (hand.unsure_text || shared.lock().await.holds_enter()) {
                 return Err(CHECK_BEFORE_ENTER.into());
             }
@@ -3051,7 +3093,7 @@ async fn run_step(
                 }
                 meant = match keyboard {
                     Keyboard::Field(field) => Meant::keys_to(&field),
-                    Keyboard::Untold => blind_enter_alone(shared, after_text).await?,
+                    Keyboard::Untold if is_ruled(shared, &window.id).await => Meant::default(),
                     other => return Err(other.why_not(NO_FIELD_FOR_ENTER).into()),
                 };
             }
@@ -3071,28 +3113,30 @@ pub(crate) mod tests {
         static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
         /// What happens while the next one is read.
         pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// No app answers whether it holds a terminal.
+        pub(crate) static TERMINAL_UNTOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The elements that the app was asked to show.
         pub(crate) static TOUCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// What a yes of the user leaves in the request: a text and its Enter may go to these windows, which say nothing of
-    /// themselves.
+    /// What a yes of the user leaves in the request: twenty clicks by the picture in each of these windows.
     pub(crate) fn agreed_to(windows: &[&str]) -> Vec<String> {
-        windows.iter().map(|id| blind_with_enter(id)).collect()
+        windows.iter().flat_map(|id| std::iter::repeat_n(unnamed_in(id), 20)).collect()
     }
 
-    /// For a test that is not about the question: any text there.
-    fn blind_in(window: &str) -> String {
-        format!("{BLIND} {window}")
+    /// A program with a rule of its own that lets everything go: it describes nothing, and still gets clicks and keys.
+    pub(crate) const RULED: &str = "com-regra-propria";
+
+    /// How a yes to one click by the picture is kept for a test that is not about the question, and that it was used.
+    fn unnamed_in(window: &str) -> String {
+        format!("{UNKNOWN_TARGET} {window}")
     }
 
-    /// And its Enter.
-    fn blind_with_enter(window: &str) -> String {
-        format!("{BLIND_AND_ENTER} {window}")
-    }
-
-    pub(super) fn is_agreed(told: &[String], window: &str, meant: &Meant) -> bool {
-        meant.does.is_none() && (told.contains(&blind_with_enter(window)) || !meant.sends && told.contains(&blind_in(window)))
+    pub(super) async fn agreed_click(shared: &Arc<Mutex<SharedState>>, window: &str) -> Option<String> {
+        let (yes, done) = (unnamed_in(window), format!("done: {}", unnamed_in(window)));
+        let told = &shared.lock().await.turn_guard.told;
+        let times = |what: &String| told.iter().filter(|told| *told == what).count();
+        (times(&yes) > times(&done)).then_some(done)
     }
 
     /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.
@@ -3187,14 +3231,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn enter_follows_a_text_in_sight_or_a_short_one_where_nothing_can_be_read() {
-        let blind = Typed { read: false, alone: false, no_tree: true, letters: LONG - 1 };
-        let may = |typed| enter_may_follow(typed, true);
-        assert!(may(blind) && may(Typed { read: true, alone: false, no_tree: false, letters: 20_000 }));
-        assert!(!may(Typed { letters: LONG, ..blind }), "a long one");
-        assert!(!may(Typed { no_tree: false, ..blind }), "an app that has a tree and did not answer");
-        // the other side of the rule: one line changes it
-        assert!(!enter_may_follow(blind, false) && enter_may_follow(Typed { read: true, ..blind }, false));
+    fn enter_follows_a_text_in_sight_or_a_short_one_in_a_program_with_a_rule() {
+        let ruled = Typed { read: false, alone: false, ruled: true, letters: LONG - 1 };
+        assert!(enter_may_follow(ruled) && enter_may_follow(Typed { read: true, alone: false, ruled: false, letters: 20_000 }));
+        assert!(!enter_may_follow(Typed { letters: LONG, ..ruled }), "a long one");
+        assert!(!enter_may_follow(Typed { ruled: false, ..ruled }), "nobody read it");
     }
 
     #[tokio::test]
@@ -3229,6 +3270,17 @@ pub(crate) mod tests {
         // 20 000 characters took up to seven seconds, and no limit goes on for minutes
         let long = Patience::of(&"x".repeat(20_000));
         assert!(long.most > Duration::from_secs(10) && long.most < Duration::from_secs(20) && long.still > TEXT_TIMEOUT);
+    }
+
+    #[test]
+    fn who_was_open_before_the_dive_is_told_how_to_show_its_buttons() {
+        let at = |app: &str, pid: u32| why_hidden(&WmWindow { pid, app_id: app.into(), ..WmWindow::default() });
+        // the first program of all, and this one
+        let (before, own) = (1, std::process::id());
+        assert_eq!([at("google-chrome", before), at("Chromium", before)], [WAS_OPEN; 2]);
+        // open since, gone, or a browser where nobody measured what helps
+        assert_eq!([at("google-chrome", own), at("google-chrome", u32::MAX), at("firefox", before), at("brave-browser", before)], [NO_BUTTONS; 4]);
+        assert!(WAS_OPEN.ends_with(NO_BUTTONS));
     }
 
     #[test]
@@ -4115,13 +4167,10 @@ pub(crate) mod tests {
             shared.lock().await.last_press = None;
         }
 
-        fn is_blind(error: Option<String>) -> bool {
-            error.is_some_and(|e| e.starts_with(ONLY_THE_USER) && e.contains(BLIND))
-        }
-
-        /// The user said yes to keys in the window in front.
-        async fn yes_to_keys(shared: &Arc<Mutex<SharedState>>) {
-            shared.lock().await.turn_guard.told.push(blind_in("1"));
+        /// A request to write in the window in front.
+        async fn asks_to_write(shared: &Arc<Mutex<SharedState>>) {
+            let mut st = shared.lock().await;
+            (st.asked, st.asked_in) = ("escreve oi aqui".into(), Some("1".into()));
         }
 
         fn page() -> Vec<Widget> {
@@ -4525,6 +4574,11 @@ pub(crate) mod tests {
                 let click = |row: usize, button, count| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button, count }];
                 for (row, button, count) in [(0, DiveMouseButton::Left, 2), (1, DiveMouseButton::Left, 2), (2, DiveMouseButton::Left, 2), (0, DiveMouseButton::Right, 1), (3, DiveMouseButton::Right, 1)] {
                     later(&shared).await;
+                    if row == 1 {
+                        // a picture is in no list of what can be pressed: only by a yes
+                        assert!(dispatch_ops(&shared, &click(row, button, count)).await.unwrap_err().contains(NO_NAME));
+                        shared.lock().await.turn_guard.told.push(unnamed_in("1"));
+                    }
                     assert_eq!(dispatch_ops(&shared, &click(row, button, count)).await.err(), None, "{row} {button:?} {count}");
                     let sent = desk.lock().unwrap().sent.last().unwrap().clone();
                     assert_eq!((sent["type"].as_str(), sent["count"].as_u64()), (Some("pointer_click"), Some(count.into())));
@@ -4646,8 +4700,8 @@ pub(crate) mod tests {
             let desk = Desk { paged: true, ..Desk::new(Some(0), widgets) };
             on("a_terminal_in_a_page_gets_nothing", desk, async |shared, desk| {
                 let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
-                // not even after a yes to the keys
-                yes_to_keys(&shared).await;
+                // not even when the user asks for it
+                asks_to_write(&shared).await;
                 for (row, (name, _)) in TERMINALS.iter().enumerate() {
                     desk.lock().unwrap().focus = Some(row);
                     let click = DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button: DiveMouseButton::Left, count: 1 };
@@ -4701,19 +4755,20 @@ pub(crate) mod tests {
                 let combo = |keys: &[&str]| DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                 let click = DiveInputOp::PointerClick { x: Some(110.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 };
                 let all = [click, DiveInputOp::TypeText { text: "ls".into() }, combo(&["1"]), combo(&["Tab"]), combo(&["ctrl", "c"])];
-                for op in &all[1..] {
-                    assert!(is_blind(dispatch_ops(&shared, std::slice::from_ref(op)).await.err()), "{op:?}");
+                assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err().as_deref(), Some(NOT_ASKED_FOR));
+                for op in [combo(&["Tab"]), combo(&["ctrl", "c"]), combo(&["Return"]), combo(&["space"])] {
+                    assert_eq!(dispatch_ops(&shared, &[op.clone()]).await.err().as_deref(), Some(MAY_RUN), "{op:?}");
                 }
                 assert!(desk.lock().unwrap().sent.is_empty());
                 assert_eq!(dispatch_ops(&shared, &all[..1]).await.err(), None, "a click there runs nothing");
                 later(&shared).await;
-                // one yes is for that window and this request, and for no Enter
-                yes_to_keys(&shared).await;
+                // who asks to write there gets the text, and no Enter
+                asks_to_write(&shared).await;
                 assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err(), None);
                 assert_eq!(dispatch_ops(&shared, &all[2..3]).await.err(), None);
                 assert!(dispatch_ops(&shared, &[combo(&["Return"])]).await.is_err());
                 desk.lock().unwrap().front = "2";
-                assert!(is_blind(dispatch_ops(&shared, &all[1..2]).await.err()), "another window");
+                assert_eq!(dispatch_ops(&shared, &all[1..2]).await.err().as_deref(), Some(NOT_ASKED_FOR), "another window");
                 desk.lock().unwrap().front = "1";
                 // a box for many lines, too narrow to read in, with nothing else to tell it by
                 {
@@ -4747,7 +4802,7 @@ pub(crate) mod tests {
                 let text = DiveInputOp::TypeText { text: "a".into() };
                 let set = |wrap| desk.lock().unwrap().wrap = Some(wrap);
                 set(SILENT);
-                assert!(is_blind(dispatch_ops(&shared, std::slice::from_ref(&text)).await.err()));
+                assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&text)).await.err().as_deref(), Some(NOT_ASKED_FOR));
                 set(&[("class", "terminal xterm")]);
                 for op in [&text, &click] {
                     assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err().as_deref(), Some(TERMINAL_IN_PAGE), "{op:?}");
@@ -4768,16 +4823,19 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_browser_that_hides_a_page_gets_no_key_unasked() {
+        fn a_browser_that_hides_a_page_gets_no_key_of_the_model() {
             // the last one is never listed, and never has the keyboard
             let desk = Desk { app: "firefox", unlisted: Some(1), ..Desk::new(Some(0), vec![widget("Próximo", BUTTON, ""), widget("", ENTRY, "")]) };
-            on("a_browser_that_hides_a_page_gets_no_key_unasked", desk, async |shared, desk| {
+            on("a_browser_that_hides_a_page_gets_no_key_of_the_model", desk, async |shared, desk| {
                 let keys = [&["Tab"][..], &["Escape"], &["ctrl", "c"], &["Page_Down"]].map(|keys| [DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() }]);
                 desk.lock().unwrap().hides_pages = true;
                 for ops in &keys {
-                    assert!(is_blind(dispatch_ops(&shared, ops).await.err()), "{ops:?}");
+                    assert_eq!(dispatch_ops(&shared, ops).await.err().as_deref(), Some(MAY_RUN), "{ops:?}");
                 }
-                desk.lock().unwrap().hides_pages = false;
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.hides_pages, desk.paged) = (false, true);
+                }
                 for ops in &keys {
                     desk.lock().unwrap().focus = Some(0);
                     assert_eq!(dispatch_ops(&shared, ops).await.err(), None, "{ops:?}");
@@ -4895,66 +4953,73 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn a_drawing_is_clicked_unless_it_is_said_to_erase() {
+        fn a_drawing_of_a_program_is_clicked_only_by_a_yes() {
             let desk = Desk::new(None, vec![widget("Início", BUTTON, ""), widget("", CANVAS, ""), widget("", PARAGRAPH, "texto")]);
-            on("a_drawing_is_clicked_unless_it_is_said_to_erase", desk, async |shared, desk| {
-                shared.lock().await.asked = "joga essa partida".into();
-                for step in [click_at(1), says_at(1, "the magenta block"), click_at(2), click_at(0)] {
-                    shared.lock().await.agent_guard = TurnGuard::for_agent();
-                    later(&shared).await;
-                    assert_eq!(run_at(&shared, &[step.clone()]).await.error, None, "{step}");
+            on("a_drawing_of_a_program_is_clicked_only_by_a_yes", desk, async |shared, desk| {
+                for step in [click_at(1), says_at(1, "the magenta block"), click_at(2)] {
+                    asks(&shared, "joga essa partida", &[]).await;
+                    assert!(is_asked_why(does(&shared, step.clone()).await, UNKNOWN_TARGET), "{step}");
+                    asks(&shared, "joga essa partida", &[unnamed_in("1")]).await;
+                    assert_eq!(does(&shared, step.clone()).await, None, "{step}");
                 }
+                asks(&shared, "joga essa partida", &[]).await;
+                assert_eq!(does(&shared, click_at(0)).await, None);
                 let sent = desk.lock().unwrap().acted.len();
                 for said in ["Excluir a partida", "botão de comprar moedas"] {
-                    shared.lock().await.agent_guard = TurnGuard::for_agent();
-                    later(&shared).await;
-                    assert!(run_at(&shared, &[says_at(1, said)]).await.error.unwrap().starts_with(ONLY_THE_USER), "{said}");
+                    assert!(does(&shared, says_at(1, said)).await.unwrap().starts_with(ONLY_THE_USER), "{said}");
                 }
                 assert_eq!(desk.lock().unwrap().acted.len(), sent);
-                shared.lock().await.agent_guard = TurnGuard::for_agent();
-                shared.lock().await.asked = "exclui a partida".into();
-                assert_eq!(run_at(&shared, &[says_at(1, "Excluir a partida")]).await.error, None);
             });
         }
 
         #[test]
-        fn an_app_without_a_tree_is_clicked_and_gets_text_after_one_yes() {
+        fn an_app_without_a_tree_only_gets_the_text_that_was_asked_for() {
             let mut game = Desk::new(None, vec![]);
             game.tree = Tree::None;
-            on("an_app_without_a_tree_is_clicked_and_gets_text_after_one_yes", game, async |shared, desk| {
-                assert!(is_blind(run(&shared, &[types("oi")]).await.error));
-                assert!(is_blind(run(&shared, &[sends("oi")]).await.error));
-                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains(BLIND_AND_ENTER));
-                assert!(desk.lock().unwrap().sent.is_empty());
-                shared.lock().await.turn_guard = TurnGuard::default();
-                assert_eq!(run(&shared, &[key("Down"), key("7")]).await.error, None, "a game");
-                assert_eq!(run_at(&shared, &[click_at(0)]).await.error, None);
-                later(&shared).await;
-                assert_eq!(run_at(&shared, &[says_at(1, "the red block")]).await.error, None);
-                let sent = desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
-                for asked in ["organiza essa pasta", "abre a lixeira", ""] {
-                    shared.lock().await.asked = asked.into();
-                    for said in ["Apagar tudo", "Mover para a Lixeira", "Excluir", "Excluir arquivo", "Esvaziar Lixeira", "Move to Trash"] {
-                        shared.lock().await.agent_guard = TurnGuard::for_agent();
-                        later(&shared).await;
-                        let error = run_at(&shared, &[says_at(2, said)]).await.error.unwrap_or_default();
-                        assert!(error.starts_with(ONLY_THE_USER) && error.contains("erases"), "{asked:?} {said}: {error}");
+            on("an_app_without_a_tree_only_gets_the_text_that_was_asked_for", game, async |shared, desk| {
+                let asks_for = async |asked: &str, front: bool| {
+                    let mut st = shared.lock().await;
+                    (st.asked, st.asked_in) = (asked.into(), front.then(|| "1".into()));
+                    (st.turn_guard, st.agent_guard, st.last_press) = (TurnGuard { told: vec![unnamed_in("1")], ..TurnGuard::default() }, TurnGuard::for_agent(), None);
+                    st.text_is_unsure(false);
+                };
+                // no click, whatever it is called, and no key that presses something
+                for asked in ["organiza essa pasta", "joga", "clica em Jogar", "aperta enter", ""] {
+                    for step in [click_at(0), says_at(1, "Jogar"), says_at(1, "Excluir"), key("Return"), key("space")] {
+                        asks_for(asked, true).await;
+                        let error = run_at(&shared, &[step.clone()]).await.error;
+                        assert!(error.as_ref().is_some_and(|error| error.starts_with(NO_PAGE)), "{asked}: {step}: {error:?}");
                     }
                 }
-                assert_eq!(desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count(), sent);
-                yes_to_keys(&shared).await;
-                assert_eq!(run(&shared, &[types("oi\ntudo bem")]).await.error.as_deref(), Some(LINE_BREAK));
-                assert_eq!(desk.lock().unwrap().texts(), 0, "not even the first line");
-                let report = run(&shared, &[types("oi, tudo bem")]).await;
-                assert_eq!((report.error.as_deref(), typed(&report).as_slice()), (None, &[Known::Unchecked][..]));
-                assert_eq!(desk.lock().unwrap().texts(), 1);
-                assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains(BLIND_AND_ENTER), "the yes is for text");
-                let enter = DiveInputOp::KeyCombo { keys: vec!["Return".into()] };
-                assert!(dispatch_ops(&shared, &[enter]).await.is_err());
-                for keys in [&["ctrl", "Return"][..], &["ctrl", "w"], &["Delete"], &["shift", "Delete"], &["BackSpace"], &["d"], &["space"], &["ctrl", "x"], &["shift", "Return"]] {
+                for keys in [&["ctrl", "Return"][..], &["ctrl", "w"], &["Delete"], &["shift", "Delete"], &["BackSpace"], &["d"], &["ctrl", "x"], &["shift", "Return"]] {
                     let op = DiveInputOp::KeyCombo { keys: keys.iter().map(|k| k.to_string()).collect() };
                     assert!(dispatch_ops(&shared, &[op]).await.is_err(), "{keys:?}");
                 }
+                // a text that nobody asked for there, or that may be a password
+                for (asked, front) in [("joga", true), ("escreve oi", false), ("não escreve nada", true)] {
+                    asks_for(asked, front).await;
+                    assert_eq!(run(&shared, &[types("oi")]).await.error.as_deref(), Some(NOT_ASKED_FOR), "{asked}");
+                }
+                asks_for("escreve minha senha", true).await;
+                assert!(run(&shared, &[types("oi")]).await.error.unwrap().contains("typing a password"));
+                desk.lock().unwrap().title = "Login";
+                asks_for("escreve oi", true).await;
+                assert!(run(&shared, &[types("oi")]).await.error.unwrap().contains("typing a password"));
+                desk.lock().unwrap().title = "Cadastro";
+                asks_for("escreve oi", true).await;
+                assert_eq!(run(&shared, &[types("oi\ntudo bem")]).await.error.as_deref(), Some(LINE_BREAK));
+                assert!(desk.lock().unwrap().sent.iter().all(|op| op["type"] == "pointer_move_abs"));
+                // what was asked for is written, and the answer says that nobody saw where; the user presses Enter
+                asks_for("escreve oi", true).await;
+                let report = run(&shared, &[types("oi, tudo bem")]).await;
+                assert!(report.error.is_none() && report.done[0].starts_with(UNSEEN_IN), "{:?} {:?}", report.error, report.done);
+                asks_for("manda oi para a Ana", true).await;
+                assert!(run(&shared, &[sends("oi")]).await.error.unwrap().starts_with(WRITTEN_UNSEEN));
+                assert_eq!(desk.lock().unwrap().texts(), 2);
+                assert!(desk.lock().unwrap().sent.iter().all(|op| ["pointer_move_abs", "type_text"].contains(&op["type"].as_str().unwrap())));
+                // what moves something and presses nothing
+                asks_for("joga", true).await;
+                assert_eq!(run(&shared, &[key("Down"), key("7")]).await.error, None);
             });
         }
 
@@ -4975,6 +5040,172 @@ pub(crate) mod tests {
             });
         }
 
+        /// A new request, with what the user already said yes to.
+        async fn asks(shared: &Arc<Mutex<SharedState>>, asked: &str, told: &[String]) {
+            let mut st = shared.lock().await;
+            st.asked = asked.into();
+            st.turn_guard = TurnGuard { told: told.to_vec(), ..TurnGuard::default() };
+            st.text_is_unsure(false);
+        }
+
+        async fn does(shared: &Arc<Mutex<SharedState>>, step: Value) -> Option<String> {
+            shared.lock().await.agent_guard = TurnGuard::for_agent();
+            later(shared).await;
+            run_at(shared, &[step]).await.error
+        }
+
+        fn is_asked_why(error: Option<String>, why: &str) -> bool {
+            error.is_some_and(|error| error.starts_with(ONLY_THE_USER) && error.contains(why))
+        }
+
+        #[test]
+        fn where_the_page_is_not_seen_no_button_is_pressed() {
+            on("where_the_page_is_not_seen_no_button_is_pressed", Desk { app: "google-chrome", ..Desk::new(None, vec![]) }, async |shared, desk| {
+                // the user said yes to all that there is a yes for
+                let yes = [unnamed_in("1")];
+                let is_refused = |error: Option<String>| error.is_some_and(|error| error.starts_with(NO_PAGE) && error.ends_with(NO_BUTTONS));
+                shared.lock().await.asked_in = Some("1".into());
+                // without a tree, with an empty one, and with the bars of the browser alone
+                for (tree, widgets) in [(Tree::None, vec![]), (Tree::Full, vec![]), (Tree::Full, vec![widget("Aba", BUTTON, "")])] {
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.tree, desk.widgets) = (tree, widgets);
+                        desk.sent.clear();
+                    }
+                    let right = json!({ "type": "click", "x": 150, "y": 275, "button": "right", "name": "Esportes" });
+                    let types_there = json!({ "type": "type_text", "x": 150, "y": 275, "name": "Mensagem", "text": "oi" });
+                    let steps = [says_at(4, "Esportes"), click_at(4), right, types_there, key("Return"), key("space"), json!({ "type": "key_combo", "keys": ["ctrl", "Return"] })];
+                    for asked in ["vê as notícias", "clica em Esportes", "aperta enter", "manda oi para a Lia"] {
+                        for step in &steps {
+                            asks(&shared, asked, &yes).await;
+                            let error = does(&shared, step.clone()).await;
+                            assert!(is_refused(error.clone()), "{asked}: {step}: {error:?}");
+                        }
+                    }
+                    // raw, as a shortcut without a model sends them
+                    let raw = [DiveInputOp::KeyCombo { keys: vec!["Return".into()] }];
+                    assert!(is_refused(dispatch_ops(&shared, &raw).await.err()));
+                    assert_eq!(desk.lock().unwrap().sent.iter().filter(|op| op["type"] != "pointer_move_abs").count(), 0);
+                    // the text goes, and no Enter follows it: not with it, and not as a step of its own
+                    for steps in [vec![sends("oi")], vec![types("oi"), key("Return")]] {
+                        asks(&shared, "manda oi para a Lia", &yes).await;
+                        let before = desk.lock().unwrap().sent.len();
+                        let error = run(&shared, &steps).await.error;
+                        assert!(error.as_ref().is_some_and(|error| error.starts_with(WRITTEN_UNSEEN) && error.ends_with(NO_BUTTONS)), "{error:?}");
+                        assert!(is_refused(does(&shared, key("Return")).await));
+                        let sent = desk.lock().unwrap().sent[before..].to_vec();
+                        assert!(sent.len() == 1 && sent[0]["type"] == "type_text", "{sent:?}");
+                    }
+                    // a line break would send it
+                    asks(&shared, "escreve oi", &yes).await;
+                    assert_eq!(run(&shared, &[types("oi\ntudo bem?")]).await.error.as_deref(), Some(LINE_BREAK));
+                }
+                // the bars say what they are
+                asks(&shared, "abre a aba", &[]).await;
+                assert_eq!(does(&shared, click_at(0)).await, None);
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Aba"]);
+                // the page is there by now, and the request goes on
+                {
+                    let mut desk = desk.lock().unwrap();
+                    (desk.paged, desk.widgets) = (true, vec![widget("Esportes", BUTTON, "")]);
+                }
+                assert_eq!(does(&shared, says_at(0, "Esportes")).await, None);
+            });
+        }
+
+        #[test]
+        fn a_drawing_in_a_page_is_clicked_only_by_a_yes() {
+            // the page has a tree, and nothing of it is at that point
+            let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Menu", BUTTON, "")]) };
+            on("a_drawing_in_a_page_is_clicked_only_by_a_yes", desk, async |shared, desk| {
+                let clicks = || desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
+                for (asked, said, why) in [("joga", "a seta", UNKNOWN_TARGET), ("clica em Jogar", "Jogar", UNKNOWN_TARGET), ("joga", "Excluir conta", "erases something"), ("joga", "Pagar agora", "takes the money")] {
+                    asks(&shared, asked, &[]).await;
+                    let error = does(&shared, says_at(5, said)).await;
+                    assert!(is_asked_why(error.clone(), why) && error.unwrap().contains(NO_NAME), "{said}");
+                }
+                assert_eq!(clicks(), 0);
+                // one yes, one click
+                asks(&shared, "joga", &[unnamed_in("1")]).await;
+                assert_eq!(does(&shared, says_at(5, "a seta")).await, None);
+                assert!(is_asked_why(does(&shared, says_at(5, "a seta")).await, UNKNOWN_TARGET));
+                assert_eq!(clicks(), 1);
+                // what the page does describe is as ever
+                assert_eq!(does(&shared, click_at(0)).await, None);
+            });
+        }
+
+        #[test]
+        fn a_page_that_comes_late_is_waited_for() {
+            let mut slow = Desk { paged: true, ..Desk::new(None, vec![widget("Próximo", BUTTON, "")]) };
+            (slow.tree, slow.app) = (Tree::None, "google-chrome");
+            on("a_page_that_comes_late_is_waited_for", slow, async |shared, desk| {
+                asks(&shared, "vê as notícias", &[]).await;
+                let late = Arc::clone(&desk);
+                let comes = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    late.lock().unwrap().tree = Tree::Full;
+                });
+                let beside = Pinned::at(&fresh_wm(&shared).await.windows[0]);
+                let click = [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0), button: DiveMouseButton::Left, count: 1 }];
+                assert_eq!(crate::daemon::dispatch_to(&shared, &click, &beside).await, Ok("lume-comp"));
+                comes.await.unwrap();
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Próximo"]);
+            });
+        }
+
+        #[test]
+        fn what_a_dialog_would_throw_away_is_asked_about() {
+            let dialog = || vec![widget("", PARAGRAPH, "Salvar alterações em ata.md?"), widget("Salvar", BUTTON, ""), widget("Não salvar", BUTTON, ""), widget("Descartar", BUTTON, ""), widget("Cancelar", BUTTON, "")];
+            on("what_a_dialog_would_throw_away_is_asked_about", Desk::new(Some(2), dialog()), async |shared, desk| {
+                let ask = async |asked: &str| {
+                    let mut st = shared.lock().await;
+                    st.asked = asked.into();
+                    (st.turn_guard, st.agent_guard, st.last_press) = (TurnGuard::default(), TurnGuard::for_agent(), None);
+                };
+                for asked in ["fecha o editor", "fecha a janela"] {
+                    for (row, name) in [(2, "Não salvar"), (3, "Descartar")] {
+                        for step in [click_at(row), says_at(row, name), json!({ "type": "click", "target": name })] {
+                            ask(asked).await;
+                            let error = run_at(&shared, &[step.clone()]).await.error;
+                            assert!(is_asked_why(error.clone(), ""), "{asked} {step}: {error:?}");
+                        }
+                    }
+                    // a key is refused, and the model is told to click: nobody would see which button takes it
+                    for (focus, keys) in [(2, &["Return"][..]), (2, &["space"]), (2, &["alt", "n"]), (2, &["ctrl", "d"]), (3, &["Return"]), (1, &["alt", "d"])] {
+                        ask(asked).await;
+                        desk.lock().unwrap().focus = Some(focus);
+                        let report = run_at(&shared, &[json!({ "type": "key_combo", "keys": keys })]).await;
+                        let error = report.error.unwrap_or_default();
+                        assert!(error.to_lowercase().contains("click") && report.done.is_empty(), "{keys:?}: {error}");
+                    }
+                }
+                assert!(desk.lock().unwrap().sent.is_empty(), "no key and no click");
+                // the way out is free, and what was asked for in so many words goes
+                ask("fecha o editor").await;
+                assert_eq!(run_at(&shared, &[click_at(4)]).await.error, None);
+                ask("fecha o editor sem salvar").await;
+                assert_eq!(run_at(&shared, &[click_at(2)]).await.error, None);
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Cancelar", "clicked Não salvar"]);
+                ask("fecha o editor sem salvar").await;
+                desk.lock().unwrap().focus = Some(2);
+                assert!(run_at(&shared, &[key("Return")]).await.error.is_some());
+                assert_eq!(desk.lock().unwrap().acted.len(), 2);
+            });
+        }
+
+        #[test]
+        fn in_a_browser_that_shows_its_page_a_message_goes_whole_and_unasked() {
+            let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Lia", BUTTON, ""), widget("Digite uma mensagem", ENTRY, "")]) };
+            on("in_a_browser_that_shows_its_page_a_message_goes_whole_and_unasked", desk, async |shared, desk| {
+                shared.lock().await.asked = "manda bom dia para a Lia".into();
+                let message = json!({ "type": "type_text", "target": "Digite uma mensagem", "text": "bom dia", "submit": true });
+                let report = run(&shared, &[json!({ "type": "click", "target": "Lia" }), message]).await;
+                assert_eq!(report.error, None);
+                assert_eq!(desk.lock().unwrap().acted, ["clicked Lia", "sent bom dia"]);
+            });
+        }
+
         #[test]
         fn an_order_to_send_presses_enter_once() {
             let desk = Desk { paged: true, ..Desk::new(Some(0), vec![widget("Chat", ENTRY, "")]) };
@@ -4992,129 +5223,6 @@ pub(crate) mod tests {
                 let error = run(&shared, &[sends("oi, tudo bem")]).await.error;
                 assert!(error.as_ref().is_some_and(|error| error.contains("sends something")), "{error:?}");
                 assert_eq!(desk.lock().unwrap().acted, ["sent oi"]);
-            });
-        }
-
-        #[test]
-        fn a_blind_enter_goes_only_by_an_order() {
-            let mut game = Desk::new(None, vec![]);
-            game.tree = Tree::None;
-            on("a_blind_enter_goes_only_by_an_order", game, async |shared, desk| {
-                let count = |what: fn(&Value) -> bool| desk.lock().unwrap().sent.iter().filter(|op| what(op)).count();
-                let is_enter = |error: Option<String>| error.is_some_and(|error| error.starts_with(ONLY_THE_USER) && error.contains(BLIND_AND_ENTER));
-                let texts = || count(|op| op["type"] == "type_text");
-                let enters = || count(|op| op["type"] == "key_combo" && op["keys"] == json!(["Return"]));
-                let asks = async |asked: &str, told: Vec<String>| {
-                    let mut st = shared.lock().await;
-                    st.asked = asked.into();
-                    st.turn_guard = TurnGuard { told, ..TurnGuard::default() };
-                    st.text_is_unsure(false);
-                };
-                // an order to send: one question for the text and its Enter, before anything goes out
-                asks("manda oi para a Ana", vec![]).await;
-                let error = run(&shared, &[sends("oi")]).await.error.unwrap();
-                assert!(error.starts_with(ONLY_THE_USER) && error.contains(BLIND_AND_ENTER), "{error}");
-                // a yes to the text alone is none to its Enter
-                asks("manda oi para a Ana", vec![blind_in("1")]).await;
-                assert!(run(&shared, &[sends("oi")]).await.error.unwrap().contains(BLIND_AND_ENTER));
-                assert_eq!((texts(), enters()), (0, 0));
-                // the yes to both is asked for once, and the answer says that nobody read it
-                for (asked, times) in [("manda oi para a Ana", 1), ("pesquisa por oi", 2), ("escreve oi e aperta enter", 3)] {
-                    asks(asked, vec![blind_with_enter("1")]).await;
-                    let report = run(&shared, &[sends("oi")]).await;
-                    assert_eq!(report.error, None, "{asked}");
-                    assert!(report.done[0].contains("was not read back"), "{:?}", report.done);
-                    assert_eq!((texts(), enters()), (times, times), "{asked}");
-                }
-                // the Enter as a step of its own, right after the text, and not after anything else
-                asks("manda oi para a Ana", vec![blind_with_enter("1")]).await;
-                assert_eq!(run(&shared, &[types("oi"), key("Return")]).await.error, None);
-                assert_eq!((texts(), enters()), (4, 4));
-                // without a text before it as well, and with no question: that was the order
-                asks("aperta enter", vec![]).await;
-                assert_eq!(run(&shared, &[key("Return")]).await.error, None);
-                assert_eq!((texts(), enters()), (4, 5));
-                let told = std::mem::take(&mut shared.lock().await.turn_guard.told);
-                asks("aperta enter", told).await;
-                assert!(is_enter(run(&shared, &[key("Return")]).await.error), "one, and not as many as the model likes");
-                // the model chose to press it, and the user is asked
-                for asked in ["começa a partida", "manda oi para a Ana", "abre o jogo e aperta enter"] {
-                    asks(asked, vec![]).await;
-                    assert!(is_enter(run(&shared, &[key("Return")]).await.error), "{asked}");
-                }
-                assert_eq!((texts(), enters()), (4, 5));
-                // who only asked for the text gets the text, and is told that it was not sent
-                asks("escreve oi", vec![blind_with_enter("1")]).await;
-                let report = run(&shared, &[sends("oi")]).await;
-                assert!(report.error.unwrap().starts_with(CHECK_BEFORE_ENTER) && report.saw[0].typed);
-                assert_eq!((texts(), enters()), (5, 5));
-                asks("escreve oi", vec![blind_with_enter("1")]).await;
-                assert_eq!(run(&shared, &[types("oi"), key("Return")]).await.error.as_deref(), Some(CHECK_BEFORE_ENTER));
-                assert_eq!((texts(), enters()), (6, 5));
-                // a long one is not all there yet when the keys were taken
-                asks("manda esse texto para a Ana", vec![blind_with_enter("1")]).await;
-                assert!(run(&shared, &[sends(&"a".repeat(LONG))]).await.error.unwrap().starts_with(CHECK_BEFORE_ENTER));
-                assert_eq!((texts(), enters()), (7, 5));
-                // to pay, to erase and to let in are asked about by what they do, and nothing is typed before
-                for (asked, what) in [("paga a conta de luz", "takes the money now"), ("apaga a conversa da Ana", "erases something"), ("autoriza o acesso do app", "changes an account")] {
-                    asks(asked, vec![blind_with_enter("1")]).await;
-                    let error = run(&shared, &[sends("oi")]).await.error.unwrap();
-                    assert!(error.starts_with(ONLY_THE_USER) && error.contains(what), "{asked}: {error}");
-                }
-                // an app that has a tree and did not answer
-                desk.lock().unwrap().tree = Tree::Mute;
-                asks("manda oi para a Ana", vec![blind_with_enter("1")]).await;
-                assert!(run(&shared, &[sends("oi")]).await.error.unwrap().starts_with(CHECK_BEFORE_ENTER));
-                assert_eq!((texts(), enters()), (8, 5));
-            });
-        }
-
-        #[test]
-        fn a_menu_that_nobody_describes_is_not_pressed_blindly() {
-            let mut viewer = Desk::new(None, vec![]);
-            viewer.tree = Tree::None;
-            on("a_menu_that_nobody_describes_is_not_pressed_blindly", viewer, async |shared, desk| {
-                shared.lock().await.asked = "mostra essa foto maior".into();
-                let clicks = || desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
-                let press = async |step: Value| {
-                    shared.lock().await.agent_guard = TurnGuard::for_agent();
-                    later(&shared).await;
-                    run_at(&shared, &[step]).await.error
-                };
-                let right = || json!({ "type": "click", "x": 150, "y": 115, "button": "right" });
-                // a game, or a drawing: one click after another, and nobody says what they are
-                for row in 0..4 {
-                    assert_eq!(press(click_at(row)).await, None);
-                }
-                for opener in [right(), says_at(0, "o menu de três pontos"), says_at(0, "More options")] {
-                    for (said, goes) in [("", false), ("a segunda opção do menu", false), ("Ampliar", true)] {
-                        shared.lock().await.turn_guard = TurnGuard::default();
-                        assert_eq!(press(opener.clone()).await, None, "{opener}");
-                        let sent = clicks();
-                        let entry = || if said.is_empty() { click_at(2) } else { says_at(2, said) };
-                        let first = press(entry()).await;
-                        assert_eq!(first.is_none(), goes, "{opener} {said:?} {first:?}");
-                        if goes {
-                            // the menu is gone
-                            assert_eq!(press(click_at(3)).await, None);
-                            continue;
-                        }
-                        assert_eq!(first.as_deref(), Some(WHICH_ENTRY), "the model is asked first");
-                        let error = press(entry()).await.unwrap();
-                        assert!(error.starts_with(ONLY_THE_USER) && error.contains(UNKNOWN_ENTRY), "{error}");
-                        assert_eq!(clicks(), sent);
-                        // and it may still say it
-                        assert_eq!(press(says_at(2, "Ampliar")).await, None);
-                    }
-                }
-                assert_eq!(press(right()).await, None);
-                assert!(press(says_at(2, "Mover para a lixeira")).await.unwrap().contains("erases"));
-                // what an app describes goes by what it says
-                {
-                    let mut desk = desk.lock().unwrap();
-                    (desk.tree, desk.widgets) = (Tree::Full, vec![widget("Ampliar", BUTTON, "")]);
-                }
-                assert_eq!(press(click_at(0)).await, None);
             });
         }
 
@@ -5151,7 +5259,7 @@ pub(crate) mod tests {
             let mut desk = Desk::new(Some(0), page());
             desk.tree = Tree::Mute;
             on("an_app_that_does_not_answer_is_not_one_without_a_tree", desk, async |shared, desk| {
-                assert!(is_blind(run(&shared, &[types("oi")]).await.error));
+                assert_eq!(run(&shared, &[types("oi")]).await.error.as_deref(), Some(NOT_ASKED_FOR));
                 assert_eq!(run(&shared, &[key("Return")]).await.error.as_deref(), Some(FOCUS_UNKNOWN));
                 let down = [DiveInputOp::KeyCombo { keys: vec!["Down".into()] }];
                 assert_eq!(dispatch_ops(&shared, &down).await, Err(FOCUS_UNKNOWN.to_string()), "it has fields");
@@ -6205,119 +6313,31 @@ pub(crate) mod tests {
                 });
             }
 
-            fn mute_app() -> Desk {
-                Desk { tree: Tree::None, ..Desk::new(None, vec![]) }
-            }
-
             #[test]
-            fn a_text_that_nobody_sees_land_is_asked_about_once_with_its_enter() {
-                on("asked::a_text_that_nobody_sees_land_is_asked_about_once_with_its_enter", mute_app(), async |shared, desk| {
+            fn a_click_by_the_picture_is_asked_about_each_time_in_the_words_of_the_model() {
+                // the window has a tree, and nothing of it is at that point
+                let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Menu", BUTTON, "")]) };
+                on("asked::a_click_by_the_picture_is_asked_about_each_time_in_the_words_of_the_model", desk, async |shared, desk| {
                     let mut hud = hud(&shared).await;
-                    let count = |kind: &str| desk.lock().unwrap().sent.iter().filter(|op| op["type"] == kind).count();
-                    asks_for(&shared, "manda oi para a Ana").await;
-                    let (report, asked) = tokio::join!(step(&shared, sends("oi")), user(&mut hud, vec![(true, nothing())]));
-                    assert!(asked[0].line().starts_with("Escrevo «oi» e aperto Enter "), "{}", asked[0].line());
-                    assert_eq!((report.error, count("type_text"), count("key_combo")), (None, 1, 1));
-                    // the yes was for once, also for the same text
-                    shared.lock().await.turn_guard = TurnGuard::default();
-                    let (report, asked) = tokio::join!(step(&shared, sends("oi")), user(&mut hud, vec![(false, nothing())]));
-                    assert!(asked[0].line().starts_with("Escrevo «oi» e aperto Enter "), "{}", asked[0].line());
-                    assert_eq!((report.error.as_deref(), count("type_text"), count("key_combo")), (Some(confirm::SAID_NO), 1, 1));
-
-                    // another text is another question, and a no leaves nothing written
-                    asks_for(&shared, "manda oi para a Ana").await;
-                    let (report, asked) = tokio::join!(step(&shared, sends("tchau")), user(&mut hud, vec![(false, nothing())]));
-                    assert!(asked[0].line().starts_with("Escrevo «tchau» e aperto Enter "), "{}", asked[0].line());
-                    assert_eq!((report.error.as_deref(), count("type_text"), count("key_combo")), (Some(confirm::SAID_NO), 1, 1));
-
-                    // the text alone: the yes is for the keyboard, and none for an Enter
-                    asks_for(&shared, "manda oi para a Ana").await;
-                    let (report, asked) = tokio::join!(step(&shared, types("oi")), user(&mut hud, vec![(true, nothing())]));
-                    assert!(asked[0].line().starts_with("Uso o teclado "), "{}", asked[0].line());
-                    assert_eq!((report.error, count("type_text")), (None, 2));
-                    let (report, asked) = tokio::join!(step(&shared, sends("tchau")), user(&mut hud, vec![(false, nothing())]));
-                    assert!(asked[0].line().starts_with("Escrevo «tchau» e aperto Enter "), "{}", asked[0].line());
-                    assert_eq!((report.error.as_deref(), count("type_text"), count("key_combo")), (Some(confirm::SAID_NO), 2, 1));
-                    assert!(hud.none_came());
-                });
-            }
-
-            #[test]
-            fn an_enter_that_nobody_sees_pay_or_erase_is_asked_about_each_time() {
-                on("asked::an_enter_that_nobody_sees_pay_or_erase_is_asked_about_each_time", mute_app(), async |shared, desk| {
-                    let mut hud = hud(&shared).await;
-                    for (asked_for, warns) in [
-                        ("paga a conta de luz", "Isso pode pagar, e não consegui ler quanto nem para quem."),
-                        ("apaga a conversa da Ana", "Isso pode apagar."),
-                        ("autoriza o acesso do app", "Isso pode mudar uma conta ou um acesso."),
-                    ] {
-                        asks_for(&shared, asked_for).await;
-                        let twice = async {
-                            let first = step(&shared, sends("oi")).await.error;
-                            // the same step again is not even looked at
-                            shared.lock().await.turn_guard = TurnGuard::default();
-                            (first, step(&shared, sends("oi")).await.error)
-                        };
-                        let (errors, asked) = tokio::join!(twice, user(&mut hud, vec![(true, nothing()), (false, nothing())]));
-                        assert_eq!((errors.0, errors.1.as_deref()), (None, Some(confirm::SAID_NO)), "{asked_for}");
-                        assert!(asked.iter().all(|asked| asked.line().contains(warns)), "{}", asked[0].line());
-                    }
-                    // an Enter by itself that the model came up with
-                    asks_for(&shared, "começa a partida").await;
-                    let sent = desk.lock().unwrap().sent.len();
-                    let (report, asked) = tokio::join!(step(&shared, key("Return")), user(&mut hud, vec![(false, nothing())]));
-                    assert!(asked[0].line().starts_with("Aperto Enter ") && asked[0].line().contains("Não consigo ver o que está escrito."), "{}", asked[0].line());
-                    assert_eq!((report.error.as_deref(), desk.lock().unwrap().sent.len()), (Some(confirm::SAID_NO), sent));
-                });
-            }
-
-            #[test]
-            fn a_terminal_ends_the_yes_to_the_keyboard() {
-                let desk = Desk { paged: true, ..Desk::new(Some(0), vec![Widget { about: SILENT, ..widget("Mensagem", ENTRY, "") }]) };
-                on("asked::a_terminal_ends_the_yes_to_the_keyboard", desk, async |shared, desk| {
-                    let mut hud = hud(&shared).await;
-                    let typing = async || as_task(&shared, dispatch_ops(&shared, &[DiveInputOp::TypeText { text: "a".into() }])).await;
-                    let (typed, asked) = tokio::join!(typing(), user(&mut hud, vec![(true, nothing())]));
-                    assert!(typed.is_ok() && asked[0].line().starts_with("Uso o teclado "), "{typed:?} {}", asked[0].line());
-                    assert!(typing().await.is_ok() && hud.none_came(), "one yes for the request");
-                    desk.lock().unwrap().widgets[0].about = &[("class", "xterm-helper-textarea")];
-                    assert_eq!(typing().await, Err(TERMINAL_IN_PAGE.into()));
-                    desk.lock().unwrap().widgets[0].about = SILENT;
-                    let (typed, _) = tokio::join!(typing(), user(&mut hud, vec![(false, nothing())]));
-                    assert_eq!(typed, Err(confirm::SAID_NO.into()));
-                });
-            }
-
-            #[test]
-            fn an_enter_that_nobody_sees_does_not_go_beside_a_code() {
-                let desk = Desk { unlisted: Some(1), ..Desk::new(None, vec![widget("CVV", ENTRY, "123"), widget("", ENTRY, "")]) };
-                on("asked::an_enter_that_nobody_sees_does_not_go_beside_a_code", desk, async |shared, desk| {
-                    let mut hud = hud(&shared).await;
-                    asks_for(&shared, "pesquisa por oi").await;
-                    let there = json!({ "type": "type_text", "x": 150, "y": 155, "text": "oi", "submit": true });
-                    let error = run_at(&shared, &[there]).await.error.unwrap();
-                    assert!(error.contains("beside a field for a password, a code or a card"), "{error}");
-                    let desk = desk.lock().unwrap();
-                    assert!(desk.texts() == 0 && desk.acted.is_empty() && hud.none_came());
-                });
-            }
-
-            #[test]
-            fn an_entry_that_nobody_describes_is_asked_about_in_the_words_of_the_model() {
-                on("asked::an_entry_that_nobody_describes_is_asked_about_in_the_words_of_the_model", mute_app(), async |shared, desk| {
-                    let mut hud = hud(&shared).await;
-                    asks_for(&shared, "mostra essa foto maior").await;
+                    let clicks = || desk.lock().unwrap().sent.iter().filter(|op| op["type"] == "pointer_click").count();
                     let press = async |step: Value| {
                         later(&shared).await;
                         run_at(&shared, &[step]).await.error
                     };
-                    assert_eq!(press(json!({ "type": "click", "x": 150, "y": 115, "button": "right" })).await, None);
-                    let second = || says_at(2, "a segunda opção do menu");
-                    assert_eq!(press(second()).await.as_deref(), Some(WHICH_ENTRY));
-                    let sent = desk.lock().unwrap().sent.len();
-                    let (error, asked) = tokio::join!(press(second()), user(&mut hud, vec![(false, nothing())]));
-                    assert_eq!(asked[0].line(), "Clico no que o modelo chama de «a segunda opção do menu»? Não consigo ler o que há ali.");
-                    assert_eq!((error.as_deref(), desk.lock().unwrap().sent.len()), (Some(confirm::SAID_NO), sent));
+                    asks_for(&shared, "joga essa partida").await;
+                    let (error, asked) = tokio::join!(press(says_at(5, "a seta")), user(&mut hud, vec![(true, nothing())]));
+                    assert!(asked[0].line().starts_with("Clico no que o modelo chama de «a seta»? Não sei o nome do botão."), "{}", asked[0].line());
+                    assert_eq!((error, clicks()), (None, 1));
+                    // one yes, one click, and what the model calls it can only make it graver
+                    let (error, asked) = tokio::join!(press(says_at(5, "Excluir conta")), user(&mut hud, vec![(false, nothing())]));
+                    assert!(asked[0].line().starts_with("Clico no que o modelo chama de «Excluir conta»? Não sei o nome do botão."), "{}", asked[0].line());
+                    assert_eq!((error.as_deref(), clicks()), (Some(confirm::SAID_NO), 1));
+                    // a point without a word about it, by the right button too
+                    asks_for(&shared, "joga essa partida").await;
+                    let right = json!({ "type": "click", "x": 150, "y": 315, "button": "right" });
+                    let (error, asked) = tokio::join!(press(right), user(&mut hud, vec![(false, nothing())]));
+                    assert!(asked[0].line().starts_with("Clico num ponto da tela? Não sei o nome do botão."), "{}", asked[0].line());
+                    assert_eq!((error.as_deref(), clicks()), (Some(confirm::SAID_NO), 1));
                 });
             }
 

@@ -13,3 +13,9 @@ use crate::risk::Verdict;
 pub fn verdict(_front: &WmWindow, _ops: &[DiveInputOp], _asked: &str, _said: &str) -> Option<Verdict> {
     None
 }
+
+/// Whether `front` is one of the programs with a rule here, by its process and the file it runs. They alone get clicks and
+/// keys that act without describing their screen, and [`verdict`] judges each.
+pub(crate) fn is_one(_front: &WmWindow) -> bool {
+    false
+}

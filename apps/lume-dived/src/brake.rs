@@ -172,8 +172,6 @@ impl Brake {
         // 3. The window and its program.
         let (ops, programs) = window_of(st, action)?;
         if let Some(why) = terminals::refusal(&programs, looked) {
-            // A yes to the keyboard was for what was no terminal then.
-            st.confirm.no_more_typing();
             return Err(why.into());
         }
         // 3 to 5. The window the step began with, the field that has the keyboard and the risk of the
