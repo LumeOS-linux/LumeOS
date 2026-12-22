@@ -5,15 +5,16 @@
 //! cannot be kept whole, cannot be given back either: then nothing is touched and nothing is pasted.
 //!
 //! Our text is for one program alone. Histories and the phone read every new copy, so each reader is looked up
-//! by the pipe it reads from: another program gets nothing, and does not count as the window having read.
-//! It is marked as a secret too.
+//! by the pipe it reads from: another program gets nothing, and does not count as the window having read. Nor
+//! does a helper of the window, which is not known from here. The text is marked as a secret too.
 //!
 //! Once Ctrl+V may be out, the text stays for [`HOLD`] or until that program read it, whatever becomes of the
 //! request: a window that reads late would get what the user had there, and write it in the document. What the
 //! user copies in the meantime is theirs, and nothing goes over it.
 //!
 //! What was there is kept in memory only, and is in no error, no log and no type that can be printed. It comes
-//! back marked as well, for it is no new copy. Three things do not come back: who owned it (it is the Dive now,
+//! back marked as well, for it is no new copy, and [`PHONE`] finds it empty: not every version of it heeds the
+//! mark, and one that does tells the user of a password. Three things do not come back: who owned it (it is the Dive now,
 //! so it goes when the daemon ends), what was there when the daemon is killed in between, and a copy made in
 //! the instant between the last look and the give back.
 //!
@@ -52,6 +53,8 @@ const SECRET: (&str, &str) = ("x-kde-passwordManagerHint", "secret");
 const OURS: &str = "application/x-lume-dive";
 /// On what was given back: the mark of a secret beside it is ours.
 const BACK: &str = "application/x-lume-dive-back";
+/// The program that sends copies to the phone. It reads through programs it starts.
+const PHONE: &str = if cfg!(test) { "dive-no-lumed" } else { "lumed" };
 /// Orders of X11 that look like formats. To ask for the last one would take the data away.
 const NO_FORMATS: [&str; 5] = ["TARGETS", "MULTIPLE", "TIMESTAMP", "SAVE_TARGETS", "DELETE"];
 
@@ -102,13 +105,16 @@ pub(crate) async fn paste_once(text: &str, to: u32, still: impl Fn() -> Result<(
     if let Err(why) = crate::session::reach("clipboard") {
         return Pasted { went: Went::Not(WhyNot::Failed(why)), back: Back::Untouched };
     }
+    let Some(to) = Program::of(to) else {
+        return Pasted { went: Went::Not(WhyNot::Failed("the program of the window is gone".into())), back: Back::Untouched };
+    };
     paste_through(|| Connection::connect_to_env().map_err(|e| e.to_string()), text, to, still, press).await
 }
 
 async fn paste_through(
     connect: impl FnOnce() -> Result<Connection, String> + Send + 'static,
     text: &str,
-    to: u32,
+    to: Program,
     still: impl Fn() -> Result<(), String>,
     press: impl Future<Output = Result<(), String>>,
 ) -> Pasted {
@@ -142,7 +148,7 @@ type Seen = Arc<watch::Sender<Fate>>;
 
 enum Order {
     /// Puts this text on it for one program, and says whether it is there.
-    Offer(String, u32, oneshot::Sender<bool>),
+    Offer(String, Program, oneshot::Sender<bool>),
     /// Ctrl+V goes out once this is heard, so from here on the text stays.
     Pressed(oneshot::Sender<()>),
     /// It did not go out after all.
@@ -187,7 +193,7 @@ impl Borrowed {
         Ok(Self { orders, fate, back })
     }
 
-    async fn paste(&mut self, text: &str, to: u32, still: impl Fn() -> Result<(), String>, press: impl Future<Output = Result<(), String>>) -> Went {
+    async fn paste(&mut self, text: &str, to: Program, still: impl Fn() -> Result<(), String>, press: impl Future<Output = Result<(), String>>) -> Went {
         let (tell, there) = oneshot::channel();
         let _ = self.orders.send(Order::Offer(text.to_string(), to, tell));
         match tokio::time::timeout(PATIENCE, there).await {
@@ -227,10 +233,56 @@ impl Borrowed {
     }
 }
 
-/// What a source of ours hands out, and to whom: to all, or to the one program that counts.
+/// What a source of ours hands out, and to whom: to the one program that counts, or to all but [`PHONE`].
 struct Handout {
     formats: Formats,
-    to: Option<(u32, Seen)>,
+    to: Option<(Program, Seen)>,
+}
+
+/// A program that runs. Its number may be of another one later, so when it started is part of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Program {
+    pid: u32,
+    started: u64,
+}
+
+impl Program {
+    fn of(pid: u32) -> Option<Self> {
+        Some(Self { pid, started: field(pid, 19)? })
+    }
+
+    /// Whether it is at the other end of `pipe`, and still the same program.
+    fn reads(self, pipe: &std::fs::File) -> bool {
+        reads(self.pid, pipe) && Self::of(self.pid) == Some(self)
+    }
+}
+
+/// A number of `/proc/<pid>/stat`, see proc_pid_stat(5). The name before them may hold anything, and ends at the
+/// last bracket.
+fn field(pid: u32, at: usize) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(at)?.parse().ok()
+}
+
+/// Whether a program called `name`, or one it started, is at the other end of `pipe`.
+fn read_by(name: &str, pipe: &std::fs::File) -> bool {
+    let Ok(all) = std::fs::read_dir("/proc") else { return false };
+    let all: Vec<u32> = all.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect();
+    let mut family: Vec<u32> = all.iter().copied().filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim_end() == name)).collect();
+    if family.is_empty() {
+        return false;
+    }
+    let parents: Vec<(u32, u64)> = all.into_iter().filter_map(|pid| Some((pid, field(pid, 1)?))).collect();
+    let mut at = 0;
+    while let Some(parent) = family.get(at).copied() {
+        if reads(parent, pipe) {
+            return true;
+        }
+        let children = parents.iter().filter(|(pid, of)| *of == u64::from(parent) && !family.contains(pid)).map(|(pid, _)| *pid).collect::<Vec<_>>();
+        family.extend(children);
+        at += 1;
+    }
+    false
 }
 
 /// Whether the program `pid` is at the other end of `pipe`.
@@ -337,7 +389,7 @@ impl Desk {
     }
 
     /// Puts `formats` on it with the mark of a secret and `mark`, and hears what the compositor says to that.
-    fn put(&mut self, mut formats: Formats, mark: &str, to: Option<(u32, Seen)>) -> bool {
+    fn put(&mut self, mut formats: Formats, mark: &str, to: Option<(Program, Seen)>) -> bool {
         // Nothing was there, so nothing is there again.
         if formats.is_empty() {
             self.device.set_selection(None);
@@ -509,8 +561,12 @@ impl Dispatch<Source, Handout> for State {
                 // Whoever reads slowly must not hold up the rest.
                 std::thread::spawn(move || {
                     let mut pipe = std::fs::File::from(fd);
-                    // Anybody else finds an empty text.
-                    if is_text && to.as_ref().is_some_and(|(pid, _)| !reads(*pid, &pipe)) {
+                    // Who it is not for finds it empty. The marks are for all.
+                    let for_them = match &to {
+                        Some((program, _)) => !is_text || program.reads(&pipe),
+                        None => mime_type == SECRET.0 || mime_type == BACK || !read_by(PHONE, &pipe),
+                    };
+                    if !for_them {
                         return;
                     }
                     if pipe.write_all(&bytes).is_ok()
@@ -534,6 +590,7 @@ impl Dispatch<Source, Handout> for State {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream as Line;
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc as std_mpsc;
     use std::time::Instant;
@@ -709,8 +766,12 @@ mod tests {
 
         /// What a program of its own gets when it asks for the text, as a history or the phone does.
         fn watcher_reads(&self) -> Vec<u8> {
+            self.is_read_by(Path::new("cat"))
+        }
+
+        fn is_read_by(&self, program: &Path) -> Vec<u8> {
             let (from, to) = std::io::pipe().unwrap();
-            let cat = std::process::Command::new("cat").stdin(from).stdout(std::process::Stdio::piped()).spawn().unwrap();
+            let cat = std::process::Command::new(program).stdin(from).stdout(std::process::Stdio::piped()).spawn().unwrap();
             self.send("text/plain;charset=utf-8", to);
             cat.wait_with_output().unwrap().stdout
         }
@@ -813,8 +874,8 @@ mod tests {
 
     const TEXT: &str = "linha um\nlinha dois\n\tação";
 
-    fn me() -> u32 {
-        std::process::id()
+    fn me() -> Program {
+        Program::of(std::process::id()).unwrap()
     }
 
     async fn soon<T>(test: impl Future<Output = T>) -> T {
@@ -907,7 +968,8 @@ mod tests {
         .await;
     }
 
-    /// Only a watcher read: that is no paste, and the text stayed as long as it has to.
+    /// Only another program read, here one that the program of the window started: a watcher or a helper of it.
+    /// Nobody knows of a paste then, and the text stayed as long as it has to.
     #[tokio::test]
     async fn a_watcher_alone_is_not_the_window() {
         soon(async {
@@ -930,7 +992,7 @@ mod tests {
         soon(async {
             let mut fake = Fake::with(Content::App(old()));
             let connect = fake.connect();
-            let other = std::os::unix::process::parent_id();
+            let other = Program::of(std::os::unix::process::parent_id()).unwrap();
             let pasted = paste_through(connect, TEXT, other, || Ok(()), async {
                 assert_eq!(fake.window_reads(), b"");
                 Ok(())
@@ -938,6 +1000,68 @@ mod tests {
             assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
         })
         .await;
+    }
+
+    /// The program of the window ended, and its number is now of another one.
+    #[tokio::test]
+    async fn the_number_of_a_program_that_ended_gets_nothing() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let ended = Program { started: me().started - 1, ..me() };
+            let pasted = paste_through(connect, TEXT, ended, || Ok(()), async {
+                assert_eq!(fake.window_reads(), b"");
+                Ok(())
+            })
+            .await;
+            assert_eq!(pasted, Pasted { went: Went::Unsure, back: Back::Restored });
+        })
+        .await;
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert_eq!(Program::of(child.id()), None);
+    }
+
+    /// It sends whatever it reads to the phone, in some versions even a secret.
+    #[tokio::test]
+    async fn what_is_given_back_does_not_go_to_the_phone() {
+        soon(async {
+            let mut fake = Fake::with(Content::App(old()));
+            let connect = fake.connect();
+            let pasted = paste_through(connect, TEXT, me(), || Ok(()), press(&fake, &AtomicUsize::new(0))).await;
+            assert_eq!(pasted, Pasted { went: Went::Read, back: Back::Restored });
+            let dir = std::env::temp_dir().join(format!("dive-area-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            // the program is named after its file, and `cat` is one it starts
+            let phone = dir.join(PHONE);
+            std::fs::write(&phone, "#!/bin/sh\ncat <&0; true\n").unwrap();
+            std::fs::set_permissions(&phone, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(fake.is_read_by(&phone), b"");
+            assert_eq!(fake.watcher_reads(), OLD, "anybody else may paste it");
+            fake.comes_back(&old()).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+        })
+        .await;
+    }
+
+    /// By hand, in a virtual machine, with a real compositor and a real window: the socket of the session, the
+    /// number of the program and a command that presses Ctrl+V.
+    #[tokio::test]
+    #[ignore = "needs a session of its own"]
+    async fn into_a_real_window() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let (socket, pid, keys) = (var("DIVE_AREA_SOCKET"), var("DIVE_AREA_PID").parse().unwrap(), var("DIVE_AREA_KEYS"));
+        let connect = move || Line::connect(socket).map_err(|e| e.to_string()).and_then(|end| Connection::from_socket(end).map_err(|e| e.to_string()));
+        let start = Instant::now();
+        let pasted = paste_through(connect, TEXT, Program::of(pid).unwrap(), || Ok(()), async {
+            println!("keys after {:?}", start.elapsed());
+            let done = tokio::process::Command::new("sh").args(["-c", &keys]).status().await;
+            if done.is_ok_and(|done| done.success()) { Ok(()) } else { Err("the keys did not go out".into()) }
+        })
+        .await;
+        println!("{pasted:?} after {:?}", start.elapsed());
+        // what was given back is there for as long as this runs
+        tokio::time::sleep(Duration::from_secs(20)).await;
     }
 
     /// The window may have read our text before Ctrl+V, for a menu or a history of its own.
@@ -1061,7 +1185,7 @@ mod tests {
     async fn without_a_compositor_of_its_own_a_test_touches_nothing() {
         // whatever WAYLAND_DISPLAY says
         let failed = |why: &str| Pasted { went: Went::Not(WhyNot::Failed(why.into())), back: Back::Untouched };
-        assert_eq!(paste_once(TEXT, me(), || Ok(()), async { Ok(()) }).await, failed("no clipboard in tests"));
+        assert_eq!(paste_once(TEXT, me().pid, || Ok(()), async { Ok(()) }).await, failed("no clipboard in tests"));
         let (end, other) = Line::pair().unwrap();
         drop(other);
         let pasted = paste_through(move || Connection::from_socket(end).map_err(|e| e.to_string()), TEXT, me(), || Ok(()), async { Ok(()) }).await;
