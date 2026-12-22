@@ -201,9 +201,12 @@ pub enum Msg {
     MenuHover(usize, f32),
     /// The pointer left the menu's rows.
     MenuLeave,
-    /// A key with the menu open: Escape closes it, the arrows move its
-    /// highlight, Enter picks the lit row.
-    Key(KeyCmd),
+    /// A key with the menu open, on the Dock's layer `window::Id`: Escape
+    /// closes it, the arrows move its highlight, Enter picks the lit row.
+    /// Keys of the bar's other surfaces are not the menu's.
+    Key(cosmic::iced::window::Id, KeyCmd),
+    /// A layer of the bar lost the keyboard: the Dock's closes its menu.
+    KeysLeft(cosmic::iced::window::Id),
     /// The app's windows on their desktops, minimized; or the minimized
     /// ones back.
     Minimize(String),
@@ -1065,6 +1068,11 @@ impl Dock {
         }
         apps.extend(core::places(core::trash_full()));
         self.apps = apps;
+        // The app whose menu is open is gone (its last window closed): no
+        // menu left behind, unseen, with the keyboard and the whole strip.
+        if self.up.as_ref().and_then(|u| u.menu.as_ref()).is_some_and(|(key, _)| self.app(key).is_none()) {
+            self.close_menu();
+        }
     }
 
     fn lp_offset(&self) -> usize {
@@ -2173,6 +2181,7 @@ impl Overlay for Dock {
                 let wait = self.wait();
                 if let Some(up) = self.up.as_mut() {
                     up.menu = None;
+                    up.plate.reset();
                     up.peek = None;
                     up.peek_hover = None;
                     self.rest += 1;
@@ -2285,11 +2294,14 @@ impl Overlay for Dock {
                     up.plate.set(None, animations, Instant::now());
                 }
             }
-            Msg::Key(KeyCmd::Escape) => self.close_menu(),
-            Msg::Key(cmd) => {
+            // Another surface's keys, or its keyboard.
+            Msg::Key(id, _) | Msg::KeysLeft(id) if !cx.is_mine(id) => {}
+            Msg::KeysLeft(_) | Msg::Key(_, KeyCmd::Escape) => self.close_menu(),
+            Msg::Key(_, cmd) => {
                 let Some(items) =
                     self.up.as_ref().and_then(|u| u.menu.as_ref()).and_then(|(key, _)| self.app(key)).map(menu_items)
                 else {
+                    self.close_menu();
                     return Task::none();
                 };
                 let animations = !self.still;
@@ -3646,10 +3658,18 @@ fn menu_rows(items: &[Option<MenuItem>]) -> Vec<(usize, f32)> {
     rows
 }
 
-/// What the open menu does with a key.
-fn key(event: Event, _status: cosmic::iced::event::Status, _id: cosmic::iced::window::Id) -> Option<Msg> {
-    let Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) = event else { return None };
-    Some(Msg::Key(match key.as_ref() {
+/// What the open menu does with a key: only one no widget took, and which
+/// window had it goes along ([`Msg::Key`]). Also a layer losing the keyboard.
+fn key(event: Event, status: cosmic::iced::event::Status, id: cosmic::iced::window::Id) -> Option<Msg> {
+    use cosmic::iced::event::{PlatformSpecific, Status, wayland};
+    let key = match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if status == Status::Ignored => key,
+        Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Layer(wayland::LayerEvent::Unfocused, _, layer))) => {
+            return Some(Msg::KeysLeft(layer));
+        }
+        _ => return None,
+    };
+    Some(Msg::Key(id, match key.as_ref() {
         Key::Named(Named::Escape) => KeyCmd::Escape,
         Key::Named(Named::ArrowUp) => KeyCmd::Up,
         Key::Named(Named::ArrowDown) => KeyCmd::Down,
@@ -4084,19 +4104,74 @@ mod tests {
         let sv = crate::services::Services::default();
         let media = lume_shell_core::media::State::default();
         let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
-        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let (mine, other) = (cosmic::iced::window::Id::unique(), cosmic::iced::window::Id::unique());
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new(), windows: vec![mine] };
         // The arrows: Down lights the first row, Up from there the last.
         let rows = menu_rows(&menu_items(&dock.apps[0]));
-        let _ = dock.update(Msg::Key(KeyCmd::Down), &mut cx);
+        let _ = dock.update(Msg::Key(mine, KeyCmd::Down), &mut cx);
         assert_eq!(dock.up.as_ref().unwrap().plate.row(), Some(rows[0].0));
-        let _ = dock.update(Msg::Key(KeyCmd::Up), &mut cx);
-        assert_eq!(dock.up.as_ref().unwrap().plate.row(), Some(rows[rows.len() - 1].0));
+        let _ = dock.update(Msg::Key(mine, KeyCmd::Up), &mut cx);
+        let last = Some(rows[rows.len() - 1].0);
+        assert_eq!(dock.up.as_ref().unwrap().plate.row(), last);
 
-        let _ = dock.update(Msg::Key(KeyCmd::Escape), &mut cx);
+        // Another surface of the bar's keys, or its keyboard leaving: not the
+        // menu's (R B4).
+        for msg in [KeyCmd::Enter, KeyCmd::Escape, KeyCmd::Down].map(|k| Msg::Key(other, k)).into_iter().chain([Msg::KeysLeft(other)]) {
+            let _ = dock.update(msg, &mut cx);
+            let up = dock.up.as_ref().unwrap();
+            assert!(up.menu.is_some() && up.plate.row() == last, "untouched by another surface");
+        }
+
+        let _ = dock.update(Msg::Key(mine, KeyCmd::Escape), &mut cx);
         let up = dock.up.as_ref().unwrap();
         assert!(up.menu.is_none() && up.plate.row().is_none(), "the menu closed");
         assert!(!up.hiding, "the rest of the Dock stays");
         assert!(none(&dock, "DP-1"), "the keys given back");
+
+        // The Dock's layer loses the keyboard: the menu closes.
+        dock.up.as_mut().unwrap().menu = Some(("foot".into(), 600.0));
+        let _ = dock.update(Msg::KeysLeft(mine), &mut cx);
+        assert!(dock.up.as_ref().unwrap().menu.is_none() && none(&dock, "DP-1"));
+    }
+
+    /// A key a widget took (the Wi-Fi password, the scratchpad) is not the
+    /// menu's (R B4).
+    #[test]
+    fn a_key_a_widget_took_is_not_the_menus() {
+        use cosmic::iced::event::Status;
+        use cosmic::iced::keyboard::{Location, Modifiers, key::{Code, Physical}};
+        let escape = || {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Escape),
+                modified_key: Key::Named(Named::Escape),
+                physical_key: Physical::Code(Code::Escape),
+                location: Location::Standard,
+                modifiers: Modifiers::default(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let id = cosmic::iced::window::Id::unique();
+        assert!(key(escape(), Status::Captured, id).is_none());
+        assert!(matches!(key(escape(), Status::Ignored, id), Some(Msg::Key(i, KeyCmd::Escape)) if i == id));
+    }
+
+    /// The app whose menu is open goes away (its last window closed): the
+    /// menu goes with it, and the keyboard and the strip with the menu (R B3).
+    #[test]
+    fn the_menu_of_an_app_that_went_away_closes() {
+        let mut dock = Dock::up_for_test(&["DP-1"]);
+        let st = hypr::State {
+            clients: vec![hypr::Client { address: "0x1".into(), class: "foot".into(), mapped: true, ..Default::default() }],
+            ..Default::default()
+        };
+        dock.build_apps(&st);
+        let key = dock.apps.iter().find(|a| a.class == "foot").expect("foot runs").key.clone();
+        dock.up.as_mut().unwrap().menu = Some((key, 600.0));
+        assert!(matches!(dock.keyboard("DP-1"), KeyboardInteractivity::OnDemand));
+        dock.build_apps(&hypr::State::default());
+        assert!(dock.up.as_ref().unwrap().menu.is_none(), "no menu left behind");
+        assert!(matches!(dock.keyboard("DP-1"), KeyboardInteractivity::None));
     }
 
     /// Pushing on a device's stretch of the Dock's edge crosses to the device:
@@ -4198,7 +4273,7 @@ mod tests {
         };
         let media = lume_shell_core::media::State::default();
         let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
-        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new(), windows: Vec::new() };
         let _ = dock.on_services("hypr", &mut cx);
         assert!(!dock.apps.is_empty());
         assert!(dock.up.as_ref().is_some_and(|u| !u.hiding), "a window off the plate hid the dock");
@@ -4206,7 +4281,7 @@ mod tests {
         let plate = dock.plate_rect("DP-1");
         sv.hypr.clients[0].at = [plate[0] as i32, 1000];
         let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
-        let mut cx = OverlayCx { shared: &shared, open: Vec::new() };
+        let mut cx = OverlayCx { shared: &shared, open: Vec::new(), windows: Vec::new() };
         let _ = dock.on_services("hypr", &mut cx);
         assert!(dock.up.as_ref().is_some_and(|u| u.hiding));
     }

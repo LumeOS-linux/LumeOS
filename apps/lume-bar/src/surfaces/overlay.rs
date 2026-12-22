@@ -50,12 +50,20 @@ pub struct Geometry {
 pub struct OverlayCx<'s, 'a> {
     pub shared: &'s Shared<'a>,
     pub(super) open: Vec<&'static str>,
+    /// The layers of the overlay being updated (none outside `update`).
+    pub(super) windows: Vec<window::Id>,
 }
 
 impl OverlayCx<'_, '_> {
     /// Whether the surface `name` is open.
     pub fn is_open(&self, name: &str) -> bool {
         self.open.contains(&name)
+    }
+
+    /// Whether `id` is one of the layers of the overlay being updated: an
+    /// event of the bar's other surfaces is not its own.
+    pub fn is_mine(&self, id: window::Id) -> bool {
+        self.windows.contains(&id)
     }
 }
 
