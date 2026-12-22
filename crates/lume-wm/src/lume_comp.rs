@@ -232,6 +232,34 @@ where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
     try_exec_at(&socket_path(), &cmd)
 }
 
+/// `command` as a line of shell for lume-comp, in its folder. None: no such
+/// program (lume-comp would not say), something in it is not UTF-8, or it has
+/// an environment of its own.
+fn command_line(command: &std::process::Command) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    if command.get_envs().next().is_some() { return None; }
+    let runnable = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let name = Path::new(command.get_program());
+    let program = if name.components().count() > 1 {
+        Some(name.to_path_buf()).filter(|p| p.is_absolute() && runnable(p))
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(name)).find(|p| p.is_absolute() && runnable(p))
+    }?;
+    let run = shell_command(program.to_str()?, command.get_args())?;
+    match command.get_current_dir() {
+        Some(dir) => Some(format!("cd {} && {run}", shell_quote_arg(dir.to_str()?)?)),
+        None => Some(run),
+    }
+}
+
+/// Has lume-comp start `command`, which gives each app a systemd scope of its
+/// own: started by another app it would run in that one's. False: it is the
+/// caller's to start.
+pub fn start(command: &std::process::Command) -> bool {
+    crate::detect_compositor() == crate::CompositorKind::LumeComp
+        && command_line(command).is_some_and(|line| try_exec_at(&socket_path(), &line).handled())
+}
+
 /// Writes `WmAction::Exec` non-blocking right away (before UI hide) and reads reply / runs `fallback` off-thread.
 pub fn spawn_exec_command<I, S>(program: &str, args: I, fallback: impl FnOnce() + Send + 'static)
 where I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr> {
@@ -1367,6 +1395,21 @@ mod tests {
         let out = std::process::Command::new("/bin/sh").args(["-c", &cmd]).output().unwrap();
         let mut got: Vec<&str> = out.stdout.split(|&b| b == 0).map(|b| std::str::from_utf8(b).unwrap()).collect();
         assert!(out.status.success() && got.pop() == Some("") && got == cases, "{out:?}");
+    }
+
+    #[test]
+    fn a_command_is_handed_over_in_its_folder_with_its_arguments_as_given() {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", "it's $HOME"]).current_dir("/tmp/a b");
+        assert_eq!(command_line(&c).as_deref(), Some(r"cd '/tmp/a b' && exec '/bin/sh' '-c' 'it'\''s $HOME'"));
+        assert!(command_line(&std::process::Command::new("sh")).is_some_and(|l| l.starts_with("exec '/")));
+        for name in ["/nowhere/app", "no-such-program", "bin/sh", ""] {
+            assert_eq!(command_line(&std::process::Command::new(name)), None, "{name}");
+        }
+        assert_eq!(command_line(c.env("A", "b")), None);
+        let mut odd = std::process::Command::new("/bin/sh");
+        odd.arg(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"\xff"));
+        assert_eq!(command_line(&odd), None);
     }
 
     #[test]

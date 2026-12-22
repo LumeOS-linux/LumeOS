@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use cosmic_files::mime_app::{Mime, MimeAppCache};
 use cosmic_files::mime_icon;
 use cosmic_files::spawn_detached::spawn_detached;
+use lume_wm::lume_comp;
 
 enum LoadState<T> {
     Unstarted,
@@ -129,12 +130,18 @@ impl<T: Send + Sync + 'static> LazyMimeApps<T> {
     }
 }
 
+/// By lume-comp, which gives the app a systemd scope of its own; from here,
+/// in this one's, only when it did not take it.
+fn start(command: &mut std::process::Command) -> std::io::Result<()> {
+    if lume_comp::start(command) { Ok(()) } else { spawn_detached(command) }
+}
+
 fn launch_from_cache(cache: &MimeAppCache, mime: &Mime, paths: &[PathBuf]) -> bool {
     for app in cache.get(mime) {
         let Some(commands) = app.command(paths) else { continue };
         let mut launched = false;
         for mut command in commands {
-            match spawn_detached(&mut command) {
+            match start(&mut command) {
                 Ok(()) => launched = true,
                 Err(err) => log::warn!("failed to launch {:?}: {err}", app.id),
             }
@@ -155,7 +162,7 @@ pub fn open(cache: &MimeAppCache, paths: &[impl AsRef<Path>]) {
     'groups: for (mime, paths) in groups {
         if mime == "application/x-executable" || mime == "application/vnd.appimage" {
             for path in &paths {
-                if let Err(err) = spawn_detached(&mut std::process::Command::new(path)) {
+                if let Err(err) = start(&mut std::process::Command::new(path)) {
                     log::warn!("failed to run {}: {err}", path.display());
                 }
             }
@@ -175,6 +182,10 @@ pub fn open(cache: &MimeAppCache, paths: &[impl AsRef<Path>]) {
         }
         // Desktop entries (gio launches them) and anything the cache missed.
         for path in &paths {
+            let mut asked = std::process::Command::new("xdg-open");
+            if lume_comp::start(asked.arg(path)) {
+                continue;
+            }
             if let Err(err) = open::that_detached(path) {
                 log::warn!("failed to open {}: {err}", path.display());
             }
@@ -219,7 +230,7 @@ pub fn open_with(cache: &MimeAppCache, id: &str, paths: &[PathBuf]) {
         return;
     };
     for mut command in app.command(paths).unwrap_or_default() {
-        if let Err(err) = spawn_detached(&mut command) {
+        if let Err(err) = start(&mut command) {
             log::warn!("failed to launch {id}: {err}");
         }
     }

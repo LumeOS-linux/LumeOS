@@ -5695,6 +5695,7 @@ dependencies = [
  "log",
  "lume-settings-core",
  "lume-ui",
+ "lume-wm",
  "notify",
  "open",
  "resvg 0.45.1",
