@@ -1737,7 +1737,7 @@ async fn start_prompt_turn(
         tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, tx));
 
         while let Some(ev) = rx.recv().await {
-            let mut st = shared_clone.lock().await;
+            let st = shared_clone.lock().await;
             if st.turns != turn {
                 // Another prompt took over: the controls and the HUD are of that one.
                 break;
