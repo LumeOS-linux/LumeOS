@@ -24,14 +24,14 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::brake::{Action, Brake, Touch};
+use crate::brake::{Action, Brake, Escaped, MENU_GONE_WITHIN, Touch, held_by_a_menu, menu_owner};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
 use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, remap_point, refresh_windows, task_gen};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
 use crate::look::MARK_BASE;
 use crate::router::normalize_pt;
-use crate::scene::{Element, Rect, Scene, Words, WordsShown, scene_event};
+use crate::scene::{Element, Rect, Scene, SceneClient, Words, WordsShown, scene_event};
 use crate::times::{self, Part};
 use crate::trace;
 
@@ -61,6 +61,19 @@ const MAX_FAILURES: usize = 3;
 /// The same for a window that has another size each time: as often as the quick way looks at the screen.
 const MAX_RESIZES: usize = 5;
 
+/// The last batch that was turned down.
+#[derive(Debug, Clone, Copy)]
+struct Down {
+    /// When it ended.
+    at: Instant,
+    /// How often the model had looked by then.
+    looks: u64,
+    /// How long the model took for its answers since the last one that counted.
+    thought: Duration,
+    #[cfg(test)]
+    thinks: Option<Duration>,
+}
+
 /// What was already done for the current request. A model that sees no visible change tends to
 /// repeat the same click forever (traced live: 8 identical clicks), which could submit a form
 /// eight times, so repetition is stopped here and not only asked for in the prompt.
@@ -69,10 +82,28 @@ pub struct TurnGuard {
     actor: Actor,
     batches: usize,
     failures: usize,
-    /// Batches in a row of which nothing went out because the windows had changed, and how many there may be.
-    held: usize,
-    may_hold: usize,
+    /// Batches in a row of which nothing went out for what the user has open: a menu, another window in front, or an
+    /// Escape that found no way. That is no mistake of the model, so it is not in `failures`.
+    turned_down: usize,
+    last_down: Option<Down>,
+    /// It was a menu.
+    by_menu: bool,
+    /// The same for a window that has another size each time.
+    resized: usize,
+    /// Clicks and scrolls with something else under the pointer, since a click last showed on the screen: neither
+    /// a look nor another step that works gives more of them.
+    pub(crate) missed: usize,
     last: Option<LastBatch>,
+    /// The one Escape that goes out after the last try, so that no menu stays open.
+    escape: Escape,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    Left,
+    Going,
+    Gone,
 }
 
 #[derive(Debug)]
@@ -97,8 +128,38 @@ impl TurnGuard {
         Self { actor: Actor::Agent, ..Self::default() }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fails(&mut self) {
+        self.record(LastBatch { intent: Vec::new(), screen: 0, error: Some("failed".into()) });
+    }
+
+    /// What comes next is of the same answer of the model, or of a later one: no test goes by how fast it runs.
+    #[cfg(test)]
+    pub(crate) fn at_once_again(&mut self) {
+        self.thinks_for(Duration::ZERO);
+    }
+
+    /// How long the model takes for what comes next, whatever the clock says.
+    #[cfg(test)]
+    fn thinks_for(&mut self, thinks: Duration) {
+        if let Some(last) = &mut self.last_down {
+            last.thinks = Some(thinks);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn a_while_later(&mut self) {
+        self.thinks_for(Duration::from_secs(5));
+    }
+
     /// Refuses the batch when it would repeat the previous one on an unchanged screen.
+    #[cfg(test)]
     fn admit(&mut self, intent: &[String], screen: u64) -> Result<(), String> {
+        self.admit_with(intent, screen, false)
+    }
+
+    /// `closes_menu`: it is an Escape alone, and a menu is open.
+    fn admit_with(&mut self, intent: &[String], screen: u64, closes_menu: bool) -> Result<(), String> {
         let most = if self.actor == Actor::Agent { MAX_AGENT_BATCHES } else { MAX_BATCHES_PER_TURN };
         if self.batches >= most {
             return Err(format!(
@@ -107,18 +168,30 @@ impl TurnGuard {
         }
         // A model that changes the target a little each time never repeats itself exactly (traced
         // live: 11 failed clicks in 18 s, each announced out loud).
-        if self.failures >= MAX_FAILURES {
+        let over = self.failures >= MAX_FAILURES || self.missed >= MAX_FAILURES;
+        if closes_menu && self.escape == Escape::Left && (over || self.turned_down >= MAX_FAILURES) {
+            self.escape = Escape::Going;
+            self.batches += 1;
+            return Ok(());
+        }
+        if self.turned_down >= MAX_FAILURES || self.resized >= MAX_RESIZES {
+            return Err(format!(
+                "stopped: the windows changed {} times in a row before anything could be done, or a menu was open. \
+                 Do not act again; tell the user in one sentence what did not work",
+                self.turned_down.max(self.resized)
+            ));
+        }
+        if over {
+            if self.missed >= MAX_FAILURES {
+                return Err(format!(
+                    "stopped: {MAX_FAILURES} times in this request something else was under the pointer. \
+                     Do not act again; tell the user in one sentence what did not work"
+                ));
+            }
             let why = self.last.as_ref().and_then(|l| l.error.as_deref()).unwrap_or("unknown reason");
             return Err(format!(
                 "stopped: {MAX_FAILURES} attempts in a row failed, the last one because: {why}. \
                  Do not act again; tell the user in one sentence what did not work"
-            ));
-        }
-        if self.held > 0 && self.held >= self.may_hold {
-            return Err(format!(
-                "stopped: the windows changed {} times in a row before anything could be done. \
-                 Do not act again; tell the user in one sentence what did not work",
-                self.held
             ));
         }
         // Scrolling again by the same amount is how one goes on, and it reports when nothing moved.
@@ -146,9 +219,68 @@ impl TurnGuard {
         Ok(())
     }
 
+    /// Nothing of a batch went out for what the user has open. Several calls in one answer of the model are one try, for
+    /// it knows no more at the last than at the first: the next counts after a look (`looks`) or a while. `menu`: that
+    /// was in the way.
+    ///
+    /// `asked`: when it came in. What the Dive itself takes for a batch, on a busy machine, is no thinking of the model,
+    /// and what the model takes adds up: many quick answers are not one.
+    fn turn_down(&mut self, looks: u64, menu: bool, asked: Instant) {
+        /// So long takes no model from one answer to the next.
+        const AGAIN: Duration = Duration::from_secs(1);
+        let since = |last: Down| {
+            let thinks = asked.saturating_duration_since(last.at);
+            #[cfg(test)]
+            let thinks = last.thinks.unwrap_or(thinks);
+            last.thought + thinks
+        };
+        let thought = self.last_down.filter(|last| last.looks == looks).map(since).filter(|thought| *thought < AGAIN);
+        self.turned_down += usize::from(thought.is_none());
+        self.last_down = Some(Down {
+            at: Instant::now(),
+            looks,
+            thought: thought.unwrap_or_default(),
+            #[cfg(test)]
+            thinks: None,
+        });
+        self.by_menu = menu;
+        self.kept_back();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn was_not_turned_down(&self) -> bool {
+        self.turned_down == 0
+    }
+
+    fn stopped_by_a_menu(&self) -> bool {
+        self.by_menu && self.turned_down >= MAX_FAILURES
+    }
+
+    fn menu_is_gone(&mut self) {
+        if self.by_menu {
+            self.way_is_free();
+        }
+    }
+
+    /// The last Escape did not go out, and may try again: as often as anything else.
+    fn kept_back(&mut self) {
+        if self.escape == Escape::Going {
+            self.escape = if self.turned_down < MAX_FAILURES && self.resized < MAX_RESIZES { Escape::Left } else { Escape::Gone };
+        }
+    }
+
+    /// Something went out, or what was in the way is gone.
+    pub(crate) fn way_is_free(&mut self) {
+        (self.turned_down, self.last_down, self.by_menu, self.resized) = (0, None, false, 0);
+    }
+
     fn record(&mut self, batch: LastBatch) {
+        if self.escape == Escape::Going {
+            // It gives no more tries.
+            self.escape = Escape::Gone;
+            return;
+        }
         self.failures = if batch.error.is_some() { self.failures + 1 } else { 0 };
-        self.held = 0;
         self.last = Some(batch);
     }
 }
@@ -363,6 +495,8 @@ pub struct Report {
     pub scene: Option<Arc<Scene>>,
     /// A click in a menu, and nothing on the screen that says it was chosen.
     pub(crate) unseen: bool,
+    /// A click went to an open menu.
+    pub(crate) in_menu: bool,
 }
 
 /// What a step was aimed at and how far it got.
@@ -482,6 +616,12 @@ impl Report {
         self.done.is_empty() && self.error.as_deref().is_some_and(|err| [FRONT_CHANGED, LOOK_AGAIN, PICTURE_OLD, RESIZED].contains(&err))
     }
 
+    /// Its first step was turned down for what was under the pointer, and lume-comp said that nothing of that step went
+    /// out. Only then is the same one again no second click.
+    pub(crate) fn missed_whole(&self) -> bool {
+        self.error.as_deref() == Some(POINTER_ELSEWHERE) && self.fates == [Fate::Nothing]
+    }
+
     pub fn ok(&self) -> bool {
         self.error.is_none()
     }
@@ -501,6 +641,46 @@ fn focused_window(wm: &WmState) -> Option<&WmWindow> {
 async fn fresh_wm(shared: &Arc<Mutex<SharedState>>) -> WmState {
     refresh_windows(shared).await;
     shared.lock().await.wm_state.clone()
+}
+
+/// Whoever reads a menu of another app closes it in a moment, and the request need not end for that. The first time the
+/// model hears of it at once and looks; when it comes back and that menu is still there, it waits, once for each menu.
+/// Not for a click on the window of that menu: that one may be for the menu itself.
+async fn wait_for_the_user(shared: &Arc<Mutex<SharedState>>, step: &Step, space: Option<&str>, epoch: u64) {
+    const READS_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
+    {
+        let st = shared.lock().await;
+        if st.menu_met.is_none() || window_of_point(&st, step, space) == st.menu_met {
+            return;
+        }
+    }
+    let by = Instant::now() + READS_WITHIN;
+    while shared.lock().await.waits_for_a_menu(Instant::now() >= by) && !is_over(shared, epoch).await {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        refresh_windows(shared).await;
+    }
+}
+
+/// The window under the point of `step`, as in the last picture.
+fn window_of_point(st: &SharedState, step: &Step, space: Option<&str>) -> Option<String> {
+    let (Step::Click { at, .. } | Step::Hover { at } | Step::Scroll { at, .. } | Step::Type { at, .. }) = step else { return None };
+    let (mut x, mut y) = at.point?;
+    if let Some(capture) = &st.last_capture {
+        remap_point(capture, space, &mut x, &mut y);
+    }
+    Pinned::for_ops(&st.wm_state, &st.config, &[DiveInputOp::PointerMoveAbs { x, y }]).ok().map(|on| on.id)
+}
+
+/// The same, once the menu that the last Escape was for is gone. It has as long as before a click.
+async fn wm_after_escape(shared: &Arc<Mutex<SharedState>>) -> WmState {
+    let by = Instant::now() + MENU_GONE_WITHIN;
+    loop {
+        let wm = fresh_wm(shared).await;
+        if focused_window(&wm).is_some() || shared.lock().await.escaped != Escaped::Just || Instant::now() >= by {
+            return wm;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Rebuilds the scene of the focused window and traces it.
@@ -808,9 +988,25 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
 
 pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, or a menu of another window is open, so nothing was sent";
 
-/// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key.
-pub(crate) const MENU_OPEN: &str = "a menu is open over the window, so nothing was sent. To choose an entry, click on it, by its \
+/// lume-comp looks where the pointer really is right before it presses or scrolls.
+pub(crate) const POINTER_ELSEWHERE: &str = "the pointer was over something else than the window of this step, so nothing was pressed or \
+     scrolled: look at the screen, and plan it again by what is there now";
+
+/// The same, after part of the step.
+pub(crate) const POINTER_LEFT: &str = "part of this step went out and the rest did not, for the pointer was over something else than its \
+     window: look at the screen and plan only what is missing, never the whole step again";
+
+/// lume-comp cannot tell a menu from its window: a click beside it may choose an entry, and so does a key. Nor does it
+/// tell a menu from the suggestions below a field, so both are named.
+pub(crate) const MENU_OPEN: &str = "a menu or a list is open over the window, so nothing was sent. To choose an entry, click on it, by its \
      name or on the picture; for anything else press Escape, which closes it, and try once more";
+
+/// It begins as the one above, for the model may go on from both.
+pub(crate) const MENU_STAYED: &str = "a menu or a list is open over the window, and the Escape did not close it, so nothing was sent. Until it is \
+     gone only Escape goes out: press it once more, or tell the user that a menu or a list stayed open";
+
+/// The same, with a menu of another window, which may be the user's own: lume-comp is not left to find out.
+pub(crate) const MENU_OF_ANOTHER: &str = "refused: a menu of another window is open, and it may be the user's, so nothing was sent";
 
 /// The rest of a batch was worked out before the menu was there.
 pub(crate) const MENU_OPENED: &str = "the click opened a menu, and what comes next was chosen before it was there, so \
@@ -986,6 +1182,17 @@ async fn last_scene(shared: &Arc<Mutex<SharedState>>) -> Option<Arc<Scene>> {
     client.latest().await
 }
 
+/// [`SceneClient::shows_menu`], for `brake.rs`. It ends soon: a click waits for it.
+pub(crate) async fn lists_a_menu(client: &SceneClient, win: &WmWindow, wm: &WmState) -> Option<bool> {
+    #[cfg(test)]
+    tests::MENUS_ASKED.with(|asked| asked.set(asked.get() + 1));
+    #[cfg(test)]
+    if let Some(screen) = tests::seen() {
+        return Some(screen.menu_open() && screen.window_id == win.id);
+    }
+    tokio::time::timeout(Duration::from_millis(300), client.shows_menu(win, wm)).await.ok().flatten()
+}
+
 /// A point of a picture with a menu in it is on the window underneath once the menu is gone.
 async fn look_at_menu(shared: &Arc<Mutex<SharedState>>, mut aimed: Aimed) -> Result<Aimed, String> {
     let Some(seen) = aimed.window.seen.clone() else { return Ok(aimed) };
@@ -1116,8 +1323,14 @@ async fn resolve_inner(
         }
     }
     if let Some(text) = &target.text {
-        let scene = scene_for_lookup(shared, wm).await;
-        if let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
+        let mut scene = scene_for_lookup(shared, wm).await;
+        if scene.menu_open() {
+            // It may have closed since.
+            scene = Box::pin(scene_now(shared)).await;
+        }
+        // What is behind an open menu may have the name of an entry, and takes no click while it is open.
+        let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
+        if !in_menu && let Some(element) = scene.find_by_name(text).filter(|e| !e.menu).cloned() {
             match aim_at_element(shared, &scene, &element, wm, "name").await {
                 Err(err) if !err.contains("covered") && err != FRONT_CHANGED => {
                     log::debug!("name match for '{text}' failed ({err}); trying vision");
@@ -1125,8 +1338,7 @@ async fn resolve_inner(
                 other => return other,
             }
         }
-        let in_menu = scene.menu_open() && scene.entries_called(text).next().is_some();
-        if scene.menu_open() && !in_menu && Box::pin(scene_now(shared)).await.menu_open() {
+        if scene.menu_open() && !in_menu {
             // The picture would find it on the page, under the menu or beside it.
             return Err(MENU_OPEN.into());
         }
@@ -1248,10 +1460,22 @@ async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut 
             }
         }
         match sent {
-            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) if Instant::now() < by => {
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => {
+                // lume-comp has one word for a button that is down and for a menu; its last snapshot shows an open menu.
+                // That one is not waited for: only the user closes it.
+                {
+                    let mut st = shared.lock().await;
+                    if let Some(of) = st.wm_state.popup_window.clone().flatten().filter(|of| *of != aimed.window.id) {
+                        return Err(st.meets_menu_of(&of).into());
+                    }
+                }
+                if Instant::now() >= by {
+                    return Err(BUTTON_HELD.into());
+                }
                 tokio::time::sleep(Duration::from_millis(80)).await;
             }
-            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => return Err(BUTTON_HELD.into()),
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_ELSEWHERE.into()),
+            Err(NotSent { went: Went::Part { .. }, reason: Some(DiveReason::PointerElsewhere), .. }) => return Err(POINTER_LEFT.into()),
             sent => return sent.map_err(|err| err.said),
         }
     }
@@ -1702,7 +1926,9 @@ async fn field_after_click(shared: &Arc<Mutex<SharedState>>, want: Option<&str>)
 /// The window for a step that names no place and comes after another one: the one of `kept` or, when `opens`, a new
 /// one that it opened. Waits a moment for it to be in front, where a click may have to bring it. For any other the
 /// model looks again.
-async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
+///
+/// `escape`: it is one, which a menu of that window takes while no window is in front.
+async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, escape: bool, known: &[(String, u32)]) -> Result<Pinned, String> {
     let deadline = Instant::now() + FOCUS_TIMEOUT;
     let epoch = task_gen(shared).await;
     loop {
@@ -1714,8 +1940,11 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, know
         if let Some(front) = front {
             return Ok(Pinned::at(front));
         }
+        if escape && let Some(owner) = menu_owner(&wm).filter(|w| w.id == kept.window.id) {
+            return Ok(Pinned::anywhere(&owner.id));
+        }
         if Instant::now() >= deadline {
-            return Err(FRONT_CHANGED.into());
+            return Err(held_by_a_menu(&mut *shared.lock().await, Some(&kept.window.id)).unwrap_or(FRONT_CHANGED).into());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -1832,6 +2061,7 @@ async fn steps_now(
     actor: Actor,
     mut began: Option<Pinned>,
 ) -> Report {
+    let asked = Instant::now();
     let most = if actor == Actor::Agent { MAX_AGENT_STEPS } else { MAX_STEPS };
     if raw.is_empty() || raw.len() > most {
         return Report::fail(format!("ops must have 1 to {most} steps"));
@@ -1876,15 +2106,27 @@ async fn steps_now(
         st.broadcast_status();
     }
 
-    let wm = fresh_wm(shared).await;
-    let before = scene_for_lookup(shared, &wm).await;
+    let sent_before = shared.lock().await.sent();
+    wait_for_the_user(shared, &steps[0], space, halted_before).await;
+    // A key is for the window that has the keyboard again once the menu is gone.
+    let wm = if names_no_place(&steps[0]) && !is_escape(&steps[0]) { wm_after_escape(shared).await } else { fresh_wm(shared).await };
+    let mut before = scene_for_lookup(shared, &wm).await;
+    if shared.lock().await.guard(actor).stopped_by_a_menu() && before.menu_open() {
+        // The last word before the request ends: the list may be from before the menu closed.
+        before = Box::pin(scene_now(shared)).await;
+    }
     let mut intent = Vec::with_capacity(steps.len());
     for step in &steps {
         intent.push(describe(shared, step).await);
     }
     {
         let mut st = shared.lock().await;
-        if let Err(err) = st.guard(actor).admit(&intent, before.signature()) {
+        if !before.menu_open() && st.wm_state.popup_window.as_ref().is_none_or(Option::is_none) {
+            // The menus of Chrome too, which lume-comp does not tell of.
+            st.guard(actor).menu_is_gone();
+        }
+        let closes_menu = matches!(&steps[..], [step] if is_escape(step)) && (before.menu_open() || st.menu_seen().is_some());
+        if let Err(err) = st.guard(actor).admit_with(&intent, before.signature(), closes_menu) {
             trace::emit("guard.refused", json!({ "intent": intent, "error": err }));
             return Report { scene: Some(before), ..Report::fail(err) };
         }
@@ -1899,14 +2141,25 @@ async fn steps_now(
         let mut st = shared.lock().await;
         // The windows of the screen that goes with the answer.
         let front = focused_window(&wm).map(Pinned::at);
-        if front.is_none() || front.as_ref().map(|w| &w.id) != st.looked.as_ref() {
+        // With a menu of GTK or Qt open no window is in front, and Escape is what closes it.
+        let menu = st.menu_seen().filter(|_| front.is_none() && steps.first().is_some_and(is_escape)).map(|w| Pinned::anywhere(&w.id));
+        if menu.is_some() {
+            began = menu;
+        } else if front.is_none() || front.as_ref().is_some_and(|w| Some(&w.id) != st.looked.as_ref()) {
             // It gets the screen of now with the answer.
-            st.looked = Some(before.window_id.clone());
+            let seen = st.last_seen().map(String::from);
+            let why = if front.is_none() { held_by_a_menu(&mut st, seen.as_deref()) } else { None };
+            let why = why.filter(|why| *why != FRONT_CHANGED).unwrap_or(LOOK_AGAIN);
+            st.shows(Some(before.window_id.clone()));
+            // Turned down is a try as well: a model that asks for the same for ever has an end here too.
+            let (looks, menu) = (st.looks, st.wm_state.popup_window.as_ref().is_some_and(Option::is_some));
+            st.guard(actor).turn_down(looks, menu, asked);
             drop(st);
-            trace::emit("step.held", json!({ "intent": intent, "error": LOOK_AGAIN }));
-            return Report { scene: Some(before), ..Report::fail(LOOK_AGAIN) };
+            trace::emit("step.held", json!({ "intent": intent, "error": why }));
+            return Report { scene: Some(before), ..Report::fail(why) };
+        } else {
+            began = front;
         }
-        began = front;
     }
     let mut now = Arc::clone(&before);
     let mut expect = Expect::Little;
@@ -2044,6 +2297,7 @@ async fn steps_now(
     let after = settle(shared, &now, expect, entered.as_ref()).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
+    report.in_menu = in_menu;
     // The menu closes for a click beside it too.
     report.unseen = in_menu && only_the_menu(&before, &after, &hand.known);
     if report.unseen {
@@ -2069,7 +2323,7 @@ async fn steps_now(
     }
     trace::emit("action.effect", json!({ "intent": intent, "changed": changed, "title": after.title }));
     let mut st = shared.lock().await;
-    st.looked = Some(after.window_id.clone());
+    st.shows(Some(after.window_id.clone()));
     if !after.menu_open() {
         st.menu_came = None;
     } else if !before.menu_open() {
@@ -2078,15 +2332,29 @@ async fn steps_now(
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
+    if report.error.as_deref() == Some(POINTER_ELSEWHERE) {
+        st.guard(actor).missed += 1;
+    } else if report.ok() && matches!(steps.last(), Some(Step::Click { .. })) && report.fates.last() == Some(&Fate::Seen) {
+        // A click that shows on the screen: it gets somewhere.
+        st.guard(actor).missed = 0;
+    }
     // A step held back for another window in front is no failed try: the same one may be right after a look. But
     // that has an end as well.
-    if report.held_back() {
-        let guard = st.guard(actor);
-        guard.held += 1;
+    let nothing = st.sent() == sent_before;
+    let menu = report.error.as_deref().is_some_and(|err| [MENU_OPEN, MENU_STAYED, MENU_OF_ANOTHER].contains(&err));
+    let (looks, met) = (st.looks, st.menu_met.is_some());
+    let guard = st.guard(actor);
+    if !nothing {
+        guard.way_is_free();
+    }
+    if report.held_back() && report.error.as_deref() == Some(RESIZED) {
         // A window that changes its size is the user's doing, and the plan is right: that gets a little longer.
-        guard.may_hold = if report.error.as_deref() == Some(RESIZED) { MAX_RESIZES } else { MAX_FAILURES };
-    } else {
-        st.guard(actor).record(LastBatch {
+        guard.resized += 1;
+        guard.kept_back();
+    } else if report.held_back() || nothing && (menu || guard.escape == Escape::Going) {
+        guard.turn_down(looks, menu || met, asked);
+    } else if !report.missed_whole() {
+        guard.record(LastBatch {
             intent,
             screen: after.signature(),
             error: report.error.clone(),
@@ -2101,9 +2369,13 @@ async fn steps_now(
 /// Whether nothing but a menu tells `after` from `before`: that it closed is no proof that the entry was chosen.
 /// `there` are the windows of before.
 pub(crate) fn only_the_menu(before: &Scene, after: &Scene, there: &[(String, u32)]) -> bool {
+    if after.window_id.is_empty() {
+        // A menu has the keyboard: one is open, that one or the next.
+        return true;
+    }
     if before.window_id.is_empty() {
         // The menu had the keyboard, and closing gives it back to a window of before.
-        return after.window_id.is_empty() || there.iter().any(|(id, _)| *id == after.window_id);
+        return there.iter().any(|(id, _)| *id == after.window_id);
     }
     !after.differs_beside_menus(before)
 }
@@ -2281,7 +2553,7 @@ async fn run_step(
         Step::Scroll { at, reach, pace } => {
             let ((x, y), window) = if at.is_empty() {
                 let front = match (&before, &began) {
-                    (Some(before), _) => Some(follow(shared, before, before.opens, &hand.known).await?),
+                    (Some(before), _) => Some(follow(shared, before, before.opens, false, &hand.known).await?),
                     (None, Some(began)) => Some(began.clone()),
                     (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at),
                 };
@@ -2346,7 +2618,13 @@ async fn run_step(
             // The click may take a moment to open one.
             let clicked = own.is_some();
             let said = |err: String| if clicked && err == FRONT_CHANGED { CLICK_OPENED.into() } else { err };
-            let window = window.ok_or(NO_FRONT)?;
+            let Some(window) = window else {
+                // A menu has the keyboard, or nobody has it: as with a key, the model looks again.
+                // Where a click may have opened a window, `want` names none, and a menu of the one it was in is still its own.
+                let of = after.as_ref().map(|after| after.window.id.as_str()).or(want.as_ref().map(|w| w.id.as_str()));
+                let why = held_by_a_menu(&mut *shared.lock().await, of);
+                return Err(why.unwrap_or(if after.is_some() { FRONT_CHANGED } else { NO_FRONT }).into());
+            };
             if want.is_some_and(|want| want.id != window.id) {
                 return Err(FRONT_CHANGED.into());
             }
@@ -2417,7 +2695,7 @@ async fn run_step(
             let left = |err: String| if after_text { left_written(err) } else { err };
             let window = match (&before, began) {
                 // A key right after a click is for what was clicked, and for nothing that came of it.
-                (Some(before), _) => follow(shared, before, before.opens && before.click.is_none(), &hand.known).await.map_err(left)?,
+                (Some(before), _) => follow(shared, before, before.opens && before.click.is_none(), is_escape(step), &hand.known).await.map_err(left)?,
                 (None, Some(began)) => began,
                 (None, None) => focused_window(&fresh_wm(shared).await).map(Pinned::at).ok_or(NO_FRONT)?,
             };
@@ -2440,6 +2718,8 @@ pub(crate) mod tests {
         static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
         /// What happens while the next one is read.
         pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// How often an app was asked for its menus by [`lists_a_menu`].
+        pub(crate) static MENUS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The elements that the app was asked to show.
         pub(crate) static TOUCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     }
@@ -2710,6 +2990,47 @@ pub(crate) mod tests {
         assert!(guard.admit(&["keys Return".to_string()], 2).is_ok());
     }
 
+    /// On a busy machine one call takes seconds. Many of one answer are one try all the same.
+    #[test]
+    fn what_the_dive_itself_takes_is_no_other_try() {
+        let mut guard = TurnGuard::default();
+        let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        guard.turn_down(0, true, ago(9_000));
+        for _ in 0..5 {
+            // the one before ended nine seconds ago; this one came in right after, and took all that time
+            guard.last_down.as_mut().unwrap().at = ago(9_000);
+            guard.turn_down(0, true, ago(8_990));
+        }
+        assert_eq!((guard.turned_down, guard.stopped_by_a_menu()), (1, false));
+        // the model took its time, and then it is another one
+        for tries in [2, 3] {
+            guard.last_down.as_mut().unwrap().at = ago(9_000);
+            guard.turn_down(0, true, ago(7_000));
+            assert_eq!(guard.turned_down, tries);
+        }
+        assert!(guard.stopped_by_a_menu());
+        // so it is once it has looked
+        guard.turn_down(1, true, Instant::now());
+        assert_eq!(guard.turned_down, 4);
+    }
+
+    /// Gestor 9: a model that insists without a look, each time in less than that, comes to an end too.
+    #[test]
+    fn quick_answers_without_a_look_add_up() {
+        let mut guard = TurnGuard::default();
+        let mut stopped = None;
+        for nth in 1..=100 {
+            guard.turn_down(0, true, Instant::now());
+            if guard.stopped_by_a_menu() {
+                stopped = Some(nth);
+                break;
+            }
+            guard.thinks_for(Duration::from_millis(300));
+        }
+        // four times 300 ms are one more try
+        assert_eq!((guard.turned_down, stopped), (3, Some(9)));
+    }
+
     #[test]
     fn guard_gives_up_after_failures_on_different_targets() {
         let mut guard = TurnGuard::default();
@@ -2727,6 +3048,22 @@ pub(crate) mod tests {
         // One success in between means it is getting somewhere.
         guard.record(failed(9, None));
         assert!(guard.admit(&["click something else".to_string()], 7).is_ok());
+    }
+
+    #[test]
+    fn the_tries_with_something_else_under_the_pointer_are_counted_for_the_whole_request() {
+        let mut guard = TurnGuard::default();
+        let click = ["click Enviar".to_string()];
+        for screen in 0..MAX_FAILURES as u64 {
+            // another step works meanwhile, and the screen is another
+            assert!(guard.admit(&["hover".to_string()], 10 + screen).is_ok());
+            guard.record(LastBatch { intent: vec!["hover".into()], screen: 10 + screen, error: None });
+            assert!(guard.admit(&click, 7).is_ok(), "the same one, on the same screen");
+            guard.missed += 1;
+        }
+        for screen in [7, 9] {
+            assert!(guard.admit(&click, screen).unwrap_err().starts_with("stopped: "));
+        }
     }
 
     #[test]
