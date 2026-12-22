@@ -17,7 +17,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lume_dive_core::config::DiveConfig;
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::LumeCompBackend;
 use lume_wm::{WmState, WmWindow};
 use serde::Serialize;
@@ -25,6 +24,7 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use crate::private::{self, is_private};
 use crate::trace;
 
 /// Resolution of the capture shared by the voice model and the fast vision worker.
@@ -213,11 +213,16 @@ pub async fn picture_of_now(
         // This first: what comes up from here on is news, whether the reading has it or not.
         let at = arrivals.now();
         let asked = Instant::now();
-        let before = comp.snapshot().await.ok();
+        let (before, alone) = tokio::join!(comp.snapshot(), private::may_look(comp));
+        alone?;
+        let before = before.ok();
         let mut us = asked.elapsed();
         let mut frame = capture_screen(before.as_ref().unwrap_or(wm), config, window_id, max_dim_override).await?;
         let asked = Instant::now();
-        let after = comp.snapshot().await.ok();
+        // It may have come while the picture was taken, which then is dropped here and goes nowhere.
+        let (after, alone) = tokio::join!(comp.snapshot(), private::may_look(comp));
+        alone?;
+        let after = after.ok();
         us += asked.elapsed();
         let (Some(before), Some(after)) = (before, after) else { return Ok(frame) };
         let same = same_windows(&before, &after);
@@ -299,7 +304,7 @@ pub fn private_in<'a>(wm: &'a WmState, config: &DiveConfig, region: (i32, i32, i
     let (x, y, w, h) = region;
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|ws| ws.active).map(|ws| ws.id).collect();
     wm.windows.iter().find(|win| {
-        is_window_blocked(&win.app_id, &win.title, config)
+        is_private(win, config)
             && !win.minimized
             && (shown_ws.is_empty() || shown_ws.contains(&win.workspace_id))
             && win.x < x + w
@@ -322,6 +327,12 @@ pub fn still_shareable(wm: &WmState, config: &DiveConfig, frame: &CapturedFrame)
     }
 }
 
+/// The same for one that was kept, with what the shell shows now: no request goes on over the dialog of a password.
+pub(crate) async fn shareable_now(comp: &LumeCompBackend, wm: &WmState, config: &DiveConfig, frame: CapturedFrame) -> Result<CapturedFrame, String> {
+    still_shareable(wm, config, &frame)?;
+    private::may_look(comp).await.map(|()| frame)
+}
+
 #[cfg(test)]
 thread_local! {
     /// What a test gets for a picture, when it has one to give.
@@ -332,7 +343,9 @@ thread_local! {
 
 /// Captures either a specific window (by `WmWindow::id`) or the focused output as compact JPEG.
 /// Refuses to capture blocklisted sensitive windows (password managers, lockscreens, polkit).
-pub async fn capture_screen(
+///
+/// Only [`picture_of_now`] may ask for one: it knows what the shell has on the screen.
+async fn capture_screen(
     wm_state: &WmState,
     config: &DiveConfig,
     window_id: Option<&str>,
@@ -369,7 +382,7 @@ pub async fn capture_screen(
     };
 
     if let Some(win) = target_window
-        && is_window_blocked(&win.app_id, &win.title, config)
+        && is_private(win, config)
     {
         return Err(format!(
             "capture blocked: sensitive window '{}' ({}) is on the privacy blocklist",

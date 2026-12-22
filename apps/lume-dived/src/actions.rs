@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
 use lume_dive_core::protocol::{DaemonEvent, DivePhase, StepEntry};
 use lume_dive_core::safety::is_window_blocked;
+use crate::private::{self, is_private};
 use lume_wm::{DiveInputOp, DiveMode, DiveMouseButton, DiveReason, WmState, WmWindow};
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
@@ -519,7 +520,7 @@ async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene
     let (client, blocked) = {
         let st = shared.lock().await;
         let blocked = focused_window(wm)
-            .is_some_and(|w| is_window_blocked(&w.app_id, &w.title, &st.config));
+            .is_some_and(|w| is_private(w, &st.config));
         (st.scene_client.clone(), blocked)
     };
     // Sensitive windows are never read, not even their labels.
@@ -541,7 +542,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
     }
-    if is_window_blocked(&win.app_id, &win.title, &config) || covers_private(&wm, win, &config) {
+    if is_private(win, &config) || covers_private(&wm, win, &config) {
         return Err("a private window is on screen, so Dive does not look".into());
     }
     let started = Instant::now();
@@ -551,11 +552,16 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
     };
     let capture = picture_of_now(&comp, &arrivals, &wm, &config, Some(&win.id), Some(AIM_CAPTURE_DIM));
     let (scene, capture) = tokio::join!(read_scene(shared, &wm), tokio::time::timeout(PICTURE_TIMEOUT, capture));
+    let capture = match capture {
+        Ok(taken) => Ok(private::ends_for(shared, taken).await),
+        Err(late) => Err(late),
+    };
     let frame = match capture {
         Ok(Ok(frame)) => frame,
         Ok(Err(err)) => {
             trace::emit("picture.failed", json!({ "error": err, "ms": started.elapsed().as_millis() as u64 }));
-            return Err(format!("no picture: {err}"));
+            // A refusal keeps its words.
+            return Err(if err.starts_with("refused: ") { err } else { format!("no picture: {err}") });
         }
         Err(_) => {
             trace::emit("picture.failed", json!({ "error": "timed out", "ms": started.elapsed().as_millis() as u64 }));
@@ -574,7 +580,7 @@ pub async fn eyes_picture(shared: &Arc<Mutex<SharedState>>) -> Result<(CapturedF
 /// region of the screen, so anything floating above is in it too.
 fn covers_private(wm: &WmState, win: &WmWindow, config: &DiveConfig) -> bool {
     wm.windows.iter().any(|w| {
-        is_window_blocked(&w.app_id, &w.title, config)
+        is_private(w, config)
             && !w.minimized
             && w.workspace_id == win.workspace_id
             && w.x < win.x + win.width
@@ -904,7 +910,8 @@ async fn aim_visually(
     if private_tab(scene, &config) {
         return Err("a private tab is open, so Dive does not look".into());
     }
-    let frame = picture_of_now(&comp, &arrivals, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
+    let taken = picture_of_now(&comp, &arrivals, wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await;
+    let frame = private::ends_for(shared, taken).await?;
     // The point is on the window as the picture shows it.
     let sight = frame.sight.clone().ok_or(PICTURE_OLD)?;
     let wm = &sight.windows;
@@ -1813,7 +1820,20 @@ pub async fn run_steps(
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
     let turn = { shared.lock().await.turns };
     let time = times::part(shared, Part::Hands).await;
-    let report = as_task(shared, Box::pin(steps_now(shared, raw, reason, space, actor, began))).await;
+    let work = async {
+        let mut report = steps_now(shared, raw, reason, space, actor, began).await;
+        // The dialog of a password takes the keyboard, and a step says no more than that it found none.
+        if report.error.is_some() {
+            let comp = { shared.lock().await.comp.clone() };
+            if let Err(why) = private::ends_for(shared, private::may_act(&comp).await).await
+                && why == private::PASSWORD_ASKED
+            {
+                report.error = Some(why);
+            }
+        }
+        report
+    };
+    let report = as_task(shared, Box::pin(work)).await;
     drop(time);
     let mut st = shared.lock().await;
     if st.status.phase == DivePhase::Acting && st.turns == turn {
@@ -1860,7 +1880,7 @@ async fn steps_now(
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
         if let Some(win) = focused_window(&wm)
-            && is_window_blocked(&win.app_id, &win.title, &st.config)
+            && is_private(win, &st.config)
         {
             return Report::fail(format!("'{}' is on the sensitive-app blocklist", win.app_id));
         }

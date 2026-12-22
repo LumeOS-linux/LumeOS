@@ -43,7 +43,7 @@ use crate::actions::{
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, Arrivals, Moved, ScreenCache, Sight, picture_of_now, still_shareable};
+use crate::capture::{CapturedFrame, Arrivals, Moved, ScreenCache, Sight, picture_of_now, shareable_now};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -64,6 +64,7 @@ use crate::voice::{
 };
 use crate::brake::{Action, Admitted, Brake, HeldLease, Loan};
 use crate::peer::Peer;
+use crate::private;
 use crate::times::{self, End, Part, Path as TurnPath, Spent, Times};
 use crate::proof::{self, Act, ActId, Fate, Kind, Proof};
 use crate::worker_pool::{FastOpenSpec, FastVisionPlan, WarmWorkerPool};
@@ -643,7 +644,18 @@ impl SharedState {
     /// The lume-comp of this session cannot do what the Dive needs. Nothing of the request goes on, not
     /// even a model that thinks: whatever it answers could not be carried out.
     fn session_too_old(&mut self) {
-        self.end_what_runs(SIGN_OUT);
+        self.end_all(SIGN_OUT);
+    }
+
+    /// The system asks the user for a password, and what met that is of the generation `epoch`.
+    pub(crate) fn password_asked(&mut self, epoch: u64) {
+        if self.halt.load(Ordering::Acquire) == epoch && (self.turn_open || self.lease.is_some() || self.lent().is_some()) {
+            self.end_all(private::PASSWORD_STOPS);
+        }
+    }
+
+    fn end_all(&mut self, why: &'static str) {
+        self.end_what_runs(why);
         if self.brain_tx.is_none() && self.realtime_input.is_none() {
             return;
         }
@@ -653,7 +665,7 @@ impl SharedState {
         if let Some(realtime) = &self.realtime_input {
             let _ = realtime.try_send(SessionInput::Abort);
         }
-        let _ = self.events_tx.send(DaemonEvent::Aborted { reason: SIGN_OUT.into() });
+        let _ = self.events_tx.send(DaemonEvent::Aborted { reason: why.into() });
     }
 
     fn end_what_runs(&mut self, why: &'static str) {
@@ -1953,7 +1965,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             // One from before the windows changed shows some that are gone, and none that came.
             let capture_res = match cached.filter(|frame| frame.shows(&wm_state, &arrivals)) {
                 // A frame from the cache is checked again against now (R2-B6b).
-                Some(frame) => still_shareable(&wm_state, &config, &frame).map(|()| frame),
+                Some(frame) => shareable_now(&comp, &wm_state, &config, frame).await,
                 None => {
                     let res = picture_of_now(&comp, &arrivals, &wm_state, &config, window_id.as_deref(), max_dim).await;
                     if let Ok(ref frame) = res
@@ -1966,7 +1978,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
             };
 
             // A password manager in a tab is not in the window list: the page tree shows it.
-            let capture_res = match capture_res {
+            let capture_res = match private::ends_for(shared, capture_res).await {
                 Ok(frame) => {
                     let scene = scene_for_lookup(shared, &wm_state).await;
                     if private_tab(&scene, &config) {
@@ -2270,7 +2282,7 @@ pub(crate) const SHOWN_ONLY: &str =
 /// This keeps a page or the model from leading the Dive into a terminal or an unknown program. It
 /// does not hold against a program of the user that hides on purpose: one that loads its code into
 /// an installed app (`LD_PRELOAD`, a debugger), or that gives its window to one.
-fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
+pub(crate) fn names_of(w: &lume_wm::WmWindow) -> (Vec<String>, Option<&'static str>) {
     let mut names = vec![w.app_id.clone()];
     let exe = (w.pid != 0).then(|| fs::read_link(format!("/proc/{}/exe", w.pid)).ok()).flatten();
     let Some((exe, name)) = exe.as_deref().and_then(|exe| Some((exe, exe.file_name()?.to_string_lossy()))) else {
@@ -3094,6 +3106,14 @@ async fn start_prompt_turn(
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
 /// "a step failed": the error itself is in English, and parts of it may come from a page.
 const IN_PLAIN_WORDS: &[(&str, &str)] = &[
+    (private::PASSWORD_ASKED, "o sistema está pedindo a sua senha, e essa parte é só com você"),
+    (private::PASSWORD_STOPS, "o sistema está pedindo a sua senha, e essa parte é só com você"),
+    (private::LOCKED, "a tela está bloqueada"),
+    (private::SECRET_SHOWN, "há uma senha à vista na tela, então o Dive não olha"),
+    (private::COPIED_SHOWN, "o histórico de cópias está aberto na tela, então o Dive não olha; feche-o e peça de novo"),
+    (private::NOTICES_SHOWN, "a lista de avisos está aberta na tela, então o Dive não olha; feche-a e peça de novo"),
+    (private::OLD_BAR, "a barra desta sessão é antiga e não avisa quando há uma senha à vista: saia da sessão e entre de novo"),
+    (private::UNSAID, "não consegui saber se o sistema está pedindo uma senha, então parei"),
     (DEAF, "o Dive perdeu o contato com a tela; tente de novo em alguns segundos"),
     (SIGN_OUT, "a tela ainda usa a versão antiga do LumeOS: saia da sessão e entre de novo"),
     (FRONT_CHANGED, "a janela da frente mudou depois do seu pedido, então nada foi enviado"),
@@ -4593,7 +4613,7 @@ async fn picture_now(
     let asked = Instant::now();
     #[cfg(test)]
     {
-        still_shareable(wm, config, &tests::blank())?;
+        crate::capture::still_shareable(wm, config, &tests::blank())?;
         crate::capture::PICTURE.with_borrow_mut(|given| given.get_or_insert_with(tests::blank).sight = None);
     }
     loop {
@@ -4686,10 +4706,10 @@ async fn run_claude_skydive_loop(
             refresh_windows(&shared).await;
             let wm_now = shared.lock().await.wm_state.clone();
             let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
-                Some(f) => still_shareable(&wm_now, config, &f).map(|()| f),
+                Some(f) => shareable_now(&comp, &wm_now, config, f).await,
                 None => picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on).await,
             };
-            (wm_now, fr)
+            (wm_now, private::ends_for(&shared, fr).await)
         };
 
         let scene: Arc<Scene> = match looked {
@@ -5656,7 +5676,7 @@ pub(crate) fn only_scrolls(ops: &[DiveInputOp]) -> bool {
 
 /// Why `ops` may not go to `w`, whatever the point they are on.
 pub(crate) fn left_alone(w: &lume_wm::WmWindow, config: &DiveConfig, ops: &[DiveInputOp]) -> Option<String> {
-    if is_window_blocked(&w.app_id, &w.title, config) {
+    if private::is_private(w, config) {
         return Some(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", w.app_id));
     }
     hands_off(w).filter(|why| !(only_scrolls(ops) && may_be_shown(why))).map(String::from)
@@ -5688,7 +5708,7 @@ pub(crate) fn input_lands(
         .as_deref()
         .and_then(|id| wm.windows.iter().find(|w| w.id == id))
         .or_else(|| wm.windows.iter().find(|w| w.focused));
-    let blocked = |w: &lume_wm::WmWindow| is_window_blocked(&w.app_id, &w.title, config);
+    let blocked = |w: &lume_wm::WmWindow| private::is_private(w, config);
     let only_scrolls = only_scrolls(ops);
     let programs = std::cell::RefCell::new(BTreeSet::new());
     let gets_it = |w: &lume_wm::WmWindow| {
@@ -6240,6 +6260,41 @@ pub(crate) mod tests {
     /// How long each fake takes to answer its next `snapshot`, once for each entry.
     static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
 
+    /// What the shell has over the windows of a fake.
+    #[derive(Debug, Clone, PartialEq)]
+    enum Shell {
+        Shows(Vec<&'static str>),
+        Locked,
+        Says(&'static str),
+        Silent,
+    }
+
+    /// The same for each fake, once it got that many inputs. The last one counts, and without any there is nothing.
+    static SHELLS: std::sync::Mutex<Vec<(std::path::PathBuf, usize, Shell)>> = std::sync::Mutex::new(Vec::new());
+
+    fn over_the_windows(socket: &Path, count: usize, shell: Shell) {
+        SHELLS.lock().unwrap().push((socket.to_path_buf(), count, shell));
+    }
+
+    /// The answer of the shell of a fake to `req`, `None` to anything that is not asked about it.
+    async fn shell_says(socket: &Path, sent: usize, req: &Value) -> Option<Value> {
+        let of_a_layer = req["op"] == "layer_geometry";
+        if !of_a_layer && req["turn"] != json!(lume_wm::lume_comp::PROBE_TURN) {
+            return None;
+        }
+        let shell = SHELLS.lock().unwrap().iter().rev().find(|(at, count, _)| at == socket && sent >= *count).map(|s| s.2.clone());
+        Some(match shell.unwrap_or(Shell::Shows(vec![])) {
+            Shell::Silent => std::future::pending().await,
+            Shell::Says(error) => json!({ "ok": false, "error": error }),
+            Shell::Shows(layers) if of_a_layer && layers.iter().any(|layer| req["namespace"] == *layer) => {
+                json!({ "ok": true, "layer": { "namespace": req["namespace"], "output": "DP-1", "x": 0, "y": 0, "width": 400, "height": 300 } })
+            }
+            _ if of_a_layer => json!({ "ok": false, "error": "no such layer surface" }),
+            Shell::Locked => json!({ "ok": false, "error": "refused: session locked" }),
+            Shell::Shows(_) => json!({ "ok": true }),
+        })
+    }
+
     fn slow(socket: &Path, wait: Duration) {
         SLOW.lock().unwrap().push((socket.to_path_buf(), wait));
     }
@@ -6286,6 +6341,13 @@ pub(crate) mod tests {
                     let mut lines = BufReader::new(read).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
+                        let sent = inputs(&log);
+                        if let Some(reply) = shell_says(&socket, sent, &req).await {
+                            if write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
                         let mut note = req.clone();
                         if req["op"] == "dive_acquire" && acquire == "ok" {
                             note["took"] = json!(id);
@@ -13800,6 +13862,8 @@ sys.stdin.read()
     /// The Fast loop from the request to its final answer, with a scripted model and compositor.
     mod fast_loop {
         use super::*;
+
+        mod password;
 
         const TURN_LIMIT: Duration = Duration::from_secs(40);
 

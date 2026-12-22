@@ -3,33 +3,57 @@
 
 use crate::config::DiveConfig;
 
-/// Default sensitive `app_id` substrings blocked from capture and synthetic input.
+/// Password managers, prompts for a password and lock screens, by a part of their name.
+const SENSITIVE: [&str; 14] = [
+    "bitwarden",
+    "keepassxc",
+    "1password",
+    "enpass",
+    "seahorse",
+    "gnome-keyring",
+    "pinentry",
+    "polkit",
+    "lxqt-policykit",
+    "hyprpolkitagent",
+    "hyprlock",
+    "swaylock",
+    "gtklock",
+    "org.lumeos.mirror",
+];
+
+/// The same, by names that are also the end of a common word: nothing that is part of a word may be before them.
+const SENSITIVE_WORDS: [&str; 24] = [
+    "lume-lock", "lumeos.lock", "lume-greeter", "lumeos.greeter",
+    "gcr-prompter", "gcr4-prompter", "systemprompter", "kwallet",
+    "proton pass", "proton-pass", "protonpass", "proton.pass", "dashlane", "lastpass", "nordpass",
+    // "keeper" and "buttercup" alone are words of any page
+    "keeperpassword", "keeper password", "keeper-password", "keepersecurity", "keeper security", "keeper vault", "pw.buttercup",
+    "buttercup-desktop", "buttercup password",
+];
+
+/// What is in the settings of the Dive to begin with. They only add to what is private: see [`is_private_name`].
 pub fn default_blocked_app_ids() -> Vec<String> {
-    [
-        "bitwarden",
-        "keepassxc",
-        "1password",
-        "enpass",
-        "seahorse",
-        "gnome-keyring",
-        "pinentry",
-        "polkit",
-        "lxqt-policykit",
-        "hyprpolkitagent",
-        "hyprlock",
-        "swaylock",
-        "gtklock",
-        "org.lumeos.mirror",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
+    SENSITIVE.map(String::from).to_vec()
 }
+
+/// Whether an `app_id`, a program or a tab with this name holds or asks for passwords. No setting takes one off.
+pub fn is_private_name(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let begins = |part: &str| name.match_indices(part).any(|(at, _)| !name[..at].ends_with(char::is_alphanumeric));
+    let last = name.rsplit('.').next().unwrap_or_default();
+    SENSITIVE.iter().any(|part| name.contains(part)) || SENSITIVE_WORDS.iter().any(|part| begins(part)) || ["keeper", "buttercup"].contains(&last)
+}
+
+/// What the Settings call their window while a password of the user is in sight there.
+const SETTINGS_PRIVATE: (&str, &str) = ("org.lumeos.settings", "Settings (private)");
 
 /// Returns `true` if a window's `app_id` or `title` matches a blocked sensitive pattern.
 pub fn is_window_blocked(app_id: &str, title: &str, config: &DiveConfig) -> bool {
     let app_lower = app_id.trim().to_ascii_lowercase();
     let title_lower = title.trim().to_ascii_lowercase();
+    if is_private_name(app_id) || app_lower == SETTINGS_PRIVATE.0 && title.trim() == SETTINGS_PRIVATE.1 {
+        return true;
+    }
 
     for pattern in &config.blocked_app_ids {
         let p = pattern.trim().to_ascii_lowercase();
@@ -188,6 +212,27 @@ mod tests {
         // Phone Mirroring: what is on the phone is nobody else's.
         assert!(is_window_blocked("org.lumeos.Mirror", "Galaxy S22 Ultra", &cfg));
         assert!(!is_window_blocked("firefox", "Rust docs", &cfg));
+        // An old settings file has a list of its own, or none.
+        for cfg in [DiveConfig { blocked_app_ids: vec![], ..cfg.clone() }, DiveConfig { blocked_app_ids: vec!["meu-banco".into()], ..cfg.clone() }] {
+            for name in [
+                "org.keepassxc.KeePassXC", "polkit-gnome-authentication-agent-1", "lume-lock", "org.lumeos.Lock", "lume-greeter", "gcr-prompter",
+                "org.gnome.keyring.SystemPrompter", "org.kde.kwalletmanager5", "kwalletd6", "Proton Pass", "proton-pass", "Dashlane", "LastPass", "NordPass",
+                "nordpass", "Keeper", "keeperpasswordmanager", "com.keepersecurity.passwordmanager", "Keeper Password Manager", "Buttercup", "buttercup-desktop",
+            ] {
+                assert!(is_window_blocked(name, "", &cfg), "{name}");
+            }
+            for name in [
+                "", "firefox", "org.lumeos.Clock", "volume-lock", "org.lumeos.Files", "beekeeper-studio", "Bookkeeper", "The Keeper of Lost Things",
+                "Buttercup squash soup", "org.gnome.clocks", "proton-vpn", "Proton Mail", "protonup-qt", "zookeeper", "goalkeeper stats", "blockbuster",
+            ] {
+                assert!(!is_window_blocked(name, name, &cfg), "{name}");
+            }
+            assert!(is_window_blocked("org.lumeos.Settings", "Settings (private)", &cfg));
+            for (app, title) in [("org.lumeos.Settings", "Settings"), ("firefox", "Settings (private)"), ("org.lumeos.Settings", "Settings (private) 2")] {
+                assert!(!is_window_blocked(app, title, &cfg), "{app} {title}");
+            }
+        }
+        assert!(is_window_blocked("meu-banco", "", &DiveConfig { blocked_app_ids: vec!["meu-banco".into()], ..cfg.clone() }));
         assert!(!is_window_blocked("com.mitchellh.ghostty", "cargo test", &cfg));
     }
 

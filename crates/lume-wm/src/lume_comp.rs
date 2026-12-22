@@ -164,6 +164,51 @@ impl LumeCompBackend {
         snapshot_at(&self.socket).await
     }
 
+    /// Which of `layers` (by namespace) are on the screen, and whether the session is locked. No window tells either:
+    /// the dialog that asks for a password and the lock screen are none. An error is no answer, and never a no.
+    pub async fn above(&self, layers: &[&str]) -> io::Result<Above> {
+        let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
+        let layer = |namespace: &&str| WmRequest::LayerGeometry { namespace: namespace.to_string() };
+        let mut asked = String::new();
+        // All in one go, so that it takes one round trip.
+        for req in layers.iter().map(layer).chain([WmRequest::DiveTurn { turn: PROBE_TURN }]) {
+            asked.push_str(&serde_json::to_string(&req).map_err(io::Error::other)?);
+            asked.push('\n');
+        }
+        let mut lume = Connection::open_at(&self.socket).await?;
+        let mut answers = Vec::new();
+        tokio::time::timeout(IO_TIMEOUT, async {
+            lume.writer.write_all(asked.as_bytes()).await?;
+            for _ in 0..=layers.len() {
+                let mut line = String::new();
+                if lume.reader.read_line(&mut line).await? == 0 {
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+                answers.push(line);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "lume-comp IPC request timed out"))??;
+        let turn = answers.pop().unwrap_or_default();
+        let mut above = Above::default();
+        for (namespace, answer) in layers.iter().zip(&answers) {
+            let reply: LayerGeometryReply = serde_json::from_str(answer.trim()).map_err(|e| invalid(e.to_string()))?;
+            match (reply.ok, reply.layer, reply.error.as_deref()) {
+                (true, Some(_), _) => above.layers.push(namespace.to_string()),
+                (false, _, Some("no such layer surface")) => {}
+                (.., error) => return Err(invalid(format!("no answer about a layer: {}", error.unwrap_or("none")))),
+            }
+        }
+        let turn = read_response(&turn)?;
+        above.locked = match turn.error.as_deref() {
+            _ if turn.ok => false,
+            Some("refused: session locked") => true,
+            error => return Err(invalid(format!("no answer about the lock: {}", error.unwrap_or("none")))),
+        };
+        Ok(above)
+    }
+
     /// Fetches a one-shot [`WmState`] snapshot synchronously (for non-async callers).
     pub fn snapshot_blocking(&self) -> io::Result<WmState> {
         snapshot_blocking_at(&self.socket)
@@ -713,6 +758,17 @@ pub enum DiveStreamEvent {
     /// `lume-comp` itself is another one now.
     Disconnected,
 }
+
+/// What of the shell is over the windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Above {
+    /// The layers that are there, of those asked about.
+    pub layers: Vec<String>,
+    pub locked: bool,
+}
+
+/// The turn of [`LumeCompBackend::above`], which begins nothing: it is over with its connection.
+pub const PROBE_TURN: u64 = u64::MAX;
 
 /// A turn `lume-comp` knows of (`dive_turn`): Esc twice stops it with a lease or without one. It is
 /// over once this is dropped.

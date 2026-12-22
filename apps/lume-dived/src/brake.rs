@@ -15,7 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use lume_dive_core::safety::is_window_blocked;
 use lume_wm::lume_comp::{DiveFailure, DiveLeaseClient, LumeCompBackend, classify_dive_error};
 use lume_wm::{DiveInputOp, WmAction};
 use serde_json::json;
@@ -27,6 +26,7 @@ use crate::daemon::{
     update_wm_state,
 };
 use crate::glide::Halt;
+use crate::private;
 use crate::scene::Element;
 use crate::terminals;
 use crate::trace;
@@ -85,7 +85,7 @@ impl Brake {
     /// generation is the one of now, so whoever has to wait before the action reads it first and
     /// calls this with `in_task`.
     pub(crate) async fn admit(shared: &Arc<Mutex<SharedState>>, action: &Action<'_>) -> Result<Admitted, String> {
-        let admitted = Self::rules(shared, action).await?;
+        let admitted = private::ends_for(shared, Self::rules(shared, action).await).await?;
         if matches!(action, Action::Lease | Action::Input { .. }) {
             // It takes the controls next.
             return Ok(admitted);
@@ -94,7 +94,7 @@ impl Brake {
         // asks for them learns whether this lume-comp can do all that the Dive needs.
         crate::daemon::arm_kill_switch(shared).await?;
         // Things may have changed while it asked.
-        Self::rules(shared, action).await
+        private::ends_for(shared, Self::rules(shared, action).await).await
     }
 
     /// The rules alone: whoever takes the controls asks them, and must not take them for that.
@@ -114,16 +114,18 @@ impl Brake {
                 (st.comp.clone(), st.windows_news)
             };
             let left = WINDOWS_WITHIN.saturating_sub(asked.elapsed());
-            let read = tokio::select! {
+            // No window tells that the system asks for a password.
+            let (read, alone) = tokio::select! {
                 biased;
                 () = brake.pulled() => return Err(STOPPED.into()),
-                read = tokio::time::timeout(left, comp.snapshot()) => read,
+                both = async { tokio::join!(tokio::time::timeout(left, comp.snapshot()), private::may_act(&comp)) } => both,
             };
             let now = match read {
                 Ok(Ok(now)) => now,
                 Ok(Err(err)) if classify_dive_error(&err) == DiveFailure::NoDiveProtocol => return Err(OLD_SESSION.into()),
                 Ok(Err(_)) | Err(_) => return Err(FRONT_UNREAD.into()),
             };
+            alone?;
             let mut st = shared.lock().await;
             // lume-comp said something meanwhile, and which of the two is newer is not known.
             if st.windows_news != news {
@@ -267,7 +269,7 @@ fn window_of(st: &SharedState, action: &Action<'_>) -> Result<(Vec<DiveInputOp>,
             if front.id != *on {
                 return Err(FRONT_CHANGED.into());
             }
-            if is_window_blocked(&front.app_id, &front.title, &st.config) {
+            if private::is_private(front, &st.config) {
                 return Err(format!("refused: '{}' has the focus and is on the sensitive-app blocklist", front.app_id));
             }
             // An app that only takes no orders may still scroll.

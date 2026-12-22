@@ -16,6 +16,7 @@ mod mcp_server;
 mod model_cli;
 mod open;
 mod peer;
+mod private;
 mod proof;
 mod review;
 mod router;
