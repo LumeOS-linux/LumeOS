@@ -925,8 +925,9 @@ impl cosmic::Application for App {
                     let added = added.to_string();
                     self.start_over(&added);
                 } else if input == self.expression {
-                    // The same number written over the result is that number.
-                    self.last = None;
+                    // The same number written over the result is that number;
+                    // a sign after it written over itself is no change to it.
+                    self.last.take_if(|last| last.shown == input);
                 } else {
                     self.expression = input;
                 }
@@ -1254,6 +1255,68 @@ mod tests {
             tell(&mut app, Message::Press(Key_::Continue("×")));
             assert_eq!(app.last, None);
         }
+    }
+
+    #[test]
+    fn a_sign_written_over_itself_changes_nothing() {
+        let new = app;
+        let mut app = new();
+        app.expression = "0,333333333−".into();
+        app.field.replace("0,333333333−".into());
+        app.last = Some(Answer { shown: "0,333333333".into(), exact: "1/3".into() });
+        tell(&mut app, Message::Input("0,333333333-".into()));
+        assert_eq!((app.expression.as_str(), app.last.as_ref().unwrap().exact.as_str()), ("0,333333333−", "1/3"));
+        // All of a result is a number written anew, also after ± twice.
+        let mut app = new();
+        app.expression = "2".into();
+        app.fresh = true;
+        app.last = Some(Answer { shown: "2".into(), exact: "1,9999999999".into() });
+        tell(&mut app, Message::Press(Key_::Negate));
+        tell(&mut app, Message::Press(Key_::Negate));
+        assert_eq!((app.expression.as_str(), app.last.as_ref().unwrap().exact.as_str()), ("2", "1,9999999999"));
+        app.field.replace("2".into());
+        tell(&mut app, Message::Input("2".into()));
+        assert_eq!((app.expression.as_str(), &app.last), ("2", &None));
+    }
+
+    #[test]
+    fn the_sign_key() {
+        let exact = |app: &App| app.last.as_ref().map(|last| last.exact.clone());
+        let new = app;
+        let mut app = new();
+        app.history.push(Entry { expression: "1÷3".into(), result: "0,333333333".into(), exact: "1/3".into() });
+        tell(&mut app, Message::Pick(0));
+        tell(&mut app, Message::Press(Key_::Negate));
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref()), ("−0,333333333", Some("−(1/3)")));
+        // Undone it is the result, done again its opposite.
+        tell(&mut app, Message::Shortcut(Shortcut::Undo));
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref(), app.fresh), ("0,333333333", Some("1/3"), true));
+        tell(&mut app, Message::Shortcut(Shortcut::Redo));
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref()), ("−0,333333333", Some("−(1/3)")));
+        tell(&mut app, Message::Press(Key_::Negate));
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref()), ("0,333333333", Some("1/3")));
+        // Of the number being typed, the result before it stays.
+        for key in [Key_::Continue("×"), Key_::Start("3"), Key_::Negate] {
+            tell(&mut app, Message::Press(key));
+        }
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref()), ("0,333333333×−3", Some("1/3")));
+        // What could not be computed: the error goes.
+        app.error = Some("Can't divide by zero".into());
+        tell(&mut app, Message::Press(Key_::Negate));
+        assert_eq!((app.expression.as_str(), &app.error), ("0,333333333×3", &None));
+        // A result of 0 has none, and is still a result.
+        let mut app = new();
+        app.expression = "0".into();
+        app.fresh = true;
+        app.last = Some(Answer { shown: "0".into(), exact: "0".into() });
+        tell(&mut app, Message::Press(Key_::Negate));
+        assert_eq!((app.expression.as_str(), exact(&app).as_deref(), app.fresh), ("0", Some("0"), true));
+        // Typed, it is the start of −0,5.
+        let mut app = new();
+        for key in [Key_::Start("0"), Key_::Negate, Key_::Point, Key_::Start("5")] {
+            tell(&mut app, Message::Press(key));
+        }
+        assert_eq!(app.expression, "−0,5");
     }
 
     /// Keys pressed one by one, = answered by the engine.

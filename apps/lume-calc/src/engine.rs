@@ -459,6 +459,9 @@ mod tests {
             ("2^100", "1267650600228229401496703205376"),
             ("5−5", "0"),
             ("7 mod 3", "1"),
+            // What ± makes of 17 mod 5 (qalc's has the divisor's sign) and of 5%−3.
+            ("17 mod −5", "−3"),
+            ("5%−−3", "3,05"),
             // Against qalc's own units: 5 km = 3,1068… mi and so on.
             ("5 km to mi", "3,106855961"),
             ("(1÷3) km to m", "333,333333333"),
