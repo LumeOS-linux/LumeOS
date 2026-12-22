@@ -62,6 +62,30 @@ async fn the_click_turns_it_on_only_where_lume_comp_can_do_all_that_it_needs() {
 }
 
 #[tokio::test]
+async fn the_last_click_counts_when_lume_comp_takes_its_time() {
+    let (shared, file) = started_with("last-click", "{}");
+    let socket = file.with_file_name("slow.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    shared.lock().await.comp = LumeCompBackend::with_socket(&socket);
+    let on = tokio::spawn({
+        let shared = Arc::clone(&shared);
+        async move { dispatch_request(ClientRequest::SetControl { on: true }, &shared).await }
+    });
+    // it is asked, and the user turns the Dive off before it answers
+    let (stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+    assert!(dispatch_request(ClientRequest::SetControl { on: false }, &shared).await.ok);
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    while let Ok(Some(_)) = lines.next_line().await {
+        let yes = json!({ "ok": true, "lease_id": 1, "features": lume_wm::lume_comp::NEEDED });
+        let _ = write.write_all(format!("{yes}\n").as_bytes()).await;
+    }
+    assert!(on.await.unwrap().ok);
+    assert!(!shared.lock().await.config.enabled);
+    assert_ne!(saved(&file)["enabled"], true);
+}
+
+#[tokio::test]
 async fn an_older_lume_comp_in_the_place_of_the_one_it_was_turned_on_with_turns_it_off() {
     let state = || DiveStreamEvent::State(alone("1", "firefox", PLACE));
     for (after, stays) in [("ok", true), ("comp26", false), ("comp25", false)] {
