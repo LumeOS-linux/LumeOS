@@ -5795,7 +5795,6 @@ dependencies = [
  "env_logger",
  "libcosmic",
  "log",
- "lume-resources",
  "lume-shell-core",
  "lume-ui",
  "lume-wm",

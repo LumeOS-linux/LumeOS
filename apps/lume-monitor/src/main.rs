@@ -1,54 +1,81 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! lume Monitor: the task manager as a window of its own process, the port
-//! of lumeos's monitor-app.qml. The view is the bar island's
-//! (lume-resources, ResourcesView.qml); this file gives it a normal window
-//! and says when it is open.
+//! lume Monitor: what runs on the machine and what it takes, in a window of
+//! its own, after macOS Tahoe's Activity Monitor. A table of apps or
+//! processes under a toolbar with a tab for each resource, and the machine's
+//! graphs under it.
 //!
 //! - One process for the session, resident with no window: the bar's pill
 //!   (or `lume-monitor open|toggle`) maps a window over a warm process, never
-//!   a cold start. Hidden it costs nothing: the sampler (procmon.py), the
-//!   palette watch and the window lookups run only while the window is up,
-//!   or for the moment `warm` asks for. Minimized, or on a desktop that is
-//!   not shown, the theme is not watched and the sampler is paused: nothing is read until it is seen again.
+//!   a cold start. Hidden it costs nothing: the sampler
+//!   (`lume_shell_core::proctable`, a thread) and the palette watch run only
+//!   while the window is up, or for the moment `warm` asks for. Minimized, or
+//!   on a desktop that is not shown, the theme is not watched and the sampler
+//!   is paused: nothing is read until it is seen again.
 //! - Requests arrive on the QML app's socket (link.rs), so the pill reaches
 //!   this app unchanged.
-//! - The window is fixed-size (the view's rows are fixed), so Hyprland floats
-//!   it. Title "Monitor", app id org.lumeos.Monitor. The window's frame is
-//!   the app's, as in the other LumeOS apps: a strip on top with the traffic
-//!   lights and the window menu's `⌄` (`lume_ui::header_bar_framed`). Its
-//!   close, as the compositor's (Super+Q), only hides; the zoom does nothing
-//!   on a window of one size.
+//! - The table's model (table.rs) is apart from its drawing (grid.rs); the
+//!   numbers become text once a reading, not once a frame.
+//! - Quitting asks an app's windows to close, then sends SIGTERM; SIGKILL only
+//!   by Force Quit in the dialog. The signals are scripts/procmon.py's to send
+//!   (`proctable::quit`), which has the only list of what may not be ended.
+//! - The window's frame is the app's, as in the other LumeOS apps: a strip on
+//!   top with the traffic lights and the window menu's `⌄`. Its close, as the
+//!   compositor's (Super+Q), only hides.
 
+mod chart;
+mod fmt;
+mod foot;
+mod grid;
+mod icons;
 mod link;
+mod look;
+mod over;
+mod table;
+mod text;
 
 use std::any::TypeId;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::keyboard::{self, Key, key::Named};
-use cosmic::iced::{self, Background, Color, Event as IcedEvent, Length, Size, Subscription, event, window};
-use cosmic::widget::container;
+use cosmic::iced::font::Weight;
+use cosmic::iced::keyboard::{self, Key as Pressed, key::Named};
+use cosmic::iced::widget::scrollable::AbsoluteOffset;
+use cosmic::iced::widget::{pin, scrollable, stack};
+use cosmic::iced::{self, Alignment, Color, Event as IcedEvent, Length, Padding, Point, Size, Subscription, event, window};
+use cosmic::widget::{self, Space, container, mouse_area};
 use cosmic::{ApplicationExt, Element, executor};
-use lume_resources::{self as resources, DEFAULT_LIST_HEIGHT, DEFAULT_WIDTH, FIXED_HEIGHT, Resources};
+use lume_shell_core::proctable::{self, Id, Sample, What};
 use lume_shell_core::{hypr, procmon};
 use lume_ui::palette::Palette;
-use tokio::sync::{broadcast, watch};
+use lume_ui::symbol::sym;
+use lume_ui::{glass, lights, unified, virtual_list};
 
 use link::Verb;
+use look::Look;
+use over::Dialog;
+use table::{Field, Key, Scope, Tab, Table, Target};
 
 const APP_ID: &str = "org.lumeos.Monitor";
-/// monitor-app.qml `pad`: the view's margin inside the window.
-const PAD: f32 = 14.0;
-/// monitor-app.qml: 528 + 2 * pad by the view's height (814) + 2 * pad, and
-/// the strip with the window's frame over it.
-const WIDTH: f32 = DEFAULT_WIDTH + 2.0 * PAD;
-const HEIGHT: f32 = lume_ui::framed::STRIP_H + FIXED_HEIGHT + DEFAULT_LIST_HEIGHT + 2.0 * PAD;
-/// monitor-app.qml `warmHold`: how long `warm` keeps the sampler on.
+/// The approved design's window; it opens at it each time.
+const SIZE: Size = Size::new(965.0, 660.0);
+/// The toolbar still fits, and some rows over the foot.
+const MIN_SIZE: Size = Size::new(920.0, 420.0);
+/// How long `warm` keeps the sampler on.
 const WARM_HOLD: Duration = Duration::from_millis(1500);
+/// After a request to quit, before the table is read again.
+const SETTLE: Duration = Duration::from_millis(350);
+/// Asked to quit this long ago and still there: it does not answer.
+const DEAF: Duration = Duration::from_secs(3);
+/// The strip's parts, from the window's left edge.
+const TITLE_X: f32 = 103.0;
+const ACTIONS_X: f32 = 209.0;
+const TABS_GAP: f32 = 12.0;
+const SEARCH_W: f32 = 175.0;
 
 /// Already up, maybe buried or on another desktop: bring it to the desktop
 /// being looked at, focus it and put it on top, in one dispatch so the three
@@ -139,64 +166,90 @@ struct Flags {
     start: Start,
 }
 
-/// A cloneable handle, so a started sampler can travel back in a message.
-#[derive(Clone)]
-struct HandleBox(Arc<procmon::Handle>);
-
-impl std::fmt::Debug for HandleBox {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("HandleBox").field(&self.0.id()).finish()
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Message {
     Link(Verb),
     Look(Palette),
-    /// The sampler started, for the given sampler epoch.
-    Started(u64, HandleBox),
-    Snapshot(procmon::Snapshot),
-    Event(procmon::Event),
-    Windows(u64, Option<Vec<procmon::Window>>),
+    /// A reading of the sampler of this epoch.
+    Sample(u64, Arc<Sample>),
+    Icons(icons::Found),
+    /// Who keeps the machine awake.
+    Awake(HashSet<u32>),
     WarmEnd(u64),
     Focus(window::Id, bool),
+    Resized(window::Id, Size),
+    Scale(window::Id, f32),
     CloseRequested(window::Id),
     /// Whether the window can be seen: not minimized, on a desktop shown.
     Seen(bool),
-    /// Escape, and whether the search field had it.
-    Escape(bool),
-    /// A printable key while the search is not focused: it starts a search
-    /// (ResourcesView.scopeKey).
-    Type(String),
-    View(resources::Msg),
-    Lights(lume_ui::lights::Event),
+    Lights(lights::Event),
     WindowMenu,
     Drag,
+    Zoom,
+    Tab(Tab),
+    /// The next tab, or the one before.
+    TabBy(isize),
+    Menu(bool),
+    MenuLit(Option<Scope>),
+    Scope(Scope),
+    Order(Field),
+    Range(virtual_list::Update),
+    Select(Option<Key>),
+    Toggle(Key),
+    Step(isize),
+    /// The selected app opened or closed with the arrows.
+    Unfold(bool),
+    /// The dialog on the selected row, or on the one given.
+    Details(Option<Key>),
+    AskQuit,
+    Quit(bool),
+    /// What came of a request to quit.
+    Quitted(Arc<str>, Result<(), String>),
+    ReadNow,
+    CloseDialog,
+    Enter,
+    /// Escape: closes what is on top.
+    Escape,
+    Search(String),
+    FocusSearch,
+    SearchFocus(bool),
+    /// A character typed with the search not focused starts one.
+    Type(String),
+    Moment(Option<(Point, f64)>),
+    Core(Option<(Point, usize)>),
     Noop,
 }
 
 struct App {
     core: Core,
-    look: Palette,
-    lights: lume_ui::lights::State,
-    resources: Resources,
+    look: Look,
+    lights: lights::State,
+    table: Table,
+    list: virtual_list::State,
+    icons: icons::Icons,
+    history: foot::History,
+    drawn: foot::Drawn,
     /// The sampler, while the window is up or a warm hold lasts.
-    handle: Option<HandleBox>,
-    /// Bumped on each start and stop of the sampler: a late Started or
-    /// Windows from an earlier one is dropped.
+    sampler: Option<proctable::Handle>,
+    /// Bumped on each start and stop of the sampler: a late reading from an
+    /// earlier one is dropped.
     epoch: u64,
-    /// The last snapshot, kept while hidden so an open starts on numbers.
-    snap: procmon::Snapshot,
-    windows: Vec<procmon::Window>,
     win: Option<window::Id>,
+    size: Size,
+    scale: f32,
     focused: bool,
     /// False while minimized or on another desktop: the sampler is paused.
     seen: bool,
     warm_gen: u64,
-    /// View messages that came before the sampler did.
-    pending: Vec<resources::Msg>,
-    /// The scroll back to the top, from the last close, for the next open.
-    scroll_reset: Option<Task<resources::Msg>>,
+    /// The menu under the title, and the row of it under the pointer.
+    menu: Option<Option<Scope>>,
+    dialog: Option<Dialog>,
+    hover: Option<foot::Hover>,
+    searching: bool,
+    /// Where each app asked to quit started, and when it was asked.
+    asked: HashMap<Id, Instant>,
+    search_id: widget::Id,
+    list_id: widget::Id,
     listener: Arc<Mutex<Option<UnixListener>>>,
     _lock: File,
 }
@@ -218,19 +271,28 @@ impl cosmic::Application for App {
     fn init(core: Core, flags: Flags) -> (Self, Task<Message>) {
         let mut app = App {
             core,
-            look: on_content(lume_ui::theme::current()),
-            lights: lume_ui::lights::State::default(),
-            resources: Resources::new(),
-            handle: None,
+            look: look_of(&lume_ui::theme::current()),
+            lights: lights::State::default(),
+            table: Table::default(),
+            list: virtual_list::State::new(24),
+            icons: icons::Icons::default(),
+            history: foot::History::default(),
+            drawn: foot::Drawn::default(),
+            sampler: None,
             epoch: 0,
-            snap: procmon::Snapshot::default(),
-            windows: Vec::new(),
             win: None,
+            size: SIZE,
+            scale: 1.0,
             focused: false,
             seen: true,
             warm_gen: 0,
-            pending: Vec::new(),
-            scroll_reset: None,
+            menu: None,
+            dialog: None,
+            hover: None,
+            searching: false,
+            asked: HashMap::new(),
+            search_id: widget::Id::unique(),
+            list_id: widget::Id::unique(),
             listener: Arc::new(Mutex::new(Some(flags.listener))),
             _lock: flags.lock,
         };
@@ -244,24 +306,66 @@ impl cosmic::Application for App {
 
     fn view(&self) -> Element<'_, Message> {
         // No main window: every window goes through view_window.
-        cosmic::widget::Space::new().into()
+        Space::new().into()
     }
 
     fn view_window(&self, id: window::Id) -> Element<'_, Message> {
         if self.win != Some(id) {
-            return cosmic::widget::Space::new().into();
+            return Space::new().into();
         }
-        let content = self.resources.view(&self.snap, &self.windows, &self.look, DEFAULT_LIST_HEIGHT).map(Message::View);
-        let bg = content_bg(&self.look);
-        let body = container(content)
-            .padding(PAD)
+        let look = &self.look;
+        let says = grid::Says {
+            select: |k| Message::Select(Some(k)),
+            open: |k| Message::Details(Some(k)),
+            toggle: Message::Toggle,
+            order: Message::Order,
+            range: Message::Range,
+        };
+        let titles = grid::titles(&self.table, look, self.scale, &says);
+        let rows = grid::rows(&self.table, &self.list, self.list_id.clone(), &self.icons, look, self.scale, says);
+        // An empty part of the table lets the selection go.
+        let rows = mouse_area(container(rows).width(Length::Fill).height(Length::Fill)).on_press(Message::Select(None));
+        let foot = foot::Foot {
+            tab: self.table.tab,
+            history: &self.history,
+            system: &self.table.sample.system,
+            drawn: &self.drawn,
+            look,
+            scale: self.scale,
+            on_moment: Message::Moment,
+            on_core: Message::Core,
+        }
+        .view();
+        let body = container(widget::column::with_children(vec![titles, rows.into(), foot]))
             .width(Length::Fill)
             .height(Length::Fill)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                ..Default::default()
-            })));
-        cosmic::widget::column::with_children(vec![self.header(), body.into()]).into()
+            .class(foot::fill(look.bg));
+        let page = widget::column::with_children(vec![self.strip(), body.into()]);
+        let mut layers: Vec<Element<'_, Message>> = vec![page.into()];
+        if let Some(hover) = self.hover
+            && self.dialog.is_none()
+            && let Some((lines, note)) = foot::tip(self.table.tab, &self.history, &self.table.sample.system, look, hover)
+        {
+            layers.push(over::tip(hover.point(), lines, note, self.size.width, look));
+        }
+        if let Some(lit) = self.menu {
+            let menu = over::menu(self.table.scope, lit, look, Message::Scope, Message::MenuLit);
+            let away = mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(false));
+            layers.push(away.into());
+            layers.push(pin(menu).x(TITLE_X - 8.0).y(46.0).into());
+        }
+        if let Some(dialog) = &self.dialog {
+            let says =
+                over::Says { cancel: Message::CloseDialog, quit: Message::Quit(false), force: Message::Quit(true) };
+            let card = over::dialog(dialog, &self.icons, look, says);
+            let veil = container(card)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .class(foot::fill(Color::from_rgba(0.0, 0.0, 0.0, 0.18)));
+            // Nothing under it is to be pressed or scrolled.
+            layers.push(iced::widget::opaque(veil));
+        }
+        stack(layers).into()
     }
 
     /// The window is gone (libcosmic calls this on the surface's end): the
@@ -273,97 +377,61 @@ impl cosmic::Application for App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Link(verb) => match verb {
-                Verb::Open => self.show(),
+                Verb::Open => return self.show(),
                 Verb::Toggle => {
-                    if self.win.is_some() && self.focused {
-                        self.hide()
-                    } else {
-                        self.show()
-                    }
+                    return if self.win.is_some() && self.focused { self.hide() } else { self.show() };
                 }
-                Verb::Close => self.hide(),
-                Verb::Warm => self.warm(),
-                Verb::Quit => iced::exit(),
-                Verb::Ping | Verb::Status => Task::none(),
+                Verb::Close => return self.hide(),
+                Verb::Warm => return self.warm(),
+                Verb::Quit => return iced::exit(),
+                Verb::Ping | Verb::Status => {}
             },
-            Message::Look(look) => {
-                self.look = on_content(look);
-                Task::none()
+            Message::Look(palette) => self.look = look_of(&palette),
+            Message::Sample(epoch, sample) => {
+                if epoch == self.epoch {
+                    return self.sampled(sample);
+                }
             }
-            Message::Started(epoch, handle) => {
-                if epoch != self.epoch {
-                    return Task::none();
-                }
-                self.snap.dry_run = handle.0.dry_run();
-                if !self.seen {
-                    handle.0.set_paused(true);
-                }
-                self.handle = Some(handle);
-                let pending = std::mem::take(&mut self.pending);
-                let tasks: Vec<_> = pending.into_iter().map(|msg| self.view_update(msg)).collect();
-                Task::batch(tasks)
-            }
-            Message::Snapshot(snap) => {
-                self.snap = snap;
-                let mut tasks = Vec::with_capacity(2);
-                if let Some(handle) = &self.handle {
-                    tasks.push(lift(self.resources.on_snapshot_sync(&self.snap, &handle.0)));
-                }
-                if self.win.is_some() && self.seen && self.snap.ready {
-                    tasks.push(fetch_windows(self.epoch));
-                }
-                Task::batch(tasks)
-            }
-            Message::Event(ev) => {
-                if self.win.is_none() {
-                    return Task::none();
-                }
-                lift(self.resources.on_event(&ev))
-            }
-            Message::Windows(epoch, windows) => {
-                if epoch == self.epoch
-                    && let Some(windows) = windows
-                {
-                    self.windows = windows;
-                    self.resources.on_windows(&self.windows);
-                }
-                Task::none()
-            }
+            Message::Icons(found) => self.icons.put(found),
+            Message::Awake(pids) => self.table.set_awake(pids),
             Message::WarmEnd(generation) => {
                 if generation == self.warm_gen && self.win.is_none() {
                     self.stop_sampler();
                 }
-                Task::none()
             }
             Message::Focus(id, focused) => {
-                log::debug!("focus {id:?}: {focused}");
                 if self.win == Some(id) {
                     self.focused = focused;
-                    self.lights.update(lume_ui::lights::Event::Focus(focused));
+                    self.lights.update(lights::Event::Focus(focused));
                 }
-                Task::none()
+            }
+            Message::Resized(id, size) => {
+                if self.win == Some(id) {
+                    self.size = size;
+                }
+            }
+            Message::Scale(id, scale) => {
+                if self.win == Some(id) && scale.is_finite() && scale > 0.0 {
+                    lume_ui::scroll::set_display_scale(scale);
+                    self.scale = scale;
+                }
             }
             Message::Lights(event) => match self.lights.update(event) {
                 // Resident: the close hides, as the compositor's does.
-                Some(lume_ui::lights::Light::Close) => self.hide(),
-                Some(lume_ui::lights::Light::Minimize) => {
+                Some(lights::Light::Close) => return self.hide(),
+                Some(lights::Light::Minimize) => {
                     self.lights.hovered = false;
-                    lume_ui::lights::minimize();
-                    Task::none()
+                    lights::minimize();
                 }
-                // One size only: nothing to zoom to.
-                Some(lume_ui::lights::Light::Zoom) | None => Task::none(),
+                Some(lights::Light::Zoom) => lights::zoom(),
+                None => {}
             },
-            Message::WindowMenu => {
-                lume_ui::lights::window_menu();
-                Task::none()
-            }
-            Message::Drag => self.core.drag(self.win),
+            Message::WindowMenu => lights::window_menu(),
+            Message::Zoom => lights::zoom(),
+            Message::Drag => return self.core.drag(self.win),
             Message::CloseRequested(id) => {
                 if self.win == Some(id) {
-                    self.hide()
-                } else {
-                    Task::none()
+                    return self.hide();
                 }
             }
             Message::Seen(seen) => {
@@ -373,53 +441,130 @@ impl cosmic::Application for App {
                 log::debug!("seen: {seen}");
                 self.seen = seen;
                 if seen {
-                    // The time away is no flat line in the graphs.
-                    self.resources.on_open();
                     // The theme is not watched meanwhile.
-                    self.look = on_content(lume_ui::theme::current());
+                    self.look = look_of(&lume_ui::theme::current());
                 }
-                if let Some(handle) = &self.handle {
-                    handle.0.set_paused(!seen);
+                self.hover = None;
+                if let Some(sampler) = &self.sampler {
+                    sampler.pause(!seen);
                 }
-                Task::none()
             }
-            Message::Escape(in_search) => {
-                if self.win.is_none() {
+            Message::Tab(tab) => return self.set_tab(tab),
+            Message::TabBy(by) => return self.set_tab(self.table.tab.next(by)),
+            Message::Menu(open) => self.menu = (open && self.table.tab != Tab::Network).then_some(None),
+            Message::MenuLit(lit) => {
+                if self.menu.is_some() {
+                    self.menu = Some(lit);
+                }
+            }
+            Message::Scope(scope) => {
+                self.menu = None;
+                self.table.set_scope(scope);
+                return self.to_top();
+            }
+            Message::Order(field) => {
+                self.table.order_by(field);
+                return self.to_top();
+            }
+            Message::Range(update) => {
+                // Another first row is a scroll; more of them, a taller window.
+                if update.range.start != self.list.range(self.table.rows.len()).start {
+                    self.table.scrolled(Instant::now());
+                }
+                self.list.apply(update);
+            }
+            Message::Select(key) => self.table.selected = key,
+            Message::Toggle(key) => {
+                self.table.selected = Some(key.clone());
+                self.table.toggle(&key);
+            }
+            Message::Step(by) => {
+                if self.dialog.is_none() && self.menu.is_none() && self.table.step(by).is_some() {
+                    return self.reveal();
+                }
+            }
+            Message::Unfold(open) => {
+                let row = self.table.selected_row().map(|i| &self.table.rows[i]);
+                if self.dialog.is_none()
+                    && let Some(key) = row.filter(|r| r.open == Some(!open)).map(|r| r.key.clone())
+                {
+                    self.table.toggle(&key);
+                }
+            }
+            Message::Details(key) => {
+                if key.is_some() {
+                    self.table.selected = key;
+                }
+                self.dialog = self.table.target().map(Dialog::Details);
+                // Its columns are of more than one tab.
+                self.look_at();
+            }
+            Message::AskQuit => {
+                if self.dialog.is_none()
+                    && let Some(target) = self.table.target().filter(|t| t.guard.is_free())
+                {
+                    let again = self.is_deaf(&target);
+                    self.dialog = Some(Dialog::Quit { target, again });
+                }
+            }
+            Message::Quit(force) => {
+                if let Some(Dialog::Quit { target, again }) = self.dialog.take() {
+                    return self.quit(target, force, again);
+                }
+            }
+            Message::Quitted(name, result) => {
+                if let Err(why) = result {
+                    if self.win.is_some() && self.dialog.is_none() {
+                        self.dialog = Some(Dialog::Failed(name, why));
+                    }
                     return Task::none();
                 }
-                let (consumed, task) = match &self.handle {
-                    Some(handle) => self.resources.handle_escape(&handle.0),
-                    None => (self.resources.escape(), Task::none()),
-                };
-                // The field has let its focus go by itself. It keeps it while Escape
-                // still steps back in the view, and a last press only leaves it
-                // (ResourcesView.escapeBlursSearch).
-                match (consumed, in_search) {
-                    (true, true) => Task::batch([lift(task), lift(self.resources.focus_search())]),
-                    (true, false) | (false, true) => lift(task),
-                    (false, false) => Task::batch([lift(task), self.hide()]),
+                return cosmic::task::future(async {
+                    tokio::time::sleep(SETTLE).await;
+                    Message::ReadNow
+                });
+            }
+            Message::ReadNow => {
+                if let Some(sampler) = self.sampler.as_ref().filter(|_| self.seen) {
+                    sampler.now();
                 }
             }
+            Message::CloseDialog => {
+                self.dialog = None;
+                self.look_at();
+            }
+            Message::Enter => match self.dialog {
+                Some(Dialog::Quit { .. }) => return self.update(Message::Quit(false)),
+                Some(_) => return self.update(Message::CloseDialog),
+                None => return self.update(Message::Details(None)),
+            },
+            Message::Escape => {
+                if self.menu.take().is_some() {
+                } else if self.dialog.is_some() {
+                    return self.update(Message::CloseDialog);
+                } else if !self.table.query.is_empty() {
+                    self.table.set_query(String::new());
+                    return self.to_top();
+                }
+            }
+            Message::Search(query) => {
+                self.table.set_query(query);
+                return self.to_top();
+            }
+            Message::FocusSearch => return widget::text_input::focus(self.search_id.clone()),
+            Message::SearchFocus(on) => self.searching = on,
             Message::Type(text) => {
-                if self.win.is_none() {
-                    return Task::none();
+                if self.win.is_some() && self.dialog.is_none() && self.menu.is_none() {
+                    let query = format!("{}{text}", self.table.query);
+                    self.table.set_query(query);
+                    return Task::batch([widget::text_input::focus(self.search_id.clone()), self.to_top()]);
                 }
-                let query = format!("{}{text}", self.resources.search_text());
-                self.resources.set_search(query, self.handle.as_ref().map(|h| h.0.as_ref()));
-                lift(self.resources.focus_search())
             }
-            Message::View(msg) => {
-                if self.win.is_none() {
-                    return Task::none();
-                }
-                if self.handle.is_none() {
-                    self.pending.push(msg);
-                    return Task::none();
-                }
-                self.view_update(msg)
-            }
-            Message::Noop => Task::none(),
+            Message::Moment(at) => self.hover = at.map(|(p, t)| foot::Hover::Moment(p, t)),
+            Message::Core(at) => self.hover = at.map(|(p, i)| foot::Hover::Core(p, i)),
+            Message::Noop => {}
         }
+        Task::none()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -430,13 +575,6 @@ impl cosmic::Application for App {
             })
             .map(Message::Link),
         ];
-        if let Some(handle) = &self.handle {
-            let h = &handle.0;
-            subs.push(Subscription::run_with(
-                ProcStreamKey { id: h.id(), rx: h.rx.clone(), events: Mutex::new(Some(h.subscribe_events())) },
-                procmon_stream,
-            ));
-        }
         if self.win.is_some() {
             if self.seen {
                 subs.push(lume_ui::theme::subscription().map(Message::Look));
@@ -452,22 +590,127 @@ impl cosmic::Application for App {
 }
 
 impl App {
-    /// The strip on top: the lights, the title in the window's middle and the
-    /// window menu's `⌄`. A double-click does nothing (one size only).
-    fn header(&self) -> Element<'_, Message> {
-        let title = container(lume_ui::text::emphasized("Monitor", lume_ui::text::Style::Title3))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .clip(true);
-        lume_ui::header_bar_framed(
-            lume_ui::lights::view(self.lights, self.look.dark, Message::Lights),
-            cosmic::widget::Space::new().width(0.0).into(),
-            title.into(),
-            cosmic::widget::Space::new().width(lume_ui::framed::TITLE_BALANCE).into(),
-            lume_ui::lights::window_menu_button(self.look.dark, Message::WindowMenu),
-            Message::Drag,
-            Message::Noop,
-        )
+    /// The toolbar: the lights, the title and what the table shows, the
+    /// actions on the selected row, the tabs, the search and the window
+    /// menu's `⌄`.
+    fn strip(&self) -> Element<'_, Message> {
+        let look = &self.look;
+        let glass = glass::Look::new(look.dark, glass::Material::current());
+        let lights = container(lights::view(self.lights, look.dark, Message::Lights))
+            .width(TITLE_X)
+            .padding(Padding { left: lights::LEFT, ..Padding::ZERO });
+        let scoped = self.table.tab != Tab::Network;
+        let sub = if scoped { self.table.scope.label() } else { "Interfaces" };
+        let mut under: Vec<Element<'_, Message>> = vec![text::label(sub, 11.0, Weight::Normal, look.sub).into()];
+        if scoped {
+            under.push(text::glyph(sym::CHEVRON_DOWN, 7.5, Weight::Semibold, look.sub).into());
+        }
+        let under = widget::row::with_children(under).spacing(4).height(14).align_y(Alignment::Center);
+        let title = container(text::label("Monitor", 14.0, Weight::Semibold, look.fg)).height(18).align_y(Alignment::Center);
+        let title = container(widget::column::with_children(vec![title.into(), under.into()])).width(ACTIONS_X - TITLE_X);
+        let title: Element<'_, Message> =
+            if scoped { mouse_area(title).on_press(Message::Menu(self.menu.is_none())).into() } else { title.into() };
+
+        let target = self.table.target();
+        let action = |glyph, on: Option<Message>| {
+            let color = if on.is_some() { look.fg } else { Color { a: 0.35, ..look.fg } };
+            let glyph = container(text::glyph(glyph, 14.5, Weight::Medium, color)).center_x(Length::Fixed(20.0));
+            glass::button(glyph, on, glass)
+        };
+        let free = target.as_ref().is_some_and(|t| t.guard.is_free());
+        let actions = glass::group(
+            vec![
+                action(sym::XMARK_OCTAGON, free.then_some(Message::AskQuit)),
+                action(sym::INFO_CIRCLE, target.is_some().then_some(Message::Details(None))),
+            ],
+            glass,
+        );
+        let tabs = Tab::ALL.map(|tab| {
+            let on = tab == self.table.tab;
+            // As wide on as off: the others stay where they are.
+            let bold = text::label(tab.label(), 12.5, Weight::Semibold, if on { look.fg } else { Color::TRANSPARENT });
+            let words: Element<'_, Message> = if on {
+                bold.into()
+            } else {
+                let plain = text::label(tab.label(), 12.5, Weight::Medium, look.fg);
+                stack![bold, container(plain).center_x(Length::Fill)].into()
+            };
+            glass::toggle_button(container(words).padding([0.0, 7.0]), on, Some(Message::Tab(tab)), glass)
+        });
+        let tabs = glass::capsule(widget::row::with_children(tabs), glass);
+
+        let items: Vec<Element<'_, Message>> = vec![
+            lights.into(),
+            title,
+            actions.into(),
+            Space::new().width(TABS_GAP).into(),
+            tabs.into(),
+            Space::new().width(Length::Fill).into(),
+            self.search(glass),
+            Space::new().width(8.0).into(),
+            lights::window_menu_button(look.dark, Message::WindowMenu),
+            Space::new().width(14.0).into(),
+        ];
+        let row = widget::row::with_children(items).height(Length::Fill).align_y(Alignment::Center);
+        let line = container(Space::new()).width(Length::Fill).height(1.0 / self.scale).class(foot::fill(look.line));
+        let strip = container(widget::column::with_children(vec![row.into(), line.into()]))
+            .width(Length::Fill)
+            .height(grid::snap(unified::STRIP_H, self.scale))
+            .class(foot::fill(self.strip_color()));
+        unified::strip(strip, Message::Drag, Message::Zoom)
+    }
+
+    /// The strip's plate. Solid: the window's glass is lume_ui's to draw
+    /// (F78's `sidebar`), and it goes here once that is in.
+    fn strip_color(&self) -> Color {
+        unified::Colors::new(self.look.dark).strip
+    }
+
+    fn search(&self, glass: glass::Look) -> Element<'_, Message> {
+        let look = self.look;
+        let style = move |_: &cosmic::Theme| widget::text_input::Appearance {
+            background: Color::TRANSPARENT.into(),
+            border_radius: 0.0.into(),
+            border_offset: None,
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+            label_color: look.sub,
+            placeholder_color: look.sub,
+            selected_text_color: look.fg,
+            icon_color: None,
+            text_color: Some(look.fg),
+            selected_fill: Color { a: 0.35, ..look.accent },
+        };
+        let input = widget::text_input::inline_input("Search", self.table.query.as_str())
+            .id(self.search_id.clone())
+            .on_input(Message::Search)
+            .on_focus(Message::SearchFocus(true))
+            .on_unfocus(Message::SearchFocus(false))
+            .on_tab(Message::TabBy(1))
+            .size(12.5)
+            .font(cosmic::font::default())
+            .style(cosmic::style::TextInput::Custom {
+                active: Box::new(style),
+                error: Box::new(style),
+                hovered: Box::new(style),
+                focused: Box::new(style),
+                disabled: Box::new(style),
+            })
+            .padding(0)
+            .width(Length::Fill);
+        let row = widget::row::with_children(vec![
+            text::glyph(sym::MAGNIFYINGGLASS, 12.5, Weight::Medium, look.sub).into(),
+            input.into(),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let pad = glass::CAPSULE_PAD;
+        let field = container(row).width(SEARCH_W - 2.0 * pad).padding([0.0, 9.0 - pad]);
+        let mut glass = glass;
+        if self.searching {
+            glass.edge = Some(look.accent);
+        }
+        mouse_area(glass::capsule(field, glass)).on_press(Message::FocusSearch).into()
     }
 
     /// Shows the window, or raises it when it is up but not in use.
@@ -481,13 +724,11 @@ impl App {
                 Message::Noop
             });
         }
-        let size = Size::new(WIDTH, HEIGHT);
         let (id, opened) = window::open(window::Settings {
-            size,
-            min_size: Some(size),
-            max_size: Some(size),
-            resizable: false,
-            // The frame is the strip's (header): no server-side one.
+            size: SIZE,
+            min_size: Some(MIN_SIZE),
+            resizable: true,
+            // The frame is the strip's: no server-side one.
             decorations: false,
             transparent: false,
             exit_on_close_request: false,
@@ -498,28 +739,22 @@ impl App {
             ..Default::default()
         });
         self.win = Some(id);
+        self.size = SIZE;
         self.focused = false;
         self.seen = true;
-        self.lights = lume_ui::lights::State::default();
+        self.lights = lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.look = on_content(lume_ui::theme::current());
-        self.snap.error.clear();
-        self.snap.ending.clear();
-        self.snap.full = false;
-        self.resources.on_open();
+        self.look = look_of(&lume_ui::theme::current());
         // A warm hold's sampler stays on: the window opens on its numbers.
         self.warm_gen = self.warm_gen.wrapping_add(1);
 
         let mut tasks = vec![
-            opened.map(|_| cosmic::Action::App(Message::Noop)),
+            opened.then(|id| window::scale_factor(id).map(move |s| cosmic::Action::App(Message::Scale(id, s)))),
             self.set_window_title("Monitor".into(), id),
-            fetch_windows(self.epoch),
+            self.to_top(),
         ];
-        if self.handle.is_none() {
+        if self.sampler.is_none() {
             tasks.push(self.start_sampler());
-        }
-        if let Some(reset) = self.scroll_reset.take() {
-            tasks.push(lift(reset));
         }
         Task::batch(tasks)
     }
@@ -531,17 +766,20 @@ impl App {
         self.focused = false;
         self.seen = true;
         link::SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
-        self.pending.clear();
-        // What belongs to one opening goes back to default (view.closed()).
-        self.scroll_reset = Some(self.resources.on_close(self.handle.as_ref().map(|h| h.0.as_ref())));
         self.stop_sampler();
-        self.snap.ending.clear();
-        self.snap.full = false;
+        // What belongs to one opening goes back to where it started.
+        self.menu = None;
+        self.dialog = None;
+        self.hover = None;
+        self.searching = false;
+        self.asked.clear();
+        self.table.selected = None;
+        self.table.set_query(String::new());
         window::close(id)
     }
 
-    /// One reading while hidden: the window then opens on numbers read now,
-    /// not on the ones the last opening left (monitor-app.qml `warm()`).
+    /// Two readings while hidden: the window then opens on numbers read now,
+    /// not on the ones the last opening left.
     fn warm(&mut self) -> Task<Message> {
         if self.win.is_some() {
             return Task::none();
@@ -552,48 +790,148 @@ impl App {
             tokio::time::sleep(WARM_HOLD).await;
             Message::WarmEnd(generation)
         });
-        if self.handle.is_some() { end } else { Task::batch([self.start_sampler(), end]) }
+        if self.sampler.is_some() { end } else { Task::batch([self.start_sampler(), end]) }
     }
 
     fn start_sampler(&mut self) -> Task<Message> {
         self.epoch = self.epoch.wrapping_add(1);
         let epoch = self.epoch;
-        // procmon::start spawns on tokio: start it inside a future.
-        cosmic::task::future(async move {
-            Message::Started(epoch, HandleBox(Arc::new(procmon::start(procmon::Options::default()))))
-        })
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        match proctable::start(self.table.tab.look(), !self.seen, move |s| tx.unbounded_send(s).is_ok()) {
+            Ok(handle) => self.sampler = Some(handle),
+            Err(err) => log::error!("lume-monitor: sampler: {err}"),
+        }
+        iced::Task::run(rx, move |s| cosmic::Action::App(Message::Sample(epoch, s)))
     }
 
-    /// Dropping the sole handle closes procmon.py's stdin: it ends.
+    /// Dropping the handle ends its thread.
     fn stop_sampler(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
-        self.handle = None;
+        self.sampler = None;
     }
 
-    fn view_update(&mut self, msg: resources::Msg) -> Task<Message> {
-        let Some(handle) = &self.handle else {
+    fn sampled(&mut self, sample: Arc<Sample>) -> Task<Message> {
+        self.history.push(&sample.system);
+        let missing = self.icons.missing(&sample);
+        let hold = self.dialog.is_some() || self.menu.is_some();
+        self.table.take(sample, hold, Instant::now());
+        if let Some(Dialog::Details(target)) = &mut self.dialog
+            && let Some(now) = self.table.target().filter(|t| t.key == target.key)
+        {
+            *target = now;
+        }
+        let mut tasks = Vec::new();
+        if !missing.is_empty() {
+            tasks.push(cosmic::task::future(async move {
+                Message::Icons(tokio::task::spawn_blocking(move || icons::find(missing)).await.unwrap_or_default())
+            }));
+        }
+        if self.table.tab == Tab::Energy && self.win.is_some() && self.seen {
+            tasks.push(cosmic::task::future(async {
+                match proctable::sleep_blockers().await {
+                    Ok(pids) => Message::Awake(pids),
+                    Err(err) => {
+                        log::debug!("lume-monitor: inhibitors: {err}");
+                        Message::Noop
+                    }
+                }
+            }));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Tells the sampler what is in sight.
+    fn look_at(&self) {
+        let Some(sampler) = &self.sampler else { return };
+        let mut look = self.table.tab.look();
+        if matches!(self.dialog, Some(Dialog::Details(_))) {
+            (look.memory, look.disk) = (true, true);
+        }
+        sampler.look(look);
+    }
+
+    fn set_tab(&mut self, tab: Tab) -> Task<Message> {
+        if self.dialog.is_some() || tab == self.table.tab {
+            return Task::none();
+        }
+        self.menu = None;
+        self.hover = None;
+        self.table.set_tab(tab);
+        self.look_at();
+        self.to_top()
+    }
+
+    fn to_top(&mut self) -> Task<Message> {
+        self.list.reset();
+        scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(0.0) })
+    }
+
+    /// Scrolls the selected row into sight.
+    fn reveal(&self) -> Task<Message> {
+        let row_h = grid::snap(grid::ROW_H, self.scale);
+        let Some(to) = self
+            .table
+            .selected_row()
+            .and_then(|row| self.list.reveal_offset(row, row_h, 0.0, grid::snap(grid::EDGE, self.scale)))
+        else {
             return Task::none();
         };
-        let task = lift(self.resources.update(msg, &handle.0, &self.windows));
-        // "Show window" and the footer's terminal close the view, as in the QML.
-        if self.resources.take_close_request() { Task::batch([task, self.hide()]) } else { task }
+        scrollable::scroll_to(self.list_id.clone(), AbsoluteOffset { x: None, y: Some(to) })
+    }
+
+    /// Asked to quit a while ago, and still there.
+    fn is_deaf(&self, target: &Target) -> bool {
+        target.roots.iter().any(|id| self.asked.get(id).is_some_and(|at| at.elapsed() > DEAF))
+    }
+
+    fn quit(&mut self, target: Target, force: bool, again: bool) -> Task<Message> {
+        // This app is resident: its quit is its window's close.
+        if target.pids.contains(&std::process::id()) {
+            return self.hide();
+        }
+        let now = Instant::now();
+        self.asked.retain(|_, at| at.elapsed() < Duration::from_secs(600));
+        self.asked.extend(target.roots.iter().map(|id| (*id, now)));
+        let Target { key, name, pids, roots, .. } = target;
+        let what = match key {
+            Key::App(_) => What::App(roots),
+            Key::Process(id) => What::Process(id),
+            Key::Interface(_) => return Task::none(),
+        };
+        cosmic::task::future(async move {
+            // An app closes by its windows, so it can ask about unsaved work;
+            // one that did not is told to end.
+            if !force && !again && close_windows(&pids).await {
+                return Message::Quitted(name, Ok(()));
+            }
+            Message::Quitted(name, proctable::quit(what, force).await)
+        })
     }
 }
 
-/// The palette with the window's ground in the card's place: the view mixes its
-/// tracks, dividers and outlines opaque over what it lies on.
-fn on_content(mut look: Palette) -> Palette {
-    look.card.bg = content_bg(&look);
-    look
+/// Asks the windows of these processes to close: false when there are none.
+async fn close_windows(pids: &[u32]) -> bool {
+    let windows = match procmon::read_windows().await {
+        Ok(windows) => windows,
+        Err(err) => {
+            log::warn!("lume-monitor: windows not read: {err}");
+            return false;
+        }
+    };
+    let mut any = false;
+    for w in windows.iter().filter(|w| u32::try_from(w.pid).is_ok_and(|pid| pids.contains(&pid))) {
+        any = true;
+        if procmon::default_dry_run() {
+            log::warn!("dry run: window {} not closed", w.address);
+        } else {
+            procmon::close_window(&w.address).await;
+        }
+    }
+    any
 }
 
-/// Theme.settingsContentBg, opaque: the Settings window's pane.
-fn content_bg(look: &Palette) -> Color {
-    if look.dark { Color::from_rgb(0.067, 0.067, 0.075) } else { Color::WHITE }
-}
-
-fn lift(task: Task<resources::Msg>) -> Task<Message> {
-    task.map(|action| action.map(Message::View))
+fn look_of(palette: &Palette) -> Look {
+    Look::new(palette.dark, palette.accent)
 }
 
 /// Brings the window that is up to the desktop looked at, in front and focused.
@@ -612,18 +950,6 @@ async fn raise() {
     }
 }
 
-fn fetch_windows(epoch: u64) -> Task<Message> {
-    cosmic::task::future(async move {
-        match procmon::read_windows().await {
-            Ok(windows) => Message::Windows(epoch, Some(windows)),
-            Err(err) => {
-                log::debug!("lume-monitor: Hyprland windows not read: {err}");
-                Message::Windows(epoch, None)
-            }
-        }
-    })
-}
-
 /// The socket server, keyed by type alone: it runs once for the process.
 struct LinkKey(Arc<Mutex<Option<UnixListener>>>);
 
@@ -638,69 +964,6 @@ fn serve(listener: Option<UnixListener>) -> std::pin::Pin<Box<dyn cosmic::iced::
         Some(listener) => Box::pin(link::serve(listener)),
         None => Box::pin(cosmic::iced::futures::stream::pending()),
     }
-}
-
-/// Keyed by the sampler's id: each start gets a fresh stream without the key
-/// holding the handle alive.
-struct ProcStreamKey {
-    id: u64,
-    rx: watch::Receiver<procmon::Snapshot>,
-    events: Mutex<Option<broadcast::Receiver<procmon::Event>>>,
-}
-
-impl Hash for ProcStreamKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        TypeId::of::<ProcStreamKey>().hash(state);
-        self.id.hash(state);
-    }
-}
-
-async fn recv_event(
-    events: &mut Option<broadcast::Receiver<procmon::Event>>,
-) -> Result<procmon::Event, broadcast::error::RecvError> {
-    match events {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-fn procmon_stream(key: &ProcStreamKey) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
-    let mut rx = key.rx.clone();
-    let mut events = key.events.lock().ok().and_then(|mut guard| guard.take());
-    cosmic::iced::stream::channel(16, move |mut out: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
-        use cosmic::iced::futures::SinkExt;
-
-        // A snapshot or a start error published before the stream mounted.
-        let initial = rx.borrow_and_update().clone();
-        if (initial.ready || !initial.error.is_empty()) && out.send(Message::Snapshot(initial)).await.is_err() {
-            return;
-        }
-        let mut snap_open = true;
-        let mut events_open = events.is_some();
-        while snap_open || events_open {
-            tokio::select! {
-                res = rx.changed(), if snap_open => match res {
-                    Ok(()) => {
-                        let snap = rx.borrow_and_update().clone();
-                        if out.send(Message::Snapshot(snap)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => snap_open = false,
-                },
-                res = recv_event(&mut events), if events_open => match res {
-                    // Sampled repeats the watch snapshot: action results only.
-                    Ok(ev) => {
-                        if !matches!(ev, procmon::Event::Sampled) && out.send(Message::Event(ev)).await.is_err() {
-                            return;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => events_open = false,
-                },
-            }
-        }
-    })
 }
 
 /// Whether the window can be seen, each time that changes. Only while the
@@ -729,36 +992,33 @@ fn seen_in(wm: &lume_wm::WmState) -> bool {
     wm.window_of_app(APP_ID, std::process::id()).is_none_or(|w| wm.is_shown(w))
 }
 
-/// Focus changes, the compositor's close and the keys of the view (the bar island's, plus a typed
-/// character starting a search). Only while the window is up.
+/// The window's size, scale, focus and close, and its keys. Only while it is
+/// up.
 fn window_events() -> Subscription<Message> {
     event::listen_with(|ev, status, id| match ev {
         IcedEvent::Window(window::Event::Focused) => Some(Message::Focus(id, true)),
         IcedEvent::Window(window::Event::Unfocused) => Some(Message::Focus(id, false)),
-        // The compositor's close (the title bar's ×, Super+Q): libcosmic hands
-        // on_close_requested only the surface's end, never this request.
+        IcedEvent::Window(window::Event::Resized(size)) => Some(Message::Resized(id, size)),
+        IcedEvent::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(id, scale)),
+        // The compositor's close (Super+Q): libcosmic hands on_close_requested
+        // only the surface's end, never this request.
         IcedEvent::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
         IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, text, .. }) => {
             let plain = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+            // Not the search field's.
             let ignored = status == event::Status::Ignored;
             match key.as_ref() {
-                Key::Named(Named::Escape) => Some(Message::Escape(!ignored)),
-                Key::Named(Named::ArrowDown) if plain && !modifiers.shift() => {
-                    Some(Message::View(resources::Msg::MoveSelection(1)))
-                }
-                Key::Named(Named::ArrowUp) if plain && !modifiers.shift() => {
-                    Some(Message::View(resources::Msg::MoveSelection(-1)))
-                }
-                // The search field's own on_tab cycles when it has the focus.
-                Key::Named(Named::Tab) if ignored && plain => {
-                    Some(Message::View(resources::Msg::CycleTab(if modifiers.shift() { -1 } else { 1 })))
-                }
-                Key::Named(Named::Delete) if !repeat && plain && !modifiers.shift() => {
-                    Some(Message::View(resources::Msg::DeleteSelected))
-                }
-                Key::Named(Named::Enter) if ignored && plain && !modifiers.shift() => {
-                    Some(Message::View(resources::Msg::SearchSubmit))
-                }
+                Pressed::Named(Named::Escape) => Some(Message::Escape),
+                Pressed::Named(Named::ArrowDown) if plain => Some(Message::Step(1)),
+                Pressed::Named(Named::ArrowUp) if plain => Some(Message::Step(-1)),
+                Pressed::Named(Named::ArrowRight) if plain && ignored => Some(Message::Unfold(true)),
+                Pressed::Named(Named::ArrowLeft) if plain && ignored => Some(Message::Unfold(false)),
+                Pressed::Named(Named::PageDown) if plain => Some(Message::Step(12)),
+                Pressed::Named(Named::PageUp) if plain => Some(Message::Step(-12)),
+                Pressed::Named(Named::Tab) if ignored && plain => Some(Message::TabBy(if modifiers.shift() { -1 } else { 1 })),
+                Pressed::Named(Named::Delete) if ignored && !repeat && plain => Some(Message::AskQuit),
+                Pressed::Named(Named::Enter) if !repeat && plain => Some(Message::Enter),
+                Pressed::Character("f") if modifiers.control() => Some(Message::FocusSearch),
                 _ if ignored && plain => text
                     .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
                     .map(|t| Message::Type(t.to_string())),
@@ -771,10 +1031,7 @@ fn window_events() -> Subscription<Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{APP_ID, HEIGHT, WIDTH, seen_in};
-    use lume_resources::{DEFAULT_LIST_HEIGHT, FIXED_HEIGHT};
-    use lume_ui::framed;
-    use lume_ui::tokens::header::SPACING;
+    use super::*;
 
     #[test]
     fn it_is_seen_unless_minimized_or_on_a_desktop_not_shown() {
@@ -798,13 +1055,14 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_sits_over_the_whole_view_and_leaves_the_title_room() {
-        // The view keeps its full height under the strip: no row is cut.
-        assert!(HEIGHT - framed::STRIP_H >= FIXED_HEIGHT + DEFAULT_LIST_HEIGHT);
-        // The title, alone in the middle, has room for "Monitor" in Title3
-        // between the lights' side and the balanced `⌄` side.
-        let side = framed::LEFT + framed::LIGHTS_SLOT + 2.0 * SPACING;
-        assert!(framed::TITLE_BALANCE >= 0.0);
-        assert!(WIDTH - 2.0 * side >= 200.0, "{}", WIDTH - 2.0 * side);
+    fn the_smallest_window_has_room_for_the_strip_and_some_rows() {
+        assert!(MIN_SIZE.width <= SIZE.width && MIN_SIZE.height <= SIZE.height);
+        let rows = MIN_SIZE.height - unified::STRIP_H - grid::TITLES_H - foot::HEIGHT;
+        assert!(rows >= 6.0 * grid::ROW_H, "{rows}");
+        // The widest tab's columns leave a name some room.
+        for tab in Tab::ALL {
+            let columns: f32 = tab.columns().iter().map(|c| c.width + 1.0).sum();
+            assert!(MIN_SIZE.width - columns >= 220.0, "{tab:?}");
+        }
     }
 }

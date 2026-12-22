@@ -1,0 +1,536 @@
+//! The cards under the table: the machine's own numbers and their graphs, for
+//! the tab above.
+
+use std::borrow::Cow;
+
+use cosmic::iced::font::Weight;
+use cosmic::iced::widget::canvas::Canvas;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Point};
+use cosmic::widget::{self, Space, container};
+use cosmic::{Element, iced};
+use lume_shell_core::proctable::System;
+use lume_ui::relief::relief;
+
+use crate::chart::{Cores, Graph, Kept, Line, Series};
+use crate::fmt;
+use crate::look::Look;
+use crate::table::Tab;
+use crate::text::{self, label};
+
+/// The foot's height, its cards' margin included.
+pub const HEIGHT: f32 = 150.0;
+const PAD: f32 = 10.0;
+const RADIUS: f32 = 14.0;
+const NUMBERS_W: f32 = 205.0;
+
+/// The last two minutes, whatever tab is open.
+#[derive(Debug, Default)]
+pub struct History {
+    now: f64,
+    user: Line,
+    kernel: Line,
+    cores: Vec<Line>,
+    memory: Line,
+    power: Line,
+    gpu: Line,
+    read: Line,
+    written: Line,
+    received: Line,
+    sent: Line,
+}
+
+impl History {
+    pub fn push(&mut self, s: &System) {
+        let at = s.at;
+        self.now = at;
+        self.user.push(at, s.user);
+        self.kernel.push(at, s.kernel);
+        self.cores.resize_with(s.cores.len(), Line::default);
+        for (line, v) in self.cores.iter_mut().zip(&s.cores) {
+            line.push(at, s.user.map(|_| *v));
+        }
+        let used = s.memory.used as f32 / s.memory.total.max(1) as f32 * 100.0;
+        self.memory.push(at, Some(used));
+        self.power.push(at, s.power);
+        self.gpu.push(at, s.gpu.and_then(|g| g.busy));
+        self.read.push(at, s.disk_rate.map(|r| r.0 as f32));
+        self.written.push(at, s.disk_rate.map(|r| r.1 as f32));
+        self.received.push(at, s.network_rate.map(|r| r.0 as f32));
+        self.sent.push(at, s.network_rate.map(|r| r.1 as f32));
+    }
+}
+
+/// The graphs drawn, one for each card that has one.
+#[derive(Debug, Default)]
+pub struct Drawn {
+    tabs: [Kept; 6],
+    cores: Kept,
+}
+
+/// What is under the pointer in a graph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hover {
+    /// A moment, in seconds after the boot.
+    Moment(Point, f64),
+    Core(Point, usize),
+}
+
+impl Hover {
+    pub fn point(self) -> Point {
+        match self {
+            Hover::Moment(p, _) | Hover::Core(p, _) => p,
+        }
+    }
+}
+
+/// How hard it is for the machine to find memory (PSI, `some avg10`).
+fn pressure(share: f32, look: &Look) -> (&'static str, Color) {
+    match share {
+        p if p < 10.0 => ("Normal", look.good),
+        p if p < 30.0 => ("Elevated", look.parts[1]),
+        _ => ("High", look.danger),
+    }
+}
+
+/// A round number over the highest of a graph of bytes.
+fn ceiling(max: f32) -> f32 {
+    max.max(65536.0).log2().ceil().exp2()
+}
+
+struct Shown<'a> {
+    series: Vec<Series<'a>>,
+    max: f32,
+    stacked: bool,
+    show: fn(f32) -> String,
+}
+
+fn percent(v: f32) -> String {
+    fmt::percent(v)
+}
+
+fn rate(v: f32) -> String {
+    fmt::rate(v.into())
+}
+
+fn watts(v: f32) -> String {
+    format!("{v:.1} W")
+}
+
+/// The graph a tab has.
+fn shown<'a>(tab: Tab, h: &'a History, s: &System, look: &Look) -> Shown<'a> {
+    let of = |name, line, color| Series { name, line, color };
+    match tab {
+        Tab::Cpu => Shown {
+            series: vec![of("System", &h.kernel, look.second), of("User", &h.user, look.first)],
+            max: 100.0,
+            stacked: true,
+            show: percent,
+        },
+        Tab::Memory => Shown {
+            series: vec![of("Used", &h.memory, pressure(s.pressure, look).1)],
+            max: 100.0,
+            stacked: false,
+            show: percent,
+        },
+        Tab::Energy => Shown {
+            series: vec![of("CPU + GPU", &h.power, look.first)],
+            max: (h.power.max() / 10.0).ceil().max(1.0) * 10.0,
+            stacked: false,
+            show: watts,
+        },
+        Tab::Disk => Shown {
+            series: vec![of("Read", &h.read, look.first), of("Written", &h.written, look.second)],
+            max: ceiling(h.read.max().max(h.written.max())),
+            stacked: false,
+            show: rate,
+        },
+        Tab::Network => Shown {
+            series: vec![of("Received", &h.received, look.first), of("Sent", &h.sent, look.second)],
+            max: ceiling(h.received.max().max(h.sent.max())),
+            stacked: false,
+            show: rate,
+        },
+        Tab::Gpu => Shown { series: vec![of("GPU", &h.gpu, look.first)], max: 100.0, stacked: false, show: percent },
+    }
+}
+
+/// What the pointer is told in a graph: each line's name, colour and value,
+/// and when.
+pub fn tip(tab: Tab, h: &History, s: &System, look: &Look, hover: Hover) -> Option<(Vec<(Color, String)>, Option<String>)> {
+    match hover {
+        Hover::Core(_, i) => {
+            let now = h.cores.get(i)?.last()?;
+            Some((Vec::new(), Some(format!("Core {}: {}", i + 1, fmt::percent(now)))))
+        }
+        Hover::Moment(_, at) => {
+            let shown = shown(tab, h, s, look);
+            let lines: Vec<_> = shown
+                .series
+                .iter()
+                .rev()
+                .filter_map(|l| Some((l.color, format!("{}  {}", l.name, (shown.show)(l.line.at(at)?)))))
+                .collect();
+            if lines.is_empty() {
+                return None;
+            }
+            let ago = (h.now - at).round().max(0.0) as u32;
+            Some((lines, Some(if ago == 0 { "Now".into() } else { format!("{ago} s ago") })))
+        }
+    }
+}
+
+fn dot<'a, M: 'a>(color: Color, round: bool) -> Element<'a, M> {
+    container(Space::new())
+        .width(7.5)
+        .height(7.5)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border { radius: if round { 3.75 } else { 2.5 }.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
+}
+
+pub fn swatch<'a, M: 'a>(color: Color) -> Element<'a, M> {
+    dot(color, false)
+}
+
+fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: Length, look: &Look) -> Element<'a, M> {
+    let plate = container(content).padding([10.0, 12.5]).width(Length::Fill).height(Length::Fill);
+    container(relief(plate, look.card(), RADIUS)).width(width).height(Length::Fill).into()
+}
+
+/// A card's title and, at its right, what it says of its graph.
+fn heading<'a, M: 'a>(title: &'a str, notes: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M> {
+    let mut items = vec![label(title, 11.0, Weight::Semibold, look.fg).into(), Space::new().width(Length::Fill).into()];
+    items.extend(notes);
+    widget::row::with_children(items).spacing(10).height(14).align_y(Alignment::Center).into()
+}
+
+fn note<'a, M: 'a>(text: impl Into<Cow<'a, str>> + 'a, color: Option<(Color, bool)>, look: &Look) -> Element<'a, M> {
+    let text = text::number(text, 11.0, Weight::Normal, look.sub);
+    match color {
+        Some((color, round)) => {
+            widget::row::with_children(vec![dot(color, round), text.into()]).spacing(5).align_y(Alignment::Center).into()
+        }
+        None => text.into(),
+    }
+}
+
+/// A row of a list of numbers: its name, its value and its colour's dot.
+type Fact<'a> = (&'a str, String, Option<Color>);
+
+pub fn facts<'a, M: 'a>(list: Vec<Fact<'a>>, spread: bool, look: &Look) -> Element<'a, M> {
+    let mut items: Vec<Element<'a, M>> = Vec::new();
+    let many = list.len();
+    for (i, (name, value, color)) in list.into_iter().enumerate() {
+        let mut row: Vec<Element<'a, M>> = Vec::new();
+        row.extend(color.map(swatch));
+        row.push(label(name, 12.0, Weight::Normal, look.sub).into());
+        row.push(Space::new().width(Length::Fill).into());
+        row.push(text::number(value, 12.0, Weight::Medium, look.fg).into());
+        items.push(widget::row::with_children(row).spacing(6).height(15).align_y(Alignment::Center).into());
+        if i + 1 < many {
+            items.push(Space::new().height(if spread { Length::Fill } else { Length::Fixed(6.0) }).into());
+        }
+    }
+    let column = widget::column::with_children(items).width(Length::Fill);
+    if spread { column.height(Length::Fill).into() } else { column.into() }
+}
+
+fn numbers<'a, M: 'a>(list: Vec<Fact<'a>>, look: &Look) -> Element<'a, M> {
+    card(facts(list, true, look), Length::Fixed(NUMBERS_W), look)
+}
+
+/// The parts of the memory in one bar, and what each one is.
+fn parts<'a, M: 'a>(s: &System, look: &Look) -> Element<'a, M> {
+    let m = &s.memory;
+    let list: [(&'static str, u64, Color); 5] = [
+        ("Apps", m.apps, look.parts[0]),
+        ("Shared", m.shared, look.parts[1]),
+        ("System", m.kernel + m.gpu + m.gpu_pool, look.parts[2]),
+        ("Compressed", m.zram, look.parts[3]),
+        ("Cached", m.cache, look.parts[4]),
+    ];
+    const BAR: f32 = 12.5;
+    // In thousandths: a portion is a whole number.
+    let share = |v: u64| ((v as f64 / m.total.max(1) as f64) * 1000.0).round() as u16;
+    let mut bar: Vec<Element<'a, M>> = Vec::new();
+    let mut used = 0;
+    let shown: Vec<_> = list.iter().filter(|(_, v, _)| share(*v) > 0).collect();
+    for (i, (_, v, color)) in shown.iter().enumerate() {
+        let color = *color;
+        used += share(*v);
+        // The bar's own round end at the left; the track's is at the right.
+        let left = if i == 0 { BAR / 2.0 } else { 0.0 };
+        bar.push(
+            container(Space::new())
+                .width(Length::FillPortion(share(*v)))
+                .height(Length::Fill)
+                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                    background: Some(Background::Color(color)),
+                    border: Border { radius: [left, 0.0, 0.0, left].into(), ..Default::default() },
+                    ..Default::default()
+                })))
+                .into(),
+        );
+    }
+    let rest = 1000u16.saturating_sub(used);
+    if rest > 0 {
+        bar.push(Space::new().width(Length::FillPortion(rest)).into());
+    }
+    let track = look.track;
+    let bar = container(widget::row::with_children(bar).spacing(1.25))
+        .width(Length::Fill)
+        .height(BAR)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(Background::Color(track)),
+            border: Border { radius: (BAR / 2.0).into(), ..Default::default() },
+            ..Default::default()
+        })));
+    let part = |(name, v, color): (&'static str, u64, Color)| -> Fact<'a> { (name, fmt::bytes(v), Some(color)) };
+    let left = vec![part(list[0]), part(list[2]), part(list[4])];
+    let right = vec![part(list[1]), part(list[3]), part(("Available", m.available, look.track))];
+    let legend = widget::row::with_children(vec![facts(left, false, look), facts(right, false, look)]).spacing(20);
+    let body = widget::column::with_children(vec![
+        heading("What is using it", Vec::new(), look),
+        Space::new().height(8.5).into(),
+        bar.into(),
+        Space::new().height(12.0).into(),
+        legend.into(),
+    ]);
+    card(body, Length::Fixed(335.0), look)
+}
+
+/// Everything the foot is drawn from.
+pub struct Foot<'a, M> {
+    pub tab: Tab,
+    pub history: &'a History,
+    pub system: &'a System,
+    pub drawn: &'a Drawn,
+    pub look: &'a Look,
+    pub scale: f32,
+    pub on_moment: fn(Option<(Point, f64)>) -> M,
+    pub on_core: fn(Option<(Point, usize)>) -> M,
+}
+
+impl<'a, M: 'a> Foot<'a, M> {
+    fn graph(&self, title: &'static str, notes: Vec<Element<'a, M>>, top: String) -> Element<'a, M> {
+        let shown = shown(self.tab, self.history, self.system, self.look);
+        let mut notes = notes;
+        if shown.series.len() > 1 && !shown.stacked {
+            notes.extend(shown.series.iter().map(|s| note(s.name, Some((s.color, false)), self.look)));
+        }
+        notes.push(note(top, None, self.look));
+        let graph = Graph {
+            series: shown.series,
+            now: self.history.now,
+            max: shown.max,
+            stacked: shown.stacked,
+            grid: self.look.grid,
+            scale: self.scale,
+            kept: &self.drawn.tabs[self.tab as usize],
+            on_hover: self.on_moment,
+        };
+        let body = widget::column::with_children(vec![
+            heading(title, notes, self.look),
+            Space::new().height(7.0).into(),
+            Canvas::new(graph).width(Length::Fill).height(Length::Fill).into(),
+        ]);
+        card(body, Length::Fill, self.look)
+    }
+
+    fn cores(&self) -> Element<'a, M> {
+        let clock = self.system.clock.map(|mhz| format!("{:.1} GHz average", f64::from(mhz) / 1000.0));
+        let notes = clock.map(|c| note(c, None, self.look)).into_iter().collect();
+        let cores = Cores {
+            lines: &self.history.cores,
+            now: self.history.now,
+            track: self.look.track,
+            color: self.look.first,
+            scale: self.scale,
+            kept: &self.drawn.cores,
+            on_hover: self.on_core,
+        };
+        let body = widget::column::with_children(vec![
+            heading("Cores", notes, self.look),
+            Space::new().height(7.0).into(),
+            Canvas::new(cores).width(Length::Fill).height(Length::Fill).into(),
+        ]);
+        card(body, Length::Fixed(300.0), self.look)
+    }
+
+    pub fn view(self) -> Element<'a, M> {
+        let (s, look) = (self.system, self.look);
+        let degrees = |v: Option<f32>| fmt::or_none(v, |v| format!("{v:.0} °C"));
+        let minutes = || note("Last 2 minutes", None, look);
+        let share = |v: Option<f32>| fmt::or_none(v, fmt::percent);
+        let cards: Vec<Element<'a, M>> = match self.tab {
+            Tab::Cpu => vec![
+                numbers(
+                    vec![
+                        ("User", share(s.user), Some(look.first)),
+                        ("System", share(s.kernel), Some(look.second)),
+                        ("Idle", share(s.user.zip(s.kernel).map(|(u, k)| (100.0 - u - k).max(0.0))), None),
+                        ("Threads", fmt::count(s.threads.into()), None),
+                        ("Processes", fmt::count(s.processes.into()), None),
+                        ("Temperature", degrees(s.cpu_temperature), None),
+                    ],
+                    look,
+                ),
+                self.graph("CPU Load", vec![minutes()], "100 %".into()),
+                self.cores(),
+            ],
+            Tab::Memory => {
+                let m = &s.memory;
+                let (word, color) = pressure(s.pressure, look);
+                vec![
+                    self.graph(
+                        "Memory Used",
+                        vec![note(format!("Pressure: {word}"), Some((color, true)), look)],
+                        "100 %".into(),
+                    ),
+                    parts(s, look),
+                    numbers(
+                        vec![
+                            ("Physical Memory", fmt::bytes(m.total), None),
+                            ("Memory Used", fmt::bytes(m.used), None),
+                            ("Available", fmt::bytes(m.available), None),
+                            ("Cached Files", fmt::bytes(m.cache), None),
+                            ("Swap Used", fmt::bytes(m.swap_used), None),
+                            ("Swap Size", fmt::bytes(m.swap_total), None),
+                        ],
+                        look,
+                    ),
+                ]
+            }
+            Tab::Energy => {
+                let b = s.battery.as_ref();
+                let none = || fmt::NONE.to_string();
+                let top = shown(self.tab, self.history, s, look).max;
+                vec![
+                    numbers(
+                        vec![
+                            ("Battery", b.map_or_else(none, |b| format!("{} %", b.percent)), None),
+                            (
+                                "Power Source",
+                                b.map_or("Adapter", |b| if b.on_power { "Adapter" } else { "Battery" }).into(),
+                                None,
+                            ),
+                            ("Status", b.map_or_else(none, |b| sentence(&b.status)), None),
+                            ("Processor Power", fmt::or_none(s.power, watts), None),
+                            ("CPU", degrees(s.cpu_temperature), None),
+                            ("GPU", degrees(s.gpu_temperature), None),
+                        ],
+                        look,
+                    ),
+                    self.graph("Processor Power", vec![minutes()], format!("{top:.0} W")),
+                ]
+            }
+            Tab::Disk => {
+                let top = shown(self.tab, self.history, s, look).max;
+                vec![
+                    numbers(
+                        vec![
+                            ("Read/s", fmt::or_none(s.disk_rate, |r| fmt::bytes(r.0 as u64)), None),
+                            ("Written/s", fmt::or_none(s.disk_rate, |r| fmt::bytes(r.1 as u64)), None),
+                            ("Data Read", fmt::bytes(s.disk.read), None),
+                            ("Data Written", fmt::bytes(s.disk.written), None),
+                            ("Reads", fmt::count(s.disk.reads), None),
+                            ("Writes", fmt::count(s.disk.writes), None),
+                        ],
+                        look,
+                    ),
+                    self.graph("Disk Activity", Vec::new(), rate(top)),
+                ]
+            }
+            Tab::Network => {
+                let top = shown(self.tab, self.history, s, look).max;
+                vec![
+                    numbers(
+                        vec![
+                            ("Received/s", fmt::or_none(s.network_rate, |r| fmt::bytes(r.0 as u64)), None),
+                            ("Sent/s", fmt::or_none(s.network_rate, |r| fmt::bytes(r.1 as u64)), None),
+                            ("Data Received", fmt::bytes(s.network.received), None),
+                            ("Data Sent", fmt::bytes(s.network.sent), None),
+                            ("Packets In", fmt::count(s.network.packets_in), None),
+                            ("Packets Out", fmt::count(s.network.packets_out), None),
+                        ],
+                        look,
+                    ),
+                    self.graph("Network Activity", Vec::new(), rate(top)),
+                ]
+            }
+            Tab::Gpu => {
+                let g = s.gpu;
+                vec![
+                    numbers(
+                        vec![
+                            ("GPU", share(g.and_then(|g| g.busy)), None),
+                            ("Video Memory", fmt::or_none(g, |g| fmt::bytes(g.memory)), None),
+                            ("Video Total", fmt::or_none(g, |g| fmt::bytes(g.memory_total)), None),
+                            ("Shared Memory", fmt::or_none(g, |g| fmt::bytes(g.shared)), None),
+                            ("Clock", fmt::or_none(g.and_then(|g| g.clock), |c| format!("{} MHz", fmt::count(c.into()))), None),
+                            ("Temperature", degrees(s.gpu_temperature), None),
+                        ],
+                        look,
+                    ),
+                    self.graph("GPU Load", vec![minutes()], "100 %".into()),
+                ]
+            }
+        };
+        let line = look.line;
+        let hair = container(Space::new()).width(Length::Fill).height(1.0 / self.scale).class(fill(line));
+        let cards = container(widget::row::with_children(cards).spacing(PAD)).padding(PAD).height(Length::Fill);
+        container(widget::column::with_children(vec![hair.into(), cards.into()])).height(HEIGHT).width(Length::Fill).into()
+    }
+}
+
+pub fn fill(color: Color) -> cosmic::style::Container<'static> {
+    cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
+        background: Some(Background::Color(color)),
+        ..Default::default()
+    }))
+}
+
+/// "Not charging", whatever capitals the kernel gives it.
+fn sentence(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars.flat_map(char::to_lowercase)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn system(at: f64) -> System {
+        System { at, user: Some(10.0), kernel: Some(5.0), cores: vec![1.0, 2.0], disk_rate: Some((5e6, 0.0)), ..Default::default() }
+    }
+
+    #[test]
+    fn a_graph_tells_what_was_at_the_pointer() {
+        let look = Look::new(true, Color::WHITE);
+        let mut h = History::default();
+        h.push(&system(100.0));
+        h.push(&system(102.0));
+        let s = system(102.0);
+        let at = |t| tip(Tab::Cpu, &h, &s, &look, Hover::Moment(Point::ORIGIN, t));
+        let (lines, when) = at(101.0).unwrap();
+        assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<Vec<_>>(), ["User  10.0 %", "System  5.0 %"]);
+        assert_eq!(when.as_deref(), Some("1 s ago"));
+        assert_eq!(at(50.0), None, "nothing was read then");
+        let core = tip(Tab::Cpu, &h, &s, &look, Hover::Core(Point::ORIGIN, 1)).unwrap();
+        assert_eq!(core.1.as_deref(), Some("Core 2: 2.0 %"));
+    }
+
+    #[test]
+    fn the_scale_of_bytes_is_a_round_number_over_the_highest() {
+        assert_eq!([0.0, 65536.0, 65537.0, 5e6].map(ceiling), [65536.0, 65536.0, 131072.0, 8388608.0]);
+    }
+
+    #[test]
+    fn pressure_has_words() {
+        let look = Look::new(false, Color::WHITE);
+        assert_eq!([0.0, 12.0, 50.0].map(|p| pressure(p, &look).0), ["Normal", "Elevated", "High"]);
+    }
+}
