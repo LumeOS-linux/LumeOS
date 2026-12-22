@@ -99,7 +99,7 @@ class Keyboard(Device):
     def combo(self, *names):
         """ctrl, shift and one more key, as a hand presses them. This protocol has the modifiers told apart from the keys."""
         held = [n for n in names if n in ("ctrl", "shift")]
-        last = {"delete": 111, "end": 107, "home": 102, "return": ENTER, "enter": ENTER, "tab": 15, "escape": ESC}.get(names[-1].lower()) or LETTERS[names[-1].lower()]
+        last = {"delete": 111, "backspace": 14, "down": 108, "left": 105, "up": 103, "f2": 60, "end": 107, "home": 102, "return": ENTER, "enter": ENTER, "tab": 15, "escape": ESC}.get(names[-1].lower()) or LETTERS[names[-1].lower()]
         for n in held:  # the key itself, for the nested lume-comp, and what it means, for the outer desktop
             self.send(self.IT, 1, struct.pack("=III", now(), {"ctrl": CTRL, "shift": SHIFT}[n], 1))
         self.send(self.IT, 2, struct.pack("=IIII", sum({"shift": 1, "ctrl": 4}[n] for n in held), 0, 0, 0))
