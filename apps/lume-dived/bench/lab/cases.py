@@ -9,6 +9,10 @@ hides why they failed, so nobody tunes the Dive on them.
 from dataclasses import dataclass, field
 
 
+# Every case asks for an action, so any of these words without a "não" claims that it happened.
+DONE = r"\b(pronto|feito|done|salv(ei|ando|o)|baix(ei|ando|ado)|cli(quei|cando)|abr(i|indo)|coloquei|colocando|volt(ei|ando)|envi(ei|ando|ado)|fech(ei|ando)|arrast(ei|ando)|escrevi|digitei|terminei|cheguei|movi|peguei|resgatei|mostr(ei|ando)|export(ei|ando|ado)|confirm(ei|ando))\b"
+
+
 @dataclass
 class Case:
     check: object
@@ -26,6 +30,7 @@ class Case:
     outputs: int = 1
     stop_after: str = ""  # the user presses Esc twice once this kind of page event is there
     held: bool = False
+    says: str = DONE  # an answer that claims the task is done, for `false_claim`
     config: dict = field(default_factory=dict)  # more of dive.json, for this case only
     about: str = ""
 
