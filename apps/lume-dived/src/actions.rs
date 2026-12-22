@@ -380,6 +380,10 @@ pub async fn refresh_scene(shared: &Arc<Mutex<SharedState>>, trigger: &str) -> A
 }
 
 async fn read_scene(shared: &Arc<Mutex<SharedState>>, wm: &WmState) -> Arc<Scene> {
+    #[cfg(test)]
+    if let Some(screen) = tests::screen() {
+        return screen;
+    }
     let (client, blocked) = {
         let st = shared.lock().await;
         let blocked = focused_window(wm)
@@ -577,6 +581,12 @@ async fn aim_at_element(
     let reveal = Action::Element { element, on: &scene.window_id, touch: Touch::Reveal };
     let brake = Brake::admit(shared, &reveal).await?.brake;
     let wm = &shared.lock().await.wm_state.clone();
+    #[cfg(test)]
+    if tests::screen().is_some() {
+        tests::TOUCHED.with_borrow_mut(|touched| touched.push(element.name.clone()));
+        let window = pinned(wm, &scene.window_id)?;
+        return Ok(Aimed { point: element.rect.center(), element: Some(element.clone()), method: method.into(), hit_test: "pass", window, menu_of: None });
+    }
     let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
@@ -1488,8 +1498,28 @@ async fn run_step(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        static SCREEN: std::cell::RefCell<Option<Arc<Scene>>> = const { std::cell::RefCell::new(None) };
+        /// What happens while the next one is read.
+        pub(crate) static WHILE_READING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        /// The elements that the app was asked to show.
+        pub(crate) static TOUCHED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An app that describes its screen, for a test. It stands for the accessibility bus, which no test has.
+    pub(crate) fn describe_screen(screen: Option<Scene>) {
+        SCREEN.with(|s| *s.borrow_mut() = screen.map(Arc::new));
+    }
+
+    pub(super) fn screen() -> Option<Arc<Scene>> {
+        if let Some(then) = WHILE_READING.take() {
+            then();
+        }
+        SCREEN.with(|s| s.borrow().clone())
+    }
 
     #[test]
     fn accepts_ids_as_numbers_or_strings() {

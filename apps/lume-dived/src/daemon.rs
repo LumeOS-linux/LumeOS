@@ -4478,6 +4478,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// What the window in front describes: buttons of 40 x 20.
+    fn buttons(wm: &WmState, all: &[(&str, f64, f64)]) -> crate::scene::Scene {
+        let elements = all.iter().map(|(name, x, y)| crate::scene::tests::element(name, *x, *y, false)).collect();
+        let mut screen = crate::scene::Scene::empty(1, in_front(wm), "");
+        screen.elements = elements;
+        screen
+    }
+
+    #[tokio::test]
+    async fn an_element_that_a_picture_of_a_drag_points_at_is_not_clicked() {
+        let [out, dropped] = behind_in_front();
+        for (name, states, goes) in [("dropped", vec![&dropped], false), ("closed", vec![&dropped, &out], false), ("still", vec![], true)] {
+            let (sock, seen) = fake_comp_showing(&format!("aimsnap-{name}"), "ok", vec![Some(out.clone())]);
+            let shared = acting(&sock);
+            let cli = sees(&format!("aimsnap-{name}"), &json!({ "found": true, "x": 200, "y": 200 }));
+            shared.lock().await.config.claude_bin = Some(cli.bin.clone());
+            a_picture();
+            crate::actions::tests::describe_screen(Some(buttons(&out, &[("Salvar", 180.0, 190.0)])));
+            let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "target": "Carimbar" })], reason: None, coord_space: None };
+            let meanwhile = async {
+                asked(&cli).await;
+                told(&shared, &states).await;
+                if let Some(last) = states.last() {
+                    after_inputs(&sock, 0, (*last).clone());
+                }
+            };
+            let (reply, ()) = tokio::join!(dispatch_request(click, &shared), meanwhile);
+            let expected = if goes { (None, vec![json!("behind")]) } else { (Some(PICTURE_OLD), vec![]) };
+            assert_eq!((reply.error.as_deref(), targets(&seen)), expected, "{name}");
+            let touched = crate::actions::tests::TOUCHED.take();
+            assert_eq!(touched, if goes { vec!["Salvar".to_string()] } else { vec![] }, "{name}: the point landed on the button");
+        }
+    }
+
     #[tokio::test]
     async fn a_mark_of_a_picture_of_a_drag_is_not_for_the_window_behind() {
         let [out, dropped] = behind_in_front();
