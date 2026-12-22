@@ -67,6 +67,8 @@ pub struct TurnGuard {
     actor: Actor,
     batches: usize,
     failures: usize,
+    /// Batches in a row of which nothing went out because the windows had changed.
+    held: usize,
     last: Option<LastBatch>,
 }
 
@@ -109,6 +111,12 @@ impl TurnGuard {
                  Do not act again; tell the user in one sentence what did not work"
             ));
         }
+        if self.held >= MAX_FAILURES {
+            return Err(format!(
+                "stopped: the windows changed {MAX_FAILURES} times in a row before anything could be done. \
+                 Do not act again; tell the user in one sentence what did not work"
+            ));
+        }
         // Scrolling again by the same amount is how one goes on, and it reports when nothing moved.
         let scrolls = intent.iter().all(|step| step.starts_with("scroll "));
         // Same for a key pressed twice in a game, which the list does not show.
@@ -136,6 +144,7 @@ impl TurnGuard {
 
     fn record(&mut self, batch: LastBatch) {
         self.failures = if batch.error.is_some() { self.failures + 1 } else { 0 };
+        self.held = 0;
         self.last = Some(batch);
     }
 }
@@ -777,6 +786,8 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Arc<Scene>, expect: E
     }
 }
 
+pub(crate) const BUTTON_HELD: &str = "refused: the user kept a button of the mouse down, so nothing was sent";
+
 /// The rest of a batch was worked out before the menu was there.
 pub(crate) const MENU_OPENED: &str = "the click opened a menu, and what comes next was chosen before it was there, so \
      that was not done: look at the menu, and then choose";
@@ -1188,16 +1199,30 @@ async fn try_send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &
 /// Sends `op`, which is on the point of `aimed`. Where a menu of the window in front is over the one beside, that
 /// one is turned down with nothing sent, and lume-comp takes the point for the window of the menu, for no other.
 /// `aimed` then says which one got it: what comes next is for that one.
+///
+/// While the user holds a button of the mouse lume-comp turns everything down. That is waited for, as a window that
+/// moves is. Each try is checked anew, so what the user let go of somewhere else leaves the picture old.
 async fn send_at(shared: &Arc<Mutex<SharedState>>, op: DiveInputOp, aimed: &mut Aimed) -> Result<(), String> {
+    const HELD_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
     let ops = [op];
-    let sent = try_send(shared, &ops, &aimed.window).await;
-    match (sent, aimed.menu_of.clone()) {
-        (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) => {
-            send(shared, &ops, &front).await?;
-            aimed.window = Pinned::anywhere(&front.id);
-            Ok(())
+    let by = Instant::now() + HELD_WITHIN;
+    loop {
+        let mut sent = try_send(shared, &ops, &aimed.window).await;
+        if let (Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed | DiveReason::PointerElsewhere), .. }), Some(front)) =
+            (&sent, aimed.menu_of.clone())
+        {
+            sent = try_send(shared, &ops, &front).await;
+            if sent.is_ok() {
+                aimed.window = Pinned::anywhere(&front.id);
+            }
         }
-        (sent, _) => sent.map_err(|err| err.said),
+        match sent {
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) if Instant::now() < by => {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+            Err(NotSent { surely_nothing: true, reason: Some(DiveReason::PointerGrabbed), .. }) => return Err(BUTTON_HELD.into()),
+            sent => return sent.map_err(|err| err.said),
+        }
     }
 }
 
@@ -1930,8 +1955,11 @@ async fn steps_now(
     if actor == Actor::Voice {
         st.before_action = Some((before, Instant::now()));
     }
-    // A step held back for another window in front is no failed try: the same one may be right after a look.
-    if !report.held_back() {
+    // A step held back for another window in front is no failed try: the same one may be right after a look. But
+    // that has an end as well.
+    if report.held_back() {
+        st.guard(actor).held += 1;
+    } else {
         st.guard(actor).record(LastBatch {
             intent,
             screen: after.signature(),
