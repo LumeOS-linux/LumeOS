@@ -92,7 +92,7 @@ private fun ScreenOffCard(ui: RoutinesUi, act: RoutinesActions) = LumeCard {
 }
 
 /** The routines are Lume's: until the old app hands them over, its choices would overwrite these. */
-private val RoutinesUi.ours get() = handover != HandoverState.WAITING
+val RoutinesUi.ours: Boolean get() = handover != HandoverState.WAITING
 
 /** A reading, or why there is none. */
 private fun Readings.say(what: Busy, value: String?): String = when {
@@ -164,7 +164,7 @@ private fun AnimationsCard(ui: RoutinesUi, act: RoutinesActions, auto: Boolean =
     val shown = held ?: read
     LumeRow("Animações", ui.now.say(Busy.ANIMATIONS, "Menor é mais rápido".takeIf { scales != null }), LumeSection.ANIMATIONS)
     Spacer(Modifier.height(14.dp))
-    LumeSegmented(ANIM_TARGETS, target, act::animTarget)
+    LumeSegmented(ANIM_TARGETS, target, act::animTarget, enabled = ui.ours)
     Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         val word = shown?.let(::times) ?: if (scales != null) "Diferentes" else "–"
         Column(Modifier.weight(1f)) {
@@ -205,7 +205,7 @@ private fun SystemCard(ui: RoutinesUi, act: RoutinesActions, wallpaper: Boolean 
         LumeSwitchRow(
             "Papel de parede", ui.prefs.themeWallpaperEnabled, act::themeWallpaper,
             "Acompanha o tema: ${ui.prefs.lightWallpaperPath.substringAfterLast('/')} e ${ui.prefs.darkWallpaperPath.substringAfterLast('/')}",
-            LumeSection.WALLPAPER,
+            LumeSection.WALLPAPER, enabled = ui.ours,
         )
     }
 }

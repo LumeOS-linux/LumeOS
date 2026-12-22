@@ -23,8 +23,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Runs the routines while the app's foreground service lives. Holds still while the old app
@@ -167,7 +169,8 @@ class RoutinesEngine(private val context: Context, private val runtime: Routines
                         true -> {
                             var wait = 2_000L
                             while (!on() && state.value == true) {
-                                delay(wait)
+                                // the screen going off again cuts the wait short
+                                withTimeoutOrNull(wait) { state.first { it != true } }
                                 wait = (wait * 2).coerceAtMost(60_000)
                             }
                         }

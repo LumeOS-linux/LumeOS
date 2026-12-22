@@ -26,7 +26,7 @@
             </path>
         </group>
     </group>
-    <group android:name="foot" android:pivotX="35" android:pivotY="67.5">
+    <group android:name="foot" android:pivotX="35" android:pivotY="67.5" android:scaleX="0">
         <path android:pathData="M43.5 59H66.5A8.5 8.5 0 0 1 75 67.5V67.5A8.5 8.5 0 0 1 66.5 76H43.5A8.5 8.5 0 0 1 35 67.5V67.5A8.5 8.5 0 0 1 43.5 59Z">
             <aapt:attr name="android:fillColor">
                 <gradient android:type="linear" android:startX="35" android:startY="59" android:endX="75" android:endY="76">
@@ -57,7 +57,7 @@
             </aapt:attr>
         </path>
     </group>
-    <group android:name="spark" android:pivotX="67.2" android:pivotY="44.6">
+    <group android:name="spark" android:pivotX="67.2" android:pivotY="44.6" android:scaleX="0" android:scaleY="0">
         <path android:pathData="M67.20 31.60C68.58 39.06 72.74 43.22 80.20 44.60C72.74 45.98 68.58 50.14 67.20 57.60C65.82 50.14 61.66 45.98 54.20 44.60C61.66 43.22 65.82 39.06 67.20 31.60Z">
             <aapt:attr name="android:fillColor">
                 <gradient android:type="linear" android:startX="58" android:startY="33" android:endX="76" android:endY="57">

@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +83,8 @@ private fun Nav(
     val c = Lume.colors
     val shape = RoundedCornerShape(if (wide) 36.dp else 31.dp)
     val blurred = rememberGraphicsLayer()
+    val density = LocalDensity.current
+    val blur = remember(density) { with(density) { BlurEffect(18.dp.toPx(), 18.dp.toPx(), TileMode.Clamp) } }
     var at by remember { mutableStateOf(Offset.Zero) }
     // The first frame leaves the blur out, so that the page comes up right behind the splash.
     var settled by remember { mutableStateOf(false) }
@@ -92,8 +95,7 @@ private fun Nav(
         .clip(shape)
         .drawWithContent {
             if (settled) {
-                val r = 18.dp.toPx()
-                blurred.renderEffect = BlurEffect(r, r, TileMode.Clamp)
+                blurred.renderEffect = blur
                 blurred.record { translate(-at.x, -at.y) { drawLayer(screen) } }
                 drawLayer(blurred)
             } else {

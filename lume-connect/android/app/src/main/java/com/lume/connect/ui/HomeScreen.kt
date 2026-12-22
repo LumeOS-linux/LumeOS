@@ -50,6 +50,7 @@ import com.lume.brand.LumeTile
 import com.lume.connect.sidecar.SidecarTransport
 import com.lume.routines.migration.HandoverState
 import com.lume.routines.ui.label
+import com.lume.routines.ui.ours
 
 @Composable
 internal fun HomeScreen(ui: LumeUi, act: LumeActions, wide: Boolean) {
@@ -205,7 +206,7 @@ private fun ScreenOffSummary(ui: LumeUi, act: LumeActions) {
 private fun AnimationsSummary(ui: LumeUi, act: LumeActions) = LumeCard {
     LumeSwitchRow(
         "Animações", ui.routines.prefs.autoAnimationsInApp, act.routines::autoAnimations,
-        "Mais rápidas dentro dos apps", LumeSection.ANIMATIONS,
+        "Mais rápidas dentro dos apps", LumeSection.ANIMATIONS, enabled = ui.routines.ours,
     )
 }
 

@@ -98,6 +98,20 @@ class ScreenTest {
         assertEquals("0" to "0", phone.airplane to phone.power)
     }
 
+    @Test fun `the screen going off cuts the wait for another try short`() = runTest {
+        controller.onScreenOff()
+        phone.broken = true
+        val screen = MutableStateFlow(true)
+        backgroundScope.launch { RoutinesEngine.runScreen(MutableStateFlow(true), screen, controller::onScreenOff, controller::onScreenOn) }
+        advanceTimeBy(200_000) // the waits are a minute long by now
+        phone.broken = false
+        screen.value = false
+        advanceTimeBy(100)
+        screen.value = true
+        advanceTimeBy(1_000)
+        assertEquals("0" to "0", phone.airplane to phone.power)
+    }
+
     @Test fun `nothing runs while the old app owns them, and its debt is paid once they are ours`() = runTest {
         val ours = MutableStateFlow(false)
         val screen = MutableStateFlow(false)

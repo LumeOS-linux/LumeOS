@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -55,9 +56,13 @@ class LumeModel(application: Application) : AndroidViewModel(application) {
     init {
         // The choice kept on this device, also one the desktop sent while the app was closed.
         SidecarTransport.load(application)
-        // The health depends on the shell and on the link: looked at again when either changes.
+        // The health depends on the shell, the link and the old app: looked at again when one changes.
         viewModelScope.launch {
-            combine(app.shizukuManager.status, app.connectionManager.connectionState.map { it.connected }, ::Pair)
+            val handover = app.routines.handover
+            combine(
+                app.shizukuManager.status, app.connectionManager.connectionState.map { it.connected },
+                handover.state, handover.oldAppInstalled,
+            ) { shell, linked, state, old -> listOf(shell, linked, state, old) }.distinctUntilChanged()
                 .collect { checkHealth() }
         }
     }

@@ -119,8 +119,9 @@ def splash():
     # 90 of the 108 units: the mark at the size the system's 192 dp circle holds
     head=[l.replace('viewportWidth="108"','viewportWidth="90"').replace('viewportHeight="108"','viewportHeight="90"') for l in head]
     out=head+['    <group android:translateX="-9" android:translateY="-9">']
-    for name,(px,py),n in(('stem',(43.5,76),parts[:2]),('foot',(35,67.5),parts[2:5]),('spark',(67.2,44.6),parts[5:])):
-        out+=[f'    <group android:name="{name}" android:pivotX="{px}" android:pivotY="{py}">']+[l for q in n for l in q]+['    </group>']
+    # foot and spark start late, and until then an animator leaves them as drawn here: at 0
+    for name,(px,py),n,rest in(('stem',(43.5,76),parts[:2],''),('foot',(35,67.5),parts[2:5],' android:scaleX="0"'),('spark',(67.2,44.6),parts[5:],' android:scaleX="0" android:scaleY="0"')):
+        out+=[f'    <group android:name="{name}" android:pivotX="{px}" android:pivotY="{py}"{rest}>']+[l for q in n for l in q]+['    </group>']
     open(f'{AND}/drawable/ic_lume_splash_mark.xml','w').write('\n'.join(out+['    </group>','</vector>','']))
     def an(name,props,start,dur):
         v=''.join(f"""
