@@ -14,9 +14,9 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::AsyncReadExt;
 
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::model_cli::{Leash, Reach, claude, claude_bin, start};
 use crate::trace::{read_events, trace_dir, turn_ids};
 
 /// Keep in sync with the enum in [`INSTRUCTIONS`]; these are the buckets `--review` ranks.
@@ -71,18 +71,17 @@ fn parse_verdict(raw: &str) -> Result<Value, String> {
 }
 
 pub(crate) async fn judge(config: &DiveConfig, model: &str, turn: &str) -> Result<Value, String> {
-    let mut child = claude(&claude_bin(config), Reach::Nothing)?
-        .args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"])
-        .spawn()
-        .map_err(|e| format!("cannot start claude: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("claude has no stdin")?;
-    stdin.write_all(turn.as_bytes()).await.map_err(|e| e.to_string())?;
-    drop(stdin);
-    let out = tokio::time::timeout(std::time::Duration::from_secs(90), child.wait_with_output())
-        .await
-        .map_err(|_| "review timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-    parse_verdict(&String::from_utf8_lossy(&out.stdout))
+    let mut cmd = claude(&claude_bin(config), Reach::Nothing)?;
+    cmd.args(["--system-prompt", INSTRUCTIONS, "--model", model, "--effort", "low"]);
+    let (mut child, mut stdout, _) = start(|| cmd.spawn(), &Leash::default())?;
+    let verdict = async {
+        child.say(turn).await?;
+        child.no_more();
+        let mut out = String::new();
+        stdout.read_to_string(&mut out).await.map_err(|e| e.to_string())?;
+        parse_verdict(&out)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), verdict).await.map_err(|_| "review timed out".to_string())?
 }
 
 pub async fn review_recent(count: usize) -> Result<(), String> {

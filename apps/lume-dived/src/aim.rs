@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 use lume_dive_core::config::DiveConfig;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::ChildStdout;
 use tokio::sync::Mutex;
 
 use crate::capture::CapturedFrame;
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::model_cli::{Leash, Model, Reach, claude, claude_bin, start};
 
 const WARM_WORKERS: usize = 2;
 const SHOTS_PER_WORKER: u32 = 6;
@@ -69,27 +69,22 @@ fn parse_answer(text: &str, width: u32, height: u32) -> Result<Option<(f64, f64)
 }
 
 struct Worker {
-    child: Child,
-    stdin: ChildStdin,
+    model: Model,
     stdout: Lines<BufReader<ChildStdout>>,
     shots: u32,
     key: (String, String),
 }
 
 impl Worker {
-    fn spawn(key: &(String, String), instructions: &str) -> Result<Self, String> {
+    fn spawn(key: &(String, String), instructions: &str, leash: &Leash) -> Result<Self, String> {
         let (bin, model) = key;
-        let mut child = claude(bin, Reach::Nothing)?
-            .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
+        let mut cmd = claude(bin, Reach::Nothing)?;
+        cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--system-prompt", instructions])
-            .args(["--model", model, "--effort", "low"])
-            .spawn()
-            .map_err(|e| format!("cannot start {bin}: {e}"))?;
-        let stdin = child.stdin.take().ok_or("aim worker has no stdin")?;
-        let stdout = child.stdout.take().ok_or("aim worker has no stdout")?;
+            .args(["--model", model, "--effort", "low"]);
+        let (model, stdout, _) = start(|| cmd.spawn(), leash)?;
         Ok(Self {
-            child,
-            stdin,
+            model,
             stdout: BufReader::new(stdout).lines(),
             shots: 0,
             key: key.clone(),
@@ -97,7 +92,7 @@ impl Worker {
     }
 
     async fn ask(&mut self, frame: &CapturedFrame, question: &str) -> Result<String, String> {
-        let mut line = json!({
+        let line = json!({
             "type": "user",
             "message": { "role": "user", "content": [
                 { "type": "image", "source": {
@@ -107,9 +102,7 @@ impl Worker {
             ]}
         })
         .to_string();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
-        self.stdin.flush().await.map_err(|e| e.to_string())?;
+        self.model.say(&line).await?;
         self.shots += 1;
         loop {
             let raw = self
@@ -132,6 +125,7 @@ impl Worker {
 pub struct VisionAimer {
     ready: Arc<Mutex<VecDeque<Worker>>>,
     instructions: &'static str,
+    leash: Leash,
 }
 
 impl VisionAimer {
@@ -142,7 +136,12 @@ impl VisionAimer {
 
     /// Answers questions about a picture, for `look.rs`.
     pub fn with(instructions: &'static str) -> Self {
-        Self { ready: Arc::default(), instructions }
+        Self { ready: Arc::default(), instructions, leash: Leash::default() }
+    }
+
+    /// The same, with its workers under `leash`.
+    pub(crate) fn on(self, leash: &Leash) -> Self {
+        Self { leash: leash.clone(), ..self }
     }
 
     fn key(config: &DiveConfig, careful: bool) -> (String, String) {
@@ -162,7 +161,7 @@ impl VisionAimer {
         let mut ready = self.ready.lock().await;
         ready.retain(|w| valid.contains(&w.key));
         while ready.iter().filter(|w| w.key == key).count() < WARM_WORKERS {
-            match Worker::spawn(&key, self.instructions) {
+            match Worker::spawn(&key, self.instructions, &self.leash) {
                 Ok(w) => ready.push_back(w),
                 Err(err) => {
                     log::warn!("aim: {err}");
@@ -188,13 +187,13 @@ impl VisionAimer {
         };
         let mut worker = match taken {
             Some(w) => w,
-            None => Worker::spawn(&key, self.instructions)?,
+            None => Worker::spawn(&key, self.instructions, &self.leash)?,
         };
         let answer = worker.ask(frame, question).await;
         if answer.is_ok() && worker.shots < SHOTS_PER_WORKER {
             self.ready.lock().await.push_back(worker);
         } else {
-            let _ = worker.child.start_kill();
+            tokio::spawn(worker.model.kill());
         }
         answer
     }

@@ -13,15 +13,15 @@ use std::sync::atomic::Ordering;
 
 use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, BufReader, Lines};
+use tokio::process::ChildStdout;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::{SharedState, finish_voice_reply, in_task, run_voice_tool};
 use crate::eleven_realtime::{RealtimeToolResult, View, remembered, same_screen};
-use crate::model_cli::{Reach, claude, claude_bin};
+use crate::model_cli::{Leash, Model, Reach, claude, claude_bin, start};
 use crate::trace;
 
 /// Answers for one request: a 9x9 board is about 20 batches of moves, and a few looks.
@@ -133,32 +133,24 @@ fn model(config: &DiveConfig) -> String {
 
 /// A warm `claude` that keeps the conversation.
 pub(crate) struct Session {
-    _child: Child,
-    stdin: ChildStdin,
+    model: Model,
     stdout: Lines<BufReader<ChildStdout>>,
     sent: usize,
 }
 
 impl Session {
-    pub(crate) fn spawn(config: &DiveConfig) -> Result<Self, String> {
-        let bin = claude_bin(config);
+    pub(crate) fn spawn(config: &DiveConfig, leash: &Leash) -> Result<Self, String> {
         // It only decides, and Dive acts.
-        let mut child = claude(&bin, Reach::Nothing)?
-            .args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
+        let mut cmd = claude(&claude_bin(config), Reach::Nothing)?;
+        cmd.args(["--verbose", "--input-format", "stream-json", "--output-format", "stream-json"])
             .args(["--system-prompt", RULES])
-            .args(["--model", &model(config), "--effort", "low"])
-            .spawn()
-            .map_err(|e| format!("cannot start {bin}: {e}"))?;
-        let stdin = child.stdin.take().ok_or("claude has no stdin")?;
-        let stdout = child.stdout.take().ok_or("claude has no stdout")?;
-        Ok(Self { _child: child, stdin, stdout: BufReader::new(stdout).lines(), sent: 0 })
+            .args(["--model", &model(config), "--effort", "low"]);
+        let (model, stdout, _) = start(|| cmd.spawn(), leash)?;
+        Ok(Self { model, stdout: BufReader::new(stdout).lines(), sent: 0 })
     }
 
     async fn send(&mut self, text: &str) -> Result<(), String> {
-        let mut line = json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await.map_err(|e| e.to_string())?;
-        self.stdin.flush().await.map_err(|e| e.to_string())?;
+        self.model.say(&json!({ "type": "user", "message": { "role": "user", "content": text } }).to_string()).await?;
         self.sent += 1;
         Ok(())
     }
@@ -194,6 +186,7 @@ async fn finished(tool: &mut Option<Running>) -> RealtimeToolResult {
 struct Mind {
     shared: Arc<Mutex<SharedState>>,
     config: DiveConfig,
+    leash: Leash,
     model: String,
     session: Option<Session>,
     /// A message went out and its answer is on the way.
@@ -222,8 +215,8 @@ struct Mind {
 }
 
 impl Mind {
-    fn start(config: &DiveConfig) -> Option<Session> {
-        match Session::spawn(config) {
+    fn start(config: &DiveConfig, leash: &Leash) -> Option<Session> {
+        match Session::spawn(config, leash) {
             Ok(session) => Some(session),
             Err(err) => {
                 trace::emit("voice.error", json!({ "error": err }));
@@ -258,14 +251,14 @@ impl Mind {
 
     async fn send(&mut self, message: String) {
         if self.session.is_none() {
-            self.session = Self::start(&self.config);
+            self.session = Self::start(&self.config, &self.leash);
             self.fresh = true;
         }
         let mut sent = self.send_once(&message).await;
         if let Err(err) = &sent {
             // It may have died while nobody talked: a new one, with the memory, gets one more try.
             trace::emit("voice.error", json!({ "error": format!("claude: {err}"), "retry": true }));
-            self.session = Self::start(&self.config);
+            self.session = Self::start(&self.config, &self.leash);
             self.fresh = true;
             sent = self.send_once(&message).await;
         }
@@ -322,7 +315,7 @@ impl Mind {
         self.parked = None;
         if self.session.as_ref().is_some_and(|s| s.sent >= FRESH_AFTER) && self.asked.is_none() && self.tool.is_none() {
             // A long conversation makes every step slower: a new process gets the memory instead.
-            self.session = Self::start(&self.config);
+            self.session = Self::start(&self.config, &self.leash);
             (self.fresh, self.told) = (true, None);
         }
         let mut message: Vec<String> = self.held.drain(..).collect();
@@ -455,11 +448,16 @@ impl Mind {
 }
 
 /// Carries out what the user asks until the voice is turned off (`rx` closes).
-pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut rx: mpsc::Receiver<BrainInput>) {
+///
+/// It also ends when `leash` does, for then the list of private apps changed: the process, the memory and
+/// the last screen go together, before the user is told that the list is a new one.
+pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut rx: mpsc::Receiver<BrainInput>, leash: Leash) {
+    let Some(hold) = leash.hold() else { return };
     let mut mind = Mind {
         shared,
         model: model(&config),
-        session: Mind::start(&config),
+        session: Mind::start(&config, &leash),
+        leash: leash.clone(),
         config,
         asked: None,
         discard: false,
@@ -478,6 +476,8 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
     };
     loop {
         tokio::select! {
+            biased;
+            () = leash.over() => break,
             input = rx.recv() => match input {
                 None => break,
                 Some(BrainInput::Listening) => mind.listening = true,
@@ -503,6 +503,13 @@ pub async fn run_brain(shared: Arc<Mutex<SharedState>>, config: DiveConfig, mut 
             result = finished(&mut mind.tool) => mind.result(result).await,
         }
     }
+    if let Some((_, _, step)) = mind.tool.take()
+        && leash.is_over()
+    {
+        step.abort();
+    }
+    drop(mind);
+    drop(hold);
 }
 
 #[cfg(test)]
@@ -518,6 +525,7 @@ mod tests {
         let mut mind = Mind {
             shared,
             config: DiveConfig::default(),
+            leash: Leash::default(),
             model: "test".into(),
             session: None,
             asked: None,

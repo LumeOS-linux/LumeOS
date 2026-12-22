@@ -34,6 +34,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::ears::{Heard, Microphone};
+use crate::model_cli::Leash;
 use crate::speaker;
 use crate::voice::{MicGate, VoiceEvent, is_voice_stop_command};
 
@@ -557,6 +558,8 @@ struct Wire {
     opened: Option<Instant>,
     /// Counts connections: a tool result belongs to the one that asked for it.
     generation: u64,
+    /// Nothing is sent once it is over.
+    leash: Leash,
 }
 
 impl Wire {
@@ -586,7 +589,12 @@ impl Wire {
             return;
         };
         for item in items {
-            if write.send(Message::Text(item.into())).await.is_err() {
+            let sent = tokio::select! {
+                biased;
+                () = self.leash.over() => false,
+                sent = write.send(Message::Text(item.into())) => sent.is_ok(),
+            };
+            if !sent {
                 self.write = None;
                 return;
             }
@@ -596,7 +604,7 @@ impl Wire {
     /// Closes and says for how long it was open.
     async fn close(&mut self) -> Option<f64> {
         if let Some(mut write) = self.write.take() {
-            let _ = write.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
         }
         self.read = None;
         self.outbox.clear();
@@ -660,17 +668,23 @@ pub(crate) fn remembered(name: &str, arguments: &Value, output: &str) -> String 
 }
 
 /// Runs the voice until `stop_rx` flips true, connecting to Eleven only while there is a
-/// conversation going on.
+/// conversation going on. It ends with `leash` too: the list of private apps changed, so the connection
+/// closes and the memory and the screens go with it.
 pub async fn run_eleven_realtime_loop(
     config: DiveConfig,
     mic_gate: Arc<MicGate>,
     mut stop_rx: watch::Receiver<bool>,
     mut input_rx: mpsc::Receiver<SessionInput>,
     event_tx: mpsc::Sender<LiveVoiceEvent>,
+    leash: Leash,
 ) {
     let notice = |message: String, is_error: bool| LiveVoiceEvent::Voice(VoiceEvent::Notice { message, is_error });
     let Some(api_key) = crate::session::voice_key() else {
         let _ = event_tx.send(notice("ElevenLabs API key not found (~/.config/mt/elevenlabs.key)".into(), true)).await;
+        let _ = event_tx.send(LiveVoiceEvent::Voice(VoiceEvent::Stopped)).await;
+        return;
+    };
+    let Some(_hold) = leash.hold() else {
         let _ = event_tx.send(LiveVoiceEvent::Voice(VoiceEvent::Stopped)).await;
         return;
     };
@@ -691,7 +705,7 @@ pub async fn run_eleven_realtime_loop(
     crate::trace::emit("voice.listening", json!({ "model": model }));
 
     let (results_tx, mut results_rx) = mpsc::channel::<(String, u64, RealtimeToolResult)>(32);
-    let mut wire = Wire::default();
+    let mut wire = Wire { leash: leash.clone(), ..Wire::default() };
     let mut floor = Floor::default();
     let mut turns = Turns::default();
     let mut memory = Memory::default();
@@ -722,7 +736,11 @@ pub async fn run_eleven_realtime_loop(
         if !idle {
             busy_at = Instant::now();
         }
+        if leash.is_over() {
+            break;
+        }
         tokio::select! {
+            () = leash.over() => break,
             changed = stop_rx.changed() => {
                 if changed.is_err() || *stop_rx.borrow() {
                     break;
@@ -1348,6 +1366,33 @@ mod tests {
         assert_eq!(line, "Dive (dive_act): clicked \"Buscar\"");
         let line = remembered("dive_look", &json!({}), r#"{"answer":"Linha 2, coluna 3: 4"}"#);
         assert!(line.ends_with("Linha 2, coluna 3: 4"));
+    }
+
+    #[tokio::test]
+    async fn nothing_goes_to_the_voice_service_once_the_list_changed() {
+        // R-SAIDAS2 S3, with this machine in the place of the service
+        let test = async {
+            let door = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = door.local_addr().unwrap();
+            let service = tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(door.accept().await.unwrap().0).await.unwrap();
+                let mut heard = Vec::new();
+                while let Some(Ok(Message::Text(text))) = ws.next().await {
+                    heard.push(text.to_string());
+                }
+                heard
+            });
+            let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{address}/")).await.unwrap();
+            let (write, read) = ws.split();
+            let mut wire = Wire { write: Some(write), read: Some(read), ..Wire::default() };
+            wire.send(vec!["before".into()]).await;
+            wire.leash.cut();
+            wire.send(vec!["segredo".into()]).await;
+            assert!(!wire.is_open());
+            drop(wire);
+            assert_eq!(service.await.unwrap(), ["before"]);
+        };
+        tokio::time::timeout(Duration::from_secs(10), test).await.unwrap();
     }
 
     #[tokio::test]

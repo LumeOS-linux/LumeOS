@@ -63,6 +63,7 @@ use crate::voice::{
 use crate::brake::{Action, Brake, HeldLease};
 use crate::peer::Peer;
 use crate::privacy;
+use crate::model_cli::Leash;
 use crate::worker_pool::WarmWorkerPool;
 
 
@@ -133,6 +134,8 @@ pub(crate) struct SharedState {
     pub(crate) mic_gate: Arc<MicGate>,
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) comp: LumeCompBackend,
+    /// Every model process, the ones of the voice too, until the list of private apps changes.
+    pub(crate) models: Leash,
     pub(crate) worker_pool: WarmWorkerPool,
     pub(crate) scene_client: SceneClient,
     pub(crate) scene_built_at: Option<Instant>,
@@ -182,6 +185,7 @@ impl SharedState {
             elevenlabs_ready: session::voice_key().is_some(),
             last_message: None,
         };
+        let models = Leash::default();
         Self {
             config,
             status,
@@ -205,11 +209,12 @@ impl SharedState {
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
             comp: session::comp(),
-            worker_pool: WarmWorkerPool::new(),
+            worker_pool: WarmWorkerPool::new().on(&models),
             scene_client: SceneClient::default(),
             scene_built_at: None,
-            aimer: VisionAimer::new(),
-            eyes: VisionAimer::with(look::INSTRUCTIONS),
+            aimer: VisionAimer::new().on(&models),
+            eyes: VisionAimer::with(look::INSTRUCTIONS).on(&models),
+            models,
             marks: Marks::default(),
             turn_guard: TurnGuard::default(),
             agent_guard: TurnGuard::for_agent(),
@@ -359,9 +364,16 @@ impl SharedState {
         self.stop_all(LIST_CHANGED);
         self.scene_client = self.scene_client.forgetting().await;
         self.scene_built_at = None;
-        self.worker_pool = WarmWorkerPool::new();
-        self.aimer = VisionAimer::new();
-        self.eyes = VisionAimer::with(look::INSTRUCTIONS);
+        // Whoever still has the old one writes to no model.
+        self.models.cut();
+        self.models = Leash::default();
+        self.worker_pool = WarmWorkerPool::new().on(&self.models);
+        self.aimer = VisionAimer::new().on(&self.models);
+        self.eyes = VisionAimer::with(look::INSTRUCTIONS).on(&self.models);
+        // The voice remembers what was said and seen, so it goes too: the user turns it on again.
+        if let Some(voice) = self.voice_stop.take() {
+            let _ = voice.send(true);
+        }
         self.marks.forget();
         self.before_action = None;
         self.last_capture = None;
@@ -802,7 +814,20 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             DaemonReply::ok_payload(serde_json::to_value(&st.config).unwrap_or_default())
         }
         ClientRequest::UpdateConfig { config } => {
-            let mut st = shared.lock().await;
+            let changes = |now: &DiveConfig| config.blocked_app_ids != now.blocked_app_ids || config.command_pages != now.command_pages;
+            // Every model that knows the old list is gone before the new one counts and the user reads that it
+            // does. Not under the lock: the voice may be waiting for it.
+            let mut gone = true;
+            let mut st = loop {
+                let mut st = shared.lock().await;
+                if !changes(&st.config) || st.models.is_over() {
+                    break st;
+                }
+                st.stopped_by = Some(LIST_CHANGED);
+                let models = st.models.clone();
+                drop(st);
+                gone = models.end().await;
+            };
             let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
             if st.config.engine != config.engine {
                 st.engine_notice_given = false;
@@ -815,7 +840,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             {
                 let _ = tts.send(true);
             }
-            let lists_changed = config.blocked_app_ids != st.config.blocked_app_ids || config.command_pages != st.config.command_pages;
+            let lists_changed = changes(&st.config);
             st.config = config.clone();
             if lists_changed {
                 st.forget_the_screen().await;
@@ -829,6 +854,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             let _ = st
                 .events_tx
                 .send(DaemonEvent::ConfigUpdated { config: config.clone() });
+            if !gone {
+                return DaemonReply::err("The new list counts, but a model did not end: restart the Dive.");
+            }
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetMode { mode } => {
@@ -1701,7 +1729,7 @@ async fn start_prompt_turn(
         (st.turns, st.stops)
     };
     // Refresh live WmState before routing so Tier 0 Reflex and <desktop_state> are up to date.
-    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool) = {
+    let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, models) = {
         // What a shortcut is for is in front now, and not after a wait for a new window.
         let first = refresh_windows(shared).await;
         let asked = first.as_ref().and_then(in_front).map(|w| w.id.clone());
@@ -1904,6 +1932,7 @@ async fn start_prompt_turn(
             route,
             cancel_rx,
             st.worker_pool.clone(),
+            st.models.clone(),
         )
     };
 
@@ -1933,7 +1962,7 @@ async fn start_prompt_turn(
 
         // Deep: the model works through Dive's MCP tools.
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
-        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx));
+        tokio::spawn(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx, epoch, tx, models));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -2634,7 +2663,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     if !VOICE_READY {
         return DaemonReply::err(VOICE_OFF);
     }
-    let (config, mic_gate, stop_rx, realtime) = {
+    let (config, mic_gate, stop_rx, realtime, models) = {
         let mut st = shared.lock().await;
         st.status.elevenlabs_ready = session::voice_key().is_some();
         if !st.status.elevenlabs_ready {
@@ -2656,7 +2685,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
             "Listening (Scribe + Claude)".into()
         });
         st.broadcast_status();
-        (st.config.clone(), Arc::clone(&st.mic_gate), stop_rx, realtime)
+        (st.config.clone(), Arc::clone(&st.mic_gate), stop_rx, realtime, st.models.clone())
     };
 
     if realtime {
@@ -2687,7 +2716,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
                 st.realtime_input = Some(input_tx.clone());
                 st.halt.load(Ordering::Acquire)
             };
-            tokio::spawn(run_eleven_realtime_loop(config, mic_gate, stop_rx, input_rx, tx));
+            tokio::spawn(run_eleven_realtime_loop(config, mic_gate, stop_rx, input_rx, tx, models));
             // One queue keeps tools in the order the model asked for, even within one response. Each
             // runs under the generation it arrived in: a stop since then refuses its input.
             let (tool_tx, mut tool_rx) = mpsc::channel::<(u64, RealtimeToolCall)>(16);
@@ -2822,7 +2851,7 @@ async fn start_voice_session(shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
             eyes.prewarm(&warm, false).await;
             eyes.prewarm(&warm, true).await;
         });
-        tokio::spawn(brain::run_brain(Arc::clone(&shared_clone), config.clone(), brain_rx));
+        tokio::spawn(brain::run_brain(Arc::clone(&shared_clone), config.clone(), brain_rx, models));
         tokio::spawn(scribe::run_scribe_loop(config, mic_gate, stop_rx, tx));
         // The screen, read since the user started to talk.
         let mut reading: Option<tokio::task::JoinHandle<View>> = None;
@@ -5163,7 +5192,7 @@ sys.stdin.read()
 
         // the one with tools
         let (tx, mut rx) = mpsc::channel(64);
-        run_subscription_turn(config.clone(), DiveMode::Act, ExecutionTier::Deep, wm.clone(), "o que tem aqui?".into(), cancel, 1, tx).await;
+        run_subscription_turn(config.clone(), DiveMode::Act, ExecutionTier::Deep, wm.clone(), "o que tem aqui?".into(), cancel, 1, tx, Leash::default()).await;
         while rx.recv().await.is_some() {}
         out.push(("deep prompt".to_string(), read(&told)));
         fs::remove_file(&told).unwrap();
@@ -5198,7 +5227,7 @@ sys.stdin.read()
             out.push((format!("voice memory {tool}"), crate::eleven_realtime::remembered(tool, &arguments, &result.output)));
         }
         let (brain, input) = mpsc::channel(4);
-        tokio::spawn(brain::run_brain(Arc::clone(&shared), config, input));
+        tokio::spawn(brain::run_brain(Arc::clone(&shared), config, input, Leash::default()));
         let stops = shared.lock().await.stops;
         brain.send(BrainInput::Heard { text: "o que tem aqui?".into(), view: Some(view), stops }).await.unwrap();
         for _ in 0..80 {
@@ -5642,6 +5671,48 @@ sys.stdin.read()
         assert_eq!(read().lines().count(), asked, "and no model was asked again");
         let st = shared.lock().await;
         assert!(st.scene_client.lookup(id).await.is_none() && st.before_action.is_none() && st.last_capture.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_list_ends_every_model_before_the_answer() {
+        // R-SAIDAS2 S3: the quick one, the eyes, the aim and the mind of the voice
+        let (sock, _) = fake_comp("new-list-models", "ok");
+        let shared = acting(&sock);
+        let (claude, told) = crate::model_cli::tests::listening("new-list-models");
+        let test = async {
+            let (config, models, pool, aimer, eyes) = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                (st.config.clone(), st.models.clone(), st.worker_pool.clone(), st.aimer.clone(), st.eyes.clone())
+            };
+            let (brain, input) = mpsc::channel(4);
+            let mind = tokio::spawn(brain::run_brain(Arc::clone(&shared), config.clone(), input, models));
+            shared.lock().await.brain_tx = Some(brain.clone());
+            let stops = shared.lock().await.stops;
+            brain.send(BrainInput::Heard { text: "segredo-voz-8".into(), view: None, stops }).await.unwrap();
+            pool.prewarm_in_background(config.clone());
+            aimer.prewarm(&config, false).await;
+            eyes.prewarm(&config, false).await;
+            let read = || fs::read_to_string(&told).unwrap_or_default();
+            // one of the voice, one quick and two of each that looks
+            while !read().contains("segredo-voz-8") || claude.count() < 6 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut new = config.clone();
+            new.blocked_app_ids.push("signal".into());
+            // the new ones are of a CLI that is not there, so all that is left to count is old
+            new.claude_bin = Some("/nonexistent/claude".into());
+            assert!(dispatch_request(ClientRequest::UpdateConfig { config: new }, &shared).await.ok);
+            assert_eq!(claude.alive(), 0, "when the user reads that the list changed");
+            mind.await.unwrap();
+            let before = read();
+            let stops = shared.lock().await.stops;
+            assert!(brain.send(BrainInput::Heard { text: "segunda fala".into(), view: None, stops }).await.is_err(), "its memory is gone");
+            let frame = CapturedFrame::default();
+            assert!(eyes.ask(&config, &frame, "segredo", false).await.is_err() && aimer.ask(&config, &frame, "segredo", false).await.is_err());
+            assert_eq!((read(), claude.alive()), (before, 0));
+        };
+        tokio::time::timeout(Duration::from_secs(20), test).await.unwrap();
     }
 
     #[tokio::test]
