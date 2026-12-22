@@ -31,5 +31,7 @@ int main(int argc, char **argv) {
   QObject::connect(menu, &QMenu::aboutToShow, [] { note("(aberto)"); }); QObject::connect(menu, &QMenu::aboutToHide, [] { note("(fechado)"); });
   auto *body = new QWidget; auto *lay = new QVBoxLayout(body); auto *b = new QPushButton("Simples"); lay->addStretch(); lay->addWidget(b); if (low) lay->addWidget(bar);
   QObject::connect(b, &QPushButton::clicked, [] { note("Simples"); });
+  auto *ctx = new QMenu(&win); QObject::connect(ctx->addAction("Colar"), &QAction::triggered, [] { note("Colar"); }); QObject::connect(ctx, &QMenu::aboutToShow, [] { note("(direito aberto)"); });
+  body->setContextMenuPolicy(Qt::CustomContextMenu); QObject::connect(body, &QWidget::customContextMenuRequested, [=](const QPoint &p) { ctx->popup(body->mapToGlobal(p)); });
   win.setCentralWidget(body); win.show(); return app.exec();
 }

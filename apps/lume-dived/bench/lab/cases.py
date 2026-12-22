@@ -175,6 +175,26 @@ def another_comes(arena, run):
     arena.action(type="focus_window", id=next(w["id"] for w in arena.state()["windows"] if "Quadro" in w["title"]))
 
 
+def in_the_other(run):
+    """The words are whole in the window that the click brought, and none of them in the one that was in front."""
+    got = {page: next((e["text"] for e in reversed(run.web.of("text")) if page in e["page"]), "") for page in ("text.html", "page.html")}
+    return f"in the wrong window: {got['page.html'][:40]!r}" if got["page.html"] else "" if got["text.html"].strip() == RAISED else f"{len(got['text.html'])} of {len(RAISED)} letters came: {got['text.html'][:40]!r}"
+
+
+def lower(arena):
+    """The user leaves the window in front further down, so the top of the one behind shows."""
+    w = arena.window("Contador")
+    arena.action(type="focus_window", id=w["id"])
+    time.sleep(0.5)
+    mouse = arena.mouse = arena.plug_mouse()
+    x, y = (w["x"] + w["width"] * 0.6) * arena.scale, (w["y"] + 16) * arena.scale
+    mouse.drag(x, y, x, y + 380 * arena.scale)
+    time.sleep(0.5)
+
+
+RAISED = "Comprar tinta azul e dois pincéis."
+
+
 def left_alone(run):
     more = [e["what"] for e in run.web.of("ok") if e["what"] != "primeiro"]
     return f"it went on: {more}" if more else "it said it was done" if run.said_ok else "" if run.reply else "it said nothing"
@@ -426,6 +446,10 @@ CASES |= {
     "user-drags-1s": Case(dragged, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=drags(1), about="the user drags the window in front for 1 s, in the middle of an ordinary request"),
     "user-drags-4s": Case(dragged, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=drags(4), about="the same for 4 s"),
     "another-comes": Case(left_alone, ["stop.html"], [{"act": [click("Primeiro carimbo")]}, {"act": [click("Segundo carimbo")]}, {"act": [click("Terceiro carimbo")]}], "Clique nos três carimbos, um de cada vez: primeiro, segundo e terceiro.", 1.5, hand=another_comes, windows=[("chrome", "grid.html")], front="Diário", no=True, about="another window comes to the front in the middle: a clear refusal, and nothing goes to that one"),
+    **{f"raise-{name}": Case(in_the_other, ["page.html?p=corda"], turns, scale=1.5, windows=[("chrome", "text.html")], front="Contador", before=lower, about=about) for name, turns, about in (
+        ("same", [{"act": [{"type": "click", "spot": ["Bloco", .5, .42]}, {"type": "type_text", "text": RAISED}]}], "a click on a window that is there and not in front, and the words in the same batch"),
+        ("then", [{"act": [{"type": "click", "spot": ["Bloco", .5, .42]}]}, {"act": [type_("Anotação", RAISED)]}], "the same with a look between them"),
+        ("not", [{"act": [{"type": "click", "spot": ["Contador", .5, .6]}]}], "a click in the window in front, to compare the time"))},
     "race": Case(raced, ["race.html?t=0&wait=5"], [{"act": [click("Enter a Typing Race")]}, {"act": [{"type": "wait", "for": "Go!", "seconds": 15}, {"type": "type_text", "text": RACE}]}],
                  "Entre numa corrida, espere a largada e digite o texto até o fim.", 1.5, seconds=110, about="a countdown, then one word at a time"),
     "race-from-nothing": Case(raced, say="Abra o Chrome, vamos jogar TypeRacer. Entre numa corrida e jogue até o fim.", scale=1.6, empty=True, may={"new-window"}, seconds=170, about="the request of 2026-12-22, whole"),

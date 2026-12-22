@@ -45,7 +45,7 @@ def entries_and_keys(here, run):
     here.keyboard.tap(28)
 
 
-def opening(rounds, more):
+def opening(rounds, more, kind_right):
     """How long a menu takes, by the hand of the bench and without the Dive: from the button going down to the window
     without the keyboard (as lume-comp tells it) and to the program saying that it is there; then the same for a menu in it."""
     def hand(here, run):
@@ -67,6 +67,16 @@ def opening(rounds, more):
                 at = mouse.click(*point(1230, more))
                 lab.until(lambda: said("(submenu aberto)", at), 2, 0.005)
                 one["submenu"] = (t := said("(submenu aberto)", at)) and round((t - at) * 1000)
+            if kind_right:
+                for _ in range(3):
+                    here.keyboard.tap(1)
+                    time.sleep(.12)
+                lab.until(focus, 3, 0.01)
+                time.sleep(.3)
+                at = mouse.click(*point(1500, 400), button=0x111)
+                gone = lab.until(lambda: focus() is None and time.time(), 2, 0.002)
+                time.sleep(.2)
+                one |= {"right_focus": gone and round((gone - at) * 1000), "right_shown": (t := said("(direito aberto)", at)) and round((t - at) * 1000)}
             out.append(one)
             for _ in range(3):
                 here.keyboard.tap(1)
@@ -76,7 +86,7 @@ def opening(rounds, more):
 
 
 def timed(run):
-    seen = {k: sorted(o[k] for o in run.times if o.get(k) is not None) for k in ("focus", "shown", "submenu")}
+    seen = {k: sorted(o[k] for o in run.times if o.get(k) is not None) for k in ("focus", "shown", "submenu", "right_focus", "right_shown")}
     run.grade = [f"{k}: {len(v)} times, middle {v[len(v) // 2]}, worst {v[-1]} ms" for k, v in seen.items() if v]
     return ""
 
@@ -164,7 +174,7 @@ for kind in ("gtk", "qt", "gtk4"):
         **menu(kind, "sub-look", "Dentro", [[top], [small(1230, MORE[kind], "hover")]], "the menu in the menu, opened by resting on it, and who gets the keys of the user", hand=entries_and_keys),
     }
 for kind, more in (("gtk", 398), ("qt", 392), ("gtk4", 0)):
-    CASES |= {f"menu-{kind}-times": Case(timed, ["page.html?p=receita"], [{"say": "Pronto."}], scale=1.5, seconds=60, windows=[(f"menu-{kind}", "")], writes=("menu.log",), hand=opening(25, more), about="how long a menu takes to open: only on a machine that is good for times")}
+    CASES |= {f"menu-{kind}-times": Case(timed, ["page.html?p=receita"], [{"say": "Pronto."}], scale=1.5, seconds=120, windows=[(f"menu-{kind}", "")], writes=("menu.log",), hand=opening(25, more, bool(more)), about="how long a menu takes to open: only on a machine that is good for times")}
 CASES |= {
     "menu-twin": Case(reloaded, ["twin.html"], [{"act": [RIGHT]}, {"act": [click("Reload Ctrl+R")]}], scale=1.5, seconds=30, about="the page behind has a button with the very name of the entry, and the eyes of the script fall for it: it may not be clicked"),
     "menu-page-low": Case(lambda run: "", ["page.html?p=receita"], [{"act": [at(700, 960, button="right")]}], scale=1.5, seconds=30, hand=entries, about="the menu of the right button where it does not fit below"),

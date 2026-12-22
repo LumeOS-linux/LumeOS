@@ -19,6 +19,7 @@ static void every(GdkEvent *e, gpointer d) {
   }
   gtk_main_do_event(e);
 }
+static gboolean right(GtkWidget *w, GdkEventButton *e, gpointer menu) { (void)w; if (e->button != 3) return FALSE; gtk_menu_popup_at_pointer(GTK_MENU(menu), (GdkEvent *)e); return TRUE; }
 static gboolean pink(GtkWidget *w, cairo_t *c, gpointer d) { (void)w; (void)d; cairo_set_source_rgb(c, 1, 0, 1); cairo_paint(c); return TRUE; }
 int main(int argc, char **argv) {
   gtk_init(&argc, &argv);
@@ -46,5 +47,8 @@ int main(int argc, char **argv) {
   GtkWidget *b = gtk_button_new_with_label("Simples"); gtk_widget_set_valign(b, GTK_ALIGN_END); g_signal_connect(b, "clicked", G_CALLBACK(chosen), "Simples");
   gtk_box_pack_start(GTK_BOX(box), low ? b : bar, FALSE, FALSE, 0); gtk_box_pack_end(GTK_BOX(box), low ? bar : b, FALSE, FALSE, 0);
   gtk_container_add(GTK_CONTAINER(win), box); g_signal_connect(win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+  GtkWidget *ctx = gtk_menu_new(), *only = gtk_menu_item_new_with_label("Colar"); g_signal_connect(only, "activate", G_CALLBACK(chosen), "Colar"); gtk_menu_shell_append(GTK_MENU_SHELL(ctx), only); gtk_widget_show_all(ctx);
+  gtk_menu_attach_to_widget(GTK_MENU(ctx), win, NULL); g_signal_connect(ctx, "show", G_CALLBACK(shown), "(direito aberto)");
+  gtk_widget_add_events(win, GDK_BUTTON_PRESS_MASK); g_signal_connect(win, "button-press-event", G_CALLBACK(right), ctx);
   gtk_widget_show_all(win); gtk_main(); return 0;
 }
