@@ -7,7 +7,7 @@ Only for a VM that nobody uses: it acts on the session it runs in, with no box a
 when the keys are due and whoever holds the hardware (QEMU, from the host) presses them. The brain is the
 scripted one of level A, and the cases are the ones of `cases.py`.
 """
-import argparse, json, os, pathlib, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
 import arena as lab
 import bench
@@ -16,6 +16,8 @@ from cases import CASES, PAGES, click, stopped, type_
 HERE = pathlib.Path(__file__).resolve().parent
 if not os.uname().nodename.startswith("lumeos-t"):
     sys.exit("only on a test VM")
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so a timeout still puts dive.json back
 
 # The keys cross two machines, so the text is the longest that still goes in one piece (8 kB, about 1.2 s).
 LONG = PAGES + "".join(f" Noite {n}: fez {n * 11 % 40} graus e a coruja cantou {n * 17 % 23} vezes no telhado do moinho." for n in range(1, 68))
