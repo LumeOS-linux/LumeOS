@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, watch};
 use crate::model_cli::{Reach, claude, claude_bin};
 
 /// A turn whose model says nothing for this long, or that lasts longer than the second one, is over.
-/// A step on the screen counts as silence, and the longest scroll takes under a minute.
-const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 180 });
+/// A batch on the screen counts as silence, and one scroll alone may take two minutes.
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 300 });
 const LONGEST: Duration = Duration::from_secs(600);
 const LEAVE: Duration = Duration::from_secs(5);
 pub const NO_ANSWER: &str = "Claude took too long to answer, so Dive stopped the task.";

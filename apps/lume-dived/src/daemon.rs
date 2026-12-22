@@ -24,7 +24,9 @@ use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{
     ClientRequest, DaemonEvent, DaemonReply, DivePhase, DiveStatus, StepEntry,
 };
-use lume_dive_core::safety::{AGENTS_OFF, TERMINALS_OFF, commands_agents, is_terminal, is_window_blocked};
+use lume_dive_core::safety::{
+    AGENTS_OFF, TERMINALS_OFF, UNKNOWN_PROGRAM, commands_agents, is_terminal, is_window_blocked,
+};
 use lume_wm::lume_comp::{
     DiveFailure, DiveLeaseClient, DiveStreamEvent, LumeCompBackend, classify_dive_error, lease_survives,
     subscribe_dive_events_at,
@@ -526,6 +528,15 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
             continue;
         }
 
+        // What the model of a finished turn still had to ask.
+        if peer == Peer::Model
+            && !matches!(req, ClientRequest::GetStatus | ClientRequest::Stop)
+            && shared.lock().await.active_cancel.is_none()
+        {
+            send_reply(&mut write_half, &DaemonReply::err("refused: that task is over")).await?;
+            continue;
+        }
+
         if matches!(req, ClientRequest::Subscribe) {
             // Stream live DaemonEvents until client disconnects.
             let (mut rx, initial_status, initial_config, initial_overlays, hud_visible) = {
@@ -862,6 +873,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 }
                 st.comp.clone()
             };
+            refresh_windows(shared).await;
             if let Some(why) = shows_a_terminal(&shared.lock().await.wm_state, &action) {
                 return DaemonReply::err(why);
             }
@@ -1042,25 +1054,60 @@ pub(crate) fn is_allowed_window_action(action: &lume_wm::WmAction) -> bool {
     )
 }
 
-/// Whether `known` fits the window by its `app_id` or class, or by the program behind it: both
-/// `foot --app-id=x` and an unnamed window are caught by the second.
-fn window_is(w: &lume_wm::WmWindow, known: fn(&str) -> bool) -> bool {
-    known(&w.app_id)
-        || w.pid > 0
-            && fs::read_link(format!("/proc/{}/exe", w.pid))
-                .is_ok_and(|exe| exe.file_name().is_some_and(|name| known(&name.to_string_lossy())))
+/// The names a window goes by: its `app_id` or class, and the program behind it, since
+/// `foot --app-id=x` chooses the first. `None` when the program cannot be told for sure.
+fn names_of(w: &lume_wm::WmWindow) -> Option<Vec<String>> {
+    let mut names = vec![w.app_id.clone()];
+    if w.pid == 0 {
+        return None;
+    }
+    let exe = fs::read_link(format!("/proc/{}/exe", w.pid)).ok()?;
+    let exe = exe.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+    if runs_others(&exe) {
+        let cmdline = fs::read(format!("/proc/{}/cmdline", w.pid)).ok()?;
+        let args: Vec<_> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect();
+        if args.is_empty() {
+            return None;
+        }
+        // The script or app it runs, by its name and by its folder (`/usr/lib/code/main.js`).
+        for arg in args {
+            let value = if arg.starts_with('-') { arg.split_once('=').map_or("", |(_, v)| v) } else { &arg };
+            names.extend(value.rsplit('/').take(2).filter(|n| !n.is_empty()).map(str::to_string));
+        }
+    }
+    names.push(exe);
+    Some(names)
 }
 
-/// Why the Dive neither clicks nor types in this window, if it is one that runs what it is given.
+/// A program that is only the way another one runs.
+fn runs_others(exe: &str) -> bool {
+    const RUNTIMES: [&str; 18] = [
+        "bwrap", "flatpak-session-helper", "node", "nodejs", "bun", "deno", "sh", "bash", "dash", "zsh", "fish", "env", "gjs",
+        "java", "xdg-terminal-exec", "busybox", "mono", "wine",
+    ];
+    RUNTIMES.contains(&exe) || ["electron", "python", "perl", "ruby", "ld-linux"].iter().any(|p| exe.starts_with(p))
+}
+
+fn is_a_terminal(w: &lume_wm::WmWindow) -> bool {
+    is_terminal(&w.app_id) || names_of(w).is_some_and(|names| names.iter().any(|n| is_terminal(n)))
+}
+
+/// Why the Dive neither clicks nor types in this window: it runs what it is given, or nobody knows
+/// what it is.
 pub(crate) fn hands_off(w: &lume_wm::WmWindow) -> Option<&'static str> {
-    if window_is(w, is_terminal) {
+    let names = names_of(w);
+    let known = names.as_deref().unwrap_or(std::slice::from_ref(&w.app_id));
+    if known.iter().any(|n| is_terminal(n)) {
         Some(TERMINALS_OFF)
+    } else if known.iter().any(|n| commands_agents(n)) {
+        Some(AGENTS_OFF)
     } else {
-        window_is(w, commands_agents).then_some(AGENTS_OFF)
+        names.is_none().then_some(UNKNOWN_PROGRAM)
     }
 }
 
-/// Why a window action is refused when it would bring a terminal up. Putting one away is fine.
+/// Why a window action is refused when it would bring up a terminal, or what may be one. Putting
+/// one away is fine.
 fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static str> {
     use lume_wm::WmAction as A;
     let (A::FocusWindow { id }
@@ -1071,7 +1118,15 @@ fn shows_a_terminal(wm: &WmState, action: &lume_wm::WmAction) -> Option<&'static
     else {
         return None;
     };
-    wm.windows.iter().any(|w| w.id == *id && window_is(w, is_terminal)).then_some(TERMINALS_OFF)
+    wm.windows.iter().filter(|w| w.id == *id).find_map(hands_off).filter(|why| *why != AGENTS_OFF)
+}
+
+/// The windows as they are now, and not as the last event left them.
+async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
+    let comp = { shared.lock().await.comp.clone() };
+    if let Ok(now) = comp.snapshot().await {
+        update_wm_state(&mut *shared.lock().await, now);
+    }
 }
 
 fn command_exists(name: &str) -> bool {
@@ -1243,7 +1298,7 @@ async fn start_prompt_turn(
                     let app_l = w.app_id.to_ascii_lowercase();
                     let title_l = w.title.to_ascii_lowercase();
                     // a terminal whose title says "chrome" is still a terminal
-                    !window_is(w, is_terminal) && match_tokens
+                    !is_a_terminal(w) && match_tokens
                         .iter()
                         .any(|tok| app_l.contains(tok) || title_l.contains(tok))
                 });
@@ -1412,6 +1467,7 @@ async fn start_prompt_turn(
                 config,
                 mode,
                 prompt,
+                turn,
                 cancel_rx,
             )
             .await;
@@ -1432,7 +1488,14 @@ async fn start_prompt_turn(
                 TurnEvent::Step(step) => {
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
+                // Another prompt took over: the controls and the HUD are of that one.
+                TurnEvent::Finished { .. } if st.turns != turn => break,
                 TurnEvent::Finished { ok, summary } => {
+                    if !ok {
+                        // A tool call of the model may be on the screen right now: it ends too, and
+                        // the lease it holds does not come back.
+                        st.halt_motion();
+                    }
                     st.active_cancel = None;
                     st.lease = None;
                     st.status.lease_active = false;
@@ -1465,6 +1528,7 @@ async fn run_claude_skydive_loop(
     config: DiveConfig,
     mode: DiveMode,
     prompt: String,
+    turn: u64,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let mut final_say = String::new();
@@ -1597,6 +1661,7 @@ async fn run_claude_skydive_loop(
                 && is_allowed_window_action(&act)
                 && shared.lock().await.may_act(epoch)
             {
+                refresh_windows(&shared).await;
                 let (comp, terminal) = {
                     let st = shared.lock().await;
                     (st.comp.clone(), shows_a_terminal(&st.wm_state, &act))
@@ -1642,6 +1707,13 @@ async fn run_claude_skydive_loop(
 
     {
         let mut st = shared.lock().await;
+        if st.turns != turn {
+            // Another prompt took over: the controls and the HUD are of that one.
+            return;
+        }
+        if !overall_ok {
+            st.halt_motion();
+        }
         st.active_cancel = None;
         st.lease = None;
         st.status.lease_active = false;
@@ -2070,7 +2142,9 @@ pub(crate) fn input_target(wm: &WmState, config: &DiveConfig, ops: &[DiveInputOp
             .or_else(|| wm.windows.iter().filter(shown).filter(inside).find(|w| w.floating))
             .or_else(|| wm.windows.iter().filter(shown).find(inside));
         // Every point, not only the first: a right click and "paste" runs a command too.
-        if let Some(why) = under.and_then(refused) {
+        // One that floats there may be on top of the focused window.
+        let floating = wm.windows.iter().filter(shown).filter(inside).filter(|w| w.floating).find_map(refused);
+        if let Some(why) = under.and_then(refused).or(floating) {
             return Err(why.into());
         }
         if target.is_none() {
@@ -2871,6 +2945,8 @@ mod tests {
         WmWindow {
             id: id.into(),
             app_id: app.into(),
+            // a program nobody has to look at twice: this test
+            pid: std::process::id(),
             workspace_id: 1,
             x: rect.0,
             y: rect.1,
@@ -2963,8 +3039,96 @@ mod tests {
         assert_eq!(shows_a_terminal(&wm, &A::RestoreWindow { id: "20".into() }), Some(TERMINALS_OFF));
         assert_eq!(shows_a_terminal(&wm, &A::FocusWindow { id: "10".into() }), None);
         assert_eq!(shows_a_terminal(&wm, &A::MinimizeWindow { id: "20".into() }), None);
+
+        // a terminal that floats over the focused browser
+        wm.windows[1].x = 0;
+        wm.windows[1].floating = true;
+        wm.focused_window = Some("10".into());
+        assert!(refused(&wm, &[click(100.0, 100.0, left)]));
         let _ = other.kill();
         let _ = other.wait();
+    }
+
+    #[test]
+    fn a_window_of_an_unknown_program_is_left_alone() {
+        use std::os::unix::process::CommandExt;
+        let held = |pid: u32, app: &str| {
+            let mut w = window("10", app, (0, 0, 800, 600), true);
+            w.pid = pid;
+            hands_off(&w)
+        };
+        // no process, a dead one, and one whose program this user may not read
+        assert_eq!(held(0, "notas"), Some(UNKNOWN_PROGRAM));
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let _ = dead.wait();
+        assert_eq!(held(dead.id(), "notas"), Some(UNKNOWN_PROGRAM));
+        if current_uid() != 0 {
+            assert_eq!(held(1, "notas"), Some(UNKNOWN_PROGRAM));
+        }
+        assert_eq!(held(0, "foot"), Some(TERMINALS_OFF), "a known name still gives the better reason");
+        let wm = |pid: u32| {
+            let mut w = window("10", "notas", (0, 0, 800, 600), true);
+            w.pid = pid;
+            WmState { windows: vec![w], focused_window: Some("10".into()), ..WmState::default() }
+        };
+        let focus = lume_wm::WmAction::FocusWindow { id: "10".into() };
+        assert_eq!(shows_a_terminal(&wm(0), &focus), Some(UNKNOWN_PROGRAM));
+        assert_eq!(input_target(&wm(0), &DiveConfig::default(), &key()), Err(UNKNOWN_PROGRAM.to_string()));
+
+        // behind a runtime, what it runs decides
+        let dir = std::env::temp_dir().join(format!("lume-dived-wrap-{}", std::process::id()));
+        fs::create_dir_all(dir.join("code")).unwrap();
+        for (script, expected) in [("terminator", Some(TERMINALS_OFF)), ("code/main.js", Some(AGENTS_OFF)), ("slides.js", None)] {
+            let path = dir.join(script);
+            fs::write(&path, "sleep 20; :\n").unwrap();
+            let mut app = std::process::Command::new("sh").arg0("sh").arg(&path).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(held(app.id(), "notas"), expected, "{script}");
+            let _ = std::process::Command::new("pkill").args(["-P", &app.id().to_string()]).status();
+            let _ = app.kill();
+            let _ = app.wait();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
+        let (sock, seen) = fake_comp("late", "ok");
+        let shared = acting(&sock);
+        let claude = FakeCli::mute("late");
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "compara os dois projetos".into(), None, None).await.ok);
+        // a tool call of the model, which holds the lease when the time runs out
+        let step = {
+            let shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                let state = Arc::clone(&shared);
+                as_task(&shared, async move {
+                    let lease = take_lease(&state).await.unwrap();
+                    while state.lock().await.active_cancel.is_some() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    return_lease(&state, Some(lease)).await;
+                    dispatch_ops(&state, &key()).await
+                })
+                .await
+            })
+        };
+        let summary = loop {
+            if let DaemonEvent::TurnFinished { ok, summary } = events.recv().await.unwrap() {
+                assert!(!ok);
+                break summary;
+            }
+        };
+        assert_eq!(summary, crate::engine::NO_ANSWER);
+        assert!(step.await.unwrap().unwrap_err().contains("stopped by the user"));
+        let st = shared.lock().await;
+        assert!(st.lease.is_none() && !st.status.lease_active);
+        assert_eq!(inputs(&seen), 0);
     }
 
     #[test]

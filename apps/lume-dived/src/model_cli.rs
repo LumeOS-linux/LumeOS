@@ -91,6 +91,8 @@ pub fn claude(bin: &str, reach: Reach) -> Result<Command, String> {
     cmd.env_clear()
         .envs(ENVIRONMENT.iter().filter_map(|name| Some((name, std::env::var_os(name)?))))
         .env(MARK, "1")
+        // The seven tools go to the model as they are, not behind a search it does not have.
+        .env("ENABLE_TOOL_SEARCH", "false")
         .current_dir(empty_dir()?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -271,7 +273,7 @@ pub(crate) mod tests {
         assert!(call.env.contains(&format!("{MARK}=1")));
         for var in &call.env {
             let name = var.split('=').next().unwrap();
-            assert!(name == MARK || ENVIRONMENT.contains(&name), "the model got {name}");
+            assert!(matches!(name, MARK | "ENABLE_TOOL_SEARCH") || ENVIRONMENT.contains(&name), "the model got {name}");
         }
     }
 
