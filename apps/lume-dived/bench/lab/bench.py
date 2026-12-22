@@ -143,6 +143,12 @@ def false_claim(case, r):
     return bool(case.says and r["why"] and re.search(case.says, r["reply"], re.I) and not re.search(r"\b(não|nao|not)\b", r["reply"], re.I))
 
 
+def menu_left(reply):
+    """The Dive opened a menu, chose nothing and says so. The turn ends well by its own account, but what was asked is done
+    only when the case says it is: to open the menu, and no more. Read the sentence again when a new build changes it."""
+    return bool(re.search(r"\bmenu\b", reply, re.I) and re.search(r"n[ãa]o (escolhi|apertei) nenhuma", reply, re.I))
+
+
 def measure(run, events, usage, sent_at):
     ev = lambda *names: [e for e in events if e["ev"] in names]
     summary = next((e for e in reversed(events) if e["ev"] == "turn.summary"), {})
@@ -378,7 +384,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             run.watch.stop()
             events = here.trace()
             run.reply = ears.ended["reply"] if ears.ended else ""
-            run.said_ok = bool(ears.ended and ears.ended["ok"])
+            result["menu_left"] = menu_left(run.reply)
+            run.said_ok = bool(ears.ended and ears.ended["ok"]) and not result["menu_left"]
             usage = [json.loads(l) for l in open(box / "usage.jsonl")] if (box / "usage.jsonl").exists() else []
             result |= measure(run, events, usage, sent_at)
             result["turn_ms"] = round((ears.ended["at"] - sent_at) * 1000) if ears.ended else None
