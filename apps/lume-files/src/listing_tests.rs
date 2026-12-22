@@ -21,6 +21,8 @@ use super::*;
 struct Look {
     pane: Option<(Id, Rectangle, Vector)>,
     texts: Vec<(String, Rectangle)>,
+    /// The "Loading…" and "Empty" rows.
+    notes: Vec<(String, Rectangle)>,
     /// The items lit by the pointer (or still fading), by name.
     lit: Vec<String>,
     is_lit: bool,
@@ -54,6 +56,9 @@ impl Operation for Reader<'_> {
     }
 
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+        if matches!(text, "Loading…" | "Empty") {
+            self.0.notes.push((text.to_string(), bounds));
+        }
         if text.starts_with("Item ") {
             self.0.texts.push((text.to_string(), bounds));
             if std::mem::take(&mut self.0.is_lit) {
@@ -215,7 +220,11 @@ impl Sim {
     /// Every item the pane shows is there, where it should be.
     fn check(&mut self) {
         let look = self.look();
-        let (_, pane, offset) = look.pane.expect("the listing");
+        let Some((_, pane, offset)) = look.pane else {
+            let tab = self.app.tab();
+            let (items, visible) = (tab.items.len(), tab.visible.len());
+            panic!("frame {}: no listing (tab {}, {items} items, {visible} shown, loading: {})", self.frames, tab.id, tab.loading);
+        };
         let there: std::collections::HashMap<&str, f32> =
             look.texts.iter().map(|(t, b)| (t.as_str(), b.y - offset.y)).collect();
         self.frames += 1;
@@ -227,11 +236,14 @@ impl Sim {
             // Rows between two places: next to each other all the same, from
             // the top of the pane to its end or the listing's.
             let pitch = eff.row_h;
-            let mut ys: Vec<f32> = look.texts.iter().map(|(_, b)| b.y - offset.y - pane.y).collect();
-            ys.retain(|y| (-pitch..pane.height + pitch).contains(y));
-            ys.sort_by(f32::total_cmp);
-            let gap = ys.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max);
-            assert!(gap < 1.5 * pitch, "frame {}: a gap of {gap} px while a folder moves", self.frames);
+            let mut rows: Vec<(f32, &str)> =
+                look.texts.iter().chain(&look.notes).map(|(t, b)| (b.y - offset.y - pane.y, t.as_str())).collect();
+            rows.retain(|(y, _)| (-pitch..pane.height + pitch).contains(y));
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some(w) = rows.windows(2).find(|w| w[1].0 - w[0].0 >= 1.5 * pitch) {
+                panic!("frame {}: a gap between {:?} and {:?} while a folder moves (rows of {pitch})", self.frames, w[0], w[1]);
+            }
+            let ys: Vec<f32> = rows.iter().map(|r| r.0).collect();
             assert!(ys[0] < inset + 3.0 * pitch && ys[ys.len() - 1] > pane.height - 1.5 * pitch, "frame {}: {ys:?}", self.frames);
             return;
         }
@@ -285,21 +297,26 @@ fn no_holes(view: View, n: usize) {
             sim.frame();
         }
     }
-    // The scrollbar's thumb, from end to end in 10 moves, then shaken.
-    sim.key(Named::Home);
+    // The scrollbar's thumb, from end to end in 10 moves, then shaken. From the
+    // end: at the top it is under the toolbar.
+    sim.key(Named::End);
     for _ in 0..3 {
         sim.frame();
     }
     let pane = sim.look().pane.unwrap().1;
     let x = pane.x + pane.width - 5.0;
-    let y = |k: f32| pane.y + 12.0 + k * (pane.height - 40.0);
-    sim.point(x, y(0.0));
+    let bottom = sim.offset();
+    let y = |k: f32| pane.y + 12.0 + k * (pane.height - 24.0);
+    sim.point(x, y(1.0));
     sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
-    for k in (0..=10).chain([2, 9, 0, 10, 5]) {
+    let mut seen = Vec::new();
+    for k in (0..=10).rev().chain([2, 9, 0, 10, 5]) {
         sim.point(x, y(k as f32 / 10.0));
         sim.frame();
+        seen.push(sim.offset());
     }
-    assert!(sim.offset() > 1000.0, "the thumb scrolled to {}", sim.offset());
+    assert!(seen[0] > 0.95 * bottom && seen[10] < 0.05 * bottom, "the thumb went through {seen:?} of {bottom}");
+    assert!((0.3..0.7).contains(&(seen[15] / bottom)), "the thumb went through {seen:?} of {bottom}");
     sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
     sim.point(500.0, 400.0);
     // The keyboard, from one end to the other.
@@ -669,7 +686,11 @@ fn the_thumbnails_are_of_what_is_near() {
     // Many groups of one: rows far from full.
     for i in 0..26u8 {
         let letter = char::from(b'A' + i);
-        photos.push(tab::tests::fake_item(&format!("/tmp/{letter}.png"), &format!("{letter}.png"), false, 1, "image/png"));
+        let mut photo = tab::tests::fake_item(&format!("/tmp/{letter}.png"), &format!("{letter}.png"), false, 1, "image/png");
+        // Only a real file has a thumbnail.
+        let metadata = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+        photo.metadata = cosmic_files::item::ItemMetadata::Path { metadata, children_opt: None };
+        photos.push(photo);
     }
     let mut sim = Sim::unchecked(View::Grid, photos);
     sim.app.tab_mut().set_group(groups::GroupBy::Name);
