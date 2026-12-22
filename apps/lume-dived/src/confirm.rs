@@ -49,8 +49,9 @@ pub const SAID_NO: &str = "refused: the user said no. It was not done; do not tr
 pub const NOT_ASKED: &str = "refused: this needs the user's yes on the HUD, and nobody asked for it. It was not done";
 pub const NO_ANSWER: &str = "refused: the user did not answer in time. It was not done; do not try it another way. Tell them: \
      \"Não fiz: faltou a sua resposta.\"";
-pub const NO_HUD: &str = "refused: only the user can allow this, on the HUD, and the HUD is not on the screen. It was not done; do not \
-     try it another way: tell the user to open Lume Dive or to do it";
+/// Begins like the refusals of what nobody is asked about: without a HUD this is one of them.
+pub const NO_HUD: &str = "refused: this is for the user to press, or to allow on the HUD, and the HUD is not on the screen. It was \
+     not done; do not try it another way: tell the user to open Lume Dive or to do it";
 pub const ENOUGH: &str = "refused: the user was already asked twice in this request. It was not done and they are not asked again; do not \
      try it another way: stop here and tell them what is left for them to do";
 pub const TOO_LONG: &str = "refused: the name of the target is too long to show to the user whole. It was not done; do not try it another way";
@@ -364,7 +365,8 @@ pub struct Yes(Subject);
 
 impl Yes {
     pub fn covers(&self, now: &Subject) -> bool {
-        self.0 == *now
+        // Whether another one has the same name only decides what is shown.
+        Subject { alike: now.alike, ..self.0.clone() } == *now
     }
 }
 
@@ -401,7 +403,7 @@ where
         let mut questions = 0;
         let mut yes: Option<Yes> = None;
         loop {
-            let now = match Box::pin(attempt(yes.take())).await? {
+            let mut now = match Box::pin(attempt(yes.take())).await? {
                 Try::Done(done) => return Ok(done),
                 Try::Asks(now) => now,
             };
@@ -413,6 +415,8 @@ where
                 if !now.is_still(was) || questions == 2 {
                     return Err(CHANGED.into());
                 }
+                // What stands around it may be all that changed, and the same words again would not tell.
+                now.alike = true;
             }
             yes = Some(ask(shared, &now).await?);
             questions += 1;
