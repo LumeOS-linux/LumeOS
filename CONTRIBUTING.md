@@ -40,6 +40,7 @@ LumeOS/
 │   ├── lume-files/          # Native File Manager + XDG Desktop Portal
 │   ├── lume-term/           # GPU Terminal
 │   ├── lume-edit/           # Text Editor
+│   ├── lume-mirror/         # Phone Mirroring
 │   ├── lume-player/         # Media Player
 │   ├── lume-viewer/         # Image Viewer
 │   └── lume-calc/           # Scientific & unit calculator

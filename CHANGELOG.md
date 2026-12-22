@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Phone Mirroring (`lume-mirror`)**: an Android phone's screen in a window of its own shape, with pointer, touch, keyboard and rotation, by adb: over the cable, or the network if adb is on it. Picture and input are encrypted with keys made for each session. The phone stops sending while the window is hidden. It takes the place of `scrcpy` in Settings > Devices and in the top bar's phone page.
+
+### Removed
+
+- `lume-sidecar mirror` no longer has a renderer of its own: it starts `lume-mirror`. Its `--relay`, `--relay-url`, `--max-size`, `--screen-off` and `--new-display` options are gone.
+
 ## [0.1.0-alpha] - 2026-12-14
 
 ### Added
