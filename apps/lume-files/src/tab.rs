@@ -2026,7 +2026,8 @@ impl Tab {
 
     /// The rubber band is over `hit`.
     pub fn move_marquee(&mut self, hit: &[usize], ctrl: bool, shift: bool) {
-        let base = self.marquee_places();
+        // A plain one starts over: what was selected does not count.
+        let base = if ctrl || shift { self.marquee_places() } else { BTreeSet::new() };
         self.apply_marquee(&base, hit, ctrl, shift);
     }
 

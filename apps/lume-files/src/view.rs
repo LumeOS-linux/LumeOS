@@ -1171,7 +1171,7 @@ fn grid<'a>(
             rows = rows.push(group_header(&head.label));
         }
         let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
-        let cell_h = at.top(r + 1) - at.top(r) - gap;
+        let cell_h = grid_row_h(tab, &at, &starts, r);
         let mut row = widget::row::with_capacity(columns).spacing(GRID_GAP);
         for (c, &i) in tab.visible[first..end].iter().enumerate() {
             let pos = first + c;

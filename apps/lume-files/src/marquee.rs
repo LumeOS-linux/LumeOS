@@ -741,6 +741,12 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             // A drag of ours that never told how it ended.
             state.own = None;
         }
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_)) | Event::Window(window::Event::Unfocused)
+        ) {
+            state.pressed = None;
+        }
 
         if !self.enabled {
             if matches!(state.phase, Phase::Active { .. }) {

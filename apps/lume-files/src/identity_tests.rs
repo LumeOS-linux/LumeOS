@@ -42,6 +42,8 @@ impl clipboard::Clipboard for Board {
 struct Look {
     pane: Option<(Rectangle, Vector)>,
     names: Vec<(String, Rectangle)>,
+    /// The groups' headers.
+    heads: Vec<(String, Rectangle)>,
 }
 
 struct Reader<'l>(&'l mut Look, Id);
@@ -65,8 +67,12 @@ impl Operation for Reader<'_> {
     }
 
     fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
-        if text.starts_with("Item ") {
+        // The names the tests give: "Item 012", or "A 1" in the group "A".
+        let letter = text.chars().next().is_some_and(|c| c.is_ascii_uppercase());
+        if text.starts_with("Item ") || (letter && text.len() == 3 && text.as_bytes()[1] == b' ') {
             self.0.names.push((text.to_string(), bounds));
+        } else if letter && text.len() == 1 {
+            self.0.heads.push((text.to_string(), bounds));
         }
     }
 }
@@ -85,7 +91,7 @@ struct Sim {
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
-const SIZE: Size = Size::new(1000.0, 700.0);
+const SIZE: Size = Size::new(1000.0, 1000.0);
 
 impl Drop for Sim {
     fn drop(&mut self) {
@@ -202,10 +208,15 @@ impl Sim {
         self.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
     }
 
-    /// The items wholly in sight, each with a point on its name.
-    fn shown(&mut self) -> Vec<(String, Point)> {
+    fn look(&mut self) -> Look {
         let (mut look, id) = (Look::default(), self.app.tab().scroll_id.clone());
         self.ui(|ui, renderer, _| ui.operate(renderer, &mut Reader(&mut look, id)));
+        look
+    }
+
+    /// The items wholly in sight, each with a point on its name.
+    fn shown(&mut self) -> Vec<(String, Point)> {
+        let look = self.look();
         let (pane, offset) = look.pane.expect("the listing");
         let top = pane.y + self.app.header_h() + 40.0;
         look.names
@@ -475,28 +486,191 @@ fn a_double_click_is_on_one_file() {
     assert_eq!(sim.app.tab().location.path_opt(), Some(&sim.dir.join(name(10))));
 }
 
-/// A rubber band over a group's header alone catches none of the row above.
+/// Four groups of two, as they are drawn: the pane, the headers and the names.
+fn grouped(view: View, folders: bool) -> (Sim, Look) {
+    let mut sim = Sim::new(view, folders);
+    sim.app.tab_mut().set_group(groups::GroupBy::Name);
+    let few: Vec<String> = ["A 1", "A 2", "B 1", "B 2", "C 1", "C 2", "D 1", "D 2"].map(String::from).to_vec();
+    sim.scan(&few);
+    sim.frame();
+    let look = sim.look();
+    let heads: Vec<&str> = look.heads.iter().map(|(head, _)| head.as_str()).collect();
+    assert_eq!((heads, look.names.len()), (vec!["A", "B", "C", "D"], 8), "{view:?}");
+    let (pane, offset) = look.pane.unwrap();
+    assert_eq!(offset.y, 0.0);
+    assert!(look.names.iter().all(|(_, b)| b.y + b.height < pane.y + pane.height), "{view:?}: not all in sight");
+    (sim, look)
+}
+
+/// A rubber band over a group's header alone catches none of the rows around
+/// it, and over a name that one: where they are drawn, not where they are
+/// worked out to be.
 #[test]
 fn a_rubber_band_over_a_header_selects_nothing() {
     for view in [View::List, View::Grid] {
-        let mut sim = Sim::new(view, false);
-        sim.app.tab_mut().set_group(groups::GroupBy::Name);
-        let few: Vec<String> = ["A 1", "A 2", "B 1", "B 2"].map(String::from).to_vec();
-        sim.scan(&few);
+        let (sim, look) = grouped(view, false);
+        let pane = look.pane.unwrap().0;
         let (eff, w, inset) = (sim.app.effective_layout(), sim.app.content_w(), sim.app.header_h());
-        let tab = sim.app.tab();
-        assert_eq!(tab.groups.len(), 2, "{view:?}");
-        let first = tab.groups[1].at;
-        let row = match view {
-            View::List => first,
-            View::Grid => tab.grid_row_starts(view::grid_columns(&eff, w)).iter().position(|&s| s == first).unwrap(),
+        let over = |b: &Rectangle| {
+            // All of the header's height but its edges.
+            let y = b.y + b.height / 2.0 - pane.y;
+            let strip = Rectangle::new(Point::new(0.0, y - 11.0), Size::new(w, 22.0));
+            view::items_in_rect(sim.app.tab(), &eff, w, inset, strip)
         };
-        // The list starts under its column titles, 24 px tall.
-        let top = inset + view::rows(tab, &eff, w).top(row) + if view == View::List { 24.0 } else { 0.0 };
-        let head = Rectangle::new(Point::new(0.0, top - view::GROUP_HEADER_H + 4.0), Size::new(w, view::GROUP_HEADER_H - 8.0));
-        assert_eq!(view::items_in_rect(tab, &eff, w, inset, head), Vec::<usize>::new(), "{view:?}");
-        // Down to the first row under it: only that one.
-        let more = Rectangle { height: view::GROUP_HEADER_H + 10.0, ..head };
-        assert_eq!(view::items_in_rect(tab, &eff, w, inset, more), [2, 3][..if view == View::List { 1 } else { 2 }], "{view:?}");
+        let caught: Vec<_> = look.heads.iter().map(|(head, b)| (head.as_str(), over(b))).collect();
+        assert_eq!(caught, ["A", "B", "C", "D"].map(|head| (head, vec![])), "{view:?}");
+        for (name, b) in &look.names {
+            let at = Point::new(b.x + 10.0 - pane.x, b.y + b.height / 2.0 - pane.y);
+            let hit = view::items_in_rect(sim.app.tab(), &eff, w, inset, Rectangle::new(at, Size::new(1.0, 1.0)));
+            assert_eq!(hit, [sim.pos(name)], "{view:?}: {name}");
+        }
+    }
+}
+
+/// In every group, what is dragged is the item under the pointer.
+#[test]
+fn a_drag_in_any_group_takes_what_is_under_it() {
+    for view in [View::List, View::Grid] {
+        let (mut sim, look) = grouped(view, false);
+        let mut taken = Vec::new();
+        for (name, b) in &look.names {
+            let at = Point::new(b.x + 10.0, b.y + b.height / 2.0);
+            sim.press(at);
+            sim.point(Point::new(at.x + 20.0, at.y));
+            taken.push((name.clone(), std::mem::take(&mut sim.board.0)));
+            sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+            sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        }
+        let want: Vec<_> = look.names.iter().map(|(name, _)| (name.clone(), vec![vec![name.clone()]])).collect();
+        assert_eq!(taken, want, "{view:?}");
+    }
+}
+
+/// And what is dropped goes into the folder under the pointer.
+#[test]
+fn a_drop_in_any_group_goes_into_what_is_under_it() {
+    for view in [View::List, View::Grid] {
+        let (mut sim, look) = grouped(view, true);
+        let over = Over::new(&mut sim);
+        let mut went = Vec::new();
+        for (name, b) in &look.names {
+            over.at(&mut sim, Point::new(b.x + 10.0, b.y + b.height / 2.0));
+            over.let_go(&mut sim);
+            went.push((name.clone(), over.data(&mut sim)));
+        }
+        let want: Vec<_> = look.names.iter().map(|(name, _)| (name.clone(), sim.folder(name))).collect();
+        assert_eq!(went, want, "{view:?}");
+    }
+}
+
+/// Another tab, of the same folder, comes between the press and the motion:
+/// the press was not on it.
+#[test]
+fn a_press_in_one_tab_drags_nothing_in_another() {
+    let mut sim = Sim::new(View::List, false);
+    let (_, at) = sim.middle();
+    sim.press(at);
+    let _ = {
+        let _in = sim._tokio.enter();
+        sim.app.new_tab(Location::Path(sim.dir.clone()), Vec::new())
+    };
+    sim.app.tab_mut().view = View::List;
+    let all: Vec<String> = (0..200).map(name).collect();
+    sim.scan(&all);
+    sim.frame();
+    sim.point(Point::new(at.x + 20.0, at.y));
+    assert!(sim.board.0.is_empty(), "{:?}", sim.board.0);
+}
+
+/// The tab goes to another folder under a drag that stands still.
+#[test]
+fn a_drop_does_nothing_when_the_place_changed_under_it() {
+    for view in [View::List, View::Grid] {
+        for on_folder in [true, false] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let (inside, at) = sim.middle();
+            // Onto a folder, or beside the names: into the folder shown.
+            let at = if on_folder { at } else { Point::new(996.0, at.y) };
+            over.at(&mut sim, at);
+            let there = sim.dir.join(&inside);
+            let _ = sim.app.tab_mut().go(Location::Path(there));
+            let others: Vec<String> = (200..400).map(name).collect();
+            sim.scan(&others);
+            sim.frame();
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), None, "{view:?}, on a folder: {on_folder}");
+        }
+    }
+}
+
+/// Two names that show alike, and differ in bytes that are no text.
+#[test]
+fn names_that_differ_in_bytes_alone_are_two_files() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut sim = Sim::new(View::List, false);
+    let odd = |byte: u8| std::ffi::OsStr::from_bytes(&[b'I', b't', b'e', b'm', b' ', byte]).to_owned();
+    let mut listing = vec![name(0), name(1)];
+    listing.extend(["Item \u{fffd}".to_string(), "Item \u{fffd}".to_string()]);
+    sim.scan(&listing);
+    let dir = sim.dir.clone();
+    for (item, byte) in sim.app.tab_mut().items[2..].iter_mut().zip([0xfe, 0xff]) {
+        item.location_opt = Some(Location::Path(dir.join(odd(byte))));
+    }
+    sim.frame();
+    let at: Vec<Point> = sim.look().names.iter().filter(|(n, _)| n.contains('\u{fffd}')).map(|(_, b)| {
+        Point::new(b.x + 10.0, b.y + b.height / 2.0)
+    }).collect();
+    assert_eq!(at.len(), 2);
+    let path_at = |sim: &Sim, k: usize| {
+        let tab = sim.app.tab();
+        let odd: Vec<PathBuf> = (0..4).filter_map(|p| tab.path_at(p)).filter(|p| p.to_str().is_none()).collect();
+        odd[k].clone()
+    };
+    for (k, at) in at.iter().enumerate() {
+        let path = path_at(&sim, k);
+        sim.press(*at);
+        sim.point(Point::new(at.x + 20.0, at.y));
+        let byte = *path.as_os_str().as_bytes().last().unwrap();
+        assert_eq!(sim.board.0, [vec![format!("Item %{byte:02X}")]]);
+        sim.board.0.clear();
+        sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
+        assert_eq!(sim.app.tab().selected_paths(), [path]);
+        // The first click of a double click on the other one is not one.
+        sim.app.last_click = None;
+    }
+}
+
+/// Links are followed to where they lead, and what is gone stays behind.
+#[test]
+fn a_drop_on_a_link_goes_where_the_link_leads() {
+    use std::os::unix::fs::symlink;
+    let sim = Sim::new(View::List, false);
+    let d = sim.dir.clone();
+    for folder in ["from", "to"] {
+        std::fs::create_dir(d.join(folder)).unwrap();
+    }
+    for file in ["a", "b"] {
+        std::fs::write(d.join("from").join(file), b"x").unwrap();
+    }
+    symlink(d.join("to"), d.join("to-folder")).unwrap();
+    symlink(d.join(name(0)), d.join("to-file")).unwrap();
+    symlink(d.join("nowhere"), d.join("broken")).unwrap();
+    symlink(d.join("from"), d.join("home")).unwrap();
+    let plan = |to: &str, files: &[&str]| {
+        let paths = files.iter().map(|f| d.join("from").join(f)).collect();
+        match dnd::plan(&dnd::DropTo::Folder(d.join(to)), dnd::Dropped { paths, mods: None }, DndAction::Move) {
+            None => Vec::new(),
+            Some(dnd::Plan::Op(cosmic_files::operation::Operation::Move { paths, .. })) => paths,
+            Some(other) => panic!("{other:?}"),
+        }
+    };
+    let from = |f: &str| d.join("from").join(f);
+    assert_eq!(plan("to-folder", &["a", "b"]), [from("a"), from("b")]);
+    // One of them is gone by now: the other goes.
+    assert_eq!(plan("to-folder", &["a", "gone"]), [from("a")]);
+    assert!(plan("to-folder", &["gone"]).is_empty());
+    for to in ["to-file", "broken", "home"] {
+        assert!(plan(to, &["a", "b"]).is_empty(), "{to}");
     }
 }
