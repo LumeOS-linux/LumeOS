@@ -36,6 +36,7 @@ class LumeForegroundService : Service() {
         }
 
         app.connectionManager.start()
+        app.universal.start()
         if (app.runsRoutines) app.routines.engine.start()
 
         scope.launch {

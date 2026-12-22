@@ -184,6 +184,11 @@ class ShizukuManager(private val context: Context) {
             }
         }
 
+    /** The input of a new `hid -` at uid 2000, or null; blocking. */
+    fun openHid(): android.os.ParcelFileDescriptor? = runCatching {
+        kotlinx.coroutines.runBlocking { ensureBound() }.getOrThrow().openHid()
+    }.getOrNull()
+
     suspend fun btListJson(): Result<String> = withContext(Dispatchers.IO) {
         ensureBound().mapCatching { it.btListJson() }
     }

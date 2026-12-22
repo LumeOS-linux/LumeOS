@@ -74,9 +74,9 @@ internal fun HomeScreen(ui: LumeUi, act: LumeActions, wide: Boolean) {
                     ) { act.open(Page.CLIPBOARD) }
                     LumeTile(
                         LumeSection.UNIVERSAL, "Controle universal",
-                        if (ui.dragAllowed) "Arrasto permitido" else "Permita o arrasto",
-                        Modifier.weight(1f).fillMaxHeight(), act::allowDrag,
-                    )
+                        ui.universal.say(),
+                        Modifier.weight(1f).fillMaxHeight(),
+                    ) { act.open(Page.UNIVERSAL) }
                 }
                 HeadsetCard(ui, act)
                 if (wide) DisplaySummary(ui, act) else ScreenOffSummary(ui, act)
