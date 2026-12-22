@@ -288,6 +288,9 @@ fn option_row<'a>(
     spin: u8,
 ) -> Element<'a, Msg> {
     let glyph_color = if active { Color::WHITE } else { look.fg };
+    // On the popups' material the disc is the material's (`kit::disc`, as the Control Center's):
+    // `look.pill` there is a light veil, and made opaque it was a white disc under a white glyph.
+    let glass = look.glass.is_some();
     let disc_bg = if active { look.accent } else { Color { a: 1.0, ..look.pill } };
     let disc_edge = look.card.edge;
     let glyph: Element<'a, Msg> = match icon {
@@ -301,14 +304,16 @@ fn option_row<'a>(
         .center_x(28)
         .center_y(28)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(disc_bg.into()),
+            // On the glass the disc's relief is under it.
+            background: (!glass).then(|| disc_bg.into()),
             border: Border {
                 radius: 14.0.into(),
-                width: if active { 0.0 } else { 1.0 },
-                color: if active { Color::TRANSPARENT } else { disc_edge },
+                width: if active || glass { 0.0 } else { 1.0 },
+                color: if active || glass { Color::TRANSPARENT } else { disc_edge },
             },
             ..Default::default()
         })));
+    let disc = kit::disc(look, 14.0, active.then_some(look.accent), disc);
 
     let labels = widget::column::with_children(vec![
         text(label)

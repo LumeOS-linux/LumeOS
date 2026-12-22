@@ -438,8 +438,9 @@ impl Surface for Wifi {
 
 impl Wifi {
     fn password_modal<'a>(&'a self, look: &Look, ssid: &'a str, busy: bool) -> Element<'a, Msg> {
-        // Decision surface stays opaque (`Theme.modalBg`: solid pill tone).
-        let modal_bg = Color { a: 1.0, ..look.pill };
+        // Decision surface stays opaque (`Theme.modalBg`: solid pill tone). On the popups' material
+        // the pill is a light veil, white once opaque: there the card's own gray, opaque.
+        let modal_bg = if look.glass.is_some() { Color { a: 1.0, ..look.card.bg } } else { Color { a: 1.0, ..look.pill } };
 
         let pw_input = text_input("Password", &self.password)
             .id(WidgetId::new(PW_INPUT_ID))
