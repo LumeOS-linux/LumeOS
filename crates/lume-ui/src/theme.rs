@@ -14,7 +14,8 @@
 //! - the shell opacity knob: settings.json `shell_opacity`;
 //! - the popups' material (F70): settings.json `popup_transparency`, with
 //!   `blur_enabled` (without blur lume-comp has no glass for it), and only
-//!   when the running lume-comp has it (`tone::material_confirmed`).
+//!   when the running lume-comp has it (`tone::material_confirmed`);
+//! - the tokens tried out live: `[tokens]` of tuning.toml ([`crate::tokens`]).
 //!
 //! Live by inotify on the two folders (a write replaces the file), on a
 //! thread asleep at rest: no polling.
@@ -104,6 +105,7 @@ pub fn settings() -> Option<serde_json::Value> {
 
 /// The inputs now.
 pub fn read() -> Inputs {
+    crate::tokens::start();
     // So that `strings` on any program says which tokens it was built with.
     std::hint::black_box(lume_tokens::values::STAMP);
     let settings = settings();
@@ -156,7 +158,11 @@ fn stream() -> impl cosmic::iced::futures::Stream<Item = Palette> {
     stream_watching(mode_dir(), settings_path())
 }
 
-fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futures::Stream<Item = Palette> {
+/// For the tests: the palettes that these two files, and the tuning.toml
+/// beside the second, make.
+#[doc(hidden)]
+pub fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futures::Stream<Item = Palette> {
+    let tuning = settings.with_file_name("tuning.toml");
     cosmic::iced::stream::channel(4, async move |mut out| {
         let mut last = current();
         let mut last_scale = crate::saved_text_scale();
@@ -194,6 +200,8 @@ fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::futur
                 crate::text::set_scale(s);
                 cosmic::font::set_text_scale(s * 13.0 / 14.0);
             }
+            // A new set makes another palette, even with the same colours.
+            crate::tokens::refresh(&tuning);
             // The app's sidebar follows it too, without a watch of its own.
             let sidebar_changed = crate::sidebar::is_outdated();
             let now = current();
@@ -217,8 +225,9 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fs::inotify;
     let settings_dir = settings.parent().map(PathBuf::from).unwrap_or_default();
-    let wanted: [(PathBuf, OsString); 2] = [
+    let wanted: [(PathBuf, OsString); 3] = [
         (mode.to_path_buf(), OsString::from("is_dark")),
+        (settings_dir.clone(), OsString::from("tuning.toml")),
         (settings_dir, settings.file_name().map(|n| n.to_os_string()).unwrap_or_default()),
     ];
     let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK)?;

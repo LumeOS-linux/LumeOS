@@ -5,7 +5,9 @@
 //! Above the ceiling fails. Below it only says so, so that two branches of
 //! the same crate never fight over the number: whoever merges lowers it, with
 //! `cargo test -p lume-ui --test ceilings -- --ignored --nocapture lower_the_ceilings`
-//! (it only lowers). To read the whole list:
+//! (it only lowers). A branch opened before this test came to main may raise
+//! its crate's once, by hand, in the merge's commit, with the count and why.
+//! To read the whole list:
 //! `cargo test -p lume-ui --test ceilings -- --nocapture`.
 //!
 //! What counts, once each:
@@ -35,9 +37,10 @@ use std::path::PathBuf;
 use source::hand::{Finding, Kind, Names, makers, scan};
 use source::{rust_files, workspace};
 
-/// The tokens themselves: the text styles and the SF Symbols, which set
-/// their size and weight from a style.
-const TOKENS: [(&str, &[Kind]); 2] = [
+/// The tokens themselves: their file's reader, the text styles, and the SF
+/// Symbols, which set their size and weight from a style.
+const TOKENS: [(&str, &[Kind]); 3] = [
+    ("crates/lume-tokens/", &Kind::ALL),
     ("crates/lume-ui/src/text.rs", &[Kind::Letter]),
     ("crates/lume-ui/src/symbol/", &[Kind::Letter]),
 ];
@@ -182,7 +185,7 @@ fn values_by_hand_stay_under_their_ceilings() {
     }
     let mut message = String::new();
     for (krate, kind, n, max) in &over {
-        message += &format!("\n{krate}: {n} {kind} by hand, over its ceiling of {max}. Take a token of lume_ui; all of them:\n");
+        message += &format!("\n{krate}: {n} {kind} by hand, over its ceiling of {max}. Take a token of lume_ui (a branch older than this test: see the top of tests/ceilings.rs); all of them:\n");
         for f in found.iter().filter(|f| crate_of(&f.file) == krate && f.kind.name() == *kind) {
             message += &format!("  {}:{}: {}\n", f.file, f.line, f.code);
         }
