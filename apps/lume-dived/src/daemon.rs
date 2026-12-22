@@ -10023,7 +10023,7 @@ pub(crate) mod tests {
             assert!(shared.lock().await.lease.is_some() && acquired(&seen) == 1, "{id}");
         }
         // a scroll stops there, and says that nobody knows how far it went
-        for (id, ends, words) in [("unsure-scroll", crate::glide::APP_DID_NOT_CONFIRM, APP_IS_SLOW), ("unsure-scroll-hand", "unless they ask", INTERRUPTED)] {
+        for (id, ends, words) in [("unsure-scroll", crate::glide::APP_DID_NOT_CONFIRM, APP_IS_SLOW), ("unsure-scroll-hand", "unless they ask", "você retomou o controle")] {
             let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
             let shared = acting(&sock);
             let reach = crate::glide::Reach::By { dx: 0.0, dy: 600.0 };
