@@ -43,7 +43,7 @@ use crate::actions::{
     scene_for_lookup, scene_now, shortcut,
 };
 use crate::aim::VisionAimer;
-use crate::capture::{CapturedFrame, Arrivals, ScreenCache, Sight, picture_of_now, still_shareable};
+use crate::capture::{CapturedFrame, Arrivals, Moved, ScreenCache, Sight, picture_of_now, still_shareable};
 use crate::engine::{ExecutionTier, TurnEvent, run_subscription_turn};
 use crate::eleven_realtime::{
     LiveVoiceEvent, RealtimeToolCall, RealtimeToolResult, SessionInput, View, run_eleven_realtime_loop,
@@ -789,14 +789,10 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
         }
     };
     let mut flag = std::pin::pin!(flag);
-    let comp = shared.lock().await.comp.clone();
     // A session bus that takes long holds nobody up for longer than this.
-    let (seen, flagged) = tokio::join!(comp.snapshot(), tokio::time::timeout(Duration::from_secs(2), &mut flag));
+    let (_, flagged) = tokio::join!(refresh_windows(shared), tokio::time::timeout(Duration::from_secs(2), &mut flag));
     let (pool, aimer, config) = {
-        let mut st = shared.lock().await;
-        if let Ok(snap) = seen {
-            update_wm_state(&mut st, snap);
-        }
+        let st = shared.lock().await;
         st.awake.send_replace(true);
         (st.worker_pool.clone(), st.aimer.clone(), st.config.clone())
     };
@@ -2684,7 +2680,8 @@ async fn start_prompt_turn(
                 st.broadcast_status();
                 let status = st.status.clone();
                 // It is for the window of when the user asked, however long the controls take.
-                let began = in_front(&st.wm_state).map(Pinned::at);
+                // An older state does not tell which: then the first step reads it.
+                let began = in_front(&st.wm_state).filter(|_| focus_read).map(Pinned::at);
                 drop(st);
                 // A slow scroll takes a while, so the caller does not wait for it.
                 let owned = Arc::clone(shared);
@@ -4398,12 +4395,15 @@ async fn run_plan_steps(shared: &Arc<Mutex<SharedState>>, ops: &[serde_json::Val
 
 /// The picture for the next look. Tests get a blank one: they never photograph the screen.
 ///
-/// While the user moves a window there is nothing to aim at, so it waits for them, and asks no model meanwhile.
+/// While the user moves the window in front there is nothing to aim at, so it waits for them, and asks no model
+/// meanwhile. Another window only holds it up when `aims`: a click went nowhere for it. To read, one picture will do,
+/// and lume-comp that does not answer is not waited for.
 async fn picture_now(
     comp: &LumeCompBackend,
     arrivals: &Arrivals,
     wm: &WmState,
     config: &DiveConfig,
+    aims: Option<bool>,
     goes_on: impl Fn() -> bool,
 ) -> Result<CapturedFrame, String> {
     const STILL_WITHIN: Duration = if cfg!(test) { Duration::from_millis(600) } else { Duration::from_secs(4) };
@@ -4415,7 +4415,11 @@ async fn picture_now(
     }
     loop {
         let frame = picture_of_now(comp, arrivals, wm, config, None, Some(crate::actions::AIM_CAPTURE_DIM)).await?;
-        if frame.sight.is_some() || asked.elapsed() >= STILL_WITHIN || !goes_on() {
+        let waits = match (frame.moved, aims) {
+            (Moved::Front, Some(_)) | (Moved::Others, Some(true)) => frame.sight.is_none(),
+            _ => false,
+        };
+        if !waits || asked.elapsed() >= STILL_WITHIN || !goes_on() {
             return Ok(frame);
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -4455,6 +4459,8 @@ async fn run_claude_skydive_loop(
     let halt = { Arc::clone(&shared.lock().await.halt) };
     let goes_on = || halt.load(Ordering::Acquire) == epoch && !*cancel_rx.borrow();
 
+    // The last click had no picture to go by.
+    let mut aims_again = false;
     for step_idx in 0..MAX_LOOKS {
         // A stop during the last batch or before a new try: the model is not even asked.
         if !still_on(&*shared.lock().await, turn, epoch, &cancel_rx) {
@@ -4498,7 +4504,7 @@ async fn run_claude_skydive_loop(
             let wm_now = shared.lock().await.wm_state.clone();
             let fr = match cached.filter(|f| f.shows(&wm_now, &arrivals)) {
                 Some(f) => still_shareable(&wm_now, config, &f).map(|()| f),
-                None => picture_now(&comp, &arrivals, &wm_now, config, goes_on).await,
+                None => picture_now(&comp, &arrivals, &wm_now, config, (mode == DiveMode::Act).then_some(aims_again), goes_on).await,
             };
             (wm_now, fr)
         };
@@ -4730,6 +4736,7 @@ async fn run_claude_skydive_loop(
                 break;
             }
             Err(Halted::Retry { error, left, changed }) => {
+                aims_again = error == PICTURE_OLD;
                 if !log.goes_on_after(&error, &left, changed.as_deref()) || step_idx + 1 == MAX_LOOKS {
                     gave_up = error != REPEATED && error != BROKEN_PLAN;
                     break;
@@ -8078,8 +8085,56 @@ pub(crate) mod tests {
         a_picture();
         let began = Instant::now();
         let goes_on = || began.elapsed() < Duration::from_millis(150);
-        let frame = picture_now(&comp, &Arrivals::default(), &alone("1", "firefox", PLACE), &DiveConfig::default(), goes_on).await.unwrap();
+        let frame = picture_now(&comp, &Arrivals::default(), &alone("1", "firefox", PLACE), &DiveConfig::default(), Some(false), goes_on).await.unwrap();
         assert!(frame.sight.is_none() && began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_picture_only_waits_for_what_matters_to_it() {
+        // another window moves all the time, or lume-comp does not answer
+        let beside = || {
+            let other = |x| WmWindow { workspace_id: 1, ..window("2", "firefox", (800 + x, 0, 400, 600), false) };
+            (0..4000).map(|at| {
+                let mut both = alone("1", "firefox", PLACE);
+                both.windows.push(other(at % 2));
+                Some(both)
+            }).collect::<Vec<_>>()
+        };
+        for (name, states, aims, waits) in [
+            ("front", restless(), Some(false), true),
+            ("front-reads", restless(), None, false),
+            ("beside", beside(), Some(false), false),
+            ("beside-aims", beside(), Some(true), true),
+            ("silent", vec![None], Some(true), false),
+        ] {
+            let (sock, _) = fake_comp_showing(&format!("waits-{name}"), "ok", states);
+            a_picture();
+            let began = Instant::now();
+            let comp = LumeCompBackend::with_socket(&sock);
+            let frame = picture_now(&comp, &Arrivals::default(), &alone("1", "firefox", PLACE), &DiveConfig::default(), aims, || true).await.unwrap();
+            assert!(frame.sight.is_none(), "{name}");
+            assert_eq!(began.elapsed() >= Duration::from_millis(500), waits, "{name}: {:?}", began.elapsed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dialog_of_another_program_is_looked_at_and_the_request_goes_on() {
+        let mut portal = start(Path::new("/usr/bin/cat"), &[]);
+        let mut dialog = alone("1", "firefox", PLACE);
+        dialog.windows[0].focused = false;
+        dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", "portal", PLACE, true) });
+        dialog.focused_window = Some("3".into());
+        // it opens with the shortcut
+        let sock = std::env::temp_dir().join(format!("lume-dived-test-{}-portal-goes-on", std::process::id())).join("lume-comp.sock");
+        after_inputs(&sock, 1, dialog);
+        let plans = [
+            r#"{"ops":[{"type":"key_combo","keys":["ctrl","o"]},{"type":"type_text","text":"nome"}],"continue_loop":false}"#,
+            r#"{"ops":[{"type":"type_text","text":"nome"}],"continue_loop":false}"#,
+            r#"{"done":true}"#,
+        ];
+        let ended = interrupted_by("portal-goes-on", &plans, vec![Some(alone("1", "firefox", PLACE))], vec![]).await;
+        assert!(ended.2 >= 2 && ended.3 == [json!("1"), json!("3")], "{ended:?}");
+        let _ = (portal.kill(), portal.wait());
     }
 
     #[tokio::test]
