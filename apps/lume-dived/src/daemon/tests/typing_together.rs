@@ -25,6 +25,8 @@ struct App {
     silent: Duration,
     /// Another window, which the Dive may use too, takes the keyboard.
     moves: Option<Moves>,
+    /// Each text finds the field empty, as in a chat that was just opened.
+    empties: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -37,7 +39,7 @@ enum Moves {
     BeforeTheEnter,
 }
 
-const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None };
+const SLOW: App = App { pace: 6.0, most: usize::MAX, silent: Duration::ZERO, moves: None, empties: false };
 
 struct Typing {
     shared: Arc<Mutex<SharedState>>,
@@ -68,6 +70,9 @@ impl Typing {
             let since = began.get_or_insert_with(Instant::now).elapsed();
             if since < app.silent {
                 return None;
+            }
+            if app.empties && typed(&sent).len() > 1 {
+                return typed(&sent).pop();
             }
             let shown: String = all.chars().take(((since.as_millis() as f64 * app.pace) as usize).min(app.most)).collect();
             if shown == all {
@@ -147,6 +152,17 @@ async fn half_a_text_is_never_sent_nor_typed_again() {
 }
 
 #[tokio::test]
+async fn a_short_text_does_not_send_the_one_in_doubt_that_it_was_added_to() {
+    // the first one is still coming in when nobody waits for it any more, and what is added is read at once
+    for (empties, enters) in [(false, 0), (true, 1)] {
+        let typing = Typing::into_an(App { pace: 0.05, empties, ..SLOW }, &format!("added-{empties}"));
+        let text = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
+        let reply = typing.does(vec![text(&"ação ".repeat(120), false), text("a", true)]).await;
+        assert_eq!((typed(&typing.seen).len(), typing.enters(), reply.ok), (2, enters, empties), "{empties}: {:?}", reply.error);
+    }
+}
+
+#[tokio::test]
 async fn the_window_that_took_its_place_gets_neither_the_rest_nor_the_enter() {
     let typing = Typing::into_an(SLOW, "moved");
     after_inputs(&typing.sock, 1, in_front_is("2"));
@@ -180,6 +196,19 @@ async fn a_text_after_a_click_stays_in_the_window_of_the_click() {
         let reply = typing.does(vec![click(), text()]).await;
         assert_eq!((typed(&typing.seen).len(), typing.enters(), reply.ok), (texts, enters, moves.is_none()), "{moves:?}: {:?}", reply.error);
         assert!(typing.sent().iter().all(|r| r["target_window_id"] == "1"), "{moves:?}: nothing for the other window");
+    }
+}
+
+#[tokio::test]
+async fn nobody_waits_for_a_field_of_a_window_that_is_not_in_front() {
+    let steps = || vec![json!({ "type": "click", "target": "Mensagem" }), json!({ "type": "type_text", "text": "bom dia" })];
+    for (moves, said) in [(Some(Moves::AfterTheClick), FRONT_CHANGED), (None, "\"Mensagem\" did not receive keyboard focus")] {
+        let typing = Typing::into_an(App { moves, ..SLOW }, &format!("waits-{moves:?}"));
+        // the field never gets the keyboard
+        FIELD.set(None);
+        let reply = typing.does(steps()).await;
+        assert!(reply.error.as_deref().is_some_and(|error| error.contains(said)), "{moves:?}: {:?}", reply.error);
+        assert!(typed(&typing.seen).is_empty(), "{moves:?}");
     }
 }
 
