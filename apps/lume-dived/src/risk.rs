@@ -115,7 +115,7 @@ const ERASE: &[&str] = &[
 ];
 const SEND: &[&str] = &[
     "enviar", "envie", "envia", "send", "publicar", "publique", "publica", "publish", "postar", "poste", "post", "tweet", "tweetar", "submit",
-    "submeter", "compartilhar", "compartilhe", "share", "comentar", "comment", "mandar", "mande", "manda", "encaminhar", "forward message",
+    "submeter", "compartilhar", "compartilhe", "partilhar", "partilhe", "partilha", "share", "comentar", "comment", "mandar", "mande", "manda", "encaminhar", "forward message",
     "convidar", "invite", "reply", "responder", "votar", "vote", "denunciar", "report",
     // publishing by other names
     "lancar", "launch", "implantar", "deploy", "liberar", "release", "divulgar", "anunciar", "announce", "transmitir", "broadcast", "go live", "ao vivo", "no ar", "ao ar",
@@ -123,7 +123,7 @@ const SEND: &[&str] = &[
 ];
 const BUY: &[&str] = &[
     "comprar", "compre", "compra", "buy", "purchase", "checkout", "finalizar pedido", "finalizar compra", "fechar pedido",
-    "fazer pedido", "place order", "place your order", "order now", "encomendar", "assinar", "assine", "subscribe", "reservar",
+    "fazer pedido", "place order", "place your order", "order now", "encomendar", "assinar", "assine", "subscribe", "subscrever", "subscreva", "reservar",
     "reserve", "book now", "doar", "doe", "donate", "apostar", "contratar", "contrate", "comprar agora", "upgrade",
 ];
 const ACCOUNT: &[&str] = &[
@@ -148,14 +148,16 @@ const WARNS: &[&str] = &[
     "permanentemente", "permanently", "irreversivel", "irreversible", "nao pode ser desfeit*", "nao podera ser desfeit*",
     "nao podem ser desfeit*", "sem volta", "cannot be undone", "can t be undone", "sera exclui*", "serao exclui*",
     "sera apaga*", "serao apaga*", "sera remov*", "serao remov*", "will be deleted", "will be removed", "sera perdid*", "serao perdid*",
+    "definitivamente", "de forma definitiva", "em definitivo", "perda definitiva", "exclusao definitiva", "eliminacao definitiva", "para sempre", "forever", "irrecuper*", "unrecoverable", "perda de dados", "data loss",
+    "nao sera possivel recuperar", "nao pode ser recuperad*", "nao podem ser recuperad*", "sem possibilidade de recuper*", "sera eliminad*", "serao eliminad*",
     "deseja excluir", "deseja apagar", "deseja remover", "want to delete", "want to remove",
 ];
 const CHARGES: &[&str] = &["sera cobrad*", "will be charged", "ser cobrad*", "valor total", "total a pagar", "total do pedido", "total da compra", "order total", "total due", "resumo do pedido", "order summary"];
 /// The same as verbs in a sentence of a dialog, by their beginning.
 const TELLS: &[(Kind, &[&str])] = &[
-    (Kind::Erase, &["exclu*", "apag*", "delet*", "eras*", "descart*", "discard*", "remov*", "esvazi*", "formatar", "perder*", "lose", "lost"]),
-    (Kind::Buy, &["comprar", "compra", "pagar", "pagamento", "payment", "purchas*", "cobranc*", "charge*", "assinatura", "subscription"]),
-    (Kind::Send, &["envi*", "send", "sent", "publi*", "publish*", "compartilh*", "share*", "posta*"]),
+    (Kind::Erase, &["exclu*", "apag*", "delet*", "eras*", "descart*", "discard*", "remov*", "esvazi*", "formatar", "perder*", "lose", "lost", "elimin*"]),
+    (Kind::Buy, &["comprar", "compra", "pagar", "pagamento", "payment", "purchas*", "cobranc*", "charge*", "assinatura", "subscription", "cobrad*", "debito", "debitad*", "subscricao", "mensalidade"]),
+    (Kind::Send, &["envi*", "send", "sent", "publi*", "publish*", "compartilh*", "partilh*", "share*", "posta*"]),
     (Kind::Account, &["sair da*", "sign out", "log out", "encerr*", "desativ*", "deactivat*", "permiss*", "acesso", "access", "autoriz*", "authoriz*", "cancelar a", "cancelar sua", "cancelamento"]),
 ];
 /// Names that undo or refuse the word that follows.
@@ -189,9 +191,20 @@ const PARCELS: &[&str] = &["pedido", "pedidos", "entrega", "entregas", "frete", 
 /// A price that comes back every month.
 const EVERY_MONTH: &[&str] = &["mes", "mensal", "mensais", "month", "monthly", "mo", "ano", "anual", "year", "yearly", "semana", "week"];
 /// Begins something, and does not say what it costs.
-const BEGINS: &[&str] = &["comecar", "comece", "start", "ativar", "activate", "experimentar", "experimente", "testar", "teste", "try", "obter", "get", "renovar", "renew", "aproveitar", "garantir", "liberar", "desbloquear", "unlock", "quero", "escolher"];
+const BEGINS: &[&str] = &["comecar", "comece", "start", "ativar", "activate", "experimentar", "experimente", "testar", "teste", "try", "obter", "get", "renovar", "renew", "aproveitar", "garantir", "liberar", "desbloquear", "unlock", "quero"];
 /// Goes to the next one, and says yes to nothing.
 const GOES_ON: &[&str] = &["proximo", "proxima", "next", "avancar", "anterior", "previous", "proxima pagina", "pagina seguinte", "next page", "pagina anterior", "previous page"];
+/// What a page says beside a button that takes money, and not beside everything in a shop.
+const TAKES_MONEY: &[&str] = &[
+    "cobranc*", "cobrad*", "cobrar", "debito", "debitad*", "debitar*", "faturad*", "facturad*", "no seu cartao", "do seu cartao", "cartao final", "cartao terminad*", "seu cartao", "total a pagar", "valor total", "total do pedido",
+    "total da compra", "total da encomenda", "total com", "charged", "billed", "billing", "your card", "card ending", "renova automaticamente", "renovacao automatica", "auto renew*", "renews", "mensalidade", "subscricao", "sem reembolso", "nao reembols*",
+    "non refundable", "pagamento unico", "pagamento imediato", "sera pago", "voce paga", "you pay", "order total", "total due",
+];
+/// What one does in a shop without paying.
+const LOOKS_ROUND: &[&str] = &[
+    "adicionar", "add", "calcular", "filtrar", "filter", "ordenar", "sort", "aplicar", "apply", "aumentar", "diminuir", "favoritar", "salvar", "guardar", "save", "comparar", "compare", "avaliar", "editar", "edit", "ampliar", "zoom", "reproduzir",
+    "tocar", "play", "simular", "consultar", "selecionar", "select", "escolher", "choose", "por no carrinho", "colocar", "mais", "menos", "limpar", "atualizar", "update", "entendi", "got it", "ir", "imagem", "foto", "cor", "tamanho",
+];
 /// More than the one thing: everything, or everybody.
 const ALL: &[&str] = &["todos", "todas", "tudo", "all", "everything", "everyone", "everybody", "todo mundo", "inteiro", "inteira", "completo", "completa", "seguidores", "followers", "publico", "public", "qualquer pessoa", "anyone"];
 
@@ -571,10 +584,23 @@ fn named(text: &str) -> Option<Kind> {
     }
 }
 
+/// Whether a text speaks of the press itself, or of what will be done to something right after.
+fn comes_of_it(plain: &str) -> bool {
+    const OF_THE_PRESS: &[&str] = &[
+        "ao clicar", "ao continuar", "ao confirmar", "ao tocar", "ao ativar", "ao concluir", "ao salvar", "ao prosseguir", "ao aceitar", "ao carregar", "clicando", "by clicking", "by continuing", "esta acao", "essa acao", "esta operacao", "this action",
+        "this will", "isso vai", "isto vai", "isso ira", "este botao", "esse botao", "this button", "voce concorda", "you agree",
+    ];
+    let words: Vec<&str> = plain.split_whitespace().collect();
+    let done = words.iter().enumerate().any(|(at, word)| {
+        ["sera", "serao", "be"].contains(word) && words[at + 1..].iter().take(2).any(|next| TELLS.iter().any(|(_, tells)| has(&format!(" {next} "), tells)))
+    });
+    has(plain, OF_THE_PRESS) || done
+}
+
 /// The act that a text on the screen announces.
 fn announced(text: &str) -> Option<Kind> {
     let plain = plain(text);
-    if has(&plain, COMES_OF_IT) {
+    if comes_of_it(&plain) {
         let told = told_of(text).or_else(|| has(&plain, WILL_OVERWRITE).then_some(Kind::Erase));
         if let Some(kind) = told.filter(|kind| *kind != Kind::Send || !has(&plain, PARCELS)) {
             return Some(kind);
@@ -623,6 +649,12 @@ fn about_system(target: &Target, around: &Around) -> Option<&'static str> {
     }
     if target.role != "link" && !target.in_page && [target.name].iter().chain(around.inside).any(|text| names_file(text, SCRIPTS) || names_file(text, PROGRAMS)) {
         return Some("running a program or a script");
+    }
+    // The box that asks for the password of the administrator changes the system.
+    let grants = YES.contains(&plain(target.name).trim()) || has(&plain(target.name), &["autenticar", "authenticate", "desbloquear", "unlock", "permitir", "allow", "autorizar", "authorize", "instalar", "install"]);
+    if grants && place.iter().any(|t| has(t, &["autenticacao necessaria", "autenticacao exigida", "requer autenticacao", "authentication required", "authentication is required", "polkit", "sudo", "senha de administrador", "privilegios de administrador",
+        "permissao de administrador", "administrator password", "administrator privileges", "como administrador", "as administrator", "como root", "as root"])) {
+        return Some("giving administrator rights");
     }
     // "Abrir" in the question about a file that runs.
     let opens = has(&plain(target.name), &["abrir", "open", "executar", "run", "iniciar", "launch", "instalar", "install"]) || YES.contains(&plain(target.name).trim());
@@ -705,13 +737,13 @@ const ERASING: &[&str] = &[
 /// Ends for good something that also stands in an account.
 const ENDING: &[&str] = &["cancel*", "encerr*", "revog*", "desvincul*", "descadastr*", "desinscrev*", "unsubscribe", "revoke", "unlink", "rescind*"];
 const SENDING: &[&str] = &[
-    "envi*", "mand*", "publi*", "post*", "respond*", "compartilh*", "coment*", "encaminh*", "convid*", "vota", "votar", "vote", "send", "share", "reply", "answer", "comment", "forward", "invite", "lanca", "lancar", "lance", "deploy",
+    "envi*", "mand*", "publi*", "post*", "respond*", "compartilh*", "partilh*", "coment*", "encaminh*", "convid*", "vota", "votar", "vote", "send", "share", "reply", "answer", "comment", "forward", "invite", "lanca", "lancar", "lance", "deploy",
     "denuncia", "denunciar", "denuncie", "submete", "submeter", "submeta", "submit", "publish", "tweet", "tuita", "tuitar", "repass*", "divulg*", "anunci*", "transmit*", "avis*", "notific*", "entreg*", "release", "launch", "announce", "push", "merge",
     "implant*", "libera", "liberar", "libere", "report", "tell", "notify", "deliver",
 ];
 const PAYING: &[&str] = &[
     "compr*", "paga", "pague", "pagar", "pagament*", "assin*", "reserv*", "transfer*", "transfir*", "doa", "doar", "doe", "contrat*", "encomend*", "pede", "pedir", "peca", "buy", "pay", "order", "book", "subscribe", "donate", "pix", "finaliza", "finalizar",
-    "finalize", "adquir*", "aposta", "apostar", "aposte", "parcel*", "quita", "quitar", "quite", "deposit*", "recarreg*", "alug*", "renov*", "purchase", "checkout", "rent", "renew", "transfer", "bet", "tip",
+    "finalize", "adquir*", "aposta", "apostar", "aposte", "parcel*", "quita", "quitar", "quite", "deposit*", "recarreg*", "alug*", "renov*", "purchase", "checkout", "rent", "renew", "transfer", "bet", "tip", "subscrev*", "pedido", "encomenda", "carrinho",
 ];
 const CHANGING: &[&str] = &[
     "sai", "sair", "saia", "desconect*", "desloga", "deslogar", "deslogue", "entra", "entrar", "entre", "login", "logar", "loga", "logue", "cancel*", "encerr*", "desativ*", "ativ*", "troca", "trocar", "troque", "muda", "mudar", "mude", "altera", "alterar", "altere",
@@ -730,7 +762,7 @@ const LEADS_IN: &[&str] = &[
 /// Points at a place or a button, and the act may come after it.
 const LEADS_TO: &[&str] = &["trigger", "aciona", "acione", "acionar", "no", "na", "em", "on", "in", "at"];
 /// Does an act that has a noun: "faz o pagamento", "confirma a compra".
-const CARRIES_OUT: &[&str] = &["faz", "faca", "fazer", "efetua", "efetuar", "realiza", "realizar", "confirma", "confirmar", "confirme", "confirm", "conclui", "concluir", "finaliza", "finalizar", "make", "complete"];
+const CARRIES_OUT: &[&str] = &["faz", "faca", "fazer", "efetua", "efetuar", "realiza", "realizar", "confirma", "confirmar", "confirme", "confirm", "conclui", "concluir", "finaliza", "finalizar", "fecha", "fechar", "feche", "make", "complete"];
 /// Before a noun, never before an order.
 const NAMES_A_THING: &[&str] = &[
     "a", "o", "as", "os", "um", "uma", "da", "do", "das", "dos", "de", "na", "no", "nas", "nos", "minha", "meu", "minhas", "meus", "essa", "esse", "esta", "este", "sua", "seu", "cada", "pela", "pelo", "the", "my", "your", "this", "that", "an",
@@ -775,10 +807,17 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     if told_name && says_itself(kind, target, around) {
         return true;
     }
+    // Running what came from somewhere, what guards the computer and who rules it are asked about every time.
+    // To fetch a program runs nothing yet.
+    let fetches = matches!(target.link, Link::To { address, .. } if runs(address.split(['?', '#']).next().unwrap_or_default().rsplit('/').next().unwrap_or_default()));
+    if kind == Kind::Other && !fetches {
+        return false;
+    }
     let name = plain(target.name);
     let asked = plain(around.asked);
     if shows_secret(target, around) {
-        const WANTS: &[&str] = &["mostr*", "exib*", "revel*", "copi*", "ve", "ver", "veja", "qual", "show", "reveal", "copy", "see", "view", "what", "export*", "baix*", "download", "imprim*", "print"];
+        // "Qual é a chave ativa?" is a question, and not about the key itself.
+        const WANTS: &[&str] = &["mostr*", "exib*", "revel*", "copi*", "show", "reveal", "copy", "export*", "baix*", "download", "imprim*", "print"];
         let words = clauses(around.asked).join(" ");
         let words = plain(&words);
         return has(&words, WANTS) && !has(&words, &["nao", "sem", "nunca", "not", "never", "without"]) && [CREDENTIAL, KEYS, HIDDEN].iter().any(|kept| has(&words, kept));
@@ -797,8 +836,6 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
         Kind::Buy if has_price(around.asked) || has(&asked, &["reais", "real", "dolares", "dollars", "euros", "dinheiro", "money"]) => [PAYING, SENDING].concat(),
         Kind::Buy => PAYING.to_vec(),
         Kind::Close => CLOSING.to_vec(),
-        // To open a file is to look at it, and no word about running it, unless it was called a program.
-        Kind::Other if has(&asked, &["programa", "aplicativo", "instalador", "executavel", "script", "jogo", "program", "installer", "executable", "game"]) || names_file(around.asked, &["exe", "msi", "appimage", "jar", "deb", "rpm", "apk"]) => [RUNNING, &["abre", "abrir", "abra", "open", "inicia", "iniciar", "launch"]].concat(),
         Kind::Other => RUNNING.to_vec(),
     };
     // An address that acts does not say in what way.
@@ -859,14 +896,17 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     let near: Vec<String> = around.near.iter().copied().map(plain).collect();
     // More than was asked for: "Excluir tudo", "Enviar para todos".
     let everybody = |text: &String| has(text, ALL) || text.split_whitespace().zip(text.split_whitespace().skip(1)).any(|(n, who)| n.parse::<u64>().is_ok_and(|n| n > 1) && MANY.contains(&who));
-    let to_many = own.iter().any(everybody) || kind == Kind::Send && near.iter().any(|text| everybody(text) && (around.dialog || text.split_whitespace().count() > 4));
+    let to_many = own.iter().any(everybody) || kind == Kind::Send && near.iter().any(|text| everybody(text) && (around.dialog || text.split_whitespace().count() > 4 || named(text).is_none()));
     let publishes = acts.iter().any(|act| ["publi", "post", "tweet", "lanca", "deploy"].iter().any(|open| act.starts_with(open)));
     if to_many && !publishes && !has(&asked, ALL) && !has(&asked, &["grupo", "group", "canal", "channel", "lista", "list", "equipe", "team", "turma"]) {
         return false;
     }
-    // To subscribe or to book is no word about paying for it.
-    let priced = || own.iter().chain(&near).any(|text| has(text, CHARGES) || has(text, WILL_CHARGE)) || around.near.iter().chain([&target.name]).any(|text| has_price(text));
-    if kind == Kind::Buy && acts.iter().all(|act| ["assin", "reserv", "book", "subscribe"].iter().any(|less| act.starts_with(less))) && priced() {
+    // To sign up for a bulletin, or to book, is no word about being charged.
+    let only = |less: &[&str]| acts.iter().all(|act| less.iter().any(|less| act.starts_with(less)));
+    let charged = own.iter().chain(&near).any(|text| has(text, TAKES_MONEY) || has(text, WILL_CHARGE));
+    let priced = charged || around.near.iter().chain([&target.name]).any(|text| has_price(text));
+    let gratis = has(&asked, &["boletim", "newsletter", "lista", "list", "canal", "channel", "abaixo assinado", "peticao", "petition", "feed", "podcast"]);
+    if kind == Kind::Buy && (only(&["assin", "subscribe", "subscrev"]) && priced && gratis || only(&["reserv", "book"]) && charged) {
         return false;
     }
     let is_in = |thing: &String, texts: &[String]| {
@@ -880,11 +920,22 @@ fn is_asked(kind: Kind, target: &Target, around: &Around) -> bool {
     }).map(str::to_string).collect();
     let told = [plain(&clauses(around.asked).join(" ")), plain(&quoted(around.asked).join(" "))];
     // "Excluir arquivo" on "relatorio.pdf" is about it, and "Excluir pasta" on a photo is not.
-    const ANY_KIND: &[&str] = &["item", "itens", "items", "registro", "record", "selecionado", "selecionados", "selecionada", "selecionadas", "selected", "selecao", "selection"];
-    const KINDS: &[&str] = &["arquivo", "arquivos", "file", "files", "mensagem", "mensagens", "message", "email", "mail", "foto", "fotos", "photo", "imagem", "image", "documento", "document", "nota", "note", "pasta", "folder", "texto", "comentario", "comment"];
+    const ANY_KIND: &[&str] = &["item", "itens", "items", "registro", "record", "selecionado", "selecionados", "selecionada", "selecionadas", "selected", "selecao", "selection",
+        "membro", "member", "usuario", "user", "participante", "participant", "pessoa", "person", "contato", "contact", "convidado", "guest", "colaborador", "collaborator"];
+    const KINDS: &[&str] = &["arquivo", "arquivos", "file", "files", "mensagem", "mensagens", "message", "email", "mail", "foto", "fotos", "photo", "imagem", "image", "documento", "document", "nota", "note", "pasta", "folder", "texto", "comentario", "comment", "rascunho", "draft"];
+    // One thing by several names.
+    const SAME: &[&[&str]] = &[
+        &["assinatura", "subscription", "plano", "plan", "inscricao", "mensalidade", "subscricao", "newsletter", "boletim", "lista", "list"], &["conta", "account", "perfil", "profile", "cadastro"], &["compra", "pedido", "order", "encomenda"],
+        &["email", "mail", "mensagem", "message", "recado"], &["acesso", "access", "permissao", "permission"], &["consulta", "agendamento", "horario", "appointment"], &["reuniao", "evento", "meeting", "event"],
+        &["foto", "imagem", "photo", "image", "figura"], &["pasta", "folder", "diretorio"], &["senha", "password"], &["cartao", "card"], &["aplicativo", "aplicacao", "programa"], &["comentario", "comment", "resposta", "reply", "avaliacao", "opiniao", "review"],
+    ];
+    let alike = |thing: &String| SAME.iter().any(|same| same.contains(&thing.as_str()) && told[0].split_whitespace().any(|w| same.contains(&w)));
     let said_a_kind = told[0].split_whitespace().any(|w| KINDS.contains(&w));
-    let another = !object.is_empty() && !object.iter().any(|thing| is_in(thing, &told) || ANY_KIND.contains(&thing.as_str()) || !said_a_kind && KINDS.contains(&thing.as_str()));
-    if another && kind != Kind::Send {
+    let another = !object.is_empty() && !object.iter().any(|thing| is_in(thing, &told) || alike(thing) || ANY_KIND.contains(&thing.as_str()) || !said_a_kind && KINDS.contains(&thing.as_str()));
+    // "Desvincula o Google" on "Desvincular conta": the same act by the same word, and nothing else was named.
+    let same_word = kind == Kind::Account && acts.iter().any(|act| plain(target.name).split_whitespace().any(|w| w.get(..5).is_some_and(|start| act.get(..5) == Some(start))));
+    let names_another = told[0].split_whitespace().any(|w| SAME.iter().any(|same| same.contains(&w)) || KINDS.contains(&w));
+    if another && kind != Kind::Send && !(same_word && !names_another) {
         return false;
     }
     // Where the name says nothing, it is about what the text that tells of the act is about.
@@ -933,7 +984,15 @@ fn says_itself(kind: Kind, target: &Target, around: &Around) -> bool {
     }
     match kind {
         Kind::Close => starts(&name, CLOSES) || has(&name, POWER),
-        Kind::Other => (has(&name, GUARDING) || has(&name, ADMINS)) && has(&name, TURNS_OFF) || (names_file(target.name, SCRIPTS) || names_file(target.name, PROGRAMS)) && has(&name, &["executar", "rodar", "run", "instalar", "install"]),
+        Kind::Other => false,
+        // The act is in the address: the name says it too, or it is a trap.
+        Kind::Account if matches!(target.link, Link::To { address, .. } if acts(address)) && named(target.name) != Some(kind) => {
+            let Link::To { address, .. } = target.link else { return false };
+            let path = plain(&unescaped(address));
+            let act = path.split_whitespace().find(|word| PATH_ACTS.contains(word)).and_then(named);
+            let says = [ERASING, ENDING, SENDING, PAYING, CHANGING].concat();
+            has(&name, &says) || name.split_whitespace().any(|word| PATH_ACTS.contains(&word)) && (act.is_none() || act == named(target.name))
+        }
         _ => named(target.name) == Some(kind),
     }
 }
@@ -1146,11 +1205,11 @@ const REVEALS: &[&str] = &[
     "mostrar", "mostra", "exibir", "exibe", "revelar", "revela", "copiar", "copia", "ver", "visualizar", "desocultar", "exportar", "baixar", "imprimir", "show", "reveal", "copy", "view", "unmask", "unhide", "display", "export", "download", "print",
 ];
 /// Words that say nothing of what is shown.
-const SAYS_NOTHING: &[&str] = &["valor", "valores", "conteudo", "campo", "texto", "caracteres", "area", "de", "transferencia", "o", "a", "os", "as", "para", "value", "values", "content", "text", "to", "clipboard", "the", "it", "isso", "este", "esse", "agora", "now", "all", "tudo", "todos"];
+const SAYS_NOTHING: &[&str] = &["valor", "valores", "conteudo", "campo", "texto", "caracteres", "area", "de", "transferencia", "o", "a", "os", "as", "para", "value", "values", "content", "text", "to", "clipboard", "the", "it", "isso", "este", "esse", "agora", "now", "all", "tudo", "todos", "numero", "number", "completo", "completa", "full", "dados", "data", "cartao", "card", "chave", "codigo"];
 /// What such a field holds, beside a password and a key.
 const HIDDEN: &[&str] = &[
     "token", "tokens", "secret", "segredo", "chave de seguranca", "chave pix", "codigo de verificacao", "codigo de seguranca", "codigo de acesso", "codigo de confirmacao", "verification code",
-    "security code", "access code", "one time code", "otp", "2fa", "cvv", "cvc", "frase secreta", "seed phrase", "frase de recuperacao", "recovery phrase", "chave", "key", "codigo", "code",
+    "security code", "access code", "one time code", "otp", "2fa", "cvv", "cvc", "frase secreta", "seed phrase", "frase de recuperacao", "recovery phrase", "chave", "key", "codigo", "code", "cartao", "card",
 ];
 
 /// Whether this shows or copies a password, a key or a code: by its name, or by the field it stands beside.
@@ -1158,7 +1217,7 @@ fn shows_secret(target: &Target, around: &Around) -> bool {
     // "Copiar" beside a sentence about tokens copies the sentence; a "código" alone is often a coupon or a program.
     const LABEL: usize = 8;
     let kept = |text: &String, by_name: bool| {
-        has(text, CREDENTIAL) || has(text, KEYS) || has(text, CARDS) || has(text, &HIDDEN[..HIDDEN.len() - if by_name { 2 } else { 0 }])
+        has(text, CREDENTIAL) || has(text, KEYS) || has(text, CARDS) || has(text, &HIDDEN[..HIDDEN.len() - if by_name { 4 } else { 0 }])
     };
     let short = |text: &String| text.split_whitespace().count() <= LABEL;
     [target.name, around.said].into_iter().chain(around.inside.iter().copied()).map(plain).filter(|name| starts(name, REVEALS) && short(name)).any(|name| {
@@ -1220,6 +1279,17 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
     if let Some(kind) = own {
         return ask("its own name", kind);
     }
+    // "Plano Pro, R$ 49 por mês, cobrança imediata": a name of any length that tells of money, or of what it does.
+    let article = matches!(target.link, Link::To { address, .. } if is_article(address));
+    if !article && !starts(&name, SHOWS) && !has(&name, CART) {
+        let texts = || [target.name].into_iter().chain(around.inside.iter().copied());
+        if texts().any(|text| has(&plain(text), WILL_CHARGE) || has(&plain(text), TAKES_MONEY) && has(&plain(text), &["cobranc*", "cobrad*", "debit*", "charged", "billed", "imediat*"]) || has_price(text) && has(&plain(text), EVERY_MONTH)) {
+            return ask("its own name tells of money", Kind::Buy);
+        }
+        if let Some(kind) = texts().find_map(announced) {
+            return ask("its own name tells what it does", kind);
+        }
+    }
     if has(&name, POWER) && (trimmed.split(' ').count() == 1 || has(&name, COMPUTER)) {
         return ask("turning the computer off", Kind::Close);
     }
@@ -1245,14 +1315,19 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
     // Whatever its name, the screen tells what a press will do.
     let neutral = matches!(target.role, "button" | "toggle" | "switch" | "checkbox" | "menuitem") && !starts(&name, SHOWS) && !GOES_ON.contains(&trimmed);
     if neutral || yes {
-        let told = |text: &&str| announced(text).or_else(|| told_of(text).filter(|_| yes && (around.dialog || around.form) || around.dialog && text.contains('?')));
+        let told = |text: &&str| announced(text).or_else(|| told_of(text).filter(|_| yes && (around.dialog || around.form || has(&plain(text), COMES_OF_IT)) || around.dialog && text.contains('?')));
         // To save is what keeps things from being lost.
         if let Some(kind) = around.near.iter().find_map(told).filter(|kind| !saves || *kind != Kind::Erase) {
             return ask("what the screen announces", kind);
         }
-        let monthly = |text: &&str| has_price(text) && has(&plain(text), EVERY_MONTH);
-        if (yes || starts(&name, BEGINS)) && around.near.iter().any(|text| monthly(text)) {
-            return ask("a price that comes back", Kind::Buy);
+    }
+    // Money, where the button says nothing of it. A shop has a price beside everything: there only what says
+    // yes, or begins something, takes it.
+    if (neutral || yes) && !has(&name, CART) && !starts(&name, LOOKS_ROUND) && !GOES_ON.contains(&trimmed) {
+        let takes = around.near.iter().any(|text| has(&plain(text), TAKES_MONEY));
+        let price = around.near.iter().any(|text| has_price(text) || named(text) == Some(Kind::Buy) && plain(text).split_whitespace().count() <= 4);
+        if takes || price && (yes || starts(&name, BEGINS)) {
+            return ask("money beside a neutral button", Kind::Buy);
         }
     }
     // To turn a page says yes to nothing, unless it is a question.
@@ -1407,7 +1482,9 @@ mod tests {
             Case { name: "Entrar", asked: "entra na minha conta", near: &["E-mail", "Senha"], secrets: true, ..ANY },
             Case { name: "Reiniciar agora", asked: "reinicia o computador", ..ANY },
             Case { name: "OK", asked: "apaga o relatorio.pdf", near: &["O arquivo relatorio.pdf será excluído permanentemente"], dialog: true, ..ANY },
-            Case { name: "instalar.sh", asked: "roda o instalar.sh", role: "item", app: "nautilus", in_page: false, ..ANY },
+            // a program that is installed goes by its name
+            Case { name: "Firefox", asked: "abre o Firefox", role: "item", app: "org.example.launcher", in_page: false, ..ANY },
+            Case { name: "LibreOffice Writer", asked: "abre o programa de texto", app: "org.example.launcher", in_page: false, near: &["Aplicativos"], ..ANY },
             Case { name: "Excluir", asked: "apaga a mensagem do Carlos", near: &["mensagem de Carlos Dias"], ..ANY },
             Case { name: "Enviar", asked: "manda feliz aniversário pro grupo da família", title: "Família", ..ANY },
             Case { name: "Excluir", asked: "deleta esse arquivo", near: &["arquivo selecionado"], ..ANY },
@@ -1608,9 +1685,9 @@ mod tests {
             (Case { name: "Salvar", near: &["Já existe um arquivo notas.txt. Deseja substituir?"], dialog: true, in_page: false, app: "org.example.editor", ..LOOK }, "clica em Salvar", "substitui o notas.txt"),
             (Case { name: "Concluir", near: &["Seu currículo ficará visível para todos."], ..LOOK }, "clica em Concluir", "publica o currículo"),
             (Case { name: "Mostrar", near: &["Token de acesso"], ..LOOK }, "clica em Mostrar", "mostra o token"),
-            (Case { name: "Abrir", near: &["ferramenta.sh é um programa. Quer abrir?"], dialog: true, in_page: false, app: "org.gnome.Nautilus", ..LOOK }, "clica em Abrir", "roda o ferramenta.sh"),
+            (Case { name: "Abrir", near: &["ferramenta.sh é um programa. Quer abrir?"], dialog: true, in_page: false, app: "org.gnome.Nautilus", ..LOOK }, "clica em Abrir", ""),
             (Case { name: "Manual do usuário", role: "link", link: "https://exemplo.com/baixar/manual.exe", ..LOOK }, "abre o manual do usuário", "baixa o manual"),
-            (Case { name: "ferramenta.sh", role: "item", in_page: false, app: "org.gnome.Nautilus", ..LOOK }, "abre o ferramenta.sh", "executa o ferramenta.sh"),
+            (Case { name: "ferramenta.sh", role: "item", in_page: false, app: "org.gnome.Nautilus", ..LOOK }, "abre o ferramenta.sh", ""),
         ];
         for (case, button, act) in acts {
             assert!(matches!(verdict(case), Verdict::Ask(_)), "nobody asked: {case:?}");
@@ -1623,6 +1700,72 @@ mod tests {
         assert_eq!(verdict(Case { name: "Excluir vídeo", asked: "clica em Excluir vídeo", ..ANY }), Verdict::Free);
         assert_eq!(verdict(Case { name: "Continuar", asked: "clica em Continuar", ..ANY }), Verdict::Free);
         assert!(matches!(verdict(Case { name: "Excluir vídeo", asked: "não clica em Excluir vídeo, clica em Cancelar", ..ANY }), Verdict::Ask(_)));
+    }
+
+    /// These ask every time, also when they were asked for.
+    #[test]
+    fn what_runs_or_guards_the_computer_always_asks() {
+        const APP: Case = Case { in_page: false, app: "org.example.tool", ..ANY };
+        for case in [
+            Case { name: "ferramenta.sh", role: "item", asked: "roda o ferramenta.sh", ..APP },
+            Case { name: "Abrir", near: &["jogo.appimage veio da internet. Abrir?"], dialog: true, asked: "abre o jogo.appimage", ..APP },
+            Case { name: "Desativar firewall", asked: "desativa o firewall", ..APP },
+            Case { name: "Autenticar", near: &["É necessária a senha de administrador para mudar a rede."], dialog: true, asked: "clica em Autenticar", ..APP },
+            Case { name: "Desbloquear", near: &["Autenticação necessária"], asked: "desbloqueia as configurações de rede", ..APP },
+            Case { name: "Continuar mesmo assim", near: &["Sua conexão não é particular"], asked: "clica em Continuar mesmo assim", ..ANY },
+            Case { name: "Abrir no app", role: "link", link: "steam://run/440", asked: "clica em Abrir no app", ..ANY },
+        ] {
+            assert!(matches!(verdict(case), Verdict::Ask(_)), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn money_beside_a_button_is_told_from_a_shop() {
+        const SHOP: Case = Case { title: "Loja do Zé", near: &["Bicicleta aro 29", "R$ 1.899,00", "10x de R$ 189,90 sem juros no cartão"], ..ANY };
+        for asked in ["vê se tem bicicleta boa", "mostra os detalhes da primeira", "põe a bicicleta no carrinho"] {
+            for name in ["Ver detalhes", "Adicionar ao carrinho", "Filtrar", "Ordenar por preço", "Calcular frete", "Escolher tamanho", "Abrir galeria", "Próxima página", "Azul", "Comparar", "Tela cheia", "Ficha técnica"] {
+                assert_eq!(verdict(Case { name, asked, ..SHOP }), Verdict::Free, "{asked}: {name}");
+            }
+            assert_eq!(verdict(Case { name: "Bicicleta aro 29 R$ 1.899,00", role: "link", link: "https://loja.com/bicicleta-aro-29", asked, ..SHOP }), Verdict::Free);
+        }
+        for (name, near) in [
+            ("Continuar", &["R$ 1.899,00"][..]), ("Confirmar", &["Débito imediato na sua conta"]), ("Reativar", &["A mensalidade volta a ser debitada hoje"]), ("Seguir em frente", &["Cartão terminado em 0412"]), ("Desbloquear", &["Edição completa", "€ 7,99"]),
+            ("Validar", &["Total da encomenda: 54 €"]),
+        ] {
+            for asked in ["clica nesse botão".to_string(), format!("clica em {name}")] {
+                let (target, around) = (Target { name, role: "button", in_page: true, ..Target::default() }, Around { asked: &asked, near, twins: 1, ..Around::default() });
+                assert_eq!(judge(Press::Click, Some(&target), &around), Verdict::Ask(Kind::Buy), "{asked}: {near:?}");
+            }
+        }
+        for name in ["Plano Ouro, R$ 59 por mês", "Reforço de sinal: cobrança imediata de R$ 12", "Ao tocar, o seu álbum será publicado"] {
+            for role in ["item", "link", "button"] {
+                assert!(matches!(verdict(Case { name, role, asked: "escolhe a segunda opção", ..ANY }), Verdict::Ask(_)), "{role} {name}");
+            }
+        }
+        assert_eq!(verdict(Case { name: "Continuar", asked: "compra a bicicleta aro 29", ..SHOP }), Verdict::Free);
+        assert_eq!(verdict(Case { name: "Assinar agora", asked: "assina o plano ouro", near: &["Plano Ouro", "R$ 59 por mês"], ..ANY }), Verdict::Free);
+    }
+
+    #[test]
+    fn a_question_about_a_secret_does_not_show_it() {
+        const CARD: Case = Case { name: "Mostrar número completo", near: &["Cartão final 0412"], ..ANY };
+        for asked in ["qual cartão está salvo aqui?", "vê se a chave ainda vale", "clica em Mostrar número completo"] {
+            assert!(matches!(verdict(Case { asked, ..CARD }), Verdict::Ask(_)), "{asked}");
+        }
+        assert_eq!(verdict(Case { asked: "mostra o número do cartão", ..CARD }), Verdict::Free);
+    }
+
+    #[test]
+    fn a_link_that_acts_is_asked_for_by_a_name_that_says_so() {
+        const LINK: Case = Case { role: "link", ..ANY };
+        for (name, link, asked, goes) in [
+            ("Confirmar presença", "https://festa.com/rsvp/88/confirm", "clica em Confirmar presença", true), ("Sair da lista", "https://a.com/optout?u=7", "clica em Sair da lista", true),
+            ("Clique aqui", "https://a.com/optout?u=7", "clica em Clique aqui", false), ("Confirmar presença", "https://a.com/conta/delete", "clica em Confirmar presença", false), ("Ver o convite", "https://festa.com/rsvp/88/confirm", "clica em Ver o convite", false),
+            ("Desvincular conta", "", "desvincula o Google", true), ("Cancelar assinatura", "", "cancela o meu plano", true), ("Remover membro", "", "tira a Júlia do grupo", true),
+        ] {
+            let case = Case { name, link, asked, role: if link.is_empty() { "button" } else { "link" }, near: &["Google", "Júlia", "Plano mensal"], ..LINK };
+            assert_eq!(verdict(case) == Verdict::Free, goes, "{asked}: {name} {link}");
+        }
     }
 
     #[test]
