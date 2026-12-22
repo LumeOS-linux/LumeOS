@@ -1677,7 +1677,12 @@ async fn gated(
         }
         return match found {
             // A reason of its own is a whole sentence, and may ask the user for something.
-            Verdict::Never(why) => Err(why.into()),
+            Verdict::Never(why) => {
+                if why == crate::lumeos_apps::NAME_IT {
+                    shared.lock().await.name_asked.ask(Instant::now());
+                }
+                Err(why.into())
+            }
             Verdict::Ask(kind) => match crate::lumeos_apps::question(front, ops, &asked, &meant.said) {
                 Some(question) => Ok((Some(Subject::of_app(kind, front, question, ops)), Vec::new())),
                 None => Err(only_the_user(found).unwrap_or_default()),

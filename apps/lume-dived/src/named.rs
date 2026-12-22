@@ -16,6 +16,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+use serde_json::json;
+use tokio::sync::Mutex as TokioMutex;
+
+use crate::confirm::{Subject, Try};
+use crate::daemon::{SharedState, launch};
+use crate::trace;
+
 const PATIENCE: Duration = Duration::from_millis(300);
 /// Of each: more than a question shows, to say how many there are.
 const MOST: usize = 50;
@@ -189,24 +196,230 @@ fn at_now(path: &Path, homes: &[PathBuf]) -> Vec<Found> {
     open.then(|| inside(path, &real)).flatten().and_then(|real| look(&real)).into_iter().collect()
 }
 
-/// After the Dive said it needs a name, the next thing the user says may be only that name.
+/// After the Dive said it needs a name, or found more than one, the next thing the user says may be
+/// only that.
 #[derive(Debug, Default)]
-pub(crate) struct NameAsked(Option<Instant>);
+pub(crate) struct NameAsked(Option<(Instant, Waiting)>);
+
+/// What was found and shown, in the order it was shown. Empty when only a name was asked for.
+#[derive(Debug, Default)]
+pub(crate) struct Waiting(Vec<Found>);
 
 impl NameAsked {
     const LASTS: Duration = Duration::from_secs(30);
 
     pub(crate) fn ask(&mut self, now: Instant) {
-        self.0 = Some(now);
+        self.0 = Some((now, Waiting::default()));
     }
 
-    /// The name in `said`, if one was asked for a moment ago. Counts once, whatever is said.
-    pub(crate) fn take(&mut self, said: &str, now: Instant) -> Option<String> {
-        let asked = self.0.take()?;
-        let name = said.trim().trim_matches(|c| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”')).trim();
-        let fits = !name.is_empty() && name.chars().count() <= 160 && !name.contains(char::is_control);
-        (fits && now.saturating_duration_since(asked) <= Self::LASTS).then(|| name.to_string())
+    fn ask_which(&mut self, now: Instant, shown: Vec<Found>) {
+        self.0 = Some((now, Waiting(shown)));
     }
+
+    /// Counts once, whatever is said next.
+    pub(crate) fn take(&mut self, now: Instant) -> Option<Waiting> {
+        self.0.take().filter(|(at, _)| now.saturating_duration_since(*at) <= Self::LASTS).map(|(_, waiting)| waiting)
+    }
+}
+
+impl Waiting {
+    /// What `said` answers: a name alone, or one of those that were shown, by its number or its folder.
+    pub(crate) fn answer(self, said: &str) -> Option<Request> {
+        let name = bare(said);
+        let fits = !name.is_empty() && name.chars().count() <= 160 && !name.contains(char::is_control) && !name.contains('?');
+        if !fits || name.split_whitespace().count() > 8 {
+            return None;
+        }
+        if self.0.is_empty() {
+            return Some(by_name(name, Wanted::Either));
+        }
+        let word = low(name);
+        let nth = [["1", "um", "primeiro", "primeira"], ["2", "dois", "segundo", "segunda"], ["3", "tres", "terceiro", "terceira"]]
+            .iter()
+            .position(|names| word.split_whitespace().any(|w| names.contains(&w)));
+        let mut inside = self.0.iter().filter(|f| f.folder().file_name().is_some_and(|n| is_named(name, &n.to_string_lossy())));
+        let by_folder = inside.next().filter(|_| inside.next().is_none());
+        by_folder.or_else(|| self.0.get(nth?)).cloned().map(Request::This)
+    }
+}
+
+/// What the user asked to open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Request {
+    Name(String, Wanted),
+    Path(String),
+    /// One of those the Dive had shown.
+    This(Found),
+    /// A page of Settings.
+    Page(&'static str),
+}
+
+fn by_name(name: &str, wanted: Wanted) -> Request {
+    if name.starts_with('/') || name.starts_with("~/") { Request::Path(name.into()) } else { Request::Name(name.into(), wanted) }
+}
+
+/// Without quotes, and without the end of a sentence.
+fn bare(text: &str) -> &str {
+    let text = text.trim().trim_end_matches(['!', '?']).trim();
+    let text = text.strip_suffix('.').unwrap_or(text);
+    text.trim_matches(|c| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”' | '`')).trim()
+}
+
+/// A request that is only to open one thing, said by its name. `None` for all the rest, which goes on to
+/// the router: an app, a site, or more than one thing to do.
+pub(crate) fn request(prompt: &str) -> Option<Request> {
+    let mut rest = prompt.trim();
+    for polite in [", por favor", " por favor", ", please", " please"] {
+        rest = strip_end(rest, polite);
+    }
+    rest = strip_words(rest, &["abre", "abra", "abrir", "open"])?;
+    rest = strip_words(rest, &["o", "a", "os", "as", "the", "meu", "minha", "my"]).unwrap_or(rest);
+    if let Some(page) = strip_words(rest, &["configuracoes", "configuracao", "ajustes", "settings"]) {
+        let page = strip_words(page, &["de", "do", "da", "dos", "das", "of", "for"]).unwrap_or(page);
+        return crate::lumeos_apps::settings_page(bare(page)).map(Request::Page);
+    }
+    rest = strip_end(strip_end(rest, " no files"), " in files");
+    let folder = strip_words(rest, &["pasta", "folder"]);
+    let file = strip_words(rest, &["arquivo", "documento", "planilha", "imagem", "foto", "video", "musica", "apresentacao", "file", "document"]);
+    let named = folder.or(file).map(|rest| strip_words(rest, &["chamada", "chamado", "called", "named"]).unwrap_or(rest));
+    let name = bare(named.unwrap_or(rest));
+    let is_path = name.starts_with('/') || name.starts_with("~/");
+    // More than one thing to do is for the model, unless it is all between quotes.
+    let quoted = named.unwrap_or(rest).trim().starts_with(['"', '«', '“', '\'']);
+    let one = quoted || !low(name).split_whitespace().any(|w| ["e", "and", "depois", "then"].contains(&w)) && !name.contains(',');
+    if name.is_empty() || !one || name.chars().count() > 160 || name.contains(char::is_control) {
+        return None;
+    }
+    let wanted = match (folder, file) {
+        (Some(_), _) => Wanted::Folder,
+        (_, Some(_)) => Wanted::File,
+        _ => Wanted::Either,
+    };
+    // Without a word that says what it is, only a name that can be nothing else.
+    (named.is_some() || is_path || has_known_end(name)).then(|| by_name(name, wanted))
+}
+
+/// `text` after one of `words`, which are in the form of [`low`].
+fn strip_words<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
+    let (first, rest) = text.trim_start().split_once(char::is_whitespace)?;
+    words.contains(&low(first).as_str()).then(|| rest.trim_start())
+}
+
+fn strip_end<'a>(text: &'a str, end: &str) -> &'a str {
+    let at = text.len().saturating_sub(end.len());
+    match text.get(at..) {
+        Some(last) if last.eq_ignore_ascii_case(end) => text[..at].trim_end(),
+        _ => text,
+    }
+}
+
+/// Does what [`request`] found. The answer is what the user reads.
+pub(crate) async fn open(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, request: Request) -> Result<String, String> {
+    let home = crate::daemon::home();
+    if home.as_os_str().is_empty() {
+        return Err("Não sei qual é a sua pasta pessoal.".into());
+    }
+    let (name, seen) = match request {
+        Request::Page(page) => {
+            launch(shared, epoch, "lume-settings", &[page.into()], || Ok(())).await?;
+            return Ok("Abri as configurações nessa página.".into());
+        }
+        Request::This(found) => (found.path.display().to_string(), Search { exact: vec![(COMMON, found)], alike: Vec::new(), whole: [true; 2] }),
+        Request::Path(path) => {
+            let (of, home) = (path.clone(), home.clone());
+            (path, tokio::task::spawn_blocking(move || at(&of, &home)).await.map_err(|err| err.to_string())?)
+        }
+        Request::Name(name, wanted) => {
+            let shown = crate::daemon::folder_of_files(&*shared.lock().await);
+            let (of, home) = (name.clone(), home.clone());
+            let look = move || {
+                let dirs = fs::read_to_string(home.join(".config/user-dirs.dirs")).ok();
+                let roots = roots(&home, dirs.as_deref());
+                search(&of, wanted, roots, home, &shown)
+            };
+            (name, tokio::task::spawn_blocking(look).await.map_err(|err| err.to_string())?)
+        }
+    };
+    let next = next(&name, &seen, &home);
+    trace::emit("named.searched", json!({ "exact": seen.exact.len(), "alike": seen.alike.len(), "whole": seen.whole }));
+    match next {
+        Next::Say(why) => Err(why),
+        Next::Which(question, shown) => {
+            shared.lock().await.name_asked.ask_which(Instant::now(), shown);
+            Err(question)
+        }
+        Next::Open(found) => start(shared, epoch, &found).await,
+        Next::Ask(found) => {
+            let folder = place(&found, &home);
+            crate::confirm::until_done(shared, |yes| {
+                let asks = Subject::of_program(&called(&found), &folder);
+                let found = &found;
+                async move {
+                    if yes.is_none() {
+                        return Ok(Try::Asks(asks));
+                    }
+                    crate::confirm::allows(Some(&asks), yes.as_ref())?;
+                    start(shared, epoch, found).await.map(Try::Done)
+                }
+            })
+            .await
+        }
+    }
+}
+
+/// Opens it, if it is still what was looked at.
+async fn start(shared: &Arc<TokioMutex<SharedState>>, epoch: u64, found: &Found) -> Result<String, String> {
+    let path = found.path.display().to_string();
+    let still = || if found.is_still() { Ok(()) } else { Err("O arquivo mudou enquanto eu abria, então não abri.".to_string()) };
+    let name = called(found);
+    let (bin, args, with) = match found.kind {
+        Kind::Folder => ("lume-files".to_string(), vec![path], "Files".to_string()),
+        Kind::Document(mime) => {
+            let app = app_for(mime).await.ok_or_else(|| format!("Achei {name}, mas não sei com qual programa abrir."))?;
+            ("gio".to_string(), vec!["launch".into(), app.file.display().to_string(), path], app.name)
+        }
+        Kind::Program if is_entry(&found.path) => ("gio".to_string(), vec!["launch".into(), path], "o próprio atalho".into()),
+        Kind::Program if found.print.3 & 0o111 != 0 => (path, Vec::new(), "ele mesmo".into()),
+        // A script that may not be run, or a kind that nobody knows: the app of the system for it.
+        Kind::Program => ("xdg-open".to_string(), vec![path], "o programa padrão".into()),
+    };
+    launch(shared, epoch, &bin, &args, still).await?;
+    Ok(format!("Abri {name} com {with}."))
+}
+
+fn is_entry(path: &Path) -> bool {
+    path.extension().is_some_and(|end| low(&end.to_string_lossy()) == "desktop")
+}
+
+struct App {
+    file: PathBuf,
+    name: String,
+}
+
+/// The app of the user for this kind of file. Chosen for the kind that was seen, and the app gets the
+/// path: a file that changed meanwhile is read by that app, and is not run.
+async fn app_for(mime: &str) -> Option<App> {
+    let asked = tokio::process::Command::new("xdg-mime").args(["query", "default", mime]).kill_on_drop(true).output();
+    let out = tokio::time::timeout(Duration::from_secs(1), asked).await.ok()?.ok()?;
+    let id = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let data = std::env::var_os("XDG_DATA_HOME").map_or_else(|| crate::daemon::home().join(".local/share"), PathBuf::from);
+    let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_else(|_| "/usr/local/share:/usr/share".into());
+    let file = std::iter::once(data).chain(dirs.split(':').map(PathBuf::from)).map(|d| d.join("applications").join(&id)).find(|f| f.is_file())?;
+    let entry = fs::read_to_string(&file).ok()?;
+    app_in(&entry).map(|name| App { file, name })
+}
+
+/// The name of the app of a desktop entry, unless it is a terminal or needs one.
+fn app_in(entry: &str) -> Option<String> {
+    let main = entry.split("\n[").find(|part| part.trim_start_matches('[').starts_with("Desktop Entry]"))?;
+    let get = |key: &str| main.lines().find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=')).map(str::trim);
+    let exec = get("Exec")?;
+    let terminal = get("Terminal").is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let runs_one = exec.split(|c: char| c.is_whitespace() || c == '"').any(|w| lume_dive_core::is_terminal(w.rsplit('/').next().unwrap_or(w)));
+    (!terminal && !runs_one).then(|| shown(get("Name").unwrap_or("o programa padrão")))
 }
 
 fn find(name: &str, wanted: Wanted, roots: &[PathBuf], home: &Path, until: Instant, seen: &Mutex<Search>) {
@@ -353,23 +566,29 @@ fn kind_of(path: &Path, mode: u32, start: &[u8]) -> Kind {
     }
 }
 
+fn place(file: &Found, home: &Path) -> String {
+    let folder = file.folder();
+    folder.strip_prefix(home).map_or_else(|_| folder.display().to_string(), |rest| format!("~/{}", rest.display()))
+}
+
+fn called(file: &Found) -> String {
+    shown(&file.path.file_name().unwrap_or_default().to_string_lossy())
+}
+
 /// What is done with what was found.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Next {
     /// It opens, without a question.
     Open(Found),
-    /// The user is asked: one that runs, or up to three of the same name.
-    Ask(String),
+    /// One that may run: the user says yes first.
+    Ask(Found),
+    /// Which one: the words for the user, and up to three in the order they are shown.
+    Which(String, Vec<Found>),
     Say(String),
 }
 
-/// `name` as the user wrote it. The names of the folders go to the HUD only; the model hears [`told`].
+/// `name` as the user wrote it. No model hears any of this.
 pub(crate) fn next(name: &str, search: &Search, home: &Path) -> Next {
-    let place = |file: &Found| {
-        let folder = file.folder();
-        folder.strip_prefix(home).map_or_else(|_| folder.display().to_string(), |rest| format!("~/{}", rest.display()))
-    };
-    let called = |file: &Found| shown(&file.path.file_name().unwrap_or_default().to_string_lossy());
     let program = |f: &Found| f.kind == Kind::Program;
     if let Some(one) = search.only().filter(|f| !program(f)) {
         return Next::Open(one.clone());
@@ -380,25 +599,14 @@ pub(crate) fn next(name: &str, search: &Search, home: &Path) -> Next {
     match found.as_slice() {
         [] if whole => Next::Say(format!("Não achei \"{}\" nas suas pastas.", shown(name))),
         [] => Next::Say(format!("Não terminei de procurar \"{}\" a tempo. Ele pode existir.", shown(name))),
-        [one] if exact && program(one) => Next::Ask(format!("Abro {}, de {}? Ele pode rodar como programa.", called(one), shown(&place(one)))),
+        [one] if exact && whole => Next::Ask((*one).clone()),
         many => {
-            let list: Vec<String> = many.iter().take(3).map(|f| format!("{} em {}", called(f), shown(&place(f)))).collect();
+            let first: Vec<Found> = many.iter().take(3).map(|f| (*f).clone()).collect();
+            let list: Vec<String> = first.iter().zip(1..).map(|(f, n)| format!("{n}) {} em {}", called(f), shown(&place(f, home)))).collect();
             let until_now = if whole { "" } else { " até agora" };
             let how = if exact { "" } else { " com nome parecido" };
-            Next::Ask(format!("Achei {}{how}{until_now}. Qual abro? {}", many.len(), list.join("; ")))
+            Next::Which(format!("Achei {}{how}{until_now}. Qual abro? {}", many.len(), list.join("; ")), first)
         }
-    }
-}
-
-/// What the model hears: never a path.
-pub(crate) fn told(name: &str, next: &Next, search: &Search) -> String {
-    match next {
-        Next::Open(_) => format!("abri {}", shown(name)),
-        Next::Ask(_) => {
-            let count = if search.exact.is_empty() { search.alike.len() } else { search.exact.len() };
-            format!("achei {count}, e perguntei ao usuário")
-        }
-        Next::Say(why) => why.clone(),
     }
 }
 
@@ -500,7 +708,7 @@ mod tests {
         assert_eq!(home.next("relatorio"), Next::Say("Não achei \"relatorio\" nas suas pastas.".into()));
         home.put("Documents/Relatório antigo.pdf", b"%PDF", 1);
         for name in ["relatorio", "antigo relatorio"] {
-            assert!(matches!(home.next(name), Next::Ask(q) if q.contains("parecido") && q.contains("Relatório antigo.pdf")), "{name}");
+            assert!(matches!(home.next(name), Next::Which(q, _) if q.contains("parecido") && q.contains("Relatório antigo.pdf")), "{name}");
         }
         let exact = home.put("Development/relatorio.pdf", b"%PDF", 900);
         assert!(matches!(home.next("relatorio"), Next::Open(f) if f.path == exact));
@@ -523,7 +731,7 @@ mod tests {
         let of = |part, whole| next("nota.txt", &Search { exact: vec![(part, file.clone())], alike: Vec::new(), whole }, &home.0);
         assert!(matches!(of(COMMON, [true, false]), Next::Open(_)) && matches!(of(REST, [true, true]), Next::Open(_)));
         for (part, whole) in [(COMMON, [false, false]), (REST, [true, false]), (REST, [false, true])] {
-            assert!(matches!(of(part, whole), Next::Ask(q) if q.contains("até agora")), "{part} {whole:?}");
+            assert!(matches!(of(part, whole), Next::Which(q, _) if q.contains("até agora")), "{part} {whole:?}");
         }
     }
 
@@ -535,13 +743,13 @@ mod tests {
             ("f.txt", b"\x7fELF"), ("g.png", b"# x\n[Desktop Entry]\n"), ("h.py", b"print()"), ("i.html", b"<p>"), ("j.jar", b"PK"), ("k.exe", b"MZ"),
         ] {
             home.put(&format!("Downloads/{name}"), start, 1);
-            assert!(matches!(home.next(name), Next::Ask(q) if q.contains(name) && q.contains("~/Downloads")), "{name}");
+            assert!(matches!(home.next(name), Next::Ask(f) if called(&f) == name && place(&f, &home.0) == "~/Downloads"), "{name}");
         }
         let file = home.put("Downloads/solto.pdf", b"%PDF", 1);
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(matches!(home.next("solto.pdf"), Next::Ask(_)), "it may be run");
         symlink(home.put("Downloads/real.sh", b"x", 1), home.0.join("Downloads/foto.png")).unwrap();
-        assert!(matches!(home.next("foto.png"), Next::Ask(q) if q.contains("real.sh")), "a link is what it leads to");
+        assert!(matches!(home.next("foto.png"), Next::Ask(f) if called(&f) == "real.sh"), "a link is what it leads to");
     }
 
     #[test]
@@ -592,12 +800,17 @@ mod tests {
         assert!(search.exact[0].1.path.ends_with("a/nota.txt") && search.exact[4].0 == REST);
         search.sort("");
         let next = next("nota.txt", &search, &home.0);
-        let Next::Ask(question) = &next else { panic!("{next:?}") };
-        let at = |folder: &str| question.find(&format!("~/Documents/{folder}"));
-        assert!(question.contains("Achei 5") && at("b") < at("d") && at("d") < at("c") && at("b").is_some() && at("a").is_none(), "{question}");
-        // the model hears how many, and no folder
-        let heard = told("nota.txt", &next, &search);
-        assert!(heard.contains("achei 5") && !heard.contains("Documents") && !heard.contains('/'), "{heard}");
+        let Next::Which(question, shown) = next else { panic!("{next:?}") };
+        let at = |n: usize, folder: &str| question.contains(&format!("{n}) nota.txt em ~/Documents/{folder}"));
+        assert!(question.contains("Achei 5") && at(1, "b") && at(2, "d") && at(3, "c") && !question.contains("Documents/a"), "{question}");
+        // and the answer is one of these, by its number or its folder, once
+        let answer = |said: &str| Waiting(shown.clone()).answer(said);
+        for (said, folder) in [("1", "b"), ("o segundo", "d"), ("a terceira", "c"), ("a da pasta d", "d"), ("b", "b")] {
+            assert!(matches!(answer(said), Some(Request::This(f)) if f.path == home.0.join(format!("Documents/{folder}/nota.txt"))), "{said}");
+        }
+        for said in ["4", "nenhum", "b ou d", ""] {
+            assert_eq!(answer(said), None, "{said}");
+        }
     }
 
     #[test]
@@ -684,21 +897,59 @@ mod tests {
     fn a_name_alone_answers_once_and_for_a_while() {
         let now = Instant::now();
         let mut asked = NameAsked::default();
-        assert_eq!(asked.take("relatório.pdf", now), None, "nobody asked");
+        assert!(asked.take(now).is_none(), "nobody asked");
         asked.ask(now);
-        assert_eq!(asked.take(" «relatório.pdf» ", now + Duration::from_secs(30)).as_deref(), Some("relatório.pdf"));
-        assert_eq!(asked.take("relatório.pdf", now), None, "once");
+        let waiting = asked.take(now + Duration::from_secs(30)).unwrap();
+        assert_eq!(waiting.answer(" «relatório.pdf». "), Some(Request::Name("relatório.pdf".into(), Wanted::Either)));
+        assert!(asked.take(now).is_none(), "once");
         asked.ask(now);
-        assert_eq!(asked.take("relatório.pdf", now + Duration::from_secs(31)), None, "too late");
-        asked.ask(now);
-        assert_eq!(asked.take("a\nb", now), None);
-        assert_eq!(asked.take("a.pdf", now), None, "used up by the first answer");
+        assert!(asked.take(now + Duration::from_secs(31)).is_none(), "too late");
+        for said in ["", "a\nb", "por que você não abriu?", "deixa isso para lá e me conta como foi o dia de ontem"] {
+            assert_eq!(Waiting::default().answer(said), None, "{said}");
+        }
+        assert_eq!(Waiting::default().answer("~/a/b.pdf"), Some(Request::Path("~/a/b.pdf".into())));
+    }
+
+    #[test]
+    fn a_request_to_open_one_thing_is_known_by_its_words() {
+        let name = |name: &str, wanted| Some(Request::Name(name.into(), wanted));
+        for (said, wants) in [
+            ("abre a pasta Fotos", name("Fotos", Wanted::Folder)),
+            ("Abra o arquivo Relatório Final, por favor.", None),
+            ("Abra o arquivo Relatório Final por favor", name("Relatório Final", Wanted::File)),
+            ("abre relatório.pdf", name("relatório.pdf", Wanted::Either)),
+            ("abre a pasta \"Contas e Notas\"", name("Contas e Notas", Wanted::Folder)),
+            ("abre a planilha chamada gastos no Files", name("gastos", Wanted::File)),
+            ("abre ~/Development/app", Some(Request::Path("~/Development/app".into()))),
+            ("abre as configurações de som", Some(Request::Page("audio"))),
+            ("open settings for sound", Some(Request::Page("audio"))),
+            // for the router and the model
+            ("abre o firefox", None),
+            ("abre o relatório", None),
+            ("abre as configurações", None),
+            ("abre as configurações do Dive", None),
+            ("abre relatório.pdf e resume", None),
+            ("abre a pasta Fotos e apaga tudo", None),
+            ("fecha relatório.pdf", None),
+            ("abre", None),
+        ] {
+            assert_eq!(request(said), wants, "{said}");
+        }
+    }
+
+    #[test]
+    fn no_file_opens_with_a_terminal() {
+        let entry = |rest: &str| app_in(&format!("[Desktop Entry]\nName=Leitor\n{rest}\n[Desktop Action x]\nExec=foot\n"));
+        assert_eq!(entry("Exec=/usr/bin/leitor %f").as_deref(), Some("Leitor"));
+        for rest in ["Exec=vim %f\nTerminal=true", "Exec=foot -e vim %f", "Exec=/usr/bin/kitty %f", "Icon=x"] {
+            assert_eq!(entry(rest), None, "{rest}");
+        }
     }
 
     #[test]
     fn a_name_cannot_write_the_question() {
         let home = Home::new("name");
         home.put("Downloads/foto\n\u{202e}gnp.sh", b"x", 1);
-        assert!(matches!(home.next("foto\n\u{202e}gnp.sh"), Next::Ask(q) if !q.contains('\n') && !q.contains('\u{202e}')));
+        assert!(matches!(home.next("foto\n\u{202e}gnp.sh"), Next::Ask(f) if !called(&f).contains(['\n', '\u{202e}'])));
     }
 }

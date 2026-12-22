@@ -98,7 +98,7 @@ pub(crate) enum Say {
 const OWN_LOCK: &str = "refused: the Dive does not change its own settings or what keeps it off. The user does that";
 
 /// A yes to "the selected item" could open another one: the selection may change and nobody sees it.
-const NAME_IT: &str = "Não consigo ver qual item está selecionado no Files. Diga o nome que eu abro.";
+pub(crate) const NAME_IT: &str = "Não consigo ver qual item está selecionado no Files. Diga o nome que eu abro.";
 /// The most that a question shows. A longer text is refused and never cut: the end says what it does.
 const MOST_SHOWN: usize = TEXT_MAX;
 const TOO_LONG: &str = "refused: a text of more than 140 characters does not fit in the question that writing in Settings needs. The user writes it";

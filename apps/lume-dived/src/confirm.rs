@@ -123,6 +123,12 @@ impl Subject {
         }
     }
 
+    /// For a file that may run, which the user named. It is in no window.
+    pub fn of_program(name: &str, folder: &str) -> Self {
+        let near = vec![folder.to_string()];
+        Self { does: Some(Does::OpenProgram), role: "window".into(), name: name.into(), near, alike: true, ..Self::of_window(Kind::Other, &WmWindow::default()) }
+    }
+
     fn is_blind(&self) -> bool {
         self.does == Some(Does::TypeBlind)
     }

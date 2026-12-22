@@ -125,6 +125,8 @@ pub(crate) struct SharedState {
     pub(crate) asked: String,
     /// The window in front when they asked: the one that "a janela" is.
     pub(crate) asked_in: Option<String>,
+    /// What the Dive waits for: the name of a file, or which one of those it found.
+    pub(crate) name_asked: crate::named::NameAsked,
     pub(crate) active_cancel: Option<watch::Sender<bool>>,
     pub(crate) voice_stop: Option<watch::Sender<bool>>,
     /// The mind of the Scribe + Claude voice, while it runs: told when the user takes the controls back.
@@ -210,6 +212,7 @@ impl SharedState {
             turn_open: false,
             asked: String::new(),
             asked_in: None,
+            name_asked: crate::named::NameAsked::default(),
             active_cancel: None,
             voice_stop: None,
             brain_tx: None,
@@ -1173,26 +1176,8 @@ async fn execute_mcp_open(
     };
     let (bin, final_args) = (launch.bin, launch.args);
 
-    let present = if bin.contains('/') { std::path::Path::new(&bin).is_file() } else { command_exists(&bin) };
-    if !present {
-        return DaemonReply::err(format!("'{bin}' is not installed"));
-    }
-    // A stop while the app was looked up: it does not open.
-    let mut cmd = match app_command(&bin) {
-        Ok(cmd) => cmd,
-        Err(err) => return DaemonReply::err(err),
-    };
-    let brake = match in_task(epoch, Brake::admit(shared, &Action::Open)).await {
-        Ok(admitted) => admitted.brake,
-        Err(why) => return DaemonReply::err(why),
-    };
-    cmd.args(&final_args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-
-    match brake.start(&mut cmd) {
-        Ok(_child) => {
+    match launch(shared, epoch, &bin, &final_args, || Ok(())).await {
+        Ok(()) => {
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
             let cache = st.screen_cache.clone();
@@ -1217,8 +1202,31 @@ async fn execute_mcp_open(
             cache.invalidate().await;
             DaemonReply::ok_payload(json!({ "launched": desc }))
         }
-        Err(err) if err == STOPPED => DaemonReply::err(err),
-        Err(err) => DaemonReply::err(format!("failed to launch '{bin}': {err}")),
+        Err(err) => DaemonReply::err(err),
+    }
+}
+
+/// Opens an app that was chosen already, by `open.rs` or `named.rs`. `ready` is asked right before.
+pub(crate) async fn launch(
+    shared: &Arc<Mutex<SharedState>>,
+    epoch: u64,
+    bin: &str,
+    args: &[String],
+    ready: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let present = if bin.contains('/') { std::path::Path::new(bin).is_file() } else { command_exists(bin) };
+    if !present {
+        return Err(format!("'{bin}' is not installed"));
+    }
+    // A stop while the app was looked up: it does not open.
+    let mut cmd = app_command(bin)?;
+    let brake = in_task(epoch, Brake::admit(shared, &Action::Open)).await?.brake;
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    ready()?;
+    match brake.start(&mut cmd) {
+        Ok(_child) => Ok(()),
+        Err(err) if err == STOPPED => Err(err),
+        Err(err) => Err(format!("failed to launch '{bin}': {err}")),
     }
 }
 
@@ -1366,8 +1374,15 @@ fn is_of_lumeos(pid: u32, exe: &Path, home: &Path) -> bool {
         && exe.ancestors().take_while(|path| path.starts_with(home)).all(ours)
 }
 
+/// The folder that Files shows, by the title of its window: the name and not the path. Empty without one.
+pub(crate) fn folder_of_files(st: &SharedState) -> String {
+    let files = |w: &&lume_wm::WmWindow| app_of_lumeos(w) == Some("lume-files");
+    let front = in_front(&st.wm_state).filter(files);
+    front.or_else(|| st.wm_state.windows.iter().find(files)).map(|w| w.title.clone()).unwrap_or_default()
+}
+
 /// The home of the user as the kernel names it, with no link in it. Empty when there is none.
-fn home() -> std::path::PathBuf {
+pub(crate) fn home() -> std::path::PathBuf {
     #[cfg(test)]
     if let Some(home) = tests::HOME.with_borrow(Clone::clone) {
         return home;
@@ -1587,7 +1602,7 @@ pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) {
     }
 }
 
-fn command_exists(name: &str) -> bool {
+pub(crate) fn command_exists(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
@@ -1788,6 +1803,27 @@ pub(crate) async fn start_prompt_turn(
         st.turn_gen = epoch;
 
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
+        // A file, a folder or a page of Settings by its name, in the words of the user and of nobody else.
+        let waiting = st.name_asked.take(Instant::now());
+        let reflex = matches!(route, RouteDecision::Reflex(_));
+        if st.acts_on_windows()
+            && let Some(request) = crate::named::request(&prompt).or_else(|| waiting.filter(|_| !reflex)?.answer(&prompt))
+        {
+            st.status.phase = DivePhase::Acting;
+            st.broadcast_status();
+            let status = st.status.clone();
+            drop(st);
+            let owned = Arc::clone(shared);
+            // It may ask, and the caller does not wait for that.
+            spawn_turn(shared, turn, epoch, async move {
+                let (ok, summary) = match crate::named::open(&owned, epoch, request).await {
+                    Ok(done) => (true, done),
+                    Err(why) => (false, confirm::for_the_user(&why).map_or(why, str::to_string)),
+                };
+                finish_reflex_turn(&owned, turn, ok, summary).await;
+            });
+            return DaemonReply::ok_status(status);
+        }
         let route = hold_shortcut(route, focus_read.then_some(&st.wm_state), &st.config);
 
         // Tier 0 Reflex fast-path: execute in <30 ms with ZERO LLM round-trip!
