@@ -367,16 +367,24 @@ pub(crate) struct Failed {
     pub(crate) left: Left,
 }
 
+/// Where the diagram is, once it is there as it should be.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shown {
+    InView,
+    /// The key that brings it into view did not go out: it may be off the screen, and that is to be said.
+    MaybeNot,
+}
+
 /// Puts `placed` on the canvas, and returns once it is there as it should be and in view.
 ///
 /// `over` is a place on the screen where the canvas has nothing before it. The middle is none: an empty canvas
 /// has a menu there, and Excalidraw pastes nothing while the pointer is on a button.
-pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed) -> Result<(), Failed> {
+pub(crate) async fn draw<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed) -> Result<Shown, Failed> {
     let mut left = Left::Nothing;
     drawing(hands, board, over, placed, &mut left).await.map_err(|why| Failed { why, left })
 }
 
-async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed, left: &mut Left) -> Result<(), String> {
+async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f64), placed: &Placed, left: &mut Left) -> Result<Shown, String> {
     let started = tokio::time::Instant::now();
     if matches!(hands.focus().await?, Focus::Nowhere) {
         hands.send(vec![DiveInputOp::PointerClick { x: Some(over.0), y: Some(over.1), button: lume_wm::DiveMouseButton::Left, count: 1 }]).await?;
@@ -399,10 +407,7 @@ async fn drawing<H: Hands, B: Board>(hands: &mut H, board: &mut B, over: (f64, f
         match outcome {
             Outcome::Done => {
                 // It is there and right, so a stop or a lost focus now takes nothing from that.
-                if selected {
-                    let _ = press(hands, Key::Show).await;
-                }
-                return Ok(());
+                return Ok(if selected && press(hands, Key::Show).await.is_ok() { Shown::InView } else { Shown::MaybeNot });
             }
             // The pointer was over a panel, seen by the browser where the user has it.
             Outcome::Nothing => {}
@@ -687,6 +692,8 @@ pub(crate) mod tests {
         spoils: Option<fn(&mut Drawing)>,
         /// So many times it pastes nothing, as with the pointer over a button.
         refuses: usize,
+        /// Somebody clicks beside it right after the paste.
+        deselects: bool,
         /// What was selected when it was brought into view.
         shown: Option<BTreeSet<String>>,
         /// After so many batches the user stops it.
@@ -796,6 +803,9 @@ pub(crate) mod tests {
                             let selected = std::mem::replace(&mut canvas.selected, ours);
                             canvas.undo.push(Step::Pasted(ids, before, selected));
                             canvas.redo.clear();
+                            if canvas.deselects {
+                                canvas.selected.clear();
+                            }
                         }
                         "z" => canvas.undo(),
                         _ => {}
@@ -851,7 +861,7 @@ pub(crate) mod tests {
     }
 
     /// Draws `placed` on `canvas`: what came of it, and the canvas after it.
-    async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<(), Failed>, Canvas) {
+    async fn drawn(canvas: Canvas, placed: &Placed) -> (Result<Shown, Failed>, Canvas) {
         let canvas = Arc::new(Mutex::new(Canvas { zoom: if canvas.zoom == 0.0 { 1.0 } else { canvas.zoom }, ..canvas }));
         let (mut hands, mut board) = (Hand(Arc::clone(&canvas)), Shelf(Arc::clone(&canvas)));
         let done = tokio::time::timeout(Duration::from_secs(10), draw(&mut hands, &mut board, OVER, placed)).await.unwrap();
@@ -863,7 +873,7 @@ pub(crate) mod tests {
     async fn an_empty_canvas_takes_it_at_once() {
         for placed in [order(), talk()] {
             let (done, canvas) = drawn(Canvas::default(), &placed).await;
-            assert_eq!((done, canvas.pastes), (Ok(()), 1));
+            assert_eq!((done, canvas.pastes), (Ok(Shown::InView), 1));
             assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::PointerClick { .. })));
             assert_eq!(compare(&Drawing::default(), &canvas.now, &placed), Outcome::Done);
         }
@@ -875,7 +885,7 @@ pub(crate) mod tests {
         for old in [Drawing::default(), before] {
             for user in [(0.0, 0.0), OVER, (9000.0, 0.0)] {
                 let (done, canvas) = drawn(Canvas { user, now: old.clone(), ..Canvas::default() }, &order()).await;
-                assert_eq!(done, Ok(()));
+                assert_eq!(done, Ok(Shown::InView));
                 let shown = canvas.shown.expect("it was brought into view");
                 assert!(!shown.is_empty() && shown.iter().all(|id| !old.elements.contains_key(id)));
                 assert!(matches!(canvas.sent.last(), Some(DiveInputOp::KeyCombo { keys }) if keys == &["shift", "2"]));
@@ -883,10 +893,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// It is there and right, so it stays; the one who asked hears that it may be off the screen.
+    #[tokio::test]
+    async fn the_view_does_not_move_without_the_focus_or_for_a_selection_that_is_not_ours() {
+        let old = pasted(&Drawing::default(), &paste(&talk()), (9000.0, 0.0), 90);
+        for now in [Drawing::default(), old] {
+            let (_, whole) = drawn(Canvas { now: now.clone(), ..Canvas::default() }, &order()).await;
+            for (looks_away_after, deselects) in [(Some(whole.batches - 1), false), (None, true)] {
+                let (done, canvas) = drawn(Canvas { now: now.clone(), looks_away_after, deselects, ..Canvas::default() }, &order()).await;
+                assert_eq!((done, canvas.pastes), (Ok(Shown::MaybeNot), 1));
+                assert_eq!(canvas.shown, None);
+                assert!(!canvas.sent.iter().any(|op| matches!(op, DiveInputOp::KeyCombo { keys } if keys == &["shift", "2"])));
+                assert_eq!(compare(&now, &canvas.now, &order()), Outcome::Done);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_paste_that_does_nothing_is_tried_again_and_not_for_ever() {
         let (done, canvas) = drawn(Canvas { refuses: 1, ..Canvas::default() }, &order()).await;
-        assert_eq!((done, canvas.pastes), (Ok(()), 1));
+        assert_eq!((done, canvas.pastes), (Ok(Shown::InView), 1));
         assert_eq!(compare(&Drawing::default(), &canvas.now, &order()), Outcome::Done);
         let (done, canvas) = drawn(Canvas { refuses: 99, ..Canvas::default() }, &order()).await;
         assert!(done.unwrap_err().why.contains("did not paste"));
@@ -899,7 +925,7 @@ pub(crate) mod tests {
         for zoom in [1.0, 0.5, 2.0, 0.1] {
             let before = pasted(&Drawing::default(), &paste(&old), (-200.0, -150.0), 90);
             let (done, canvas) = drawn(Canvas { now: before.clone(), zoom, ..Canvas::default() }, &placed).await;
-            assert_eq!(done, Ok(()), "at {zoom}");
+            assert_eq!(done, Ok(Shown::InView), "at {zoom}");
             assert!(canvas.pastes > 1 && canvas.pastes <= TRIES);
             assert_eq!(compare(&before, &canvas.now, &placed), Outcome::Done, "at {zoom}");
         }
@@ -980,7 +1006,7 @@ pub(crate) mod tests {
             let left = if after < 2 { Left::Nothing } else { Left::Unknown };
             // by the last one it is there and right already
             let last = after + 1 == whole.batches;
-            assert_eq!(done, if last { Ok(()) } else { Err(Failed { why: "stopped".into(), left }) });
+            assert_eq!(done, if last { Ok(Shown::MaybeNot) } else { Err(Failed { why: "stopped".into(), left }) });
             assert_eq!(canvas.batches, after + 1, "nothing more was tried");
         }
     }
@@ -988,7 +1014,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_page_that_does_not_answer_gets_one_click_and_no_diagram() {
         let (done, canvas) = drawn(Canvas { needs_click: true, ..Canvas::default() }, &order()).await;
-        assert_eq!((done, canvas.sent.iter().filter(|op| matches!(op, DiveInputOp::PointerClick { .. })).count()), (Ok(()), 1));
+        assert_eq!((done, canvas.sent.iter().filter(|op| matches!(op, DiveInputOp::PointerClick { .. })).count()), (Ok(Shown::InView), 1));
         let (done, canvas) = drawn(Canvas { deaf: true, ..Canvas::default() }, &order()).await;
         let failed = done.unwrap_err();
         assert!(failed.why.contains("nothing was drawn"));
