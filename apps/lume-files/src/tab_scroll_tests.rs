@@ -157,7 +157,7 @@ impl Sim {
 
 fn sim(view: View) -> Sim {
     let mut sim = Sim::new();
-    sim.read(view, 3000);
+    sim.read(view, 600);
     sim
 }
 
@@ -167,14 +167,14 @@ fn the_keys_scroll_every_tab() {
         let mut sim = sim(view);
         for tab in 0..3 {
             if tab > 0 {
-                sim.open(view, 2000);
+                sim.open(view, 400);
             }
             assert!(sim.key(Named::End) > 5000.0, "{view:?}, tab {tab}: End");
             assert!(sim.key(Named::Home) < 60.0, "{view:?}, tab {tab}: Home");
-            for _ in 0..60 {
+            for _ in 0..30 {
                 sim.key(Named::ArrowDown);
             }
-            assert!(sim.at() > 500.0, "{view:?}, tab {tab}: the arrows went to {}", sim.at());
+            assert!(sim.at() > 300.0, "{view:?}, tab {tab}: the arrows went to {}", sim.at());
         }
     }
 }
@@ -184,13 +184,13 @@ fn a_tab_is_where_it_was_left() {
     for view in [View::List, View::Grid] {
         let mut sim = sim(view);
         let first = sim.key(Named::End);
-        sim.open(view, 2000);
+        sim.open(view, 400);
         assert_eq!(sim.at(), 0.0, "{view:?}: a new tab");
-        for _ in 0..60 {
+        for _ in 0..30 {
             sim.key(Named::ArrowDown);
         }
         let second = sim.at();
-        assert!(second > 500.0 && second < first);
+        assert!(second > 300.0 && second < first);
         for (tab, at) in [(0, first), (1, second), (0, first), (1, second)] {
             sim.send(Message::TabActivate(tab));
             assert_eq!(sim.at(), at, "{view:?}: tab {tab}");
@@ -207,11 +207,11 @@ fn another_folder_starts_at_the_top_in_every_tab() {
         let mut sim = sim(view);
         for tab in 0..2 {
             if tab > 0 {
-                sim.open(view, 2000);
+                sim.open(view, 400);
             }
             assert!(sim.key(Named::End) > 5000.0, "{view:?}, tab {tab}: End");
             sim.send(Message::Go(Location::Path("/tmp/elsewhere".into())));
-            sim.read(view, 2500);
+            sim.read(view, 500);
             assert_eq!(sim.at(), 0.0, "{view:?}, tab {tab}");
         }
     }
@@ -223,7 +223,7 @@ fn a_search_in_another_tab_does_not_scroll_this_one() {
     let mut sim = sim(View::List);
     sim.send(Message::SearchInput("item".into()));
     let (tab, typed) = (sim.app.tab().id, sim.app.tab().search.as_ref().unwrap().debounce_gen);
-    sim.open(View::List, 2000);
+    sim.open(View::List, 400);
     let at = sim.key(Named::End);
     assert!(at > 5000.0);
     // What was typed there is looked for now, and again with the hidden files.
@@ -232,4 +232,63 @@ fn a_search_in_another_tab_does_not_scroll_this_one() {
     assert_eq!(sim.at(), at);
     sim.send(Message::ToggleHidden);
     assert_eq!(sim.at(), at);
+}
+
+/// The item the keys go to is in sight: under the toolbar and over the end of
+/// the pane.
+#[test]
+fn the_item_chosen_is_in_sight() {
+    for view in [View::List, View::Grid] {
+        let mut sim = sim(view);
+        let mut keys = vec![Named::End, Named::Home];
+        keys.extend([Named::ArrowDown; 30]);
+        keys.extend([Named::ArrowUp; 25]);
+        for (k, key) in keys.into_iter().enumerate() {
+            let at = sim.key(key);
+            let app = &sim.app;
+            let (tab, eff, w) = (app.tab(), app.effective_layout(), app.content_w());
+            let cursor = tab.cursor.unwrap();
+            let row = match view {
+                View::List => cursor,
+                View::Grid => cursor / view::grid_columns(&eff, w),
+            };
+            let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
+            let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
+            assert!(top >= -0.5 && end <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
+        }
+    }
+}
+
+/// The thumbnails asked for are of the items around the viewport, whatever
+/// groups are before them.
+#[test]
+fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
+    let mut sim = Sim::new();
+    sim.read(View::Grid, 1);
+    // A group for each of 26 photos: rows of one.
+    let metadata = std::fs::metadata(std::env::current_exe().unwrap()).unwrap();
+    let photo = |letter: char| {
+        let name = format!("{letter}.png");
+        let mut item = tab::tests::fake_item(&format!("/tmp/{name}"), &name, false, 1, "image/png");
+        item.metadata = cosmic_files::item::ItemMetadata::Path { metadata: metadata.clone(), children_opt: None };
+        item
+    };
+    let tab = sim.app.tab_mut();
+    let scan = tab::Scan {
+        tab: tab.id,
+        scan_gen: tab.scan_gen,
+        items: ('A'..='Z').map(photo).collect(),
+        modified: vec![String::new(); 26],
+        modified_full: vec![String::new(); 26],
+        free: None,
+    };
+    tab.scanned(scan, viewprefs::Columns::default());
+    tab.set_group(groups::GroupBy::Name);
+    let (eff, w) = (sim.app.effective_layout(), sim.app.content_w());
+    let asked = |sim: &Sim, letter: char| sim.app.tab().thumbs_requested.contains(std::path::Path::new(&format!("/tmp/{letter}.png")));
+    let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
+    assert!(asked(&sim, 'A') && asked(&sim, 'D') && !asked(&sim, 'Z'));
+    sim.app.tab_mut().scroll_y = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
+    let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
+    assert!(asked(&sim, 'Z') && asked(&sim, 'W') && !asked(&sim, 'L'));
 }

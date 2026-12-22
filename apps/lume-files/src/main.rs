@@ -4138,6 +4138,7 @@ impl App {
         let eff = self.effective_layout();
         let content_w = self.content_w();
         let cols = self.columns();
+        let inset = view::rows_inset(self.tab().view, self.header_h());
         let tab = self.tab_mut();
         let Some(cursor) = tab.cursor else { return Task::none() };
         let row = match tab.view {
@@ -4145,7 +4146,7 @@ impl App {
             View::List => cursor,
             View::Grid => tab.grid_row_starts(cols).partition_point(|&s| s <= cursor).saturating_sub(1),
         };
-        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w)) {
+        match tab.scroll_for_row(row, &view::rows(tab, &eff, content_w), inset) {
             Some(y) => {
                 tab.scroll_y = y;
                 self.zoom_hold = None;

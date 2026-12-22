@@ -161,7 +161,15 @@ pub fn request_visible(
     let pad = crate::marquee::ScrollFilter::band(vh);
     let rows = view::rows(tab, layout, content_w).visible((tab.scroll_y - pad).max(0.0), vh + 2.0 * pad);
     let len = tab.visible.len();
-    let range = (rows.start * columns).min(len)..(rows.end * columns).min(len);
+    // A group starts a row of its own: the rows before it may not be full.
+    let range = match tab.view {
+        View::List => rows.start.min(len)..rows.end.min(len),
+        View::Grid => {
+            let starts = tab.grid_row_starts(columns);
+            let at = |row: usize| starts.get(row).copied().unwrap_or(len);
+            at(rows.start)..at(rows.end)
+        }
+    };
     if range.is_empty() {
         return Task::none();
     }
