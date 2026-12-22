@@ -738,8 +738,9 @@ impl SceneClient {
         })
     }
 
-    /// What the app says that its window in front is. `None` while it says nothing of it.
-    pub async fn role_in_front(&self, wm: &WmState) -> Option<u32> {
+    /// What the app says that its window in front is, and whether it is modal: GTK 4 has no role for a dialog.
+    /// `None` while it says nothing of it.
+    pub async fn role_in_front(&self, wm: &WmState) -> Option<(u32, bool)> {
         #[cfg(test)]
         {
             let _ = wm;
@@ -747,9 +748,14 @@ impl SceneClient {
         }
         #[cfg(not(test))]
         {
+            const STATE_MODAL: u32 = 16;
             let win = crate::daemon::in_front(wm)?;
             let conn = self.connection().await.ok()?;
-            let look = async { read_role(&conn, &find_frame(&conn, win, wm).await.ok()??).await };
+            let look = async {
+                let frame = find_frame(&conn, win, wm).await.ok()??;
+                let (role, states) = tokio::join!(read_role(&conn, &frame), read_states(&conn, &frame));
+                Some((role?, states? >> STATE_MODAL & 1 == 1))
+            };
             tokio::time::timeout(CALL_TIMEOUT * 2, look).await.ok()?
         }
     }
@@ -1673,8 +1679,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
-        /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window.
-        pub(crate) static ROLE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+        /// What the app of the test says that its window in front is: 16 is a dialog, 23 a common window, and whether it is modal.
+        pub(crate) static ROLE: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn words() -> Option<Vec<Words>> {

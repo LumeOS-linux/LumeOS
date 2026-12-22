@@ -197,6 +197,8 @@ pub(crate) struct SharedState {
     pub(crate) misses: u64,
     /// Which window was in front in this turn, and what the Dive did to change it.
     front: Front,
+    /// The last window in front, in a request or not.
+    last_front: Option<String>,
     /// Why the last request that ended for another window did. A new one that nobody can place is asked about.
     #[allow(dead_code)] // for the card that asks (D9)
     left: Option<Left>,
@@ -291,6 +293,7 @@ impl SharedState {
             deaf: true,
             misses: 0,
             front: Front::default(),
+            last_front: None,
             left: None,
             leased_turn: None,
             stopped_by: None,
@@ -449,9 +452,6 @@ impl SharedState {
             self.front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
         }
         self.front.asks = std::mem::take(&mut self.front.will_ask);
-        if let Brings::This(id) = &what {
-            self.front.ours.insert(id.clone());
-        }
         self.front.acted = Some((Instant::now(), what));
     }
 
@@ -489,6 +489,17 @@ impl SharedState {
         }
     }
 
+    /// The Dive was told to go to the window `id`.
+    fn goes_to(&mut self, id: &str) {
+        self.front.ours.insert(id.into());
+    }
+
+    /// A request begins with the windows of now. The HUD has the keyboard while the user asks, so the window of the
+    /// request is the last one that had it.
+    fn begins_in_front(&mut self, prompt: &str) {
+        self.front.begin(&self.wm_state, self.last_front.as_deref(), prompt);
+    }
+
     /// Whether the last input was a click or an Enter, which may open a link.
     pub(crate) fn pressed(&mut self, presses: bool) {
         self.front.presses = presses;
@@ -506,6 +517,17 @@ impl SharedState {
         off
     }
 
+    /// Whose the window in front is, as far as the request knows.
+    #[allow(dead_code)] // for what counts as the effect of an act (D7)
+    pub(crate) fn whose_is_the_front(&self) -> Whose {
+        match in_front(&self.wm_state) {
+            Some(_) if self.front.doubt.is_some() => Whose::Unknown,
+            Some(front) if self.front.ours.contains(&front.id) => Whose::Request,
+            Some(_) => Whose::User,
+            None => Whose::Unknown,
+        }
+    }
+
     fn leave(&mut self, why: Left) {
         trace::emit("front.left", json!({ "why": format!("{why:?}") }));
         self.left = Some(why);
@@ -521,6 +543,9 @@ impl SharedState {
 
     /// Ends the request once the window in front of `wm` is another one because the user went there.
     fn follow_the_front(&mut self, wm: &WmState) {
+        if let Some(front) = in_front(wm) {
+            self.last_front = Some(front.id.clone());
+        }
         if !self.turn_open || self.mode() != DiveMode::Act {
             self.front = Front::default();
             return;
@@ -1002,7 +1027,10 @@ struct Front {
     doubt: Option<Doubt>,
     /// The one that came to the front because the Dive closed, or put away, the one over it.
     uncovered: Option<String>,
-    /// The windows of the request: the one it began on, and those the Dive opened or did something in.
+    /// The request began, with the windows of `began`, also when none of them was in front.
+    known: bool,
+    /// The windows of the request: the one it began on, those the Dive opened or was told to go to, and those the
+    /// user named.
     ours: HashSet<String>,
     /// The last act was a click or an Enter.
     presses: bool,
@@ -1052,6 +1080,17 @@ fn is_portal(w: &lume_wm::WmWindow) -> bool {
     let Ok(exe) = fs::read_link(format!("/proc/{}/exe", w.pid)) else { return false };
     let name = exe.file_name().unwrap_or_default().to_string_lossy();
     exe.starts_with("/usr") && name.starts_with("xdg-desktop-portal") || name == "lume-files" && w.app_id == "org.lumeos.Files.Chooser"
+}
+
+/// See [`SharedState::whose_is_the_front`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// It began there, the user named it, or the Dive opened it or was told to go there.
+    Request,
+    /// Nothing of the request explains it.
+    User,
+    /// A window in doubt, or none.
+    Unknown,
 }
 
 /// Why a request ends for the window in front.
@@ -1120,9 +1159,22 @@ impl Front {
     /// up to 1.1 s in a VM, and a browser on a busy machine takes many times that.
     const OPENS: Duration = Duration::from_secs(20);
 
+    fn begin(&mut self, wm: &WmState, last: Option<&str>, prompt: &str) {
+        let front = in_front(wm).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last));
+        self.program = front.map(|w| (w.app_id.clone(), w.pid)).unwrap_or_default();
+        self.last = front.map(|w| w.id.clone());
+        (self.began, self.stood, self.known) = (names(wm), names(wm), true);
+        self.ours = self.last.iter().cloned().chain(named_in(prompt, wm)).collect();
+    }
+
+    /// The window `id` is one of the request, and nothing else comes of what the Dive opened.
+    fn comes(&mut self, id: &str) {
+        self.ours.insert(id.into());
+        self.has_come(id);
+    }
+
     /// What the Dive opened is here, in the window `id`: it brings no other one after that.
     fn has_come(&mut self, id: &str) {
-        self.ours.insert(id.into());
         if let Some((_, what @ (Brings::Any | Brings::Opened { .. }))) = &mut self.acted {
             *what = Brings::This(id.into());
         }
@@ -1145,7 +1197,7 @@ impl Front {
             if dialog == Some(true) || !over && wm.windows.iter().any(|w| w.id == to && self.is_another(w)) {
                 // What the click opened.
                 self.doubt = None;
-                self.has_come(&to);
+                self.comes(&to);
             } else if over && !busy && front.is_none_or(|w| w.id != from) {
                 self.doubt = None;
                 return Some(if new { Left::NewWindow } else { Left::Moved });
@@ -1153,11 +1205,16 @@ impl Front {
         }
         let now = front?;
         let program = std::mem::replace(&mut self.program, (now.app_id.clone(), now.pid));
-        let Some(before) = self.last.replace(now.id.clone()) else {
-            (self.began, self.stood) = (names(wm), names(wm));
+        let last = self.last.replace(now.id.clone());
+        if last.is_none() && (!self.known || self.began.contains_key(&now.id)) {
+            // No window had the keyboard yet: the request is on the first one of those that were there.
+            if !self.known {
+                (self.began, self.stood) = (names(wm), names(wm));
+            }
             self.ours.insert(now.id.clone());
             return None;
-        };
+        }
+        let before = last.unwrap_or_default();
         if before == now.id {
             if self.is_another(now) {
                 self.has_come(&now.id);
@@ -1165,7 +1222,7 @@ impl Front {
             return None;
         }
         let from = self.doubt.take().map_or_else(|| before.clone(), |doubt| doubt.from);
-        let gone = !wm.windows.iter().any(|w| w.id == before);
+        let gone = !before.is_empty() && !wm.windows.iter().any(|w| w.id == before);
         let new = !self.stood.contains_key(&now.id);
         if new {
             let same = program == self.program || program.1 != 0 && program.1 == now.pid;
@@ -1175,7 +1232,9 @@ impl Front {
             }
             // One in the place of another only got a new id.
             if opened || gone && same || self.acted.is_some() && recent && (is_portal(now) || same && std::mem::take(&mut self.asks)) {
-                self.has_come(&now.id);
+                if opened || !gone || self.ours.contains(&before) {
+                    self.comes(&now.id);
+                }
                 return None;
             }
             // Before the Dive did anything, long after it did, or of another program: it is of the user.
@@ -1215,7 +1274,7 @@ impl Front {
             return None;
         }
         if brought || self.is_another(now) {
-            self.has_come(&now.id);
+            self.comes(&now.id);
         } else {
             self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), new: false, asked: true, dialog: None });
         }
@@ -1238,9 +1297,9 @@ pub(crate) fn ask_what_opened(shared: &Arc<Mutex<SharedState>>, st: &mut SharedS
             let role = client.role_in_front(&wm).await;
             let mut st = shared.lock().await;
             let Some(doubt) = st.front.doubt.as_mut().filter(|doubt| doubt.to == id && doubt.since == since) else { return };
-            if let Some(role) = role.filter(|_| in_front(&wm).is_some_and(|w| w.id == id)) {
-                doubt.dialog = Some(crate::scene::DIALOG_ROLES.contains(&role));
-                trace::emit("front.opened", json!({ "role": role, "ms": since.elapsed().as_millis() as u64 }));
+            if let Some((role, modal)) = role.filter(|_| in_front(&wm).is_some_and(|w| w.id == id)) {
+                doubt.dialog = Some(modal || crate::scene::DIALOG_ROLES.contains(&role));
+                trace::emit("front.opened", json!({ "role": role, "modal": modal, "ms": since.elapsed().as_millis() as u64 }));
                 let now = st.wm_state.clone();
                 st.follow_the_front(&now);
                 return;
@@ -1249,6 +1308,25 @@ pub(crate) fn ask_what_opened(shared: &Arc<Mutex<SharedState>>, st: &mut SharedS
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     });
+}
+
+/// The windows that the user names: by a word of the title or the name of the app that no other window has. What
+/// they tell the Dive to do is no name.
+fn named_in(prompt: &str, wm: &WmState) -> Vec<String> {
+    const SAYS: &str = " abra abre abrir aperta aperte apertar botao clica clicar clique coloca coloque confira copia copie          depois deste desta digita digite digitar entao envia enviar envie escolha escreva escreve escrever esse essa este esta fecha          fechar feche janela janelas mande manda mostra mostre nele nela nova novo outra outro pagina para pelo pela preencha programa          salva salvar salve texto tela troca troque volta volte with window ";
+    let words = |text: &str| -> HashSet<String> {
+        let text = crate::router::fold_accents(text);
+        text.split(|c: char| !c.is_alphanumeric()).filter(|word| word.chars().count() > 3 && word.chars().any(char::is_alphabetic)).map(String::from).collect()
+    };
+    let said = words(prompt);
+    let names: Vec<(&str, HashSet<String>)> = wm.windows.iter().map(|w| (w.id.as_str(), words(&format!("{} {}", w.title, w.app_id)))).collect();
+    said.iter()
+        .filter(|word| !SAYS.contains(&format!(" {word} ")))
+        .filter_map(|word| {
+            let mut of = names.iter().filter(|(_, names)| names.contains(word));
+            of.next().filter(|_| of.next().is_none()).map(|(id, _)| (*id).to_string())
+        })
+        .collect()
 }
 
 /// The host of an address.
@@ -2041,7 +2119,9 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
-                shared.lock().await.looked = Some(id.clone());
+                let mut st = shared.lock().await;
+                st.looked = Some(id.clone());
+                st.goes_to(id);
             }
             DaemonReply::ok()
         }
@@ -2777,6 +2857,9 @@ async fn start_prompt_turn(
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let focus_read = refresh_windows(shared).await;
         let mut st = shared.lock().await;
+        if st.turns == turn {
+            st.begins_in_front(&prompt);
+        }
         if st.turns != turn {
             // Another prompt took over while the windows were read.
             return DaemonReply::ok_status(st.status.clone());
@@ -10239,7 +10322,7 @@ pub(crate) mod tests {
             turn_that_waits(&shared).await;
             let epoch = shared.lock().await.turn_gen;
             if before {
-                shared.lock().await.acts(Brings::This("2".into()));
+                shared.lock().await.goes_to("2");
             }
             describes_nothing("1");
             after_inputs(&sock, 1, showing(&["2"], Some("2")));
@@ -10264,8 +10347,108 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_window_that_is_only_uncovered_gets_nothing() {
+        let without_1 = || {
+            let mut wm = names_two("Diário", "2");
+            wm.windows.remove(0);
+            wm
+        };
+        // how 1 went away, what the user asked for, whether the Dive may act in 2
+        for (name, what, then, prompt, goes_on) in [
+            ("off-key", Brings::This("1".into()), without_1(), "salva e fecha", false),
+            ("off-close", Brings::Any, without_1(), "salva e fecha", false),
+            ("off-minimize", Brings::Any, names_two("Diário", "2"), "minimiza isto", false),
+            ("off-named", Brings::This("1".into()), without_1(), "feche o rascunho e clique no Diário", true),
+        ] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Diário", "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            st.begins_in_front(prompt);
+            st.acts(what);
+            update_wm_state(&mut st, then);
+            assert!(st.active_cancel.is_some(), "{name}: it may still answer");
+            assert_eq!(st.whose_is_the_front(), if goes_on { Whose::Request } else { Whose::User }, "{name}");
+            assert_eq!((st.keeps_off(), st.active_cancel.is_some()), (!goes_on, goes_on), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_under_a_dialog_that_the_user_closed_has_to_be_of_the_request() {
+        for (name, front, goes_on) in [("under-own", "1", true), ("under-other", "2", false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            st.acts(Brings::Opened { bin: "firefox".into(), site: None });
+            update_wm_state(&mut st, showing(&["1", "2", "3"], Some("3")));
+            later(&mut st, Duration::from_secs(10));
+            update_wm_state(&mut st, showing(&["1", "2"], Some(front)));
+            assert_eq!(st.keeps_off(), !goes_on, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_begins_with_no_window_in_front_knows_its_own() {
+        // the one that had the keyboard before the HUD, what comes, whether it goes on
+        for (name, last, then, goes_on) in [
+            ("none-back", Some("1"), showing(&["1", "2"], Some("1")), true),
+            ("none-other", Some("1"), showing(&["1", "2"], Some("2")), false),
+            ("none-new", None, showing(&["1", "2", "3"], Some("3")), false),
+            ("none-there", None, showing(&["1", "2"], Some("2")), true),
+        ] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], None))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            shared.lock().await.last_front = last.map(String::from);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, then);
+            assert_eq!(st.active_cancel.is_some(), goes_on, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_name_of_one_window_is_a_window_of_the_request() {
+        let mut wm = showing(&["1", "2", "3"], Some("1"));
+        for (w, (title, app)) in wm.windows.iter_mut().zip([("Rascunho - Editor", "org.lumeos.Edit"), ("Diário - Editor", "org.lumeos.Edit"), ("Ana (2)", "org.telegram.desktop")]) {
+            (w.title, w.app_id) = (title.into(), app.into());
+        }
+        let named = |prompt: &str| {
+            let mut named = named_in(prompt, &wm);
+            named.sort();
+            named
+        };
+        assert_eq!(named("feche o rascunho e clique em Salvar no diario"), ["1", "2"]);
+        assert_eq!(named("manda oi no Telegram"), ["3"]);
+        // of two windows, or no name at all
+        assert!(named("clique no editor").is_empty() && named("fecha a janela e abre outra").is_empty() && named("fala com a Ana").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_rest_of_a_batch_does_not_go_to_a_new_window_without_a_sign() {
+        for (name, role, targets_of) in [("batch-dialog", Some((16, false)), vec!["1", "3"]), ("batch-window", Some((23, false)), vec!["1"])] {
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            crate::scene::tests::ROLE.set(role);
+            describes_nothing(targets_of.last().unwrap());
+            after_inputs(&sock, 1, showing(&["1", "3"], Some("3")));
+            let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", "o"] }), json!({ "type": "type_text", "text": "nome" })];
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared)).await;
+            assert_eq!(targets(&seen), targets_of, "{name}: {reply:?}");
+            crate::scene::tests::ROLE.set(None);
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
     async fn the_app_says_whether_a_window_that_opened_is_a_dialog() {
-        for (name, role, goes_on) in [("role-dialog", Some(16), true), ("role-file", Some(19), true), ("role-window", Some(23), false), ("role-none", None, false)] {
+        for (name, role, goes_on) in [("role-dialog", Some((16, false)), true), ("role-file", Some((19, false)), true), ("role-modal", Some((23, true)), true), ("role-window", Some((23, false)), false), ("role-none", None, false)] {
             let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
             let shared = acting(&sock);
             shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
@@ -10294,6 +10477,7 @@ pub(crate) mod tests {
             let mut st = shared.lock().await;
             update_wm_state(&mut st, showing(&["1", "3"], Some("3")));
             assert_eq!(st.front.doubt.is_none(), goes_on, "{name}");
+            assert_eq!(st.whose_is_the_front(), if goes_on { Whose::Request } else { Whose::Unknown }, "{name}");
             // and only one
             if goes_on {
                 update_wm_state(&mut st, showing(&["1", "3", "4"], Some("4")));
@@ -10468,7 +10652,7 @@ pub(crate) mod tests {
             ("1", &["Down"], showing(&["1", "2"], Some("1"))),
         ] {
             describes_nothing(id);
-            crate::scene::tests::ROLE.set(Some(16));
+            crate::scene::tests::ROLE.set(Some((16, false)));
             shared.lock().await.looked = Some(id.into());
             after_inputs(&sock, inputs(&seen) + 1, then.clone());
             let request = ClientRequest::McpSteps { steps: vec![key(keys)], reason: None, coord_space: None };
