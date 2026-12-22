@@ -1681,7 +1681,13 @@ async fn gated(
     }
     let before = { shared.lock().await.typed.clone() }.during(task);
     if before.waits_for_a_name() && ops.iter().any(|op| matches!(op, DiveInputOp::TypeText { .. })) {
-        tokio::time::sleep(FOLDER_COMES).await;
+        let until = Instant::now() + FOLDER_COMES;
+        while Instant::now() < until {
+            if shared.lock().await.halt.load(Ordering::Acquire) != task {
+                return Err(STOPPED.into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
     let app = focused_window(&wm).map(|w| w.app_id.clone()).unwrap_or_default();
     // The programs of LumeOS have rules of their own, for shortcuts and Tab as well.
@@ -2311,8 +2317,16 @@ async fn run_step(
             }
             // Tab, Enter, Escape, an arrow, a shortcut: any key may take the keyboard elsewhere.
             *last_click = None;
+            let folder = if has_enter(keys) { crate::named::NewFolder::of(shared).await } else { None };
+            if let Some(why) = folder.as_ref().and_then(crate::named::NewFolder::is_taken) {
+                return Err(why);
+            }
             meaning(meant, send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }])).await?;
-            Ok(format!("pressed {}", keys.join("+")))
+            let made = match &folder {
+                Some(folder) => format!(". {}", folder.confirm().await),
+                None => String::new(),
+            };
+            Ok(format!("pressed {}{made}", keys.join("+")))
         }
     }
 }
@@ -4092,6 +4106,43 @@ mod tests {
                 shared.lock().await.turn_guard = TurnGuard::default();
                 let report = run(&shared, &[step(&["ctrl", "shift", "n"]), types("Viagem"), key("Return")]).await;
                 assert_eq!((report.error, sent()), (None, 4));
+                assert!(report.done.last().unwrap().contains("could not confirm"), "no folder was made here: {:?}", report.done);
+                // a folder that is known: Files made it a moment ago, and it gets its name
+                let downloads = home.join("Downloads");
+                std::fs::create_dir_all(downloads.join("Untitled Folder")).unwrap();
+                let make = [step(&["ctrl", "shift", "n"]), types("Viagem"), key("Return")];
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                // Files gives the name when Enter comes
+                let names_it = async {
+                    while sent() < before + 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    std::fs::rename(downloads.join("Untitled Folder"), downloads.join("Viagem")).unwrap();
+                };
+                let named = async { tokio::time::timeout(Duration::from_secs(20), names_it).await.unwrap() };
+                let (report, ()) = tokio::join!(run(&shared, &make), named);
+                assert_eq!((report.error, sent()), (None, before + 3));
+                assert!(downloads.join("Viagem").is_dir() && report.done.last().unwrap().contains("the folder is there now"), "{:?}", report.done);
+                // the name is taken: no Enter
+                std::fs::create_dir_all(downloads.join("Untitled Folder")).unwrap();
+                shared.lock().await.turn_guard = TurnGuard::default();
+                let before = sent();
+                assert!(run(&shared, &make).await.error.unwrap().contains("Já existe"));
+                assert_eq!(sent(), before + 2);
+                std::fs::remove_dir_all(&downloads).unwrap();
+                // a stop cuts the wait for the field, and the name does not go out
+                shared.lock().await.turn_guard = TurnGuard::default();
+                assert_eq!(run(&shared, &[step(&["ctrl", "shift", "n"])]).await.error, None);
+                let (before, began) = (sent(), Instant::now());
+                let stop = async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    shared.lock().await.halt.fetch_add(1, Ordering::AcqRel);
+                };
+                let steps = [types("Viagem")];
+                let (report, ()) = tokio::join!(run(&shared, &steps), stop);
+                assert!(report.error.is_some() && sent() == before && began.elapsed() < Duration::from_millis(450), "{:?}", began.elapsed());
                 shared.lock().await.turn_guard = TurnGuard::default();
                 assert!(run(&shared, &[key("Return")]).await.error.unwrap().contains("Diga o nome"));
                 for between in [says_at(1, "a pasta Fotos"), key("Down")] {

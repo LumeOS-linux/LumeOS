@@ -180,6 +180,11 @@ impl Typed {
         self.folder = None;
     }
 
+    /// The name that the next Enter would give to a new folder.
+    pub(crate) fn new_folder(&self) -> Option<&str> {
+        self.folder.filter(|(_, has_name)| *has_name).map(|_| self.text.as_str())
+    }
+
     /// Files still makes the folder, and what is typed before the field is there would search instead.
     pub(crate) fn waits_for_a_name(&self) -> bool {
         self.folder.is_some_and(|(_, has_name)| !has_name)

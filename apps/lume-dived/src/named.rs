@@ -351,6 +351,56 @@ fn strip_end<'a>(text: &'a str, end: &str) -> &'a str {
     }
 }
 
+/// The folder that Files is making, before and after the Enter that names it.
+pub(crate) struct NewFolder {
+    name: String,
+    /// The folder it is in. `None` when that is not sure: the window only shows a name.
+    inside: Option<PathBuf>,
+}
+
+impl NewFolder {
+    pub(crate) async fn of(shared: &Arc<TokioMutex<SharedState>>) -> Option<Self> {
+        let (name, shown) = {
+            let st = shared.lock().await;
+            (st.typed.new_folder()?.trim().to_string(), crate::daemon::folder_of_files(&st))
+        };
+        let seen = look_for(shared, &shown, Wanted::Folder).await.unwrap_or_default();
+        let mut with = seen.exact.into_iter().map(|(_, f)| f.path).filter(|path| was_just_begun(path));
+        let inside = with.next().filter(|_| with.next().is_none());
+        Some(Self { name, inside })
+    }
+
+    /// Why the name is not confirmed: Files would refuse it, or open what has it already.
+    pub(crate) fn is_taken(&self) -> Option<String> {
+        let taken = self.inside.as_ref()?.join(&self.name).symlink_metadata().is_ok();
+        taken.then(|| format!("Já existe \"{}\" nessa pasta, então não confirmei. A pasta nova ficou sem esse nome.", shown(&self.name)))
+    }
+
+    /// Whether it is there now, for the model to tell.
+    pub(crate) async fn confirm(&self) -> &'static str {
+        let until = Instant::now() + Duration::from_secs(1);
+        while let Some(inside) = &self.inside {
+            if inside.join(&self.name).is_dir() {
+                return "the folder is there now";
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        "Dive could not confirm that the folder was made: tell the user exactly that, and not that it was done"
+    }
+}
+
+/// Whether Files made a folder there within the last minute that still has no name of its own.
+fn was_just_begun(folder: &Path) -> bool {
+    let new = |entry: &fs::DirEntry| {
+        let young = entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age < Duration::from_secs(60)));
+        entry.file_name().to_string_lossy().starts_with("Untitled Folder") && young
+    };
+    fs::read_dir(folder).is_ok_and(|entries| entries.flatten().any(|entry| new(&entry)))
+}
+
 /// Why nothing opened: what the user reads, and what a model hears, which has no names of folders.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Unopened {
