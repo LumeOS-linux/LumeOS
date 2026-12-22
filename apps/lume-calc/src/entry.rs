@@ -27,10 +27,16 @@ pub enum Shortcut {
     CopyAll,
     Undo,
     Redo,
+    /// Esc: here, not once the field is done with it, so a digit typed right
+    /// after it comes after it.
+    Clear,
 }
 
 /// The shortcut a key is, on any keyboard layout.
 pub fn shortcut(key: &Key, physical: Physical, modifiers: Modifiers) -> Option<Shortcut> {
+    if *key == Key::Named(keyboard::key::Named::Escape) {
+        return Some(Shortcut::Clear);
+    }
     if !modifiers.command() {
         return None;
     }

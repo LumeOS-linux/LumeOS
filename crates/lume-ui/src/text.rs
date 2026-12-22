@@ -97,6 +97,14 @@ pub enum Style {
     /// LumeOS: 10.5/15, Regular; emphasized Semibold (a group's uppercase
     /// title).
     GroupTitle,
+    /// Calculator: 28/34, Regular (a digit's key).
+    KeyDigit,
+    /// Calculator: 23/28, Medium (AC, %, ⌫).
+    KeyTool,
+    /// Calculator: 33/40, Medium (an operator's sign).
+    KeySign,
+    /// Calculator: 20/24, Regular (a function's name).
+    KeyName,
 }
 
 impl Style {
@@ -124,6 +132,9 @@ impl Style {
         Style::GroupTitle,
     ];
 
+    /// A calculator's keys, at the sizes macOS draws its Calculator's.
+    pub const KEYS: [Style; 4] = [Style::KeyDigit, Style::KeyTool, Style::KeySign, Style::KeyName];
+
     /// (size, line height, weight, emphasized weight) at scale 1.
     const fn spec(self) -> (f32, f32, Weight, Weight) {
         match self {
@@ -144,6 +155,10 @@ impl Style {
             Style::Readout => (12.0, 17.0, Weight::Medium, Weight::Semibold),
             Style::Compact => (11.5, 16.0, Weight::Normal, Weight::Medium),
             Style::GroupTitle => (10.5, 15.0, Weight::Normal, Weight::Semibold),
+            Style::KeyDigit => (28.0, 34.0, Weight::Normal, Weight::Medium),
+            Style::KeyTool => (23.0, 28.0, Weight::Medium, Weight::Semibold),
+            Style::KeySign => (33.0, 40.0, Weight::Medium, Weight::Semibold),
+            Style::KeyName => (20.0, 24.0, Weight::Normal, Weight::Medium),
         }
     }
 
@@ -210,6 +225,30 @@ pub fn tabular(font: Font) -> Font {
     let mut names = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let name = names.entry(name).or_insert_with(|| format!("{name}{suffix}").leak());
     Font { family: Family::Name(name), ..font }
+}
+
+/// The thin face of large figures (the Calculator's display): SF Pro Display Light.
+pub fn figures() -> Font {
+    face(true, Weight::Light)
+}
+
+/// The width of `s` on one line in `font` at `size` px.
+pub fn width(s: &str, font: Font, size: f32) -> f32 {
+    use cosmic::iced::advanced::text::{self, Paragraph as _};
+    use cosmic::iced::{Size, alignment};
+    cosmic::iced::advanced::graphics::text::Paragraph::with_text(text::Text {
+        content: s,
+        bounds: Size::INFINITE,
+        size: Pixels(size),
+        line_height: LineHeight::default(),
+        font,
+        align_x: text::Alignment::Default,
+        align_y: alignment::Vertical::Top,
+        shaping: text::Shaping::Advanced,
+        wrapping: text::Wrapping::None,
+        ellipsize: text::Ellipsize::None,
+    })
+    .min_width()
 }
 
 /// The user's text size over macOS's: the GNOME interface font in px (the
@@ -353,11 +392,12 @@ mod tests {
     fn display_from_twenty_px() {
         let display: Vec<Style> = Style::ALL.into_iter().filter(|s| s.display()).collect();
         assert_eq!(display, [Style::LargeTitle, Style::Title1]);
+        assert!(Style::KEYS.iter().all(|s| s.display()));
     }
 
     #[test]
     fn whole_pixels_at_scale_one() {
-        for s in Style::ALL {
+        for s in Style::ALL.into_iter().chain(Style::KEYS) {
             assert_eq!(s.size().fract(), 0.0, "{s:?}");
             // SF Pro's ascent + descent is 1.19 em: Title 1's 26 on 22 is the tightest.
             assert!(s.line_height() >= s.size() * 1.18, "{s:?}");

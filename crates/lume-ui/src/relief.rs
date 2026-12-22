@@ -788,6 +788,11 @@ mod lens {
         })
     }
 
+    /// How many pieces are kept and how many were ever made.
+    pub(super) fn made() -> (usize, u64) {
+        CACHE.with_borrow(|c| (c.map.len(), c.made))
+    }
+
     /// How many pieces are kept, their bytes, and how many were ever made.
     #[cfg(test)]
     pub(super) fn cached() -> (usize, usize, u64) {
@@ -833,15 +838,26 @@ mod lens {
     /// plate at `b` (the window's logical pixels) with corners of `radius`
     /// and a bezel of `bezel`, at `scale`: the light tone's pieces at
     /// 1 − tone, the dark one's at tone.
-    pub(super) fn draw<R>(renderer: &mut R, b: Rectangle, radius: f32, bezel: f32, scale: f32, lens: Lens)
-    where
+    pub(super) fn draw<R>(
+        renderer: &mut R,
+        b: Rectangle,
+        radius: f32,
+        bezel: f32,
+        scale: f32,
+        lens: Lens,
+        within: Option<Rectangle>,
+    ) where
         R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
     {
         if !(b.width > 0.0 && b.height > 0.0) {
             return;
         }
         let s = valid(scale);
-        let pieces = place(b * cosmic::iced::Transformation::scale(s), radius * s, bezel * s);
+        let mut pieces = place(b * cosmic::iced::Transformation::scale(s), radius * s, bezel * s);
+        if let Some(within) = within {
+            let within = within * cosmic::iced::Transformation::scale(s);
+            pieces.retain(|p| p.at.intersects(&within));
+        }
         let t = tone(lens.tone);
         let (sunken, soft) = (lens.sunken, lens.edge == Edge::Soft);
         draw_pieces(renderer, &pieces, s, Look::Widget { sunken, dark: false, soft }, 1.0 - t);
@@ -943,23 +959,33 @@ where
         rim::draw(renderer, window, r, scale, relief.top, true);
         rim::draw(renderer, window, r, scale, relief.bottom, false);
         if let Some(l) = relief.lens {
-            draw_edge(renderer, window, radius, zoom, scale, l);
+            draw_edge(renderer, window, radius, zoom, scale, l, None);
         }
     });
 }
 
 /// Draws `lens` around `window` (the plate in the window's logical pixels,
 /// laid out with corners of `radius` and drawn `zoom` times larger), at
-/// `scale`, as its [`Edge`] has it.
-fn draw_edge<R>(renderer: &mut R, window: Rectangle, radius: f32, zoom: f32, scale: f32, l: Lens)
+/// `scale`, as its [`Edge`] has it; of a lens's light, only the pieces that
+/// meet `within` (the window's logical pixels) when there is one.
+fn draw_edge<R>(renderer: &mut R, window: Rectangle, radius: f32, zoom: f32, scale: f32, l: Lens, within: Option<Rectangle>)
 where
     R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
 {
     let r = radius * zoom;
     match l.edge {
         Edge::Line => lens::draw_line(renderer, window, r, scale, l),
-        Edge::Widget | Edge::Soft => lens::draw(renderer, window, r, lens::bezel(radius, l.edge == Edge::Soft) * zoom, scale, l),
+        Edge::Widget | Edge::Soft => {
+            lens::draw(renderer, window, r, lens::bezel(radius, l.edge == Edge::Soft) * zoom, scale, l, within)
+        }
     }
+}
+
+/// How many pieces of the light of lenses ([`Edge::Widget`], [`Edge::Soft`])
+/// this thread keeps rasterized, and how many it ever made: for a test that
+/// what moves does not rasterize its edge anew on every frame.
+pub fn lens_pieces() -> (usize, u64) {
+    lens::made()
 }
 
 /// Draws the light of `lens` alone along the inside of the edge of the
@@ -976,7 +1002,24 @@ where
     let transformation = renderer.transformation();
     let zoom = transformation.scale_factor();
     let window = bounds * transformation;
-    in_window(renderer, transformation, |renderer| draw_edge(renderer, window, radius, zoom, scale, lens));
+    in_window(renderer, transformation, |renderer| draw_edge(renderer, window, radius, zoom, scale, lens, None));
+}
+
+/// [`draw_lens`], only the pieces of its light that meet `within`: those
+/// cut off by the clip around it (a notch's top corners, above the screen)
+/// are neither rasterized nor drawn.
+pub fn draw_lens_within<R>(renderer: &mut R, bounds: Rectangle, radius: f32, lens: Lens, scale: f32, within: Rectangle)
+where
+    R: renderer::Renderer + image::Renderer<Handle = image::Handle>,
+{
+    if !(bounds.width > 0.0 && bounds.height > 0.0) {
+        return;
+    }
+    let radius = radius.clamp(0.0, bounds.width.min(bounds.height) / 2.0);
+    let transformation = renderer.transformation();
+    let zoom = transformation.scale_factor();
+    let (window, within) = (bounds * transformation, within * transformation);
+    in_window(renderer, transformation, |renderer| draw_edge(renderer, window, radius, zoom, scale, lens, Some(within)));
 }
 
 /// `content` on a plate of `relief` with corners of `radius`. Everything but

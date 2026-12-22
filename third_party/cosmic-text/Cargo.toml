@@ -79,6 +79,10 @@ harness = false
 [workspace]
 members = ["examples/*"]
 
+# As the workspace above does, for the tests run from here.
+[patch.crates-io]
+onig = { path = "../onig" }
+
 [dev-dependencies]
 tiny-skia = "0.11.4"
 criterion = { version = "0.8.1", default-features = false, features = [

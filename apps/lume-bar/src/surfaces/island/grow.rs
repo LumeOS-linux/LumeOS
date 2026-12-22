@@ -40,6 +40,8 @@ pub(crate) struct PillGrow<'a, M> {
     /// It is the island's Liquid Glass (F73): a lens of lume-comp's under it,
     /// in its shape on every frame.
     pub lens: bool,
+    /// Its glass's tone (0 light, 1 dark): the light of its edge.
+    pub tone: f32,
     /// Hanging from the screen's edge, not floating in the bar.
     pub notch: bool,
     /// When it started to show: new since then, it grows out of the handle.
@@ -206,6 +208,8 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
             // grows, swells and says another thing inside it.
             super::glass::set_lens(super::glass::pill_area(at, self.notch), bounds, r, self.notch);
             super::glass::pill_drawn();
+            let scale = style.scale_factor as f32;
+            super::glass::draw_edge(renderer, bounds, r, self.notch, self.tone, scale, moving, p);
         }
         let Some(content) = layout.children().next().filter(|_| shown > 0.0) else { return };
         if state.morph.is_none() {
@@ -309,6 +313,7 @@ mod tests {
             content: cosmic::widget::Space::new().into(),
             coat: PillCoat { bg: Color::BLACK, border: Border::default(), shadow: Shadow::default(), hairline: false },
             lens: false,
+            tone: 0.0,
             notch: true,
             grow_at,
             leaving,

@@ -4,7 +4,7 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    Motion, Renderer, Scroll, Selection, SyntaxEditor, SyntaxTheme,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -189,6 +189,14 @@ pub struct ViEditor<'syntax_system, 'buffer> {
     save_pivot: Option<usize>,
 }
 
+#[cfg(feature = "std")]
+impl ViEditor<'static, '_> {
+    /// [`SyntaxEditor::highlight_on_thread`].
+    pub fn highlight_on_thread(&mut self, most: usize) -> bool {
+        self.editor.highlight_on_thread(most)
+    }
+}
+
 impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     pub fn new(editor: SyntaxEditor<'syntax_system, 'buffer>) -> Self {
         Self {
@@ -201,6 +209,16 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
             changed: false,
             save_pivot: None,
         }
+    }
+
+    /// [`SyntaxEditor::syntax_cache_len`].
+    pub fn syntax_cache_len(&self) -> usize {
+        self.editor.syntax_cache_len()
+    }
+
+    /// [`SyntaxEditor::highlight_pending`].
+    pub const fn highlight_pending(&self) -> bool {
+        self.editor.highlight_pending()
     }
 
     /// Modifies the theme of the [`SyntaxEditor`], returning false if the theme is missing
@@ -245,11 +263,6 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     /// Get the current syntect theme
     pub fn theme(&self) -> &SyntaxTheme {
         self.editor.theme()
-    }
-
-    /// Number of per-line parse states currently held in the syntax cache.
-    pub fn syntax_cache_len(&self) -> usize {
-        self.editor.syntax_cache_len()
     }
 
     /// Get changed flag
@@ -553,6 +566,14 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
 
     fn buffer_ref_mut(&mut self) -> &mut BufferRef<'buffer> {
         self.editor.buffer_ref_mut()
+    }
+
+    fn set_redraw(&mut self, redraw: bool) {
+        self.editor.set_redraw(redraw);
+    }
+
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.editor.set_scroll(scroll);
     }
 
     fn cursor(&self) -> Cursor {
