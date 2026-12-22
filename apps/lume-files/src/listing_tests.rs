@@ -627,10 +627,12 @@ fn a_search_starts_without_the_last_listing() {
             assert_eq!((view::rows(tab, &eff, w).count(), tab.placeholders().len()), (0, 0), "{view:?}");
             view::sized_columns(tab, sim.app.prefs.columns, sim.app.prefs.sort);
             let found = items(500);
-            sim.app.tab_mut().append_search_items(found);
+            let found = found.into_iter().map(|item| (item, String::new())).collect();
+            let scan_gen = sim.app.tab().scan_gen;
+            assert!(sim.app.tab_mut().append_search_items(scan_gen, found, viewprefs::Columns::default()));
             let tab = sim.app.tab();
             let rows = view::rows(tab, &eff, w);
-            assert_eq!(rows.count() > 0, true, "{view:?}");
+            assert!(rows.count() > 0, "{view:?}");
             view::sized_columns(tab, sim.app.prefs.columns, sim.app.prefs.sort);
         }
     }
@@ -645,7 +647,7 @@ fn a_tab_shows_its_rows_where_it_was_left() {
         sim.frame();
         let end = sim.offset();
         assert!(end > 5000.0);
-        let _ = sim.app.open_tab(Location::Path("/tmp".into()));
+        let _ = sim.app.new_tab(Location::Path("/tmp".into()), Vec::new());
         sim.app.tab_mut().view = view;
         scan(&mut sim.app, items(3000));
         sim.send(Message::Frame);
