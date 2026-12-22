@@ -1839,7 +1839,7 @@ async fn start_prompt_turn(
             && st.gemini.month().room(Some(limit)) == Room::Near
             && !std::mem::replace(&mut st.engine_notice_given, true)
         {
-            let step = StepEntry { kind: "engine".into(), detail: format!("Gemini is near your limit of ${limit} a month.") };
+            let step = StepEntry { kind: "engine".into(), detail: format!("O Gemini está perto do seu teto de US$ {limit} por mês.") };
             let _ = st.events_tx.send(DaemonEvent::StepLog { step });
         }
         (
@@ -2024,7 +2024,9 @@ const LEFT_TO_THE_USER: [(&str, &str); 9] = [
 /// inside: that may be the name of something on a page.
 fn in_plain_words(error: &str) -> &'static str {
     let quoted = |middle: &str| error.starts_with('"') && error.contains(middle);
-    if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
+    if let Some(fault) = Fault::told(error) {
+        fault.why()
+    } else if let Some(what) = error.strip_prefix(ONLY_THE_USER) {
         let known = LEFT_TO_THE_USER.iter().find(|(kind, _)| what.starts_with(kind));
         known.map_or("essa ação fica só com você", |(_, words)| words)
     } else if error.starts_with('"') && error.ends_with("\" did not receive keyboard focus") {
@@ -3227,6 +3229,7 @@ async fn run_claude_skydive_loop(
                 end = Some((false, match Fault::told(&err) {
                     Some(fault) if log.is_blank() => fault.say(),
                     Some(fault) => log.failed(fault.why()),
+                    None if config.engine == DiveEngine::Gemini => log.failed("o Gemini não conseguiu responder"),
                     None => log.failed(why_no_answer(&err)),
                 }));
                 break;
@@ -4474,6 +4477,16 @@ mod tests {
         // Claude has it in its conversation
         assert_eq!(so_far(&shared, &DiveConfig { engine: DiveEngine::Claude, ..config }, "NOTE").await, "NOTE");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_target_gemini_could_not_look_for_ends_with_the_reason() {
+        for fault in [Fault::Key(crate::gemini_key::NoKey::Missing), Fault::MonthSpent, Fault::CountLost, Fault::NoNetwork, Fault::Down] {
+            // as it comes from the aim, through the step that needed it
+            let told = TurnLog::default().ended_by(&fault.say());
+            assert!(told.contains(fault.why()) && !told.contains("algo não saiu"), "{told}");
+            assert!(!told.contains("Claude"), "{told}");
+        }
     }
 
     #[tokio::test]

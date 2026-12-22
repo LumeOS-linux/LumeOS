@@ -2078,7 +2078,7 @@ mod tests {
         assert_eq!(answer_height("ok"), ANSWER_LINE_H + ANSWER_PAD);
         assert_eq!(answer_height("a\n\nb"), 3.0 * ANSWER_LINE_H + ANSWER_PAD);
         assert_eq!(answer_height(&"palavra ".repeat(400)), ANSWER_MAX_H);
-        let note = "Gemini is near your limit of $20 a month.";
+        let note = "O Gemini está perto do seu teto de US$ 20 por mês.";
         for said in ["ok".to_string(), format!("ok\n\n{note}"), "palavra ".repeat(400)] {
             let height = panel::size(false, answer_height(&said)).height;
             assert!(height >= panel::TOP + PILL_H + 8.0 + answer_height(&said), "{said}");
