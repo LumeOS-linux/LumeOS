@@ -511,6 +511,12 @@ impl Entered {
     }
 }
 
+/// The Enter whose small signs may end the wait before `next`. A field may be empty at once and the page leave
+/// 2 s later: a step that looks for its target would look on the old page.
+fn signs_before<E>(next: Option<&Step>, entered: Option<E>) -> Option<E> {
+    entered.filter(|_| !next.is_some_and(looks_for_something))
+}
+
 /// Decides, look by look, when the screen has reacted and is still again.
 struct Watch<'a> {
     before: &'a Scene,
@@ -1128,15 +1134,13 @@ async fn steps_now(
         expect = expectation(step, last_click.as_ref());
         // The next target may be on the page that this click opens.
         if changes_page(step) && steps.get(i + 1).is_some_and(looks_for_something) {
-            // Here a small sign is no end: a field may be empty at once and the page leave 2 s later, and the
-            // next target is only on the new one.
-            now = settle(shared, &now, expect, None).await;
+            now = settle(shared, &now, expect, signs_before(steps.get(i + 1), entered.as_mut())).await;
         }
     }
     let cache = { shared.lock().await.screen_cache.clone() };
     cache.invalidate().await;
 
-    let after = settle(shared, &now, expect, entered.as_mut()).await;
+    let after = settle(shared, &now, expect, signs_before(None, entered.as_mut())).await;
     trace::emit("scene.built", scene_event(&after, "after_action"));
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
@@ -1330,18 +1334,18 @@ mod tests {
     /// The first look that ends the wait after Enter, in ms, when the page looks like `at(ms)` and the field is
     /// empty from `emptied` on. The screen is looked at as often as `settle` does it.
     fn waits(before: &Scene, typed: &Scene, emptied: Option<u64>, at: impl Fn(u64) -> Scene) -> u64 {
-        waits_for(before, typed, emptied, false, at)
+        waits_for(before, typed, emptied, None, at)
     }
 
-    /// The same, and whether another step looks for its target after it.
-    fn waits_for(before: &Scene, typed: &Scene, emptied: Option<u64>, goes_on: bool, at: impl Fn(u64) -> Scene) -> u64 {
+    /// The same, with the step that comes after the Enter.
+    fn waits_for(before: &Scene, typed: &Scene, emptied: Option<u64>, next: Option<&Step>, at: impl Fn(u64) -> Scene) -> u64 {
         let field = Element { role: "entry", ..crate::scene::tests::element("Mensagem", 10.0, 400.0, false) };
         let mut entered = Entered { before: Arc::new(typed.clone()), field: Some((field, "Tinta azul".into())), emptied: false };
         let mut watch = Watch::new(before, Expect::Page);
         let mut ms = FIRST_LOOK_AFTER_ENTER.as_millis() as u64;
         loop {
             entered.emptied |= emptied.is_some_and(|from| ms >= from);
-            if watch.over(Duration::from_millis(ms), &at(ms), (!goes_on).then_some(&entered)) {
+            if watch.over(Duration::from_millis(ms), &at(ms), signs_before(next, Some(&entered))) {
                 return ms;
             }
             assert!(ms < 10_000, "it never ends");
@@ -1385,7 +1389,11 @@ mod tests {
         let shop = page("Loja", &["Entrar"]);
         let results = page("tinta azul - Loja", &["Entrar", "Primeiro resultado"]);
         let late = |ms: u64| if ms < 2000 { shop.clone() } else { results.clone() };
-        assert!(waits_for(&shop, &shop, Some(0), true, late) >= 2000);
+        let step = |raw: Value| parse_step(&raw).unwrap();
+        let click = step(json!({ "type": "click", "target": "Primeiro resultado" }));
+        assert!(waits_for(&shop, &shop, Some(0), Some(&click), late) >= 2000);
+        let key = step(json!({ "type": "key", "key": "Tab" }));
+        assert!(waits_for(&shop, &shop, Some(0), Some(&key), late) <= 300, "a key looks for nothing");
         assert!(waits(&shop, &shop, Some(0), late) <= 300, "with nothing after it there is nothing to miss");
     }
 
