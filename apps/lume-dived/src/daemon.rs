@@ -4766,9 +4766,12 @@ pub(crate) mod tests {
         let held = || async { shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) };
         let (lines, mut write) = connect(&shared);
         send_line(&mut write, &focus_on("hangs")).await;
-        while shared.lock().await.holders == 0 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        let begins = async {
+            while shared.lock().await.holders == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), begins).await.expect("the request counts as one that has the controls");
         drop((lines, write));
         put_away(&shared).await;
         assert_eq!(held().await, Some(of_the_turn));
