@@ -283,7 +283,7 @@ async fn a_click_in_an_open_menu_holds_the_next_point_with_no_news_at_all() {
 }
 
 #[tokio::test]
-async fn a_key_after_a_click_in_a_menu_does_not_let_the_next_point_go() {
+async fn a_key_after_a_click_in_a_menu_goes_no_more_than_the_next_point() {
     // a menu that took the keyboard stops at the key, which has no window to go to
     no_news([("key", here(), with_menu(), Some(json!({ "type": "key", "key": "Down" })))]).await;
 }
@@ -297,10 +297,10 @@ async fn no_news<const N: usize>(cases: [(&str, WmState, Scene, Option<Value>); 
         a_picture();
         describe_screen(Some(page));
         assert!(dispatch_request(a_look(), &shared).await.ok);
-        let goes = 1 + usize::from(between.is_some());
+        let why = if between.is_some() { MENU_OPEN } else { MENU_OPENED };
         let steps = [Some(click(200)), between, Some(click(300))].into_iter().flatten().collect();
         let reply = steps_of(&shared, steps).await;
-        assert_eq!((inputs(&seen), reply.error.as_deref()), (goes, Some(MENU_OPENED)), "{name}");
+        assert_eq!((inputs(&seen), reply.error.as_deref()), (1, Some(why)), "{name}");
         describe_screen(None);
     }
 }
@@ -430,12 +430,12 @@ async fn no_key_follows_the_right_button_in_the_same_batch() {
 }
 
 #[tokio::test]
-async fn an_ordinary_click_costs_no_look_and_the_keys_after_a_menu_go_at_once() {
+async fn an_ordinary_click_costs_no_look_and_neither_do_the_keys_after_it() {
     let click = |x: u32, button: &str| json!({ "type": "click", "x": x, "y": 200, "button": button });
     let key = |key: &str| json!({ "type": "key", "key": key });
     for (name, steps) in [
         ("plain", vec![click(200, "left"), click(300, "left"), click(200, "left")]),
-        ("keys", vec![click(200, "right"), key("Down"), key("Return")]),
+        ("keys", vec![click(200, "left"), key("Down"), key("Return")]),
     ] {
         let (sock, seen) = fake_comp_showing(&format!("menu-fast-{name}"), "ok", vec![Some(here())]);
         let shared = acting(&sock);
