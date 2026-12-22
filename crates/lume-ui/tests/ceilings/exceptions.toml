@@ -1,0 +1,20 @@
+# What is written by hand and is no part of the interface's look. A new one
+# is a decision of the review, never the way past the ceiling.
+
+[[exception]]
+name = "the Terminal's colour schemes"
+file = "apps/lume-term/src/palettes.rs"
+kinds = ["color"]
+reason = "ANSI colours of schemes the user picks (Tokyo Night, Catppuccin, ..): each is its author's"
+
+[[exception]]
+name = "the app icons' artwork"
+file = "crates/lume-ui/src/lume_icons.rs"
+kinds = ["color"]
+reason = "drawings of the apps' icons: the colours are the picture's, the same on both themes"
+
+[[exception]]
+name = "Dive's orb"
+file = "apps/lume-dive/src/orb.rs"
+kinds = ["color"]
+reason = "a drawing (its gradients, SVG): the colours are the picture's, the same on both themes"

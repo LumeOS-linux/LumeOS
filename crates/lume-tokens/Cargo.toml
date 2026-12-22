@@ -1,0 +1,14 @@
+[package]
+name = "lume-tokens"
+description = "LumeOS's visual values: tokens.toml, turned into Rust constants when it is built"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+# No dependency of its own at run time, and none on the workspace: whoever
+# does not take lume-ui (lume-comp, lume-cosmic-theme) takes this folder.
+
+[build-dependencies]
+toml = "1.2"
+
+[dev-dependencies]
+toml = "1.2"

@@ -104,6 +104,8 @@ pub fn settings() -> Option<serde_json::Value> {
 
 /// The inputs now.
 pub fn read() -> Inputs {
+    // So that `strings` on any program says which tokens it was built with.
+    std::hint::black_box(lume_tokens::values::STAMP);
     let settings = settings();
     let accent = settings
         .as_ref()

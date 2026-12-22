@@ -5684,6 +5684,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-tungstenite",
+ "unicode-segmentation",
  "zbus 5.19.0",
 ]
 
@@ -5982,12 +5983,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-tokens"
+version = "0.1.0"
+dependencies = [
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "lume-ui"
 version = "0.1.0"
 dependencies = [
  "ashpd",
  "libcosmic",
  "log",
+ "lume-tokens",
  "rustix 1.1.6",
  "serde_json",
  "tokio",

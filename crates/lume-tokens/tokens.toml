@@ -1,0 +1,654 @@
+# Every visual value of LumeOS in one place: sizes, gaps, radii, mixes,
+# shadows, colours and text styles (px, logical). Change a value here, build,
+# and every program follows; nothing else has to be written or generated.
+# A wrong one stops the build and says which it is.
+#
+# A name here is the same in Rust, in capitals: `row_h` of `[menu]` is
+# `lume_ui::tokens::menu::ROW_H`. Outside these tables, a value is of no
+# widget in particular.
+#
+# How a value is written:
+#   8.0                             a size or a mix; always with a point
+#   16                              an icon's size
+#   [8.0, 14.0]                     several: top and bottom, left and right
+#   { w = 36.0, h = 20.0 }          a width and a height
+#   { dark = 0.30, light = 0.24 }   one for each theme
+#   "#17191F", [0.078, 0.086, 0.110], "white", "ink-dark"      a colour
+#   { color = "black", alpha = 0.28 }                          with an alpha
+#
+# A mix (0.0 to 1.0) is how much of an ink goes over a base.
+#
+# What stays in the widgets is geometry (the SVG glyphs, the rim's mesh) and
+# arithmetic on these values. The motion is in `lume_ui::anim`; the popups'
+# material, in `lume_ui::palette::PopupGlass`.
+
+# The set of values in use; the variable LUME_VISUAL, when building, wins.
+visual = "hoje"
+
+# GNOME (libadwaita) pieces, measured on Ptyxis
+
+# Every control: buttons, fields, segmented controls (LumeOS balanced corners).
+radius_ctl = 10.0
+# Selection in sidebars and lists, list rows, tabs.
+radius_selection = 9.0
+# Cards, boxed lists, menus, small popups (LumeOS).
+radius_group = 14.0
+# Dialogs and modals (LumeOS balanced window corner).
+radius_dialog = 16.0
+# Popovers (LumeOS balanced popover corner).
+radius_popover = 16.0
+# Header bar height.
+header_h = 40.0
+# A header that only holds tabs and round buttons (lume-term): two px
+# shorter than Ptyxis (38 px), whose tabs sit in a bar of
+# their own below it; 4 above and below a `TAB_H` pill.
+header_compact_h = 36.0
+# Header icon size.
+header_icon = 16
+# A tab: a pill this tall (the height of Ptyxis' tabs and of macOS
+# Tahoe's Finder tab bar); round header buttons as wide.
+tab_h = 28.0
+# A tab's label size: Tahoe's Finder tabs (cap height 8).
+tab_text = 11.0
+# A tab's width, at most: every tab has the same.
+tab_w = 200.0
+# A round header button's icon: our 16 px plus drawn at this size is
+# 10.5 across, as Tahoe's.
+round_icon = 15
+# Room between the tabs' capsule and the new-tab button beside it.
+tab_add_gap = 4.0
+# The tabs' capsule (track): its inset around the tabs, so the active
+# chip (TAB_H − 2 × this) and its close button stay inside it.
+tab_inset = 2.0
+# The track's tone: the header's text color laid over the header at
+# this alpha (a tone below it in light, above it in dark).
+tab_track_tones = [0.10, 0.06]
+# The active chip and the round header buttons are the shell's glass
+# capsules (lume_ui::glass: its rim, its soft shadow).
+tab_chip_tint = 0.03
+# On dark, the chip takes the card lifted by the text color at this alpha.
+tab_chip_lift_dark = 0.10
+# Share of the capsule shadow's alpha on a 24 px chip in a 28 px track.
+tab_glass_shadow = 0.5
+
+# The header bar, its buttons and tabs (`header_*`, `HeaderTab`).
+[header]
+# Around a header icon button's icon.
+icon_pad = 7.0
+# A header's left and right room, as above and below a 30 button in
+# the 40 bar.
+side = 5.0
+# Between a header's start, centre and end.
+spacing = 6.0
+# The current tab's pill: libadwaita's selected tab (`currentColor` at 10 %).
+tab_fill = 0.10
+# Room between two pills.
+tab_gap = 4.0
+# A tab's close button: its slot (kept on both sides), icon and inset.
+tab_close_slot = 20.0
+tab_close_icon = 12
+tab_close_pad = 4.0
+# A tab's label inset from its slots.
+tab_pad_x = 4.0
+# A tab's plate under the pointer: the active one, another; pressed, a step more.
+tab_hover_active = 0.04
+tab_hover = 0.07
+tab_press_step = 0.05
+# A header round button (`header_round_button`): its plate when active
+# and at rest.
+round_active = 0.14
+round_rest = 0.07
+# `header_button`: 30 square, inset 7, a round plate at 10 % while
+# what it opens is open.
+button = 30.0
+button_pad = 7.0
+button_on = 0.10
+button_radius = 15.0
+# `circle_button` (the popover's zoom − and +): 34 round, icon 16 inset 9.
+circle = 34.0
+circle_icon = 16
+circle_pad = 9.0
+circle_radius = 17.0
+
+# Dimmed text: libadwaita's inactive tab (60 %) and `.dim-label` (55 %).
+[dim]
+inactive_tab = 0.6
+label = 0.55
+
+# The segmented control (`segmented`).
+[segmented]
+height = 32.0
+# Between the track and the thumb, all round.
+inset = 2.0
+# An item's left and right room.
+item_pad_x = 14.0
+# The track: the text colour at this alpha.
+track = { dark = 0.08, light = 0.06 }
+# The thumb: the text colour at 16 % on dark, white on light; its edge
+# (text colour) and shadow.
+thumb_dark = 0.16
+thumb_edge = 0.06
+thumb_shadow = 0.18
+thumb_shadow_y = 1.0
+thumb_shadow_blur = 3.0
+
+# The neutral slider (`slider_class`): fill and rail in the text colour.
+[neutral_slider]
+fill = 0.55
+rail = 0.12
+rail_w = 4.0
+knob_radius = 8.0
+# The knob's edge (black at this alpha), only on light.
+knob_edge = 0.12
+knob_edge_w_light = 1.0
+
+# GNOME's overlay scrollbar (`thin_scrollbar`, and `fast_wheel`'s own).
+[scrollbar]
+width = 4.0
+margin = 3.0
+# Clear of the rounded top and bottom.
+padding = 8.0
+# `fast_wheel`: the scroller never shorter than this.
+min_scroller = 16.0
+
+# Boxed lists, action rows, flat buttons, popovers (libadwaita).
+[list]
+# A group title over its list (`group`).
+group_gap = 8.0
+# The card under a list (`card_style`): subtle 1px LumeOS edge and shadow.
+card_edge = { dark = 0.09, light = 0.10 }
+card_shadow = { dark = 0.28, light = 0.08 }
+card_shadow_y = 1.0
+card_shadow_blur = 6.0
+# The hairline between two rows (text colour).
+divider = 0.07
+# An action row (`row`): at least this tall, its inset, and the gap to
+# its suffix.
+row_min_h = 50.0
+row_pad = [8.0, 14.0]
+row_spacing = 12.0
+# A flat button's plate: a step more than at rest under the pointer,
+# two pressed; disabled, half the rest and the icon at 35 %.
+flat_hover_step = 0.07
+flat_press_step = 0.14
+flat_disabled_rest = 0.5
+flat_disabled_icon = 0.35
+# `round_button` (spin's − and +): 30 square, icon 16 inset 7, plate 8 %, radius 8.
+round = 30.0
+round_icon = 16
+round_pad = 7.0
+round_rest = 0.08
+round_radius = 8.0
+# `close_button`: 28 round, icon 14 inset 7, plate 10 %.
+close = 28.0
+close_icon = 14
+close_pad = 7.0
+close_rest = 0.10
+close_radius = 14.0
+# `spin`: between the value and its buttons.
+spin_spacing = 8.0
+# `view_switcher`: icon, gap, inset, the current page's plate, radius,
+# and between two pages.
+switcher_icon = 16
+switcher_gap = 8.0
+switcher_pad = [6.0, 14.0]
+switcher_on = 0.10
+switcher_radius = 8.0
+switcher_spacing = 6.0
+# `popover_card`: inset, edge (text colour), shadow.
+popover_pad = 6.0
+popover_edge = 0.08
+popover_shadow = 0.18
+popover_shadow_y = 2.0
+popover_shadow_blur = 12.0
+# `menu_item`: label to accelerator, inset; its plate's radius is the
+# popover's less its inset.
+menu_item_gap = 24.0
+menu_item_pad = [8.0, 12.0]
+# `separator`: GNOME's 6 of air above and below, at 10 %.
+separator_air = 6.0
+separator = 0.10
+
+# Menus, the suite's one measure: macOS Tahoe's (the Go and Finder
+# menus, @2x captures read at @1x). Opaque card, no glass. The
+# highlight is the accent, full, with white text; shortcuts in grey. A
+# submenu cascades, its card's top at the row's top less `CARD_PAD`.
+[menu]
+# A row, and its highlight, this tall.
+row_h = 27.0
+# The card's edge to the highlight, on all four sides.
+card_pad = 6.0
+# The card's corners (macOS Tahoe generous continuous radius).
+card_radius = 18.0
+highlight_radius = 8.0
+# The highlight's edge to the text, in a row without an icon (the
+# text 16 from the card's edge).
+text_pad_l = 11.0
+# A row with an icon: its column and the gap to the text (~41 from
+# the edge).
+icon_col = 16.0
+icon_gap = 9.0
+# The highlight's edge to the right end of a shortcut or of ›.
+text_pad_r = 13.0
+# A separator: `SEP_GAP` above and below a `SEP_H` line (11 in all),
+# indented to the text's column.
+sep_gap = 5.0
+sep_h = 1.0
+font = 13.0
+
+# The shell's pieces (lumeos's QML, measured)
+
+# Popover cards and their inner plates (`shell::card`).
+[card]
+# Popover card corner radius (LumeOS balanced corner).
+radius = 18.0
+# Popover card inner padding (`Theme.qml`: `ccPanelPadding: 14`).
+pad = 14.0
+# The card's edge width and its drop shadow (`popups.rs` `card_frame`).
+edge_w = 1.0
+shadow_y = 11.0
+shadow_blur = 30.0
+# Inner group plate radius (concentric with LumeOS card).
+plate_radius = 14.0
+# The plate's fill (text colour over the card) and its subtle LumeOS outline.
+plate_fill = { dark = 0.055, light = 0.035 }
+plate_edge = { dark = 0.08, light = 0.08 }
+# The plate's padding, top and bottom then left and right
+# (`CcGroupCard.qml`: 15 / 18).
+plate_pad = [15.0, 18.0]
+# A section title's height (`section_title`).
+section_title_h = 18.0
+
+# Popover rows (`shell::row`, `PopoverRow.qml`).
+[row]
+# Default row height (`Theme.qml`: `popoverRowH: 32`).
+height = 32.0
+# A disabled row's text, detail and check: their colour at 40 % over the card.
+disabled = 0.4
+# Between icon, label, detail, trailing and check.
+spacing = 10.0
+# The hover veil's radius and the inset inside it.
+veil_radius = 8.0
+inner_pad_x = 8.0
+# The row's margin inside the card (`leftMargin`/`rightMargin: 6`).
+outer_pad_x = 6.0
+# The check mark's size (`PopoverRow.qml`: 15 × 0.9).
+check = 14.0
+
+# The dropdown (`shell::select`, `SettingsSelect.qml`).
+[select]
+# Field height (`SettingsSelect.qml`: `implicitHeight: 24`).
+field_height = 24.0
+# Field corner radius (LumeOS floating control).
+field_radius = 10.0
+# Open list corner radius (`Theme.qml`: `settingsRadius: 12`).
+list_radius = 12.0
+# Max list height before scrolling (`SettingsSelect.qml`: `Math.min(220, ...)`).
+max_list_height = 220.0
+# The field: dark rest and hover (text colour over the card), light
+# hover (text colour over white); its edge (text colour over the fill).
+field_dark_rest = 0.14
+field_dark_hover = 0.20
+field_light_hover = 0.07
+field_edge = { dark = 0.10, light = 0.10 }
+field_edge_w = 1.0
+# The field's insets (`leftMargin 10`, `rightMargin 4..6`), the chevron
+# and the gap before it.
+field_pad_l = 10.0
+field_pad_r = 6.0
+chevron = 16.0
+chevron_gap = 6.0
+# The open list: dark fill (text colour over the card; light is white),
+# shadow alpha, offset and blur, vertical padding, gap under the field.
+list_dark_fill = 0.08
+list_shadow = { dark = 0.25, light = 0.09 }
+list_shadow_y = 2.0
+list_shadow_blur = 10.0
+list_pad_y = 6.0
+list_gap = 4.0
+list_edge_w = 1.0
+
+# The − / + stepper (`shell::stepper`, `SettingsStepper.qml`).
+[stepper]
+# Diameter of each round button (`Theme.qml`: `settingsStepperButtonW/H: 30`).
+button_size = 30.0
+# Light buttons: rest, hover, pressed (text colour over the card; dark
+# takes the palette's button fills).
+light_rest = 0.10
+light_hover = 0.16
+light_pressed = 0.22
+# The button's hairline (text colour over its fill), and its width.
+edge = { dark = 0.07, light = 0.05 }
+edge_w = 0.5
+# Disabled: the number at 40 % over the card, the sign at 30 % over the button.
+disabled_text = 0.4
+disabled_sign = 0.30
+# The sign's size, the number's side inset, between number and buttons.
+sign = 10.0
+value_pad_x = 4.0
+spacing = 8.0
+
+# The switch (`shell::switch`): the round one (`SettingsSwitch.qml`) and
+# Tahoe's (`.tahoe()`).
+[switch]
+# Normal switch size in px (`SettingsSwitch.qml`: 36 × 20).
+normal_size = { w = 36.0, h = 20.0 }
+# Popover (`onGlass`) switch size in px (`SettingsSwitch.qml`: 30 × 17).
+compact_size = { w = 30.0, h = 17.0 }
+# Menu-row (`mini`) switch size in px (`SettingsSwitch.qml`: 26 × 15).
+mini_size = { w = 26.0, h = 15.0 }
+# Knob inset inside the capsule track in px (`SettingsSwitch.qml`: `_inset: 2`).
+knob_inset = 2.0
+# Hover: white over the track on dark or when on, the text colour on
+# light when off.
+hover_lighten = 0.08
+hover_darken = 0.06
+# Disabled: the track at half over the card; the knob white at 70 % over it.
+disabled_track = 0.5
+disabled_knob = 0.7
+# The track's hairline (text colour over the track) and its width.
+track_edge = { dark = 0.08, light = 0.05 }
+edge_w = 0.5
+# The knob's hairline (text colour over white) and shadow.
+knob_edge = 0.08
+knob_shadow = { dark = 0.25, light = 0.12 }
+knob_shadow_y = 1.0
+knob_shadow_blur = 2.0
+
+# LumeOS / macOS Tahoe 26 switch: 38 × 20 track with a 22 × 16 horizontal
+# pill knob inset 2 px, high-contrast neutral off track.
+tahoe_size = { w = 38.0, h = 20.0 }
+tahoe_knob = { w = 22.0, h = 16.0 }
+# Menu rows: Tahoe's size scaled by 0.8.
+tahoe_mini_size = { w = 30.4, h = 16.0 }
+tahoe_mini_knob = { w = 17.6, h = 12.8 }
+# While pressed the knob stretches toward its travel, as AppKit's does.
+tahoe_press_stretch = 4.0
+# The off track (and the Tahoe slider's empty part): clear contrast on
+# both dark and light cards.
+tahoe_off = { dark = 0.30, light = 0.24 }
+# Hover: white over the track on dark or when on; black on light when off.
+tahoe_hover_lighten = 0.06
+tahoe_hover_darken = 0.04
+# The knob's shade on the track (black), its offset and blur.
+tahoe_knob_shadow = { dark = 0.30, light = 0.18 }
+tahoe_knob_shadow_y = 0.5
+tahoe_knob_shadow_blur = 2.0
+
+# The sliders (`shell::slider`): the round ones (`CcSlider.qml`,
+# `SettingsSlider.qml`) and Tahoe's (`slider::tahoe`).
+[slider]
+# Track thickness in px (`Theme.qml`: `ccSliderTrackHeight`, shared by CC and Settings).
+track_height = 4.0
+# Control Center knob radius in px (`Theme.qml`: `ccSliderThumbW/H: 18`, `popups.rs`: 9.0).
+cc_knob_radius = 9.0
+# Settings slider knob radius in px (`Theme.qml`: `settingsSliderThumbSize: 16`).
+settings_knob_radius = 8.0
+# The round knob's hairline (the card's shadow colour at this alpha) and width.
+knob_edge = 0.18
+knob_edge_w = 0.5
+# The Control Center row (`slider_row`): its height, the end icons'
+# slots, between them and the slider.
+cc_row_h = 24.0
+cc_icon_slot = 22.0
+cc_spacing = 8.0
+# The Settings slider's height (`SettingsSlider.qml`: max(18, thumb)).
+settings_h = 18.0
+
+# LumeOS / macOS Tahoe 26 slider: 5 px track with a 22 × 15 pill thumb.
+tahoe_track_h = 5.0
+tahoe_knob = { w = 22.0, h = 15.0 }
+tahoe_tick = 2.0
+# From the track's centre down to the ticks' centre.
+tahoe_tick_drop = 7.0
+# The widget's height: the knob and its shadow.
+tahoe_height = 20.0
+# Disabled: everything at half over the card; the knob white at 70 %.
+tahoe_disabled = 0.5
+tahoe_disabled_knob = 0.7
+# The ticks: white over a dark card, black over a light one.
+tahoe_tick_ink = { dark = 0.30, light = 0.28 }
+# The knob's hairline (black), shadow (black), offset and blur.
+tahoe_knob_edge = 0.06
+tahoe_knob_edge_w = 0.5
+tahoe_knob_shadow = { dark = 0.35, light = 0.20 }
+tahoe_knob_shadow_y = 1.0
+tahoe_knob_shadow_blur = 3.0
+
+# LumeOS toolbar capsules (`glass`): crisp 30 px floating pills with 1 px
+# edge and soft float shadow (matches `.nav-group` in `docs/settings-lume.html`
+# and `.win-cap-group` in `docs/topbar-tahoe.html`).
+[glass]
+# Capsule height (`30 px`, matching `.nav-group` / `.win-cap-group`).
+capsule_h = 30.0
+# Room between a capsule's edge and its first and last control.
+capsule_pad = 3.0
+# A control inside a capsule: a crisp `24 px` button plate.
+item = 24.0
+# A control's side inset.
+item_pad_x = 6.0
+# Between two controls of a group, on each side of the hairline.
+group_gap = 1.5
+# The hairline's height: the control's (`item`), less 5 above and below.
+divider_h = 14.0
+# Calm LumeOS `--float-shadow` (offset 2, blur 6).
+shadow_y = 2.0
+shadow_blur = 6.0
+# A selected control (`toggle_button`): its plate deepens toward the
+# ink under hover and press.
+selected_hover = 0.04
+selected_pressed = 0.08
+# Where the rim's light comes from, in degrees (0 right, 90 up): the
+# rim is brightest on the edges facing it and the opposite ones.
+rim_light = 135.0
+
+# Dark: LumeOS calm Sequoia/HyprOS surface + weak specular rim.
+[glass.dark]
+fill = "#252832"
+# The rim (white): subtle LumeOS specular rim along the lit diagonal.
+rim_hi = 0.10
+rim_lo = 0.03
+shadow = { color = "black", alpha = 0.28235295 }
+# White over the fill: the hairline, hover and press plates.
+divider = 0.10
+hover = 0.08
+pressed = 0.14
+fg = "ink-dark"
+
+# Light: crisp white plate with subtle 1 px edge and calm LumeOS float shadow.
+[glass.light]
+fill = "white"
+# The outline (black over the fill).
+edge = 0.10
+rim_hi = 0.34
+rim_lo = 0.05
+shadow = { color = "#0A1426", alpha = 0.08 }
+# Black over the fill: the hairline, hover and press plates.
+divider = 0.09
+hover = 0.05
+pressed = 0.10
+fg = "#14171F"
+
+# The unified toolbar (`unified`): LumeOS 52 px strip matching Settings & Files.
+[unified]
+# The strip's height.
+strip_h = 52.0
+# Kept free at the left end for the lights (hyprbars `unified_*`: 19 +
+# three of 14, 9 apart, and room after them).
+lights_w = 92.0
+# The window's corner radius with a unified toolbar (LumeOS balanced 16px).
+corner_radius = 16.0
+# The title's x, measured on TextEdit (F10). A document icon before it,
+# when there is one, sits at `DOC_ICON_X`.
+title_x = 103.0
+doc_icon_x = 84.0
+# Room at the left end of a strip that has no lights over it.
+start_pad = 16.0
+# The right end: a capsule's room to the strip's edge, as at the top
+# and bottom, plus this (`(52 - 30)/2 + 3 = 14`).
+end_extra = 3.0
+# Between the strip's items.
+spacing = 10.0
+# LumeOS strip & title colors (exact match to `docs/settings-lume.html`).
+strip_dark = "#17191F"
+strip_light = "#F5F7FB"
+title_dark = "ink-dark"
+title_light = "#14171F"
+subtitle = "#848C9B"
+
+# The window's traffic lights drawn by the app (`lights`).
+[lights]
+# Exact match to `hyprbars.lua` (`size = 14`, `bar_button_padding = 8` → pitch 22, centre 26).
+size = 14.0
+pitch = 22.0
+# The first light's centre, from the window's corner.
+centre = 26.0
+# LumeOS custom window controls (matching hyprbars.lua: #F4726A · #F6B26B · #8163D9).
+close = "#F4726A"
+minimize = "#F6B26B"
+zoom = "#8163D9"
+# An inactive window's lights.
+grey_dark = "#4C4C4F"
+grey_light = "#DCDCDE"
+# Each light's edge (black) and its width.
+edge = 0.18
+edge_w = 0.5
+# The glyphs' size and ink (black).
+glyph = 8.0
+glyph_alpha = 0.55
+
+# The fade at a scrolled list's edges (`shell::edge_fade`).
+[edge_fade]
+# Default fade band height (`EdgeFade.qml`: `height: 28`).
+height = 28.0
+
+# ---------------------------------------------------------------------------
+# The raw colours more than one token takes. Programs never see these names;
+# a colour used once is written in its token.
+[base]
+ink-dark = "#F5F7FC"
+ink-2-dark = "#98A0B0"
+ink-light = "#1D1D1F"
+ink-2-light = "#636770"
+# The line around a window in the compositor, as it shows on each theme
+# (`shadow.rs`'s `line_alpha`).
+line-dark = "#0D0E11"
+line-light = "#BABABA"
+
+# ---------------------------------------------------------------------------
+# The shell's colours, a line by field of `lume_ui::palette::Palette`, which
+# says what each is for. Besides a colour, a side may be:
+#   { over = "panel", with = "white", amount = 0.065 }   a mix, as opaque as
+#       what is under it (panel, pill, card, accent or white), or `alpha`
+#   { accent = 1.15, alpha = 0.75 }      the accent, brighter or darker
+#   { color = "white", alpha = 0.85, blurred = 0.72 }    another alpha while
+#       the blur is on
+# and a colour may be another field's name, `fg`.
+# How opaque the panel, the card, the pill, the plates and the peek are is
+# the Settings' choice, and is worked out in Rust.
+[palette]
+panel = { dark = [0.078, 0.086, 0.110], light = [0.965, 0.973, 0.988] }
+rule = { dark = { over = "panel", with = "white", amount = 0.065 }, light = { over = "panel", with = "black", amount = 0.10 } }
+pill = { dark = [0.14, 0.15, 0.19], light = "white" }
+pill_edge = { dark = { over = "pill", with = "white", amount = 0.085 }, light = [0.81, 0.84, 0.89] }
+pill_shadow = { dark = { color = "black", alpha = 0.30 }, light = { color = "black", alpha = 0.08 } }
+hover = { dark = [0.24, 0.26, 0.31], light = [0.88, 0.90, 0.94] }
+fg = { dark = "ink-dark", light = "ink-light" }
+fg_subtle = { dark = "ink-2-dark", light = "ink-2-light" }
+# 1 / 1.3 of the accent on dark.
+active_bg = { dark = { accent = 0.7692308, alpha = 0.85 }, light = { accent = 1.15, alpha = 0.75 } }
+active_edge = { dark = { accent = 1.0 }, light = { accent = 1.15 } }
+danger = { dark = "#FF453A", light = "#FF3B30" }
+divider = { dark = { over = "panel", with = "white", amount = 0.085 }, light = { over = "panel", with = "black", amount = 0.22 } }
+plate = { dark = [0.135, 0.145, 0.180], light = "white" }
+plate_hover = { dark = [0.190, 0.205, 0.250], light = [0.96, 0.96, 0.96] }
+plate_pressed = { dark = [0.235, 0.250, 0.300], light = [0.925, 0.925, 0.925] }
+button = { dark = [0.22, 0.22, 0.24], light = [0.91, 0.91, 0.92] }
+button_hover = { dark = [0.27, 0.27, 0.29], light = [0.85, 0.85, 0.86] }
+button_pressed = { dark = [0.18, 0.18, 0.20], light = [0.80, 0.80, 0.81] }
+track_filled = { dark = "fg", light = "#3A3A3C" }
+chevron = { dark = [0.28, 0.28, 0.31], light = "white" }
+chevron_pressed = { dark = [0.24, 0.24, 0.27], light = [0.90, 0.90, 0.92] }
+notif_peek = { dark = [0.11, 0.11, 0.125], light = [0.885, 0.885, 0.895] }
+fg_on_accent = { dark = "white", light = "white" }
+accent_soft = { dark = { accent = 1.0, alpha = 0.22 }, light = { over = "white", with = "accent", amount = 0.10, alpha = 0.90 } }
+accent_soft_hover = { dark = { accent = 1.0, alpha = 0.30 }, light = { over = "white", with = "accent", amount = 0.18, alpha = 0.90 } }
+# On light, `Theme._ccAccentTint`: the accent 62 % of the way to white.
+accent_outline = { dark = { accent = 1.28 }, light = { over = "accent", with = "white", amount = 0.62 } }
+success = { dark = "#6FCF97", light = "#2E7D32" }
+link = { dark = "#85B8FF", light = "#1A6FD8" }
+selection = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.075 } }
+glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "black", alpha = 0.06 } }
+separator = { dark = { over = "card", with = "white", amount = 0.14 }, light = { over = "card", with = "black", amount = 0.12 } }
+row_veil = { dark = { color = "white", alpha = 0.06 }, light = { color = "black", alpha = 0.055 } }
+row_veil_pressed = { dark = { color = "white", alpha = 0.11 }, light = { color = "black", alpha = 0.10 } }
+
+# The popover's, the menu's and the island's card (`Palette::card`).
+[palette.card]
+bg = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+edge = { dark = { over = "card", with = "white", amount = 0.095 }, light = { color = "white", alpha = 0.85, blurred = 0.72 } }
+# With the blur on, never over 0.34 on dark: under what the compositor takes
+# for a card.
+shadow = { dark = { color = "black", alpha = 0.42, blurred = 0.34 }, light = { color = [0.05, 0.08, 0.14], alpha = 0.26, blurred = 0.24 } }
+divider = { dark = { over = "card", with = "white", amount = 0.065 }, light = { over = "card", with = "black", amount = 0.09 } }
+track = { dark = { over = "card", with = "white", amount = 0.16 }, light = { over = "card", with = "black", amount = 0.12 } }
+row_hover = { dark = { color = "fg", alpha = 0.08 }, light = { color = "fg", alpha = 0.08 } }
+row_pressed = { dark = { color = "fg", alpha = 0.12 }, light = { color = "fg", alpha = 0.12 } }
+
+# The frame of a card: its line, and the rim inside it, this much of the way
+# from the card made opaque to white.
+[palette.frame]
+line = { dark = "line-dark", light = "line-light" }
+rim = { dark = 0.20, light = 0.50 }
+
+# The popups that draw a card of their own (`PopupSurface`): the card's
+# colour and shadow, and this edge.
+[palette.popup]
+edge = { dark = { color = "white", alpha = 0.095 }, light = { color = "white", alpha = 0.85, blurred = 0.72 } }
+
+# ---------------------------------------------------------------------------
+# Texts. The sizes are at the scale 1 of Settings > Text size.
+[text]
+# The interface's monospace (paths, keys, hashes, values typed by hand). The
+# terminal keeps the font its user picks.
+mono_family = "SF Mono"
+text_family = "SF Pro Text"
+# From 20 px up, in the place of `text_family`.
+display_family = "SF Pro Display"
+size_page_title = 17.0
+size_row = 13.0
+size_ctl = 12.5
+size_sub = 11.5
+size_compact = 11.5
+size_group = 11.0
+# Page headers, active tabs, section headers, filled accent actions.
+weight_title = "semibold"
+# Row titles, sidebar items, launcher titles and search, menus, neutral controls.
+weight_row = "medium"
+# Subtitles, helper descriptions, secondary metadata.
+weight_body = "regular"
+
+# The styles of `lume_ui::text::Style`: macOS's first, then LumeOS's own
+# between them, then the Calculator's keys.
+[text.style]
+large_title = { size = 26.0, line = 32.0, weight = "regular", emphasized = "bold" }
+title1 = { size = 22.0, line = 26.0, weight = "regular", emphasized = "bold" }
+title2 = { size = 17.0, line = 22.0, weight = "regular", emphasized = "bold" }
+title3 = { size = 15.0, line = 20.0, weight = "regular", emphasized = "semibold" }
+headline = { size = 13.0, line = 16.0, weight = "semibold", emphasized = "bold" }
+body = { size = 13.0, line = 16.0, weight = "regular", emphasized = "semibold" }
+callout = { size = 12.0, line = 15.0, weight = "regular", emphasized = "semibold" }
+subheadline = { size = 11.0, line = 14.0, weight = "regular", emphasized = "semibold" }
+footnote = { size = 10.0, line = 13.0, weight = "regular", emphasized = "semibold" }
+caption = { size = 10.0, line = 13.0, weight = "regular", emphasized = "medium" }
+pane_title = { size = 14.5, line = 20.0, weight = "regular", emphasized = "semibold" }
+toolbar_title = { size = 13.5, line = 19.0, weight = "regular", emphasized = "semibold" }
+row = { size = 13.0, line = 18.0, weight = "medium", emphasized = "semibold" }
+control = { size = 12.5, line = 18.0, weight = "regular", emphasized = "semibold" }
+readout = { size = 12.0, line = 17.0, weight = "medium", emphasized = "semibold" }
+compact = { size = 11.5, line = 16.0, weight = "regular", emphasized = "medium" }
+group_title = { size = 10.5, line = 15.0, weight = "regular", emphasized = "semibold" }
+key_digit = { size = 28.0, line = 34.0, weight = "regular", emphasized = "medium" }
+key_tool = { size = 23.0, line = 28.0, weight = "medium", emphasized = "semibold" }
+key_sign = { size = 33.0, line = 40.0, weight = "medium", emphasized = "semibold" }
+key_name = { size = 20.0, line = 24.0, weight = "regular", emphasized = "medium" }
