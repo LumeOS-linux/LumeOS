@@ -1180,6 +1180,7 @@ mod null_id_tests {
                     floating: false,
                     fullscreen: false,
                     minimized: false,
+                    pid: 0,
                 },
                 lume_wm::WmWindow {
                     id: "w-2".into(),
@@ -1195,6 +1196,7 @@ mod null_id_tests {
                     floating: true,
                     fullscreen: false,
                     minimized: true,
+                    pid: 0,
                 },
             ],
             focused_output: "eDP-1".into(),

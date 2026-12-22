@@ -10,6 +10,7 @@ libcosmic.workspace = true
 lume-ui.workspace = true
 lume-resources = { path = "../../crates/lume-resources" }
 lume-shell-core = { path = "../../crates/lume-shell-core" }
+lume-wm = { path = "../../crates/lume-wm" }
 tokio = { workspace = true, features = ["net", "io-util", "rt", "time", "macros"] }
 log.workspace = true
 env_logger = "0.11"

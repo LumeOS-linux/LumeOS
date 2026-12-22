@@ -222,6 +222,43 @@ impl WmState {
             .find(|o| o.focused || (!self.focused_output.is_empty() && o.name == self.focused_output))
             .or_else(|| self.outputs.first())
     }
+
+    /// The window of `app_id`, for an app of a single one: `pid`'s when it has
+    /// one of that name, else the first of that name.
+    pub fn window_of_app(&self, app_id: &str, pid: u32) -> Option<&WmWindow> {
+        let named = || self.windows.iter().filter(|w| w.app_id == app_id);
+        named().find(|w| w.pid != 0 && w.pid == pid).or_else(|| named().next())
+    }
+
+    /// What brings the window of `app_id` to the person: to the desktop looked at
+    /// when it is on another of the same screen, back if minimized, focused and on
+    /// top. On another screen it stays there. Empty: it has no window.
+    pub fn bring_here(&self, app_id: &str, pid: u32) -> Vec<WmAction> {
+        let Some(win) = self.window_of_app(app_id, pid) else { return Vec::new() };
+        let mut steps = Vec::with_capacity(2);
+        if let Some(out) = self.focused_output_ref()
+            && out.name == win.output
+            && out.active_workspace > 0
+            && out.active_workspace != win.workspace_id
+        {
+            steps.push(WmAction::MoveWindowToWorkspace { id: win.id.clone(), workspace: out.active_workspace });
+        }
+        // Both focus it and raise it.
+        steps.push(if win.minimized {
+            WmAction::RestoreWindow { id: win.id.clone() }
+        } else {
+            WmAction::FocusWindow { id: win.id.clone() }
+        });
+        steps
+    }
+
+    /// Whether `win` can be on a screen: not minimized, and its workspace is the
+    /// one its output shows. One covered by others counts as shown. A workspace
+    /// the state does not tell of counts too.
+    pub fn is_shown(&self, win: &WmWindow) -> bool {
+        let away = self.workspaces.iter().any(|ws| ws.id == win.workspace_id && ws.output == win.output && !ws.active);
+        !win.minimized && !away
+    }
 }
 
 /// Available display mode reported by a compositor output.
@@ -299,6 +336,11 @@ pub struct WmWorkspace {
     pub windows: i32,
 }
 
+/// A field told as `null` counts as not told.
+fn null_as_zero<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    Ok(Option::<u32>::deserialize(d)?.unwrap_or(0))
+}
+
 /// Mapped toplevel window.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WmWindow {
@@ -328,6 +370,9 @@ pub struct WmWindow {
     pub fullscreen: bool,
     #[serde(default)]
     pub minimized: bool,
+    /// The process behind it; 0 when the compositor does not tell.
+    #[serde(default, deserialize_with = "null_as_zero")]
+    pub pid: u32,
 }
 
 /// Desired output configuration sent via [`WmAction::SetOutputs`].
@@ -792,5 +837,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!((geo.output.as_str(), geo.x, geo.output_x, geo.output_width), ("Virtual-2", 100, 2560, 1920));
+    }
+
+    #[test]
+    fn an_app_is_brought_to_the_desktop_looked_at() {
+        let out = |name: &str, focused, active_workspace| WmOutput { name: name.into(), focused, active_workspace, ..Default::default() };
+        let mut wm = WmState {
+            outputs: vec![out("A", true, 2), out("B", false, 1)],
+            windows: vec![WmWindow { id: "win-3".into(), app_id: "x".into(), workspace_id: 2, output: "A".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let id = || "win-3".to_string();
+        let (focus, restore) = (WmAction::FocusWindow { id: id() }, WmAction::RestoreWindow { id: id() });
+        let here = WmAction::MoveWindowToWorkspace { id: id(), workspace: 2 };
+        assert!(wm.bring_here("y", 7).is_empty());
+        assert_eq!(wm.bring_here("x", 7), [focus.clone()]);
+        wm.windows[0].minimized = true;
+        assert_eq!(wm.bring_here("x", 7), [restore.clone()]);
+        wm.windows[0].workspace_id = 1;
+        assert_eq!(wm.bring_here("x", 7), [here.clone(), restore]);
+        wm.windows[0].minimized = false;
+        assert_eq!(wm.bring_here("x", 7), [here, focus.clone()]);
+        wm.windows[0].output = "B".into();
+        assert_eq!(wm.bring_here("x", 7), [focus]);
+        wm.windows[0].minimized = true;
+        assert_eq!(wm.bring_here("x", 7), [WmAction::RestoreWindow { id: id() }], "on the other screen it stays there");
+    }
+
+    #[test]
+    fn of_two_windows_of_a_name_the_process_own_one_is_taken() {
+        let win = |id: &str, pid| WmWindow { id: id.into(), app_id: "x".into(), pid, ..Default::default() };
+        let mut wm = WmState { windows: vec![win("a", 5), win("b", 7)], ..Default::default() };
+        assert_eq!(wm.window_of_app("x", 7).unwrap().id, "b");
+        assert_eq!(wm.window_of_app("x", 9).unwrap().id, "a");
+        // A lume-comp that tells no pid.
+        wm.windows = vec![win("a", 0), win("b", 0)];
+        assert_eq!(wm.window_of_app("x", 7).unwrap().id, "a");
+        assert_eq!(wm.window_of_app("x", 0).unwrap().id, "a");
+    }
+
+    #[test]
+    fn a_pid_is_any_the_wire_can_carry_and_none_is_zero() {
+        let pid = |json: &str| serde_json::from_str::<WmWindow>(json).unwrap().pid;
+        assert_eq!(pid(r#"{"id": "a", "pid": 4242}"#), 4242);
+        assert_eq!(pid(r#"{"id": "a", "pid": 4294967295}"#), u32::MAX);
+        assert_eq!(pid(r#"{"id": "a", "pid": null}"#), 0);
+        assert_eq!(pid(r#"{"id": "a"}"#), 0);
     }
 }

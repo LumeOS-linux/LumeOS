@@ -162,10 +162,25 @@ struct RawClient {
     mapped: bool,
 }
 
-/// Reads mapped Hyprland windows with their PIDs directly over Hyprland's IPC
-/// socket (`j/clients`). Callers can feed the result into [`windows_of`],
+/// lume-comp's windows of a known process.
+fn windows_from_wm(wm: lume_wm::WmState) -> Vec<Window> {
+    wm.windows
+        .into_iter()
+        .filter(|w| !w.id.is_empty())
+        .filter_map(|w| {
+            let pid = i32::try_from(w.pid).ok().filter(|&pid| pid > 0)?;
+            Some(Window { address: w.id, pid, class: w.app_id, title: w.title })
+        })
+        .collect()
+}
+
+/// Reads the mapped windows with their PIDs, from lume-comp or over Hyprland's
+/// IPC socket (`j/clients`). Callers can feed the result into [`windows_of`],
 /// [`app_id_of`], [`display_name`], [`Handle::next_step`], and [`Handle::end_group`].
 pub async fn read_windows() -> std::io::Result<Vec<Window>> {
+    if crate::hypr::is_lume_comp() {
+        return lume_wm::lume_comp::snapshot().await.map(windows_from_wm);
+    }
     let raw = crate::hypr::request("j/clients").await?;
     let all: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(std::io::Error::other)?;
     Ok(all
@@ -179,6 +194,7 @@ pub async fn read_windows() -> std::io::Result<Vec<Window>> {
 enum Cmd {
     Sample,
     Interval(f64),
+    Pause(bool),
     Full(bool),
     CloseGroup { key: String, name: String, windows: Vec<Window> },
     SignalGroup { key: String, name: String, force: bool },
@@ -236,6 +252,13 @@ impl Handle {
         if secs.is_finite() && secs > 0.0 {
             self.send(Cmd::Interval(secs.max(0.5)));
         }
+    }
+
+    /// Stops the readings while nobody sees them, and takes them up again: paused,
+    /// the sampler wakes for nothing. The ends in flight are looked at again on
+    /// the first reading after it.
+    pub fn set_paused(&self, paused: bool) {
+        self.send(Cmd::Pause(paused));
     }
 
     /// Toggles full-list mode (`{"op": "full", "value": full}`): every group
@@ -446,6 +469,16 @@ async fn run_sampler(
                 match cmd {
                     Cmd::Sample => write_op(&mut stdin, &StdinOp::Sample).await,
                     Cmd::Interval(secs) => write_op(&mut stdin, &StdinOp::Interval(secs)).await,
+                    Cmd::Pause(on) => {
+                        // Nothing to answer the first sample's deadline meanwhile.
+                        if on {
+                            recheck_at = None;
+                        }
+                        if !got_sample {
+                            first_sample_at = (!on).then(|| tokio::time::Instant::now() + opts.first_sample_timeout);
+                        }
+                        write_op(&mut stdin, &StdinOp::Pause(on)).await;
+                    }
                     Cmd::Full(on) => {
                         if on != want_full {
                             want_full = on;

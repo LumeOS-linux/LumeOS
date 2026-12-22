@@ -8,7 +8,8 @@
 //!   (or `lume-monitor open|toggle`) maps a window over a warm process, never
 //!   a cold start. Hidden it costs nothing: the sampler (procmon.py), the
 //!   palette watch and the window lookups run only while the window is up,
-//!   or for the moment `warm` asks for.
+//!   or for the moment `warm` asks for. Minimized, or on a desktop that is
+//!   not shown, the theme is not watched and the sampler is paused: nothing is read until it is seen again.
 //! - Requests arrive on the QML app's socket (link.rs), so the pill reaches
 //!   this app unchanged.
 //! - The window is fixed-size (the view's rows are fixed), so Hyprland floats
@@ -160,6 +161,8 @@ enum Message {
     WarmEnd(u64),
     Focus(window::Id, bool),
     CloseRequested(window::Id),
+    /// Whether the window can be seen: not minimized, on a desktop shown.
+    Seen(bool),
     /// Escape, and whether the search field had it.
     Escape(bool),
     /// A printable key while the search is not focused: it starts a search
@@ -187,6 +190,8 @@ struct App {
     windows: Vec<procmon::Window>,
     win: Option<window::Id>,
     focused: bool,
+    /// False while minimized or on another desktop: the sampler is paused.
+    seen: bool,
     warm_gen: u64,
     /// View messages that came before the sampler did.
     pending: Vec<resources::Msg>,
@@ -222,6 +227,7 @@ impl cosmic::Application for App {
             windows: Vec::new(),
             win: None,
             focused: false,
+            seen: true,
             warm_gen: 0,
             pending: Vec::new(),
             scroll_reset: None,
@@ -289,6 +295,9 @@ impl cosmic::Application for App {
                     return Task::none();
                 }
                 self.snap.dry_run = handle.0.dry_run();
+                if !self.seen {
+                    handle.0.set_paused(true);
+                }
                 self.handle = Some(handle);
                 let pending = std::mem::take(&mut self.pending);
                 let tasks: Vec<_> = pending.into_iter().map(|msg| self.view_update(msg)).collect();
@@ -300,7 +309,7 @@ impl cosmic::Application for App {
                 if let Some(handle) = &self.handle {
                     tasks.push(lift(self.resources.on_snapshot_sync(&self.snap, &handle.0)));
                 }
-                if self.win.is_some() && self.snap.ready {
+                if self.win.is_some() && self.seen && self.snap.ready {
                     tasks.push(fetch_windows(self.epoch));
                 }
                 Task::batch(tasks)
@@ -357,6 +366,23 @@ impl cosmic::Application for App {
                     Task::none()
                 }
             }
+            Message::Seen(seen) => {
+                if self.win.is_none() || self.seen == seen {
+                    return Task::none();
+                }
+                log::debug!("seen: {seen}");
+                self.seen = seen;
+                if seen {
+                    // The time away is no flat line in the graphs.
+                    self.resources.on_open();
+                    // The theme is not watched meanwhile.
+                    self.look = on_content(lume_ui::theme::current());
+                }
+                if let Some(handle) = &self.handle {
+                    handle.0.set_paused(!seen);
+                }
+                Task::none()
+            }
             Message::Escape(in_search) => {
                 if self.win.is_none() {
                     return Task::none();
@@ -412,8 +438,14 @@ impl cosmic::Application for App {
             ));
         }
         if self.win.is_some() {
-            subs.push(lume_ui::theme::subscription().map(Message::Look));
+            if self.seen {
+                subs.push(lume_ui::theme::subscription().map(Message::Look));
+            }
+            // Not seen it can still be closed, from the Dock.
             subs.push(window_events());
+            if hypr::is_lume_comp() {
+                subs.push(Subscription::run(seen_stream).map(Message::Seen));
+            }
         }
         Subscription::batch(subs)
     }
@@ -445,7 +477,7 @@ impl App {
                 return Task::none();
             }
             return cosmic::task::future(async {
-                hypr::dispatch(RAISE).await;
+                raise().await;
                 Message::Noop
             });
         }
@@ -467,6 +499,7 @@ impl App {
         });
         self.win = Some(id);
         self.focused = false;
+        self.seen = true;
         self.lights = lume_ui::lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
         self.look = on_content(lume_ui::theme::current());
@@ -496,6 +529,7 @@ impl App {
             return Task::none();
         };
         self.focused = false;
+        self.seen = true;
         link::SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
         self.pending.clear();
         // What belongs to one opening goes back to default (view.closed()).
@@ -560,6 +594,22 @@ fn content_bg(look: &Palette) -> Color {
 
 fn lift(task: Task<resources::Msg>) -> Task<Message> {
     task.map(|action| action.map(Message::View))
+}
+
+/// Brings the window that is up to the desktop looked at, in front and focused.
+async fn raise() {
+    if !hypr::is_lume_comp() {
+        return hypr::dispatch(RAISE).await;
+    }
+    let steps = match lume_wm::lume_comp::snapshot().await {
+        Ok(wm) => wm.bring_here(APP_ID, std::process::id()),
+        Err(err) => return log::warn!("lume-monitor: windows not read: {err}"),
+    };
+    for step in steps {
+        if let Err(err) = lume_wm::lume_comp::send_action(step).await {
+            log::warn!("lume-monitor: not brought to the front: {err}");
+        }
+    }
 }
 
 fn fetch_windows(epoch: u64) -> Task<Message> {
@@ -653,6 +703,32 @@ fn procmon_stream(key: &ProcStreamKey) -> impl cosmic::iced::futures::Stream<Ite
     })
 }
 
+/// Whether the window can be seen, each time that changes. Only while the
+/// window is up: lume-comp then says every change of its windows and desktops,
+/// and nothing between two.
+fn seen_stream() -> impl cosmic::iced::futures::Stream<Item = bool> {
+    cosmic::iced::stream::channel(4, move |mut out: cosmic::iced::futures::channel::mpsc::Sender<bool>| async move {
+        use cosmic::iced::futures::SinkExt;
+
+        let mut rx = lume_wm::lume_comp::subscribe();
+        let mut last = true;
+        while rx.changed().await.is_ok() {
+            let seen = seen_in(&rx.borrow_and_update());
+            if seen != last {
+                last = seen;
+                if out.send(seen).await.is_err() {
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// Before it is mapped nothing is known of the window: it counts as seen.
+fn seen_in(wm: &lume_wm::WmState) -> bool {
+    wm.window_of_app(APP_ID, std::process::id()).is_none_or(|w| wm.is_shown(w))
+}
+
 /// Focus changes, the compositor's close and the keys of the view (the bar island's, plus a typed
 /// character starting a search). Only while the window is up.
 fn window_events() -> Subscription<Message> {
@@ -695,10 +771,31 @@ fn window_events() -> Subscription<Message> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEIGHT, WIDTH};
+    use super::{APP_ID, HEIGHT, WIDTH, seen_in};
     use lume_resources::{DEFAULT_LIST_HEIGHT, FIXED_HEIGHT};
     use lume_ui::framed;
     use lume_ui::tokens::header::SPACING;
+
+    #[test]
+    fn it_is_seen_unless_minimized_or_on_a_desktop_not_shown() {
+        use lume_wm::{WmState, WmWindow, WmWorkspace};
+        let desktop = |id, output: &str, active| WmWorkspace { id, output: output.into(), active, ..Default::default() };
+        let mut wm = WmState {
+            // The same numbers on both screens.
+            workspaces: vec![desktop(1, "A", true), desktop(2, "A", false), desktop(1, "B", false), desktop(2, "B", true)],
+            ..Default::default()
+        };
+        assert!(seen_in(&wm), "not mapped yet");
+        wm.windows = vec![WmWindow { app_id: APP_ID.into(), workspace_id: 1, output: "A".into(), ..Default::default() }];
+        assert!(seen_in(&wm));
+        wm.windows[0].minimized = true;
+        assert!(!seen_in(&wm));
+        wm.windows[0].minimized = false;
+        wm.windows[0].workspace_id = 2;
+        assert!(!seen_in(&wm));
+        wm.windows[0].output = "B".into();
+        assert!(seen_in(&wm));
+    }
 
     #[test]
     fn the_strip_sits_over_the_whole_view_and_leaves_the_title_room() {
