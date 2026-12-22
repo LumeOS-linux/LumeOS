@@ -10359,6 +10359,19 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn one_with_a_line_break_is_not_even_typed() {
+            for (i, text) in ["oi\ntudo bem?", "oi\n", "oi\rtudo"].into_iter().enumerate() {
+                for submit in [false, true] {
+                    let steps = json!([{ "type": "type_text", "text": text, "submit": submit }]);
+                    let (reply, ops) = asks(&format!("line{i}{submit}"), says_nothing(true), false, steps).await;
+                    let error = reply.error.unwrap();
+                    assert!(ops.is_empty() && in_plain_words(&error).contains("quebra de linha"), "{text:?}: {error}");
+                    assert_eq!(proof::fate_of_failure(&error, false), Fate::Nothing, "the model may write it otherwise");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn one_in_an_app_that_did_not_answer_in_time_is_not() {
             stays_written("silent", says_nothing(false), false, "oi").await;
         }

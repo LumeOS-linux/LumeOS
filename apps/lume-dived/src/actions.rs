@@ -943,6 +943,10 @@ struct Patience {
 /// From here on a text is long: it takes its app a while to put it on the screen.
 const LONG: usize = 500;
 
+/// Turned down before any of the text is typed.
+const LINE_BREAK: &str = "a line break here is an Enter, and what is typed here cannot be read back, so nothing was typed: \
+     write it without line breaks, or tell the user";
+
 /// Whether Enter may also go where nothing on the screen can be read. The rule of the 22nd of December:
 /// it stands while no letter is ever missing there. With `false`, only a text that was read is sent.
 const BLIND_ENTER: bool = true;
@@ -1484,6 +1488,10 @@ async fn run_step(
                 let latest = { shared.lock().await.scene_client.clone() }.latest().await;
                 #[cfg(test)]
                 let latest = tests::screen().or(latest);
+                if text.contains(['\n', '\r']) {
+                    // It would send the text up to there, and nobody could look before.
+                    return Err(LINE_BREAK.into());
+                }
                 hand.saw.nowhere = latest.as_ref().is_some_and(|scene| scene.elements.iter().any(is_no_place_for_text));
                 send_to(shared, &[typing], only.as_deref()).await?;
                 trace::emit("focus.checked", json!({ "element": null, "focused": false }));
