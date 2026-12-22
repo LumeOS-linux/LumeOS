@@ -682,6 +682,18 @@ async fn a_button_that_was_pressed_is_known_when_it_is_found_again() {
     }
 }
 
+/// Without a tree, in a request that speaks of no such thing: either of the two names is enough for a place beside the first
+/// one to be the same button, and only a name is.
+#[test]
+fn the_name_of_either_button_holds_the_second_click_back() {
+    let seen = |name: &str, x: f64| Once::Click {
+        names: vec![name.into()], at: Some((x, 500.0)), area: None, unsure: true, to_type: false, on: "1".into(), page: "Pedido".into(), for_text: false,
+    };
+    for (first, next, kept) in [("enviar", "botão azul", true), ("próximo", "pagar", true), ("próximo", "botão azul", false)] {
+        assert_eq!(seen(first, 100.0).keeps(&seen(next, 700.0), "1", "Pedido", false), kept, "{first}, {next}");
+    }
+}
+
 /// Pointing at something is for what it shows: a tip, which is no control, or a menu.
 #[tokio::test]
 async fn pointing_at_something_says_whether_anything_came_up() {
