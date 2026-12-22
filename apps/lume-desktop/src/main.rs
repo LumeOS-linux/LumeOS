@@ -1792,21 +1792,16 @@ impl Desktop {
     /// first and by name, as Files has them). Newest and largest first, as
     /// macOS's.
     fn sort_entries(&mut self) {
-        use cosmic_files::item::ItemMetadata;
-        use std::cmp::Reverse;
-        use store::Sort;
-        let size = |e: &Entry| match &e.metadata {
-            ItemMetadata::Path { metadata, .. } if !metadata.is_dir() => metadata.len(),
-            _ => 0,
-        };
-        let by_name = |a: &Entry, b: &Entry| cosmic_files::localize::LANGUAGE_SORTER.compare(&a.label, &b.label).then_with(|| a.name.cmp(&b.name));
-        let dirs_first = |a: &Entry, b: &Entry| b.metadata.is_dir().cmp(&a.metadata.is_dir());
-        match self.store.sort {
-            Sort::None | Sort::Name => self.entries.sort_by(|a, b| dirs_first(a, b).then_with(|| by_name(a, b))),
-            Sort::Kind => self.entries.sort_by(|a, b| dirs_first(a, b).then_with(|| a.mime.essence_str().cmp(b.mime.essence_str())).then_with(|| by_name(a, b))),
-            Sort::Modified => self.entries.sort_by(|a, b| Reverse(a.modified).cmp(&Reverse(b.modified)).then_with(|| by_name(a, b))),
-            Sort::Size => self.entries.sort_by(|a, b| dirs_first(b, a).then_with(|| Reverse(size(a)).cmp(&Reverse(size(b)))).then_with(|| by_name(a, b))),
+        fn key(e: &Entry) -> store::SortKey<'_> {
+            use cosmic_files::item::ItemMetadata;
+            let size = match &e.metadata {
+                ItemMetadata::Path { metadata, .. } if !metadata.is_dir() => metadata.len(),
+                _ => 0,
+            };
+            store::SortKey { dir: e.metadata.is_dir(), label: &e.label, name: &e.name, kind: e.mime.essence_str(), modified: e.modified, size }
         }
+        let sort = self.store.sort;
+        self.entries.sort_by(|a, b| sort.order(&key(a), &key(b)));
     }
 
     /// Opens the selection. What each click does is decided off the UI
@@ -2951,8 +2946,12 @@ impl Desktop {
             }
             MenuAction::Sort(sort) => {
                 self.store.sort = sort;
-                self.sort_entries();
-                self.mon(i).icons.clear();
+                // «None» only stops keeping an order, as macOS's: every icon
+                // stays in the cell the last order gave it.
+                if !sort.is_none() {
+                    self.sort_entries();
+                    self.mon(i).icons.clear();
+                }
                 self.keep_cells();
                 self.store.save();
             }
@@ -3785,17 +3784,10 @@ fn dock_strip(size: Size, d: &lume_shell_core::dock::DockConfig) -> Option<Recta
 /// Settings, at `section`, off the UI thread; a refusal comes back as a notice.
 fn settings_task(on: window::Id, section: &'static str) -> Task<Message> {
     cosmic::task::future(async move {
-        let started = tokio::task::spawn_blocking(move || match std::process::Command::new("lume-settings").arg(section).spawn() {
-            // It hands the request to the Settings running and ends, or is
-            // Settings itself: waited for on a thread of its own, no zombie.
-            Ok(mut child) => {
-                std::thread::spawn(move || child.wait());
-                true
-            }
-            Err(_) => false,
-        })
-        .await
-        .unwrap_or(false);
+        // Found in `~/.local/bin` too, which the session's PATH may lack, and
+        // detached: it hands the request to the Settings running and ends,
+        // or is Settings itself; no thread waits on it.
+        let started = tokio::task::spawn_blocking(move || launch::start_lume_app("lume-settings", &[section])).await.unwrap_or(false);
         if started { Message::Noop } else { Message::NotOpened(on, "lume-settings".into(), launch::Refusal::Missing) }
     })
 }
@@ -4745,6 +4737,9 @@ mod tests {
             let need = Span::S.size().width + 2.0 * Span::L.size().width + 2.0 * GALLERY_PREVIEW_GAP + 2.0 * 28.0;
             if screen.width >= 1920.0 {
                 assert!(r.width - GALLERY_SIDE_W - 1.0 >= need, "{} < {need}", r.width - GALLERY_SIDE_W);
+                // Above the foot and its line, inside the list's padding.
+                let room = r.height - GALLERY_FOOT_H - 1.0 - 2.0 * 22.0;
+                assert!(room >= Span::L.size().height, "{room} < {}", Span::L.size().height);
             }
         }
     }
