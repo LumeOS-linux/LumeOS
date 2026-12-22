@@ -390,7 +390,7 @@ struct Hand {
 #[derive(Debug)]
 struct Kept {
     window: Pinned,
-    /// It was a click, a key or an Enter: a new window of the same program may be of it, for the step right after.
+    /// It was a click, a shortcut or an Enter: a new window of the same program may be of it, for the step right after.
     opens: bool,
     /// It was a click, on this element if one is known.
     click: Option<Option<Element>>,
@@ -1447,6 +1447,13 @@ async fn follow(shared: &Arc<Mutex<SharedState>>, kept: &Kept, opens: bool, know
     }
 }
 
+/// Whether a key may open a window: a shortcut, or one that presses what has the keyboard. Moving about does not.
+fn may_open_a_window(keys: &[String]) -> bool {
+    let key = |key: &String| key.trim().to_lowercase();
+    let presses = |key: &str| ["enter", "return", "kp_enter", "space"].contains(&key) || key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    keys.iter().rev().skip(1).any(|k| key(k) != "shift") || keys.last().is_some_and(|k| presses(&key(k)))
+}
+
 /// Pointing and scrolling leave the keyboard where it was.
 async fn still_kept(shared: &Arc<Mutex<SharedState>>, before: Option<Kept>, began: Option<&Pinned>) -> Option<Kept> {
     let window = match (before, began) {
@@ -1859,7 +1866,7 @@ async fn run_step(
             let window = Pinned::anywhere(&window.id);
             hand.known = windows_now(shared).await;
             send(shared, &[DiveInputOp::KeyCombo { keys: keys.clone() }], &window).await.map_err(left)?;
-            hand.kept = Some(Kept::at(&window, true));
+            hand.kept = Some(Kept::at(&window, may_open_a_window(keys)));
             Ok(format!("pressed {}", keys.join("+")))
         }
     }

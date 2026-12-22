@@ -8109,9 +8109,9 @@ pub(crate) mod tests {
         };
         // the steps, what goes out while nothing happens, and whether a new window of the same program may be of the first
         let cases = [
-            ("keys", vec![key(&["Down"]), key(&["Return"])], vec!["Down", "Return"], true),
+            ("keys", vec![key(&["Down"]), key(&["Return"])], vec!["Down", "Return"], false),
             ("shortcut-text", vec![key(&["ctrl", "o"]), text("nome", true)], vec!["ctrl", "nome", "Return"], true),
-            ("tab-text", vec![key(&["Tab"]), text("sim", true)], vec!["Tab", "sim", "Return"], true),
+            ("tab-text", vec![key(&["Tab"]), text("sim", true)], vec!["Tab", "sim", "Return"], false),
             ("enter-key", vec![text("oi", true), key(&["Tab"])], vec!["oi", "Return", "Tab"], true),
             ("click-scroll", vec![at(json!({ "type": "click" })), scroll()], vec!["click", "moves"], true),
             ("hover-key", vec![at(json!({ "type": "hover" })), key(&["Return"])], vec!["moves", "Return"], false),
@@ -8149,7 +8149,7 @@ pub(crate) mod tests {
                     let of_last = if name == "click-scroll" { inputs(&seen) - 1 } else { last };
                     first = inputs(&seen) - of_last;
                 } else if to.is_none() {
-                    assert!(reply.error.as_deref().is_some_and(|err| proof::fate_of_failure(err, false) == Fate::Nothing), "{name} {how}: it looks again");
+                    assert!(reply.error.as_deref().is_some_and(|err| err == FRONT_CHANGED || proof::fate_of_failure(err, false) == Fate::Nothing), "{name} {how}: it looks again");
                 }
                 crate::actions::tests::WHILE_READING.set(None);
             }
