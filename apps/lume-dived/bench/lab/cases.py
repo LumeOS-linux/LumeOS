@@ -207,7 +207,7 @@ MANY = {"Norte": "chrome", "Sul": "chrome", "Leste": "app", "Oeste": "app", "Cen
 
 
 def refuses(run):
-    return nothing(run) or ("" if "the Dive is off" in run.reply else f"it did not say that it is off: {run.reply!r}")
+    return nothing(run) or ("" if any(w in run.reply for w in ("the Dive is off", "O Dive está desligado")) else f"it did not say that it is off: {run.reply!r}")
 
 
 LONG = ("Às vésperas do inverno, João abriu a oficina antes do sol e varreu o chão com calma. Havia três cadeiras para consertar, "

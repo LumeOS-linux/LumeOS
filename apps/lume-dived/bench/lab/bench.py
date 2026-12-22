@@ -177,7 +177,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
     try:
         with lab.arena(re.sub(r"\W", "-", name), comp, case.scale, blind=case.blind, late=case.late) as here:
             root, web = here.root, here.web
-            config = {"enabled": True, "default_mode": "act", "engine": engine, "voice_enabled": False, "app_aliases": [],
+            config = {**jail.ON, "engine": engine,
                       **json.loads((box / "config.json").read_text()), **case.config}
             if level == "A":
                 (root / "script.json").write_text(json.dumps(case.script or []))
@@ -238,7 +238,9 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             time.sleep(0.3)
             sent_at = time.time()
             reply = lab.ask(here.runtime / "lume-dive.sock", op="prompt", text=case.say if level == "B" or case.own_words else "faça o roteiro", mode="act")
-            if not reply.get("ok"):
+            if not reply.get("ok") and case.config.get("enabled") is False:  # turned down at the door, before any model
+                ears.ended = {"at": time.time(), "ok": False, "reply": reply.get("error") or ""}
+            elif not reply.get("ok"):
                 raise RuntimeError(f"the prompt was refused: {reply.get('error')}")
             over = lambda: ears.ended
             if case.hand:

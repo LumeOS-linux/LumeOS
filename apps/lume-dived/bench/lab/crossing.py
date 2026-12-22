@@ -16,6 +16,7 @@ A shot fails when something of the request still happens after the second Esc, o
 import argparse, json, os, pathlib, random, shutil, socket, statistics, subprocess, sys, tempfile, threading, time
 
 import arena as lab
+import jail
 import physical
 from cases import LETTERS
 
@@ -66,7 +67,7 @@ class Room:
         stub.chmod(0o755)
         self.script([])
         self.settings.parent.mkdir(parents=True, exist_ok=True)
-        self.settings.write_text(json.dumps({"enabled": True, "default_mode": "act", "engine": "claude", "voice_enabled": False, "app_aliases": [], "claude_bin": str(stub)}))
+        self.settings.write_text(json.dumps(jail.ON | {"engine": "claude", "claude_bin": str(stub)}))
         self.start([str(bin / "google-chrome-stable"), "http://app.test/stop.html" + ("?long=1" if long else "")], "chrome")
         if not lab.until(lambda: self.web.of("load"), 30):
             raise RuntimeError("the page did not open")

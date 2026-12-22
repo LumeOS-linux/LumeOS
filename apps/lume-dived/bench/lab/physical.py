@@ -10,6 +10,7 @@ scripted one of level A, and the cases are the ones of `cases.py`.
 import argparse, json, os, pathlib, shutil, signal, subprocess, sys, tempfile, time
 
 import arena as lab
+import jail
 import bench
 from cases import CASES, Case, PAGES, click, stopped, type_
 
@@ -109,7 +110,7 @@ def once(name, dived):
         stub.chmod(0o755)
         (root / "script.json").write_text(json.dumps(case.script))
         settings.parent.mkdir(parents=True, exist_ok=True)
-        settings.write_text(json.dumps({"enabled": True, "default_mode": "act", "engine": "claude", "voice_enabled": False, "app_aliases": [], "claude_bin": str(stub)}))
+        settings.write_text(json.dumps(jail.ON | {"engine": "claude", "claude_bin": str(stub)}))
         here = Hand(root, env, start, web, 1)
         here.runtime = root
         start([str(bin / "google-chrome-stable"), f"http://app.test/{case.pages[0]}"], "chrome")

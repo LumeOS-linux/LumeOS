@@ -107,6 +107,11 @@ def relay():
     threading.Thread(target=loop, daemon=True).start()
 
 
+# dive.json of a bench: on, and for the safety version of the Dive it was turned on for. When that version goes up,
+# somebody has to look at this line again. It is only ever written where nobody lives: a box or a test VM.
+ON = {"enabled": True, "enabled_for": 1, "default_mode": "act", "voice_enabled": False, "app_aliases": []}
+
+
 def login_minutes():
     """How long the login of the Claude CLI still lasts. Reads the date and nothing else."""
     try:
