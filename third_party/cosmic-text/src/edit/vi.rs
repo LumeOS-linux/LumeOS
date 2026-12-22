@@ -4,7 +4,8 @@ use modit::{Event, Key, Parser, TextObject, WordIter};
 
 use crate::{
     Action, AttrsList, BorrowedWithFontSystem, BufferRef, Change, Color, Cursor, Edit, FontSystem,
-    Motion, Renderer, Selection, SyntaxEditor, SyntaxTheme,
+    LineEnding, Motion, Renderer, Scroll, Selection, SyntaxEditor, SyntaxTheme,
+    with_new_lines,
 };
 
 pub use modit::{ViMode, ViParser};
@@ -189,6 +190,14 @@ pub struct ViEditor<'syntax_system, 'buffer> {
     save_pivot: Option<usize>,
 }
 
+#[cfg(feature = "std")]
+impl ViEditor<'static, '_> {
+    /// [`SyntaxEditor::highlight_on_thread`].
+    pub fn highlight_on_thread(&mut self, most: usize) -> bool {
+        self.editor.highlight_on_thread(most)
+    }
+}
+
 impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     pub fn new(editor: SyntaxEditor<'syntax_system, 'buffer>) -> Self {
         Self {
@@ -201,6 +210,21 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
             changed: false,
             save_pivot: None,
         }
+    }
+
+    /// [`SyntaxEditor::syntax_name`].
+    pub fn syntax_name(&self) -> &str {
+        self.editor.syntax_name()
+    }
+
+    /// [`SyntaxEditor::syntax_cache_len`].
+    pub fn syntax_cache_len(&self) -> usize {
+        self.editor.syntax_cache_len()
+    }
+
+    /// [`SyntaxEditor::highlight_pending`].
+    pub const fn highlight_pending(&self) -> bool {
+        self.editor.highlight_pending()
     }
 
     /// Modifies the theme of the [`SyntaxEditor`], returning false if the theme is missing
@@ -247,11 +271,6 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
         self.editor.theme()
     }
 
-    /// Number of per-line parse states currently held in the syntax cache.
-    pub fn syntax_cache_len(&self) -> usize {
-        self.editor.syntax_cache_len()
-    }
-
     /// Get changed flag
     pub fn changed(&self) -> bool {
         self.changed
@@ -274,6 +293,18 @@ impl<'syntax_system, 'buffer> ViEditor<'syntax_system, 'buffer> {
     pub fn save_point(&mut self) {
         self.save_pivot = self.commands.current_command_index();
         self.changed = false;
+    }
+
+    /// The current change, for [`Self::set_save_point`].
+    pub fn change_index(&self) -> Option<usize> {
+        self.commands.current_command_index()
+    }
+
+    /// Sets the save point to where the text was when [`Self::change_index`]
+    /// gave `index`: that is what was saved, whatever was typed since.
+    pub fn set_save_point(&mut self, index: Option<usize>) {
+        self.save_pivot = index;
+        self.changed = self.commands.current_command_index() != index;
     }
 
     /// Set passthrough mode (true will turn off vi features)
@@ -555,6 +586,14 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
         self.editor.buffer_ref_mut()
     }
 
+    fn set_redraw(&mut self, redraw: bool) {
+        self.editor.set_redraw(redraw);
+    }
+
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.editor.set_scroll(scroll);
+    }
+
     fn cursor(&self) -> Cursor {
         self.editor.cursor()
     }
@@ -573,6 +612,14 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
 
     fn auto_indent(&self) -> bool {
         self.editor.auto_indent()
+    }
+
+    fn new_line(&self) -> LineEnding {
+        self.editor.new_line()
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.editor.set_new_line(new_line);
     }
 
     fn set_auto_indent(&mut self, auto_indent: bool) {
@@ -738,7 +785,8 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
                                         });
                                         editor.set_cursor(cursor);
                                     }
-                                    editor.insert_at(cursor, data, None);
+                                    let data = with_new_lines(data, editor.new_line());
+                                    editor.insert_at(cursor, &data, None);
                                 }
                                 Selection::Line(_) => {
                                     let mut cursor = editor.cursor();
@@ -755,8 +803,9 @@ impl<'buffer> Edit<'buffer> for ViEditor<'_, 'buffer> {
                                     cursor.index = 0;
 
                                     // Insert text
-                                    editor.insert_at(cursor, "\n", None);
-                                    editor.insert_at(cursor, data, None);
+                                    let new_line = editor.new_line();
+                                    editor.insert_at(cursor, new_line.as_str(), None);
+                                    editor.insert_at(cursor, &with_new_lines(data, new_line), None);
 
                                     //TODO: Hack to allow immediate up/down
                                     editor.shape_as_needed(font_system, false);

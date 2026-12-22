@@ -54,6 +54,7 @@ class LumeModel(application: Application) : AndroidViewModel(application) {
     }.stateIn(viewModelScope, SharingStarted.Eagerly, local.value)
 
     init {
+        viewModelScope.launch { app.universal.state.collect { u -> local.update { it.copy(universal = u) } } }
         // The choice kept on this device, also one the desktop sent while the app was closed.
         SidecarTransport.load(application)
         // The health depends on the shell, the link and the old app: looked at again when one changes.

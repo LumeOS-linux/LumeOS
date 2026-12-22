@@ -7,7 +7,7 @@
 //! Nautilus's `default-sort-order`.
 
 use crate::gsettings::Settings;
-use crate::layout::{Layout, View};
+use crate::layout::{self, Layout, View};
 
 /// Sort key for folder, tree, search, and Starred listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,6 +437,7 @@ impl Columns {
 pub struct ViewPrefs {
     pub sort: SortSpec,
     pub show_hidden: bool,
+    /// Zoom steps (`layout::LIST_ICONS`, `layout::GRID_ICONS`).
     pub zoom_list: u8,
     pub zoom_grid: u8,
     pub columns: Columns,
@@ -456,6 +457,18 @@ impl Default for ViewPrefs {
     }
 }
 
+/// The zoom step in force: the one Files kept (`px`), else the `current`
+/// one, as long as Nautilus's `level` is the nearest to it; otherwise the
+/// zoom was changed in Nautilus, and it is as large as its level.
+fn zoom_step(view: View, level: u8, px: Option<u16>, current: Option<u8>) -> u8 {
+    let level = level.min(layout::nautilus_level(view, Layout::max_zoom(view)));
+    px.map(|px| layout::step_of_px(view, px))
+        .into_iter()
+        .chain(current)
+        .find(|&step| layout::nautilus_level(view, step) == level)
+        .unwrap_or_else(|| layout::step_of_level(view, level))
+}
+
 impl ViewPrefs {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
@@ -465,8 +478,8 @@ impl ViewPrefs {
                 folders_first: s.folders_first,
             },
             show_hidden: s.show_hidden,
-            zoom_list: s.list_zoom.min(Layout::max_zoom(View::List)),
-            zoom_grid: s.grid_zoom.min(Layout::max_zoom(View::Grid)),
+            zoom_list: zoom_step(View::List, s.list_zoom, s.list_px, None),
+            zoom_grid: zoom_step(View::Grid, s.grid_zoom, s.grid_px, None),
             columns: Columns::from_names(&s.visible_columns, &s.column_order),
             tree: s.use_tree_view,
             default_view: if s.grid_view { View::Grid } else { View::List },
@@ -476,13 +489,16 @@ impl ViewPrefs {
     }
 
     /// Nautilus's settings changed: take them, keeping this session's sort
-    /// and column widths.
+    /// and column widths, and the zoom's step if Nautilus's level is still
+    /// the nearest to it.
     pub fn update(&mut self, s: &Settings) {
         let next = Self::from_settings(s);
         let mut sort = self.sort;
         sort.folders_first = next.sort.folders_first;
         *self = Self {
             sort,
+            zoom_list: zoom_step(View::List, s.list_zoom, s.list_px, Some(self.zoom_list)),
+            zoom_grid: zoom_step(View::Grid, s.grid_zoom, s.grid_px, Some(self.zoom_grid)),
             columns: next.columns.with_widths_of(&self.columns),
             group: self.group,
             last_group: self.last_group,
@@ -543,6 +559,35 @@ mod tests {
         s.sort_reversed = true;
         s.list_zoom = 2;
         let p = ViewPrefs::from_settings(&s);
-        assert_eq!((p.sort.by, p.sort.ascending, p.zoom_list), (SortBy::Modified, false, 2));
+        assert_eq!((p.sort.by, p.sort.ascending, p.zoom_list), (SortBy::Modified, false, 8));
+        assert_eq!(ViewPrefs::default().zoom(View::List), Layout::standard_zoom(View::List));
+        assert_eq!(ViewPrefs::default().zoom(View::Grid), Layout::standard_zoom(View::Grid));
+    }
+
+    #[test]
+    fn the_fine_zoom_outlives_a_read_of_nautilus_settings() {
+        // 40 px is kept; Nautilus's nearest is medium (32 px).
+        let mut s = Settings { list_px: Some(40), ..Settings::default() };
+        let mut p = ViewPrefs::from_settings(&s);
+        assert_eq!(p.zoom_list, 5);
+        p.update(&s);
+        assert_eq!(p.zoom_list, 5);
+        // Not kept on disk (it could not be written): this window's stays.
+        s.list_px = None;
+        p.update(&s);
+        assert_eq!(p.zoom_list, 5);
+        // Changed in Nautilus: its size, whatever was kept.
+        s.list_px = Some(40);
+        s.list_zoom = 2;
+        p.update(&s);
+        assert_eq!(p.zoom_list, 8);
+        s.list_zoom = 0;
+        p.update(&s);
+        assert_eq!(p.zoom_list, 0);
+        assert_eq!(p.zoom_grid, 4);
+        // Another window's step at the same level.
+        s.grid_px = Some(112);
+        p.update(&s);
+        assert_eq!(p.zoom_grid, 5);
     }
 }

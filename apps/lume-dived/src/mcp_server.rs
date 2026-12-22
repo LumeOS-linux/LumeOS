@@ -9,7 +9,6 @@ use std::io;
 use std::path::Path;
 
 use lume_dive_core::overlay::OverlayItem;
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::{ClientRequest, DaemonReply};
 use lume_wm::WmAction;
 use serde_json::{Value, json};
@@ -20,7 +19,7 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Runs the MCP JSON-RPC 2.0 server on stdin/stdout until EOF.
 pub async fn run_stdio_server() -> io::Result<()> {
-    let sock = socket_path();
+    let sock = crate::session::daemon_socket();
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
     let mut lines = BufReader::new(stdin).lines();
@@ -204,7 +203,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "dive_open",
-            "description": "FASTEST way to open a web URL, search Google, or launch a desktop app (e.g. chrome, firefox, lume-files, lume-term). Requires Act mode. Use this instead of clicking icons whenever the user asks to open an app or search the web!",
+            "description": "FASTEST way to open a web URL, search Google, or launch a desktop app (e.g. chrome, firefox, lume-files). Terminals never open. Requires Act mode. Use this instead of clicking icons whenever the user asks to open an app or search the web!",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -214,7 +213,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "app": {
                         "type": "string",
-                        "description": "Optional app: a Lume app (lume-files, lume-term, lume-edit, lume-calc, lume-viewer, lume-player, lume-settings), a browser (chrome, firefox, chromium, brave) or an alias the user saved. Nothing else opens. If omitted with url, uses the default browser."
+                        "description": "Optional app: a Lume app (lume-files, lume-edit, lume-calc, lume-viewer, lume-player, lume-settings), a browser (chrome, firefox, chromium, brave) or an alias the user saved. Nothing else opens. If omitted with url, uses the default browser."
                     }
                 }
             }

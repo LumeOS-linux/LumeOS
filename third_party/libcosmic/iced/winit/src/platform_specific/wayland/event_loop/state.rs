@@ -657,6 +657,16 @@ pub(crate) fn at_rest(
     )
 }
 
+/// lume: whether a surface draws now. Never before its first configure: a
+/// buffer then is a protocol error, which ends the whole program. What let it
+/// draw meanwhile (a new size, whose wait has an end) holds until then.
+pub(crate) fn may_draw(
+    status: Option<&FrameStatus>,
+    configured: bool,
+) -> bool {
+    configured && matches!(status, Some(FrameStatus::Ready))
+}
+
 /// lume: as if the frame callback had come, for who waits for one.
 pub(crate) fn draw_now(
     frame_status: &mut HashMap<ObjectId, FrameStatus>,
@@ -1424,6 +1434,22 @@ impl SctkState {
                                 } else{
                                     layer_surface.surface.set_input_region(None);
                                 }
+                                // The region is double-buffered: committed now, not
+                                // with the next frame, which a surface on its way
+                                // out (or one that draws nothing new, a scrim) may
+                                // not draw for long: lume-comp sends a hidden
+                                // surface its frame callbacks at 1 Hz. Until then it
+                                // kept taking the presses meant for what is under it
+                                // (F85). Only a frame about to be drawn (its callback
+                                // came, the redraw is asked for) commits it itself: a
+                                // commit from here could land inside its present.
+                                let surface = layer_surface.surface.wl_surface();
+                                if !matches!(
+                                    self.frame_status.get(&surface.id()),
+                                    Some(FrameStatus::Ready)
+                                ) {
+                                    surface.commit();
+                                }
                             }
                         }
                         platform_specific::wayland::layer_surface::Action::OpaqueZone { id, zone } => {
@@ -1822,32 +1848,7 @@ impl SctkState {
                         })
                     {
                         let surface = self.lock_surfaces.remove(i);
-                        if let Some(blurred) = self.blur_surfaces.remove(&surface.id) {
-                            blurred.destroy();
-                        }
-                        _ = self.corner_radii.remove(&id);
-
-                        let (removed, remaining): (Vec<_>, Vec<_>) =  self
-                            .subsurfaces
-                            .drain(..)
-                            .partition(|s| {
-                                s.instance.parent == *surface.session_lock_surface.wl_surface()
-                            });
-
-                        self.subsurfaces = remaining;
-                        for s in removed
-                        {
-                            crate::subsurface_widget::remove_iced_subsurface(
-                                &s.instance.wl_surface,
-                            );
-                            send_event(&self.events_sender, &self.proxy,
-                                SctkEvent::SubsurfaceEvent( crate::sctk_event::SubsurfaceEventVariant::Destroyed(s.instance) )
-                            );
-                        }
-                        let surface_id = surface.session_lock_surface.wl_surface().id();
-                        if self.id_map.remove(&surface_id).is_some() {
-                            _ = self.destroyed.insert(surface_id);
-                        }
+                        self.forget_surface(id, surface.session_lock_surface.wl_surface());
 
                         send_event(&self.events_sender, &self.proxy, SctkEvent::SessionLockSurfaceDone { surface: surface.session_lock_surface.wl_surface().clone() });
                     }
@@ -2610,6 +2611,29 @@ mod tests {
             attempt: 0,
             parent,
         }
+    }
+
+    /// A new size for a layer just made: its wait ends before the compositor
+    /// says anything, and the frame waits for the first configure all the same.
+    #[test]
+    fn nothing_is_drawn_before_the_first_configure() {
+        let surface = ObjectId::null();
+        let mut frame_status = HashMap::new();
+        let mut waits = HashMap::from([(surface.clone(), 1)]);
+        redraw_asked(&mut frame_status, surface.clone());
+        assert!(bounded_wait_over(
+            &mut waits,
+            &mut frame_status,
+            &surface,
+            1
+        ));
+        assert!(!may_draw(frame_status.get(&surface), false));
+        // The configure comes, and asks for a redraw.
+        redraw_asked(&mut frame_status, surface.clone());
+        assert!(may_draw(frame_status.get(&surface), true));
+        // Configured, it still waits for the callback of its last frame.
+        assert!(!may_draw(None, true));
+        assert!(!may_draw(Some(&FrameStatus::RequestedRedraw), true));
     }
 
     #[test]

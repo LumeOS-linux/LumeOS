@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use cosmic::iced::{Background, Border, Color, ContentFit, Length, Shadow, Vector};
 use cosmic::widget;
@@ -19,10 +20,66 @@ use cosmic_files::mime_app::Mime;
 use resvg::tiny_skia::{self, Pixmap, PixmapPaint, Transform};
 use resvg::usvg;
 
+use crate::layout::{GRID_ICONS, LIST_ICONS};
 
 /// Around an icon, the room its shadow takes, px: an item's icon is that
 /// much wider and taller than its nominal size at each side.
 pub const MARGIN: f32 = 2.0;
+
+/// How long one view may spend composing icons it has at another size.
+const PACE: Duration = Duration::from_millis(4);
+
+/// A zoom draws the icons it has, scaled; once it settles they are composed
+/// at the new size, a few per frame.
+struct Pace {
+    left: Duration,
+    /// Some were left for later.
+    behind: bool,
+}
+
+static PACED: Mutex<Pace> = Mutex::new(Pace { left: PACE, behind: false });
+
+/// The tests that build views, or count on the pace, take turns.
+#[cfg(test)]
+pub static PACE_TURN: Mutex<()> = Mutex::new(());
+
+/// Before a view draws its items; `zooming`: their size is changing.
+pub fn begin_view(zooming: bool) {
+    let left = if zooming { Duration::ZERO } else { PACE };
+    *PACED.lock().unwrap_or_else(|e| e.into_inner()) = Pace { left, behind: false };
+}
+
+/// Whether the last view drew icons of another size: one more frame.
+pub fn behind() -> bool {
+    PACED.lock().unwrap_or_else(|e| e.into_inner()).behind
+}
+
+/// Runs `compose` for an icon of which `other` (one of another size) could
+/// be drawn meanwhile: None if this view has no time left for it.
+fn paced<T>(other: bool, compose: impl FnOnce() -> T) -> Option<T> {
+    if other {
+        let mut pace = PACED.lock().unwrap_or_else(|e| e.into_inner());
+        if pace.left.is_zero() {
+            pace.behind = true;
+            return None;
+        }
+    }
+    let start = Instant::now();
+    let done = compose();
+    if other {
+        let mut pace = PACED.lock().unwrap_or_else(|e| e.into_inner());
+        pace.left = pace.left.saturating_sub(start.elapsed());
+    }
+    Some(done)
+}
+
+/// The size to draw meanwhile: the smallest zoom step past `size` that
+/// `have` finds, else the largest under it.
+fn stand_in<T>(size: u16, mut have: impl FnMut(u16) -> Option<T>) -> Option<(T, u16)> {
+    let mut sizes = [&LIST_ICONS[..], &GRID_ICONS[..]].concat();
+    sizes.sort_unstable_by_key(|&s| if s > size { (0, s) } else { (1, u16::MAX - s) });
+    sizes.into_iter().filter(|&s| s != size).find_map(|s| Some((have(s)?, s)))
+}
 
 /// Nautilus's `.hidden-file`.
 const HIDDEN: f32 = 0.55;
@@ -80,7 +137,7 @@ pub fn item<'e, M: 'e>(
     match &item.thumbnail_opt {
         Some(ItemThumbnail::Image(handle, dims)) => {
             return match framed(handle, *dims, size, scale, on_screen) {
-                Some(handle) => composed_image(handle, size, px, opacity),
+                Some((handle, size)) => composed_image(handle, size, px, opacity),
                 None => thumbnail(handle.clone(), *dims, px, opacity),
             };
         }
@@ -103,7 +160,7 @@ pub fn item<'e, M: 'e>(
         Key::Mime(item.mime.clone())
     };
     match composed(key, size, scale) {
-        Some(handle) => composed_image(handle, size, px, opacity),
+        Some((handle, size)) => composed_image(handle, size, px, opacity),
         None => widget::container(
             widget::icon::icon(fallback.clone()).size(size).width(Length::Fixed(px)).height(Length::Fixed(px)).content_fit(ContentFit::Contain),
         )
@@ -131,6 +188,30 @@ fn composed_image<'e, M: 'e>(handle: ImageHandle, size: u16, px: f32, opacity: f
 struct Thumbs {
     entries: HashMap<(cosmic::iced::advanced::image::Id, u16, u32, bool), Option<ImageHandle>>,
     bytes: usize,
+    /// The decoded files of those composed at more than one size (someone is
+    /// zooming), and the bytes they take: the next size does not decode them.
+    decoded: HashMap<cosmic::iced::advanced::image::Id, Pixmap>,
+    decoded_bytes: usize,
+}
+
+impl Thumbs {
+    /// `handle`'s pixels, for a size `again` (it has another one already).
+    fn compose(&mut self, handle: &ImageHandle, again: bool, draw: impl Fn(&Pixmap) -> ImageHandle) -> Option<ImageHandle> {
+        if let Some(image) = self.decoded.get(&handle.id()) {
+            return Some(draw(image));
+        }
+        let image = pixels(handle)?;
+        let done = draw(&image);
+        if again && !matches!(handle, ImageHandle::Rgba { .. }) {
+            if self.decoded_bytes > DECODED_MAX {
+                self.decoded.clear();
+                self.decoded_bytes = 0;
+            }
+            self.decoded_bytes += image.data().len();
+            self.decoded.insert(handle.id(), image);
+        }
+        Some(done)
+    }
 }
 
 static THUMBS: LazyLock<Mutex<Thumbs>> = LazyLock::new(Mutex::default);
@@ -138,27 +219,35 @@ static THUMBS: LazyLock<Mutex<Thumbs>> = LazyLock::new(Mutex::default);
 /// Past it the composed thumbnails start over (what is on screen takes far
 /// less).
 const THUMBS_MAX: usize = 128 << 20;
+/// The same for the decoded ones.
+const DECODED_MAX: usize = 48 << 20;
 
 /// The thumbnail as Nautilus's `.file-thumbnail` draws it, in a square of
-/// `size` with `MARGIN` around, at the display's pixels; composed once. None
-/// if it was not yet and is off screen, or cannot be read.
-fn framed(handle: &ImageHandle, dims: Option<(u32, u32)>, size: u16, scale: f32, on_screen: bool) -> Option<ImageHandle> {
+/// `size` with `MARGIN` around, at the display's pixels; composed once. With
+/// it, the size it is of: while a zoom goes on, another one. None if it was
+/// not composed yet and is off screen, or cannot be read.
+fn framed(handle: &ImageHandle, dims: Option<(u32, u32)>, size: u16, scale: f32, on_screen: bool) -> Option<(ImageHandle, u16)> {
     let scale = if scale.is_finite() { scale.clamp(1.0, 8.0) } else { 1.0 };
     let dark = cosmic::theme::is_dark();
     let key = (handle.id(), size, (scale * 120.0).round() as u32, dark);
     let mut thumbs = THUMBS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(done) = thumbs.entries.get(&key) {
-        return done.clone();
+        return done.clone().map(|done| (done, size));
     }
+    let other = stand_in(size, |s| thumbs.entries.get(&(key.0, s, key.2, key.3)).cloned().flatten());
     if !on_screen {
-        return None;
+        return other;
     }
-    let composed = pixels(handle).map(|image| {
+    let draw = |image: &Pixmap| {
         let (w, h) = dims.filter(|(w, h)| *w > 0 && *h > 0).unwrap_or((image.width(), image.height()));
         let k = f32::from(size) / w.max(h) as f32;
         let fit = |v: u32| (v as f32 * k).round().max(1.0);
-        frame(&image, (fit(w), fit(h)), f32::from(size), scale, dark)
-    });
+        frame(image, (fit(w), fit(h)), f32::from(size), scale, dark)
+    };
+    let again = other.is_some();
+    let Some(composed) = paced(again, || thumbs.compose(handle, again, draw)) else {
+        return other;
+    };
     if let Some(ImageHandle::Rgba { pixels, .. }) = &composed {
         if thumbs.bytes > THUMBS_MAX {
             *thumbs = Thumbs::default();
@@ -166,7 +255,7 @@ fn framed(handle: &ImageHandle, dims: Option<(u32, u32)>, size: u16, scale: f32,
         thumbs.bytes += pixels.len();
     }
     thumbs.entries.insert(key, composed.clone());
-    composed
+    composed.map(|done| (done, size))
 }
 
 /// A thumbnail's pixels, premultiplied: the freedesktop cache's PNGs and
@@ -341,7 +430,9 @@ fn mime_names(mime: &Mime) -> Vec<String> {
     names
 }
 
-fn composed(key: Key, size: u16, scale: f32) -> Option<ImageHandle> {
+/// `key`'s icon at `size` and `scale`, composed once, and the size it is of
+/// (another one while a zoom goes on).
+fn composed(key: Key, size: u16, scale: f32) -> Option<(ImageHandle, u16)> {
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let theme = cosmic::icon_theme::default();
     let cache = &mut *cache;
@@ -352,24 +443,30 @@ fn composed(key: Key, size: u16, scale: f32) -> Option<ImageHandle> {
     }
     let theme = cache.lookup.get_or_insert_with(|| crate::gtk_icons::Theme::load(&cache.theme));
     let scale = if scale.is_finite() { scale.clamp(1.0, 8.0) } else { 1.0 };
-    cache
-        .entries
-        .entry((key.clone(), size, (scale * 120.0).round() as u32))
-        .or_insert_with(|| {
-            // GTK looks icons up at the integer scale, then scales down.
-            let whole = scale.ceil() as u16;
-            let file = match key {
-                Key::Named(name) => theme.find(&[name, "folder"], size, whole),
-                Key::Mime(mime) => {
-                    let names = mime_names(&mime);
-                    theme.find(&names.iter().map(String::as_str).collect::<Vec<_>>(), size, whole)
-                }
-                Key::File(path) => Some(path),
-            }?;
-            let icon = load(&file, f32::from(size) * scale)?;
-            Some(with_shadow(&icon, scale))
-        })
-        .clone()
+    let at = |key: &Key, size: u16| (key.clone(), size, (scale * 120.0).round() as u32);
+    if let Some(done) = cache.entries.get(&at(&key, size)) {
+        return done.clone().map(|done| (done, size));
+    }
+    let other = stand_in(size, |s| cache.entries.get(&at(&key, s)).cloned().flatten());
+    let done = paced(other.is_some(), || {
+        // GTK looks icons up at the integer scale, then scales down.
+        let whole = scale.ceil() as u16;
+        let file = match &key {
+            Key::Named(name) => theme.find(&[name, "folder"], size, whole),
+            Key::Mime(mime) => {
+                let names = mime_names(mime);
+                theme.find(&names.iter().map(String::as_str).collect::<Vec<_>>(), size, whole)
+            }
+            Key::File(path) => Some(path.clone()),
+        }?;
+        let icon = load(&file, f32::from(size) * scale)?;
+        Some(with_shadow(&icon, scale))
+    });
+    let Some(done) = done else {
+        return other;
+    };
+    cache.entries.insert(at(&key, size), done.clone());
+    done.map(|done| (done, size))
 }
 
 /// The icon in `file`, contained in a square of `side` physical px.
@@ -450,6 +547,45 @@ fn blur(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_zoom_draws_the_nearest_size_it_has() {
+        let has = |sizes: &'static [u16]| move |s: u16| sizes.contains(&s).then_some(());
+        assert_eq!(stand_in(40, has(&[16, 32, 48, 64])), Some(((), 48)));
+        assert_eq!(stand_in(64, has(&[16, 32, 48])), Some(((), 48)));
+        assert_eq!(stand_in(16, has(&[16])), None);
+        assert_eq!(stand_in(16, has(&[])), None);
+    }
+
+    #[test]
+    fn a_zoom_decodes_a_thumbnail_once_and_waits_for_the_zoom_to_settle() {
+        let _turn = PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let file = std::env::temp_dir().join(format!("lume-files-zoom-{}.png", std::process::id()));
+        let mut image = Pixmap::new(128, 64).unwrap();
+        image.fill(tiny_skia::Color::from_rgba8(10, 200, 10, 255));
+        image.save_png(&file).unwrap();
+        let handle = ImageHandle::from_path(&file);
+        let at = |size: u16| framed(&handle, Some((128, 64)), size, 1.6, true).map(|(done, of)| {
+            let ImageHandle::Rgba { width, .. } = done else { panic!("not pixels") };
+            (width, of)
+        });
+        // The first time, zooming or not: there is nothing else to draw.
+        begin_view(true);
+        assert_eq!(at(32), Some((58, 32)));
+        assert!(!behind());
+        // While it zooms, the one it has.
+        assert_eq!(at(40), Some((58, 32)));
+        assert!(behind());
+        begin_view(false);
+        assert_eq!(at(40), Some((70, 40)));
+        assert!(!behind());
+        // The next sizes read no file, at the display's pixels all the same.
+        std::fs::remove_file(&file).unwrap();
+        for (size, side) in [(48, 83), (56, 96), (64, 109)] {
+            begin_view(false);
+            assert_eq!(at(size), Some((side, size)));
+        }
+    }
 
     #[test]
     fn the_shadow_falls_under_the_icon() {

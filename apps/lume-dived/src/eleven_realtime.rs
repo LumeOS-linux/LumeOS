@@ -23,7 +23,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
-use lume_dive_core::config::{DiveConfig, resolve_elevenlabs_key};
+use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -491,7 +491,7 @@ fn realtime_tools_schema() -> Value {
         {
             "type": "function",
             "name": "dive_open",
-            "description": "Start a desktop app by name (resolving spoken aliases like graphee -> asterly-graphee, pyxis -> asterly-pyxis, chrome, firefox, terminal). To go to a website, type its address in the address bar of the browser instead.",
+            "description": "Start a desktop app by name (resolving spoken aliases like graphee -> asterly-graphee, pyxis -> asterly-pyxis, chrome, firefox). Terminals never open. To go to a website, type its address in the address bar of the browser instead.",
             "parameters": {
                 "type": "object",
                 "required": ["app"],
@@ -505,6 +505,7 @@ type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Asks Eleven for a secret that opens one connection, so the API key never travels in it.
 async fn mint(key: &str, model: &str) -> Result<String, String> {
+    crate::session::reach("voice service")?;
     static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     let body = json!({
         "expires_after": { "anchor": "created_at", "seconds": 600 },
@@ -534,6 +535,7 @@ async fn open(key: String, model: String) -> Result<Ws, String> {
 }
 
 async fn connect(model: &str, secret: &str) -> Result<Ws, String> {
+    crate::session::reach("voice service")?;
     let mut req = format!("{ENDPOINT}?model={model}").into_client_request().map_err(|e| e.to_string())?;
     let auth = HeaderValue::from_str(&format!("Bearer {secret}")).map_err(|_| "bad secret".to_string())?;
     req.headers_mut().insert("Authorization", auth);
@@ -667,7 +669,7 @@ pub async fn run_eleven_realtime_loop(
     event_tx: mpsc::Sender<LiveVoiceEvent>,
 ) {
     let notice = |message: String, is_error: bool| LiveVoiceEvent::Voice(VoiceEvent::Notice { message, is_error });
-    let Some(api_key) = resolve_elevenlabs_key() else {
+    let Some(api_key) = crate::session::voice_key() else {
         let _ = event_tx.send(notice("ElevenLabs API key not found (~/.config/mt/elevenlabs.key)".into(), true)).await;
         let _ = event_tx.send(LiveVoiceEvent::Voice(VoiceEvent::Stopped)).await;
         return;
@@ -1346,5 +1348,11 @@ mod tests {
         assert_eq!(line, "Dive (dive_act): clicked \"Buscar\"");
         let line = remembered("dive_look", &json!({}), r#"{"answer":"Linha 2, coluna 3: 4"}"#);
         assert!(line.ends_with("Linha 2, coluna 3: 4"));
+    }
+
+    #[tokio::test]
+    async fn a_test_never_calls_the_voice_service() {
+        assert_eq!(mint("key", "model").await, Err("no voice service in tests".into()));
+        assert_eq!(connect("model", "secret").await.err().as_deref(), Some("no voice service in tests"));
     }
 }

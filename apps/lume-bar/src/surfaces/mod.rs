@@ -257,6 +257,13 @@ pub trait Surface: Default + 'static {
     /// would sit in front of them. Work that waits (releasing caches a while
     /// after closing) is a subscription: see [`idle_timer`] (F48).
     fn on_close(&mut self) {}
+    /// Open, but on its own way out: the island folds back into its pill
+    /// and closes only once it is there. Meanwhile it takes no press and
+    /// the scrims go as if it were closed: the next press is for what is
+    /// under it (F85). False again if it opens out once more.
+    fn leaving(&self) -> bool {
+        false
+    }
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
@@ -359,8 +366,9 @@ pub enum Event {
     ScrimIdle(u64),
     /// Time to make the surfaces, parked (the preload).
     Warm,
-    /// A mouse button went down (true) or up (false) on one of the bar's
-    /// surfaces.
+    /// A mouse button or a finger went down (true) or up (false) on one of
+    /// the bar's surfaces. A finger's lift is its release: without it a tap
+    /// on the scrim held every surface for `PRESS_TIMEOUT` (F85).
     Button(bool),
     /// A press seen this long ago never got its release: settle anyway.
     PressTimeout(u64),
@@ -790,6 +798,8 @@ struct Host {
     keyboard_on: bool,
     /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
+    /// Its input is off while it leaves on its own (`Surface::leaving`).
+    quiet: bool,
     popover_gen: u64,
 }
 
@@ -799,6 +809,7 @@ impl Host {
         self.animated = animated;
         self.menu = menu;
         self.instant = instant;
+        self.quiet = false;
         self.reveal = Some(self.entrance());
     }
 
@@ -1021,6 +1032,7 @@ trait AnySlot {
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
     fn closing(&mut self);
+    fn leaving(&self) -> bool;
 }
 
 impl<S: Surface> AnySlot for Slot<S> {
@@ -1152,6 +1164,9 @@ impl<S: Surface> AnySlot for Slot<S> {
     fn closing(&mut self) {
         self.surface.on_close();
     }
+    fn leaving(&self) -> bool {
+        self.surface.leaving()
+    }
 }
 
 /// The shared click-outside catchers (one per connected output): stretched over
@@ -1254,7 +1269,7 @@ impl Registry {
 
     /// A popup open (a MODAL one: the scrim is theirs).
     pub fn any_open(&self) -> bool {
-        self.slots().iter().any(|s| s.modal() && s.host().is_open())
+        self.slots().iter().any(|s| s.modal() && s.host().is_open() && !s.leaving())
     }
 
     /// Windows of open surfaces that display wall-clock time or date
@@ -1557,8 +1572,9 @@ impl Registry {
                     Task::none()
                 };
                 let sent = Task::batch(fx.outbox.into_iter().map(|m| Task::done(cosmic::Action::App(m))).collect::<Vec<_>>());
+                let leaving = self.sync_leaving(name);
                 // What it sends follows its own task, not its exit.
-                Task::batch([task.chain(sent), close, measure, keyboard, open])
+                Task::batch([task.chain(sent), close, measure, keyboard, open, leaving])
             }
             Event::Placed(gen_id, name, seg, bar, under) => {
                 if gen_id != self.place_gen {
@@ -1578,7 +1594,7 @@ impl Registry {
                     }
                 }
                 match (slot.host().id(), bounds) {
-                    (Some(window), Some(b)) if slot.host().is_open() => {
+                    (Some(window), Some(b)) if slot.host().is_open() && !slot.leaving() => {
                         // Room for the slide.
                         let s = anim::BAR_POPUP_SLIDE;
                         set_input_zone(window, Some(vec![Rectangle { y: b.y - s, height: b.height + 2.0 * s, ..b }]))
@@ -2028,6 +2044,7 @@ impl Registry {
             s.closing();
         }
         s.host_mut().reveal = None;
+        s.host_mut().quiet = false;
         let name = s.name();
         if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
             anim.start_close(Instant::now());
@@ -2053,8 +2070,12 @@ impl Registry {
             return Task::batch([keys, clicks, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
+        // Its layer may wait for a release (`unmap_when_up`): it takes no
+        // press meanwhile, invisible over what is under it.
+        let keys = keys_off(s).unwrap_or_else(Task::none);
+        let clicks = Task::batch(no_input(s.host()));
         let release = self.scrim_release();
-        self.unmap_when_up(name).chain(release)
+        Task::batch([keys, clicks, release, self.unmap_when_up(name)])
     }
 
     /// The card that came out of another one is on screen: it goes to its
@@ -2229,6 +2250,26 @@ impl Registry {
         self.close(name)
     }
 
+    /// A surface open but leaving on its own (`Surface::leaving`) takes no
+    /// press from the moment it sets off, and the scrims go with it if it
+    /// was the last popup open; back open, it takes them again.
+    fn sync_leaving(&mut self, name: &'static str) -> Task<Message> {
+        let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let leaving = slot.host().is_open() && slot.leaving();
+        if leaving == slot.host().quiet {
+            return Task::none();
+        }
+        slot.host_mut().quiet = leaving;
+        if leaving {
+            let keys = keys_off(slot).unwrap_or_else(Task::none);
+            let clicks = Task::batch(no_input(slot.host()));
+            Task::batch([keys, clicks, self.scrim_release()])
+        } else {
+            let back = if slot.modal() { self.scrims_back() } else { Task::none() };
+            Task::batch([back, self.measure_soon(name)])
+        }
+    }
+
     /// Closes every popup (the MODAL surfaces).
     pub fn close_all(&mut self) -> Task<Message> {
         let names: Vec<&'static str> = self.slots().iter().filter(|s| s.modal()).map(|s| s.name()).collect();
@@ -2245,6 +2286,7 @@ impl Registry {
         if smooth_island {
             let (_, t, fx) = self.dispatch(SurfaceMsg::island(island::Msg::Close), shared);
             tasks.push(if fx.close { t.chain(self.close("island")) } else { t });
+            tasks.push(self.sync_leaving("island"));
         }
         let others: Vec<&'static str> = self
             .slots()
@@ -2337,8 +2379,13 @@ impl Registry {
 
     /// Nothing open any more: all scrims go click-through at once and destroy
     /// cleanly after the grace period (avoiding 1×1 re-stretch quirks).
+    ///
+    /// At once even with a press down (the one that closed them): the next
+    /// press is for what is under them. Only their destruction waits for the
+    /// release (`scrim_park`). Held until the release, a tap took every touch
+    /// and pen press after it for `PRESS_TIMEOUT` (F85).
     fn scrim_release(&mut self) -> Task<Message> {
-        if self.any_open() || self.press.down {
+        if self.any_open() {
             return Task::none();
         }
         if self.scrims.is_empty() || !self.scrims.iter().any(|s| s.active) {
@@ -2374,7 +2421,7 @@ impl Registry {
     }
 
     fn scrim_park(&mut self, epoch: u64) -> Task<Message> {
-        let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some());
+        let any_live = self.slots().iter().any(|s| s.modal() && s.host().reveal.is_some() && !s.leaving());
         if self.scrim_epoch != epoch || self.scrims.is_empty() || any_live {
             return Task::none();
         }
@@ -2550,16 +2597,8 @@ impl Registry {
             } else {
                 Subscription::none()
             },
-            // Every button down and up on the bar's surfaces (`Press`).
-            cosmic::iced::event::listen_with(|event, _, _| match event {
-                cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonPressed(_)) => {
-                    Some(Message::Surfaces(Event::Button(true)))
-                }
-                cosmic::iced::Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(_)) => {
-                    Some(Message::Surfaces(Event::Button(false)))
-                }
-                _ => None,
-            }),
+            // Every button and finger down and up on the bar's surfaces (`Press`).
+            cosmic::iced::event::listen_with(|event, _, _| press_of(&event).map(|down| Message::Surfaces(Event::Button(down)))),
         ])
     }
 }
@@ -2604,14 +2643,30 @@ fn shortcut_stream(list: &ShortcutList) -> impl cosmic::iced::futures::Stream<It
     })
 }
 
+/// Whether `event` puts a press down (true) or lets it go (false), for
+/// [`Press`]: a mouse button, or a finger, whose lift (or loss) is its
+/// release. A pen comes as the mouse (lume-comp emulates the pointer for a
+/// client without tablets).
+fn press_of(event: &cosmic::iced::Event) -> Option<bool> {
+    use cosmic::iced::{Event as E, mouse, touch};
+    match event {
+        E::Mouse(mouse::Event::ButtonPressed(_)) | E::Touch(touch::Event::FingerPressed { .. }) => Some(true),
+        E::Mouse(mouse::Event::ButtonReleased(_))
+        | E::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => Some(false),
+        _ => None,
+    }
+}
+
 /// How long a press may wait for its release before the host settles.
 const PRESS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A mouse button held on one of the bar's surfaces. While it is down no
-/// surface shrinks its input, parks or goes away, and the overlays keep
-/// their layers: a pointer whose surface loses its input mid-press stays
-/// grabbed by it in Hyprland (clicks dead everywhere, the bar's cursor),
-/// so all of that waits for the release (`Registry::settle`).
+/// A mouse button or a finger held on one of the bar's surfaces. While it
+/// is down no surface parks or goes away, and the overlays keep their
+/// layers: a pointer whose surface went away mid-press stays grabbed by it
+/// in Hyprland (clicks dead everywhere, the bar's cursor), so all of that
+/// waits for the release (`Registry::settle`). What is closing takes no
+/// press at once all the same (its card's and the scrims' input regions go
+/// empty): the next press is for what is under it (F85).
 #[derive(Default)]
 struct Press {
     down: bool,
@@ -2824,9 +2879,10 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn dispatch(&mut self, msg: OverlayMsg, shared: &Shared, open: Vec<&'static str>) -> (&'static str, Task<Message>, bool) {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 match msg {
                     $(OverlayMsg::$name(m) => {
+                        cx.windows = self.$name.windows.iter().map(|w| w.id).collect();
                         let task = overlay::lift(self.$name.overlay.update(m, &mut cx), OverlayMsg::$name);
                         let absorbed = self.$name.overlay.take_absorbed();
                         (stringify!($name), task, absorbed)
@@ -2838,7 +2894,7 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn services(&mut self, changed: &'static str, shared: &Shared, open: Vec<&'static str>) -> Task<Message> {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 Task::batch([
                     $(overlay::lift(self.$name.overlay.on_services(changed, &mut cx), OverlayMsg::$name),)*
                 ])
@@ -2860,7 +2916,7 @@ macro_rules! overlays {
                 open: Vec<&'static str>,
             ) -> (Task<Message>, Vec<&'static str>) {
                 #[allow(unused_mut)]
-                let mut cx = OverlayCx { shared, open };
+                let mut cx = OverlayCx { shared, open, windows: Vec::new() };
                 let mut affected = Vec::new();
                 let tasks = [$( {
                     let before = self.$name.overlay.view_affected_by(changed);
@@ -3615,6 +3671,101 @@ mod popover_tests {
         assert_eq!(reg.scrims.len(), 1);
         assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
+    }
+
+    /// The popups a tap outside closes (the Control Center, the pills'
+    /// cards, the Notification Center, the Spotlight-placed pickers and the
+    /// bar's menus).
+    const TAPPED_AWAY: &[&str] =
+        &["cc", "wifi", "bluetooth", "sound", "battery", "notifications", "clipboard", "emoji", "app_menu", "system_menu"];
+
+    /// F85: a tap outside takes the scrims and the card off the input in the
+    /// task it is handled with, the tap still down, with an exit and without
+    /// one: the next press, a finger's, a pen's or the mouse's, is for what
+    /// is under them, not for a card on its way out nor for the scrim.
+    #[test]
+    fn a_tap_outside_leaves_no_input_behind_at_once() {
+        for moves in [true, false] {
+            for exit in [true, false] {
+                for &name in TAPPED_AWAY {
+                    let b = Bench::new();
+                    let _runtime = b.rt.enter();
+                    TEST_MOVES.set(Some(moves));
+                    let mut reg = Registry::default();
+                    let _ = asked(reg.open(name, None, None, false, &b.shared(), b.env()));
+                    assert!(reg.is_open(name), "{name} did not open");
+                    if !exit {
+                        reg.slot_mut(name).unwrap().host_mut().popover_anim = None;
+                    }
+                    let card = reg.slot(name).unwrap().host().window_ids();
+                    let scrims: Vec<_> = reg.scrims.iter().map(|s| s.id).collect();
+                    assert!(!card.is_empty() && !scrims.is_empty(), "{name}");
+                    let tap = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+                    assert!(reg.press.down, "the tap is still down");
+                    assert!(!reg.is_open(name));
+                    for id in card.iter().chain(&scrims) {
+                        assert!(
+                            tap.zones.contains(&(*id, Some(Vec::new()))),
+                            "{name} (moves {moves}, exit {exit}): {id:?} still takes presses: {:?}",
+                            tap.zones
+                        );
+                    }
+                    TEST_MOVES.set(None);
+                }
+            }
+        }
+    }
+
+    /// F85: the island folds back into its pill before it closes; from the
+    /// tap that sends it back, it and the scrims take no press, and a late
+    /// measure does not give it the input again.
+    #[test]
+    fn the_island_on_its_way_back_takes_no_press() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("island", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("island") && !reg.island.surface.leaving());
+        let island = reg.island.host.window_ids();
+        let scrims: Vec<_> = reg.scrims.iter().map(|s| s.id).collect();
+        assert!(!island.is_empty() && !scrims.is_empty());
+        let tap = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+        assert!(reg.is_open("island") && reg.island.surface.leaving(), "it folds back first");
+        for id in island.iter().chain(&scrims) {
+            assert!(tap.zones.contains(&(*id, Some(Vec::new()))), "{id:?} still takes presses: {:?}", tap.zones);
+        }
+        assert!(!reg.any_open());
+        let late = Rectangle::new(Point::new(0.0, 0.0), Size::new(504.0, 200.0));
+        let measured = asked(reg.event(Event::Measured("island", Some(late)), &b.shared(), b.env()));
+        assert!(measured.zones.is_empty(), "{:?}", measured.zones);
+    }
+
+    /// F85: a finger's lift is a release, as a button's: the tap that closed
+    /// a popup lets its layer go when it lifts, not `PRESS_TIMEOUT` later.
+    #[test]
+    fn a_lifted_finger_releases_the_press() {
+        use cosmic::iced::{Event as E, mouse, touch};
+        let (id, position) = (touch::Finger(3), Point::ORIGIN);
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerPressed { id, position })), Some(true));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerLifted { id, position })), Some(false));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerLost { id, position })), Some(false));
+        assert_eq!(press_of(&E::Touch(touch::Event::FingerMoved { id, position })), None);
+        assert_eq!(press_of(&E::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))), Some(true));
+        assert_eq!(press_of(&E::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))), Some(false));
+
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        // No exit of its own: its layer goes with the release.
+        reg.sound.host.popover_anim = None;
+        let _ = asked(reg.event(Event::Scrim, &b.shared(), b.env()));
+        assert_eq!(reg.press.waiting, vec!["sound"]);
+        assert!(reg.sound.host.id().is_some(), "kept while the finger is down");
+        let lift = press_of(&E::Touch(touch::Event::FingerLifted { id, position })).unwrap();
+        let _ = asked(reg.event(Event::Button(lift), &b.shared(), b.env()));
+        assert!(!reg.press.down);
+        assert!(reg.sound.host.id().is_none(), "its layer goes with the lift");
     }
 
     #[test]

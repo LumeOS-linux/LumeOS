@@ -8,6 +8,7 @@ import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.net.Socket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -245,6 +246,9 @@ object SidecarProtocol {
             .put("mode", mode)
             .put("placement", placement)
             .put("preferred_codecs", JSONArray(preferredCodecs))
+            // How long the app keeps coming back while the desktop asks the person ([ClosedWhileAsking]).
+            // A desktop takes an app without the field for one that gives up sooner.
+            .put("waits_s", SidecarClient.ASKED_FOR_MS / 1000)
         if (!sessionId.isNullOrBlank()) {
             obj.put("session_id", sessionId)
         }
@@ -264,6 +268,12 @@ object SidecarProtocol {
      * a host too busy for one more connection for a moment, so it is not final on the first time.
      */
     class ClosedAtPreamble(message: String, cause: Throwable? = null) : IOException(message, cause)
+
+    /**
+     * The host proved the token and closed with no answer: it is asking the person there whether this
+     * device may come in, and hangs up meanwhile. Coming back is how the answer is heard.
+     */
+    class ClosedWhileAsking(cause: Throwable) : IOException("O computador fechou antes de responder", cause)
 
     /** Whether connecting again can't help after [e] ([SidecarRefused], or a record that did not open). */
     fun isFinal(e: Throwable?): Boolean {
@@ -363,6 +373,7 @@ object SidecarProtocol {
             if (e.cause is javax.crypto.AEADBadTagException) {
                 throw SidecarRefused("A sessão cifrada não confere: o handshake foi alterado no caminho. Conexão recusada", e)
             }
+            if (e is EOFException || e is SocketException) throw ClosedWhileAsking(e)
             throw e
         }
         if (reply.type != TYPE_SERVER_HELLO) throw IOException("Expected ServerHello, got ${reply.type}")

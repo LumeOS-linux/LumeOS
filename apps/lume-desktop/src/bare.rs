@@ -22,8 +22,11 @@
 //! the app says (`Wanted::band`).
 //!
 //! While a menu is open each screen also gets a net (`Wanted::net`): the same
-//! transparent pixel on `Layer::Top` over the whole output, the bar, the Dock
-//! and the windows too, with holes where the menu's cards are. A press on it
+//! transparent pixel on `Layer::Top` ([`NET_LAYER`]) over the whole output,
+//! the bar, the Dock and the windows too, under the menu's cards (which the
+//! app puts on `Layer::Overlay`, above it: a press let go on a card falls on
+//! the card once it is drawn, and on the net before, never on what was
+//! pressed under it, which would take the keyboard from the net). A press on it
 //! closes the menu and goes no further, as lume-comp's launcher does; a right
 //! press on the bare desk opens the menu again there (`Event::Outside::on_desk`):
 //! where the windows are comes from `zcosmic_toplevel_info_v1` (with
@@ -131,10 +134,6 @@ impl Rect {
     fn contains(&self, (x, y): (f64, f64)) -> bool {
         x >= f64::from(self.x) && y >= f64::from(self.y) && x < f64::from(self.x + self.w) && y < f64::from(self.y + self.h)
     }
-
-    fn down(self, by: i32) -> Rect {
-        Rect { y: self.y + by, ..self }
-    }
 }
 
 /// A colour, straight alpha, 0 to 1.
@@ -167,11 +166,13 @@ pub struct Screen {
     pub top: i32,
 }
 
-/// A menu open: the nets, with holes for its cards on its screen.
+/// The nets' layer: under the menus (`Layer::Overlay`), over the rest.
+pub const NET_LAYER: zwlr_layer_shell_v1::Layer = zwlr_layer_shell_v1::Layer::Top;
+
+/// A menu open: the nets, the one on its screen taking the keyboard.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Net {
     pub screen: String,
-    pub holes: Vec<Rect>,
     /// Which menu, counted up: one opened again where the last was is still
     /// a new one. Nets dismissed here are never made again for its number.
     pub menu: u64,
@@ -208,11 +209,16 @@ pub enum Event {
     /// A press on a screen's bare wallpaper, at that point, with Shift and
     /// Control as they are.
     Press { screen: Arc<str>, button: Button, x: f32, y: f32, shift: bool, ctrl: bool },
-    /// The pointer moved, the left button held since a press here.
+    /// The pointer moved, a button held since a press here (the left one
+    /// once it is a drag; the right one at once: a menu it opened lights
+    /// the row under it).
     Drag { screen: Arc<str>, x: f32, y: f32 },
-    /// The left button let go after a press here, or that press is over
-    /// (its screen went).
+    /// The button pressed here let go.
     Release { screen: Arc<str> },
+    /// The press here is over without a release: the pointer taken away
+    /// (the lock, a grab of the compositor's), the cover gone (its screen
+    /// went). Nothing is chosen nor dropped.
+    Cancel { screen: Arc<str> },
     /// A key, the keyboard on a cover (on a net, only Esc, which dismisses).
     Key(Key),
     /// A press on a net, out of the menu: the nets are down already. At
@@ -414,6 +420,7 @@ struct Held {
     screen: Arc<str>,
     at: (f64, f64),
     dragged: bool,
+    button: Button,
 }
 
 /// What the pointer is over: a cover or a net, and where on it.
@@ -736,7 +743,7 @@ impl State {
             c.destroy();
         }
         if let Some(h) = self.held.take_if(|h| *h.screen == *screen) {
-            send(Event::Release { screen: h.screen });
+            send(Event::Cancel { screen: h.screen });
         }
     }
 
@@ -755,21 +762,18 @@ impl State {
             self.drop_nets();
             self.net_menu = net.menu;
         }
-        let screens: Vec<(String, i32)> = self.wanted.screens.iter().map(|s| (s.name.clone(), s.top)).collect();
-        let gone: Vec<Arc<str>> = self.nets.iter().filter(|n| !screens.iter().any(|(s, _)| **s == *n.screen)).map(|n| n.screen.clone()).collect();
+        let screens: Vec<String> = self.wanted.screens.iter().map(|s| s.name.clone()).collect();
+        let gone: Vec<Arc<str>> = self.nets.iter().filter(|n| !screens.iter().any(|s| **s == *n.screen)).map(|n| n.screen.clone()).collect();
         for screen in gone {
             self.drop_net(&screen);
         }
-        for (screen, top) in screens {
+        for screen in screens {
             if !self.nets.iter().any(|n| *n.screen == *screen)
-                && let Some(n) = self.sheet(&screen, qh, zwlr_layer_shell_v1::Layer::Top, Some(net.screen == screen))
+                && let Some(mut n) = self.sheet(&screen, qh, NET_LAYER, Some(net.screen == screen))
             {
+                // No holes: the whole output, the menus being above it.
+                set_holes(&self.g, &mut n, Vec::new(), qh);
                 self.nets.push(n);
-            }
-            // The menu's cards, in the output's coordinates (below the bar).
-            let holes = if net.screen == screen { net.holes.iter().map(|r| r.down(top)).collect() } else { Vec::new() };
-            if let Some(i) = self.nets.iter().position(|n| *n.screen == *screen) {
-                set_holes(&self.g, &mut self.nets[i], holes, qh);
             }
         }
     }
@@ -1037,16 +1041,18 @@ impl State {
                 let net = self.net_of(&surface).is_some();
                 self.over = (net || self.cover_of(&surface).is_some()).then_some(Hover { surface, at: (surface_x, surface_y), net });
             }
-            wl_pointer::Event::Leave { .. } => {
-                // Held, the pointer stays with the cover (it does not leave).
-                if self.held.is_none() {
-                    self.over = None;
-                }
-            }
+            // Held, the pointer stays with the cover: it leaving says the
+            // compositor took it, and the release will not come.
+            wl_pointer::Event::Leave { .. } => self.pointer_gone(qh),
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 let Some(o) = self.over.as_mut() else { return };
                 o.at = (surface_x, surface_y);
                 let Some(h) = self.held.as_mut() else { return };
+                // The right button held since it opened a menu: the app lights its rows.
+                if h.button == Button::Right {
+                    send(Event::Drag { screen: h.screen.clone(), x: surface_x as f32, y: surface_y as f32 });
+                    return;
+                }
                 if !h.dragged && (surface_x - h.at.0).hypot(surface_y - h.at.1) >= DRAG_START {
                     h.dragged = true;
                 }
@@ -1072,8 +1078,8 @@ impl State {
                 }
                 let Some(screen) = self.cover_of(&o.surface).map(|c| c.screen.clone()) else { return };
                 if pressed {
-                    if which == Button::Left {
-                        self.held = Some(Held { screen: screen.clone(), at: o.at, dragged: false });
+                    if self.held.is_none() {
+                        self.held = Some(Held { screen: screen.clone(), at: o.at, dragged: false, button: which });
                     }
                     send(Event::Press {
                         screen,
@@ -1083,12 +1089,25 @@ impl State {
                         shift: self.mods & MOD_SHIFT != 0,
                         ctrl: self.mods & MOD_CTRL != 0,
                     });
-                } else if which == Button::Left && self.held.take().is_some() {
-                    self.sync_band(qh);
+                } else if self.held.take_if(|h| h.button == which).is_some() {
+                    if which == Button::Left {
+                        self.sync_band(qh);
+                    }
                     send(Event::Release { screen });
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The pointer left, or went: a press held is over, without a release.
+    fn pointer_gone(&mut self, qh: &QueueHandle<State>) {
+        self.over = None;
+        if let Some(h) = self.held.take() {
+            if h.button == Button::Left {
+                self.sync_band(qh);
+            }
+            send(Event::Cancel { screen: h.screen });
         }
     }
 
@@ -1232,6 +1251,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 state.pointer = Some(pointer);
             }
         } else if let Some(p) = state.pointer.take() {
+            state.pointer_gone(qh);
             if let Some(s) = state.shape.take() {
                 s.destroy();
             }
@@ -1588,7 +1608,7 @@ mod tests {
     /// net again; the next menu does.
     #[test]
     fn a_dismissed_menu_never_gets_its_nets_back() {
-        let net = |menu| Net { screen: "DP-1".into(), holes: Vec::new(), menu };
+        let net = |menu| Net { screen: "DP-1".into(), menu };
         assert_eq!(live_net(None, 0), None);
         assert_eq!(live_net(Some(&net(1)), 0), Some(&net(1)));
         assert_eq!(live_net(Some(&net(1)), 1), None, "dismissed");

@@ -313,14 +313,16 @@ where
         actions: DndAction,
     ) -> std::io::Result<()> {
         let latest = self
-            .latest_seat
+            .press_seat
             .as_ref()
+            .filter(|seat| self.seats.contains_key(*seat))
+            .or(self.latest_seat.as_ref())
             .ok_or_else(|| Error::new(ErrorKind::Other, "no events received on any seat"))?;
         let seat = self
             .seats
             .get_mut(latest)
             .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
-        let serial = seat.latest_serial;
+        let serial = seat.drag_serial();
 
         let data_device = seat
             .data_device

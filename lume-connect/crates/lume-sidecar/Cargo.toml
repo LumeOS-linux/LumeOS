@@ -7,18 +7,13 @@ description = "Native low-latency virtual-display Sidecar host for LumeOS (Hyprl
 
 [dependencies]
 lume-protocol = { path = "../lume-protocol" }
+lume-secure = { path = "../lume-secure" }
 lume-desktop = { path = "../lume-desktop" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tokio-tungstenite.workspace = true
-rustls = { version = "0.23", features = ["ring"] }
-# Already in the tree through rustls: AES-256-GCM of the sealed stream (protocol 3).
-ring = "0.17"
-# Already in the tree through rustls: the MAC comparison in constant time.
+# The MAC comparison in constant time.
 subtle = "2.6"
-futures-util.workspace = true
-base64.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

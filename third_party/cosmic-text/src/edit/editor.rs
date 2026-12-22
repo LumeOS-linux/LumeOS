@@ -24,6 +24,7 @@ pub struct Editor<'buffer> {
     selection: Selection,
     cursor_moved: bool,
     auto_indent: bool,
+    new_line: LineEnding,
     change: Option<Change>,
 }
 
@@ -42,6 +43,7 @@ impl<'buffer> Editor<'buffer> {
             selection: Selection::None,
             cursor_moved: false,
             auto_indent: false,
+            new_line: LineEnding::default(),
             change: None,
         }
     }
@@ -204,6 +206,14 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
     fn auto_indent(&self) -> bool {
         self.auto_indent
+    }
+
+    fn new_line(&self) -> LineEnding {
+        self.new_line
+    }
+
+    fn set_new_line(&mut self, new_line: LineEnding) {
+        self.new_line = new_line;
     }
 
     fn set_auto_indent(&mut self, auto_indent: bool) {
@@ -394,7 +404,8 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             } else {
                 line.append(&after);
             }
-            // Add middle lines
+            // Add middle lines, all at once: one by one, each moves those after it
+            let mut middle = Vec::new();
             for (range, ending) in lines_iter.rev() {
                 let data_line = &data[range];
                 remaining_split_len -= data_line.len() + ending.as_str().len();
@@ -404,9 +415,10 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
                     final_attrs.split_off(remaining_split_len),
                     Shaping::Advanced,
                 );
-                buffer.lines.insert(insert_line, tmp);
+                middle.push(tmp);
                 cursor.line += 1;
             }
+            buffer.lines.splice(insert_line..insert_line, middle.into_iter().rev());
 
             assert_eq!(remaining_split_len, 0);
 

@@ -4,11 +4,14 @@
 //! default view and sort, hidden files and folders first. Reads run in-process
 //! through GIO (already linked into `lume-files` via `cosmic-files`, avoiding
 //! 6 `gsettings` subprocesses at startup), while writes and watching continue
-//! to sync with Nautilus via `gsettings` and `dconf`.
+//! to sync with Nautilus via `gsettings` and `dconf`. Files' zoom has more
+//! steps than Nautilus's: the size itself is Files' own (`zoom_file`), and
+//! GSettings gets the nearest level.
 
 use std::any::TypeId;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
@@ -16,6 +19,8 @@ use cosmic::iced::futures::{SinkExt, channel::mpsc as futures_mpsc};
 use cosmic::iced::{Subscription, stream};
 use gio::prelude::SettingsExt;
 use tokio::io::AsyncBufReadExt;
+
+use crate::layout::{self, View};
 
 /// Maximum wall time startup will wait for background GSettings loading before
 /// falling back to defaults so a stalled backend can never block window creation.
@@ -39,6 +44,11 @@ pub const GRID_ZOOM: [&str; 5] = ["small", "small-plus", "medium", "large", "ext
 pub struct Settings {
     pub list_zoom: u8,
     pub grid_zoom: u8,
+    /// The icon sizes Files kept, px (`zoom_file`), if it did.
+    pub list_px: Option<u16>,
+    pub grid_px: Option<u16>,
+    /// `writes_settled` when this was read.
+    pub writes: Option<u64>,
     pub visible_columns: Vec<String>,
     pub column_order: Vec<String>,
     pub use_tree_view: bool,
@@ -59,6 +69,9 @@ impl Default for Settings {
         Self {
             list_zoom: 1,
             grid_zoom: 2,
+            list_px: None,
+            grid_px: None,
+            writes: None,
             visible_columns: strv(&["name", "size", "date_modified", "starred"]),
             column_order: strv(&[
                 "name",
@@ -148,7 +161,13 @@ pub fn spawn_read() -> PendingRead {
 /// Reads every key directly in-process via GIO (`dconf` mmap, zero `gsettings`
 /// subprocesses). Missing schemas or keys keep their defaults without aborting.
 pub fn read() -> Settings {
-    let mut s = Settings::default();
+    let mut s = Settings {
+        // Before the values: a write queued meanwhile makes them stale.
+        writes: writes_settled(),
+        list_px: read_zoom(View::List),
+        grid_px: read_zoom(View::Grid),
+        ..Settings::default()
+    };
     let Some(source) = gio::SettingsSchemaSource::default() else {
         return s;
     };
@@ -255,10 +274,11 @@ fn format_strv(items: &[String]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
-struct GSettingsWrite {
-    schema: &'static str,
-    key: &'static str,
-    value: String,
+enum GSettingsWrite {
+    Set { schema: &'static str, key: &'static str, value: String },
+    /// Files' own zoom of a view: the icon size, px. In the same queue, so
+    /// whoever hears of the new level finds the new size.
+    Zoom { view: View, px: u16 },
 }
 
 struct GioWrite {
@@ -314,6 +334,34 @@ impl QueueTrack {
 
 static GSETTINGS_TRACK: QueueTrack = QueueTrack::new();
 static GIO_TRACK: QueueTrack = QueueTrack::new();
+/// The settings writes this process ever queued.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// How many settings writes this process has queued, if all of them landed.
+/// Settings read while one is on its way may be older than what is on
+/// screen: only a read with the same answer before it and when it is used
+/// says what others changed.
+pub fn writes_settled() -> Option<u64> {
+    let queued = WRITES.load(Ordering::Acquire);
+    (GSETTINGS_TRACK.in_flight.load(Ordering::Acquire) == 0).then_some(queued)
+}
+
+/// Where Files keeps the zoom of `view`: a file for each, the icon's px.
+fn zoom_file(view: View) -> Option<PathBuf> {
+    let name = match view {
+        View::List => "zoom-list",
+        View::Grid => "zoom-grid",
+    };
+    Some(dirs::state_dir()?.join("lumeos/files").join(name))
+}
+
+fn read_zoom(view: View) -> Option<u16> {
+    parse_zoom(&std::fs::read_to_string(zoom_file(view)?).ok()?)
+}
+
+fn parse_zoom(text: &str) -> Option<u16> {
+    text.trim().parse().ok().filter(|px| *px > 0)
+}
 
 /// Waits up to `timeout` for any in-flight `gsettings` / `gio` writes to
 /// complete before process exit. Returns immediately with zero locks or
@@ -331,6 +379,26 @@ pub fn flush_pending_writes(timeout: Duration) {
     GIO_TRACK.wait_until(deadline);
 }
 
+/// The last write of each key and file in `batch`: Files' own files first
+/// (whoever hears of a key finds them), then the keys in the order of those
+/// last writes.
+fn coalesce(batch: Vec<GSettingsWrite>) -> Vec<GSettingsWrite> {
+    let same = |a: &GSettingsWrite, b: &GSettingsWrite| match (a, b) {
+        (GSettingsWrite::Zoom { view: a, .. }, GSettingsWrite::Zoom { view: b, .. }) => a == b,
+        (GSettingsWrite::Set { schema: a, key: ak, .. }, GSettingsWrite::Set { schema: b, key: bk, .. }) => {
+            (a, ak) == (b, bk)
+        }
+        _ => false,
+    };
+    let mut last: Vec<GSettingsWrite> = Vec::with_capacity(batch.len());
+    for job in batch {
+        last.retain(|j| !same(j, &job));
+        last.push(job);
+    }
+    last.sort_by_key(|j| matches!(j, GSettingsWrite::Set { .. }));
+    last
+}
+
 /// Serializes `gsettings set` writes inside this process in strict FIFO order
 /// on its own lazily spawned worker thread (zero threads at startup, zero
 /// wakeups when idle), isolated from `gio set` so a stalled GVfs/network folder
@@ -342,21 +410,41 @@ fn enqueue_gsettings(job: GSettingsWrite) {
         let _ = std::thread::Builder::new()
             .name("lume-files-gsettings-write".into())
             .spawn(move || {
-                while let Ok(GSettingsWrite { schema, key, value }) = rx.recv() {
-                    let status = Command::new("gsettings")
-                        .args(["set", schema, key, &value])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    if !status.is_ok_and(|s| s.success()) {
-                        log::warn!("gsettings set {schema} {key} {value} failed");
+                while let Ok(first) = rx.recv() {
+                    // A burst (a fast zoom) leaves only what it ends at: the
+                    // window may be closing, with little time to wait.
+                    let batch: Vec<_> = std::iter::once(first).chain(rx.try_iter()).collect();
+                    let queued = batch.len();
+                    for job in coalesce(batch) {
+                        match job {
+                            GSettingsWrite::Set { schema, key, value } => {
+                                let status = Command::new("gsettings")
+                                    .args(["set", schema, key, &value])
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                                if !status.is_ok_and(|s| s.success()) {
+                                    log::warn!("gsettings set {schema} {key} {value} failed");
+                                }
+                            }
+                            GSettingsWrite::Zoom { view, px } => {
+                                let kept = zoom_file(view)
+                                    .ok_or_else(|| "no state directory".to_string())
+                                    .and_then(|file| crate::persist::write_atomic_unsynced(&file, format!("{px}\n").as_bytes()));
+                                if let Err(err) = kept {
+                                    log::warn!("the zoom was not kept: {err}");
+                                }
+                            }
+                        }
                     }
-                    GSETTINGS_TRACK.finish();
+                    (0..queued).for_each(|_| GSETTINGS_TRACK.finish());
                 }
             });
         tx
     });
+    // In flight before it counts: `writes_settled` reads them the other way.
     GSETTINGS_TRACK.begin();
+    WRITES.fetch_add(1, Ordering::AcqRel);
     if tx.send(job).is_err() {
         GSETTINGS_TRACK.finish();
     }
@@ -397,15 +485,24 @@ fn enqueue_gio(job: GioWrite) {
 
 /// Writes one key in the background (dconf's writer does the rest).
 pub fn set(schema: &'static str, key: &'static str, value: String) {
-    enqueue_gsettings(GSettingsWrite { schema, key, value });
+    enqueue_gsettings(GSettingsWrite::Set { schema, key, value });
 }
 
-pub fn set_list_zoom(level: u8) {
-    set(LIST, "default-zoom-level", format!("'{}'", LIST_ZOOM[usize::from(level).min(2)]));
+/// Keeps the zoom of `view`: the step in Files' own file, and the level
+/// nearest to it for Nautilus.
+pub fn set_zoom(view: View, step: u8) {
+    keep_zoom(view, step);
+    let level = usize::from(layout::nautilus_level(view, step));
+    let (schema, name) = match view {
+        View::List => (LIST, LIST_ZOOM[level.min(2)]),
+        View::Grid => (ICON, GRID_ZOOM[level.min(4)]),
+    };
+    set(schema, "default-zoom-level", format!("'{name}'"));
 }
 
-pub fn set_grid_zoom(level: u8) {
-    set(ICON, "default-zoom-level", format!("'{}'", GRID_ZOOM[usize::from(level).min(4)]));
+/// Files' own file only: Nautilus said the level.
+pub fn keep_zoom(view: View, step: u8) {
+    enqueue_gsettings(GSettingsWrite::Zoom { view, px: layout::step_px(view, step) });
 }
 
 pub fn set_columns(visible: &[String], order: &[String]) {
@@ -670,7 +767,7 @@ mod tests {
         };
         let s = read();
         if mode == "defaults" {
-            assert_eq!(s, Settings::default());
+            assert_eq!(s, Settings { writes: Some(0), ..Settings::default() });
         }
     }
 
@@ -694,7 +791,7 @@ mod tests {
         let status = Command::new(&exe)
             .args(["--exact", "gsettings::tests::read_test_helper"])
             .env(READ_HELPER_MODE, "hung")
-            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("PATH", &dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -739,6 +836,7 @@ mod tests {
             .env(READ_HELPER_MODE, "defaults")
             .env("GSETTINGS_SCHEMA_DIR", &dir)
             .env("XDG_DATA_DIRS", &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -826,7 +924,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lume-files-watch-multi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _fake = write_fake_dconf(&dir);
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
 
         let modes = ["return", "return", "return", "exit", "exit", "exit", "sigkill", "sigkill", "sigkill"];
@@ -906,7 +1005,7 @@ mod tests {
             return;
         };
         set_folder_sort(std::path::PathBuf::from(&dir), "size", true);
-        set_list_zoom(2);
+        set_zoom(View::List, 8);
         // Keep the process alive until parent closes stdin.
         let mut buf = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut buf);
@@ -930,7 +1029,7 @@ mod tests {
                  echo $$ > '{}'\n\
                  i=0\n\
                  while [ ! -f '{}' ] && [ $i -lt 100 ]; do\n\
-                   sleep 0.05\n\
+                   /bin/sleep 0.05\n\
                    i=$((i + 1))\n\
                  done\n",
                 gio_started.display(),
@@ -952,11 +1051,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_gsettings, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
         let mut child = Command::new(&exe)
             .args(["--exact", "gsettings::tests::write_queue_test_helper"])
             .env(WRITE_HELPER_DIR, &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
             .env("PATH", &path_env)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -978,6 +1079,8 @@ mod tests {
         });
         let elapsed = start.elapsed();
         let gio_still_blocked = pid_alive(gio_pid);
+        // Files' own size was there before Nautilus's level.
+        let kept = std::fs::read_to_string(dir.join("state/lumeos/files/zoom-list")).unwrap_or_default();
 
         let _ = std::fs::write(&gio_release, "go\n");
         drop(child.stdin.take());
@@ -993,6 +1096,35 @@ mod tests {
             gio_still_blocked,
             "expected fake gio to still be blocked while gsettings finished (elapsed={elapsed:?})"
         );
+        assert_eq!(parse_zoom(&kept), Some(64));
+    }
+
+    #[test]
+    fn a_kept_zoom_that_makes_no_sense_is_none() {
+        assert_eq!(parse_zoom("40\n"), Some(40));
+        assert_eq!((parse_zoom(""), parse_zoom("0"), parse_zoom("-3"), parse_zoom("medium")), (None, None, None, None));
+    }
+
+    #[test]
+    fn a_burst_of_writes_leaves_the_last_of_each() {
+        let set = |key: &'static str, value: &str| GSettingsWrite::Set { schema: LIST, key, value: value.into() };
+        let zoom = |view, px| GSettingsWrite::Zoom { view, px };
+        let left: Vec<String> = coalesce(vec![
+            zoom(View::Grid, 56),
+            set("a", "1"),
+            zoom(View::Grid, 64),
+            set("b", "1"),
+            zoom(View::List, 40),
+            set("a", "2"),
+            zoom(View::Grid, 80),
+        ])
+        .into_iter()
+        .map(|j| match j {
+            GSettingsWrite::Set { key, value, .. } => format!("{key}={value}"),
+            GSettingsWrite::Zoom { view, px } => format!("{view:?}={px}"),
+        })
+        .collect();
+        assert_eq!(left, ["List=40", "Grid=80", "b=1", "a=2"]);
     }
 
     const FLUSH_HELPER_DIR: &str = "LUME_TEST_FLUSH_QUEUE_DIR";
@@ -1004,7 +1136,7 @@ mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         for level in 0..4u8 {
-            set_list_zoom(level % 3);
+            set_zoom(View::List, (level % 3) * 4);
         }
         set_folder_sort(dir, "size", true);
         flush_pending_writes(Duration::from_millis(300));
@@ -1033,7 +1165,7 @@ mod tests {
         let fake_gs = dir.join("gsettings");
         std::fs::write(
             &fake_gs,
-            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gs_log.display()),
+            format!("#!/bin/sh\n/bin/sleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gs_log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_gs, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1041,16 +1173,18 @@ mod tests {
         let fake_gio = dir.join("gio");
         std::fs::write(
             &fake_gio,
-            format!("#!/bin/sh\nsleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gio_log.display()),
+            format!("#!/bin/sh\n/bin/sleep 0.02\nprintf '%s\\n' \"$*\" >> '{}'\n", gio_log.display()),
         )
         .unwrap();
         std::fs::set_permissions(&fake_gio, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let path_env = format!("{}:/usr/bin:/bin", dir.display());
+        // The fakes alone: were one missing, the real one must not answer.
+        let path_env = dir.clone();
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(&exe)
             .args(["--exact", "gsettings::tests::flush_queue_test_helper"])
             .env(FLUSH_HELPER_DIR, &dir)
+            .env("XDG_STATE_HOME", dir.join("state"))
             .env("PATH", &path_env)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1058,11 +1192,15 @@ mod tests {
             .unwrap();
         assert!(status.success());
 
-        let gs_lines = std::fs::read_to_string(&gs_log).unwrap_or_default().lines().count();
+        let gs_lines = std::fs::read_to_string(&gs_log).unwrap_or_default();
+        let kept = std::fs::read_to_string(dir.join("state/lumeos/files/zoom-list")).unwrap_or_default();
         let gio_lines = std::fs::read_to_string(&gio_log).unwrap_or_default().lines().count();
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(gs_lines, 4, "expected all 4 queued gsettings writes to drain before exit");
+        // small, medium, large, small: a burst may leave only its last one.
+        assert!((1..=4).contains(&gs_lines.lines().count()), "{gs_lines}");
+        assert!(gs_lines.lines().last().is_some_and(|l| l.ends_with("'small'")), "{gs_lines}");
+        assert_eq!(parse_zoom(&kept), Some(16));
         assert_eq!(gio_lines, 2, "expected both queued gio folder-sort writes to drain before exit");
     }
 }

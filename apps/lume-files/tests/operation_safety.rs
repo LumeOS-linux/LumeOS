@@ -4642,9 +4642,9 @@ fn bench_btrfs_copy_context_reflink_cutoff() {
 /// files are saved right before each move, so their mtime sits in FAT's 2 s
 /// window, and then edited with the same size at cleanup time (in place, by
 /// atomic replace, in place with the old mtime put back) or in the middle of
-/// the copy. With `LUME_FAT_DROP=1` some rounds drop the inode cache before
-/// cleanup so vfat renumbers inodes. Prints one `FATROUND` summary line; an
-/// edit or an untouched file found nowhere is a loss.
+/// the copy. Prints one `FATROUND` summary line; an edit or an untouched file
+/// found nowhere is a loss. For vfat to renumber the inodes, drop the inode
+/// cache by hand meanwhile: no test asks for root.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore]
@@ -4658,7 +4658,6 @@ fn fat_real_random_edit_rounds() {
     let dst_root = PathBuf::from(std::env::var("LUME_FAT_DST").expect("LUME_FAT_DST"));
     let rounds: u64 = std::env::var("LUME_FAT_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
     let mut seed: u64 = std::env::var("LUME_FAT_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(7);
-    let drop_caches = std::env::var("LUME_FAT_DROP").is_ok_and(|v| v == "1");
     let mut next = move || {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -4717,7 +4716,6 @@ fn fat_real_random_edit_rounds() {
         }
         files_total += plan.len() as u64;
         let edited: Rc<RefCell<HashMap<PathBuf, Vec<u8>>>> = Rc::default();
-        let dropped = Rc::new(std::cell::Cell::new(!(drop_caches && next() % 3 == 0)));
         let plan_cb = plan.clone();
         let edited_cb = edited.clone();
         let mid_cb = Rc::new(std::cell::Cell::new(0u64));
@@ -4759,11 +4757,6 @@ fn fat_real_random_edit_rounds() {
                     return;
                 }
                 if op.is_cleanup {
-                    if !dropped.replace(true) {
-                        let _ = std::process::Command::new("sudo")
-                            .args(["-n", "sh", "-c", "echo 2 > /proc/sys/vm/drop_caches"])
-                            .status();
-                    }
                     if *act != Act::None && *act != Act::MidCopy {
                         edit(path, orig, *act, &edited_cb);
                     } else if *act == Act::MidCopy {

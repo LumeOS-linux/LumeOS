@@ -62,6 +62,7 @@ fun LumeShell(ui: LumeUi, act: LumeActions, wide: Boolean? = null) {
                     Box(Modifier.fillMaxSize()) {
                         when (page) {
                             Page.CLIPBOARD -> ClipboardPage(ui, act, rail)
+                            Page.UNIVERSAL -> UniversalPage(ui, act, rail)
                             Page.HEALTH -> HealthPage(ui, act, rail)
                             Page.CONNECTION -> ConnectionPage(ui, act, rail)
                             Page.CONSOLE -> ConsolePage(ui, act, rail)

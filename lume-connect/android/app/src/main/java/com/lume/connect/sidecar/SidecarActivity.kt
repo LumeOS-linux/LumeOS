@@ -108,6 +108,8 @@ class SidecarActivity : ComponentActivity() {
     private var client: SidecarClient? = null
     private lateinit var inputController: SidecarInputController
     private var connectParams: SidecarConnectParams? = null
+    /** The question this session is the yes of; 0: none. Not asked for again when the screen is recreated. */
+    private var sessionOf = 0
     private var videoContainerView: SidecarSurfaceView? = null
     /** Whether the desktop is shown: before, and after it fails, a pen hovers the app's screen. */
     @Volatile
@@ -151,6 +153,23 @@ class SidecarActivity : ComponentActivity() {
                 return
             }
         }
+        // Opened from the question: the desktop hears a yes only now.
+        val asked = intent.getIntExtra(SidecarAsk.EXTRA_ASK, 0)
+        val before = savedInstanceState?.getInt(STATE_ASKED, 0) ?: 0
+        if (asked != 0 && asked != before && !(application as LumeApp).sidecarAsk.answered(asked, true)) {
+            // Too late, or the app was started again since.
+            SidecarAsk.tellOver(this)
+            finish()
+            return
+        }
+        sessionOf = asked
+        // One session at a time: another of these screens, under the app's others or on its way out,
+        // ends here. Its own onDestroy comes only after this one is up.
+        current?.takeIf { it !== this }?.let {
+            it.client?.close()
+            it.finish()
+        }
+        current = this
         connectParams = params
         streamLongEdge = SidecarResolution.longEdgeOf(params.width, params.height, physLongEdge())
         onBackPressedDispatcher.addCallback(this, lockBack)
@@ -395,6 +414,7 @@ class SidecarActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        outState.putInt(STATE_ASKED, sessionOf)
         outState.putBoolean(STATE_LOCKED, locked.value)
         outState.putBoolean(STATE_PIN_SKIPPED, pinSkipped.value)
     }
@@ -480,6 +500,21 @@ class SidecarActivity : ComponentActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    /**
+     * "Abrir" on an offer, with this screen already the top one, maybe left behind with a session
+     * long over: a new one takes its place. Any other intent leaves what is here alone, and so
+     * does an offer that is no more.
+     */
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val asked = intent.getIntExtra(SidecarAsk.EXTRA_ASK, 0)
+        if (asked == 0) return
+        if (!(application as LumeApp).sidecarAsk.isOpen(asked)) return SidecarAsk.tellOver(this)
+        // In place: a screen on its way out may not be let open another.
+        setIntent(intent)
+        recreate()
+    }
+
     override fun onStop() {
         // Home, recents, the screen off: the pen doesn't stay near on the desktop meanwhile,
         // and Samsung gets its system keys back until the Sidecar is in front again.
@@ -492,6 +527,7 @@ class SidecarActivity : ComponentActivity() {
         // Leaving for good (not a recreation): let go first, so no pin outlives the Sidecar unasked.
         if (isFinishing) letGo("finishing")
         if (::inputController.isInitialized) inputController.release()
+        if (current === this) current = null
         client?.close()
         client = null
         casRenderer?.stop()
@@ -578,7 +614,10 @@ class SidecarActivity : ComponentActivity() {
     }
 
     companion object {
+        /** The one with the session. Main thread only. */
+        private var current: SidecarActivity? = null
         private const val LOCK_TAG = "SidecarLock"
+        private const val STATE_ASKED = "sidecar_asked"
         private const val STATE_LOCKED = "sidecar_locked"
         private const val STATE_PIN_SKIPPED = "sidecar_pin_skipped"
         private const val RES_PREFS = "sidecar_resolution"
@@ -596,7 +635,7 @@ class SidecarActivity : ComponentActivity() {
 
         fun extractHostFromUrl(wsUrl: String): String? = SidecarTargets.hostOfUrl(wsUrl)
 
-        fun launch(
+        fun intent(
             context: Context,
             hostIps: List<String>? = null,
             port: Int? = null,
@@ -607,20 +646,21 @@ class SidecarActivity : ComponentActivity() {
             height: Int? = null,
             fps: Int? = null,
             bitrateKbps: Int = 20_000
-        ) {
-            val intent = Intent(context, SidecarActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                if (hostIps != null) putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
-                if (port != null) putExtra(EXTRA_PORT, port)
-                if (!token.isNullOrBlank()) putExtra(EXTRA_TOKEN, token)
-                putExtra(EXTRA_MODE, mode)
-                putExtra(EXTRA_PLACEMENT, placement)
-                if (width != null && width > 0) putExtra(EXTRA_WIDTH, width)
-                if (height != null && height > 0) putExtra(EXTRA_HEIGHT, height)
-                if (fps != null && fps > 0) putExtra(EXTRA_FPS, fps)
-                putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
-            }
-            context.startActivity(intent)
+        ): Intent = Intent(context, SidecarActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            if (hostIps != null) putStringArrayListExtra(EXTRA_HOST_IPS, ArrayList(hostIps))
+            if (port != null) putExtra(EXTRA_PORT, port)
+            if (!token.isNullOrBlank()) putExtra(EXTRA_TOKEN, token)
+            putExtra(EXTRA_MODE, mode)
+            putExtra(EXTRA_PLACEMENT, placement)
+            if (width != null && width > 0) putExtra(EXTRA_WIDTH, width)
+            if (height != null && height > 0) putExtra(EXTRA_HEIGHT, height)
+            if (fps != null && fps > 0) putExtra(EXTRA_FPS, fps)
+            putExtra(EXTRA_BITRATE_KBPS, bitrateKbps)
+        }
+
+        fun launch(context: Context, mode: String = "extend", placement: String = "right") {
+            context.startActivity(intent(context, mode = mode, placement = placement))
         }
     }
 }

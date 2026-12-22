@@ -33,6 +33,9 @@ pub struct Window {
     pub content_container: bool,
     pub context_is_overlay: bool,
     pub sharp_corners: bool,
+    /// lume: the main window's own corners, in place of the theme's.
+    #[cfg(wayland_platform)]
+    pub corner_radius: Option<iced_runtime::platform_specific::wayland::CornerRadius>,
     pub show_context: bool,
     pub show_headerbar: bool,
     pub show_window_menu: bool,
@@ -160,6 +163,8 @@ impl Default for Core {
                 content_container: true,
                 context_is_overlay: true,
                 sharp_corners: false,
+                #[cfg(wayland_platform)]
+                corner_radius: None,
                 show_context: false,
                 show_headerbar: true,
                 show_close: true,
@@ -608,6 +613,10 @@ impl Core {
         theme: &Theme,
         rounded: bool,
     ) -> Option<iced_runtime::platform_specific::wayland::CornerRadius> {
+        // lume: a window of its own shape keeps it through every state and theme.
+        if let Some(own) = self.window.corner_radius {
+            return Some(own);
+        }
         if !self.sync_window_border_radii_to_theme() {
             return None;
         }

@@ -1,6 +1,6 @@
 # Upstream Attribution & Vendored Patches
 
-LumeOS vendors 11 upstream Rust crates under `third_party/` so that the entire desktop shell and 10-app suite build reproducibly against a single unified `libcosmic` / `iced` / `wgpu` rendering stack with zero external private dependencies.
+LumeOS vendors 12 upstream Rust crates under `third_party/` so that the entire desktop shell and 10-app suite build reproducibly against a single unified `libcosmic` / `iced` / `wgpu` rendering stack with zero external private dependencies.
 
 Every upstream license is preserved verbatim in its corresponding `third_party/<crate>/` directory.
 
@@ -12,6 +12,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 | :--- | :--- | :--- | :--- | :--- |
 | [`third_party/libcosmic`](libcosmic) | [`pop-os/libcosmic`](https://github.com/pop-os/libcosmic) *(+ embedded `iced`)* | `v1.0.0` (based on `be7937d`) | `MPL-2.0` *(embedded `iced`: `MIT`)* | Native Wayland backdrop blur (`ext-background-effect-v1`), macOS-calibrated smooth scroll physics, straight-alpha SVG upload, Wayland clipboard persistence on window close, optical text tracking, thin overlay scrollbars, bounded popover dropdowns with beak arrow, `Motion` widget, `mouse_area` exit fixes, and logical layer-surface sizing. |
 | [`third_party/cosmic-text`](cosmic-text) | [`pop-os/cosmic-text`](https://github.com/pop-os/cosmic-text) | `v0.19.0` (`c24886c`) | `MIT OR Apache-2.0` | Persistent on-disk cache for system font faces and variable weight axes, single-pass weight-axis reading, last-line ellipsize fix, and globally unhinted swash rasterization (`hint(false)`) for smooth optical stems across `1×` and fractional display scales. |
+| [`third_party/onig`](onig) | [`iwillspeak/rust-onig`](https://github.com/iwillspeak/rust-onig) | `v6.5.3` | `MIT` | `Region` compares its captures, not where they are kept, so that `syntect` states that are the same are equal; and it is `Send` and `Sync`, so that a file is highlighted on a thread. |
 | [`third_party/cryoglyph`](cryoglyph) | [`iced-rs/cryoglyph`](https://github.com/iced-rs/cryoglyph) | `v0.1.0` (`e429a02`) | `MIT OR Apache-2.0 OR Zlib` | CoreText / Ghostty-inspired luminance-aware gamma compensation and stem darkening in `src/shader.wgsl` for both sRGB (`ColorMode::Web`: `0.78` dark ink → `0.72` light ink) and Linear (`ColorMode::Accurate`: `0.60` → `1.0`) framebuffers. |
 | [`third_party/smithay-clipboard`](smithay-clipboard) | [`pop-os/smithay-clipboard`](https://github.com/pop-os/smithay-clipboard) *(fork of [`Smithay/smithay-clipboard`](https://github.com/Smithay/smithay-clipboard))* | `v0.8.0` (`sctk-0.20`, `859b02c`) | `MIT` | Lets the clipboard's thread sleep through whatever comes in on the Wayland connection for the rest of the program. |
 | [`third_party/cosmic-term`](cosmic-term) | [`pop-os/cosmic-term`](https://github.com/pop-os/cosmic-term) | `v1.12.0` (`epoch-1.12.0`, `92b3fb5`) | `GPL-3.0-only` | Exposes terminal backend as a Rust library (`src/lib.rs`), adds dedicated selection cell colors, Kitty-style cursor trail and fading blink animation, and ensures clicks focus the terminal even while mouse reporting mode is active. |
@@ -29,16 +30,21 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 ### 1. `third_party/libcosmic` (+ embedded `iced`)
 - **Wayland backdrop blur (`ext-background-effect-v1`):** Added `wayland::commands::blur` and per-window `ExtBackgroundEffectSurfaceV1` lifecycle management in `iced/winit` so windows and layer surfaces can declare hardware-blurred regions to Hyprland.
 - **Partly opaque windows:** `wayland::commands::glass` declares where a window is blurred (`ext-background-effect`) and where it is opaque (`wl_surface.set_opaque_region`), on the thread that presents and in the commit of the frame, so a window with a glass sidebar still hides what is behind the rest of it, over resizes too.
+- **Corners of its own:** `Core::window.corner_radius` keeps a main window's corners (`cosmic-corner-radius`) through every state and theme change, in place of the theme's.
 - **Smooth scroll physics:** Calibrated wheel scrolling to a 40 px notch with a 120 ms glide curve and up to 2.5× momentum acceleration while keeping touchpad scrolling strictly 1:1.
 - **SVG & small-image rendering:** Uploaded rasterized SVGs with straight alpha to eliminate dark fringes on colored icons, avoided loading system fonts for SVGs without `<text>` elements, and resampled small raster images to exact physical pixels.
 - **Optical text tracking:** Added size-sensitive tracking adjustments in `iced/graphics/src/text.rs` and `paragraph.rs`.
+- **Tabular figures:** a font whose family name ends with ` +tnum` (`iced_graphics::text::TABULAR`) is shaped with OpenType `tnum`; asked for through `lume_ui::text::tabular`.
 - **Wayland clipboard persistence:** Re-homed Wayland clipboard offers on window close in `iced/winit` so copied contents persist after closing an app.
 - **Widgets & polish:** Added `Motion` animation widget, thin overlay scrollbars (`Minimal` style), bounded dropdown popovers with pointer beak and consumer ink color, accurate `mouse_area` `on_exit` semantics (`CursorLeft` only), logical-size layer surfaces, and `visible_bounds` traversal fix.
+- **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again.
+- **`iced/winit`:** a `window::resize` that winit applies at once (Wayland, a floating window) reaches the app as a resize event.
 
 ### 2. `third_party/cosmic-text`
 - **Disk font & weight cache:** Serializes discovered system font faces and variable `wght` axes to disk between runs and reads each face's weight axis once instead of once per `(family, weight)` query.
 - **Unhinted rasterization (`src/swash.rs`):** Sets `.hint(false)` globally in `swash_image` and `swash_outline_commands` so glyphs render with smooth, consistent stems across `1×` and fractional Wayland display scales.
 - **Layout fix:** Fixed last-line ellipsis truncation (`ellipsize`).
+- **Big files in the editor (`src/edit/syntect.rs`, `editor.rs`):** Highlights only the lines in view (the ones above them a little each call, then on a thread of its own, `highlight_on_thread`), keeps a line's parse state with the line when others are put in or taken out above it, and inserts many lines at once.
 
 ### 3. `third_party/cryoglyph`
 - **Luminance-aware text shader (`src/shader.wgsl`):** Applies foreground-luminance-driven gamma curves to grayscale coverage masks:

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No event and no window content: it only touches, types and draws the pointer. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagInputMethodEditor"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="false"
+    android:description="@string/pointer_description"
+    android:isAccessibilityTool="false"
+    android:settingsActivity="com.lume.connect.ui.MainActivity"
+    android:summary="@string/pointer_summary" />

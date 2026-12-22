@@ -132,7 +132,7 @@ impl<T: Send + Sync + 'static> LazyMimeApps<T> {
 
 /// By lume-comp, which gives the app a systemd scope of its own; from here,
 /// in this one's, only when it did not take it.
-fn start(command: &mut std::process::Command) -> std::io::Result<()> {
+pub fn start(command: &mut std::process::Command) -> std::io::Result<()> {
     if lume_comp::start(command) { Ok(()) } else { spawn_detached(command) }
 }
 

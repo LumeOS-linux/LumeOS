@@ -406,37 +406,8 @@ impl Page {
                     }
                 });
             }
-            Msg::ScreenMirror(id) => {
-                let name = self
-                    .connect
-                    .devices
-                    .iter()
-                    .find(|d| d.id == id)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| id.clone());
-                return Task::future(async move {
-                    let has_scrcpy = std::env::var_os("PATH")
-                        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("scrcpy").is_file()));
-                    let res = if has_scrcpy {
-                        lume_shell_core::detached::launch("scrcpy", std::iter::empty::<&str>());
-                        Ok(())
-                    } else {
-                        Err("scrcpy not found in PATH".to_string())
-                    };
-                    match res {
-                        Ok(()) => Msg::ActionDone {
-                            ok: true,
-                            message: format!("Started screen mirror for {name}"),
-                            refresh: false,
-                        },
-                        Err(e) => Msg::ActionDone {
-                            ok: false,
-                            message: format!("Screen mirror unavailable ({e})"),
-                            refresh: false,
-                        },
-                    }
-                });
-            }
+            // It says itself how it goes, in its window.
+            Msg::ScreenMirror(id) => lume_shell_core::detached::launch("lume-mirror", [id]),
             Msg::SendFiles(id) => {
                 let name = self
                     .connect

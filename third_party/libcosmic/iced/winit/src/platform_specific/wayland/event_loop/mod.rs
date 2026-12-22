@@ -648,33 +648,43 @@ impl SctkEventLoop {
                         }
                     }
 
-                    for s in
+                    for (s, configured) in
                         state
                             .state
                             .layer_surfaces
                             .iter()
-                            .map(|s| s.surface.wl_surface())
+                            .map(|s| {
+                                (
+                                    s.surface.wl_surface(),
+                                    s.last_configure.is_some(),
+                                )
+                            })
                             .chain(
                                 state
                                     .state
                                     .popmgr
                                     .popups()
-                                    .map(|s| s.popup.wl_surface()),
+                                    .map(|s| {
+                                        (
+                                            s.popup.wl_surface(),
+                                            s.last_configure.is_some(),
+                                        )
+                                    }),
                             )
                             .chain(
                                 state.state.lock_surfaces.iter().map(|s| {
-                                    s.session_lock_surface.wl_surface()
+                                    (
+                                        s.session_lock_surface.wl_surface(),
+                                        s.last_configure.is_some(),
+                                    )
                                 }),
                             )
                     {
                         let id = s.id();
-                        if state
-                            .state
-                            .frame_status
-                            .get(&id)
-                            .map(|v| !matches!(v, state::FrameStatus::Ready))
-                            .unwrap_or(true)
-                            || !state.state.id_map.contains_key(&id)
+                        if !state::may_draw(
+                            state.state.frame_status.get(&id),
+                            configured,
+                        ) || !state.state.id_map.contains_key(&id)
                         {
                             continue;
                         }

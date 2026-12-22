@@ -1,10 +1,10 @@
-use alloc::sync::Arc;
+use alloc::{borrow::Cow, sync::Arc};
 #[cfg(not(feature = "std"))]
 use alloc::{string::String, vec::Vec};
 use core::cmp;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::{AttrsList, BorrowedWithFontSystem, Buffer, Cursor, FontSystem, Motion};
+use crate::{AttrsList, BorrowedWithFontSystem, Buffer, Cursor, FontSystem, LineEnding, LineIter, Motion, Scroll};
 
 pub use self::editor::*;
 mod editor;
@@ -200,6 +200,11 @@ pub trait Edit<'buffer> {
         self.with_buffer_mut(|buffer| buffer.set_redraw(redraw));
     }
 
+    /// Set the [`Buffer`] scroll
+    fn set_scroll(&mut self, scroll: Scroll) {
+        self.with_buffer_mut(|buffer| buffer.set_scroll(scroll));
+    }
+
     /// Get the current cursor
     fn cursor(&self) -> Cursor;
 
@@ -288,6 +293,13 @@ pub trait Edit<'buffer> {
     /// Enable or disable automatic indentation
     fn set_auto_indent(&mut self, auto_indent: bool);
 
+    /// How the lines of the text end, where whoever writes in it does not
+    /// say: with Enter, or pasting ([`Self::insert_string`]).
+    fn new_line(&self) -> LineEnding;
+
+    /// Set how the lines written from now on end. Those there are stay.
+    fn set_new_line(&mut self, new_line: LineEnding);
+
     /// Get the current tab width
     fn tab_width(&self) -> u16;
 
@@ -314,7 +326,8 @@ pub trait Edit<'buffer> {
     /// attributes, or with the previous character's attributes if None is given.
     fn insert_string(&mut self, data: &str, attrs_list: Option<AttrsList>) {
         self.delete_selection();
-        let new_cursor = self.insert_at(self.cursor(), data, attrs_list);
+        let data = with_new_lines(data, self.new_line());
+        let new_cursor = self.insert_at(self.cursor(), &data, attrs_list);
         self.set_cursor(new_cursor);
     }
 
@@ -362,5 +375,41 @@ impl<'buffer, E: Edit<'buffer>> BorrowedWithFontSystem<'_, E> {
     /// Perform an [Action] on the editor
     pub fn action(&mut self, action: Action) {
         self.inner.action(self.font_system, action);
+    }
+}
+
+/// `data`, its `\n` (and only these) ending lines as `new_line` does.
+/// [`Edit::insert_at`] puts in what it is given, to the letter: undoing and
+/// reading a file again rely on it.
+pub fn with_new_lines(data: &str, new_line: LineEnding) -> Cow<'_, str> {
+    if matches!(new_line, LineEnding::Lf | LineEnding::None) || !data.contains('\n') {
+        return Cow::Borrowed(data);
+    }
+    let mut text = String::with_capacity(data.len() + data.len() / 16);
+    for (range, ending) in LineIter::new(data) {
+        text.push_str(&data[range]);
+        text.push_str(match ending {
+            LineEnding::Lf => new_line.as_str(),
+            other => other.as_str(),
+        });
+    }
+    Cow::Owned(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_does_not_say_how_it_ends_is_given_the_texts_ending() {
+        for (data, crlf) in [
+            ("a", "a"),
+            ("\n", "\r\n"),
+            ("a\n\nb", "a\r\n\r\nb"),
+            ("a\r\nb\nc\r", "a\r\nb\r\nc\r"),
+        ] {
+            assert_eq!(with_new_lines(data, LineEnding::CrLf), crlf);
+            assert_eq!(with_new_lines(data, LineEnding::Lf), data);
+        }
     }
 }

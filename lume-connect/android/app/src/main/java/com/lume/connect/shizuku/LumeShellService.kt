@@ -75,6 +75,39 @@ class LumeShellService : ILumeShellService.Stub() {
         }
     }
 
+    override fun openHid(): ParcelFileDescriptor? = try {
+        val process = ProcessBuilder(HID_TOOL, "-")
+            .redirectErrorStream(true)
+            .redirectOutput(java.io.File("/dev/null"))
+            .start()
+        val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
+        val input = ParcelFileDescriptor.AutoCloseInputStream(read)
+        Thread({
+            runCatching {
+                process.outputStream.use { out ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        out.flush()
+                    }
+                }
+            }
+            // At the end of its input the tool removes the device and goes; else it is made to.
+            if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroy()
+        }, "lume-hid").apply { priority = Thread.MAX_PRIORITY }.start()
+        // A tool that ended by itself: the writer finds the pipe closed.
+        Thread({
+            process.waitFor()
+            runCatching { input.close() }
+        }, "lume-hid-end").start()
+        write
+    } catch (e: Throwable) {
+        Log.w("LumeShellService", "no hid: $e")
+        null
+    }
+
     // -------------------------------------------------------------------------
     // Clipboard as com.android.shell (READ_CLIPBOARD_IN_BACKGROUND), at uid 2000 only
     // -------------------------------------------------------------------------
@@ -283,8 +316,9 @@ class LumeShellService : ILumeShellService.Stub() {
         val cb = clipCallback ?: return
         runCatching {
             when (val out = clipFilter.decide(msg, System.currentTimeMillis())) {
-                is ClipFilter.Out.Text -> cb.onLocalTextClip(out.text, out.hash, out.secret)
+                is ClipFilter.Out.Text -> cb.onLocalTextClip(out.text, out.hash, false)
                 is ClipFilter.Out.Image -> cb.onLocalImageClip(out.uri, out.mime)
+                is ClipFilter.Out.Secret -> cb.onLocalSecretClip()
                 is ClipFilter.Out.Skip -> {}
             }
         }
@@ -707,6 +741,7 @@ class LumeShellService : ILumeShellService.Stub() {
     companion object {
         private const val TAG = "LumeShell"
         private const val SHELL_PKG = ShellClipboard.SHELL_PKG
+        private const val HID_TOOL = "/system/bin/hid"
         private const val APP_LABEL = ClipLimits.APP_LABEL
         private const val HELPER_READY_MS = 6_000L
         private const val HELPER_ACK_MS = 2_000L

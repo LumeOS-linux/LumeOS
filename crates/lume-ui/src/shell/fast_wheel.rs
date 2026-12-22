@@ -146,6 +146,19 @@ pub struct FastWheel<'a, M> {
     class: cosmic::style::iced::Scrollable,
     content: Element<'a, M>,
     on_scroll: Option<Box<dyn Fn(Viewport) -> M + 'a>>,
+    pin: Pin,
+}
+
+/// Where the app wants the content, for the very frame it lays out: a zoom
+/// that keeps an item in place while the rows around it grow. (A `scroll_to`
+/// task lands before or after the new rows, not with them.)
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pin {
+    /// One number per movement: scrolling by hand lets go of the rest of it.
+    pub run: u32,
+    /// One number per offset: each is taken once.
+    pub step: u32,
+    pub y: f32,
 }
 
 impl<'a, M> FastWheel<'a, M> {
@@ -164,7 +177,14 @@ impl<'a, M> FastWheel<'a, M> {
             class: cosmic::style::iced::Scrollable::Minimal,
             content,
             on_scroll: None,
+            pin: Pin::default(),
         }
+    }
+
+    /// Puts the content at `pin.y` whenever `pin` has a new `run` or `step`.
+    pub fn pin(mut self, pin: Pin) -> Self {
+        self.pin = pin;
+        self
     }
 
     /// Locks scrolling (wheel, touch drag, and scrollbar drag) while an
@@ -324,6 +344,9 @@ struct State {
     moved_at: Option<Instant>,
     last_notified: Option<Viewport>,
     last_status: Option<scrollable::Status>,
+    /// The last pin seen, and the run scrolling by hand let go of.
+    pin: Pin,
+    unpinned: Option<u32>,
 }
 
 impl Default for State {
@@ -342,11 +365,34 @@ impl Default for State {
             moved_at: None,
             last_notified: None,
             last_status: None,
+            pin: Pin::default(),
+            unpinned: None,
         }
     }
 }
 
 impl State {
+    fn take_pin(&mut self, pin: Pin) {
+        if (pin.run, pin.step) == (self.pin.run, self.pin.step) {
+            return;
+        }
+        let by_hand = self.glide.is_active()
+            || self.anim.is_some()
+            || self.paging.is_some()
+            || !matches!(self.interaction, Interaction::None);
+        if pin.run == self.pin.run && by_hand {
+            self.unpinned = Some(pin.run);
+        }
+        self.pin = pin;
+        if self.unpinned == Some(pin.run) {
+            // The app thinks it is at `y`: tell it where it really is.
+            self.last_notified = None;
+            return;
+        }
+        self.halt();
+        self.offset = Offset::Absolute(pin.y.max(0.0));
+    }
+
     fn current_offset(&self, max_offset: f32) -> f32 {
         self.offset.resolve(max_offset)
     }
@@ -644,7 +690,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::default())
+        // A pin from before this widget was is not for it.
+        tree::State::new(State { pin: self.pin, ..State::default() })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -652,6 +699,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for FastWheel<'_, M> {
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        tree.state.downcast_mut::<State>().take_pin(self.pin);
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
 
@@ -1373,6 +1421,35 @@ impl<'a, M: 'a> From<FastWheel<'a, M>> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_is_taken_once_and_scrolling_by_hand_lets_go_of_its_run() {
+        let t0 = Instant::now();
+        let mut s = State::default();
+        // Over a glide on its way: the pin's run starts.
+        assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t0));
+        s.take_pin(Pin { run: 1, step: 1, y: 300.0 });
+        assert_eq!(s.current_offset(1000.0), 300.0);
+        assert!(!s.glide.is_active());
+        s.take_pin(Pin { run: 1, step: 2, y: 310.0 });
+        assert_eq!(s.current_offset(1000.0), 310.0);
+        // The same one again does nothing.
+        s.offset = Offset::Absolute(320.0);
+        s.take_pin(Pin { run: 1, step: 2, y: 310.0 });
+        assert_eq!(s.current_offset(1000.0), 320.0);
+        // A notch during the run: the rest of it is not taken.
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(s.on_wheel_lines(-1.0, DEFAULT_STEP, true, 1000.0, t1));
+        s.take_pin(Pin { run: 1, step: 3, y: 330.0 });
+        assert!(s.glide.is_active());
+        assert!(!s.step_anim(t1 + Duration::from_secs(1), 1000.0));
+        assert_eq!(s.current_offset(1000.0), 320.0 + DEFAULT_STEP);
+        s.take_pin(Pin { run: 1, step: 4, y: 340.0 });
+        assert_eq!(s.current_offset(1000.0), 320.0 + DEFAULT_STEP);
+        // The next run is.
+        s.take_pin(Pin { run: 2, step: 5, y: 50.0 });
+        assert_eq!(s.current_offset(1000.0), 50.0);
+    }
 
     #[test]
     fn a_notch_moves_on_frames_only_and_settles() {

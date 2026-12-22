@@ -991,3 +991,15 @@ async fn paused_before_the_first_sample_is_no_failure_to_start() {
     let mut rx = handle.rx.clone();
     tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|s| s.error == ERR_START)).await.expect("an error").unwrap();
 }
+
+/// The bar, the desktop and the lock screen are not for ending, however their
+/// units are named; what they opened is.
+#[test]
+fn the_pieces_of_the_session_are_never_ended() {
+    let here = env!("CARGO_MANIFEST_DIR");
+    let out = std::process::Command::new("python3")
+        .args(["-I", "-B", &format!("{here}/src/procmon/pieces_test.py"), &format!("{here}/../../scripts/procmon.py")])
+        .output()
+        .expect("python3");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}

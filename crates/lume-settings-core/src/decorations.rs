@@ -441,10 +441,15 @@ pub fn exceptions(stored: Option<&Value>) -> Vec<Exception> {
         .collect()
 }
 
-/// The apps whose sidebar is glass in lume-comp, by their opacity exception:
-/// its class and what the Settings call it.
-pub const SIDEBARS: [(&str, &str); 2] =
-    [("org.lumeos.Files", "Files sidebar"), ("org.lumeos.Settings", "Settings sidebar")];
+/// The apps with a part that is glass in lume-comp (a sidebar, the Monitor's
+/// toolbar, or what stands in for a phone's screen), by their opacity
+/// exception: its class and what the Settings call it.
+pub const SIDEBARS: [(&str, &str); 4] = [
+    ("org.lumeos.Files", "Files sidebar"),
+    ("org.lumeos.Settings", "Settings sidebar"),
+    ("org.lumeos.Monitor", "Monitor toolbar"),
+    ("org.lumeos.Mirror", "Phone Mirroring"),
+];
 
 /// How opaque the sidebar of `class` is, focused and not: its exception, else
 /// what the stored `hypr_decorations` say of every window.

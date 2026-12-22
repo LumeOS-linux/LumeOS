@@ -35,7 +35,7 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `gapsIn` | `integer` | `5` | Inner window gap (`general:gaps_in`) |
 | `gapsOut` | `integer` | `10` | Outer screen gap (`general:gaps_out`) |
 | `rounding` | `integer` | `12` | Window corner radius (`decoration:rounding`) |
-| `opacity_exceptions` | `array` | `[]` | Window classes with an opacity of their own (`class`, `active`, `inactive`). In `lume-comp`, how opaque the sidebars of `org.lumeos.Files` and `org.lumeos.Settings` are over the compositor blur (needs `blur_enabled`) |
+| `opacity_exceptions` | `array` | `[]` | Window classes with an opacity of their own (`class`, `active`, `inactive`). In `lume-comp`, how opaque the sidebars of `org.lumeos.Files` and `org.lumeos.Settings` and the toolbar of `org.lumeos.Monitor` are over the compositor blur (needs `blur_enabled`) |
 | `idle_lock` | `integer` (minutes) | `5` | Inactivity timeout before locking the session (`0` disables) |
 | `idle_dpms` | `integer` (minutes) | `6` | Inactivity timeout before turning displays off (`0` disables) |
 | `idle_suspend_battery` | `integer` (minutes) | `15` | Auto-suspend timeout on battery (`0` disables) |
@@ -190,5 +190,6 @@ LumeOS detects optional tools at runtime and hides controls when a backend is no
 | **Night Light (Blue-Light Filter)** | `hyprsunset` or `wlsunset` | Install `hyprsunset`; the Night Light tile in Control Center activates automatically. |
 | **Screen Recording HUD** | `wf-recorder` or `gpu-screen-recorder` | Install either tool; the record mode unlocks inside the Screenshot/Capture HUD. |
 | **VPN / Tailscale Indicator** | NetworkManager VPN plugins / `tailscale` | Appears automatically when a VPN profile or `tailscaled` is active. |
-| **Wireless Screen Cast / Companion Phone** | `gnome-network-displays` / `scrcpy` + `adb` | Optional tools surfaced only when present in `$PATH`. |
+| **Wireless Screen Cast** | `gnome-network-displays` | Optional tool surfaced only when present in `$PATH`. |
+| **Phone Mirroring** | `adb` | Install the Android platform tools and connect the phone with USB debugging; the one that goes by the name in Settings > Devices opens by itself. Otherwise the window lists those connected, and the one you pick is kept in `~/.local/state/lumeos/phone-mirror.json`; with it unplugged, **Use Another Phone** picks a different one. `lume-mirror --serial <serial>` opens one without asking. |
 | **Voice Dictation Overlay** | Local Whisper / speech-to-text helper | Bound to `Super + ,` (`lume:voice-toggle`) when a configured speech backend is installed. |

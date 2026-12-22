@@ -80,13 +80,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| rt.join("lume-devices.json")),
         headset_mac: args.headset_mac.filter(|s| !s.trim().is_empty()),
         enable_clipboard_watcher: true,
+        came_online: std::sync::Arc::default(),
     };
 
     // Universal Control runs inside lumed. Until a device is linked
     // (`lume-universal link ...`, which sends SIGHUP) it only waits for that
     // signal: no adb server is started behind the user's back, and the signal
     // never kills lumed.
-    let universal = lume_universal::Options::default();
+    let mut universal = lume_universal::Options::default();
+    // Without the cable it needs a key the relay does not have (`net.pair_key`). The pairing
+    // token is not one: the relay checks it, and could be this desktop to the phone.
+    universal.net.lumed = cfg.socket_path.clone();
+    universal.net.online = cfg.came_online.clone();
     if std::env::var("LUME_UNIVERSAL").as_deref() != Ok("0") {
         tokio::spawn(async move {
             if let Err(e) = lume_universal::run(universal).await {

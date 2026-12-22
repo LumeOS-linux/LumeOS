@@ -388,11 +388,13 @@ pub const POPUP_TRANSPARENCY_KEY: &str = "popup_transparency";
 /// settings.json: how strong the popups' blur is, 1 to 10 (lume-comp's own
 /// steps for them; it reads it, the bar never does).
 pub const POPUP_BLUR_KEY: &str = "popup_blur_strength";
-/// What the owner approved: a card 0.335 opaque, the Dock's.
-pub const POPUP_OPACITY_DEFAULT: f32 = 0.335;
+/// What the owner chose (22/12): a card 0.55 opaque, 45 % transparency. It
+/// was the Dock's 0.335 (21/12). lume-comp's `Tint::BASE`.
+pub const POPUP_OPACITY_DEFAULT: f32 = 0.55;
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const POPUP_OPACITY_MIN: f32 = 0.2;
-pub const POPUP_BLUR_DEFAULT: u8 = 3;
+/// The owner's 60 % (22/12); it was 3. lume-comp's popups' line of `OWN_STRENGTH`.
+pub const POPUP_BLUR_DEFAULT: u8 = 6;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
 /// How opaque a popup's card is, from settings.json, as lume-comp reads it
@@ -896,6 +898,31 @@ pub const ACCENT_TEXT_CONTRAST: f64 = 3.0;
 pub const GLASS_DARK_Y: f64 = 0.06;
 pub const GLASS_LIGHT_Y: f64 = 0.512;
 
+/// The least contrast (WCAG, 1 to 21) a label keeps on an accent fill (a
+/// button's): under it, it no longer reads. 2.5 is under white's on every
+/// factory swatch (the least, #FF7043, 2.74) and on the obsidian island's
+/// coral (2.79), which keep their white; a light accent (#FFD60A, 1.41) is
+/// over it with the dark text (11.9).
+pub const ON_ACCENT_CONTRAST: f64 = 2.5;
+
+/// WCAG's contrast between two colours, their alphas aside: 1 to 21.
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let y = |c: Color| luminance([c.r, c.g, c.b].map(|v| decode(f64::from(v))));
+    let (a, b) = (y(a), y(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// What is written on an `accent` fill: white, as ever, unless it falls
+/// under [`ON_ACCENT_CONTRAST`] there and the light theme's dark text reads
+/// better (a light accent). The other side of [`accent_text`], the accent
+/// written with: each leaves a colour that reads as it is. Only the island
+/// and its pill take it for now; [`Palette::fg_on_accent`] stays white, as
+/// it is also what is written on the danger red and on dark toolbars.
+pub fn on_accent(accent: Color) -> Color {
+    let white = contrast(Color::WHITE, accent);
+    if white < ON_ACCENT_CONTRAST && contrast(LIGHT_FG, accent) > white { LIGHT_FG } else { Color::WHITE }
+}
+
 /// `accent` as the colour of text (a «Scan», a link) on the popups' glass,
 /// the dark tone's (`dark`) or the light one's: its hue and its chroma in
 /// OKLCH, its lightness raised (dark) or lowered (light) as far as it takes
@@ -1095,11 +1122,13 @@ mod popup_material {
     }
 
     /// What is drawn outside the card stays a shadow for lume-comp, at the
-    /// approved 0.335 (under 0.228) and at any opacity Settings allows.
+    /// default (under 0.8 · 0.85 · 0.55 = 0.374; 0.228 at the 0.335 of 21/12)
+    /// and at any opacity Settings allows.
     #[test]
     fn nothing_outside_the_card_is_taken_for_card() {
-        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.8 * 0.85 * 0.335);
-        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < 0.228);
+        let taken = 0.8 * 0.85 * POPUP_OPACITY_DEFAULT;
+        assert!(popup_shadow_ceiling(POPUP_OPACITY_DEFAULT) < taken);
+        assert!(popup_shadow_ceiling(0.335) < 0.228);
         for op in [POPUP_OPACITY_MIN, POPUP_OPACITY_DEFAULT, 0.5, 1.0] {
             for tone in [0.0, 0.5, 1.0] {
                 let g = PopupGlass::new(op, tone);
@@ -1112,8 +1141,10 @@ mod popup_material {
             }
         }
         let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 0.0);
-        assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
+        assert!(g.wire.a < taken && g.contact.iter().all(|s| s.color.a < taken));
         let g = PopupGlass::new(POPUP_OPACITY_DEFAULT, 1.0);
+        assert!(g.wire.a < taken && g.contact.iter().all(|s| s.color.a < taken));
+        let g = PopupGlass::new(0.335, 1.0);
         assert!(g.wire.a < 0.228 && g.contact.iter().all(|s| s.color.a < 0.228));
     }
 
@@ -1379,6 +1410,31 @@ mod popup_material {
             assert_eq!(light.bg, Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335));
             let dark = PopupSurface::new(true, shell, true).under_material(Some(0.335));
             assert_eq!(dark.bg, Color::from_rgba(34.0 / 255.0, 34.0 / 255.0, 34.0 / 255.0, 0.335));
+        }
+    }
+
+    /// White stays on every factory swatch and on the obsidian coral; a light
+    /// accent takes the dark text, which reads. The palettes' fg_on_accent is
+    /// not this rule: it stays white, whatever the accent (it is written on
+    /// the danger red and on dark toolbars too).
+    #[test]
+    fn what_is_written_on_the_accent_reads_and_white_stays_where_it_did() {
+        let hex = |h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8);
+        let factory = [0x0088FF, 0x3E86BE, 0x009688, 0x4CAF50, 0xFF7043, 0xE53935, 0xE91E63, 0x7E57C2, 0x607D8B];
+        for h in factory.into_iter().chain([0xFF6B63, 0x077EE4, 0x4A2C82, 0x000000]) {
+            assert_eq!(on_accent(hex(h)), Color::WHITE, "#{h:06X}");
+        }
+        for h in [0xFFD60A, 0xFFEB3B, 0x5AC8FA, 0xFFFFFF] {
+            let ink = on_accent(hex(h));
+            assert_eq!(ink, LIGHT_FG, "#{h:06X}");
+            assert!(contrast(ink, hex(h)) >= ON_ACCENT_CONTRAST, "#{h:06X}");
+        }
+        assert!((contrast(Color::WHITE, Color::BLACK) - 21.0).abs() < 1e-3);
+        assert!((contrast(Color::WHITE, hex(0xFF7043)) - 2.74).abs() < 0.01);
+        for dark in [false, true] {
+            for h in [0xFFD60A, 0x077EE4, 0xFFFFFF] {
+                assert_eq!(Palette::new(dark, hex(h), 1.0).fg_on_accent, Color::WHITE, "#{h:06X}");
+            }
         }
     }
 }

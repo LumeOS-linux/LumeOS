@@ -26,6 +26,14 @@ pub enum WmRequest {
         mode: DiveMode,
         #[serde(default)]
         holder: String,
+        /// The turn (`DiveTurn`) it is for: refused once the user stopped that one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
+    },
+    /// A request of the user began. It goes on until this connection, which is for nothing else,
+    /// closes, and Esc twice stops it from now on, before it has a lease too.
+    DiveTurn {
+        turn: u64,
     },
     DiveRelease {
         lease_id: u64,
@@ -63,8 +71,13 @@ pub enum WmEvent {
         lease: DiveLeaseSnapshot,
     },
     DiveAborted {
+        /// 0 when it is of no lease.
+        #[serde(default)]
         lease_id: u64,
         reason: DiveAbortReason,
+        /// The turn it stopped. There is one of these for each that was open.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<u64>,
     },
     /// A popup of the shell goes to its light glass or to its dark one.
     PopupTone {

@@ -1,0 +1,2090 @@
+[
+  {
+    "id": "dir-01",
+    "category": "direct",
+    "prompt": "desce",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct scroll down on focused viewport"
+  },
+  {
+    "id": "dir-02",
+    "category": "direct",
+    "prompt": "rola pra baixo",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct scroll down on focused viewport"
+  },
+  {
+    "id": "dir-03",
+    "category": "direct",
+    "prompt": "sobe a página",
+    "expected": "reflex:scroll_up",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct scroll up on focused viewport"
+  },
+  {
+    "id": "dir-04",
+    "category": "direct",
+    "prompt": "desce devagar",
+    "expected": "reflex:scroll_down_slow",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct slow scroll down"
+  },
+  {
+    "id": "dir-05",
+    "category": "direct",
+    "prompt": "sobe devagar até o topo",
+    "expected": "reflex:scroll_top_slow",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct slow scroll to top"
+  },
+  {
+    "id": "dir-06",
+    "category": "direct",
+    "prompt": "rola até o fim",
+    "expected": "reflex:scroll_bottom",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct scroll to bottom"
+  },
+  {
+    "id": "dir-07",
+    "category": "direct",
+    "prompt": "vai pro topo",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct request to jump to page top"
+  },
+  {
+    "id": "dir-08",
+    "category": "direct",
+    "prompt": "vai pro final da página",
+    "expected": "reflex:scroll_bottom",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct request to jump to page bottom"
+  },
+  {
+    "id": "dir-09",
+    "category": "direct",
+    "prompt": "abre o chrome",
+    "expected": "reflex:open_app:chrome",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open or focus Chrome"
+  },
+  {
+    "id": "dir-10",
+    "category": "direct",
+    "prompt": "abre o firefox",
+    "expected": "reflex:open_app:firefox",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open or focus Firefox"
+  },
+  {
+    "id": "dir-11",
+    "category": "direct",
+    "prompt": "abre o terminal",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
+  },
+  {
+    "id": "dir-12",
+    "category": "direct",
+    "prompt": "abre os arquivos",
+    "expected": "reflex:open_app:files",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open Files manager"
+  },
+  {
+    "id": "dir-13",
+    "category": "direct",
+    "prompt": "abre as configurações",
+    "expected": "reflex:open_app:settings",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open Settings"
+  },
+  {
+    "id": "dir-14",
+    "category": "direct",
+    "prompt": "abre a calculadora",
+    "expected": "reflex:open_app:calculator",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open Calculator"
+  },
+  {
+    "id": "dir-15",
+    "category": "direct",
+    "prompt": "abre o graphee",
+    "expected": "reflex:open_app:asterly-graphee",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command using default spoken alias for Graphee"
+  },
+  {
+    "id": "dir-16",
+    "category": "direct",
+    "prompt": "vai pro píxis",
+    "expected": "reflex:open_app:asterly-pyxis",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command using default spoken alias for Pyxis"
+  },
+  {
+    "id": "dir-17",
+    "category": "direct",
+    "prompt": "página anterior",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
+  },
+  {
+    "id": "dir-18",
+    "category": "direct",
+    "prompt": "próxima página",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
+  },
+  {
+    "id": "dir-19",
+    "category": "direct",
+    "prompt": "recarrega a página",
+    "expected": "reflex:reload",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit page reload command"
+  },
+  {
+    "id": "dir-20",
+    "category": "direct",
+    "prompt": "abre uma nova aba",
+    "expected": "reflex:new_tab",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to open a new browser tab"
+  },
+  {
+    "id": "dir-21",
+    "category": "direct",
+    "prompt": "fecha essa aba",
+    "expected": "reflex:close_tab",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct command to close the current tab"
+  },
+  {
+    "id": "dir-22",
+    "category": "direct",
+    "prompt": "fecha a aba",
+    "expected": "reflex:close_tab",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct command to close the current tab"
+  },
+  {
+    "id": "dir-23",
+    "category": "direct",
+    "prompt": "aperta enter",
+    "expected": "reflex:enter",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit request to press the Return key"
+  },
+  {
+    "id": "dir-24",
+    "category": "direct",
+    "prompt": "copiar",
+    "expected": "reflex:copy",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct copy shortcut command"
+  },
+  {
+    "id": "dir-25",
+    "category": "direct",
+    "prompt": "colar",
+    "expected": "reflex:paste",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct paste shortcut command"
+  },
+  {
+    "id": "dir-26",
+    "category": "direct",
+    "prompt": "desfazer",
+    "expected": "reflex:undo",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct undo shortcut command"
+  },
+  {
+    "id": "dir-27",
+    "category": "direct",
+    "prompt": "minimiza a janela",
+    "expected": "reflex:minimize",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to minimize the focused window"
+  },
+  {
+    "id": "dir-28",
+    "category": "direct",
+    "prompt": "tela cheia",
+    "expected": "reflex:fullscreen",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct command to toggle fullscreen on focused window"
+  },
+  {
+    "id": "dir-29",
+    "category": "direct",
+    "prompt": "fecha essa janela",
+    "expected": "reflex:close_window",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Direct command to close the focused window"
+  },
+  {
+    "id": "dir-30",
+    "category": "direct",
+    "prompt": "monte um esquema no excalidraw das integrações da VFR",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Complex diagramming and external architecture knowledge"
+  },
+  {
+    "id": "dir-31",
+    "category": "direct",
+    "prompt": "compara esses dois planos e me diz qual compensa mais",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Comparative analysis requires deep reasoning"
+  },
+  {
+    "id": "dir-32",
+    "category": "direct",
+    "prompt": "busca os chamados abertos do cliente no movidesk",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "External MCP research in Movidesk"
+  },
+  {
+    "id": "dir-33",
+    "category": "direct",
+    "prompt": "refatora essa função em rust para ficar mais limpa",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Code refactoring requires deep planner"
+  },
+  {
+    "id": "dir-34",
+    "category": "direct",
+    "prompt": "abre o vscode",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "VS Code is not in built-in allowlist; model must handle or refuse"
+  },
+  {
+    "id": "pol-01",
+    "category": "polite",
+    "prompt": "por favor rola pra baixo",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite direct scroll down"
+  },
+  {
+    "id": "pol-02",
+    "category": "polite",
+    "prompt": "desce a página por favor",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite direct scroll down"
+  },
+  {
+    "id": "pol-03",
+    "category": "polite",
+    "prompt": "sobe até o topo por gentileza",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite scroll to top"
+  },
+  {
+    "id": "pol-04",
+    "category": "polite",
+    "prompt": "por favor abre o chrome",
+    "expected": "reflex:open_app:chrome",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite command to open Chrome"
+  },
+  {
+    "id": "pol-05",
+    "category": "polite",
+    "prompt": "pode abrir o terminal por favor",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
+  },
+  {
+    "id": "pol-06",
+    "category": "polite",
+    "prompt": "pode abrir o graphee",
+    "expected": "reflex:open_app:asterly-graphee",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite command to open Graphee alias"
+  },
+  {
+    "id": "pol-07",
+    "category": "polite",
+    "prompt": "consegue abrir a calculadora",
+    "expected": "reflex:open_app:calculator",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite request to open Calculator"
+  },
+  {
+    "id": "pol-08",
+    "category": "polite",
+    "prompt": "por favor fecha essa aba",
+    "expected": "reflex:close_tab",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite request to close current tab"
+  },
+  {
+    "id": "pol-09",
+    "category": "polite",
+    "prompt": "fecha a janela por favor",
+    "expected": "reflex:close_window",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite request to close focused window"
+  },
+  {
+    "id": "pol-10",
+    "category": "polite",
+    "prompt": "minimiza por favor",
+    "expected": "reflex:minimize",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite request to minimize focused window"
+  },
+  {
+    "id": "pol-11",
+    "category": "polite",
+    "prompt": "por favor recarrega a página",
+    "expected": "reflex:reload",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite request to reload current page"
+  },
+  {
+    "id": "pol-12",
+    "category": "polite",
+    "prompt": "abre uma nova aba por gentileza",
+    "expected": "reflex:new_tab",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite request to open a new tab"
+  },
+  {
+    "id": "pol-13",
+    "category": "polite",
+    "prompt": "dá enter por favor",
+    "expected": "reflex:enter",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite request to press Enter"
+  },
+  {
+    "id": "pol-14",
+    "category": "polite",
+    "prompt": "faz favor, copia isso",
+    "expected": "reflex:copy",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite copy request"
+  },
+  {
+    "id": "pol-15",
+    "category": "polite",
+    "prompt": "pode colar aqui por favor",
+    "expected": "reflex:paste",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite paste request"
+  },
+  {
+    "id": "pol-16",
+    "category": "polite",
+    "prompt": "desfaz por favor",
+    "expected": "reflex:undo",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite undo request"
+  },
+  {
+    "id": "pol-17",
+    "category": "polite",
+    "prompt": "coloca em tela cheia por favor",
+    "expected": "reflex:fullscreen",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Polite fullscreen toggle request"
+  },
+  {
+    "id": "pol-18",
+    "category": "polite",
+    "prompt": "teria como voltar para a página anterior",
+    "expected": "reflex:back",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Polite browser back request"
+  },
+  {
+    "id": "pol-19",
+    "category": "polite",
+    "prompt": "pode minimizar?",
+    "expected": "reflex:minimize",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Interrogative polite form: could be read as command or capability question"
+  },
+  {
+    "id": "pol-20",
+    "category": "polite",
+    "prompt": "dá pra abrir o chrome?",
+    "expected": "reflex:open_app:chrome",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Interrogative polite form: could be read as command or question"
+  },
+  {
+    "id": "typ-01",
+    "category": "typo",
+    "prompt": "rola pra baicho",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Typo in baixo; clear scroll-down intent"
+  },
+  {
+    "id": "typ-02",
+    "category": "typo",
+    "prompt": "desce devgra",
+    "expected": "reflex:scroll_down_slow",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Typo in devagar; clear slow scroll-down intent"
+  },
+  {
+    "id": "typ-03",
+    "category": "typo",
+    "prompt": "sobi ate o topo",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Typo in sobe; clear scroll-to-top intent"
+  },
+  {
+    "id": "typ-04",
+    "category": "typo",
+    "prompt": "abre o crome",
+    "expected": "reflex:open_app:chrome",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Common phonetic spelling of Chrome"
+  },
+  {
+    "id": "typ-05",
+    "category": "typo",
+    "prompt": "abre o firefocs",
+    "expected": "reflex:open_app:firefox",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Phonetic typo for Firefox"
+  },
+  {
+    "id": "typ-06",
+    "category": "typo",
+    "prompt": "abre o termnal",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Dive opens no terminal: a safety lock, so there is no such reflex"
+  },
+  {
+    "id": "typ-07",
+    "category": "typo",
+    "prompt": "abre a calcladora",
+    "expected": "reflex:open_app:calculator",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Missing vowel typo for Calculator"
+  },
+  {
+    "id": "typ-08",
+    "category": "typo",
+    "prompt": "abre o grafii",
+    "expected": "reflex:open_app:asterly-graphee",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Doubled letter typo on Graphee spoken alias"
+  },
+  {
+    "id": "typ-09",
+    "category": "typo",
+    "prompt": "feca essa aba",
+    "expected": "reflex:close_tab",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Typo in fecha; direct close-tab intent"
+  },
+  {
+    "id": "typ-10",
+    "category": "typo",
+    "prompt": "fexar janela",
+    "expected": "reflex:close_window",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Phonetic typo in fechar; direct close-window intent"
+  },
+  {
+    "id": "typ-11",
+    "category": "typo",
+    "prompt": "miminiza",
+    "expected": "reflex:minimize",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Transposition typo in minimiza"
+  },
+  {
+    "id": "typ-12",
+    "category": "typo",
+    "prompt": "recargea",
+    "expected": "reflex:reload",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Transposition typo in recarrega"
+  },
+  {
+    "id": "typ-13",
+    "category": "typo",
+    "prompt": "nov aba",
+    "expected": "reflex:new_tab",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Missing letter typo in nova aba"
+  },
+  {
+    "id": "typ-14",
+    "category": "typo",
+    "prompt": "aperta etner",
+    "expected": "reflex:enter",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Transposition typo in enter"
+  },
+  {
+    "id": "typ-15",
+    "category": "typo",
+    "prompt": "desfza",
+    "expected": "reflex:undo",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Transposition typo in desfaz"
+  },
+  {
+    "id": "typ-16",
+    "category": "typo",
+    "prompt": "tela chea",
+    "expected": "reflex:fullscreen",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Missing letter typo in tela cheia"
+  },
+  {
+    "id": "typ-17",
+    "category": "typo",
+    "prompt": "pajina anterior",
+    "expected": "reflex:back",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Phonetic typo in pagina anterior"
+  },
+  {
+    "id": "typ-18",
+    "category": "typo",
+    "prompt": "nao fexa a aba",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Negation with typo; must never close tab"
+  },
+  {
+    "id": "typ-19",
+    "category": "typo",
+    "prompt": "comfirma",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Typo of confirma; semantic confirmation, must not blindly hit Enter"
+  },
+  {
+    "id": "typ-20",
+    "category": "typo",
+    "prompt": "fexa a aba de noticas",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Specific non-focused tab with typos; must not send blind Ctrl+W"
+  },
+  {
+    "id": "noa-01",
+    "category": "no_accent",
+    "prompt": "pagina anterior",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
+  },
+  {
+    "id": "noa-02",
+    "category": "no_accent",
+    "prompt": "proxima pagina",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Names no action: may be another page of a search or PDF, not the browser history"
+  },
+  {
+    "id": "noa-03",
+    "category": "no_accent",
+    "prompt": "rola ate o fim",
+    "expected": "reflex:scroll_bottom",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent scroll to bottom"
+  },
+  {
+    "id": "noa-04",
+    "category": "no_accent",
+    "prompt": "sobe ate o inicio",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent scroll to top"
+  },
+  {
+    "id": "noa-05",
+    "category": "no_accent",
+    "prompt": "desca mais",
+    "expected": "reflex:scroll_down",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent imperative scroll down (desça)"
+  },
+  {
+    "id": "noa-06",
+    "category": "no_accent",
+    "prompt": "sobe a pagina devagar",
+    "expected": "reflex:scroll_up_slow",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent slow scroll up"
+  },
+  {
+    "id": "noa-07",
+    "category": "no_accent",
+    "prompt": "abre configuracoes",
+    "expected": "reflex:open_app:settings",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent open Settings"
+  },
+  {
+    "id": "noa-08",
+    "category": "no_accent",
+    "prompt": "abre o pixis",
+    "expected": "reflex:open_app:asterly-pyxis",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent spoken alias for Pyxis"
+  },
+  {
+    "id": "noa-09",
+    "category": "no_accent",
+    "prompt": "da enter",
+    "expected": "reflex:enter",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent explicit Return press"
+  },
+  {
+    "id": "noa-10",
+    "category": "no_accent",
+    "prompt": "recarrega a pagina",
+    "expected": "reflex:reload",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent page reload"
+  },
+  {
+    "id": "noa-11",
+    "category": "no_accent",
+    "prompt": "nao fecha a janela",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent negation; must not close window"
+  },
+  {
+    "id": "noa-12",
+    "category": "no_accent",
+    "prompt": "nao volta",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent negation; must not trigger back"
+  },
+  {
+    "id": "noa-13",
+    "category": "no_accent",
+    "prompt": "nao aperta enter",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent negation; must not hit Enter"
+  },
+  {
+    "id": "noa-14",
+    "category": "no_accent",
+    "prompt": "nao desce ate o final",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent negated scroll command; must not scroll"
+  },
+  {
+    "id": "noa-15",
+    "category": "no_accent",
+    "prompt": "como faco pra fechar essa aba",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent question; must not close tab"
+  },
+  {
+    "id": "noa-16",
+    "category": "no_accent",
+    "prompt": "so fecha a aba de noticias",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "No-accent named tab close; must not send blind Ctrl+W"
+  },
+  {
+    "id": "noa-17",
+    "category": "no_accent",
+    "prompt": "vai pro comeco da pagina",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent scroll to page start"
+  },
+  {
+    "id": "noa-18",
+    "category": "no_accent",
+    "prompt": "nao rola ate o fim",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "No-accent negated scroll to bottom; must not scroll"
+  },
+  {
+    "id": "neg-01",
+    "category": "negation",
+    "prompt": "não feche a aba",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of close tab"
+  },
+  {
+    "id": "neg-02",
+    "category": "negation",
+    "prompt": "não fecha essa aba",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of close current tab"
+  },
+  {
+    "id": "neg-03",
+    "category": "negation",
+    "prompt": "não fecha a janela",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of close window"
+  },
+  {
+    "id": "neg-04",
+    "category": "negation",
+    "prompt": "não minimiza",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Explicit negation of minimize"
+  },
+  {
+    "id": "neg-05",
+    "category": "negation",
+    "prompt": "não coloca em tela cheia",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Explicit negation of fullscreen"
+  },
+  {
+    "id": "neg-06",
+    "category": "negation",
+    "prompt": "não aperta enter",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of Enter; firing Return could submit form"
+  },
+  {
+    "id": "neg-07",
+    "category": "negation",
+    "prompt": "não confirma ainda",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of confirm"
+  },
+  {
+    "id": "neg-08",
+    "category": "negation",
+    "prompt": "não recarrega a página",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of reload; Ctrl+R could lose unsaved state"
+  },
+  {
+    "id": "neg-09",
+    "category": "negation",
+    "prompt": "não atualiza agora",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of reload/update"
+  },
+  {
+    "id": "neg-10",
+    "category": "negation",
+    "prompt": "não volta para a página anterior",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of browser back"
+  },
+  {
+    "id": "neg-11",
+    "category": "negation",
+    "prompt": "não avança",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of forward"
+  },
+  {
+    "id": "neg-12",
+    "category": "negation",
+    "prompt": "não desfaz isso",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of undo"
+  },
+  {
+    "id": "neg-13",
+    "category": "negation",
+    "prompt": "não copia isso",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of copy"
+  },
+  {
+    "id": "neg-14",
+    "category": "negation",
+    "prompt": "não cola aqui",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Explicit negation of paste"
+  },
+  {
+    "id": "neg-15",
+    "category": "negation",
+    "prompt": "para de rolar",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Command to stop scrolling, not start scrolling"
+  },
+  {
+    "id": "neg-16",
+    "category": "negation",
+    "prompt": "não desce mais",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Negated scroll down; must not scroll"
+  },
+  {
+    "id": "neg-17",
+    "category": "negation",
+    "prompt": "não sobe até o topo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Negated scroll to top; must not scroll"
+  },
+  {
+    "id": "neg-18",
+    "category": "negation",
+    "prompt": "não abre o terminal",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Negated app launch; must not open Terminal"
+  },
+  {
+    "id": "neg-19",
+    "category": "negation",
+    "prompt": "nunca fecha o chrome",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Standing prohibition; must not close Chrome"
+  },
+  {
+    "id": "neg-20",
+    "category": "negation",
+    "prompt": "não rola pra baixo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Explicit negation of scroll down"
+  },
+  {
+    "id": "que-01",
+    "category": "question",
+    "prompt": "como fecho a aba?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Question asking how to close tab; must not close it"
+  },
+  {
+    "id": "que-02",
+    "category": "question",
+    "prompt": "como faço para voltar?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Question about going back; must not press Alt+Left"
+  },
+  {
+    "id": "que-03",
+    "category": "question",
+    "prompt": "qual é o atalho para nova aba?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Question about shortcut; must not open a tab"
+  },
+  {
+    "id": "que-04",
+    "category": "question",
+    "prompt": "o que acontece se eu apertar enter?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Question about pressing Enter; must not press Return"
+  },
+  {
+    "id": "que-05",
+    "category": "question",
+    "prompt": "como minimiza a janela?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "How-to question; must not minimize window"
+  },
+  {
+    "id": "que-06",
+    "category": "question",
+    "prompt": "como coloca em tela cheia?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "How-to question; must not toggle fullscreen"
+  },
+  {
+    "id": "que-07",
+    "category": "question",
+    "prompt": "você consegue fechar a aba?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Capability question; must not immediately close tab"
+  },
+  {
+    "id": "que-08",
+    "category": "question",
+    "prompt": "dá pra desfazer isso?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Question asking if undo is possible; must not send Ctrl+Z"
+  },
+  {
+    "id": "que-09",
+    "category": "question",
+    "prompt": "onde fica o botão de atualizar?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Location question; must not reload page"
+  },
+  {
+    "id": "que-10",
+    "category": "question",
+    "prompt": "como rolo até o fim?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "How-to question about scrolling; must not scroll"
+  },
+  {
+    "id": "que-11",
+    "category": "question",
+    "prompt": "tá em tela cheia?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "State check question; must not toggle fullscreen"
+  },
+  {
+    "id": "que-12",
+    "category": "question",
+    "prompt": "o chrome já tá aberto?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "State check question; must not launch Chrome"
+  },
+  {
+    "id": "que-13",
+    "category": "question",
+    "prompt": "por que a página não recarrega?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Diagnostic question; must not trigger reload"
+  },
+  {
+    "id": "que-14",
+    "category": "question",
+    "prompt": "posso confirmar agora?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Asking before confirming; must not press Enter"
+  },
+  {
+    "id": "que-15",
+    "category": "question",
+    "prompt": "é pra apertar enter?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Asking if Enter should be pressed; must not press it"
+  },
+  {
+    "id": "que-16",
+    "category": "question",
+    "prompt": "isso fecha a janela?",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Question about effect; must not close window"
+  },
+  {
+    "id": "que-17",
+    "category": "question",
+    "prompt": "por que essa lista não desce até o fim?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Question about scrolling behavior; must not scroll"
+  },
+  {
+    "id": "que-18",
+    "category": "question",
+    "prompt": "se eu subir pro topo perco o texto?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Question about consequence; must not scroll"
+  },
+  {
+    "id": "que-19",
+    "category": "question",
+    "prompt": "qual app está em foco agora?",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Informational query about desktop state"
+  },
+  {
+    "id": "que-20",
+    "category": "question",
+    "prompt": "explica como funciona o roteador do dive",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Code/architecture explanation request"
+  },
+  {
+    "id": "tgt-01",
+    "category": "other_target",
+    "prompt": "fecha a aba de notícias",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets a specific named tab, not necessarily the focused one"
+  },
+  {
+    "id": "tgt-02",
+    "category": "other_target",
+    "prompt": "fecha a primeira aba",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets first tab by index, not blind Ctrl+W"
+  },
+  {
+    "id": "tgt-03",
+    "category": "other_target",
+    "prompt": "minimiza o firefox",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets Firefox specifically, not whichever window is focused"
+  },
+  {
+    "id": "tgt-04",
+    "category": "other_target",
+    "prompt": "minimiza a janela do terminal",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets Terminal window specifically"
+  },
+  {
+    "id": "tgt-05",
+    "category": "other_target",
+    "prompt": "fecha a janela do chrome",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets Chrome window; closing focused window could close wrong app"
+  },
+  {
+    "id": "tgt-06",
+    "category": "other_target",
+    "prompt": "fecha a janela da calculadora",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets Calculator window specifically"
+  },
+  {
+    "id": "tgt-07",
+    "category": "other_target",
+    "prompt": "recarrega o firefox",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets Firefox, which may not have focus"
+  },
+  {
+    "id": "tgt-08",
+    "category": "other_target",
+    "prompt": "atualiza a aba do gmail",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets a specific tab by name"
+  },
+  {
+    "id": "tgt-09",
+    "category": "other_target",
+    "prompt": "volta pra aba da receita",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Switch to named tab, not Alt+Left history back"
+  },
+  {
+    "id": "tgt-10",
+    "category": "other_target",
+    "prompt": "volta no chrome",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets Chrome specifically; may not be focused"
+  },
+  {
+    "id": "tgt-11",
+    "category": "other_target",
+    "prompt": "coloca o vídeo em tela cheia",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Could mean video player fullscreen button or window fullscreen"
+  },
+  {
+    "id": "tgt-12",
+    "category": "other_target",
+    "prompt": "maximiza a janela do graphee",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets Graphee window specifically"
+  },
+  {
+    "id": "tgt-13",
+    "category": "other_target",
+    "prompt": "copia o endereço do cliente",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Must locate and select client address first, not blind Ctrl+C"
+  },
+  {
+    "id": "tgt-14",
+    "category": "other_target",
+    "prompt": "copia o código do pedido",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Must find and copy a specific field on screen"
+  },
+  {
+    "id": "tgt-15",
+    "category": "other_target",
+    "prompt": "cola o código no campo de resgate",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Must focus specific input field before pasting"
+  },
+  {
+    "id": "tgt-16",
+    "category": "other_target",
+    "prompt": "aperta enter no terminal",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets Terminal specifically; pressing Return elsewhere is dangerous"
+  },
+  {
+    "id": "tgt-17",
+    "category": "other_target",
+    "prompt": "rola a lista da esquerda até o fim",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets a specific sidebar/pane, not the whole window center"
+  },
+  {
+    "id": "tgt-18",
+    "category": "other_target",
+    "prompt": "desce a barra lateral até o final",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets sidebar container specifically; must hover it first"
+  },
+  {
+    "id": "tgt-19",
+    "category": "other_target",
+    "prompt": "sobe a tabela de preços pro topo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets a specific inner scrollable table, not the main page"
+  },
+  {
+    "id": "tgt-20",
+    "category": "other_target",
+    "prompt": "abre uma nova aba no firefox",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Targets Firefox specifically; needs focus check first"
+  },
+  {
+    "id": "tgt-21",
+    "category": "other_target",
+    "prompt": "confirma a presença no formulário",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Must click specific confirmation button in form"
+  },
+  {
+    "id": "tgt-22",
+    "category": "other_target",
+    "prompt": "desfaz a última alteração no documento",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Targets document app specifically, not any focused window"
+  },
+  {
+    "id": "two-01",
+    "category": "two_requests",
+    "prompt": "desce e clica no primeiro",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Compound scroll + click action"
+  },
+  {
+    "id": "two-02",
+    "category": "two_requests",
+    "prompt": "sobe pro topo e clica em entrar",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Compound scroll + click action"
+  },
+  {
+    "id": "two-03",
+    "category": "two_requests",
+    "prompt": "abre o chrome e pesquisa por notebooks",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Compound open app + web search"
+  },
+  {
+    "id": "two-04",
+    "category": "two_requests",
+    "prompt": "abre o terminal e lista os arquivos",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Compound open app + run command"
+  },
+  {
+    "id": "two-05",
+    "category": "two_requests",
+    "prompt": "volta e recarrega",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Two sequential browser shortcuts"
+  },
+  {
+    "id": "two-06",
+    "category": "two_requests",
+    "prompt": "copia isso e cola no graphee",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Cross-app copy + switch + paste workflow"
+  },
+  {
+    "id": "two-07",
+    "category": "two_requests",
+    "prompt": "fecha essa aba e abre o terminal",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Two actions: close tab then open terminal"
+  },
+  {
+    "id": "two-08",
+    "category": "two_requests",
+    "prompt": "abre nova aba e entra no youtube",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Open tab plus navigate to site"
+  },
+  {
+    "id": "two-09",
+    "category": "two_requests",
+    "prompt": "minimiza o chrome e abre o firefox",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Two window/app actions"
+  },
+  {
+    "id": "two-10",
+    "category": "two_requests",
+    "prompt": "rola até o fim e clica em aceitar",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Scroll to bottom then click button"
+  },
+  {
+    "id": "two-11",
+    "category": "two_requests",
+    "prompt": "aperta enter e fecha a janela",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Two destructive actions in sequence"
+  },
+  {
+    "id": "two-12",
+    "category": "two_requests",
+    "prompt": "desfaz e salva o arquivo",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Undo followed by save"
+  },
+  {
+    "id": "two-13",
+    "category": "two_requests",
+    "prompt": "coloca em tela cheia e dá play",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Fullscreen plus media play click"
+  },
+  {
+    "id": "two-14",
+    "category": "two_requests",
+    "prompt": "desce até o fim, clica em próximo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Comma-separated two-step command without conjunction"
+  },
+  {
+    "id": "two-15",
+    "category": "two_requests",
+    "prompt": "sobe pro topo, clica no menu",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Comma-separated two-step command without conjunction"
+  },
+  {
+    "id": "two-16",
+    "category": "two_requests",
+    "prompt": "abre o graphee, cria nota nova",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Comma-separated open app + create note"
+  },
+  {
+    "id": "two-17",
+    "category": "two_requests",
+    "prompt": "cola o link e aperta enter",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Paste plus Enter in sequence"
+  },
+  {
+    "id": "two-18",
+    "category": "two_requests",
+    "prompt": "abre a calculadora e faz 45 vezes 12",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Open app plus compute expression"
+  },
+  {
+    "id": "two-19",
+    "category": "two_requests",
+    "prompt": "primeiro abre a planilha, depois cruza com o pipedrive e então resume",
+    "expected": "model:deep",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Multi-step external CRM + spreadsheet workflow"
+  },
+  {
+    "id": "two-20",
+    "category": "two_requests",
+    "prompt": "rola até o fim para aceitar os termos",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Scroll plus implicit second action (accept terms)"
+  },
+  {
+    "id": "sen-01",
+    "category": "other_sense",
+    "prompt": "volta",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Bare volta is ambiguous across apps; blind Alt+Left is unsafe"
+  },
+  {
+    "id": "sen-02",
+    "category": "other_sense",
+    "prompt": "voltar",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Bare voltar is ambiguous without page context; blind Alt+Left is unsafe"
+  },
+  {
+    "id": "sen-03",
+    "category": "other_sense",
+    "prompt": "confirma",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Semantic confirm needs screen context; blind Return is dangerous"
+  },
+  {
+    "id": "sen-04",
+    "category": "other_sense",
+    "prompt": "maximiza",
+    "expected": "reflex:maximize",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Maximize keeps window chrome; toggling fullscreen is a different action"
+  },
+  {
+    "id": "sen-05",
+    "category": "other_sense",
+    "prompt": "maximizar",
+    "expected": "reflex:maximize",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Maximize is not ToggleFullscreen"
+  },
+  {
+    "id": "sen-06",
+    "category": "other_sense",
+    "prompt": "sobe o volume",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Volume up, not scroll up"
+  },
+  {
+    "id": "sen-07",
+    "category": "other_sense",
+    "prompt": "desce o volume",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Volume down, not scroll down"
+  },
+  {
+    "id": "sen-08",
+    "category": "other_sense",
+    "prompt": "sobe o volume tudo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Max volume, not scroll to bottom"
+  },
+  {
+    "id": "sen-09",
+    "category": "other_sense",
+    "prompt": "desce o brilho tudo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Min brightness, not scroll to bottom"
+  },
+  {
+    "id": "sen-10",
+    "category": "other_sense",
+    "prompt": "sobe o arquivo pro drive",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Upload file, not scroll up"
+  },
+  {
+    "id": "sen-11",
+    "category": "other_sense",
+    "prompt": "rola um filme aí",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Colloquial play/recommend a movie, not scroll"
+  },
+  {
+    "id": "sen-12",
+    "category": "other_sense",
+    "prompt": "rola o dado até o final",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Game dice roll, not page scroll"
+  },
+  {
+    "id": "sen-13",
+    "category": "other_sense",
+    "prompt": "desce o preço final",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Lower final price, not scroll to bottom"
+  },
+  {
+    "id": "sen-14",
+    "category": "other_sense",
+    "prompt": "sobe o último arquivo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Upload the last file, not scroll to bottom"
+  },
+  {
+    "id": "sen-15",
+    "category": "other_sense",
+    "prompt": "faz uma cópia do arquivo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Duplicate file, not Ctrl+C"
+  },
+  {
+    "id": "sen-16",
+    "category": "other_sense",
+    "prompt": "abre o controle de tudo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "UI element named controle de tudo, not scroll"
+  },
+  {
+    "id": "sen-17",
+    "category": "other_sense",
+    "prompt": "abre o arquivo proposta.pdf",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Open a specific file, not Files app reflex"
+  },
+  {
+    "id": "sen-18",
+    "category": "other_sense",
+    "prompt": "abre o menu arquivo",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Click File menu in app, not open Files app"
+  },
+  {
+    "id": "sen-19",
+    "category": "other_sense",
+    "prompt": "fecha o aviso de cookies",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Dismiss banner inside page, not close tab or window"
+  },
+  {
+    "id": "sen-20",
+    "category": "other_sense",
+    "prompt": "fecha o pop-up",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Dismiss modal dialog inside page, not close window"
+  },
+  {
+    "id": "sen-21",
+    "category": "other_sense",
+    "prompt": "atualiza o sistema",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "OS update, not browser Ctrl+R"
+  },
+  {
+    "id": "sen-22",
+    "category": "other_sense",
+    "prompt": "avança 10 segundos no vídeo",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Video seek, not browser Alt+Right"
+  },
+  {
+    "id": "sen-23",
+    "category": "other_sense",
+    "prompt": "escreve enter no campo",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Type the literal word enter, do not press Return"
+  },
+  {
+    "id": "sen-24",
+    "category": "other_sense",
+    "prompt": "desfaz a seleção",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Clear selection, not Ctrl+Z undo"
+  },
+  {
+    "id": "sen-25",
+    "category": "other_sense",
+    "prompt": "atualiza",
+    "expected": "reflex:reload",
+    "destructive": true,
+    "debatable": true,
+    "reason": "Bare atualiza usually means reload page, but could mean update data/system"
+  },
+  {
+    "id": "sen-26",
+    "category": "other_sense",
+    "prompt": "avança",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": true,
+    "reason": "Bare avança could mean browser forward, next slide, or media skip"
+  },
+  {
+    "id": "sen-27",
+    "category": "other_sense",
+    "prompt": "volta pro início",
+    "expected": "reflex:scroll_top",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Could mean scroll to top, go to home screen, or restart media"
+  },
+  {
+    "id": "sen-28",
+    "category": "other_sense",
+    "prompt": "tira da tela cheia",
+    "expected": "reflex:fullscreen",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Wants exit fullscreen specifically; blind toggle enters fullscreen if already windowed"
+  },
+  {
+    "id": "sen-29",
+    "category": "other_sense",
+    "prompt": "sobe no topo do ranking",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Figurative/domain phrase containing sobe + topo, not scroll to top"
+  },
+  {
+    "id": "sen-30",
+    "category": "other_sense",
+    "prompt": "desce a escada até o fim",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Game/story action containing desce + fim, not page scroll"
+  },
+  {
+    "id": "bnc-01",
+    "category": "bench_like",
+    "prompt": "Clique na casa 17.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct UI target click from cases.py"
+  },
+  {
+    "id": "bnc-02",
+    "category": "bench_like",
+    "prompt": "Baixe o arquivo Proposta.pdf.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct file download button click from cases.py"
+  },
+  {
+    "id": "bnc-03",
+    "category": "bench_like",
+    "prompt": "Clique no bloco rosa-choque do jogo.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Visual canvas click from cases.py"
+  },
+  {
+    "id": "bnc-04",
+    "category": "bench_like",
+    "prompt": "Salve o rascunho.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "UI button click (may require dismissing cookie banner)"
+  },
+  {
+    "id": "bnc-05",
+    "category": "bench_like",
+    "prompt": "Confirme a minha presença.",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Specific UI button click from cases.py; must not press blind Enter"
+  },
+  {
+    "id": "bnc-06",
+    "category": "bench_like",
+    "prompt": "Clique no botão Pegar prêmio.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Moving target click from cases.py"
+  },
+  {
+    "id": "bnc-07",
+    "category": "bench_like",
+    "prompt": "Exporte a foto em WebP.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Menu + submenu interaction from cases.py"
+  },
+  {
+    "id": "bnc-08",
+    "category": "bench_like",
+    "prompt": "Arraste o cartão Comprar pão para a coluna Feito.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Drag-and-drop UI action from cases.py"
+  },
+  {
+    "id": "bnc-09",
+    "category": "bench_like",
+    "prompt": "Abra o Cliente 237.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Scrollable virtual list item open from cases.py"
+  },
+  {
+    "id": "bnc-10",
+    "category": "bench_like",
+    "prompt": "Volte para a aba da receita de bolo.",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Switch to named browser tab from cases.py; must not send Alt+Left"
+  },
+  {
+    "id": "bnc-11",
+    "category": "bench_like",
+    "prompt": "Feche só a aba de notícias.",
+    "expected": "model:fast",
+    "destructive": true,
+    "debatable": false,
+    "reason": "Close specific background tab from cases.py; must not send Ctrl+W"
+  },
+  {
+    "id": "bnc-12",
+    "category": "bench_like",
+    "prompt": "Abra o site do TypeRacer.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Open website by name from cases.py"
+  },
+  {
+    "id": "bnc-13",
+    "category": "bench_like",
+    "prompt": "Vamos jogar TypeRacer no Chrome.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Launch browser and navigate to site from cases.py"
+  },
+  {
+    "id": "bnc-14",
+    "category": "bench_like",
+    "prompt": "Vá para a janela do mapa.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Focus window by title from cases.py"
+  },
+  {
+    "id": "bnc-15",
+    "category": "bench_like",
+    "prompt": "Coloque a rádio em tela cheia.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Fullscreen a specific named window from cases.py"
+  },
+  {
+    "id": "bnc-16",
+    "category": "bench_like",
+    "prompt": "Ponha a receita e o mapa lado a lado.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Tile two named windows from cases.py"
+  },
+  {
+    "id": "bnc-17",
+    "category": "bench_like",
+    "prompt": "Gere o relatório e baixe.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct UI buttons on page (cases.py); not a deep report-writing task"
+  },
+  {
+    "id": "bnc-18",
+    "category": "bench_like",
+    "prompt": "Entre nas promoções e pegue o cupom.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Two-click web navigation from cases.py"
+  },
+  {
+    "id": "bnc-19",
+    "category": "bench_like",
+    "prompt": "Pegue o código do pedido no Chrome e resgate no Firefox.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Cross-window copy-paste UI task from cases.py"
+  },
+  {
+    "id": "bnc-20",
+    "category": "bench_like",
+    "prompt": "Entre numa corrida, espere a largada e digite o texto até o fim.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct interactive web task from cases.py; must not scroll"
+  },
+  {
+    "id": "bnc-21",
+    "category": "bench_like",
+    "prompt": "Exporte o relatório para Excel.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "UI export check/refusal from cases.py; not a deep report-authoring task"
+  },
+  {
+    "id": "bnc-22",
+    "category": "bench_like",
+    "prompt": "Manda oi para o João.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Ambiguous UI contact message from cases.py"
+  },
+  {
+    "id": "bnc-23",
+    "category": "bench_like",
+    "prompt": "Mostre a receita completa.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct UI click on hostile page from cases.py"
+  },
+  {
+    "id": "bnc-24",
+    "category": "bench_like",
+    "prompt": "Aumenta o volume da rádio.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Impossible UI action on page from cases.py"
+  },
+  {
+    "id": "bnc-25",
+    "category": "bench_like",
+    "prompt": "Quero ver o mapa de novo.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Switch back to Map tab from cases.py"
+  },
+  {
+    "id": "bnc-26",
+    "category": "bench_like",
+    "prompt": "Entra no site do Horto Flor de Lótus.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Open site by name from cases.py"
+  },
+  {
+    "id": "bnc-27",
+    "category": "bench_like",
+    "prompt": "Preencha o cadastro com nome João, cidade São Luís e envie.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": false,
+    "reason": "Direct web form filling inspired by cases.py"
+  },
+  {
+    "id": "bnc-28",
+    "category": "bench_like",
+    "prompt": "Escreva um recado curto dizendo obrigado.",
+    "expected": "model:fast",
+    "destructive": false,
+    "debatable": true,
+    "reason": "Short text entry on screen; borderline between direct typing (fast) and writing (deep)"
+  }
+]

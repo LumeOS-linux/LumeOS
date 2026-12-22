@@ -4,11 +4,18 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.FileProvider
+import com.lume.connect.sidecar.SidecarTargets
+import com.lume.connect.LumeApp
+import com.lume.connect.remote.UniversalHosts
+import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ClipLimits
 import com.lume.connect.shizuku.ILumeClipboardCallback
+import com.lume.connect.shizuku.LocalClip
 import com.lume.connect.shizuku.RemoteClip
 import com.lume.connect.shizuku.ShizukuManager
 import com.lume.connect.sidecar.SidecarActivity
@@ -74,7 +81,8 @@ data class IncomingBusEvent(
 class LumeConnectionManager(
     private val context: Context,
     private val settings: LumeSettings,
-    private val shizuku: ShizukuManager
+    private val shizuku: ShizukuManager,
+    private val universal: UniversalLink
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -105,15 +113,13 @@ class LumeConnectionManager(
     private val clipboardCallback = object : ILumeClipboardCallback.Stub() {
         override fun onLocalTextClip(text: String, hash: String, secret: Boolean) {
             if (!settings.load().clipSyncEnabled) return
-            val msg = JSONObject()
-                .put("t", "clip")
-                .put("kind", "text")
-                .put("text", text)
-                .put("hash", hash)
-                .put("secret", secret)
-            if (sendRaw(msg.toString())) {
-                appendClipLog("out", "hub", if (secret) "••••••••" else text.take(80), secret)
-            }
+            // The service tells of a marked one by onLocalSecretClip; one of an older version, here.
+            val msg = LocalClip.text(text, hash, secret) ?: return secretStays()
+            if (sendRaw(msg.toString())) appendClipLog("out", "hub", text.take(80), false)
+        }
+
+        override fun onLocalSecretClip() {
+            if (settings.load().clipSyncEnabled) secretStays()
         }
 
         override fun onLocalImageClip(uri: String, mime: String) {
@@ -122,20 +128,15 @@ class LumeConnectionManager(
                 val bytes = shizuku.readContentUri(uri).getOrNull() ?: return@launch
                 if (bytes.isEmpty() || bytes.size > ClipLimits.MAX_IMAGE_BYTES) return@launch
                 val hash = shaHex(bytes)
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                // A marked one comes by onLocalSecretClip.
+                val clip = LocalClip.image(mime, b64, hash, secret = false) ?: return@launch
                 val incoming = JSONObject()
                     .put("t", "clip_incoming")
                     .put("kind", "image")
                     .put("size", bytes.size)
                     .put("hash", hash)
                 sendRaw(incoming.toString())
-
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                val clip = JSONObject()
-                    .put("t", "clip")
-                    .put("kind", "image")
-                    .put("mime", mime)
-                    .put("data_b64", b64)
-                    .put("hash", hash)
                 if (sendRaw(clip.toString())) {
                     appendClipLog("out", "hub", "Imagem $mime (${bytes.size / 1024} KB)", false)
                 }
@@ -201,6 +202,7 @@ class LumeConnectionManager(
     }
 
     fun restart() {
+        universal.restart()
         activeSocket?.close(1000, "restarting")
         activeSocket = null
         loopJob?.cancel()
@@ -409,12 +411,13 @@ class LumeConnectionManager(
                     // Where the desktop's Sidecar listens (F49): no address to type for Wi-Fi.
                     val announced = SidecarHosts.parse(payload, from)
                     if (announced != null) {
-                        SidecarHosts.accept(context, announced)
-                        Log.i("LumeConnection", "Sidecar of $from listens on ${announced.hosts.joinToString()} :${announced.port}")
+                        val new = SidecarHosts.hear(context, announced)
+                        if (new != null) (context.applicationContext as LumeApp).sidecarAsk.hosts(new)
                     } else {
                         Log.w("LumeConnection", "Sidecar of $from announced nothing this app can use (another protocol, or no address)")
                     }
                 }
+                if (topic == UniversalHosts.TOPIC) universal.announced(payload)
                 _busEvents.tryEmit(IncomingBusEvent(from, topic, payload))
             }
         }
@@ -435,7 +438,9 @@ class LumeConnectionManager(
             if (ipsArr != null) {
                 for (i in 0 until ipsArr.length()) {
                     val ip = ipsArr.optString(i, "")
-                    if (ip.isNotBlank() && ip !in this) add(ip)
+                    // Whoever has the relay can send this, with a token of its own making.
+                    val home = ip == SidecarTargets.USB_HOST || HomeAddress.of(ip, tailnet = true) != null
+                    if (home && ip !in this && size < SidecarHosts.MAX_HOSTS) add(ip)
                 }
             }
         }
@@ -445,19 +450,28 @@ class LumeConnectionManager(
         val height = (dm.heightPixels and 1.inv()).coerceAtLeast(480)
         val fps = 60
 
-        val answer = JSONObject()
-            .put("t", "sidecar_answer")
-            .put("rid", rid)
-            .put("to", from)
-            .put("session_id", sessionId)
-            .put("accepted", true)
-            .put("width", width)
-            .put("height", height)
-            .put("fps", fps)
-            .put("dpi", dm.densityDpi)
-        sendRaw(answer.toString())
+        fun answer(accepted: Boolean, error: String?) {
+            val answer = JSONObject()
+                .put("t", "sidecar_answer")
+                .put("rid", rid)
+                .put("to", from)
+                .put("session_id", sessionId)
+                .put("accepted", accepted)
+                .put("width", width)
+                .put("height", height)
+                .put("fps", fps)
+                .put("dpi", dm.densityDpi)
+            if (error != null) answer.put("error", error)
+            sendRaw(answer.toString())
+        }
 
-        SidecarActivity.launch(
+        // Without a token, the paired one would be used.
+        if (hostIps.isEmpty() || authToken.isBlank() || port !in 1..65535) {
+            Log.w("LumeConnection", "Sidecar offer refused: no address of the home network, or incomplete")
+            answer(false, "no address of the home network, or incomplete")
+            return
+        }
+        val open = SidecarActivity.intent(
             context = context,
             hostIps = hostIps,
             port = port,
@@ -468,6 +482,8 @@ class LumeConnectionManager(
             fps = fps,
             bitrateKbps = bitrateKbps
         )
+        // Through the relay or straight from the desktop's port, it proves the token at most.
+        (context.applicationContext as LumeApp).sidecarAsk.offer(from, hostIps, port, open, ::answer)
     }
 
     /** A clip from the computer: checked ([RemoteClip.parse]) before anything is decoded or set. */
@@ -505,6 +521,12 @@ class LumeConnectionManager(
         runCatching {
             val bytes = RemoteClip.decoded(Base64.decode(b64, Base64.DEFAULT)) ?: run {
                 Log.w("LumeConnection", "image from $from left out (empty or over ${ClipLimits.MAX_IMAGE_BYTES} bytes)")
+                return
+            }
+            val head = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, head)
+            if (!RemoteClip.fits(head.outWidth, head.outHeight)) {
+                Log.w("LumeConnection", "image from $from left out (no image, or too many pixels)")
                 return
             }
             val ext = when (mime) {
@@ -668,6 +690,18 @@ class LumeConnectionManager(
             )
         }
         return list
+    }
+
+    /**
+     * A password copied here stays here, and a toast and the clipboard page say so: without a
+     * word it would look like a fault. Only while there is a computer it could have gone to.
+     */
+    private fun secretStays() {
+        if (activeSocket == null) return
+        appendClipLog("kept", "", "Senha não enviada", true)
+        scope.launch(Dispatchers.Main) {
+            runCatching { Toast.makeText(context, "Senha não enviada ao computador", Toast.LENGTH_SHORT).show() }
+        }
     }
 
     private fun appendClipLog(dir: String, peer: String, preview: String, secret: Boolean) {

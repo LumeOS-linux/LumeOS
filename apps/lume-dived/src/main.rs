@@ -4,21 +4,29 @@
 mod actions;
 mod aim;
 mod brain;
+mod brake;
 mod capture;
 mod daemon;
 mod ears;
 mod eleven_realtime;
 mod engine;
 mod glide;
-mod input_fallback;
 mod look;
 mod mcp_server;
+mod model_cli;
 mod open;
+mod peer;
 mod review;
 mod router;
 mod scene;
 mod scribe;
+mod session;
+#[cfg(test)]
+mod sources;
 mod speaker;
+mod terminals;
+mod times;
+mod switch;
 mod trace;
 mod tray;
 mod usage;
@@ -27,17 +35,18 @@ mod worker_pool;
 
 use lume_dive_core::config::DiveEngine;
 use lume_dive_core::overlay::{OverlayColor, OverlayItem};
-use lume_dive_core::paths::socket_path;
 use lume_dive_core::protocol::ClientRequest;
 use lume_wm::DiveMode;
 
 const USAGE: &str = "lume-dived                     run the daemon
-  --prompt \"<text>\" [--mode guide|act] [--engine gemini|claude]
+  --prompt \"<text>\" [--mode guide] [--engine gemini|claude]
+                               `--mode guide` only looks; only the HUD lets Dive act
   --voice-toggle               start or stop listening
   --stop                       stop the current turn
   --scene [--check]            what Dive can click in the focused window (sends no input)
   --trace [N]                  last N turns, step by step
   --stats [DAYS]               latency and aim numbers
+  --times [DAYS]               where the time of typed requests goes, in numbers only
   --review [N]                 judge the last N turns and rank what went wrong
   --demo-overlay               draw sample guides on screen
   --mcp                        MCP server over stdio";
@@ -60,6 +69,15 @@ async fn main() {
         trace::print_stats(days);
         return;
     }
+    if let Some(days) = number_after("--times", 7) {
+        print!("{}", times::table(&trace::read_events(days)));
+        return;
+    }
+    // `--review` sends turns to a model and `--scene` reads the screen, without the daemon.
+    if args.iter().any(|a| a == "--review" || a == "--scene") && !session::config().enabled {
+        eprintln!("{}", switch::OFF);
+        std::process::exit(1);
+    }
     if let Some(turns) = number_after("--review", 10) {
         if let Err(err) = review::review_recent(turns).await {
             eprintln!("review failed: {err}");
@@ -81,7 +99,7 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--stop") {
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::Stop).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::Stop).await {
             Ok(_) => println!("Stopped."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -92,7 +110,7 @@ async fn main() {
     }
 
     if args.iter().any(|a| a == "--voice-toggle") {
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::VoiceToggle).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::VoiceToggle).await {
             Ok(_) => println!("Toggled ElevenLabs voice."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -141,7 +159,7 @@ async fn main() {
                 ttl_ms: 8000,
             },
         ];
-        match mcp_server::daemon_request(&socket_path(), &ClientRequest::OverlayAdd { items }).await {
+        match mcp_server::daemon_request(&session::daemon_socket(), &ClientRequest::OverlayAdd { items }).await {
             Ok(_) => println!("Sent demo click-through overlay."),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -153,7 +171,7 @@ async fn main() {
 
     if let Some(idx) = args.iter().position(|a| a == "--prompt") {
         let Some(text) = args.get(idx + 1).cloned() else {
-            eprintln!("Usage: lume-dived --prompt \"<text>\" [--mode guide|act] [--engine gemini|claude]");
+            eprintln!("Usage: lume-dived --prompt \"<text>\" [--mode guide] [--engine gemini|claude]");
             std::process::exit(2);
         };
         let mode = args
@@ -175,7 +193,7 @@ async fn main() {
                 _ => None,
             });
         match mcp_server::daemon_request(
-            &socket_path(),
+            &session::daemon_socket(),
             &ClientRequest::Prompt { text, mode, engine },
         )
         .await
@@ -205,7 +223,7 @@ async fn main() {
 /// `lume-dived --scene [--check]`: shows what Dive can click in the focused window. With
 /// `--check`, also asks the app what is really under every visible element (no input is sent).
 async fn print_scene(check: bool) {
-    let wm = match lume_wm::lume_comp::LumeCompBackend::new().snapshot().await {
+    let wm = match session::comp().snapshot().await {
         Ok(wm) => wm,
         Err(err) => {
             eprintln!("cannot read lume-comp state: {err}");
@@ -221,7 +239,7 @@ async fn print_scene(check: bool) {
     }
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for e in scene.elements.iter().filter(|e| !e.offscreen) {
-        let verdict = match client.resolve_live(&scene, e, &wm).await {
+        let verdict = match client.resolve_live(&scene, e, &wm, None).await {
             Ok(live) => {
                 if live.hit_test != "pass" {
                     println!("{:<8} {} {:?} under={:?}", live.hit_test, e.role, e.name, live.covered_by);

@@ -61,6 +61,9 @@ pub struct State<T> {
     /// The latest seat which got an event.
     pub(crate) latest_seat: Option<ObjectId>,
 
+    /// Seat a pointer button was last pressed on.
+    pub(crate) press_seat: Option<ObjectId>,
+
     pub(crate) loop_handle: LoopHandle<'static, Self>,
     pub(crate) queue_handle: QueueHandle<Self>,
 
@@ -119,6 +122,7 @@ impl<T: 'static + Clone> State<T> {
             data_device_manager_state,
             data_sources: Vec::new(),
             latest_seat: None,
+            press_seat: None,
             loop_handle,
             exit: false,
             seat_state,
@@ -402,11 +406,19 @@ impl<T: 'static + Clone> PointerHandler for State<T> {
         let mut updated_serial = false;
         for event in events {
             match event.kind {
-                PointerEventKind::Press { serial, .. }
-                | PointerEventKind::Release { serial, .. } => {
+                PointerEventKind::Press { serial, button, .. } => {
                     updated_serial = true;
                     seat_state.latest_serial = serial;
+                    seat_state.held.press(button, serial);
+                    self.press_seat = Some(seat_id.clone());
                 },
+                PointerEventKind::Release { serial, button, .. } => {
+                    updated_serial = true;
+                    seat_state.latest_serial = serial;
+                    seat_state.held.release(button);
+                },
+                // Not while a button is held, but for the drag it starts.
+                PointerEventKind::Leave { .. } => seat_state.held = Held::default(),
                 _ => (),
             }
         }
@@ -752,6 +764,36 @@ pub(crate) struct ClipboardSeatState {
 
     /// The latest serial used to set the selection content.
     pub(crate) latest_serial: u32,
+
+    held: Held,
+}
+
+/// The first button held and the serial of its press. A drag is started with
+/// it: the compositor denies one of a key (Ctrl, to copy) or of another button
+/// pressed since.
+#[derive(Debug, Default)]
+struct Held(Option<(u32, u32)>);
+
+impl Held {
+    fn press(&mut self, button: u32, serial: u32) {
+        // Its own again: the release went to a drag.
+        if self.0.map_or(true, |(held, _)| held == button) {
+            self.0 = Some((button, serial));
+        }
+    }
+
+    fn release(&mut self, button: u32) {
+        if self.0.map_or(false, |(held, _)| held == button) {
+            self.0 = None;
+        }
+    }
+}
+
+impl ClipboardSeatState {
+    /// The serial to start a drag with.
+    pub(crate) fn drag_serial(&self) -> u32 {
+        self.held.0.map_or(self.latest_serial, |(_, serial)| serial)
+    }
 }
 
 impl Drop for ClipboardSeatState {
@@ -783,4 +825,37 @@ pub(crate) unsafe fn set_non_blocking(raw_fd: RawFd) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEFT: u32 = 0x110;
+    const RIGHT: u32 = 0x111;
+
+    #[test]
+    fn a_drag_starts_with_the_serial_of_the_first_button_held() {
+        let mut seat = ClipboardSeatState::default();
+        seat.latest_serial = 1;
+        assert_eq!(seat.drag_serial(), 1);
+
+        seat.held.press(LEFT, 2);
+        // Ctrl, then another button.
+        seat.latest_serial = 3;
+        seat.held.press(RIGHT, 4);
+        assert_eq!(seat.drag_serial(), 2);
+        seat.held.release(RIGHT);
+        assert_eq!(seat.drag_serial(), 2);
+
+        // The drag took the release.
+        seat.held.press(LEFT, 5);
+        assert_eq!(seat.drag_serial(), 5);
+
+        seat.held.release(LEFT);
+        seat.latest_serial = 6;
+        assert_eq!(seat.drag_serial(), 6);
+        seat.held.press(RIGHT, 7);
+        assert_eq!(seat.drag_serial(), 7);
+    }
 }

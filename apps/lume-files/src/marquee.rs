@@ -7,6 +7,9 @@
 //! scrolling and supporting auto-scroll near the top/bottom edges).
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -55,6 +58,15 @@ pub struct ScrollFilter {
     has_sent: bool,
     pending: Option<(u64, f32, f32)>,
     last_change: Option<Instant>,
+}
+
+/// How far a tab scrolled past the offset `App` has for it (`from`): `App` is
+/// told once it rests, and takes it from here when it leaves the tab before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Parked {
+    pub from: f32,
+    pub y: f32,
+    pub viewport_h: f32,
 }
 
 impl ScrollFilter {
@@ -151,6 +163,11 @@ impl ScrollFilter {
         }
     }
 
+    /// Where the listing is while `App` was not told, if anywhere.
+    pub fn parked(&self) -> Option<Parked> {
+        self.pending.map(|(_, y, viewport_h)| Parked { from: self.last_app_y, y, viewport_h })
+    }
+
     /// Instant at which a pending offset should be flushed if no new scroll
     /// movement arrives first.
     pub fn settle_deadline(&self) -> Option<Instant> {
@@ -189,8 +206,12 @@ struct State {
     drop_id: u128,
     /// A drag over the pane: where, onto what, and whether it was dropped.
     hover: Option<Hover>,
-    /// Our own drag while it lasts: the listing it left and its positions.
-    own: Option<((u64, u64), Vec<usize>)>,
+    /// The item pressed, past `dnd::THRESHOLD` dragged: its tab and its path
+    /// (the listing may change under the button).
+    pressed: Option<(u64, PathBuf)>,
+    /// Our own drag while it lasts: where a drop onto the pane it left goes,
+    /// and what it carries.
+    own: Option<(Option<DropTo>, HashSet<PathBuf>)>,
 }
 
 /// What a drag over the pane is on.
@@ -204,15 +225,19 @@ enum Hit {
     None,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Hover {
+    /// Where the drag is, in the window.
+    at: Point,
     hit: Hit,
+    /// Where a drop here goes: found when the drag got here, never after.
+    to: Option<DropTo>,
     dropped: bool,
     action: DndAction,
 }
 
 /// Drop rectangle ids of our own, far from libcosmic's (`Id::unique`, `DragId`).
-fn next_drop_id() -> u128 {
+pub fn next_drop_id() -> u128 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     (1u128 << 100) + u128::from(NEXT.fetch_add(1, Ordering::Relaxed))
 }
@@ -225,8 +250,8 @@ enum Phase {
         origin_window: Point,
         origin_content: Point,
         started_on_child: bool,
-        /// On an item's grab area: past `dnd::THRESHOLD` it is dragged.
-        grab: Option<usize>,
+        /// On an item's grab area: `State::pressed` is dragged, if anything.
+        on_item: bool,
     },
     Active {
         origin_content: Point,
@@ -252,8 +277,11 @@ pub struct Marquee<'a, M> {
     on_end: Box<dyn Fn() -> M + 'a>,
     on_cancel: Box<dyn Fn() -> M + 'a>,
     on_empty_click: Box<dyn Fn() -> M + 'a>,
+    parked: Option<&'a Cell<Option<Parked>>>,
     drag: Option<FileDrag<'a, M>>,
     drop: Option<FileDrop<'a, M>>,
+    on_zoom: Option<Box<dyn Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>>,
+    on_pinch: Option<Box<dyn Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>>,
 }
 
 /// Dragging items out of the pane (to other apps, tabs and windows).
@@ -262,9 +290,12 @@ pub struct FileDrag<'a, M> {
     pub window: window::Id,
     /// The item whose grab area holds a point of the scrolled content.
     pub grab: Box<dyn Fn(Point) -> Option<usize> + 'a>,
-    /// What dragging the item at a position carries (built once, at the start).
-    pub payload: Box<dyn Fn(usize) -> Option<Payload> + 'a>,
-    pub on_start: Box<dyn Fn(usize) -> M + 'a>,
+    /// The file of the item at a position.
+    pub path_of: Box<dyn Fn(usize) -> Option<PathBuf> + 'a>,
+    /// What dragging a file carries (built once, at the start); None if it is
+    /// no longer listed.
+    pub payload: Box<dyn Fn(&Path) -> Option<Payload> + 'a>,
+    pub on_start: Box<dyn Fn(PathBuf) -> M + 'a>,
     pub on_end: Box<dyn Fn() -> M + 'a>,
 }
 
@@ -285,6 +316,26 @@ pub struct FileDrop<'a, M> {
 }
 
 impl<'a, M> Marquee<'a, M> {
+    /// The wheel zooms instead of scrolling: how far it turned, the pointer
+    /// in the pane and the live scroll offset.
+    pub fn on_zoom(mut self, on_zoom: Option<impl Fn(mouse::ScrollDelta, Point, f32) -> M + 'a>) -> Self {
+        self.on_zoom = on_zoom.map(|f| Box::new(f) as _);
+        self
+    }
+
+    /// Two fingers pinch on the touchpad: the change of scale, the pointer in
+    /// the pane and the live scroll offset.
+    /// Where the tab keeps what it scrolled and `App` was not told yet.
+    pub fn parked(mut self, parked: &'a Cell<Option<Parked>>) -> Self {
+        self.parked = Some(parked);
+        self
+    }
+
+    pub fn on_pinch(mut self, on_pinch: Option<impl Fn(mouse::PinchPhase, f32, Point, f32) -> M + 'a>) -> Self {
+        self.on_pinch = on_pinch.map(|f| Box::new(f) as _);
+        self
+    }
+
     pub fn file_drag(mut self, drag: Option<FileDrag<'a, M>>) -> Self {
         self.drag = drag;
         self
@@ -338,6 +389,9 @@ pub fn marquee<'a, M: 'a>(
         on_empty_click: Box::new(on_empty_click),
         drag: None,
         drop: None,
+        on_zoom: None,
+        on_pinch: None,
+        parked: None,
     }
 }
 
@@ -426,10 +480,24 @@ impl<M> Marquee<'_, M> {
         } else if let Some(deadline) = state.scroll.settle_deadline() {
             shell.request_redraw_at(window::RedrawRequest::At(deadline));
         }
+        self.park(state);
     }
 }
 
 impl<M> Marquee<'_, M> {
+    fn park(&self, state: &State) {
+        if let Some(parked) = self.parked {
+            parked.set(state.scroll.parked());
+        }
+    }
+
+    /// Whether our own drag left the folder shown: dropped here it does
+    /// nothing.
+    fn from_here(&self, state: &State) -> bool {
+        let here = self.drop.as_ref().and_then(|drop| drop.pane.as_ref());
+        state.own.as_ref().is_some_and(|(pane, _)| pane.as_ref() == here)
+    }
+
     /// What a drag at `at` (window coordinates) is on.
     fn hit(&self, state: &State, bounds: Rectangle, at: Point) -> Hit {
         let Some(drop) = &self.drop else {
@@ -443,16 +511,53 @@ impl<M> Marquee<'_, M> {
         let scroll_y = state.scroll.effective_y(self.scope, self.scroll_y);
         let content = Point::new(rel.x, rel.y + scroll_y);
         if let Some(pos) = (drop.folder_at)(content)
-            && !state.own.as_ref().is_some_and(|(scope, own)| *scope == self.scope && own.contains(&pos))
+            && !state.own.as_ref().is_some_and(|(_, own)| {
+                matches!((drop.target_of)(pos), Some(DropTo::Folder(path)) if own.contains(&path))
+            })
         {
             return Hit::Item(pos);
         }
         if drop.pane.is_some() { Hit::Pane } else { Hit::None }
     }
 
+    /// What a drag at `at` is on, and where a drop there goes.
+    fn target(&self, state: &State, bounds: Rectangle, at: Point) -> (Hit, Option<DropTo>) {
+        let hit = self.hit(state, bounds, at);
+        let to = self.drop.as_ref().and_then(|drop| match hit {
+            Hit::Item(pos) => (drop.target_of)(pos),
+            Hit::Pane => drop.pane.clone(),
+            Hit::None => None,
+        });
+        (hit, to)
+    }
+
+    /// The drag is at `at`. Whether what is lit changed.
+    fn aim(&self, state: &mut State, bounds: Rectangle, at: Point) -> bool {
+        let (mut hit, mut to) = self.target(state, bounds, at);
+        if !crate::aim::at(state.drop_id, at, to.as_ref()) {
+            (hit, to) = (Hit::None, None);
+        }
+        let was = state.hover.as_ref();
+        let changed = was.is_none_or(|h| h.hit != hit || h.to != to);
+        let action = was.map_or(DndAction::empty(), |h| h.action);
+        state.hover = Some(Hover { at, hit, to, dropped: false, action });
+        changed
+    }
+
+    /// The listing may have changed under a drag that stands still: what is
+    /// no longer what it was over takes nothing until the drag moves.
+    fn keep_aim(&self, state: &mut State, bounds: Rectangle) {
+        let Some(at) = state.hover.as_ref().filter(|h| !h.dropped).map(|h| h.at) else { return };
+        let (hit, to) = self.target(state, bounds, at);
+        if let Some(h) = &mut state.hover {
+            (h.hit, h.to) = if h.to == to { (hit, to) } else { (Hit::None, None) };
+        }
+    }
+
     /// A drag-and-drop event: our own drag's end, or a drag over the pane.
     /// Motion only redraws when what is under the drag changes.
     fn on_dnd(&self, state: &mut State, event: &DndEvent<wdnd::DndSurface>, bounds: Rectangle, shell: &mut Shell<'_, M>) {
+        crate::aim::heard(event, Vector::ZERO);
         let my_id = state.drop_id;
         let mine = |id: &Option<u128>| *id == Some(my_id);
         match event {
@@ -464,34 +569,25 @@ impl<M> Marquee<'_, M> {
                 }
             }
             DndEvent::Offer(id, OfferEvent::Enter { x, y, .. }) if mine(id) => {
-                let hit = self.hit(state, bounds, Point::new(*x as f32, *y as f32));
-                state.hover = Some(Hover { hit, dropped: false, action: DndAction::empty() });
+                state.hover = None;
+                self.aim(state, bounds, Point::new(*x as f32, *y as f32));
                 shell.request_redraw();
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Motion { x, y }) if mine(id) => {
-                let hit = self.hit(state, bounds, Point::new(*x as f32, *y as f32));
-                match &mut state.hover {
-                    Some(h) if h.hit == hit => {}
-                    Some(h) => {
-                        h.hit = hit;
-                        shell.request_redraw();
-                    }
-                    None => {
-                        state.hover = Some(Hover { hit, dropped: false, action: DndAction::empty() });
-                        shell.request_redraw();
-                    }
+                if self.aim(state, bounds, Point::new(*x as f32, *y as f32)) {
+                    shell.request_redraw();
                 }
                 shell.capture_event();
             }
             DndEvent::Offer(_, OfferEvent::Leave) => {
-                if state.hover.is_some_and(|h| !h.dropped) {
+                if state.hover.as_ref().is_some_and(|h| !h.dropped) {
                     state.hover = None;
                     shell.request_redraw();
                 }
             }
             DndEvent::Offer(id, OfferEvent::LeaveDestination) if mine(id) => {
-                if state.hover.is_some_and(|h| !h.dropped) {
+                if state.hover.as_ref().is_some_and(|h| !h.dropped) {
                     state.hover = None;
                     shell.request_redraw();
                 }
@@ -503,6 +599,7 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(id, OfferEvent::Drop) if mine(id) => {
+                self.keep_aim(state, bounds);
                 if let Some(h) = &mut state.hover {
                     h.dropped = true;
                 }
@@ -513,12 +610,7 @@ impl<M> Marquee<'_, M> {
                     && h.dropped
                     && let Some(drop) = &self.drop
                 {
-                    let target = match h.hit {
-                        Hit::Item(pos) => (drop.target_of)(pos),
-                        Hit::Pane => drop.pane.clone(),
-                        Hit::None => None,
-                    };
-                    match (target, Dropped::try_from((data.clone(), mime_type.clone()))) {
+                    match (h.to, Dropped::try_from((data.clone(), mime_type.clone()))) {
                         (Some(target), Ok(dropped)) => shell.publish((drop.on_drop)(target, dropped, h.action)),
                         (_, Err(err)) => log::info!("drop of {mime_type} not taken: {err}"),
                         (None, _) => {}
@@ -531,14 +623,12 @@ impl<M> Marquee<'_, M> {
         }
     }
 
-    /// Starts dragging the item at `pos` (and the selection with it).
-    fn start_drag(&self, state: &mut State, pos: usize, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>) -> bool {
-        let Some(drag) = &self.drag else {
-            return false;
-        };
-        let Some(Payload { paths, positions, icon, offset }) = (drag.payload)(pos) else {
-            return false;
-        };
+    /// Starts dragging the item pressed (and the selection with it), if it is
+    /// still here.
+    fn start_drag(&self, state: &mut State, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>) {
+        let Some((tab, path)) = state.pressed.take() else { return };
+        let Some(drag) = self.drag.as_ref().filter(|_| tab == self.scope.0) else { return };
+        let Some(Payload { paths, icon, offset }) = (drag.payload)(&path) else { return };
         cosmic::iced::advanced::clipboard::start_dnd::<cosmic::Theme, cosmic::Renderer>(
             clipboard,
             false,
@@ -547,9 +637,9 @@ impl<M> Marquee<'_, M> {
             Box::new(crate::dnd::DragOut::new(&paths)),
             DndAction::Copy | DndAction::Move,
         );
-        state.own = Some((self.scope, positions));
-        shell.publish((drag.on_start)(pos));
-        true
+        crate::aim::own_starts();
+        state.own = Some((self.drop.as_ref().and_then(|drop| drop.pane.clone()), paths.into_iter().collect()));
+        shell.publish((drag.on_start)(path));
     }
 }
 
@@ -661,6 +751,25 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         state.scroll.sync_from_app(self.scope, self.scroll_y);
+        self.park(state);
+
+        if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
+            && let Some(on_zoom) = &self.on_zoom
+            && let Some(at) = cursor.position_in(bounds)
+        {
+            shell.publish(on_zoom(*delta, at, state.scroll.live_y()));
+            shell.capture_event();
+            return;
+        }
+
+        if let Event::Mouse(mouse::Event::Pinched { delta, phase }) = event
+            && let Some(on_pinch) = &self.on_pinch
+            && let Some(at) = cursor.position_in(bounds)
+        {
+            shell.publish(on_pinch(*phase, *delta, at, state.scroll.live_y()));
+            shell.capture_event();
+            return;
+        }
 
         if let Event::Dnd(dnd_event) = event {
             self.update_child(
@@ -679,9 +788,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             }
             return;
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
+        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            self.keep_aim(state, bounds);
+        }
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && crate::aim::pressed() {
             // A drag of ours that never told how it ended.
             state.own = None;
+        }
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_)) | Event::Window(window::Event::Unfocused)
+        ) {
+            state.pressed = None;
         }
 
         if !self.enabled {
@@ -738,11 +856,14 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                         } else {
                             None
                         };
+                        state.pressed = grab
+                            .and_then(|pos| (self.drag.as_ref()?.path_of)(pos))
+                            .map(|path| (self.scope.0, path));
                         state.phase = Phase::Pending {
                             origin_window: win_pos,
                             origin_content,
                             started_on_child: child_captured,
-                            grab,
+                            on_item: grab.is_some(),
                         };
                     }
                     return;
@@ -763,10 +884,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                 origin_window: orig_win,
                 origin_content: orig_content,
                 started_on_child: on_child,
-                grab,
+                on_item,
             } => match event {
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                    let threshold = if grab.is_some() { crate::dnd::THRESHOLD } else { DRAG_THRESHOLD };
+                    let threshold = if on_item { crate::dnd::THRESHOLD } else { DRAG_THRESHOLD };
                     if let Some(pos) = cursor.position()
                         && (pos.x - orig_win.x).hypot(pos.y - orig_win.y) >= threshold
                     {
@@ -788,10 +909,10 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                         if let Some((id, y, h)) = state.scroll.flush() {
                             shell.publish((self.make_scrolled)(id, y, h));
                         }
-                        if let Some(item) = grab {
+                        if on_item {
                             // On an item: it is dragged, never a selection box.
                             state.phase = Phase::Idle;
-                            self.start_drag(state, item, clipboard, shell);
+                            self.start_drag(state, clipboard, shell);
                             shell.capture_event();
                             shell.request_redraw();
                             return;
@@ -1046,7 +1167,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         let state = tree.state.downcast_ref::<State>();
         let active = matches!(state.phase, Phase::Active { .. });
         let child_cursor = if active { mouse::Cursor::Unavailable } else { cursor };
-        let hover = state.hover.filter(|h| !h.dropped).map(|h| h.hit);
+        let hover = state.hover.as_ref().filter(|h| !h.dropped).map(|h| h.hit);
 
         // The folder a drag is over: a tint under its row or cell.
         if let (Some(Hit::Item(pos)), Some(drop)) = (hover, &self.drop)
@@ -1091,7 +1212,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
 
         // A drop into the folder shown (not one of ours from it): a ring
         // inside the pane.
-        if hover == Some(Hit::Pane) && state.own.as_ref().is_none_or(|(scope, _)| *scope != self.scope) {
+        if hover == Some(Hit::Pane) && !self.from_here(state) {
             let bounds = layout.bounds();
             let ring = Rectangle {
                 x: bounds.x + 3.0,
@@ -1348,6 +1469,40 @@ mod tests {
     }
 
     #[test]
+    fn a_pinch_reaches_the_app_unless_the_pane_is_locked() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Msg {
+            Pinch(f32, Point),
+            Other,
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let mut pinch = |locked: bool, x: f32| {
+            let empty = cosmic::widget::Space::new().width(Length::Fill).height(Length::Fill);
+            let pane: Element<'static, Msg> = marquee(
+                empty, false, false, (1, 1), 0.0, false, 0.0,
+                |_| None, |_, _, _| Msg::Other, |_| Msg::Other, |_| Msg::Other, |_, _| Msg::Other,
+                || Msg::Other, || Msg::Other, || Msg::Other,
+            )
+            .on_pinch((!locked).then_some(|_, delta, at, _| Msg::Pinch(delta, at)))
+            .into();
+            let mut ui = UserInterface::build(pane, Size::new(800.0, 600.0), Cache::default(), &mut renderer);
+            let mut msgs = Vec::new();
+            let event = Event::Mouse(mouse::Event::Pinched { delta: 0.1, phase: mouse::PinchPhase::Moved });
+            let cursor = mouse::Cursor::Available(Point::new(x, 30.0));
+            let _ = ui.update(&[event], cursor, &mut renderer, &mut clipboard::Null, &mut msgs);
+            msgs
+        };
+        assert_eq!(pinch(false, 40.0), [Msg::Pinch(0.1, Point::new(40.0, 30.0))]);
+        assert_eq!(pinch(true, 40.0), []);
+        assert_eq!(pinch(false, 900.0), []);
+    }
+
+    #[test]
     fn thirty_pixel_deltas_one_per_frame_emit_one_scrolled_at_end() {
         use cosmic::iced::core::clipboard;
         use cosmic::iced::core::renderer::Headless;
@@ -1494,7 +1649,7 @@ mod tests {
         enum Msg {
             Click,
             MarqueeStart,
-            DragStart(usize),
+            DragStart(PathBuf),
             DragEnd,
             Drop(DropTo, Vec<PathBuf>, DndAction),
             Other,
@@ -1523,6 +1678,12 @@ mod tests {
                 let uris = content.as_bytes("text/uri-list").map(|b| b.into_owned());
                 self.started.borrow_mut().push((mimes, uris, actions));
             }
+        }
+
+        std::thread_local! {
+            /// The folder at the item's place, and how often it was lit.
+            static FOLDER: RefCell<&'static str> = const { RefCell::new("/d/sub") };
+            static LIT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         }
 
         /// An item at (0, 0, 100, 50): a button (it takes the press); the
@@ -1556,10 +1717,10 @@ mod tests {
             .file_drag(Some(FileDrag {
                 window: window::Id::unique(),
                 grab: Box::new(on_item),
-                payload: Box::new(|pos| {
+                path_of: Box::new(|_| Some(PathBuf::from("/d/sub"))),
+                payload: Box::new(|path| {
                     Some(Payload {
-                        paths: vec![PathBuf::from("/d/sub")],
-                        positions: vec![pos],
+                        paths: vec![path.to_path_buf()],
                         icon: widget::Space::new().width(10.0).height(10.0).into(),
                         offset: Vector::ZERO,
                     })
@@ -1569,8 +1730,11 @@ mod tests {
             }))
             .file_drop(Some(FileDrop {
                 folder_at: Box::new(on_item),
-                item_rect: Box::new(|_| Some(Rectangle::new(Point::ORIGIN, Size::new(100.0, 50.0)))),
-                target_of: Box::new(|_| Some(DropTo::Folder(PathBuf::from("/d/sub")))),
+                item_rect: Box::new(|_| {
+                    LIT.set(LIT.get() + 1);
+                    Some(Rectangle::new(Point::ORIGIN, Size::new(100.0, 50.0)))
+                }),
+                target_of: Box::new(|_| Some(DropTo::Folder(FOLDER.with_borrow(|f| PathBuf::from(*f))))),
                 pane: Some(DropTo::Folder(PathBuf::from("/d"))),
                 radius: 9.0,
                 on_drop: Box::new(|to, dropped, action| Msg::Drop(to, dropped.paths, action)),
@@ -1610,6 +1774,22 @@ mod tests {
                 assert_eq!((r.y, r.width, r.height), (f64::from(self.sticky), 800.0, 600.0 - f64::from(self.sticky)));
                 assert!(rects[0].mime_types.iter().any(|m| m == "text/uri-list"));
                 rects[0].id
+            }
+
+            /// Whether a frame drawn now lights the item.
+            fn lit(&mut self) -> bool {
+                self.send(Point::ORIGIN, Event::Window(window::Event::RedrawRequested(Instant::now())));
+                let before = LIT.get();
+                let mut ui = self.ui();
+                let theme = cosmic::theme::active();
+                let style = renderer::Style {
+                    icon_color: Color::WHITE,
+                    text_color: Color::WHITE,
+                    scale_factor: 1.0,
+                };
+                ui.draw(&mut self.renderer, &theme, &style, mouse::Cursor::Unavailable);
+                self.cache = ui.into_cache();
+                LIT.get() > before
             }
 
             fn send(&mut self, at: Point, event: Event) -> (Vec<Msg>, bool) {
@@ -1675,6 +1855,22 @@ mod tests {
             assert!(msgs.is_empty() && !redraw);
         }
 
+        /// Another folder comes under a drag that stands still: the light goes
+        /// out, as a drop there does nothing, until the drag moves.
+        #[test]
+        fn the_light_goes_out_when_the_folder_changes_under_a_still_drag() {
+            let mut h = Harness::new();
+            let id = h.drop_id();
+            let o = Point::ORIGIN;
+            assert!(!h.lit());
+            h.send(o, motion(id, 10.0, 10.0));
+            assert!(h.lit() && h.lit());
+            FOLDER.set("/d/other");
+            assert!(!h.lit());
+            assert_eq!(h.send(o, motion(id, 11.0, 10.0)), (vec![], true));
+            assert!(h.lit());
+        }
+
         /// The toolbar and the list's header over the pane's top are not
         /// where files go: the pane's target starts under them.
         #[test]
@@ -1721,7 +1917,7 @@ mod tests {
             assert!(h.board.started.borrow().is_empty());
             // Past it: the item is dragged, no selection box, no click.
             let p = Point::new(17.0, 10.0);
-            assert_eq!(h.send(p, moved(p)).0, [Msg::DragStart(0)]);
+            assert_eq!(h.send(p, moved(p)).0, [Msg::DragStart("/d/sub".into())]);
             {
                 let started = h.board.started.borrow();
                 assert_eq!(started.len(), 1);

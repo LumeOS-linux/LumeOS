@@ -40,7 +40,8 @@ internal fun ClipboardPage(ui: LumeUi, act: LumeActions, wide: Boolean) {
                     maxLines = 2, overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    (if (clip.direction == "in") "De " else "Para ") + clip.peer + if (clip.secret) " · senha" else "",
+                    if (clip.direction == "kept") "Por segurança, fica só neste aparelho"
+                    else (if (clip.direction == "in") "De " else "Para ") + clip.peer + if (clip.secret) " · senha" else "",
                     fontSize = 13.sp, lineHeight = 18.sp, color = c.sub,
                 )
             }

@@ -7,7 +7,9 @@ import android.content.Context
 import com.lume.connect.connection.LumeConnectionManager
 import com.lume.connect.connection.LumeSettings
 import com.lume.connect.health.SystemHealthChecker
+import com.lume.connect.remote.UniversalLink
 import com.lume.connect.shizuku.ShizukuManager
+import com.lume.connect.sidecar.SidecarAsk
 import com.lume.connect.shizuku.ShizukuStatus
 import com.lume.connect.widget.LumeConnectWidgets
 import com.lume.routines.PrivilegedShell
@@ -31,6 +33,12 @@ class LumeApp : Application(), RoutinesHost {
     lateinit var healthChecker: SystemHealthChecker
         private set
 
+    lateinit var sidecarAsk: SidecarAsk
+        private set
+
+    lateinit var universal: UniversalLink
+        private set
+
     override lateinit var routines: RoutinesRuntime
         private set
 
@@ -48,7 +56,9 @@ class LumeApp : Application(), RoutinesHost {
             // otherwise it fights with the installed production `com.lume.connect` bridge.
             if (!isSidecarStandalone) init()
         }
-        connectionManager = LumeConnectionManager(this, settings, shizukuManager)
+        sidecarAsk = SidecarAsk(this, appScope)
+        universal = UniversalLink(this, settings, shizukuManager)
+        connectionManager = LumeConnectionManager(this, settings, shizukuManager, universal)
         routines = RoutinesRuntime(this, if (runsRoutines) ShizukuShell(shizukuManager) else NoShell)
         healthChecker = SystemHealthChecker(this, shizukuManager, connectionManager, routines.handover)
 
@@ -72,10 +82,16 @@ class LumeApp : Application(), RoutinesHost {
             setShowBadge(false)
         }
         nm.createNotificationChannel(daemon)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_ASK, "Pedidos do computador", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "Pergunta antes de abrir o Sidecar ou de aceitar um endereço novo"
+            }
+        )
     }
 
     companion object {
         const val CHANNEL_DAEMON = "lume_daemon"
+        const val CHANNEL_ASK = "lume_ask"
     }
 }
 

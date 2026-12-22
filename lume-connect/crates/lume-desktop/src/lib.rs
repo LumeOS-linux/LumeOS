@@ -1,4 +1,5 @@
 pub mod clipboard;
+mod image_head;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -11,6 +12,7 @@ use clipboard::{ClipboardManager, spawn_wayland_watcher};
 use futures_util::{SinkExt, StreamExt};
 use lume_protocol::{
     BtOp, ClipKind, DeviceRole, LocalRequest, LocalResponse, Message, PeerInfo, content_hash,
+    parse_error,
 };
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -23,6 +25,10 @@ use uuid::Uuid;
 
 const PING_INTERVAL_SECS: u64 = 25;
 
+/// Why a secret clip goes nowhere: neither link proves who is at the other end. The relay reads
+/// what it carries, and a direct peer only shows the token, which the relay has too.
+const SECRET_STAYS: &str = "a secret clip is not sent: no link proves the other device yet";
+
 #[derive(Clone)]
 pub struct DaemonConfig {
     pub device_id: String,
@@ -34,6 +40,8 @@ pub struct DaemonConfig {
     pub state_file: PathBuf,
     pub headset_mac: Option<String>,
     pub enable_clipboard_watcher: bool,
+    /// Told each time a paired device comes online (Universal Control waits for it).
+    pub came_online: Arc<tokio::sync::Notify>,
 }
 
 struct DirectPeer {
@@ -51,9 +59,10 @@ pub struct DaemonState {
     pending_rpc: Arc<RwLock<HashMap<String, oneshot::Sender<Message>>>>,
     next_conn_id: Arc<AtomicU64>,
     clipboard: Arc<ClipboardManager>,
-    /// The last broadcast of where the Sidecar listens: a device that comes online later gets it
-    /// too, without waiting for the Sidecar to say it again.
-    sidecar_hosts: Arc<RwLock<Option<Message>>>,
+    /// The last word on where the Sidecar (to everyone) and Universal Control (to one device)
+    /// listen, by topic and device: one that comes online later gets it too, without waiting
+    /// for it to be said again.
+    hosts: Arc<RwLock<HashMap<(String, Option<String>), Message>>>,
 }
 
 impl DaemonState {
@@ -72,7 +81,7 @@ impl DaemonState {
             pending_rpc: Arc::new(RwLock::new(HashMap::new())),
             next_conn_id: Arc::new(AtomicU64::new(1)),
             clipboard: Arc::new(ClipboardManager::new(rt_dir, self_device_id)),
-            sidecar_hosts: Arc::new(RwLock::new(None)),
+            hosts: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -124,7 +133,12 @@ impl DaemonState {
 
     /// Sends a message to a specific target (preferring direct WS over VPS relay),
     /// or broadcasts to all connected peers if `target` is None.
+    ///
+    /// Every message out of here passes through this, so this is where a secret clip stops.
     pub async fn send_message(&self, mut msg: Message) -> Result<(), String> {
+        if msg.carries_secret() {
+            return Err(SECRET_STAYS.into());
+        }
         msg.stamp_from(&self.cfg.device_id);
         let raw = serde_json::to_string(&msg).map_err(|e| e.to_string())?;
 
@@ -201,26 +215,26 @@ impl DaemonState {
         }
     }
 
-    /// Hands the last [`lume_protocol::SIDECAR_HOSTS_TOPIC`] broadcast to `device`, which just came
-    /// online.
-    async fn tell_sidecar_hosts(&self, device: &str) {
-        let Some(Message::Bus {
-            from,
-            topic,
-            payload,
-            ..
-        }) = self.sidecar_hosts.read().await.clone()
-        else {
-            return;
-        };
-        let msg = Message::Bus {
-            from,
-            to: Some(device.to_string()),
-            topic,
-            payload,
-        };
-        if let Err(e) = self.send_message(msg).await {
-            debug!(%device, error = %e, "could not tell where the Sidecar listens");
+    /// Hands `device`, which just came online, the last announcements meant for it.
+    async fn tell_hosts(&self, device: &str) {
+        self.cfg.came_online.notify_one();
+        let kept: Vec<Message> = self.hosts.read().await.values().cloned().collect();
+        for msg in kept {
+            let Message::Bus { from, to, topic, payload } = msg else {
+                continue;
+            };
+            if to.as_deref().is_some_and(|t| t != device) {
+                continue;
+            }
+            let msg = Message::Bus {
+                from,
+                to: Some(device.to_string()),
+                topic,
+                payload,
+            };
+            if let Err(e) = self.send_message(msg).await {
+                debug!(%device, error = %e, "could not tell where the Sidecar or Universal Control listens");
+            }
         }
     }
 
@@ -260,7 +274,7 @@ impl DaemonState {
                 drop(rp);
                 self.persist_state_file().await;
                 for device in arrived {
-                    self.tell_sidecar_hosts(&device).await;
+                    self.tell_hosts(&device).await;
                 }
             }
             Message::ClipIncoming {
@@ -273,22 +287,30 @@ impl DaemonState {
                 from,
                 kind,
                 text,
-                mime,
                 data_b64,
                 hash,
                 secret,
                 ..
             } => {
-                info!(%from, ?kind, %hash, secret, "received clip from peer");
-                self.clipboard
-                    .apply_remote_clip(&from, kind, text, mime, data_b64, hash.clone(), secret)
+                info!(%from, ?kind, secret, "received clip from peer");
+                let applied = self
+                    .clipboard
+                    .apply_remote_clip(&from, kind, text, data_b64, hash.clone(), secret)
                     .await;
+                if let Err(reason) = applied {
+                    warn!(%from, reason, "clip not applied");
+                }
+                // The answer may take the relay when the clip did not, and the hash of a
+                // password is enough to find a short one.
+                if secret {
+                    return;
+                }
                 let ack = Message::ClipAck {
                     from: self.cfg.device_id.clone(),
                     to: Some(from),
                     hash,
-                    delivered_to: vec![self.cfg.device_id.clone()],
-                    reason: None,
+                    delivered_to: applied.is_ok().then(|| self.cfg.device_id.clone()).into_iter().collect(),
+                    reason: applied.err().map(Into::into),
                 };
                 let _ = self.send_message(ack).await;
             }
@@ -590,10 +612,11 @@ impl DaemonState {
                     topic,
                     payload,
                 };
-                if let Message::Bus { topic, to: None, .. } = &msg
-                    && topic == lume_protocol::SIDECAR_HOSTS_TOPIC
+                if let Message::Bus { topic, to, .. } = &msg
+                    && ((topic == lume_protocol::SIDECAR_HOSTS_TOPIC && to.is_none())
+                        || (topic == lume_universal::net::HOSTS_TOPIC && to.is_some()))
                 {
-                    *self.sidecar_hosts.write().await = Some(msg.clone());
+                    self.hosts.write().await.insert((topic.clone(), to.clone()), msg.clone());
                 }
                 match self.send_message(msg).await {
                     Ok(()) => LocalResponse::ok(json!({ "published": true })),
@@ -630,7 +653,11 @@ impl DaemonState {
                     bitrate_kbps,
                     usb_ready,
                 };
-                match self.rpc_call(msg, Duration::from_secs(12)).await {
+                // The device asks the person first, for up to a minute.
+                match self.rpc_call(msg, Duration::from_secs(75)).await {
+                    Ok(Message::SidecarAnswer { accepted: false, error, .. }) => {
+                        LocalResponse::err(error.unwrap_or_else(|| "refused on the device".into()))
+                    }
                     Ok(reply @ Message::SidecarAnswer { .. }) => {
                         LocalResponse::ok(serde_json::to_value(reply).unwrap_or_default())
                     }
@@ -662,10 +689,6 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
     let state = DaemonState::new(cfg.clone());
     state.persist_state_file().await;
 
-    if cfg.enable_clipboard_watcher {
-        spawn_wayland_watcher(state.clone(), state.clipboard.clone());
-    }
-
     // 1. Direct WS listener (Tailscale / Bluetooth PAN).
     if let Some(bind_addr) = cfg.direct_bind.clone() {
         let listener = TcpListener::bind(&bind_addr).await?;
@@ -686,6 +709,12 @@ pub async fn run_daemon(cfg: DaemonConfig) -> Result<(), Box<dyn std::error::Err
                 }
             }
         });
+    }
+
+    // Only now: a second lumed ends at the port above, before it touches the first one's files.
+    if cfg.enable_clipboard_watcher {
+        state.clipboard.forget_last_run().await;
+        spawn_wayland_watcher(state.clone(), state.clipboard.clone());
     }
 
     // 2. Outbound VPS WSS Relay client (auto-reconnecting).
@@ -773,7 +802,7 @@ async fn handle_direct_ws(
         online: state.online_devices().await,
     };
     let _ = tx.send(WsMessage::Text(serde_json::to_string(&welcome)?.into()));
-    state.tell_sidecar_hosts(&device_id).await;
+    state.tell_hosts(&device_id).await;
 
     let write_task = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(PING_INTERVAL_SECS));
@@ -809,7 +838,7 @@ async fn handle_direct_ws(
                     msg.stamp_from(&device_id);
                     state.handle_incoming_message(msg).await;
                 }
-                Err(e) => warn!(%device_id, error = %e, "invalid json from direct peer"),
+                Err(e) => warn!(%device_id, error = %parse_error(&e), "invalid json from direct peer"),
             },
             Ok(WsMessage::Close(_)) => break,
             Ok(_) => {}
@@ -888,11 +917,11 @@ async fn run_relay_uplink(url: String, state: DaemonState) {
                                 drop(rp);
                                 state.persist_state_file().await;
                                 for device in androids {
-                                    state.tell_sidecar_hosts(&device).await;
+                                    state.tell_hosts(&device).await;
                                 }
                             }
                             Ok(msg) => state.handle_incoming_message(msg).await,
-                            Err(e) => warn!(error = %e, "invalid json from relay"),
+                            Err(e) => warn!(error = %parse_error(&e), "invalid json from relay"),
                         },
                         Ok(WsMessage::Close(_)) => break,
                         Ok(_) => {}
@@ -1000,6 +1029,7 @@ mod tests {
             state_file,
             headset_mac: None,
             enable_clipboard_watcher: false,
+            came_online: Arc::default(),
         };
         let daemon_task = tokio::spawn(async move {
             let _ = run_daemon(cfg).await;
@@ -1100,6 +1130,7 @@ mod tests {
             state_file: tmp_dir.join("lume-devices.json"),
             headset_mac: None,
             enable_clipboard_watcher: false,
+            came_online: Arc::default(),
         };
         let daemon_task = tokio::spawn(async move {
             let _ = run_daemon(cfg).await;

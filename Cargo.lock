@@ -1485,6 +1485,7 @@ dependencies = [
  "patch",
  "regex",
  "rust-embed",
+ "rustix 1.1.6",
  "serde",
  "syntect",
  "tokio",
@@ -3250,6 +3251,31 @@ dependencies = [
  "pin-project-lite",
  "smallvec",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "gstreamer-allocators"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58945dc4d271f16e99fdea35cdbb1161c6cbfa0db9b8511d4e4ccf34bd4e8ef9"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-allocators-sys",
+ "libc",
+]
+
+[[package]]
+name = "gstreamer-allocators-sys"
+version = "0.25.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c56f6a624f91b9cffbfcab33ce87743836ab36a1d14c1bb743c4fc3849bbe7c"
+dependencies = [
+ "glib-sys",
+ "gobject-sys",
+ "gstreamer-sys",
+ "libc",
+ "system-deps",
 ]
 
 [[package]]
@@ -5808,13 +5834,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "lume-mirror"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "env_logger",
+ "futures-util",
+ "gstreamer",
+ "gstreamer-allocators",
+ "gstreamer-app",
+ "gstreamer-video",
+ "libcosmic",
+ "log",
+ "lume-ui",
+ "lume-wm",
+ "ring",
+ "rustix 1.1.6",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "lume-monitor"
 version = "0.1.0"
 dependencies = [
  "env_logger",
  "libcosmic",
  "log",
- "lume-resources",
  "lume-shell-core",
  "lume-ui",
  "lume-wm",
@@ -6855,8 +6906,6 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "onig"
 version = "6.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc3cbf698f9438986c11a880c90a6d04b9de27575afd28bbf45b154b6c709e2"
 dependencies = [
  "bitflags 2.13.2",
  "libc",

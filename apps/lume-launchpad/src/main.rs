@@ -629,7 +629,7 @@ impl Application for Launchpad {
                         None
                     }
                 }
-                Event::Mouse(mouse::Event::Pinched { delta }) => Some(Message::Pinch(delta)),
+                Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
                 Event::Window(window::Event::Rescaled(scale)) => {
                     Some(Message::WindowRescaled(id, scale))
                 }

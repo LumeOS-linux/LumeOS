@@ -4,7 +4,7 @@
 //! Every pointer step goes through the same pipeline, and every stage is traced:
 //! 1. **resolve** the target: scene element id → exact name → visual specialist → raw point
 //! 2. **re-check** it live: moved? scrolled away? covered by something?
-//! 3. **act** through `lume-comp` (or uinput on older sessions)
+//! 3. **act** through `lume-comp`
 //! 4. **confirm**: text is only typed after the intended field owns keyboard focus, and Enter
 //!    is only pressed after the field was read back and holds that text
 //!
@@ -23,11 +23,13 @@ use lume_dive_core::config::DiveConfig;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, capture_screen};
-use crate::daemon::{SharedState, as_task, dispatch_ops, native_input, remap_point, task_gen, update_wm_state};
+use crate::daemon::{DIVE_OFF, STOPPED, SharedState, as_task, dispatch_ops, remap_point, task_gen, update_wm_state};
 use crate::glide::{self, Pace, Reach};
 use crate::look::MARK_BASE;
 use crate::scene::{Element, Scene, scene_event};
+use crate::times::{self, Part};
 use crate::trace;
 
 /// Resolution sent to the visual specialist. Windows up to this size are sent 1:1.
@@ -474,6 +476,7 @@ pub async fn scene_now(shared: &Arc<Mutex<SharedState>>) -> Arc<Scene> {
 /// Waits until the app has reacted and a page that started to load is there. Acting on a page that
 /// is on its way out cost a search in real use: the field was "not visible on this window".
 async fn settle(shared: &Arc<Mutex<SharedState>>, before: &Scene, expect: Expect) -> Arc<Scene> {
+    let _time = times::part(shared, Part::Settle).await;
     let started = Instant::now();
     let take = || async {
         let wm = fresh_wm(shared).await;
@@ -541,7 +544,9 @@ async fn aim_at_element(
     method: &str,
 ) -> Result<Aimed, String> {
     let client = { shared.lock().await.scene_client.clone() };
-    let live = client.resolve_live(scene, element, wm).await?;
+    let reveal = Action::Element { element, touch: Touch::Reveal };
+    let brake = Brake::admit(shared, &reveal).await?.brake;
+    let live = client.resolve_live(scene, element, wm, Some(&brake)).await?;
     if live.hit_test == "covered" {
         let what = live.covered_by.unwrap_or_default();
         return Err(format!("\"{}\" is covered by \"{what}\"", element.name));
@@ -572,7 +577,10 @@ async fn aim_visually(
     }
     let frame = capture_screen(wm, &config, window_id.as_deref(), Some(AIM_CAPTURE_DIM)).await?;
     let capture_ms = started.elapsed().as_millis() as u64;
-    let aim = aimer.locate(&config, &frame, description).await;
+    let aim = {
+        let _time = times::part(shared, Part::Aim).await;
+        aimer.locate(&config, &frame, description).await
+    };
     trace::emit(
         "aim.vision",
         json!({
@@ -743,7 +751,12 @@ async fn resolve_inner(
 }
 
 async fn show_cursor(shared: &Arc<Mutex<SharedState>>, (x, y): (f64, f64), label: &str, click: bool) {
+    let epoch = task_gen(shared).await;
     let mut st = shared.lock().await;
+    if !st.may_act(epoch) {
+        // The step was stopped while its target was looked up, and does not even look like acting.
+        return;
+    }
     st.agent_cursor_pos = (x as f32, y as f32);
     let mut items = vec![OverlayItem::GhostCursor {
         id: "dive-agent-cursor".into(),
@@ -783,35 +796,12 @@ async fn send(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp]) -> Result<(
     outcome.map(|_| ())
 }
 
-/// Clicks an aimed target, preferring the app's own action when there is no native input.
 async fn press(
     shared: &Arc<Mutex<SharedState>>,
     aimed: &Aimed,
     button: DiveMouseButton,
     count: u8,
 ) -> Result<(), String> {
-    if let Some(element) = &aimed.element
-        && button == DiveMouseButton::Left
-        && count == 1
-        && !native_input(shared).await
-    {
-        let client = { shared.lock().await.scene_client.clone() };
-        let started = Instant::now();
-        let outcome = client.activate(element).await;
-        trace::emit(
-            "input.sent",
-            json!({
-                "backend": "atspi",
-                "ops": [{ "type": outcome.as_ref().ok(), "element": element.name }],
-                "ms": started.elapsed().as_millis() as u64,
-                "error": null,
-                "refused": outcome.as_ref().err(),
-            }),
-        );
-        if outcome.is_ok() {
-            return Ok(());
-        }
-    }
     send(shared, &[click_op(aimed.point, button, count)]).await
 }
 
@@ -831,7 +821,8 @@ async fn ensure_focus(
     let mut retried = false;
     if !focused {
         retried = true;
-        client.focus(element).await;
+        let focus = Action::Element { element, touch: Touch::Focus };
+        client.focus(element, &Brake::admit(shared, &focus).await?.brake).await;
         focused = client.wait_focused(element, FOCUS_TIMEOUT).await;
     }
     let error = (!focused).then(|| format!("\"{}\" did not receive keyboard focus", element.name));
@@ -966,9 +957,12 @@ pub async fn run_steps(
     actor: Actor,
 ) -> Report {
     // Under the generation it starts with (or its turn's): a stop from now on refuses its input.
+    let turn = { shared.lock().await.turns };
+    let time = times::part(shared, Part::Hands).await;
     let report = as_task(shared, steps_now(shared, raw, reason, space, actor)).await;
+    drop(time);
     let mut st = shared.lock().await;
-    if st.status.phase == DivePhase::Acting {
+    if st.status.phase == DivePhase::Acting && st.turns == turn {
         // A refused or finished batch leaves nothing acting.
         st.status.phase = DivePhase::Idle;
         st.broadcast_status();
@@ -1004,13 +998,19 @@ async fn steps_now(
     {
         let wm = fresh_wm(shared).await;
         let mut st = shared.lock().await;
-        if st.status.mode != DiveMode::Act {
+        if !st.config.enabled {
+            return Report::fail(DIVE_OFF);
+        }
+        if st.mode() != DiveMode::Act {
             return Report::fail("Guide mode is on: switch the HUD to Act mode to allow control");
         }
         if let Some(win) = focused_window(&wm)
             && is_window_blocked(&win.app_id, &win.title, &st.config)
         {
             return Report::fail(format!("'{}' is on the sensitive-app blocklist", win.app_id));
+        }
+        if st.halt.load(Ordering::Acquire) != halted_before {
+            return Report::fail(STOPPED);
         }
         st.status.phase = DivePhase::Acting;
         if let Some(detail) = reason.clone() {
@@ -1042,7 +1042,7 @@ async fn steps_now(
         // The user talked: what they say now decides the next step.
         // The first step too: a stop can come while the screen is read.
         if shared.lock().await.halt.load(Ordering::Acquire) != halted_before {
-            report.error = Some("stopped before this step: the user spoke or took the controls back".into());
+            report.error = Some("stopped before this step: the user took the controls back".into());
             trace::emit("action.halted", json!({ "done": report.done.len(), "left": steps.len() - i }));
             break;
         }

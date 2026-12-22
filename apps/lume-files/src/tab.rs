@@ -531,6 +531,13 @@ impl ChooserFilter {
     }
 }
 
+/// What was selected before a rubber band, by path: the listing may change
+/// under it. `at`: where it is, until the listing changes.
+struct MarqueeBase {
+    paths: HashSet<PathBuf>,
+    at: Option<BTreeSet<usize>>,
+}
+
 pub struct Tab {
     pub id: u64,
     pub listing: Listing,
@@ -593,10 +600,14 @@ pub struct Tab {
     showing_search: bool,
     /// Selected after the next scan (the folder we came up from, a revealed file).
     pub select_after_scan: Vec<PathBuf>,
-    pub scroll_id: widget::Id,
+    /// The selection a rubber band started over (Ctrl and Shift add to it,
+    /// Esc brings it back).
+    marquee_base: Option<MarqueeBase>,
     /// Last scroll offset and viewport height (for keeping the cursor in view).
     pub scroll_y: f32,
     pub viewport_h: f32,
+    /// Scrolled since, not told yet (`land`).
+    pub parked: std::cell::Cell<Option<crate::marquee::Parked>>,
     /// Item currently being renamed inline, if any.
     pub rename: Option<Rename>,
     /// Currently expanded folders in this tab (keyed by logical folder path).
@@ -661,9 +672,10 @@ impl Tab {
             is_search_results: false,
             showing_search: false,
             select_after_scan: Vec::new(),
-            scroll_id: widget::Id::unique(),
+            marquee_base: None,
             scroll_y: 0.0,
             viewport_h: 0.0,
+            parked: std::cell::Cell::new(None),
             rename: None,
             expanded: HashMap::new(),
             expanded_memory: HashMap::new(),
@@ -745,6 +757,16 @@ impl Tab {
             }
         }
         self.refilter();
+    }
+
+    /// The tab is left: it is where it was scrolled to, told or not. Not when
+    /// it was put elsewhere since.
+    pub fn land(&mut self) {
+        if let Some(parked) = self.parked.take()
+            && (parked.from - self.scroll_y).abs() < 0.01
+        {
+            (self.scroll_y, self.viewport_h) = (parked.y, parked.viewport_h);
+        }
     }
 
     /// True when this tab's location supports expandable folders in list view
@@ -1109,6 +1131,7 @@ impl Tab {
         self.visible.clear();
         self.has_thumb_items = false;
         self.selected.clear();
+        self.forget_marquee_places();
         self.cursor = None;
         self.anchor = None;
         self.rename = None;
@@ -1117,6 +1140,7 @@ impl Tab {
         self.collapsing.clear();
         self.pending_thumbs.clear();
         self.scroll_y = 0.0;
+        self.parked.set(None);
         if self.is_virtual() {
             self.free = None;
         }
@@ -1162,6 +1186,7 @@ impl Tab {
         self.visible.clear();
         self.has_thumb_items = false;
         self.selected.clear();
+        self.forget_marquee_places();
         self.cursor = None;
         self.anchor = None;
         self.expanded.clear();
@@ -1170,6 +1195,7 @@ impl Tab {
         self.pending_thumbs.clear();
         self.free = None;
         self.scroll_y = 0.0;
+        self.parked.set(None);
         let scan_gen = self.bump_scan_gen();
         self.loading = true;
         self.showing_search = true;
@@ -1826,6 +1852,7 @@ impl Tab {
             Vec::new()
         };
         self.visible = visible;
+        self.forget_marquee_places();
         self.has_thumb_items = self
             .visible
             .iter()
@@ -1888,6 +1915,11 @@ impl Tab {
 
     pub fn path_at(&self, pos: usize) -> Option<PathBuf> {
         self.item_at(pos)?.path_opt().cloned()
+    }
+
+    /// Where the item of `path` is, if it is listed.
+    pub fn position_of(&self, path: &Path) -> Option<usize> {
+        (0..self.visible.len()).find(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| p == path))
     }
 
     pub fn selected_paths(&self) -> Vec<PathBuf> {
@@ -1962,9 +1994,59 @@ impl Tab {
         self.selected.clear();
     }
 
+    /// A rubber band starts over what is selected.
+    pub fn start_marquee(&mut self) {
+        self.marquee_base = Some(MarqueeBase {
+            paths: self.selected_paths().into_iter().collect(),
+            at: Some(self.selected.clone()),
+        });
+    }
+
+    pub fn end_marquee(&mut self) {
+        self.marquee_base = None;
+    }
+
+    /// The listing changed: the base's places are found again when needed.
+    fn forget_marquee_places(&mut self) {
+        if let Some(base) = &mut self.marquee_base {
+            base.at = None;
+        }
+    }
+
+    /// Where the items selected before the rubber band are now.
+    fn marquee_places(&mut self) -> BTreeSet<usize> {
+        let Some(base) = &self.marquee_base else { return BTreeSet::new() };
+        if let Some(at) = &base.at {
+            return at.clone();
+        }
+        let at: BTreeSet<usize> = (0..self.visible.len())
+            .filter(|&pos| self.item_at(pos).and_then(Item::path_opt).is_some_and(|p| base.paths.contains(p)))
+            .collect();
+        if let Some(base) = &mut self.marquee_base {
+            base.at = Some(at.clone());
+        }
+        at
+    }
+
+    /// The selection from before the rubber band again.
+    pub fn cancel_marquee(&mut self) {
+        let at = self.marquee_places();
+        let Some(base) = self.marquee_base.take() else { return };
+        self.selected = at;
+        // Its folder is being read: the rest of it when it is back.
+        self.select_after_scan = if self.loading { base.paths.into_iter().collect() } else { Vec::new() };
+    }
+
+    /// The rubber band is over `hit`.
+    pub fn move_marquee(&mut self, hit: &[usize], ctrl: bool, shift: bool) {
+        // A plain one starts over: what was selected does not count.
+        let base = if ctrl || shift { self.marquee_places() } else { BTreeSet::new() };
+        self.apply_marquee(&base, hit, ctrl, shift);
+    }
+
     /// Updates selection from a rubber-band (marquee) drag over `hit` positions.
     /// Plain drag replaces selection, Shift adds to `base`, Ctrl toggles against `base`.
-    pub fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
+    fn apply_marquee(&mut self, base: &BTreeSet<usize>, hit: &[usize], ctrl: bool, shift: bool) {
         self.select_after_scan.clear();
         if ctrl {
             self.selected = base.clone();
@@ -1996,14 +2078,15 @@ impl Tab {
         }
     }
 
-    /// The scroll offset that brings row `row` of height `h` (the rows
-    /// starting `pad` px down) into view, if it is not.
-    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows) -> Option<f32> {
+    /// The scroll offset that brings row `row` into view, if it is not.
+    /// `inset`: what the toolbar (and the list's header) covers of the pane;
+    /// the rows start under it.
+    pub fn scroll_for_row(&self, row: usize, rows: &crate::rows::Rows, inset: f32) -> Option<f32> {
         if self.viewport_h <= 0.0 {
             return None;
         }
         let top = rows.top(row);
-        let bottom = rows.top(row + 1);
+        let bottom = inset + rows.top(row + 1);
         if top < self.scroll_y {
             Some(top)
         } else if bottom > self.scroll_y + self.viewport_h {

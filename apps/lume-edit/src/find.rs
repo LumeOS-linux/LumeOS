@@ -1,28 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Find, replace, and go-to-line bars for lume-edit.
 //!
-//! An opaque Tahoe capsule floating at the top right of the text pane, over the
-//! text (it never pushes it down), every match painted yellow and the
-//! current one stronger, as in TextEdit; incremental search with wrap-around, a cached
-//! match counter ("N of M" / "No results", never computed in `view`), single-
-//! undo Replace All, and a "Go to line" bar accepting `N` or `N:C`.
+//! A bar that comes down between the tabs and the text, which it moves down
+//! rather than cover, so it never hides a match: every match painted yellow
+//! and the current one stronger, as in TextEdit; incremental search with
+//! wrap-around, a cached match counter ("N of M" / "No results", never
+//! computed in `view`), single-undo Replace All, and a "Go to line" bar
+//! accepting `N` or `N:C`.
+
+use std::time::Instant;
 
 use cosmic::app::Task;
+use cosmic::iced::font::Weight;
 use cosmic::iced::keyboard::Modifiers;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Border, Color, Length, Shadow, Vector};
+use cosmic::iced::{Alignment, Background, Color, Length};
 use cosmic::widget;
-use cosmic::{Element, font};
+use cosmic::Element;
 use cosmic_edit::Config;
 use cosmic_edit::tab::EditorTab;
-use cosmic_text::{Cursor, Edit, Selection};
+use cosmic_text::{Cursor, Edit, Selection, with_new_lines};
+use lume_ui::glass;
+use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::{self, Style};
 use regex::Regex;
+
+use crate::chrome::{self, Slide};
+use crate::view::{ACCENT_LINE, Look};
 
 #[derive(Clone, Debug)]
 pub enum Message {
     OpenFind,
     OpenReplace,
     OpenGoToLine,
+    /// The bar's pencil: the replace row, or without it.
+    ToggleReplace,
     Close,
     SearchChanged(String),
     ReplaceChanged(String),
@@ -37,6 +49,13 @@ pub enum Message {
     GoToChanged(String),
     GoToSubmit,
     Modifiers(Modifiers),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Search,
+    Replace,
+    Line,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,8 +78,30 @@ enum MatchCount {
     },
 }
 
+/// A row of the bar, and the room under the last one.
+const ROW_H: f32 = 36.0;
+const UNDER: f32 = 4.0;
+/// A field, as tall as the toolbar's capsules.
+const FIELD_H: f32 = glass::CAPSULE_H;
+/// The buttons' column, the same in both rows.
+const BUTTONS_W: f32 = 172.0;
+
+impl Mode {
+    fn height(self) -> f32 {
+        match self {
+            Mode::Closed => 0.0,
+            Mode::Find | Mode::GoToLine => ROW_H + UNDER,
+            Mode::Replace => 2.0 * ROW_H + UNDER,
+        }
+    }
+}
+
 pub struct Find {
     mode: Mode,
+    /// What the bar shows: the mode, or the last one while it goes up.
+    shown: Mode,
+    slide: Slide,
+
     /// Which field of the replace bar has the keyboard (for Tab).
     in_replace: bool,
     search_id: widget::Id,
@@ -80,6 +121,8 @@ impl Find {
     pub fn new() -> Self {
         Self {
             mode: Mode::Closed,
+            shown: Mode::Closed,
+            slide: Slide::at(0.0),
             in_replace: false,
             search_id: widget::Id::unique(),
             replace_id: widget::Id::unique(),
@@ -108,8 +151,21 @@ impl Find {
         if self.mode == Mode::Closed {
             return false;
         }
-        self.mode = Mode::Closed;
+        self.set_mode(Mode::Closed);
         true
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        if mode != Mode::Closed {
+            self.shown = mode;
+        }
+        self.slide.go(mode.height(), Instant::now());
+    }
+
+    /// The bar is on its way: frames are wanted.
+    pub fn moving(&self, now: Instant) -> bool {
+        self.slide.running(now)
     }
 
     /// Recomputes the cached match count when the active buffer changes or
@@ -132,7 +188,7 @@ impl Find {
         match message {
             Message::OpenFind => {
                 self.seed_from_selection(tab, config, self.mode != Mode::Find && self.mode != Mode::Replace);
-                self.mode = Mode::Find;
+                self.set_mode(Mode::Find);
                 self.in_replace = false;
                 self.recount(tab, config);
                 return (focus_and_select(&self.search_id), false);
@@ -142,7 +198,7 @@ impl Find {
                 if !was_find {
                     self.seed_from_selection(tab, config, self.mode != Mode::Replace);
                 }
-                self.mode = Mode::Replace;
+                self.set_mode(Mode::Replace);
                 self.recount(tab, config);
                 self.in_replace = was_find && !self.query.is_empty();
                 let target = if self.in_replace { &self.replace_id } else { &self.search_id };
@@ -150,8 +206,17 @@ impl Find {
             }
             Message::OpenGoToLine => {
                 self.goto_value.clear();
-                self.mode = Mode::GoToLine;
+                self.set_mode(Mode::GoToLine);
                 return (widget::text_input::focus(self.goto_id.clone()), false);
+            }
+            Message::ToggleReplace => {
+                if self.mode != Mode::Replace {
+                    return self.update(Message::OpenReplace, tab, config, text_box_id);
+                }
+                // The search goes on as it is.
+                self.set_mode(Mode::Find);
+                self.in_replace = false;
+                return (widget::text_input::focus(self.search_id.clone()), false);
             }
             Message::Close => {
                 if self.close() {
@@ -204,7 +269,7 @@ impl Find {
             Message::GoToSubmit => {
                 if let Some((line, col)) = parse_line_col(&self.goto_value) {
                     go_to_line(tab, line, col);
-                    self.mode = Mode::Closed;
+                    self.set_mode(Mode::Closed);
                     return (widget::text_input::focus(text_box_id.clone()), false);
                 }
             }
@@ -215,114 +280,155 @@ impl Find {
         (Task::none(), false)
     }
 
-    pub fn view(&self, config: &Config) -> Option<Element<'_, Message>> {
-        match self.mode {
-            Mode::Closed => None,
-            Mode::Find => Some(self.view_find(config, false)),
-            Mode::Replace => Some(self.view_find(config, true)),
-            Mode::GoToLine => Some(self.view_goto()),
+    /// The bar, as far down as it is. Always an element, so that what is
+    /// beside it keeps its place (and the text box its state).
+    pub fn view(&self, config: &Config, look: &Look) -> Element<'_, Message> {
+        let height = self.slide.value(Instant::now());
+        if height <= 0.0 {
+            return widget::Space::new().into();
         }
+        let rows = match self.shown {
+            Mode::Closed => widget::column::with_capacity(0),
+            Mode::Find => self.view_find(config, false, look),
+            // The replace row waits for its room when the bar goes up.
+            Mode::Replace => self.view_find(config, true, look),
+            Mode::GoToLine => self.view_goto(look),
+        };
+        widget::container(rows).width(Length::Fill).height(height).clip(true).into()
     }
 
-    fn view_find(&self, config: &Config, replace: bool) -> Element<'_, Message> {
+    fn view_find(&self, config: &Config, replace: bool, look: &Look) -> widget::Column<'_, Message, cosmic::Theme> {
         let shift = self.modifiers.shift();
-        let has_matches = matches!(self.count, MatchCount::Matches { .. });
+        let found = matches!(self.count, MatchCount::Matches { .. });
+        let cap = chrome::capsule_look(look);
 
-        let search_input = widget::text_input("Find…", &self.query)
-            .id(self.search_id.clone())
+        let input = self
+            .input("Find", &self.query, Field::Search, look)
             .on_input(Message::SearchChanged)
             .on_submit(move |_| if shift { Message::Previous } else { Message::Next })
-            .on_tab(Message::OtherField)
-            .width(Length::Fixed(240.0));
-
-        let mut find_row = widget::row::with_capacity(7)
-            .push(search_input)
-            .spacing(4)
-            .align_y(Alignment::Center);
-
+            .on_tab(Message::OtherField);
+        let mut field = vec![mark(sym::MAGNIFYINGGLASS, look), input.into()];
         if let Some(label) = self.count_label() {
-            find_row = find_row.push(
-                widget::container(
-                    widget::text::caption(label)
-                        .wrapping(Wrapping::None)
-                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
-                )
-                .padding([0, 6]),
+            field.push(
+                text::text(label, Style::Compact)
+                    .wrapping(Wrapping::None)
+                    .class(cosmic::style::Text::Color(look.subtle))
+                    .into(),
             );
         }
-
-        find_row = find_row
-            .push(lume_ui::round_button(
-                "go-up-symbolic",
-                has_matches.then_some(Message::Previous),
-            ))
-            .push(lume_ui::round_button(
-                "go-down-symbolic",
-                has_matches.then_some(Message::Next),
-            ))
-            .push(toggle_button(
-                "Aa",
-                "Match case",
-                config.find_case_sensitive,
-                Message::ToggleCaseSensitive,
-            ))
-            .push(toggle_button(
-                ".*",
-                "Regular expression",
-                config.find_use_regex,
-                Message::ToggleUseRegex,
-            ))
-            .push(lume_ui::header_button(
-                widget::icon::from_name("window-close-symbolic").handle(),
-                false,
-                Message::Close,
-            ));
-
-        let mut col = widget::column::with_capacity(if replace { 2 } else { 1 })
-            .push(find_row)
-            .spacing(6);
+        field.push(option(letters("Aa"), "Match Case", config.find_case_sensitive, Message::ToggleCaseSensitive, look));
+        field.push(option(letters(".*"), "Regular Expression", config.find_use_regex, Message::ToggleUseRegex, look));
+        field.push(option(
+            symbol(sym::PENCIL, 12.0, Weight::Medium).into(),
+            "Replace",
+            self.mode == Mode::Replace,
+            Message::ToggleReplace,
+            look,
+        ));
+        let steps = glass::group(
+            vec![
+                chrome::icon_button(sym::CHEVRON_LEFT, false, found.then_some(Message::Previous), &cap),
+                chrome::icon_button(sym::CHEVRON_RIGHT, false, found.then_some(Message::Next), &cap),
+            ],
+            cap,
+        );
+        let mut column = widget::column::with_capacity(2).push(Self::row(
+            field,
+            vec![steps.into(), chrome::text_button("Done", Some(Message::Close), &cap)],
+            look,
+        ));
 
         if replace {
-            let replace_input = widget::text_input("Replace…", &self.replace)
-                .id(self.replace_id.clone())
+            let input = self
+                .input("Replace", &self.replace, Field::Replace, look)
                 .on_input(Message::ReplaceChanged)
                 .on_submit(|_| Message::Replace)
-                .on_tab(Message::OtherField)
-                .width(Length::Fixed(240.0));
-
-            let replace_row = widget::row::with_capacity(3)
-                .push(replace_input)
-                .push(action_button("Replace", has_matches.then_some(Message::Replace)))
-                .push(action_button("Replace All", has_matches.then_some(Message::ReplaceAll)))
-                .spacing(4)
-                .align_y(Alignment::Center);
-
-            col = col.push(replace_row);
+                .on_tab(Message::OtherField);
+            let both = glass::group(
+                vec![
+                    chrome::text_item("Replace", found.then_some(Message::Replace), &cap),
+                    chrome::text_item("All", found.then_some(Message::ReplaceAll), &cap),
+                ],
+                cap,
+            );
+            column = column.push(Self::row(
+                vec![mark(sym::PENCIL, look), input.into()],
+                vec![both.into()],
+                look,
+            ));
         }
-
-        top_right_card(col)
+        column
     }
 
-    fn view_goto(&self) -> Element<'_, Message> {
+    fn view_goto(&self, look: &Look) -> widget::Column<'_, Message, cosmic::Theme> {
+        let cap = chrome::capsule_look(look);
         let valid = parse_line_col(&self.goto_value).is_some();
-        let input = widget::text_input("Go to line (N or N:C)", &self.goto_value)
-            .id(self.goto_id.clone())
+        let input = self
+            .input("Line, or line:column", &self.goto_value, Field::Line, look)
             .on_input(Message::GoToChanged)
-            .on_submit(|_| Message::GoToSubmit)
-            .width(Length::Fixed(180.0));
+            .on_submit(|_| Message::GoToSubmit);
+        widget::column::with_capacity(1).push(Self::row(
+            vec![mark(sym::DOC_TEXT, look), input.into()],
+            vec![
+                chrome::text_button("Go", valid.then_some(Message::GoToSubmit), &cap),
+                chrome::text_button("Done", Some(Message::Close), &cap),
+            ],
+            look,
+        ))
+    }
 
-        let row = widget::row::with_capacity(3)
-            .push(input)
-            .push(action_button("Go", valid.then_some(Message::GoToSubmit)))
-            .push(lume_ui::header_button(
-                widget::icon::from_name("window-close-symbolic").handle(),
-                false,
-                Message::Close,
-            ))
-            .spacing(4)
+    fn id_of(&self, field: Field) -> &widget::Id {
+        match field {
+            Field::Search => &self.search_id,
+            Field::Replace => &self.replace_id,
+            Field::Line => &self.goto_id,
+        }
+    }
+
+    /// A bare input: the plate is the field's ([`Find::row`]).
+    fn input<'a>(
+        &self,
+        placeholder: &'a str,
+        value: &'a str,
+        field: Field,
+        look: &Look,
+    ) -> widget::TextInput<'a, Message> {
+        widget::text_input::text_input(placeholder, value)
+            .id(self.id_of(field).clone())
+            .size(Style::Body.size())
+            .padding([0, 0])
+            .style(bare(*look))
+            .width(Length::Fill)
+    }
+
+    /// A field sunken in the surface, ringed while it has the keyboard, and
+    /// the buttons of its row.
+    fn row<'a>(
+        field: Vec<Element<'a, Message>>,
+        buttons: Vec<Element<'a, Message>>,
+        look: &Look,
+    ) -> Element<'a, Message> {
+        let field = widget::row::with_children(field).spacing(6).height(Length::Fill).align_y(Alignment::Center);
+        let field = widget::container(field)
+            .padding([0.0, 5.0, 0.0, 10.0])
+            .width(Length::Fill)
+            .height(FIELD_H);
+        let field = chrome::sunken(field, look, FIELD_H / 2.0);
+        let field = chrome::ringed(field, FIELD_H / 2.0);
+        let buttons = widget::row::with_children(buttons)
+            .spacing(chrome::GAP)
+            .width(BUTTONS_W)
             .align_y(Alignment::Center);
-
-        top_right_card(row)
+        widget::container(
+            widget::row::with_children(vec![field.into(), buttons.into()])
+                .spacing(chrome::GAP)
+                .align_y(Alignment::Center),
+        )
+        .padding([0.0, chrome::SIDE])
+        .width(Length::Fill)
+        .height(ROW_H)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     fn count_label(&self) -> Option<String> {
@@ -474,76 +580,67 @@ const MAX_PAINTED: usize = 10_000;
 /// TextEdit's yellow; in dark mode a deep olive keeps the light text legible.
 pub fn match_colors(dark: bool) -> (cosmic_text::Color, cosmic_text::Color) {
     if dark {
-        (cosmic_text::Color::rgba(128, 110, 16, 120), cosmic_text::Color::rgba(150, 128, 10, 255))
+        (cosmic_text::Color::rgba(128, 110, 16, 128), cosmic_text::Color::rgba(140, 119, 16, 255))
     } else {
         (cosmic_text::Color::rgba(255, 222, 0, 110), cosmic_text::Color::rgba(255, 214, 0, 255))
     }
 }
 
-const CAPSULE_RADIUS: f32 = 24.0;
+fn mark<'a>(icon: Symbol, look: &Look) -> Element<'a, Message> {
+    symbol(icon, 13.0, Weight::Medium).class(cosmic::style::Text::Color(look.subtle)).into()
+}
 
-/// The bar as a macOS Tahoe capsule, in the OPAQUE material of
-/// lume_ui::glass (F0, frente/f0-fundacao): its `Look::new(dark, Opaque)`
-/// fill, outline and shadow, the rim as one hairline (the directional rim
-/// comes with the real `glass::capsule`, which takes this one's place when
-/// it reaches main). No translucency of the app's own.
-fn capsule(theme: &cosmic::Theme) -> cosmic::iced::widget::container::Style {
-    let dark = theme.cosmic().is_dark;
-    let (fill, rim, shadow, fg) = if dark {
-        (Color::from_rgb8(0x2C, 0x2C, 0x2F), Color::from_rgba(1.0, 1.0, 1.0, 0.14), 110.0 / 255.0, Color::from_rgb8(235, 235, 240))
-    } else {
-        // White on the white pane: the outline (9% black) and the shadow carry its shape.
-        (Color::WHITE, Color::from_rgb8(232, 232, 232), 0.16, Color::from_rgb8(0x1D, 0x1D, 0x1F))
+fn letters<'a>(label: &'static str) -> Element<'a, Message> {
+    text::emphasized(label, Style::Compact).wrapping(Wrapping::None).into()
+}
+
+/// An option at a field's right end: in the accent while it is on.
+fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press: Message, look: &Look) -> Element<'a, Message> {
+    let look = *look;
+    let style = move |plate: f32| {
+        let mut s = widget::button::Style::new();
+        let bg = if on { Color { a: 0.18, ..ACCENT_LINE } } else { Color { a: plate, ..look.fg } };
+        s.background = (bg.a > 0.0).then_some(Background::Color(bg));
+        s.border_radius = 11.0.into();
+        s.text_color = Some(if on { look.accent } else { look.subtle });
+        s
     };
-    cosmic::iced::widget::container::Style {
-        background: Some(Background::Color(fill)),
-        text_color: Some(fg),
-        icon_color: Some(fg),
-        border: Border { radius: CAPSULE_RADIUS.into(), width: 1.0, color: rim },
-        shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, shadow), offset: Vector::new(0.0, 6.0), blur_radius: 22.0 },
-        ..Default::default()
-    }
-}
-
-/// The capsule at the top right, over the text. It takes the pointer where
-/// it is drawn (a click on its empty glass does not reach the text below),
-/// nowhere else.
-fn top_right_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    let card = widget::container(content)
-        .padding([8, 14])
-        .class(cosmic::style::Container::Custom(Box::new(capsule)));
-    let card = cosmic::iced::widget::mouse_area(card).interaction(cosmic::iced::mouse::Interaction::Idle);
-    widget::container(card)
-        .padding([10, 14])
-        .width(Length::Fill)
-        .align_x(Alignment::End)
-        .into()
-}
-
-fn toggle_button<'a>(label: &'static str, tip: &'static str, active: bool, on_press: Message) -> Element<'a, Message> {
-    let text = widget::text::caption(label).font(font::semibold());
-    let btn = widget::button::custom(widget::container(text).center(Length::Fill))
-        .width(30)
-        .height(30)
+    let button = widget::button::custom(widget::container(content).center_x(Length::Fill).center_y(Length::Fill))
+        .width(28)
+        .height(22)
         .padding(0)
-        .class(lume_ui::flat_class(if active { 0.14 } else { 0.0 }, lume_ui::tokens::RADIUS_CTL))
-        .on_press(on_press);
-    widget::tooltip(btn, widget::text::body(tip), widget::tooltip::Position::Bottom).into()
+        .class(cosmic::style::Button::Custom {
+            active: Box::new(move |_, _| style(0.0)),
+            disabled: Box::new(move |_| style(0.0)),
+            hovered: Box::new(move |_, _| style(0.07)),
+            pressed: Box::new(move |_, _| style(0.12)),
+        })
+        .on_press(press);
+    widget::tooltip(button, text::body(tip), widget::tooltip::Position::Bottom).into()
 }
 
-fn action_button<'a>(label: &'static str, on_press: Option<Message>) -> Element<'a, Message> {
-    let text = widget::text::body(label).wrapping(Wrapping::None);
-    let text = if on_press.is_some() {
-        text
-    } else {
-        text.class(cosmic::style::Text::Custom(lume_ui::dim))
+/// A text input with nothing of its own but the text.
+fn bare(look: Look) -> cosmic::theme::TextInput {
+    let style = move |_: &cosmic::Theme| widget::text_input::Appearance {
+        background: Color::TRANSPARENT.into(),
+        border_radius: 0.0.into(),
+        border_offset: None,
+        border_width: 0.0,
+        border_color: Color::TRANSPARENT,
+        label_color: look.subtle,
+        placeholder_color: look.faint,
+        selected_text_color: look.fg,
+        icon_color: None,
+        text_color: Some(look.fg),
+        selected_fill: Color { a: 0.30, ..ACCENT_LINE },
     };
-    widget::button::custom(widget::container(text).center_y(Length::Fill))
-        .height(30)
-        .padding([0, 10])
-        .class(lume_ui::flat_class(0.08, lume_ui::tokens::RADIUS_CTL))
-        .on_press_maybe(on_press)
-        .into()
+    cosmic::theme::TextInput::Custom {
+        active: Box::new(style),
+        error: Box::new(style),
+        hovered: Box::new(style),
+        focused: Box::new(style),
+        disabled: Box::new(style),
+    }
 }
 
 fn expand_replacement(caps: &regex::Captures<'_>, replacement: &str, use_regex: bool) -> String {
@@ -613,6 +710,7 @@ fn replace_one(tab: &EditorTab, regex: &Regex, replacement: &str, use_regex: boo
             let after = if repl.is_empty() {
                 start_cursor
             } else {
+                let repl = with_new_lines(&repl, editor.new_line());
                 editor.insert_at(start_cursor, &repl, None)
             };
             editor.set_cursor(after);
@@ -666,7 +764,8 @@ fn replace_all(tab: &EditorTab, regex: &Regex, replacement: &str, use_regex: boo
         final_cursor = if repl.is_empty() {
             start_cursor
         } else {
-            editor.insert_at(start_cursor, &repl, None)
+            let repl = with_new_lines(&repl, editor.new_line());
+                editor.insert_at(start_cursor, &repl, None)
         };
     }
     editor.set_cursor(final_cursor);
@@ -717,11 +816,9 @@ fn go_to_line(tab: &EditorTab, line_1: usize, col_1: Option<usize>) {
     if same {
         // `set_cursor` only flags a scroll when the cursor changes; if the
         // user scrolled away from the current line, scroll back explicitly.
-        editor.with_buffer_mut(|buffer| {
-            let mut scroll = buffer.scroll();
-            scroll.line = target.line;
-            buffer.set_scroll(scroll);
-        });
+        let mut scroll = editor.with_buffer(|buffer| buffer.scroll());
+        scroll.line = target.line;
+        editor.set_scroll(scroll);
     }
     editor.set_redraw(true);
 }

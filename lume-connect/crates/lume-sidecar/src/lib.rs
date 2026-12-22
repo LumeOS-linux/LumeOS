@@ -7,7 +7,6 @@ pub mod ext_capture;
 pub mod ext_shm;
 pub mod hypr;
 pub mod lumecomp;
-pub mod mirror;
 pub mod presence;
 pub mod protocol;
 pub mod server;

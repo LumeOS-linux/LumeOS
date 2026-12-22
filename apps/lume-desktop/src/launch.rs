@@ -308,6 +308,9 @@ fn run_launcher(path: &Path) -> Result<(), Refusal> {
     let (d, trusted) = read_launcher(path)?;
     match launcher_does(&d, trusted)? {
         LauncherDoes::Url(url) => {
+            if cfg!(test) {
+                return Err(Refusal::NoApp);
+            }
             if lume_comp::start(std::process::Command::new("xdg-open").arg(&url)) {
                 return Ok(());
             }
@@ -390,6 +393,10 @@ pub fn entry_commands(
 /// By lume-comp, which gives each app a systemd scope of its own, as it does
 /// for the bar and the launcher; from here only when it did not take it.
 fn start(command: &mut std::process::Command) -> std::io::Result<()> {
+    if cfg!(test) {
+        // `open` is tested on what it must refuse: were it not refused, it would open here.
+        return Err(std::io::Error::other("no app is started in tests"));
+    }
     if lume_comp::start(command) { Ok(()) } else { spawn_detached(command) }
 }
 
@@ -668,6 +675,18 @@ mod tests {
         assert_eq!(open(&d.join("nada.txt")), Err(Refusal::Special));
         assert_eq!(open(&d.join("sumiu.txt")), Err(Refusal::Gone));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Whatever `open` decides, nothing starts in the session of whoever runs the tests.
+    #[test]
+    fn a_test_opens_nothing() {
+        let mark = std::env::temp_dir().join(format!("lume-desktop-started-{}", std::process::id()));
+        let _ = std::fs::remove_file(&mark);
+        let mut touch = std::process::Command::new("touch");
+        touch.arg(&mark);
+        assert!(!spawn_all(vec![touch]));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!mark.exists());
     }
 
     #[test]

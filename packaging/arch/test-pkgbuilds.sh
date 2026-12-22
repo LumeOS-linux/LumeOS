@@ -187,7 +187,7 @@ assert_grep 'pkgdir.*/usr/bin/lume-comp' "${PKG_COMP}" "PKGBUILD.lume-comp insta
 # Verify all expected binaries and launchers are listed in PKGBUILD.lumeos-desktop
 expected_bins=(
   lume-viewer lume-bar lume-files lume-settings lume-term lume-edit lume-calc
-  lume-player lume-monitor lume-launcher-ui lume-launcherd lume-launchpad
+  lume-player lume-mirror lume-monitor lume-launcher-ui lume-launcherd lume-launchpad
   lume-cosmic-theme lume-greeter lume-desktop lume-hints lume-lock lume-idle
   lume-polkit-agent
 )

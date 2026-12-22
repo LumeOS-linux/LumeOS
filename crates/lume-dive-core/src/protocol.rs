@@ -53,6 +53,9 @@ pub struct DiveStatus {
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    /// Why the Dive is off although the user had turned it on, until they decide again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_notice: Option<String>,
 }
 
 /// Single step shown in the HUD's live activity feed.
@@ -73,7 +76,10 @@ pub enum ClientRequest {
     /// Query full [`DiveConfig`].
     GetConfig,
     /// Update and persist [`DiveConfig`] live without restarting the daemon.
+    /// It may turn the Dive off, never on: that is [`ClientRequest::SetControl`].
     UpdateConfig { config: crate::config::DiveConfig },
+    /// The user clicked "Control" in the HUD: whether the Dive may act.
+    SetControl { on: bool },
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).
     Prompt {
         text: String,
@@ -119,16 +125,6 @@ pub enum ClientRequest {
         window_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_dim: Option<u32>,
-    },
-    /// Internal/MCP: execute a validated batch of synthetic inputs in `lume-comp`.
-    McpActBatch {
-        ops: Vec<DiveInputOp>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        /// `"capture"` maps `(x, y)` from the most recent `dive_see` image pixels into global
-        /// logical monitor coordinates; `"global"` (or omitted with global coords) uses global px.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        coord_space: Option<String>,
     },
     /// Internal/MCP: run high-level steps (`click`, `type_text`, ...) that name a scene element or
     /// describe a target. The daemon resolves, re-checks and confirms each one.

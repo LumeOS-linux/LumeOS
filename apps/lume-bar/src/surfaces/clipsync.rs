@@ -567,7 +567,12 @@ fn secondary_text(item: &clipsync::Item, now: chrono::DateTime<chrono::Local>) -
     }
     s.push_str(" · ");
     s.push_str(&stamp(item.ts, now));
-    if !item.available {
+    if item.secret {
+        // Never kept, so there is nothing to expire; with no one it went to, it stayed here.
+        if item.to.is_empty() {
+            s.push_str(" · not sent");
+        }
+    } else if !item.available {
         s.push_str(" · expired");
     }
     s

@@ -1,7 +1,7 @@
 # Lume Universal Control
 
-The desktop mouse and keyboard drive an Android phone or tablet on the USB
-cable: push the pointer past the chosen edge of a desktop output and it shows
+The desktop mouse and keyboard drive an Android phone or tablet, on the USB
+cable or on the same Wi-Fi: push the pointer past the chosen edge of a desktop output and it shows
 up on the device; push it back past the facing edge of the device and it comes
 back at the same height. **Ctrl+Alt+Esc** takes it back at any time.
 
@@ -18,13 +18,81 @@ lume-universal (crates/lume-universal, runs inside lumed)
 Android: /system/bin/hid (AOSP base system) → /dev/uhid → mouse + keyboard
 ```
 
-- Only USB transports (`adb devices -l` with `usb:`); wireless debugging
-  serials are refused. Keystrokes never travel over the Lume Connect WebSocket.
-- Nothing is installed on the device: `hid` ships with Android and runs as
+- Over `adb`, only USB transports (`adb devices -l` with `usb:`); wireless
+  debugging serials are refused. Without the cable there is the sealed channel
+  (below), and nothing else: keystrokes never travel over the Lume Connect
+  WebSocket.
+- On the cable nothing is installed on the device: `hid` ships with Android and runs as
   uid 2000 through `adb shell`, which may open `/dev/uhid`.
 - The mouse device lives while the device is linked and on the cable. The
   keyboard device lives from a visit until 10 s after it (Android hides the
   on-screen keyboard while a physical keyboard is present).
+
+## Without the cable
+
+**Off for now.** It takes a key that only the desktop and the device know
+(`net.pair_key`, `PairKey` in the app), and nothing makes one yet. `lumed`
+listens for nobody and the app dials nobody. The pairing token will not do: the
+relay has it too, and the announcement of where to dial may come through the
+relay, so whoever took the relay over could be the desktop to the phone.
+
+The Lume app of a paired device dials the daemon (`net.rs`, TCP 4786) and gets
+the same visits through a sealed channel (`channel.rs`; `UniversalChannel.kt`).
+The cable is preferred: a device that has both uses it, and a change of way
+never happens under a visit that still works.
+
+- **Listening.** Only while a device with a pairing id sits beyond an edge, only
+  on the private addresses of the interfaces with a default route (never
+  `0.0.0.0`, a container's or a VPN's). Each such device alone is told where, on
+  the Lume Connect bus (`universal_hosts`). A connection that has not proved the
+  pairing within 1 s is closed. So is one of a paired device that is not waited
+  for, before the desktop proves anything back: the app takes that for a refusal
+  and waits five minutes, or until the desktop or the network says something new.
+- **Handshake.** Each side proves the key of the pair with an HMAC over all that
+  was said, two ephemeral P-256 points included; the key is never sent. The
+  keys (HKDF, one per direction) take the ECDH secret and that key, so one that
+  leaks later opens nothing recorded before. It does not stop somebody who has it
+  already.
+- **Records.** AES-256-GCM, counted in order: one changed, replayed, dropped or
+  moved ends the connection.
+- **Gone.** During a visit the device answers four pings a second; after 1.2 s
+  without a word the pointer comes back to the desktop, and after 1.5 s without
+  one the device lets go of whatever was held.
+- **At rest.** A ping every 25 s, every 10 min while the device is on its cable.
+  The app dials only private IPv4 addresses (RFC 1918; no Tailscale, link-local,
+  IPv6 or name), and only when it has Wi-Fi or a cabled network, or when the desktop
+  has just said where it is.
+
+What the device can do depends on what it is allowed, and Settings says which:
+
+| | With Shizuku | Accessibility service only |
+|---|---|---|
+| What it is | `hid -` run by Shizuku: a real mouse and keyboard, as on the cable | a pointer the app draws, touches and text |
+| Hover, right button | yes | no |
+| Keys | all | in text fields (Android 13+); arrows, Enter and Esc move the focus and go back elsewhere |
+| Layout | the one chosen in Android | the desktop's (the daemon reads it from the compositor and sends text) |
+
+The service is turned on by the person only, in Android's settings. It asks for
+no window content and no event. Files are dragged over the cable only.
+
+**Who is who.** The configuration names a device by its `adb` serial, the channel
+by its pairing id. `peers.rs` matches them without guessing: on the cable the app
+answers `adb shell am broadcast` (`IdentityReceiver`, shell only); without it,
+each paired device online that has Shizuku is asked for `ro.serialno` through
+`lumed`. The answer is kept in `universal-peers.json`. It is asked five times over
+five minutes, then not until the configuration or the cable changes or a device
+comes online.
+
+Test benches: `LUME_UNIVERSAL_NET_BIND`, `LUME_UNIVERSAL_NET_PORT`,
+`LUME_UNIVERSAL_NET_ANNOUNCE`.
+
+At the end of a visit the log of `lumed` says how long the device took to
+answer: samples, median, 90th percentile and maximum, there and back
+(`visit over: round trip`). On Wi-Fi these are the signs of life the visit
+needs anyway. `hid -` answers nothing, so over the cable it takes an echo of
+its own (`adb shell cat`, four short lines a second, for the visit only), and
+that is off unless `LUME_UNIVERSAL_RTT_CABLE=1`. It is not the time until the
+screen shows it: on Wi-Fi the app answers, on the cable `cat` does.
 
 ## Configuration
 

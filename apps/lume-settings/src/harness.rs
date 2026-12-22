@@ -357,7 +357,8 @@ fn populate_wallpapers(bench: &mut Bench, n: usize) {
     let _ = bench.app.update(Message::Page(PageMsg::Wallpapers(pages::wallpapers::Msg::Init {
         status,
         waypaper_folder: Some("/tmp".into()),
-        clock: ("12:34".into(), "Saturday, 19 December".into()),
+        clock: ("12:34".into(), "Saturday, December 19".into()),
+        face: None,
     })));
     // Feed paths at generation 1 (default page starts at 0 and Init bumps? Let's send for gen 0 & 1 & 2).
     let rgba = vec![80u8; 32 * 18 * 4];

@@ -3,10 +3,10 @@ import json, time
 from ui_smoke import STATE, app, wait
 
 HISTORY = STATE / 'lume-calc/history.json'
-WIDTH = 360
-
-ADVANCED = ['sin cos tan ln log', 'sin⁻¹ cos⁻¹ tan⁻¹ π e', 'x² x⁻¹ n! |x| eˣ']
-BASIC = ['C xʸ √ ÷ mod', '7 8 9 × %', '4 5 6 − ()', '1 2 3 + =', '0 , ± ⌫ =']
+WIDTH, WIDER, HISTORY_W, HEIGHT = 320, 620, 240, 540
+FUNCTIONS = ['( ) mod n!', 'x² xʸ x⁻¹ eˣ', '√ |x| ln log', 'sin cos tan π', 'sin⁻¹ cos⁻¹ tan⁻¹ e']
+BASIC = ['⌫ AC % ÷', '7 8 9 ×', '4 5 6 −', '1 2 3 +', '± 0 , =']
+SCIENTIFIC = [f'{f} {b}' for f, b in zip(FUNCTIONS, BASIC)]
 
 
 def history():
@@ -28,11 +28,10 @@ def typed(name, text, want, *keys):
 
 
 def press(keys, rows=BASIC):
-    width = (WIDTH - 2 * 12 - 4 * 6) / 5
     for key in keys.split():
         row = next(i for i, r in enumerate(rows) if key in r.split())
         column = rows[row].split().index(key)
-        app.click(12 + width / 2 + column * (width + 6), -(12 + 23 + (len(rows) - 1 - row) * 52))
+        app.click(15 + 32.5 + column * 75, -(15 + 32.5 + (len(rows) - 1 - row) * 75))
 
 
 def pressed(name, keys, want, rows=BASIC):
@@ -70,27 +69,33 @@ app.key('Escape'); app.type('5 km to kg'); app.key('Return'); time.sleep(1)
 app.check('refuses to convert across quantities', len(history()), before)
 
 # Mouse.
-pressed('digits and operators', 'C 7 8 × 9 =', ('78×9', '702'))
-pressed('smart parentheses', 'C 2 × () 3 + 4 () =', ('2×(3+4)', '14'))
+pressed('digits and operators', 'AC 7 8 × 9 =', ('78×9', '702'))
 pressed('point, sign, percent', '1 , 5 ± + 2 0 % =', ('−1,5+20%', '−1,8'))
-pressed('erases a word at once', 'C 1 7 mod ⌫ mod 5 5 ⌫ =', ('17 mod 5', '2'))
-pressed('root, then a power of it', '√ 1 6 () = xʸ 3 =', ('4^3', '64'))
-app.click(WIDTH / 2 + 34, 20); time.sleep(1)
-app.check('the advanced mode grows the window', app.window()[3], 716)
-pressed('functions', 'sin 3 0 () + log 1 0 0 () =', ('sin(30)+log(100)', '2,5'), ADVANCED + BASIC)
-app.shot('calc-advanced')
-app.click(WIDTH / 2 - 46, 20); time.sleep(1)
-app.check('the basic mode shrinks it', app.window()[3], 560)
+app.click(WIDTH / 2 + 28, 26); time.sleep(1)
+app.check('the scientific mode widens the window', app.window()[2], WIDER)
+pressed('parentheses', 'AC 2 × ( 3 + 4 ) =', ('2×(3+4)', '14'), SCIENTIFIC)
+pressed('erases a word at once', 'AC 1 7 mod ⌫ mod 5 5 ⌫ =', ('17 mod 5', '2'), SCIENTIFIC)
+pressed('root, then a power of it', '√ 1 6 ) = xʸ 3 =', ('4^3', '64'), SCIENTIFIC)
+pressed('functions', 'sin 3 0 ) + log 1 0 0 ) =', ('sin(30)+log(100)', '2,5'), SCIENTIFIC)
+app.shot('calc-scientific')
 
-# The wheel, over the history.
+# The history, in its column.
+app.click(WIDER - 55, 26); time.sleep(1)
+app.check('the history widens the window', app.window()[2], WIDER + HISTORY_W)
+over = WIDER + HISTORY_W / 2
 newest = app.pixels()
-app.wheel(WIDTH / 2, 110, -3)
+app.wheel(over, 200, -3)
 older = app.pixels()
-area = [(x, y) for x in range(180, 340, 2) for y in range(60, 180, 2)]
+area = [(x, y) for x in range(WIDER + 60, WIDER + 220, 2) for y in range(80, 400, 2)]
 app.check('the wheel scrolls the history', any(newest(*p) != older(*p) for p in area), True)
-app.wheel(WIDTH / 2, 110, 30)
+app.wheel(over, 200, 30)
 back = app.pixels()
 app.check('and back to the newest', sum(newest(*p) != back(*p) for p in area) < 40, True)
+app.click(-60, 26); time.sleep(0.5)
+app.check('the bin clears the history', history(), [])
+app.click(WIDER - 55, 26); time.sleep(1)
+app.click(WIDER / 2 - 40, 26); time.sleep(1)
+app.check('the basic mode is as it was', app.window()[2:4], [WIDTH, HEIGHT])
 
 # One colour from the header to the keypad, in both themes, live.
 EDGES = [(4, 20), (4, 60), (4, 250), (4, -6), (-5, 20), (-5, -6)]
@@ -103,6 +108,4 @@ app.check('one ground colour, dark', len({dark(*p) for p in EDGES}), 1)
 app.check('the theme follows live', sum(dark(4, 60)) < 200 < sum(light(4, 60)), True)
 app.shot('calc-dark')
 
-app.click(20, 20); time.sleep(0.5)
-app.check('the bin clears the history', history(), [])
 app.done()

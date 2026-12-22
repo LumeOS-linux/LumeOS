@@ -136,8 +136,18 @@ pub fn focus() -> Subscription<bool> {
 /// The three lights, sized to their row (place them `LEFT` from the
 /// window's edge, their centre `CENTRE` from its top).
 pub fn view<'a, M: Clone + 'a>(state: State, dark: bool, on: impl Fn(Event) -> M + 'a) -> Element<'a, M> {
+    only(&Light::ALL, state, dark, on)
+}
+
+/// Just these of them, for a window that has no use for the others.
+pub fn only<'a, M: Clone + 'a>(
+    lights: &[Light],
+    state: State,
+    dark: bool,
+    on: impl Fn(Event) -> M + 'a,
+) -> Element<'a, M> {
     let edge = Color { a: t::EDGE, ..Color::BLACK };
-    let lights: Vec<Element<'a, M>> = Light::ALL
+    let lights: Vec<Element<'a, M>> = lights
         .iter()
         .map(|&light| {
             let fill = state.fill(light, dark);
@@ -352,6 +362,37 @@ pub fn zoom() {
     });
 }
 
+fn resize_payload(width: f32, height: f32) -> String {
+    let (width, height) = (width.round() as i32, height.round() as i32);
+    format!("{{\"op\":\"action\",\"action\":{{\"type\":\"resize_own\",\"width\":{width},\"height\":{height}}}}}\n")
+}
+
+/// What [`resize`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resize {
+    /// The size is on its way.
+    Given,
+    /// The window stays as it is.
+    Kept,
+    /// Not `lume-comp`: the window can size itself.
+    Elsewhere,
+}
+
+/// The app's own window (`lume-comp` knows it by the process that asks), `width` by `height`: on
+/// `lume-comp`, whose floating windows are told they are tiled and so cannot
+/// size themselves (winit refuses). Waits for its answer (not for the UI
+/// thread).
+pub fn resize(width: f32, height: f32) -> Resize {
+    let Some(sock) = lume_comp_socket() else { return Resize::Elsewhere };
+    match send_lume_comp(&sock, &resize_payload(width, height)) {
+        Ok(()) => Resize::Given,
+        Err(err) => {
+            log::info!("lume-comp left the window as it is: {err}");
+            Resize::Kept
+        }
+    }
+}
+
 /// The window-menu chevron (matching hyprbars' `⌄` button): on `lume-comp` sends
 /// `open_window_menu`; on Hyprland opens `lume-bar`'s WindowMenu under the pointer.
 pub fn window_menu() {
@@ -508,7 +549,10 @@ fn lume_comp_action_payload(action_type: &str) -> String {
 }
 
 fn send_lume_comp_action_at(path: &Path, action_type: &str) -> std::io::Result<()> {
-    let payload = lume_comp_action_payload(action_type);
+    send_lume_comp(path, &lume_comp_action_payload(action_type))
+}
+
+fn send_lume_comp(path: &Path, payload: &str) -> std::io::Result<()> {
     let mut stream = UnixStream::connect(path)?;
     stream.set_read_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
     stream.set_write_timeout(Some(LUME_COMP_IO_TIMEOUT))?;
@@ -672,6 +716,10 @@ mod tests {
         assert_eq!(
             lume_comp_action_payload("toggle_maximize_focused"),
             "{\"op\":\"action\",\"action\":{\"type\":\"toggle_maximize_focused\"}}\n"
+        );
+        assert_eq!(
+            resize_payload(620.0, 540.0),
+            "{\"op\":\"action\",\"action\":{\"type\":\"resize_own\",\"width\":620,\"height\":540}}\n"
         );
 
         // Live Unix socket roundtrip for all three actions + error propagation

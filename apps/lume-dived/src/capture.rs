@@ -66,6 +66,12 @@ impl ScreenCache {
         *guard = Some((frame, Instant::now()));
     }
 
+    /// Nobody else gets to the picture until this is dropped.
+    #[cfg(test)]
+    pub(crate) async fn held(&self) -> tokio::sync::OwnedMutexGuard<Option<(CapturedFrame, Instant)>> {
+        Arc::clone(&self.latest).lock_owned().await
+    }
+
     pub async fn invalidate(&self) {
         let mut guard = self.latest.lock().await;
         *guard = None;
@@ -130,6 +136,10 @@ pub async fn capture_screen(
     // Every picture for a model comes from here, so the user's switch is checked here.
     if !config.share_pictures {
         return Err("looking at the screen is turned off in the HUD (Picture)".into());
+    }
+    // A test must never take a picture of the screen of whoever runs it.
+    if cfg!(test) {
+        return Err("no pictures in tests".into());
     }
     let max_dim = max_dim_override
         .unwrap_or(config.max_capture_dim)
@@ -222,6 +232,7 @@ pub async fn capture_screen(
             .args(&args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -271,6 +282,7 @@ pub async fn capture_screen(
             .args(&png_args)
             .stdin(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -375,6 +387,18 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let refused = rt.block_on(capture_screen(&WmState::default(), &off, None, None));
         assert!(refused.unwrap_err().contains("turned off"));
+    }
+
+    #[tokio::test]
+    async fn a_test_takes_no_picture_of_the_session_that_runs_it() {
+        let (wm, config) = (WmState::default(), DiveConfig::default());
+        assert!(config.share_pictures, "allowed, so nothing else refuses it");
+        assert_eq!(capture_screen(&wm, &config, None, None).await.unwrap_err(), "no pictures in tests");
+        // What a prompt starts ahead of time goes through the same door.
+        let cache = ScreenCache::new();
+        cache.trigger_speculative(wm, config);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(cache.get_fresh(Duration::from_secs(5)).await.is_none());
     }
 
     #[test]

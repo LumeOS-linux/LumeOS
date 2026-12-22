@@ -4,27 +4,31 @@
 //!
 //! State lives under `$XDG_STATE_HOME/lume-edit` (`~/.local/state/lume-edit`):
 //! - `session.json`: version, zoom, active tab index, and each non-pristine
-//!   tab's path, optional draft ID, and cursor position.
+//!   tab's path, optional draft ID, the state of the file that draft was
+//!   typed over, and cursor position.
 //! - `drafts/<id>.txt`: full buffer contents of unsaved tabs.
 //!
-//! Edits start a one-shot 3 s debounced task keyed by a generation counter
-//! (zero timers when idle). Writes run off the UI thread via `spawn_blocking`,
+//! The first edit that is in no draft starts a one-shot 3 s task keyed by a
+//! generation counter (zero timers when idle), and so does one made while that
+//! draft was being written: however long one types, no more than that is lost.
+//! One is written at a time, however slow the disk. Writes run off the UI thread via `spawn_blocking`,
 //! serialized by a mutex and replaced atomically (temp file + rename), except
 //! for the final synchronous write right before exiting.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
 use cosmic_edit::Config;
 use cosmic_text::{Cursor, Edit, Selection};
 use serde::{Deserialize, Serialize};
 
-use crate::doc::Doc;
+use crate::doc::{DiskStamp, Doc};
 
 const VERSION: u32 = 1;
 const APP_DIR: &str = "lume-edit";
@@ -38,10 +42,19 @@ static WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// newer session state.
 static LATEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Msg {
-    /// Fired when a one-shot 3 s debounce delay finishes.
+    /// Fired when a one-shot 3 s delay finishes.
     Flush(u64),
+    /// What became of the session of this number.
+    Written(u64, Result<Outcome, io::ErrorKind>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Written,
+    /// A newer one was taken meanwhile: this one says nothing of the disk.
+    Skipped,
 }
 
 pub struct Restored {
@@ -54,18 +67,40 @@ pub struct Restored {
 pub struct State {
     debounce_gen: u64,
     quitting: bool,
+    /// The delay before the next draft is running.
+    timer: bool,
+    /// How many are being written.
+    writing: u32,
+    /// The unsaved tabs as they were in the last one that was taken: their
+    /// drafts, and which change they were at.
+    taken: Vec<(String, Option<usize>)>,
+    /// What taking the texts held the window up for.
+    took: Duration,
+    /// The newest of which it is known what became of it.
+    heard: u64,
+    /// Why that one was not written.
+    pub failed: Option<io::ErrorKind>,
 }
 
 impl State {
-    /// Schedules a debounced draft and session flush 3 s after the latest edit.
+    /// Whether what is typed now will be in a draft without being told of.
+    pub fn draft_waits(&self) -> bool {
+        self.timer || self.writing > 0
+    }
+
+    /// Schedules a draft and session flush 3 s from now, unless one is on its
+    /// way already.
     pub fn schedule_draft(&mut self) -> Task<crate::Message> {
-        if self.quitting {
+        if self.quitting || self.draft_waits() {
             return Task::none();
         }
+        self.timer = true;
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
         let generation = self.debounce_gen;
+        // Of texts so long that taking them can be felt, less often.
+        let delay = (self.took * 200).clamp(DRAFT_DELAY, DRAFT_DELAY * 10);
         cosmic::task::future(async move {
-            tokio::time::sleep(DRAFT_DELAY).await;
+            tokio::time::sleep(delay).await;
             crate::Message::Session(Msg::Flush(generation))
         })
     }
@@ -74,6 +109,16 @@ impl State {
         match msg {
             Msg::Flush(generation) if generation == self.debounce_gen => self.save_async(docs, active, zoom),
             Msg::Flush(_) => Task::none(),
+            Msg::Written(seq, done) => {
+                self.writing = self.writing.saturating_sub(1);
+                if done != Ok(Outcome::Skipped) && seq > self.heard {
+                    self.heard = seq;
+                    self.failed = done.err();
+                }
+                // Typed in while it was being written. Tried again after an
+                // error only once more is typed.
+                if self.failed.is_none() && self.taken != unsaved(docs) { self.schedule_draft() } else { Task::none() }
+            }
         }
     }
 
@@ -82,14 +127,27 @@ impl State {
         if self.quitting {
             return Task::none();
         }
-        // Any pending debounce is superseded by this full snapshot.
+        // Any pending delay is superseded by this full snapshot.
+        self.timer = false;
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
+        let since = Instant::now();
+        let snapshot = Snapshot::capture(docs, active, zoom);
+        self.took = since.elapsed();
+        self.taken = unsaved(docs);
+        self.writing += 1;
+        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        cosmic::task::future(async move {
+            let done = tokio::task::spawn_blocking(move || write_blocking(snapshot, seq)).await;
+            let done = done.unwrap_or_else(|e| Err(io::Error::other(e)));
+            crate::Message::Session(Msg::Written(seq, done.map_err(|e| e.kind())))
+        })
+    }
+
+    /// Flushes drafts and session at once, with the app staying a while.
+    pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) {
         let snapshot = Snapshot::capture(docs, active, zoom);
         let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        cosmic::iced::Task::future(async move {
-            let _ = tokio::task::spawn_blocking(move || write_blocking(snapshot, seq)).await;
-        })
-        .discard()
+        let _ = write_blocking(snapshot, seq);
     }
 
     /// Synchronously flushes drafts and session right before exiting.
@@ -101,8 +159,13 @@ impl State {
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
         let snapshot = Snapshot::capture(docs, active, zoom);
         let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        write_blocking(snapshot, seq);
+        let _ = write_blocking(snapshot, seq);
     }
+}
+
+fn unsaved(docs: &[Doc]) -> Vec<(String, Option<usize>)> {
+    let of = |doc: &Doc| (doc.draft_id.clone(), doc.tab.editor.lock().unwrap().change_index());
+    docs.iter().filter(|doc| doc.dirty).map(of).collect()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -122,8 +185,40 @@ struct TabEntry {
     path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     draft: Option<String>,
+    /// With a path and a draft; absent in the sessions of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    over: Option<Over>,
     #[serde(default)]
     cursor: CursorPos,
+}
+
+/// What the file of a draft was when the draft was kept.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Over {
+    /// Not there yet.
+    Nothing,
+    File(DiskStamp),
+    /// Changed by another program, and the notice of it not answered.
+    Changed,
+}
+
+impl Over {
+    fn of(doc: &Doc) -> Self {
+        match doc.disk_stamp {
+            _ if doc.disk_changed => Self::Changed,
+            Some(stamp) => Self::File(stamp),
+            None => Self::Nothing,
+        }
+    }
+
+    /// Whether `now`, the file on disk, is not what the draft was typed over.
+    fn changed(self, now: &DiskStamp) -> bool {
+        match self {
+            Self::File(kept) => !now.is_as_kept(&kept),
+            Self::Nothing | Self::Changed => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -166,6 +261,7 @@ impl Snapshot {
             };
             tabs.push(TabEntry {
                 path: doc.path().map(Path::to_path_buf),
+                over: (doc.dirty && doc.path().is_some()).then(|| Over::of(doc)),
                 draft,
                 cursor: CursorPos { line: cursor.line, index: cursor.index },
             });
@@ -268,16 +364,28 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
                 log::info!("skipping missing session file {}", path.display());
                 return None;
             }
-            let doc = Doc::open(config, path);
-            if doc.path().is_none() {
-                return None;
-            }
-            doc
+            Doc::open(config, path).ok()?
         }
         // File with unsaved draft: open the file first (for path, syntax,
         // disk stamp and undo baseline), then replace its contents in one change.
         (Some(path), Some((draft_id, text))) => {
-            let mut doc = Doc::open(config, path);
+            let mut doc = match Doc::open(config, path.clone()) {
+                Ok(mut doc) => {
+                    // Saving asks, as it does when the file changes under an open tab.
+                    doc.disk_changed = doc.disk_stamp.is_some_and(|now| entry.over.is_some_and(|over| over.changed(&now)));
+                    doc
+                }
+                // No longer UTF-8: a change of the file too.
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    let mut doc = Doc::new(config);
+                    doc.disk_stamp = DiskStamp::read(&path);
+                    doc.disk_changed = true;
+                    doc.tab.path_opt = Some(path);
+                    doc
+                }
+                // What was typed is kept, untitled, if its file cannot be read now.
+                Err(_) => Doc::new(config),
+            };
             doc.draft_id = draft_id;
             apply_draft(&mut doc, &text);
             doc
@@ -301,6 +409,10 @@ fn restore_tab(config: &Config, drafts_dir: &Path, entry: TabEntry) -> Option<Do
 /// Replaces the buffer with `text` in a single undoable change and ensures the
 /// document is marked modified.
 fn apply_draft(doc: &mut Doc, text: &str) {
+    // Its own endings: the file may have others now, or not be read at all.
+    if !text.is_empty() {
+        doc.tab.set_endings(text);
+    }
     let mut editor = doc.tab.editor.lock().unwrap();
     editor.start_change();
     editor.set_cursor(Cursor::new(0, 0));
@@ -312,7 +424,9 @@ fn apply_draft(doc: &mut Doc, text: &str) {
     editor.set_selection(Selection::Normal(end));
     editor.delete_selection();
     // A draft is saved as the file would be: its final newline is implicit.
-    editor.insert_string(cosmic_edit::tab::shown_text(text), None);
+    // To the letter, however its lines end.
+    let end = editor.insert_at(Cursor::new(0, 0), cosmic_edit::tab::shown_text(text), None);
+    editor.set_cursor(end);
     editor.set_selection(Selection::None);
     editor.finish_change();
     if !editor.changed() {
@@ -341,20 +455,22 @@ fn restore_cursor(doc: &mut Doc, pos: CursorPos) {
     doc.pending_cursor = Some(target);
 }
 
-fn write_blocking(snapshot: Snapshot, seq: u64) {
+fn write_blocking(snapshot: Snapshot, seq: u64) -> io::Result<Outcome> {
     let Some(dir) = state_dir() else {
         log::warn!("no XDG state directory available; session not saved");
-        return;
+        return Err(io::ErrorKind::NotFound.into());
     };
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if seq < LATEST_SEQ.load(Ordering::Acquire) {
-        return;
+        return Ok(Outcome::Skipped);
     }
-    write_to_dir(&dir, snapshot);
+    write_to_dir(&dir, snapshot).map(|()| Outcome::Written)
 }
 
-fn write_to_dir(dir: &Path, mut snapshot: Snapshot) {
+/// All that can be written is; the first error is told.
+fn write_to_dir(dir: &Path, mut snapshot: Snapshot) -> io::Result<()> {
     let drafts_dir = dir.join(DRAFTS_DIR);
+    let mut failed = Ok(());
     let mut available_drafts = HashSet::with_capacity(snapshot.drafts.len());
 
     // Write drafts before updating session.json so the session never points to
@@ -369,6 +485,9 @@ fn write_to_dir(dir: &Path, mut snapshot: Snapshot) {
                 log::warn!("failed to write draft {}: {err}", path.display());
                 if path.is_file() {
                     available_drafts.insert(id.as_str());
+                }
+                if failed.is_ok() {
+                    failed = Err(err);
                 }
             }
         }
@@ -405,18 +524,19 @@ fn write_to_dir(dir: &Path, mut snapshot: Snapshot) {
         Ok(bytes) => bytes,
         Err(err) => {
             log::warn!("failed to serialize session: {err}");
-            return;
+            return Err(err.into());
         }
     };
 
     let session_path = dir.join(SESSION_FILE);
     if let Err(err) = write_atomic(&session_path, &json) {
         log::warn!("failed to write session {}: {err}", session_path.display());
-        return;
+        return Err(err);
     }
 
     let referenced: HashSet<&str> = snapshot.session.tabs.iter().filter_map(|t| t.draft.as_deref()).collect();
     prune_orphans(&drafts_dir, &referenced);
+    failed
 }
 
 fn prune_orphans(drafts_dir: &Path, referenced: &HashSet<&str>) {
@@ -450,11 +570,23 @@ fn prune_orphans(drafts_dir: &Path, referenced: &HashSet<&str>) {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    // Nobody else's to read: a draft may be of a file that is not either.
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    // A link leads to a folder that is somebody's own, and is as they want it.
+    if std::fs::symlink_metadata(dir).is_ok_and(|dir| dir.is_dir()) {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // A file made here and now: never one that a crash left, nor through a link.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(".{name}.{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            file => break (tmp, file?),
+        }
+    };
     let result = (|| {
-        let mut file = std::fs::File::create(&tmp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -481,6 +613,130 @@ mod tests {
     }
 
     #[test]
+    fn drafts_follow_what_is_typed_and_not_only_the_first_key() {
+        cosmic_edit::init();
+        let mut docs = [Doc::new(&Config::default()), Doc::new(&Config::default())];
+        let mut state = State::default();
+        let key = |doc: &mut Doc| {
+            let mut editor = doc.tab.editor.lock().unwrap();
+            editor.start_change();
+            editor.insert_at(Cursor::new(0, 0), "x", None);
+            editor.finish_change();
+            drop(editor);
+            doc.refresh();
+        };
+        let mut seq = 0;
+        let mut written = |state: &mut State, docs: &[Doc], done| {
+            seq += 1;
+            drop(state.update(Msg::Written(seq, done), docs, 0, 0));
+        };
+        // All keys of one wait are in one draft: none starts it over.
+        key(&mut docs[0]);
+        let _ = state.schedule_draft();
+        let on_its_way = state.debounce_gen;
+        for _ in 0..30 {
+            key(&mut docs[0]);
+            let _ = state.schedule_draft();
+        }
+        assert_eq!((state.draft_waits(), state.debounce_gen), (true, on_its_way));
+        let _ = state.update(Msg::Flush(on_its_way), &docs, 0, 0);
+        // It is written, for as long as the disk takes: no other is meanwhile.
+        key(&mut docs[1]);
+        let _ = state.schedule_draft();
+        assert_eq!((state.timer, state.writing), (false, 1));
+        // What was typed then, in any tab, is in the next one.
+        written(&mut state, &docs, Ok(Outcome::Written));
+        assert_eq!((state.timer, state.writing), (true, 0));
+        let _ = state.update(Msg::Flush(state.debounce_gen), &docs, 0, 0);
+        written(&mut state, &docs, Ok(Outcome::Written));
+        assert!(!state.draft_waits(), "nothing typed, nothing to wait for");
+        // Not written: it says so, and is tried again with the next key.
+        key(&mut docs[0]);
+        let _ = state.schedule_draft();
+        let _ = state.update(Msg::Flush(state.debounce_gen), &docs, 0, 0);
+        written(&mut state, &docs, Err(io::ErrorKind::StorageFull));
+        assert_eq!((state.draft_waits(), state.failed), (false, Some(io::ErrorKind::StorageFull)));
+        let _ = state.schedule_draft();
+        assert!(state.draft_waits());
+    }
+
+    #[test]
+    fn an_older_session_that_comes_late_says_nothing_of_the_newer_one() {
+        let full = Some(io::ErrorKind::StorageFull);
+        let mut state = State { writing: 3, ..State::default() };
+        let mut hear = |state: &mut State, seq, done| drop(state.update(Msg::Written(seq, done), &[], 0, 0));
+        // The newer one failed. The older finds that it is not the newest.
+        let newest = LATEST_SEQ.fetch_add(2, Ordering::AcqRel) + 2;
+        let skipped = write_blocking(Snapshot::capture(&[], 0, 0), newest - 1).unwrap();
+        assert_eq!(skipped, Outcome::Skipped);
+        hear(&mut state, newest, Err(io::ErrorKind::StorageFull));
+        hear(&mut state, newest - 1, Ok(skipped));
+        assert_eq!((state.failed, state.writing), (full, 1));
+        // Nor if it was written, or failed, and is only heard of late.
+        hear(&mut state, newest - 1, Ok(Outcome::Written));
+        assert_eq!((state.failed, state.draft_waits()), (full, false));
+        hear(&mut state, newest + 1, Ok(Outcome::Written));
+        hear(&mut state, newest, Err(io::ErrorKind::StorageFull));
+        assert_eq!(state.failed, None);
+    }
+
+    #[test]
+    fn a_draft_goes_through_a_linked_folder_and_past_what_a_crash_left() {
+        let root = std::env::temp_dir().join(format!("lume-edit-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let theirs = root.join("theirs");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "whole").unwrap();
+        // Of this very process number, by an older version and by this one: a
+        // file others may read, and links to another.
+        let pid = std::process::id();
+        std::fs::write(theirs.join(format!(".a.txt.{pid}.tmp")), "left").unwrap();
+        for n in 0..200 {
+            std::os::unix::fs::symlink(&victim, theirs.join(format!(".a.txt.{pid}.{n}.tmp"))).unwrap();
+        }
+        write_atomic(&link.join("a.txt"), b"draft").unwrap();
+        let draft = theirs.join("a.txt");
+        assert_eq!(std::fs::read(&draft).unwrap(), b"draft");
+        assert!(!std::fs::symlink_metadata(&draft).unwrap().is_symlink());
+        assert_eq!((mode(&draft), mode(&theirs)), (0o600, 0o755));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"whole");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_draft_is_nobody_elses_to_read_and_one_that_is_not_written_says_so() {
+        cosmic_edit::init();
+        let dir = std::env::temp_dir().join(format!("lume-edit-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut doc = Doc::new(&Config::default());
+        doc.tab.show("secret");
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        // As an older version left them.
+        let draft = dir.join(DRAFTS_DIR).join(format!("{}.txt", doc.draft_id));
+        std::fs::create_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(&draft, "old").unwrap();
+        for path in [&dir, draft.parent().unwrap()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let docs = [doc];
+        write_to_dir(&dir, Snapshot::capture(&docs, 0, 0)).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let session = dir.join(SESSION_FILE);
+        assert_eq!((mode(&dir), mode(draft.parent().unwrap()), mode(&draft), mode(&session)), (0o700, 0o700, 0o600, 0o600));
+        // Its folder is a file now: nothing can be written there.
+        std::fs::remove_dir_all(draft.parent().unwrap()).unwrap();
+        std::fs::write(draft.parent().unwrap(), "").unwrap();
+        assert!(write_to_dir(&dir, Snapshot::capture(&docs, 0, 0)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn valid_draft_ids_reject_traversal() {
         assert!(is_valid_draft_id("1a2b3c-1234-0"));
         assert!(is_valid_draft_id("draft_42"));
@@ -503,17 +759,18 @@ mod tests {
                 zoom: 2,
                 active: 1,
                 tabs: vec![
-                    TabEntry { path: Some(PathBuf::from("/tmp/clean.txt")), draft: None, cursor: CursorPos::default() },
+                    TabEntry { path: Some(PathBuf::from("/tmp/clean.txt")), draft: None, over: None, cursor: CursorPos::default() },
                     TabEntry {
                         path: None,
                         draft: Some("live-1".to_string()),
+                        over: None,
                         cursor: CursorPos { line: 3, index: 4 },
                     },
                 ],
             },
             drafts: vec![("live-1".to_string(), "hello\nworld".to_string())],
         };
-        write_to_dir(&dir, snapshot);
+        write_to_dir(&dir, snapshot).unwrap();
 
         assert!(!drafts_dir.join("stale.txt").exists());
         assert_eq!(std::fs::read_to_string(drafts_dir.join("live-1.txt")).unwrap(), "hello\nworld");
@@ -531,7 +788,7 @@ mod tests {
             session: SessionFile { version: VERSION, zoom: 2, active: 0, tabs: Vec::new() },
             drafts: Vec::new(),
         };
-        write_to_dir(&dir, clean);
+        write_to_dir(&dir, clean).unwrap();
         assert!(!drafts_dir.join("live-1.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -549,10 +806,10 @@ mod tests {
         std::fs::write(&dirty_path, "orig 1\norig 2\n").unwrap();
 
         let pristine = Doc::new(&config);
-        let clean_doc = Doc::open(&config, clean_path.clone());
+        let clean_doc = Doc::open(&config, clean_path.clone()).unwrap();
         clean_doc.tab.editor.lock().unwrap().set_cursor(Cursor::new(1, 2));
 
-        let mut dirty_doc = Doc::open(&config, dirty_path.clone());
+        let mut dirty_doc = Doc::open(&config, dirty_path.clone()).unwrap();
         let dirty_id = dirty_doc.draft_id.clone();
         apply_draft(&mut dirty_doc, "edited\nção\n");
         // In "ção", 'ç' is 2 bytes and 'ã' is 2 bytes, so byte 4 is before 'o'.
@@ -571,7 +828,7 @@ mod tests {
         // Pristine tab 0 is omitted, so active index 2 shifts to 1.
         assert_eq!(snapshot.session.tabs.len(), 3);
         assert_eq!(snapshot.session.active, 1);
-        write_to_dir(&state, snapshot);
+        write_to_dir(&state, snapshot).unwrap();
 
         let mut restored = restore_from_dir(&state, &config, -8, 24).expect("session restored");
         assert_eq!(restored.zoom, 3);
@@ -602,7 +859,7 @@ mod tests {
         restored.docs[1].tab.editor.lock().unwrap().redo();
         restored.docs[1].refresh();
         assert!(restored.docs[1].dirty);
-        assert!(restored.docs[1].save());
+        restored.docs[1].save().unwrap();
         assert_eq!(std::fs::read_to_string(&dirty_path).unwrap(), "edited\nção\n");
 
         // Missing files without drafts and unreadable drafts are skipped; cursors clamp safely.
@@ -613,10 +870,10 @@ mod tests {
             zoom: 99,
             active: 3,
             tabs: vec![
-                TabEntry { path: Some(root.join("gone.txt")), draft: None, cursor: CursorPos::default() },
-                TabEntry { path: Some(clean_path.clone()), draft: Some("missing-draft".into()), cursor: CursorPos::default() },
-                TabEntry { path: Some(clean_path), draft: None, cursor: CursorPos { line: 99, index: 99 } },
-                TabEntry { path: None, draft: Some("utf8-1".into()), cursor: CursorPos { line: 0, index: 1 } },
+                TabEntry { path: Some(root.join("gone.txt")), draft: None, over: None, cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path.clone()), draft: Some("missing-draft".into()), over: None, cursor: CursorPos::default() },
+                TabEntry { path: Some(clean_path), draft: None, over: None, cursor: CursorPos { line: 99, index: 99 } },
+                TabEntry { path: None, draft: Some("utf8-1".into()), over: None, cursor: CursorPos { line: 0, index: 1 } },
             ],
         };
         std::fs::write(state.join(SESSION_FILE), serde_json::to_vec(&edge_session).unwrap()).unwrap();
@@ -632,5 +889,80 @@ mod tests {
         assert_eq!(edge.docs[1].pending_cursor, Some(Cursor::new(0, 0)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_draft_whose_file_changed_meanwhile_asks_before_saving() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let root = temp_dir("changed");
+        let state = root.join("state");
+        let path = root.join("a.txt");
+        let keep = |doc: Doc| write_to_dir(&state, Snapshot::capture(&[doc], 0, 0)).unwrap();
+        let back = || restore_from_dir(&state, &config, -8, 24).unwrap().docs.remove(0);
+        let typed = |path: &Path| {
+            let mut doc = Doc::open(&config, path.to_path_buf()).unwrap();
+            apply_draft(&mut doc, "typed\n");
+            doc.refresh();
+            doc
+        };
+
+        // As it was left: nothing to ask.
+        std::fs::write(&path, "one\n").unwrap();
+        keep(typed(&path));
+        let mut doc = back();
+        assert!(!doc.disk_changed && !doc.asks_to_save());
+
+        // Changed: it asks, and still does when left unanswered once more.
+        std::fs::write(&path, "another\n").unwrap();
+        let mut doc = back();
+        assert!(doc.disk_changed && doc.dirty && doc.asks_to_save());
+        assert_eq!(doc.text(), "typed\n");
+        keep(doc);
+        let mut doc = back();
+        assert!(doc.disk_changed);
+        // Answered, it does not.
+        doc.ignore_disk();
+        keep(doc);
+        assert!(!back().asks_to_save());
+
+        // No longer UTF-8: the tab keeps its file, and asks as well.
+        std::fs::write(&path, b"ol\xe1\n").unwrap();
+        let mut doc = back();
+        assert_eq!((doc.path(), doc.text().as_str()), (Some(path.as_path()), "typed\n"));
+        assert!(doc.dirty && doc.asks_to_save());
+        assert!(doc.reload().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"ol\xe1\n");
+
+        // Its lines go on ending as they did.
+        std::fs::write(&path, "one\r\n").unwrap();
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        apply_draft(&mut doc, "typed\r\n");
+        doc.refresh();
+        keep(doc);
+        std::fs::write(&path, b"ol\xe1\n").unwrap();
+        let doc = back();
+        assert_eq!((doc.text().as_str(), doc.line_ending), ("typed\r\n", "CRLF"));
+        doc.tab.editor.lock().unwrap().insert_string("a\nb", None);
+        assert_eq!(doc.text().matches('\n').count(), doc.text().matches("\r\n").count());
+
+        // Taken away, there is nothing to write over.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!back().asks_to_save());
+
+        // A new file that another program made first.
+        keep(typed(&path));
+        assert!(!back().asks_to_save());
+        std::fs::write(&path, "theirs\n").unwrap();
+        assert!(back().asks_to_save());
+
+        // A session of an older version says nothing of the file.
+        let json = std::fs::read_to_string(state.join(SESSION_FILE)).unwrap();
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(old["tabs"][0].as_object_mut().unwrap().remove("over").is_some());
+        std::fs::write(state.join(SESSION_FILE), old.to_string()).unwrap();
+        assert!(!back().asks_to_save());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

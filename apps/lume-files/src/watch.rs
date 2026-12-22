@@ -411,8 +411,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// In a process of its own: the threads of every test are in this one,
+    /// and those of the other watchers' do wake up.
     #[test]
     fn watchers_have_zero_wakeups_when_idle() {
+        const ALONE: &str = "LUME_TEST_WATCHERS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::tests::watchers_have_zero_wakeups_when_idle", "--nocapture"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
         let dir1 = temp_dir("idle-dir");
         let dir2 = temp_dir("idle-bm");
         let dir3 = temp_dir("idle-star");
@@ -447,26 +460,25 @@ mod tests {
             let mut watcher = Watcher::new();
             watcher.attach(handle, [dir1.as_path()]);
 
-            // Let all three inotify threads settle into epoll_wait.
-            tokio::time::sleep(Duration::from_millis(120)).await;
-
-            let before = thread_wakeups();
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            let after = thread_wakeups();
-
-            for (tid, (comm, vol_after)) in &after {
-                assert!(
-                    !comm.contains("debouncer"),
-                    "polling debouncer thread still exists: tid={tid} comm={comm}"
-                );
-                if comm.contains("notify") {
-                    let vol_before = before.get(tid).map_or(0, |(_, v)| *v);
-                    let delta = vol_after.saturating_sub(vol_before);
-                    assert_eq!(
-                        delta, 0,
-                        "notify thread tid={tid} ({comm}) woke {delta} times during 1.1 s idle"
-                    );
+            // Once their folders are added all three inotify threads stay in
+            // epoll_wait: a whole second with not one of them awake, which a
+            // thread that polls never has. (With the processors taken, the
+            // last of the start may come some seconds late.)
+            let notify = || -> HashMap<String, (String, u64)> {
+                let all = thread_wakeups();
+                assert!(!all.values().any(|(comm, _)| comm.contains("debouncer")), "polling debouncer thread: {all:?}");
+                all.into_iter().filter(|(_, (comm, _))| comm.contains("notify")).collect()
+            };
+            let mut woke = Vec::new();
+            loop {
+                let before = notify();
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+                let after = notify();
+                if after.len() == 3 && after == before {
+                    break;
                 }
+                woke.push((before, after));
+                assert!(woke.len() < 8, "never 1.1 s idle: {woke:?}");
             }
 
             drop(watcher);

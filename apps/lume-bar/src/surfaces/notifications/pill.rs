@@ -14,7 +14,7 @@
 //!   (screenshot preview) or color swatch.
 //! - **Zone 4 (compact bottom action strip)**: equal-width 24px action buttons
 //!   inside the same rounded card whenever the notification has 1+ real actions,
-//!   Screenshot (`Abrir / Pasta / Lixeira`), or Color Picker (`HEX / RGB / HSL`).
+//!   Screenshot (`Open / Folder / Trash`), or Color Picker (`HEX / RGB / HSL`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -363,20 +363,20 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         Some(footer_band(btns, o.bg, look))
     } else if is_shot {
         let mut btns: Vec<Element<'a, M>> = vec![footer_pill_button(
-            "Abrir".to_string(),
+            "Open".to_string(),
             look,
             ActionTone::Primary,
             m.shot.as_deref().map(|f| f("open")),
         )];
         if n.shot_saved() {
             btns.push(footer_pill_button(
-                "Pasta".to_string(),
+                "Folder".to_string(),
                 look,
                 ActionTone::Neutral,
                 m.shot.as_deref().map(|f| f("folder")),
             ));
             btns.push(footer_pill_button(
-                "Lixeira".to_string(),
+                "Trash".to_string(),
                 look,
                 ActionTone::Danger,
                 m.shot.as_deref().map(|f| f("trash")),
