@@ -429,6 +429,39 @@ fn a_new_drag_at_the_same_place_is_a_movement() {
     }
 }
 
+/// Nor does another button pressed in the middle of a drag, or something that
+/// opens over the window and closes in the middle of our own, make it move.
+#[test]
+fn a_drag_that_goes_on_at_the_same_place_is_no_movement() {
+    for view in [View::List, View::Grid] {
+        for (own, button) in [(false, true), (true, true), (true, false)] {
+            let mut sim = Sim::new(view, true);
+            let over = Over::new(&mut sim);
+            let shown = sim.shown();
+            let (dragged, from) = shown.last().unwrap().clone();
+            let (_, at) = sim.middle();
+            if own {
+                sim.press(from);
+                sim.point(Point::new(from.x + 20.0, from.y));
+                assert_eq!(sim.board.0, [vec![dragged]]);
+            }
+            over.at(&mut sim, at);
+            sim.turn_around();
+            sim.frame();
+            if button {
+                sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)));
+                sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)));
+            } else {
+                sim.event(Event::Dnd(DndEvent::Offer(None, OfferEvent::Leave)));
+            }
+            over.at(&mut sim, at);
+            sim.frame();
+            over.let_go(&mut sim);
+            assert_eq!(over.data(&mut sim), None, "{view:?}, our own: {own}, a button: {button}");
+        }
+    }
+}
+
 /// A slow drag goes less than a pixel at a time: it is on what it got to.
 #[test]
 fn a_slow_drag_gets_to_the_next_folder() {

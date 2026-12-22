@@ -551,8 +551,11 @@ impl<M> Marquee<'_, M> {
                 shell.capture_event();
             }
             DndEvent::Offer(_, OfferEvent::Leave) => {
-                // It left the window: the next one to come moved there.
-                state.aimed = None;
+                // The next one to come moved there; our own may be back, and
+                // tells when it ends.
+                if state.own.is_none() {
+                    state.aimed = None;
+                }
                 if state.hover.as_ref().is_some_and(|h| !h.dropped) {
                     state.hover = None;
                     shell.request_redraw();
@@ -753,8 +756,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
         if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
             self.keep_aim(state, bounds);
         }
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) {
-            // A drag of ours that never told how it ended.
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_))) && state.hover.is_none() {
+            // A drag of ours that never told how it ended. One over the pane
+            // is still on: another button is pressed in the middle of it.
             state.own = None;
             state.aimed = None;
         }
