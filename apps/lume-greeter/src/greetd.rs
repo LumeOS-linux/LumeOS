@@ -268,7 +268,7 @@ fn format_greetd_error(error_type: ErrorType, description: &str, said: &[String]
     match error_type {
         ErrorType::AuthError => {
             // Anything else a module says next to a refusal is not worth more.
-            refusal_text(said).unwrap_or_else(|| "Incorrect password".to_string())
+            refusal_text(said).unwrap_or_else(|| INCORRECT.to_string())
         }
         ErrorType::Error => {
             if description.trim().is_empty() {
@@ -279,6 +279,9 @@ fn format_greetd_error(error_type: ErrorType, description: &str, said: &[String]
         }
     }
 }
+
+/// The password was refused, and nothing more is known.
+pub const INCORRECT: &str = "Incorrect password";
 
 /// Why an account is refused whatever its password, when the PAM modules said
 /// so; in the words of Linux-PAM or of its Portuguese translation, which one it

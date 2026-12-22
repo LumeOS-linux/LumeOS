@@ -322,11 +322,23 @@ struct GreeterApp {
     ready: bool,
     spinner_phase: u8,
     error_message: Option<String>,
+    /// How often in a row this account's password was refused.
+    refused: u32,
     notice: Option<String>,
     power_hover: Option<PowerAction>,
     clock: ClockSnapshot,
     system_status: SystemStatus,
     status_poll_counter: u8,
+}
+
+/// From the second refusal in a row on, the other way in stands next to it: the keyboard may not type
+/// what is on its keys. A locked account is refused there too, its message stays as it is.
+fn with_way_out(err: String, refused: u32) -> String {
+    if err == greetd::INCORRECT && refused >= 2 {
+        format!("{err}. Text login: Ctrl+Alt+F3")
+    } else {
+        err
+    }
 }
 
 fn tell_script(state: &str) {
@@ -530,7 +542,7 @@ impl GreeterApp {
             self.password.zeroize();
             self.authenticating = true;
             return Task::perform(tokio::time::sleep(Duration::from_millis(600)), move |()| {
-                let res = if ok { Ok(()) } else { Err("Incorrect password".to_string()) };
+                let res = if ok { Ok(()) } else { Err(greetd::INCORRECT.to_string()) };
                 cosmic::Action::App(Message::AuthFinished(res))
             });
         }
@@ -953,6 +965,7 @@ impl Application for GreeterApp {
             ready: false,
             spinner_phase: 0,
             error_message: None,
+            refused: 0,
             notice: std::env::var(NOTICE_ENV).ok().filter(|s| !s.trim().is_empty()),
             power_hover: None,
             clock: ClockSnapshot::now(),
@@ -1059,7 +1072,10 @@ impl Application for GreeterApp {
             Message::AuthFinished(Err(err)) => {
                 self.authenticating = false;
                 self.password.zeroize();
-                self.error_message = Some(err);
+                if err == greetd::INCORRECT {
+                    self.refused += 1;
+                }
+                self.error_message = Some(with_way_out(err, self.refused));
                 return focus_password();
             }
             Message::Leave => return iced::exit(),
@@ -1068,6 +1084,7 @@ impl Application for GreeterApp {
                     self.selected_user = i;
                     self.password.zeroize();
                     self.error_message = None;
+                    self.refused = 0;
                     self.avatar = None;
                     return Task::batch([self.load_images(), focus_password()]);
                 }
@@ -1185,6 +1202,15 @@ mod tests {
         for bad in [&["--bogus"][..], &["--sync"], &["--lock"]] {
             assert!(cli(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_second_refusal_shows_the_other_way_in() {
+        let wrong = || greetd::INCORRECT.to_string();
+        assert_eq!(with_way_out(wrong(), 1), greetd::INCORRECT);
+        assert_eq!(with_way_out(wrong(), 2), "Incorrect password. Text login: Ctrl+Alt+F3");
+        let locked = "Too many attempts. Try again in 9 minutes".to_string();
+        assert_eq!(with_way_out(locked.clone(), 3), locked);
     }
 
     #[test]
