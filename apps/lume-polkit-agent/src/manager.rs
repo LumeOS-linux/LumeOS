@@ -419,7 +419,11 @@ impl Manager {
                 log::info!("request {serial}: refused, asking again");
                 let note = a.last_error.take();
                 let _ = self.to_ui.send(ToUi::Refused { serial, note });
-                // The next try gets a new conversation when it is submitted.
+                // The next try gets a new conversation when it is submitted,
+                // and nothing typed for this one may carry over to it.
+                if let Some(mut s) = a.early.take() {
+                    s.wipe();
+                }
                 a.talk = None;
                 a.prompt_open = false;
             }
