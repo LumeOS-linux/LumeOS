@@ -305,7 +305,7 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
             if case.before:
                 case.before(here)
             if case.front:
-                tab = next((t for t in here.tabs() if case.front in t["title"]), None)
+                tab = next((t for t in ([] if case.empty else here.tabs()) if case.front in t["title"]), None)
                 if tab:
                     here.show_tab(tab["id"])
                 if window := lab.until(lambda: here.window(case.front), 3):
