@@ -678,3 +678,41 @@ fn the_thumbnails_are_of_what_is_near() {
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
     assert!(near(&sim, 'Z') && near(&sim, 'Y') && !near(&sim, 'A'));
 }
+
+/// Home is the first item and End the last, also when nothing was chosen yet.
+#[test]
+fn home_and_end_go_to_the_ends() {
+    use cosmic::iced::keyboard::key::Named::{ArrowDown, ArrowUp, End, Home};
+    let shift = cosmic::iced::keyboard::Modifiers::SHIFT;
+    for view in [View::List, View::Grid] {
+        for (key, with_shift, want) in [
+            (Home, false, 0..1),
+            (End, false, 499..500),
+            (Home, true, 0..1),
+            (End, true, 0..500),
+            (ArrowDown, false, 0..1),
+            (ArrowDown, true, 0..1),
+            (ArrowUp, false, 499..500),
+            (ArrowUp, true, 499..500),
+        ] {
+            let mut sim = Sim::new(view, 500);
+            if with_shift {
+                sim.app.modifiers = shift;
+            }
+            sim.key(key);
+            sim.frame();
+            assert_eq!(sim.app.tab().selected, want.collect(), "{view:?} {key:?} shift {with_shift}");
+        }
+        // From an item in the middle.
+        let mut sim = Sim::new(view, 500);
+        sim.app.tab_mut().click(200, false, false);
+        sim.app.modifiers = shift;
+        sim.key(End);
+        assert_eq!(sim.app.tab().selected, (200..500).collect());
+        sim.key(Home);
+        assert_eq!(sim.app.tab().selected, (0..201).collect());
+        sim.app.modifiers = Default::default();
+        sim.key(Home);
+        assert_eq!(sim.app.tab().selected, (0..1).collect());
+    }
+}

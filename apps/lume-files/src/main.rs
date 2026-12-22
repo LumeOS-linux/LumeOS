@@ -2235,7 +2235,6 @@ impl App {
                     {
                         tab.start_search(query, sizes);
                         if tab.id == active_id {
-                            self.scroll_to(0.0);
                             active_search_restarted = true;
                         }
                         continue;
