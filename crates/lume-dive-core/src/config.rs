@@ -2,11 +2,12 @@
 //! Persistent configuration for Lume Dive (100% subscription-only AI backends).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use lume_wm::DiveMode;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::paths::config_path;
 use crate::safety::default_blocked_app_ids;
@@ -107,6 +108,11 @@ pub fn default_app_aliases() -> Vec<AppAlias> {
     ]
 }
 
+/// The version of what keeps the Dive safe: what it may do, and what stops it. Raise it by hand when
+/// that changes, never with the version of the package: the user's yes is to one of these, so after
+/// a raise the Dive comes up off and they decide again.
+pub const SAFETY_VERSION: u32 = 1;
+
 /// User configuration stored at `~/.config/lumeos/dive.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiveConfig {
@@ -178,6 +184,12 @@ pub struct DiveConfig {
     /// settings ("Control"), and `lume-comp` refuses it any control unless this is `true`.
     #[serde(default)]
     pub enabled: bool,
+    /// The [`SAFETY_VERSION`] the user turned it on in. `enabled` counts only for that one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled_for: Option<u32>,
+    /// It was on in another safety version, and the user has not decided again yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off_since_update: bool,
 }
 
 const fn yes() -> bool {
@@ -264,6 +276,8 @@ impl Default for DiveConfig {
             share_pictures: true,
             keep_pictures: true,
             enabled: false,
+            enabled_for: None,
+            off_since_update: false,
         }
     }
 }
@@ -343,10 +357,55 @@ impl DiveConfig {
     }
 
     pub fn load_from(path: &Path) -> Self {
-        match fs::read_to_string(path) {
+        let mut config: Self = match fs::read_to_string(path) {
             Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
             Err(_) => Self::default(),
+        };
+        if config.enabled && config.enabled_for != Some(SAFETY_VERSION) {
+            config.enabled = false;
+            config.off_since_update = true;
         }
+        config
+    }
+
+    /// Writes an `enabled` of another safety version off, because `lume-comp` reads the file too.
+    /// Everything else in it stays, also what this version does not know. Whether it had to.
+    pub fn retire_switch(path: &Path) -> io::Result<bool> {
+        let Some(mut file) = object_in(path) else { return Ok(false) };
+        if file.get("enabled") != Some(&json!(true)) || file.get("enabled_for") == Some(&json!(SAFETY_VERSION)) {
+            return Ok(false);
+        }
+        file.insert("enabled".into(), json!(false));
+        file.insert("off_since_update".into(), json!(true));
+        write_whole(path, &serde_json::to_vec_pretty(&file)?)?;
+        Ok(true)
+    }
+
+    /// The user's click. The only place that says for which safety version the Dive is on.
+    pub fn switch(&mut self, on: bool) {
+        self.enabled = on;
+        self.off_since_update = false;
+        if on {
+            self.enabled_for = Some(SAFETY_VERSION);
+        }
+    }
+
+    /// Saves only the switch. The rest of the file stays as it is.
+    pub fn save_switch_to(&self, path: &Path) -> io::Result<()> {
+        let Some(mut file) = object_in(path) else { return self.save_to(path) };
+        file.insert("enabled".into(), json!(self.enabled));
+        file.remove("off_since_update");
+        if let Some(version) = self.enabled_for {
+            file.insert("enabled_for".into(), json!(version));
+        }
+        write_whole(path, &serde_json::to_vec_pretty(&file)?)
+    }
+
+    /// Settings that come from elsewhere may turn the Dive off, never on.
+    pub fn keep_switch_of(&mut self, own: &Self) {
+        self.enabled &= own.enabled;
+        self.enabled_for = own.enabled_for;
+        self.off_since_update = own.off_since_update;
     }
 
     /// Saves config atomically to `~/.config/lumeos/dive.json`.
@@ -358,11 +417,7 @@ impl DiveConfig {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        write_whole(path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn resolved_bin(&self, engine: DiveEngine) -> String {
@@ -381,9 +436,116 @@ impl DiveConfig {
     }
 }
 
+fn object_in(path: &Path) -> Option<Map<String, Value>> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+/// Whoever reads `path` finds the old file or the new one, never half of one, also after a crash.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp)?;
+    if let Ok(old) = fs::metadata(path) {
+        file.set_permissions(old.permissions())?;
+    }
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `dive.json` with `text` in it, in a folder of its own.
+    fn file(name: &str, text: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lume-dive-core-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dive.json");
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn on_disk(path: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    const OLD: &str = r#"{"enabled": true, "voice_language": "en", "of_the_future": {"a": [1, 2]}}"#;
+
+    #[test]
+    fn on_counts_only_for_the_safety_version_the_user_turned_it_on_in() {
+        let next = SAFETY_VERSION + 1;
+        for (version, on) in [
+            (String::new(), false),
+            (format!(r#", "enabled_for": {SAFETY_VERSION}"#), true),
+            (format!(r#", "enabled_for": {next}"#), false),
+            (r#", "enabled_for": 0"#.into(), false),
+            (r#", "enabled_for": null"#.into(), false),
+            (format!(r#", "enabled_for": "{SAFETY_VERSION}""#), false),
+        ] {
+            let path = file("counts", &format!(r#"{{"enabled": true{version}}}"#));
+            assert_eq!(DiveConfig::load_from(&path).enabled, on, "{version}");
+            assert_eq!(DiveConfig::retire_switch(&path).unwrap(), !on, "{version}");
+            assert_eq!(on_disk(&path)["enabled"], on, "{version}");
+        }
+    }
+
+    #[test]
+    fn an_old_yes_is_written_off_and_the_rest_of_the_file_stays() {
+        let path = file("old", OLD);
+        assert!(DiveConfig::retire_switch(&path).unwrap());
+        let now = json!({"enabled": false, "off_since_update": true, "voice_language": "en", "of_the_future": {"a": [1, 2]}});
+        assert_eq!(on_disk(&path), now);
+        assert!(!DiveConfig::retire_switch(&path).unwrap(), "once");
+        assert!(DiveConfig::load_from(&path).off_since_update, "the user still reads why");
+        // nothing to write off
+        for text in ["", "{not json", "[true]", "{}", r#"{"enabled": false}"#, r#"{"enabled": "true"}"#] {
+            let path = file("nothing", text);
+            assert!(!DiveConfig::retire_switch(&path).unwrap(), "{text}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        assert!(!DiveConfig::retire_switch(Path::new("/dev/null/dive.json")).unwrap());
+    }
+
+    #[test]
+    fn the_click_is_kept_with_its_version_and_the_rest_of_the_file_too() {
+        let path = file("click", OLD);
+        DiveConfig::retire_switch(&path).unwrap();
+        let mut config = DiveConfig::load_from(&path);
+        config.switch(true);
+        config.save_switch_to(&path).unwrap();
+        let now = json!({"enabled": true, "enabled_for": SAFETY_VERSION, "voice_language": "en", "of_the_future": {"a": [1, 2]}});
+        assert_eq!(on_disk(&path), now);
+        let again = DiveConfig::load_from(&path);
+        assert!(again.enabled && !again.off_since_update);
+    }
+
+    #[test]
+    fn a_write_that_does_not_finish_leaves_the_file_whole() {
+        let path = file("crash", OLD);
+        let tmp = path.with_extension("json.tmp");
+        // what a crash in the middle leaves behind
+        fs::write(&tmp, r#"{"enabled": tr"#).unwrap();
+        assert!(!DiveConfig::load_from(&path).enabled);
+        assert!(DiveConfig::retire_switch(&path).unwrap());
+        assert_eq!(on_disk(&path)["enabled"], false);
+        assert!(!tmp.exists());
+        // the new file cannot even begin: the old one is not touched
+        fs::write(&path, OLD).unwrap();
+        fs::create_dir(&tmp).unwrap();
+        assert!(DiveConfig::retire_switch(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), OLD);
+        assert!(!DiveConfig::load_from(&path).enabled, "and it is off all the same");
+    }
+
+    #[test]
+    fn a_private_file_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = file("private", OLD);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        DiveConfig::retire_switch(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
 
     #[test]
     fn the_dive_comes_off_and_a_save_keeps_what_the_user_chose() {

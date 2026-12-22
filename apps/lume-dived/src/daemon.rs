@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -103,6 +103,8 @@ impl LastCaptureBounds {
 
 pub(crate) struct SharedState {
     pub(crate) config: DiveConfig,
+    /// Where `config` is saved.
+    settings_file: PathBuf,
     pub(crate) status: DiveStatus,
     pub(crate) wm_state: WmState,
     pub(crate) lease: Option<DiveLeaseClient>,
@@ -175,9 +177,11 @@ impl SharedState {
             elevenlabs_ready: session::voice_key().is_some(),
             active_window_title: None,
             last_message: None,
+            off_notice: None,
         };
         Self {
             config,
+            settings_file: session::settings_file(),
             status,
             wm_state: WmState::default(),
             lease: None,
@@ -374,6 +378,8 @@ impl SharedState {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
+    // Before anyone can ask the Dive for anything.
+    let (config, off_notice) = come_up(&session::settings_file());
     let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
     log::info!("lume-dived listening on {}", sock_path.display());
@@ -388,9 +394,10 @@ pub async fn run_daemon() -> io::Result<()> {
         }
     }
 
-    let config = session::config();
     let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
-    let shared = Arc::new(Mutex::new(SharedState::new(config, events_tx)));
+    let mut state = SharedState::new(config, events_tx);
+    state.status.off_notice = off_notice;
+    let shared = Arc::new(Mutex::new(state));
 
     // Seed initial WmState snapshot if lume-comp is already up.
     {
@@ -429,6 +436,22 @@ pub async fn run_daemon() -> io::Result<()> {
             }
         });
     }
+}
+
+/// The settings to start with, and why the Dive is off when the user had turned it on under other
+/// safety rules. Then the file says so too, for `lume-comp`.
+fn come_up(settings: &Path) -> (DiveConfig, Option<String>) {
+    let retired = DiveConfig::retire_switch(settings);
+    let config = DiveConfig::load_from(settings);
+    let notice = match retired {
+        Err(err) => {
+            log::warn!("lume-dived: off, and {} could not say so: {err}", settings.display());
+            Some(format!("{OFF_SINCE_UPDATE} {OFF_NOT_SAVED}"))
+        }
+        Ok(retired) => (retired || config.off_since_update).then(|| OFF_SINCE_UPDATE.to_string()),
+    };
+    trace::emit("control.start", json!({ "on": config.enabled, "notice": notice }));
+    (config, notice)
 }
 
 fn bind_socket(path: &Path) -> io::Result<UnixListener> {
@@ -493,6 +516,12 @@ const ESCAPED: &str = "Parei: você apertou Esc duas vezes.";
 const LOCKED: &str = "Parei: a tela foi bloqueada.";
 const ASKED: &str = "Parei, como você pediu.";
 const LOST: &str = "Parei: perdi o controle da tela.";
+const OFF_SINCE_UPDATE: &str =
+    "O Dive veio desligado: as regras de segurança dele mudaram nesta atualização. Para usar, ligue de novo.";
+const OFF_NOT_SAVED: &str =
+    "O Dive está desligado, mas não consegui gravar isso no arquivo dive.json. Confira a permissão dele.";
+const ON_NOT_SAVED: &str =
+    "O Dive continua desligado: não consegui gravar o arquivo dive.json. Confira a permissão dele.";
 const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
 const HIDDEN: &str = "Parei: você fechou o Dive.";
 const TURNED_OFF: &str = "Parei: o Dive foi desligado.";
@@ -738,6 +767,32 @@ async fn handle_client(stream: UnixStream, shared: Arc<Mutex<SharedState>>) -> i
     Ok(())
 }
 
+/// The user turned the Dive on or off. On only with that written down: `lume-comp` reads it there,
+/// and so does the next start.
+async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply {
+    let mut st = shared.lock().await;
+    let mut config = st.config.clone();
+    config.switch(on);
+    let saved = session::save_switch(&config, &st.settings_file);
+    trace::emit("control.set", json!({ "on": on, "error": saved.as_ref().err().map(ToString::to_string) }));
+    if let Err(err) = &saved {
+        log::warn!("lume-dived: cannot save {}: {err}", st.settings_file.display());
+        if on {
+            return DaemonReply::err(ON_NOT_SAVED);
+        }
+    }
+    let mode = st.status.mode;
+    st.allow(mode, on);
+    st.config = config.clone();
+    st.status.off_notice = None;
+    st.broadcast_status();
+    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config });
+    match saved {
+        Ok(()) => DaemonReply::ok_status(st.status.clone()),
+        Err(_) => DaemonReply::err(OFF_NOT_SAVED),
+    }
+}
+
 async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> DaemonReply {
     match req {
         ClientRequest::Subscribe => DaemonReply::ok(),
@@ -749,8 +804,9 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             let st = shared.lock().await;
             DaemonReply::ok_payload(serde_json::to_value(&st.config).unwrap_or_default())
         }
-        ClientRequest::UpdateConfig { config } => {
+        ClientRequest::UpdateConfig { mut config } => {
             let mut st = shared.lock().await;
+            config.keep_switch_of(&st.config);
             let worker_changed = st.config.claude_model != config.claude_model || st.config.claude_bin != config.claude_bin;
             if st.config.engine != config.engine {
                 st.engine_notice_given = false;
@@ -768,7 +824,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 tokio::spawn(async move { cache.invalidate().await });
             }
             st.config = config.clone();
-            let _ = session::save_config(&st.config);
+            let _ = session::save_config(&st.config, &st.settings_file);
             if worker_changed {
                 st.worker_pool
                     .recycle_and_prewarm(config.clone());
@@ -779,6 +835,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
                 .send(DaemonEvent::ConfigUpdated { config: config.clone() });
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
+        ClientRequest::SetControl { on } => set_control(shared, on).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
             let enabled = st.config.enabled;
@@ -792,7 +849,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             st.status.engine = answers;
             st.config.engine = engine;
             st.engine_notice_given = false;
-            let _ = session::save_config(&st.config);
+            let _ = session::save_config(&st.config, &st.settings_file);
             if let Some(why) = why {
                 st.status.last_message = Some(why.into());
             }
@@ -818,7 +875,7 @@ async fn dispatch_request(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) 
             {
                 let _ = tts.send(true);
             }
-            let _ = session::save_config(&st.config);
+            let _ = session::save_config(&st.config, &st.settings_file);
             st.broadcast_status();
             DaemonReply::ok_status(st.status.clone())
         }
@@ -2945,7 +3002,7 @@ mod tests {
     use super::*;
     use crate::brake::Touch;
     use crate::model_cli::tests::FakeCli;
-    use lume_dive_core::config::GEMINI_OFF;
+    use lume_dive_core::config::{GEMINI_OFF, SAFETY_VERSION};
     use lume_wm::{WmWindow, WmWorkspace};
     use serde_json::Value;
 
@@ -3072,12 +3129,112 @@ mod tests {
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(handle_client(server, Arc::clone(&shared)));
         let (read, mut write) = client.into_split();
+        let mut replies = BufReader::new(read).lines();
         let config = DiveConfig { enabled: true, ..DiveConfig::default() };
-        let req = serde_json::to_string(&ClientRequest::UpdateConfig { config }).unwrap();
-        write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
-        let line = BufReader::new(read).lines().next_line().await.unwrap().unwrap();
-        let reply: DaemonReply = serde_json::from_str(&line).unwrap();
-        assert_eq!(reply.error.as_deref(), Some(crate::peer::ONLY_THE_HUD));
+        for ask in [ClientRequest::UpdateConfig { config }, ClientRequest::SetControl { on: true }] {
+            let req = serde_json::to_string(&ask).unwrap();
+            write.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let line = replies.next_line().await.unwrap().unwrap();
+            let reply: DaemonReply = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply.error.as_deref(), Some(crate::peer::ONLY_THE_HUD));
+            assert!(!shared.lock().await.config.enabled);
+            assert_eq!(shared.lock().await.config.enabled_for, None);
+        }
+    }
+
+    /// A Dive that just came up with `text` in its `dive.json`, and that file.
+    fn started_with(name: &str, text: &str) -> (Arc<Mutex<SharedState>>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lume-dived-switch-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dive.json");
+        fs::write(&file, text).unwrap();
+        (restarted(&file), file)
+    }
+
+    fn restarted(file: &Path) -> Arc<Mutex<SharedState>> {
+        let (config, notice) = come_up(file);
+        let mut st = SharedState::new(config, broadcast::channel(16).0);
+        st.settings_file = file.to_path_buf();
+        st.status.off_notice = notice;
+        Arc::new(Mutex::new(st))
+    }
+
+    fn saved(file: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(file).unwrap()).unwrap()
+    }
+
+    const ON_BEFORE: &str = r#"{"enabled": true, "of_the_future": 7}"#;
+
+    #[tokio::test]
+    async fn a_dive_turned_on_under_other_safety_rules_comes_up_off_until_the_click() {
+        let (shared, file) = started_with("click", ON_BEFORE);
+        {
+            let st = shared.lock().await;
+            assert!(!st.config.enabled && !st.acts_on_windows());
+            assert_eq!(st.status.off_notice.as_deref(), Some(OFF_SINCE_UPDATE));
+        }
+        assert_eq!(Brake::admit(&shared, &Action::Lease).await.err().as_deref(), Some(DIVE_OFF));
+        assert_eq!(saved(&file)["enabled"], false, "for lume-comp");
+        assert!(saved(&file).get("enabled_for").is_none());
+        // it says why until the user decides, also after a restart
+        let shared = restarted(&file);
+        assert_eq!(shared.lock().await.status.off_notice.as_deref(), Some(OFF_SINCE_UPDATE));
+
+        assert!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.ok);
+        for shared in [shared, restarted(&file)] {
+            let st = shared.lock().await;
+            assert_eq!((st.config.enabled, st.status.off_notice.as_deref()), (true, None));
+        }
+        assert_eq!(saved(&file)["enabled_for"], SAFETY_VERSION);
+        assert_eq!(saved(&file)["of_the_future"], 7);
+
+        // a new safety version asks again
+        let mut other = saved(&file);
+        other["enabled_for"] = json!(SAFETY_VERSION + 1);
+        fs::write(&file, other.to_string()).unwrap();
+        assert!(!restarted(&file).lock().await.config.enabled);
+        assert_eq!(saved(&file)["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn settings_that_say_on_do_not_turn_the_dive_on() {
+        let (shared, file) = started_with("settings", ON_BEFORE);
+        // even from a HUD: one that still runs from before the update says it with every setting
+        let mut config = DiveConfig { voice_language: "en".into(), ..DiveConfig::default() };
+        config.switch(true);
+        assert!(dispatch_request(ClientRequest::UpdateConfig { config: config.clone() }, &shared).await.ok);
+        {
+            let st = shared.lock().await;
+            assert!(!st.config.enabled && st.config.enabled_for.is_none());
+            assert_eq!(st.config.voice_language, "en");
+        }
+        assert_eq!((&saved(&file)["enabled"], saved(&file).get("enabled_for")), (&json!(false), None));
+        // but they turn it off
+        assert!(dispatch_request(ClientRequest::SetControl { on: true }, &shared).await.ok);
+        config.enabled = false;
+        assert!(dispatch_request(ClientRequest::UpdateConfig { config }, &shared).await.ok);
+        assert!(!shared.lock().await.config.enabled);
+        assert_eq!(saved(&file)["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn a_dive_that_cannot_write_is_off_and_says_so() {
+        let (_, file) = started_with("disk", "{}");
+        fs::write(&file, ON_BEFORE).unwrap();
+        // no new file can begin here (a folder without permission does not stop root)
+        fs::create_dir(file.with_extension("json.tmp")).unwrap();
+        let shared = restarted(&file);
+        assert!(!shared.lock().await.config.enabled);
+        assert_eq!(shared.lock().await.status.off_notice, Some(format!("{OFF_SINCE_UPDATE} {OFF_NOT_SAVED}")));
+        let reply = dispatch_request(ClientRequest::SetControl { on: true }, &shared).await;
+        assert_eq!(reply.error.as_deref(), Some(ON_NOT_SAVED));
+        assert!(!shared.lock().await.config.enabled);
+        assert!(shared.lock().await.status.off_notice.is_some());
+        assert_eq!(fs::read_to_string(&file).unwrap(), ON_BEFORE);
+        // off needs no disk
+        shared.lock().await.config.enabled = true;
+        assert_eq!(dispatch_request(ClientRequest::SetControl { on: false }, &shared).await.error.as_deref(), Some(OFF_NOT_SAVED));
         assert!(!shared.lock().await.config.enabled);
     }
 

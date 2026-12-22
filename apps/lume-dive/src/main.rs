@@ -399,6 +399,8 @@ impl DiveApp {
         // Only a long answer takes the pointer, to scroll.
         if self.bubble_height() >= ANSWER_MAX_H {
             rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, ANSWER_MAX_H));
+        } else if self.offers_control() {
+            rects.push(centred(panel::TOP + PILL_H + 8.0, BUBBLE_MAX_W, self.bubble_height()));
         }
         rects
     }
@@ -718,7 +720,19 @@ impl DiveApp {
         if let Some(note) = &self.engine_note {
             said = format!("{said}\n\n{note}");
         }
-        answer_height(&said)
+        answer_height(&said) + if self.offers_control() { TURN_ON_H } else { 0.0 }
+    }
+
+    /// The bubble says that the Dive came up off, and has the button that turns it on.
+    fn offers_control(&self) -> bool {
+        self.status.off_notice.is_some() && self.current_bubble() == self.status.off_notice
+    }
+
+    fn tell_off_notice(&mut self) {
+        if let Some(notice) = &self.status.off_notice {
+            self.bubble_text = notice.clone();
+            self.bubble_updated_at = Some(Instant::now());
+        }
     }
 
     fn push_config_update(&self) -> Task<Msg> {
@@ -728,6 +742,9 @@ impl DiveApp {
         })
     }
 }
+
+/// The button under the notice that the Dive is off, with the space above it.
+const TURN_ON_H: f32 = 46.0;
 
 /// How long an answer stays: long enough to read it.
 fn bubble_ttl(text: &str) -> Duration {
@@ -879,7 +896,13 @@ impl Application for DiveApp {
             Msg::Daemon(DaemonSignal::Event(ev)) => match ev {
                 DaemonEvent::Status { status } => {
                     let was_busy = self.is_busy();
-                    self.status = status;
+                    let told = std::mem::replace(&mut self.status, status).off_notice;
+                    if self.status.off_notice != told {
+                        if told.as_ref() == Some(&self.bubble_text) {
+                            self.bubble_text.clear();
+                        }
+                        self.tell_off_notice();
+                    }
                     if !self.is_busy() && was_busy {
                         self.active_task = None;
                     }
@@ -939,6 +962,7 @@ impl Application for DiveApp {
                 DaemonEvent::HudVisibility { visible } => {
                     self.hud_visible = visible;
                     if visible {
+                        self.tell_off_notice();
                         self.snap_hud_to_focused_output();
                     } else {
                         self.settings_open = false;
@@ -1186,8 +1210,11 @@ impl Application for DiveApp {
                 return self.push_config_update();
             }
             Msg::ToggleEnabled => {
-                self.config.enabled = !self.config.enabled;
-                return self.push_config_update();
+                // The daemon answers with the settings: until then nothing is on.
+                let on = !self.config.enabled;
+                return cosmic::task::future(async move {
+                    Msg::RequestResult(send_request(ClientRequest::SetControl { on }).await)
+                });
             }
             Msg::ToggleSharePictures => {
                 self.config.share_pictures = !self.config.share_pictures;
@@ -1613,8 +1640,9 @@ impl DiveApp {
                     .class(cosmic::theme::Text::Color(Color::from_rgba(0.95, 0.97, 1.0, alpha)))
             };
             let note = self.engine_note.clone().map(|note| words(note, 0.72));
+            let turn_on = self.offers_control().then(|| chip("Ligar o Dive", true, Msg::ToggleEnabled));
             let speech = container(cosmic::widget::scrollable(
-                container(column![words(bubble, 0.96)].push_maybe(note).spacing(ANSWER_LINE_H))
+                container(column![words(bubble, 0.96)].push_maybe(note).push_maybe(turn_on).spacing(ANSWER_LINE_H))
                     .padding(Padding::from([ANSWER_PAD * 0.5, 14.0])),
             ))
             .max_width(BUBBLE_MAX_W)
@@ -1785,6 +1813,8 @@ impl DiveApp {
         .spacing(5)
         .align_y(Alignment::Center);
 
+        let off_notice = self.status.off_notice.clone().map(|why| text(why).size(11.5).class(cosmic::theme::Text::Color(muted)));
+
         let pictures_row = row![
             section_label("Picture"),
             chip("Let it look", self.config.share_pictures, Msg::ToggleSharePictures),
@@ -1905,7 +1935,7 @@ impl DiveApp {
             deep_row,
             voice_provider_row,
             voice_row,
-            control_row,
+            column![control_row].push_maybe(off_notice).spacing(4),
             pictures_row,
             tts_voice_row,
             tts_model_row,
@@ -2069,5 +2099,31 @@ mod tests {
         let _ = hud.update(event(DaemonEvent::TurnFinished { ok: true, summary: answer.clone() }));
         assert_eq!(hud.current_bubble().as_deref(), Some(answer.as_str()), "nothing is cut");
         assert_eq!(hud.engine_note.as_deref(), Some("why"));
+    }
+
+    #[test]
+    fn a_dive_that_came_up_off_says_why_with_the_button_that_turns_it_on() {
+        let mut hud = DiveApp::init(Core::default(), BootFlags { demo: false, start_hidden: false, open_settings: false }).0;
+        let status = |notice: Option<&str>| {
+            let status = DiveStatus { off_notice: notice.map(Into::into), ..DiveStatus::default() };
+            Msg::Daemon(DaemonSignal::Event(DaemonEvent::Status { status }))
+        };
+        let pill_only = hud.interactive_rects().len();
+        let _ = hud.update(status(Some("why")));
+        assert_eq!(hud.current_bubble().as_deref(), Some("why"));
+        assert!(hud.offers_control());
+        assert_eq!(hud.interactive_rects().len(), pill_only + 1, "the button takes the click");
+        assert!(panel::size(false, hud.bubble_height()).height >= panel::TOP + PILL_H + 8.0 + hud.bubble_height());
+        // the click asks; only the daemon turns it on
+        let _ = hud.update(Msg::ToggleEnabled);
+        assert!(!hud.config.enabled);
+        // said once, and again when the user opens the HUD
+        hud.bubble_text = "an answer".into();
+        let _ = hud.update(status(Some("why")));
+        assert!(!hud.offers_control());
+        let _ = hud.update(Msg::Daemon(DaemonSignal::Event(DaemonEvent::HudVisibility { visible: true })));
+        assert!(hud.offers_control());
+        let _ = hud.update(status(None));
+        assert_eq!((hud.current_bubble(), hud.interactive_rects().len()), (None, pill_only));
     }
 }

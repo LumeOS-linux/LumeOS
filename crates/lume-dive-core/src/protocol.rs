@@ -53,6 +53,9 @@ pub struct DiveStatus {
     pub active_window_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    /// Why the Dive is off although the user had turned it on, until they decide again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_notice: Option<String>,
 }
 
 /// Single step shown in the HUD's live activity feed.
@@ -73,7 +76,10 @@ pub enum ClientRequest {
     /// Query full [`DiveConfig`].
     GetConfig,
     /// Update and persist [`DiveConfig`] live without restarting the daemon.
+    /// It may turn the Dive off, never on: that is [`ClientRequest::SetControl`].
     UpdateConfig { config: crate::config::DiveConfig },
+    /// The user clicked "Control" in the HUD: whether the Dive may act.
+    SetControl { on: bool },
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).
     Prompt {
         text: String,

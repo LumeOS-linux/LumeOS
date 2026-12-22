@@ -36,9 +36,25 @@ pub(crate) fn config() -> DiveConfig {
     if cfg!(test) { DiveConfig::default() } else { DiveConfig::load() }
 }
 
-pub(crate) fn save_config(config: &DiveConfig) -> std::io::Result<()> {
-    reach("settings of the user").map_err(std::io::Error::other)?;
-    config.save()
+/// The file with those settings. A test gets one that can never exist.
+pub(crate) fn settings_file() -> PathBuf {
+    if cfg!(test) { "/dev/null/no-settings-in-tests".into() } else { lume_dive_core::paths::config_path() }
+}
+
+/// Whether `file` may be written. A test writes only in the temporary folder.
+fn may_write(file: &Path) -> std::io::Result<()> {
+    if file.starts_with(std::env::temp_dir()) { Ok(()) } else { reach("settings of the user").map_err(std::io::Error::other) }
+}
+
+pub(crate) fn save_config(config: &DiveConfig, file: &Path) -> std::io::Result<()> {
+    may_write(file)?;
+    config.save_to(file)
+}
+
+/// Saves only whether the Dive is on.
+pub(crate) fn save_switch(config: &DiveConfig, file: &Path) -> std::io::Result<()> {
+    may_write(file)?;
+    config.save_switch_to(file)
 }
 
 /// The key of the voice service, which costs the user money.
@@ -102,7 +118,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_test_leaves_what_is_the_users_alone() {
-        assert!(save_config(&DiveConfig::default()).is_err());
+        for file in [settings_file(), lume_dive_core::paths::config_path()] {
+            assert!(save_config(&DiveConfig::default(), &file).is_err());
+            assert!(save_switch(&DiveConfig::default(), &file).is_err());
+        }
         assert_eq!(voice_key(), None);
         assert_ne!(daemon_socket(), lume_dive_core::paths::socket_path());
         assert!(crate::trace::trace_dir().starts_with(std::env::temp_dir()));
@@ -110,13 +129,16 @@ mod tests {
     }
 
     /// Asked for outside this file, these lead to the session with nothing to stop a test.
-    const ONLY_HERE: [&str; 7] = [
+    const ONLY_HERE: [&str; 10] = [
         "LumeCompBackend::new(",
         "LumeCompBackend::default(",
         "lume_comp::socket_path",
         "paths::socket_path",
         "DiveConfig::load()",
         ".save()",
+        ".save_to(",
+        ".save_switch_to(",
+        "paths::config_path",
         "resolve_elevenlabs_key",
     ];
 
