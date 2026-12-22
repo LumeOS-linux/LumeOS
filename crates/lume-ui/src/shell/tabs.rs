@@ -135,7 +135,7 @@ impl<'a, M: Clone + 'static> From<Tabs<'a, M>> for Element<'a, M> {
 fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'a, M>, closable: bool, shared: bool, focused: bool) -> Element<'a, M> {
     let t = &set.tab;
     let look = Look::new(p, item.glow, focused);
-    let (active, accent) = (item.active, p.accent);
+    let (active, p) = (item.active, *p);
     let name = text::styled(item.label, Style::Control, active)
         .size(Pixels(text::px(t.text)))
         .wrapping(Wrapping::None)
@@ -160,8 +160,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
         s.text_color = Some(look.ink);
         s.icon_color = Some(look.ink);
         if focused {
-            s.outline_width = set.control.focus_w;
-            s.outline_color = accent;
+            button::ring(&mut s, set, &p);
         }
         s
     };
@@ -175,7 +174,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
             pressed: Box::new(move |focused, _| style(Some(look.veil), focused)),
         })
         .on_press(item.on_select);
-    let mut lift = button::lifted(set, p);
+    let mut lift = button::lifted(set, &p);
     if !look.raised {
         lift.shadows = Default::default();
     }
@@ -183,7 +182,7 @@ fn one<'a, M: Clone + 'static>(set: &'static Set, p: &Palette, item: HeaderTab<'
     if !closable {
         return pill;
     }
-    let close = close(set, p, look.ink, item.on_close);
+    let close = close(set, &p, look.ink, item.on_close);
     let close = widget::container(close)
         .align_right(Length::Fill)
         .center_y(t.height)

@@ -24,6 +24,7 @@ use cosmic::widget::{self, svg};
 
 use crate::lights::{self, Light};
 use crate::palette::Palette;
+use crate::shell::button;
 use crate::text::{self, Style};
 use crate::{tokens, unified};
 
@@ -258,7 +259,7 @@ fn disc<'a, M: Clone + 'static>(
     on_press: M,
 ) -> Element<'a, M> {
     let set = tokens::now();
-    let (t, accent) = (&set.window, p.accent);
+    let (t, p) = (&set.window, *p);
     let style = move |veil: Option<Color>, ink: Color, focused: bool| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(Background::Color);
@@ -266,8 +267,7 @@ fn disc<'a, M: Clone + 'static>(
         s.text_color = Some(ink);
         s.icon_color = Some(ink);
         if focused {
-            s.outline_width = set.control.focus_w;
-            s.outline_color = accent;
+            button::ring(&mut s, set, &p);
         }
         s
     };
