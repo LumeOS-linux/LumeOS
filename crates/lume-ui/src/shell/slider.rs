@@ -268,6 +268,34 @@ pub mod tahoe {
     }
 
     impl Drawn {
+        /// The knob at `k`, from the bottom up. A border takes the place of the
+        /// plate under it: `nevoa`'s faint line is a pixel around the whole
+        /// knob, as drawn, and not the knob's own last one.
+        fn knob_quads(&self, set: &Set, k: Rectangle) -> Vec<(renderer::Quad, Background)> {
+            let t = &set.slider;
+            let round = |by: f32| Border { radius: (t.tahoe_knob.1 / 2.0 + by).into(), ..Border::default() };
+            let clear = Background::Color(Color::TRANSPARENT);
+            let shade = |shadow: Shadow| (renderer::Quad { bounds: k, border: round(0.0), shadow, ..renderer::Quad::default() }, clear);
+            let [far, near] = self.knob_shadows;
+            let mut quads = Vec::with_capacity(4);
+            if far.color.a > 0.0 {
+                quads.push(shade(far));
+            }
+            if set.nevoa() {
+                let by = t.tahoe_knob_edge_w;
+                if near.color.a > 0.0 {
+                    quads.push(shade(near));
+                }
+                let line = renderer::Quad { bounds: k.expand(by), border: round(by), ..renderer::Quad::default() };
+                quads.push((line, Background::Color(self.knob_edge)));
+                quads.push((renderer::Quad { bounds: k, border: round(0.0), ..renderer::Quad::default() }, plate(self.knob)));
+            } else {
+                let border = Border { width: t.tahoe_knob_edge_w, color: self.knob_edge, ..round(0.0) };
+                quads.push((renderer::Quad { bounds: k, border, shadow: near, ..renderer::Quad::default() }, plate(self.knob)));
+            }
+            quads
+        }
+
         fn new(set: &Set, p: &Palette, enabled: bool) -> Drawn {
             let (t, c) = (&set.slider, &p.control);
             // `nevoa`: filled in the ink, a round knob of a control's height.
@@ -460,23 +488,9 @@ pub mod tahoe {
                     );
                 }
             }
-            let round = Border { radius: (t.tahoe_knob.1 / 2.0).into(), ..Border::default() };
-            let [far, near] = d.knob_shadows;
-            if far.color.a > 0.0 {
-                renderer.fill_quad(
-                    renderer::Quad { bounds: k, border: round, shadow: far, ..renderer::Quad::default() },
-                    Background::Color(Color::TRANSPARENT),
-                );
+            for (quad, fill) in d.knob_quads(set, k) {
+                renderer.fill_quad(quad, fill);
             }
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: k,
-                    border: Border { width: t.tahoe_knob_edge_w, color: d.knob_edge, ..round },
-                    shadow: near,
-                    ..renderer::Quad::default()
-                },
-                plate(d.knob),
-            );
         }
     }
 
@@ -572,6 +586,29 @@ pub mod tahoe {
                 let off = Drawn::new(&set, &p, false);
                 assert_eq!((off.track, off.filled), (palette::over(p.card.bg, track, 0.5), palette::over(p.card.bg, p.accent, 0.5)));
                 assert_eq!(off.knob, [palette::over(p.card.bg, Color::WHITE, 0.7); 2]);
+            }
+        }
+
+        #[test]
+        fn in_nevoa_the_knob_is_whole_within_its_line() {
+            let k = Rectangle { x: 20.0, y: 4.0, width: 16.0, height: 16.0 };
+            for visual in ["hoje", "nevoa"] {
+                let set = set(visual);
+                let by = set.slider.tahoe_knob_edge_w;
+                for (dark, enabled) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
+                    let d = Drawn::new(&set, &p, enabled);
+                    let quads = d.knob_quads(&set, k);
+                    let (top, fill) = quads.last().unwrap();
+                    assert_eq!((top.bounds, *fill), (k, plate(d.knob)));
+                    if visual == "hoje" {
+                        assert_eq!((top.border.width, top.border.color, top.shadow), (by, d.knob_edge, d.knob_shadows[1]));
+                        continue;
+                    }
+                    assert_eq!(top.border.width, 0.0, "nothing takes the plate's place");
+                    let (line, fill) = &quads[quads.len() - 2];
+                    assert_eq!((line.bounds, line.border.width, *fill), (k.expand(by), 0.0, Background::Color(d.knob_edge)));
+                }
             }
         }
 
