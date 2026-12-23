@@ -589,11 +589,15 @@ fn separator<'a>() -> Element<'a, Message> {
     .into()
 }
 
-/// A row's symbol: compact macOS Finder scale (`14.5 px` SF Symbol), accent when selected.
-fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
-    let class = if active {
+/// What a row's name and its symbol are drawn with.
+fn ink(active: bool) -> cosmic::style::Text {
+    if look::nevoa() {
+        // The plates under them are as strong as this one reads on.
+        return cosmic::style::Text::Color(look::place_ink_in(&look::on_glass()));
+    }
+    if active {
         cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
+            color: Some(t.cosmic().accent_text_color().into()),
             ..Default::default()
         })
     } else {
@@ -601,7 +605,12 @@ fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
             color: Some(crate::chrome::fg(t)),
             ..Default::default()
         })
-    };
+    }
+}
+
+/// A row's symbol: compact macOS Finder scale (`14.5 px` SF Symbol), accent when selected.
+fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
+    let class = ink(active);
     let weight = if active {
         cosmic::iced::font::Weight::Medium
     } else {
@@ -687,17 +696,6 @@ fn row<'a>(
         Target::Mount(key, item) => Message::Mount(*key, item.clone()),
     };
 
-    let name_class = if active {
-        cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(if look::nevoa() { look::palette().fg } else { t.cosmic().accent_text_color().into() }),
-            ..Default::default()
-        })
-    } else {
-        cosmic::style::Text::Custom(|t: &cosmic::Theme| cosmic::iced::widget::text::Style {
-            color: Some(crate::chrome::fg(t)),
-            ..Default::default()
-        })
-    };
     // Canonical LumeOS sidebar typography tokens (shared with Settings & Launcher):
     // SIZE_ROW (13 px scaled), WEIGHT_ROW (Medium) inactive / WEIGHT_TITLE (Semibold) active.
     let label_font = cosmic::iced::Font {
@@ -713,7 +711,7 @@ fn row<'a>(
         .size(lume_ui::text::px(lume_ui::text::SIZE_ROW))
         .font(label_font)
         .wrapping(cosmic::iced::widget::text::Wrapping::None)
-        .class(name_class)
+        .class(ink(active))
         .width(Length::Fill);
     let label: Element<'a, Message> = match place.usage {
         Some(usage) => widget::column::with_capacity(2)
@@ -820,6 +818,16 @@ pub fn bookmark_menu<'a>(menu: &BookmarkMenu, allow_new_window: bool) -> (Elemen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Over the glass a row is written with its ink ([`ink`]), never with the
+    /// page's, which the plates there are too strong for.
+    #[test]
+    fn no_row_is_written_with_the_page_s_ink() {
+        let (made, _) = include_str!("places.rs").split_once("#[cfg(test)]").unwrap();
+        assert_eq!(made.matches("palette().fg").count(), 0);
+        assert_eq!(made.matches("chrome::fg(").count(), 1, "`hoje`'s, in `ink`");
+        assert_eq!(made.matches("ink(active)").count(), 2, "the name and the symbol");
+    }
 
     #[test]
     fn bookmark_rename_and_remove_preserve_gtk_format() {
