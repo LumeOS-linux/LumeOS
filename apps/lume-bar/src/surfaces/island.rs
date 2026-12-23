@@ -2662,11 +2662,14 @@ impl Island {
         let dnd = shared.notifications.dnd;
         let awake = shared.caffeine.active;
 
-        // Left column: Today & Focus Session shortcuts
+        // Left column: Today & Focus Session shortcuts. Drawn anew, its button
+        // is wider: the room comes from around it, so that «Deep Focus Session»
+        // stays on a line and the tab as tall, in SF Pro Text too.
+        let (side, before_start) = if t.drawn_anew { (10, 8) } else { (12, 9) };
         let left_card = sub_card(
             t,
             CARD_RADIUS,
-            12,
+            [12, side],
             column![
                 row![
                     ui_text::emphasized(format!("TODAY · {}", today.to_ascii_uppercase()), TextStyle::Footnote)
@@ -2678,22 +2681,26 @@ impl Island {
                 .align_y(Alignment::Center),
                 container(
                     row![
-                        container(widget::Space::new())
-                            .width(3)
-                            .height(26)
-                            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                                background: Some(t.good.into()),
-                                border: Border { radius: 2.0.into(), ..Default::default() },
-                                ..Default::default()
-                            }))),
-                        column![
-                            ui_text::emphasized("Deep Focus Session", TextStyle::Callout)
-                                .class(cosmic::style::Text::Color(t.fg)),
-                            ui_text::footnote("Enable DND + 25m Pomodoro")
-                                .class(cosmic::style::Text::Color(t.sec)),
+                        row![
+                            container(widget::Space::new())
+                                .width(3)
+                                .height(26)
+                                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                                    background: Some(t.good.into()),
+                                    border: Border { radius: 2.0.into(), ..Default::default() },
+                                    ..Default::default()
+                                }))),
+                            column![
+                                ui_text::emphasized("Deep Focus Session", TextStyle::Callout)
+                                    .class(cosmic::style::Text::Color(t.fg)),
+                                ui_text::footnote("Enable DND + 25m Pomodoro")
+                                    .class(cosmic::style::Text::Color(t.sec)),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill),
                         ]
-                        .spacing(1)
-                        .width(Length::Fill),
+                        .spacing(9)
+                        .align_y(Alignment::Center),
                         lume_btn(
                             t,
                             BtnKind::Good,
@@ -2702,7 +2709,7 @@ impl Island {
                             Msg::FocusModeWorkflow,
                         ),
                     ]
-                    .spacing(9)
+                    .spacing(before_start)
                     .align_y(Alignment::Center),
                 )
                 .padding([7, 8])
