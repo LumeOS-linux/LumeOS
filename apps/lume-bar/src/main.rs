@@ -228,7 +228,7 @@ pub enum Message {
     ClockSecond,
     SettingsChanged,
     WallpaperChanged,
-    WallpaperSampled(Option<WallpaperKey>, Option<bool>),
+    WallpaperSampled(Option<WallpaperKey>, Option<f64>),
     Output(Option<String>, WlOutput, bool),
     PickOutput,
     /// First `RedrawRequested` observed on the bar's own window.
@@ -317,8 +317,11 @@ struct Bar {
     config: topbar::TopbarConfig,
     /// Cached `(path, mtime, size)` last sampled for Tahoe adaptive ink.
     wallpaper_key: Option<WallpaperKey>,
-    /// True when the top 4% band of the current wallpaper is dark (white Tahoe ink).
-    wallpaper_dark_top: Option<bool>,
+    /// How light the top 4% band of the current wallpaper is (luminance, 0 to 1).
+    wallpaper_top: Option<f64>,
+    /// How light lume-comp sees what is behind the bar, for when there is no
+    /// wallpaper to read.
+    behind_bar: Option<f32>,
     /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
     last_bar_fg: Color,
     /// True once the bar's own layer surface has seen its first `RedrawRequested`.
@@ -429,7 +432,7 @@ impl Bar {
         match self.config.topbar_tahoe_ink {
             topbar::TahoeInk::Light => true,
             topbar::TahoeInk::Dark => false,
-            topbar::TahoeInk::Auto => self.wallpaper_dark_top.unwrap_or(self.look.dark),
+            topbar::TahoeInk::Auto => ink_is_light(self.wallpaper_top, self.behind_bar, self.look.dark),
         }
     }
 
@@ -503,12 +506,12 @@ impl Bar {
         let dark = self.look.dark;
         let prev = self.wallpaper_key.clone();
         cosmic::task::future(async move {
-            let res = tokio::task::spawn_blocking(move || sample_wallpaper_top_dark(dark, prev.as_ref()))
+            let res = tokio::task::spawn_blocking(move || sample_wallpaper_top(dark, prev.as_ref()))
                 .await
                 .ok()
                 .flatten();
             match res {
-                Some((key, dark_top)) => Message::WallpaperSampled(key, dark_top),
+                Some((key, top)) => Message::WallpaperSampled(key, top),
                 None => Message::Noop,
             }
         })
@@ -775,11 +778,26 @@ pub struct WallpaperKey {
     size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct WallpaperCacheEntry {
     #[serde(flatten)]
     key: WallpaperKey,
+    /// What a bar of before reads; this one, `luminance`.
     dark_top: bool,
+    /// None in an entry of before: read again.
+    #[serde(default)]
+    luminance: Option<f64>,
+}
+
+/// The luminance up to which a wallpaper takes light ink.
+const DARK_TO: f64 = 0.46;
+
+/// Whether the bar writes in light ink straight on the wallpaper. What is
+/// behind it says so, never the theme: the wallpaper's own luminance, else
+/// how light lume-comp sees it there (a gray, 0 to 1). The theme is only for
+/// when neither is known.
+fn ink_is_light(wallpaper: Option<f64>, behind: Option<f32>, theme_dark: bool) -> bool {
+    wallpaper.or(behind.map(|gray| f64::from(gray).powf(2.2))).map_or(theme_dark, |y| y < DARK_TO)
 }
 
 const WALLPAPER_CACHE_CAP: usize = 16;
@@ -792,9 +810,13 @@ fn wallpaper_cache_path() -> PathBuf {
     base.join("lumeos/wallpaper-top-dark.json")
 }
 
+/// The wallpaper `wallpaper.conf` names, if it is there and names one.
 fn resolve_active_wallpaper(is_dark_theme: bool) -> Option<String> {
-    let conf_path = lume_settings_core::wallpapers::state_path();
-    let raw = std::fs::read_to_string(&conf_path).ok()?;
+    let raw = std::fs::read_to_string(lume_settings_core::wallpapers::state_path()).ok()?;
+    wallpaper_named(&raw, is_dark_theme)
+}
+
+fn wallpaper_named(raw: &str, is_dark_theme: bool) -> Option<String> {
     let mut main_wall = String::new();
     let mut light_wall = String::new();
     let mut dark_wall = String::new();
@@ -820,7 +842,7 @@ fn resolve_active_wallpaper(is_dark_theme: bool) -> Option<String> {
     } else {
         main_wall
     };
-    Some(chosen)
+    (!chosen.is_empty()).then_some(chosen)
 }
 
 fn wallpaper_file_key(path: &str) -> WallpaperKey {
@@ -842,8 +864,8 @@ fn load_wallpaper_cache(cache_path: &Path) -> Vec<WallpaperCacheEntry> {
         .unwrap_or_default()
 }
 
-fn lookup_wallpaper_cache(cache_path: &Path, key: &WallpaperKey) -> Option<bool> {
-    load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key).map(|e| e.dark_top)
+fn lookup_wallpaper_cache(cache_path: &Path, key: &WallpaperKey) -> Option<f64> {
+    load_wallpaper_cache(cache_path).into_iter().find(|e| e.key == *key).and_then(|e| e.luminance)
 }
 
 fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
@@ -861,18 +883,14 @@ fn save_wallpaper_cache(cache_path: &Path, entries: &[WallpaperCacheEntry]) {
     }
 }
 
-/// Fast on-disk lookup of the cached top-band dark/light result without decoding.
-fn lookup_cached_wallpaper_top_dark(is_dark_theme: bool) -> Option<(WallpaperKey, bool)> {
-    let chosen = resolve_active_wallpaper(is_dark_theme)?;
-    if chosen.is_empty() {
-        return None;
-    }
-    let key = wallpaper_file_key(&chosen);
-    let dark_top = lookup_wallpaper_cache(&wallpaper_cache_path(), &key)?;
-    Some((key, dark_top))
+/// Fast on-disk lookup of the cached top band's luminance, without decoding.
+fn lookup_cached_wallpaper_top(is_dark_theme: bool) -> Option<(WallpaperKey, f64)> {
+    let key = wallpaper_file_key(&resolve_active_wallpaper(is_dark_theme)?);
+    let top = lookup_wallpaper_cache(&wallpaper_cache_path(), &key)?;
+    Some((key, top))
 }
 
-fn compute_wallpaper_top_dark(path: &Path) -> Option<bool> {
+fn wallpaper_top_luminance(path: &Path) -> Option<f64> {
     let img = image::open(path).ok()?;
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
@@ -911,15 +929,15 @@ fn compute_wallpaper_top_dark(path: &Path) -> Option<bool> {
         }
         y += step_y;
     }
-    (count > 0).then(|| (sum / count as f64) < 0.46)
+    (count > 0).then(|| sum / count as f64)
 }
 
 fn sample_wallpaper_file_with(
     cache_path: &Path,
     chosen: &str,
     prev_key: Option<&WallpaperKey>,
-    decode: impl FnOnce(&Path) -> Option<bool>,
-) -> Option<(Option<WallpaperKey>, Option<bool>)> {
+    decode: impl FnOnce(&Path) -> Option<f64>,
+) -> Option<(Option<WallpaperKey>, Option<f64>)> {
     if chosen.is_empty() {
         return Some((None, None));
     }
@@ -927,29 +945,30 @@ fn sample_wallpaper_file_with(
     if prev_key == Some(&key) {
         return None;
     }
-    if let Some(dark_top) = lookup_wallpaper_cache(cache_path, &key) {
-        return Some((Some(key), Some(dark_top)));
+    if let Some(top) = lookup_wallpaper_cache(cache_path, &key) {
+        return Some((Some(key), Some(top)));
     }
-    let dark_top = decode(Path::new(chosen));
-    if let Some(dark) = dark_top {
+    let top = decode(Path::new(chosen));
+    if let Some(y) = top {
         let mut entries = load_wallpaper_cache(cache_path);
         entries.retain(|e| e.key.path != key.path);
-        entries.insert(0, WallpaperCacheEntry { key: key.clone(), dark_top: dark });
+        entries.insert(0, WallpaperCacheEntry { key: key.clone(), dark_top: y < DARK_TO, luminance: Some(y) });
         entries.truncate(WALLPAPER_CACHE_CAP);
         save_wallpaper_cache(cache_path, &entries);
     }
-    Some((Some(key), dark_top))
+    Some((Some(key), top))
 }
 
 /// Resolves the active wallpaper from `~/.config/lumeos/wallpaper.conf` and samples
-/// the average perceptual luminance of its top band (`None` if unchanged), using
+/// the average luminance of its top band (`None` if unchanged), using
 /// an on-disk `(path, mtime, size)` cache so startup avoids re-decoding the image.
-fn sample_wallpaper_top_dark(
+fn sample_wallpaper_top(
     is_dark_theme: bool,
     prev_key: Option<&WallpaperKey>,
-) -> Option<(Option<WallpaperKey>, Option<bool>)> {
-    let chosen = resolve_active_wallpaper(is_dark_theme)?;
-    sample_wallpaper_file_with(&wallpaper_cache_path(), &chosen, prev_key, compute_wallpaper_top_dark)
+) -> Option<(Option<WallpaperKey>, Option<f64>)> {
+    // Without one named, there is none: what was read of the last is not of now.
+    let chosen = resolve_active_wallpaper(is_dark_theme).unwrap_or_default();
+    sample_wallpaper_file_with(&wallpaper_cache_path(), &chosen, prev_key, wallpaper_top_luminance)
 }
 
 /// Bounded worker pool for the bar's async services (avoids spawning one
@@ -982,10 +1001,10 @@ impl Application for Bar {
     fn init(core: Core, _: ()) -> (Self, Task<Message>) {
         let look = read_look();
         let config = topbar::TopbarConfig::read();
-        let (wallpaper_key, wallpaper_dark_top) =
+        let (wallpaper_key, wallpaper_top) =
             if config.topbar_style == topbar::TopbarStyle::Transparent && config.topbar_tahoe_ink == topbar::TahoeInk::Auto {
-                match lookup_cached_wallpaper_top_dark(look.dark) {
-                    Some((k, dark_top)) => (Some(k), Some(dark_top)),
+                match lookup_cached_wallpaper_top(look.dark) {
+                    Some((k, top)) => (Some(k), Some(top)),
                     None => (None, None),
                 }
             } else {
@@ -1001,7 +1020,8 @@ impl Application for Bar {
             look,
             config,
             wallpaper_key,
-            wallpaper_dark_top,
+            wallpaper_top,
+            behind_bar: None,
             last_bar_fg: look.fg,
             first_frame_seen: false,
             boot_ready: false,
@@ -1233,10 +1253,14 @@ impl Application for Bar {
                 window::changed(None);
                 return self.sample_wallpaper();
             }
-            Message::WallpaperSampled(key, dark_top) => {
-                let changed = self.wallpaper_dark_top != dark_top;
+            Message::WallpaperSampled(key, top) => {
+                let was = self.tahoe_white_ink();
                 self.wallpaper_key = key;
-                self.wallpaper_dark_top = dark_top;
+                self.wallpaper_top = top;
+                if top.is_none() && self.behind_bar.is_none() {
+                    log::warn!("no wallpaper to read and nothing told of what is behind the bar: its ink follows the theme");
+                }
+                let changed = self.tahoe_white_ink() != was;
                 let glyphs_changed = self.sync_bar_glyphs();
                 if changed || glyphs_changed {
                     window::changed(self.surface.iter().chain(self.scrim_surface.iter()).map(|(id, _)| *id));
@@ -1366,6 +1390,9 @@ impl Application for Bar {
             }
             Message::ToneNews(lume_wm::ToneNews::Tone(tone)) => {
                 surfaces::tone::set(&tone.namespace, tone.dark, std::time::Duration::from_millis(tone.fade_ms));
+                if tone.namespace == NAMESPACE {
+                    self.behind_bar = tone.luma.or(self.behind_bar);
+                }
                 self.sync_bar_glyphs();
             }
             Message::ToneNews(lume_wm::ToneNews::Material { has, popup_default }) => {
@@ -1836,6 +1863,49 @@ mod tests {
         assert!(can_place_output(&[Some("eDP-1")], &["eDP-1"], Some("HDMI-A-1")));
     }
 
+    /// What is behind the bar says its ink, whatever the theme: the wallpaper,
+    /// else what lume-comp sees there. The theme is asked only without both.
+    #[test]
+    fn the_ink_follows_what_is_behind_the_bar_and_not_the_theme() {
+        for theme_dark in [false, true] {
+            assert!(ink_is_light(Some(0.02), None, theme_dark), "a dark wallpaper");
+            assert!(!ink_is_light(Some(0.9), None, theme_dark), "a light one");
+            assert!(ink_is_light(None, Some(0.2), theme_dark), "dark, told by lume-comp");
+            assert!(!ink_is_light(None, Some(0.95), theme_dark), "light, told by lume-comp");
+            assert!(!ink_is_light(Some(0.9), Some(0.2), theme_dark), "the wallpaper before what is told");
+            assert_eq!(ink_is_light(None, None, theme_dark), theme_dark);
+            assert!(ink_is_light(Some(DARK_TO - 0.001), None, theme_dark) && !ink_is_light(Some(DARK_TO), None, theme_dark));
+        }
+    }
+
+    /// No file, an empty one, one that names nothing or a picture that does
+    /// not open: there is no wallpaper, so that what is behind is asked.
+    #[test]
+    fn a_wallpaper_that_is_not_there_is_none() {
+        assert_eq!(wallpaper_named("", true), None);
+        assert_eq!(wallpaper_named("# nothing\nwallpaper =\n", true), None);
+        assert_eq!(wallpaper_named("wallpaper = /a.png\n", true).as_deref(), Some("/a.png"));
+        let both = "per_scheme = on\nwallpaper = /a.png\nwallpaper_dark = /d.png\n";
+        assert_eq!(wallpaper_named(both, true).as_deref(), Some("/d.png"));
+        assert_eq!(wallpaper_named(both, false).as_deref(), Some("/a.png"), "none of its own: the common one");
+        let cache = std::env::temp_dir().join(format!("lume-bar-no-wall-{}.json", std::process::id()));
+        assert_eq!(sample_wallpaper_file_with(&cache, "", None, wallpaper_top_luminance), Some((None, None)));
+        let gone = sample_wallpaper_file_with(&cache, "/nowhere/at/all.png", None, wallpaper_top_luminance);
+        assert!(gone.is_some_and(|(key, top)| key.is_some() && top.is_none()));
+        assert!(!cache.exists(), "what was not read is not kept");
+    }
+
+    /// An entry of a bar of before has no luminance: read again, not guessed.
+    #[test]
+    fn an_old_cache_entry_is_read_again() {
+        let cache = std::env::temp_dir().join(format!("lume-bar-old-wall-{}.json", std::process::id()));
+        std::fs::write(&cache, r#"[{"path":"/a.png","mtime_secs":1,"mtime_nanos":2,"size":3,"dark_top":true}]"#).unwrap();
+        let key = WallpaperKey { path: "/a.png".into(), mtime_secs: 1, mtime_nanos: 2, size: 3 };
+        assert_eq!(load_wallpaper_cache(&cache).len(), 1);
+        assert_eq!(lookup_wallpaper_cache(&cache, &key), None);
+        let _ = std::fs::remove_file(&cache);
+    }
+
     #[test]
     fn wallpaper_cache_hits_disk_and_invalidates_when_file_replaced_at_same_path() {
         let dir = std::env::temp_dir().join(format!("lume-bar-wall-cache-{}", std::process::id()));
@@ -1846,29 +1916,29 @@ mod tests {
         let wall = dir.join("active.png");
         let wall_s = wall.to_string_lossy().into_owned();
 
-        // 1. Write a dark wallpaper (black 32x32 PNG): cache miss -> decodes once -> dark_top = true.
+        // 1. Write a dark wallpaper (black 32x32 PNG): cache miss -> decodes once -> a dark top.
         image::RgbImage::from_pixel(32, 32, image::Rgb([10, 12, 16]))
             .save_with_format(&wall, image::ImageFormat::Png)
             .unwrap();
         let mut decodes = 0usize;
         let first = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
             decodes += 1;
-            compute_wallpaper_top_dark(p)
+            wallpaper_top_luminance(p)
         });
-        let (first_key, first_dark) = first.expect("initial sample");
-        assert_eq!(first_dark, Some(true));
+        let (first_key, dark) = first.expect("initial sample");
+        assert!(dark.is_some_and(|y| y < 0.01), "{dark:?}");
         assert_eq!(decodes, 1);
 
         // 2. Simulate a fresh bar start (prev_key = None): must hit disk cache with ZERO decodes.
         let second = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
             decodes += 1;
-            compute_wallpaper_top_dark(p)
+            wallpaper_top_luminance(p)
         });
-        assert_eq!(second, Some((first_key.clone(), Some(true))));
+        assert_eq!(second, Some((first_key.clone(), dark)));
         assert_eq!(decodes, 1, "unchanged file must hit on-disk cache without decoding");
 
         // 3. Replace the file at the SAME path with a bright wallpaper (different size/content).
-        // Must miss the cache, re-decode, flip dark_top to false, and update the cache on disk.
+        // Must miss the cache, re-decode, find it light, and update the cache on disk.
         let mut bright = image::RgbImage::from_pixel(64, 48, image::Rgb([245, 246, 250]));
         for x in 0..64 {
             bright.put_pixel(x, 47, image::Rgb([240, 242, (x * 3) as u8]));
@@ -1876,24 +1946,24 @@ mod tests {
         bright.save_with_format(&wall, image::ImageFormat::Png).unwrap();
         let third = sample_wallpaper_file_with(&cache, &wall_s, first_key.as_ref(), |p| {
             decodes += 1;
-            compute_wallpaper_top_dark(p)
+            wallpaper_top_luminance(p)
         });
-        let (third_key, third_dark) = third.expect("replaced file must re-sample");
+        let (third_key, light) = third.expect("replaced file must re-sample");
         assert_ne!(third_key, first_key);
-        assert_eq!(third_dark, Some(false));
+        assert!(light.is_some_and(|y| y > 0.9), "{light:?}");
         assert_eq!(decodes, 2, "replaced file at same path must invalidate cache and decode");
 
         // 4. Subsequent cold read hits the updated cache entry with zero extra decodes.
         let fourth = sample_wallpaper_file_with(&cache, &wall_s, None, |p| {
             decodes += 1;
-            compute_wallpaper_top_dark(p)
+            wallpaper_top_luminance(p)
         });
-        assert_eq!(fourth, Some((third_key.clone(), Some(false))));
+        assert_eq!(fourth, Some((third_key.clone(), light)));
         assert_eq!(decodes, 2);
 
         // 5. Key equality requires BOTH mtime and size to match.
         let k = third_key.unwrap();
-        assert_eq!(lookup_wallpaper_cache(&cache, &k), Some(false));
+        assert_eq!(lookup_wallpaper_cache(&cache, &k), light);
         assert_eq!(
             lookup_wallpaper_cache(&cache, &WallpaperKey { size: k.size + 1, ..k.clone() }),
             None,
