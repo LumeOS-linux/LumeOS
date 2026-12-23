@@ -5768,6 +5768,7 @@ dependencies = [
 name = "lume-launcher"
 version = "0.1.0"
 dependencies = [
+ "lume-wm",
  "serde",
  "serde_json",
  "unicode-normalization",
