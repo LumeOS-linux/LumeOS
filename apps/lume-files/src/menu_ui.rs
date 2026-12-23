@@ -449,6 +449,55 @@ mod tests {
         assert_eq!(new_menu(rows(), NEW_W, Some(120.0)).height(), 120.0);
     }
 
+    /// What the card sends for `events`, each with the pointer where it is.
+    fn sent(events: &[(cosmic::iced::Event, cosmic::iced::Point)]) -> Vec<Message> {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        use cosmic::iced::{Size, mouse};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let all = rows();
+        let size = Size::new(NEW_W, row_top(&all, all.len()) + CARD_PAD);
+        let card = card(all, NEW_W, None, |_| Message::None);
+        let mut ui = UserInterface::build(card, size, Cache::default(), &mut renderer);
+        let mut messages = Vec::new();
+        for (event, at) in events {
+            let _ = ui.update(
+                std::slice::from_ref(event),
+                mouse::Cursor::Available(*at),
+                &mut renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut messages,
+            );
+        }
+        messages.retain(|m| !matches!(m, Message::None));
+        messages
+    }
+
+    #[test]
+    fn only_a_click_begun_and_ended_on_a_row_chooses_it() {
+        use cosmic::iced::mouse::{Button, Event::*};
+        use cosmic::iced::{Event, Point};
+        if !look::nevoa() {
+            return;
+        }
+        let all = rows();
+        let open = Point::new(NEW_W / 2.0, row_top(&all, all.len() - 1) + ROW_H / 2.0);
+        let check = Point::new(NEW_W / 2.0, row_top(&all, 3) + ROW_H / 2.0);
+        let outside = Point::new(NEW_W + 40.0, -40.0);
+        let mouse = |e| Event::Mouse(e);
+        // The click that opened the menu ends over a row, with either button.
+        for button in [Button::Left, Button::Right] {
+            assert!(sent(&[(mouse(CursorMoved { position: open }), open), (mouse(ButtonReleased(button)), open)]).is_empty());
+        }
+        let (press, release) = (mouse(ButtonPressed(Button::Left)), mouse(ButtonReleased(Button::Left)));
+        // Dragged off the row: given up, out of the menu or on another row.
+        assert!(sent(&[(press.clone(), open), (release.clone(), outside)]).is_empty());
+        assert!(sent(&[(press.clone(), open), (release.clone(), check)]).is_empty());
+        let chosen = sent(&[(press, open), (release, open)]);
+        assert!(matches!(&chosen[..], [Message::MenuAction(m)] if matches!(**m, Message::Open)), "{chosen:?}");
+    }
+
     #[test]
     fn what_a_row_sends_is_the_same_in_both_looks() {
         assert!(matches!(chosen(Message::Open), Message::MenuAction(m) if matches!(*m, Message::Open)));
