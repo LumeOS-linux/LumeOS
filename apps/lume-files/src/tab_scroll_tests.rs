@@ -679,7 +679,8 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
         std::thread::sleep(Duration::from_millis(400));
         sim.app.tab_mut().select_all();
         for y in [200.0, 206.0, 212.0, 218.0, 224.0] {
-            sim.app.scroll_to(y);
+            sim.app.tab_mut().scroll_y = y;
+            sim.done(view::scroll_task(y));
             assert!((sim.at() - y).abs() < 1.0, "{tabs} tabs: it is not at {y}");
             check(&mut sim, &format!("rows chosen, {tabs} tabs, scrolled to {y}"));
         }
