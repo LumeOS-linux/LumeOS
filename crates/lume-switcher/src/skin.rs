@@ -185,6 +185,32 @@ fn at(a: f32, c: Color) -> Color {
     Color { a, ..c }
 }
 
+/// The two shadows of a card, without its fill: under a tile that draws its
+/// own, for the pointer over it.
+pub fn card_shadows(p: &Palette) -> Relief {
+    let (t, c) = (&tokens::now().sheet, &p.sheet);
+    let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
+    let clear = Color::TRANSPARENT;
+    Relief {
+        fill: [clear; 3],
+        mid: 0.5,
+        ring: clear,
+        top: clear,
+        bottom: clear,
+        wire: clear,
+        shadows: [
+            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
+        ],
+        lens: None,
+    }
+}
+
+/// A card's fill, where `p` writes.
+pub fn card_fill(p: &Palette) -> Color {
+    if p.place == Place::Solid { p.sheet.card_solid } else { p.sheet.card }
+}
+
 impl Skin {
     pub fn of(look: &Palette) -> Skin {
         Skin::with(tokens::now(), look)
@@ -297,22 +323,7 @@ impl Skin {
 
     /// What a window's tile casts, under it. Today's casts nothing.
     pub fn casts(&self) -> Option<Relief> {
-        let (t, c) = (&tokens::now().sheet, &self.look.sheet);
-        let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
-        let clear = Color::TRANSPARENT;
-        self.drawn.then(|| Relief {
-            fill: [clear; 3],
-            mid: 0.5,
-            ring: clear,
-            top: clear,
-            bottom: clear,
-            wire: clear,
-            shadows: [
-                shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-                shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
-            ],
-            lens: None,
-        })
+        self.drawn.then(|| card_shadows(&self.look))
     }
 
     /// The outline of the strip's window in the middle goes around it, not
@@ -351,8 +362,7 @@ impl Skin {
                 (true, _) => p.control.chosen,
                 (_, true) => p.control.fill_2,
                 _ if matches!(place, At::Icons | At::List) => Color::TRANSPARENT,
-                _ if p.place == Place::Solid => p.sheet.card_solid,
-                _ => p.sheet.card,
+                _ => card_fill(p),
             };
             return Face::plain(fill, line.0, line.1);
         }

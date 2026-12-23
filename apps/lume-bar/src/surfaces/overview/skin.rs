@@ -4,10 +4,12 @@
 
 use cosmic::iced::Color;
 use lume_shell_core::overview as ov;
+use lume_switcher::skin::card_fill;
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
 use crate::Look;
+use crate::surfaces::kit;
 
 /// A plate: its fill, its line and how wide this is.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -66,7 +68,8 @@ fn at(a: f32, c: Color) -> Color {
 
 impl Skin {
     pub fn of(look: &Look) -> Skin {
-        Skin { look: *look, drawn: tokens::now().nevoa() }
+        let drawn = kit::nevoa();
+        Skin { look: if drawn { look.on_sheet() } else { *look }, drawn }
     }
 
     /// Today's veil: the ink of the theme, this opaque.
@@ -101,7 +104,7 @@ impl Skin {
     }
 
     pub fn column_radius(&self) -> f32 {
-        if self.drawn { tokens::now().card.radius } else { ov::BOX_ROUND + ov::GAP }
+        if self.drawn { tokens::now().menu.card_radius } else { ov::BOX_ROUND + ov::GAP }
     }
 
     /// A box's corners, on one of `w` by `h`.
@@ -120,7 +123,7 @@ impl Skin {
             (_, true) if self.drawn => p.control.fill_2,
             (_, true) => p.button_hover,
             (Plot::Add, _) => Color::TRANSPARENT,
-            (Plot::Busy, _) if self.drawn => p.plate,
+            (Plot::Busy, _) if self.drawn => card_fill(p),
             (Plot::Free, _) if self.drawn => p.control.fill,
             (Plot::Busy, _) => self.veil(0.045),
             (Plot::Free, _) => p.button,
@@ -156,7 +159,7 @@ impl Skin {
 
     /// Under a window with no capture yet.
     pub fn backing(&self) -> Color {
-        if self.drawn { at(1.0, self.look.card.bg) } else { self.look.button_hover }
+        if self.drawn { self.look.sheet.solid } else { self.look.button_hover }
     }
 
     /// A link's button, at rest, under the pointer and pressed; its glyph.
@@ -177,7 +180,7 @@ impl Skin {
     /// A box's number: its plate and its ink.
     pub fn badge(&self, what: Badge) -> (Face, Color) {
         let p = &self.look;
-        let ground = at(if self.drawn { 1.0 } else { 0.85 }, p.card.bg);
+        let ground = if self.drawn { p.sheet.solid } else { at(0.85, p.card.bg) };
         let none = Color::TRANSPARENT;
         match what {
             Badge::Focused => (Face::new(p.accent, none, 0.0), if self.drawn { p.control.on_accent } else { p.fg_on_accent }),

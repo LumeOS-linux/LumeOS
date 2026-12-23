@@ -16,6 +16,8 @@ use cosmic::iced::font::{Font, Weight};
 use cosmic::iced::{Alignment, Border, Color, Length, Padding, mouse};
 use cosmic::widget::{container, image, mouse_area, svg, text};
 use lume_shell_core::{desks, hypr, icons};
+use lume_switcher::skin::{card_fill, card_shadows};
+use lume_ui::relief::{Relief, relief};
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
@@ -43,20 +45,23 @@ struct Skin {
     row_hover: Color,
     line: Option<Color>,
     radius: f32,
+    /// What a row casts.
+    under: Option<Relief>,
 }
 
 impl Skin {
     fn of(look: &Look) -> Skin {
         let set = tokens::now();
-        if set.nevoa() {
+        if kit::nevoa() {
             let bold = Font { weight: Weight::Bold, ..Style::Callout.font() };
             let small = (Style::Subheadline, None, Style::Subheadline.font());
             return Skin {
                 letters: [(Style::Callout, None, bold), small, (Style::Callout, None, Style::Callout.font_emphasized()), small],
-                row: look.plate,
+                row: card_fill(look),
                 row_hover: look.control.fill_2,
                 line: None,
-                radius: set.card.plate_radius,
+                radius: set.sheet.card_radius,
+                under: Some(card_shadows(look)),
             };
         }
         let (row, line) = if look.dark {
@@ -76,6 +81,7 @@ impl Skin {
             row_hover: row,
             line: Some(line),
             radius: ROW_RADIUS,
+            under: None,
         }
     }
 
@@ -176,7 +182,7 @@ impl Surface for WsList {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        let look = &shared.look;
+        let look = &shared.look.on_sheet();
         let skin = Skin::of(look);
         let ws = if self.ws_id > 0 { self.ws_id } else { shared.hypr.active };
         let windows = shared.hypr.windows_of(ws);
@@ -256,6 +262,11 @@ impl Surface for WsList {
                         border: Border { radius: radius.into(), width: f32::from(u8::from(line.is_some())), color: line.unwrap_or(Color::TRANSPARENT) },
                         ..Default::default()
                     })));
+
+                let card: Element<'a, Msg> = match skin.under {
+                    Some(under) => relief(card, under, radius).into(),
+                    None => card.into(),
+                };
 
                 list.push(
                     mouse_area(card)
