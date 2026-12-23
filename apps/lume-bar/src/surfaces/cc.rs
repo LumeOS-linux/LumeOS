@@ -1498,9 +1498,13 @@ impl ControlCenter {
             let max_y = (grid_h - tile_h() - 2.0 * BADGE_BLEED).max(0.0);
             let pin_x = draw_x.clamp(0.0, max_x);
             let pin_y = draw_y.clamp(0.0, max_y);
-            let el = self.edit_tile_view(shared, base_slot, false, false, false, true);
+            let (el, opacity) = if kit::nevoa() {
+                (nevoa::dragged_tile(shared, base_slot), 1.0)
+            } else {
+                (self.edit_tile_view(shared, base_slot, false, false, false, true), 0.85)
+            };
             layers.push(
-                pin(widget::motion(el).opacity(0.85).offset(Vector::new(draw_x - pin_x, draw_y - pin_y)))
+                pin(widget::motion(el).opacity(opacity).offset(Vector::new(draw_x - pin_x, draw_y - pin_y)))
                     .x(pin_x)
                     .y(pin_y)
                     .overflow(true)
@@ -1848,6 +1852,8 @@ impl ControlCenter {
     fn audio_view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let a = &shared.sv.audio;
+        // The list cuts what is past it: room in it for the ring of a row's focus.
+        let ring = if kit::nevoa() { nevoa::ring_reach() } else { 0.0 };
 
         let back_btn = widget::button::custom(
             container(kit::icon("chevron_left", (15.0 * F7_SCALE).round(), look.fg))
@@ -1880,7 +1886,7 @@ impl ControlCenter {
         .align_y(Alignment::Center);
 
         let section = container(nevoa::lined(text("Output"), 16.0).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
-            .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 5.0 });
+            .padding(Padding { top: ring, right: ring, bottom: 0.0, left: 5.0 + ring });
 
         // Pin the default sink at the top of the list (AudioView.qml).
         let mut ordered: Vec<&audio::Sink> = Vec::with_capacity(a.sinks.len());
@@ -1939,7 +1945,7 @@ impl ControlCenter {
                         .into()
                 })
                 .collect();
-            fast_wheel::fast_wheel(widget::column::with_children(rows).spacing(5).width(Length::Fill))
+            fast_wheel::fast_wheel(widget::column::with_children(rows).spacing(5).padding(ring).width(Length::Fill))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .animations(shared.animations)
@@ -1947,13 +1953,13 @@ impl ControlCenter {
         };
 
         container(
-            widget::column::with_children(vec![header.into(), section.into(), list])
-                .spacing(13)
+            widget::column::with_children(vec![container(header).padding([0.0, ring]).into(), section.into(), list])
+                .spacing(13.0 - ring)
                 .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(AUDIO_VIEW_H)
-        .padding(18)
+        .padding(Padding { top: 18.0, right: 18.0 - ring, bottom: 18.0, left: 18.0 - ring })
         .into()
     }
 }
