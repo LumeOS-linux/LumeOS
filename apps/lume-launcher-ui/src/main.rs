@@ -1645,13 +1645,13 @@ impl Look {
             sub: p.fg_subtle,
             section: p.fg_subtle,
             kind: p.fg_subtle,
-            selection: c.base,
+            selection: c.row_on,
             selection_edge: Color::TRANSPARENT,
-            selection_shadow: c.shadow,
-            // Over the dark glass only the whole ink reads on a raised plate, as
-            // on lume-ui's buttons.
+            selection_shadow: Color::TRANSPARENT,
+            // Over the dark glass only the whole ink reads on a plate, as on lume-ui's
+            // buttons.
             sel_sub: if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle },
-            selection_relief: Some(kit::raised(p)),
+            selection_relief: None,
             header_rule: c.line,
             hover: c.fill,
             shadow: p.card.shadow,
@@ -2772,10 +2772,9 @@ impl Application for Launcher {
                 .width(row_w)
                 .height(ROW_H)
                 .align_y(Alignment::Center);
-                let calc_row: Element<'_, Message> = match &look.kit {
-                    Some(p) => lume_ui::relief::relief(calc_row, kit::raised(p), PLATE_RADIUS).into(),
-                    None => calc_row.class(fill(sel, ROW_RADIUS)).into(),
-                };
+                // As the chosen row's, which is not there while a sum is.
+                let radius = if look.kit.is_some() { PLATE_RADIUS } else { ROW_RADIUS };
+                let calc_row = calc_row.class(fill(sel, radius));
                 let calc_row =
                     mouse_area(calc_row).interaction(mouse::Interaction::Pointer).on_press(Message::CopyCalc(val_copy));
 
@@ -5510,23 +5509,13 @@ mod tests {
                 4.5,
             );
         }
-        // The chosen row's plate, from its top to its foot. The letter of a
-        // program without an icon is in the middle of it: its line is 14 of
-        // the row's 38, and is over the plate at its lightest where it starts.
-        for (place, plate) in [("the chosen row's top", c.top), ("its foot", c.base)] {
-            for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
-                check(format!("{what} on {place}"), ink, atop(plate, sheet), 4.5);
-            }
-            check(
-                format!("a folder or a file on its disc on {place}"),
-                p.fg,
-                atop(look.glyph_bg, atop(plate, sheet)),
-                3.0,
-            );
+        // The chosen row's plate, or a sum's.
+        let chosen = atop(look.selection, sheet);
+        for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
+            check(format!("{what} on the chosen row"), ink, chosen, 4.5);
         }
-        let at = (ROW_H - 14.0) / 2.0 / ROW_H;
-        let behind = atop(lume_ui::palette::mix(c.top, c.base, at), sheet);
-        check("a letter on its disc on the chosen row".into(), look.fg, atop(look.glyph_bg, behind), 4.5);
+        check("a letter on its disc on the chosen row".into(), look.fg, atop(look.glyph_bg, chosen), 4.5);
+        check("a row's button on the chosen row".into(), p.fg, atop(c.top, chosen), 4.5);
         // The same plate is a button's, a key's and a menu's lit line. lume-ui
         // writes a shortcut on it in the whole ink over the dark glass.
         let shortcut = if p.dark && p.place != Place::Solid { p.fg } else { p.fg_subtle };
