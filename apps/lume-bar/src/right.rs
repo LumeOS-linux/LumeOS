@@ -648,7 +648,7 @@ impl Topbar {
         let look = s.look;
         let c = row![
             f7("cloud_upload_fill", 17.0, look.accent),
-            text("transcribing")
+            text("Transcribing…")
                 .size(lume_ui::text::px(crate::FONT_PX))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
