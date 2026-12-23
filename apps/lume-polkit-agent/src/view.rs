@@ -14,14 +14,16 @@ use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
 use cosmic::widget::{Column, Id, Row, button, container, image, mouse_area, scrollable, svg};
 use lume_ui::palette::Palette;
+use lume_ui::shell::avatar::avatar;
 use lume_ui::shell::button::{Kind, Size, button as control};
+use lume_ui::shell::field::{WellState, well};
+use lume_ui::shell::sheet::{Sheet, card, inset, sheet};
 use lume_ui::text::{self as letter, Style};
 
 use crate::dialog::{
     ALERT_SVG, CHECK_SVG, CHEVRON_DOWN_SVG, CHEVRON_RIGHT_SVG, Dialog, LOCK_SVG, Msg, Note, glyph,
 };
 use crate::request::Identity;
-use parts::{Well, avatar, card, inset, sheet, well};
 
 const WIDTH: f32 = 384.0;
 const PAD: f32 = 20.0;
@@ -37,10 +39,13 @@ const FIELD_SHOWS: usize = 26;
 const USERS_SEEN: usize = 4;
 const USER_ROW: f32 = 36.0;
 
+fn whole<'a>(d: &'a Dialog, look: &Palette) -> Sheet<'a, Msg> {
+    sheet(*look, |p| content(d, &p)).padding(PAD).width(WIDTH)
+}
+
 pub fn view<'a>(d: &'a Dialog, look: &Palette, offset_x: f32) -> Element<'a, Msg> {
-    let sheet = sheet(*look, |p| content(d, &p));
     // A shake moves it sideways when lume-comp cannot move the surface itself.
-    container(sheet)
+    container(whole(d, look))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
@@ -87,8 +92,8 @@ fn head<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
         Some(at) => image(image::Handle::from_path(at)).width(ICON).height(ICON).into(),
         // No icon in the theme for the app nor the action.
         None => inset(
-            container(glyph(LOCK_SVG, ICON / 2.0, p.fg)).center(ICON).into(),
-            p,
+            container(glyph(LOCK_SVG, ICON / 2.0, p.fg)).center(ICON),
+            *p,
         ),
     };
     let title = letter::emphasized(d.shown.title(), Style::Title3)
@@ -112,9 +117,9 @@ fn field<'a>(d: &'a Dialog, p: &Palette, several: bool) -> Element<'a, Msg> {
         return Space::new().into();
     };
     let state = match (&d.note, d.busy) {
-        (_, true) => Well::Busy,
-        (Some(Note::Refused(_) | Note::Unavailable), _) => Well::Error,
-        _ => Well::Focused,
+        (_, true) => WellState::Busy,
+        (Some(Note::Refused(_) | Note::Unavailable), _) => WellState::Error,
+        _ => WellState::Focused,
     };
     let answer = Column::with_capacity(2)
         .push(line(who.name.as_str(), Style::Subheadline, p.fg_subtle).wrapping(Wrapping::None))
@@ -123,7 +128,7 @@ fn field<'a>(d: &'a Dialog, p: &Palette, several: bool) -> Element<'a, Msg> {
         .width(Length::Fill)
         .clip(true);
     let mut row = Row::with_capacity(3)
-        .push(avatar(&who.initial(), d.picked, p))
+        .push(avatar(who.initial(), d.picked, *p))
         .push(answer)
         .spacing(11)
         .align_y(Alignment::Center);
@@ -131,12 +136,7 @@ fn field<'a>(d: &'a Dialog, p: &Palette, several: bool) -> Element<'a, Msg> {
         let open = if d.users_open { CHEVRON_DOWN_SVG } else { CHEVRON_RIGHT_SVG };
         row = row.push(glyph(open, 11.0, p.fg));
     }
-    let row = container(row)
-        .padding(Padding { left: 11.0, right: 13.0, ..Padding::ZERO })
-        .center_y(Length::Fill)
-        .width(Length::Fill)
-        .into();
-    let field = well(row, state, p);
+    let field: Element<'a, Msg> = well(row.width(Length::Fill), state, *p);
     if several && !d.busy {
         mouse_area(field).on_press(Msg::ToggleUsers).into()
     } else {
@@ -204,11 +204,14 @@ fn users<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
         let rows = d.shown.identities.iter().enumerate().map(|(i, id)| user(id, i, d, &p));
         let rows = Column::with_children(rows.collect::<Vec<_>>());
         if d.shown.identities.len() <= USERS_SEEN {
-            return rows.into();
+            return Element::from(rows);
         }
         let rows = scrollable(rows).id(USERS.clone()).direction(lume_ui::thin_scrollbar());
         container(rows).max_height(USER_ROW * (USERS_SEEN as f32 + 0.5)).into()
     })
+    .padding(5)
+    .width(Length::Fill)
+    .into()
 }
 
 /// The full name over the login, or the login alone when they are the same.
@@ -221,7 +224,7 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
         names = names.push(line(id.name.as_str(), Style::Subheadline, p.fg_subtle));
     }
     let mut row = Row::with_capacity(3)
-        .push(avatar(&id.initial(), at, p))
+        .push(avatar(id.initial(), at, *p))
         .push(names)
         .spacing(9)
         .align_y(Alignment::Center);
@@ -322,7 +325,7 @@ fn details<'a>(d: &'a Dialog, p: &Palette) -> Element<'a, Msg> {
             .into()
     });
     let rows = Column::with_children(rows.collect::<Vec<Element<'a, Msg>>>()).spacing(3);
-    inset(container(rows).padding([9, 12]).width(Length::Fill).into(), p)
+    inset(container(rows).padding([9, 12]).width(Length::Fill), *p)
 }
 
 fn buttons<'a>(d: &Dialog, p: &Palette) -> Element<'a, Msg> {
@@ -362,75 +365,6 @@ fn gap<'a>(h: f32) -> Element<'a, Msg> {
     Space::new().height(h).into()
 }
 
-/// Until lume-ui has them (F95's piece 3b), under its names: `shell::sheet`'s
-/// `sheet`, `card` and `inset`, `shell::field::well`, `shell::avatar`. Then
-/// only these bodies go.
-mod parts {
-    use super::{Element, Msg, PAD, WIDTH};
-    use cosmic::iced::{Alignment, Border, Color};
-    use cosmic::widget::container;
-    use lume_ui::palette::Palette;
-    use lume_ui::shell::card::{CARD_RADIUS, PLATE_RADIUS};
-    use lume_ui::text::{self as letter, Style};
-    use lume_ui::tokens;
-
-    /// `field::WellState`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Well {
-        Focused,
-        Error,
-        Busy,
-    }
-
-    pub fn sheet<'a>(p: Palette, content: impl FnOnce(Palette) -> Element<'a, Msg>) -> Element<'a, Msg> {
-        let inside: Element<'a, Msg> = container(content(p)).padding(PAD).width(WIDTH).into();
-        match p.glass {
-            Some(g) => lume_ui::frame::framed(inside, p.card.bg, CARD_RADIUS, p.card.frame, g.contact[0])
-                .and_shadow(g.contact[1])
-                .into(),
-            None => lume_ui::shell::card::card(inside, p, WIDTH),
-        }
-    }
-
-    pub fn card<'a>(p: Palette, content: impl FnOnce(Palette) -> Element<'a, Msg>) -> Element<'a, Msg> {
-        filled(container(content(p)).padding(5), p.plate, PLATE_RADIUS, (0.0, Color::TRANSPARENT))
-    }
-
-    pub fn inset<'a>(content: Element<'a, Msg>, p: &Palette) -> Element<'a, Msg> {
-        filled(container(content), p.control.fill, tokens::now().field.radius, (0.0, Color::TRANSPARENT))
-    }
-
-    pub fn well<'a>(content: Element<'a, Msg>, state: Well, p: &Palette) -> Element<'a, Msg> {
-        let t = &tokens::now().field;
-        let ring = if state == Well::Error { p.danger } else { p.accent };
-        filled(container(content).height(50), p.control.fill, t.radius, (t.focus_w, ring))
-    }
-
-    pub fn avatar<'a>(initial: &str, at: usize, p: &Palette) -> Element<'a, Msg> {
-        let (ground, ink) = if at == 0 { (p.fg, p.card.bg) } else { (p.accent, p.control.on_accent) };
-        let letter = letter::emphasized(initial.to_string(), Style::Callout)
-            .class(cosmic::style::Text::Color(Color { a: 1.0, ..ink }));
-        let size = 28.0;
-        let round = container(letter).width(size).height(size).align_x(Alignment::Center).align_y(Alignment::Center);
-        filled(round, ground, size / 2.0, (0.0, Color::TRANSPARENT))
-    }
-
-    fn filled<'a>(
-        content: cosmic::widget::Container<'a, Msg, cosmic::Theme>,
-        ground: Color,
-        round: f32,
-        (width, color): (f32, Color),
-    ) -> Element<'a, Msg> {
-        content
-            .class(cosmic::style::Container::custom(move |_| container::Style {
-                background: Some(ground.into()),
-                border: Border { radius: round.into(), width, color },
-                ..container::Style::default()
-            }))
-            .into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,7 +379,7 @@ mod tests {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 13.0.into(), Some("tiny-skia"));
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
         let look = lume_ui::palette::Palette::new(true, cosmic::iced::Color::from_rgb8(1, 2, 3), 1.0);
-        let mut sheet = sheet(look, |p| content(d, &p));
+        let mut sheet = Element::from(whole(d, &look));
         let mut tree = Tree::new(&sheet);
         let limits = Limits::new(Size::ZERO, Size::new(SURFACE.0 as f32, f32::INFINITY));
         sheet.as_widget_mut().layout(&mut tree, &renderer, &limits).size().height
