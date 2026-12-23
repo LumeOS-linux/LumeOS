@@ -51,6 +51,12 @@ impl Direction {
         }
     }
 
+    /// Where it puts display `number`, in words: "Left of Display 1", "Below Display 1".
+    fn beside(self, number: usize) -> String {
+        let of = if matches!(self, Self::Left | Self::Right) { " of" } else { "" };
+        format!("{}{of} Display {number}", self.label())
+    }
+
     fn arrow(self) -> &'static str {
         match self {
             Self::Left => "←",
@@ -724,7 +730,7 @@ impl Overlay for ArrangeWizard {
         let subtitle = if is_active_target {
             "THIS DISPLAY — pick its position on Display 1".to_string()
         } else if let Some(d) = placed_dir {
-            format!("Placed {} {} of Display 1", d.arrow(), d.label())
+            format!("Placed {} {}", d.arrow(), d.beside(1))
         } else {
             "Waiting for next step…".to_string()
         };
@@ -816,6 +822,12 @@ mod tests {
             modes: vec![format!("{w}x{h}@60.00Hz")],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_placed_display_says_where_it_is() {
+        let said = [Direction::Left, Direction::Right, Direction::Up, Direction::Down].map(|d| d.beside(1));
+        assert_eq!(said, ["Left of Display 1", "Right of Display 1", "Above Display 1", "Below Display 1"]);
     }
 
     #[test]
