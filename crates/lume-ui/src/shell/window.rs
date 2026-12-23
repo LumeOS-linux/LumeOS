@@ -22,7 +22,7 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point,
 use cosmic::widget;
 
 use crate::lights::{self, Light};
-use crate::palette::Palette;
+use crate::palette::{Palette, atop};
 use crate::shell::button;
 use crate::text::{self, Style};
 use crate::{tokens, unified};
@@ -156,11 +156,12 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             return crate::header_bar_framed(lights, controls(self.start), center, controls(self.end), menu, drag, zoom);
         }
         let ink = if self.state.active { p.fg } else { p.fg_subtle };
+        let tone = crate::sidebar::sheet(&p, self.state.active);
         let mut items = vec![disc_button(MENU, ink, Veils::of(&p, None), &p, menu)];
         items.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
-            (None, Some(title)) => text::styled(title, Style::Body, true)
+            (None, Some(title)) => text::styled(title, Style::Title3, true)
                 .wrapping(Wrapping::None)
                 .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(ink))
@@ -183,7 +184,7 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
         let bar = widget::container(row).padding([0.0, t.pad_x]).width(Length::Fill).height(t.bar_h).class(
             cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
-                background: Some(Background::Color(p.window.page)),
+                background: Some(Background::Color(tone)),
                 text_color: Some(ink),
                 icon_color: Some(ink),
                 ..Default::default()
@@ -291,7 +292,8 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
     if !set.nevoa() {
         return content.into();
     }
-    let (page, line) = (p.window.page, p.control.line);
+    // Laid on the page: on its own it would show what is behind the window.
+    let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
     let radius = if beside { set.window.page_radius } else { 0.0 };
     let filled = |color: Color, radius: f32| {
         cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| widget::container::Style {
@@ -302,12 +304,16 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
     };
     let inside = widget::container(content).width(Length::Fill).height(Length::Fill).clip(true).class(filled(page, (radius - 1.0).max(0.0)));
     // The line is the plate under the page, seen above it and at its left.
-    widget::container(inside)
+    let paged = widget::container(inside)
         .padding(Padding { top: 1.0, left: if beside { 1.0 } else { 0.0 }, ..Padding::ZERO })
         .width(Length::Fill)
         .height(Length::Fill)
-        .class(filled(line, radius))
-        .into()
+        .class(filled(line, radius));
+    if !beside {
+        return paged.into();
+    }
+    // What the bar and the sidebar are on goes on round its corner.
+    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(crate::sidebar::sheet_declared(p), 0.0)).into()
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it.
