@@ -1849,6 +1849,9 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for HoverBg<'a, M> {
     }
 }
 
+/// Exact One UI / LumeOS superellipse squircle silhouette used on the Dock (`lume_icons.rs`).
+const SQUIRCLE: &str = "M 50 0 C 87 0 100 13 100 50 C 100 87 87 100 50 100 C 13 100 0 87 0 50 C 0 13 13 0 50 0 Z";
+
 /// Cached One UI continuous superellipse squircle SVG plates (exact path from
 /// `docs/settings-lume.html` `#oneuiSquircleClip`), keyed by `(top_rgb, bot_rgb,
 /// active, dark_rim)` so frames allocate nothing.
@@ -1862,8 +1865,7 @@ fn squircle_svg(top_rgb: u32, bot_rgb: u32, active: bool, dark_rim: bool) -> wid
     if let Some(h) = guard.get(&key) {
         return h.clone();
     }
-    // Exact One UI / LumeOS superellipse squircle silhouette used on the Dock (`lume_icons.rs`).
-    const PATH: &str = "M 50 0 C 87 0 100 13 100 50 C 100 87 87 100 50 100 C 13 100 0 87 0 50 C 0 13 13 0 50 0 Z";
+    const PATH: &str = SQUIRCLE;
     const RIM: &str = "M 50 1 C 86.5 1 99 13.5 99 50 C 99 86.5 86.5 99 50 99 C 13.5 99 1 86.5 1 50 C 1 13.5 13.5 1 50 1 Z";
     let svg = if active {
         format!(
@@ -1884,6 +1886,12 @@ fn squircle_svg(top_rgb: u32, bot_rgb: u32, active: bool, dark_rim: bool) -> wid
     handle
 }
 
+/// The same silhouette in one colour.
+fn squircle_flat(rgb: u32) -> widget::svg::Handle {
+    let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><path d="{SQUIRCLE}" fill="#{rgb:06x}"/></svg>"##);
+    widget::svg::Handle::from_memory(svg.into_bytes())
+}
+
 /// Renders `content` centered on a true One UI superellipse squircle gradient plate
 /// in the current layer (no `Stack`).
 pub fn squircle_gradient<'a, M: 'a>(top_rgb: u32, bot_rgb: u32, size: f32, content: Element<'a, M>) -> Element<'a, M> {
@@ -1902,12 +1910,7 @@ pub fn tile<'a, M: 'a>(info: &crate::sections::Info, size: f32, radius: f32, dar
 
 pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f32, dark: bool, active: bool) -> Element<'a, M> {
     let tint = Color::from_rgb8((info.tint >> 16) as u8, (info.tint >> 8) as u8, info.tint as u8);
-    // Flat, and of its own colour also on the row in use, in the new look.
-    let (top, active, rim) = if nevoa() {
-        (tint, false, false)
-    } else {
-        (crate::look::mix(Color::WHITE, tint, 0.14), active, dark && !active)
-    };
+    let top = crate::look::mix(Color::WHITE, tint, 0.14);
     let top_rgb = (((top.r * 255.0).round() as u32) << 16)
         | (((top.g * 255.0).round() as u32) << 8)
         | ((top.b * 255.0).round() as u32);
@@ -1921,7 +1924,8 @@ pub fn tile_state<'a, M: 'a>(info: &crate::sections::Info, size: f32, _radius: f
             .into(),
     };
     Element::new(SvgPlate {
-        plate: squircle_svg(top_rgb, info.tint, active, rim),
+        // Flat, and of its own colour also on the row in use, in the new look.
+        plate: if nevoa() { squircle_flat(info.tint) } else { squircle_svg(top_rgb, info.tint, active, dark && !active) },
         size,
         content: widget::container(glyph).center(size).into(),
     })

@@ -14,6 +14,7 @@
 //!   lume-settings --close     close a running one
 //!   lume-settings --status    "shown <section>" of a running one
 
+mod by_pointer;
 mod color_picker;
 mod demo;
 #[cfg(test)]
@@ -635,11 +636,11 @@ impl App {
         let look = self.ctx.look;
         let active = info.section == self.section || (info.section == self.section.sidebar_row() && !active_listed);
         if widgets::nevoa() {
-            return lume_ui::shell::side::item(info.label, Message::Select(info.section))
+            let place = lume_ui::shell::side::item(info.label, Message::Select(info.section))
                 .icon(widgets::tile_state(info, 24.0, 6.5, look.dark, active))
                 .chosen(active)
-                .focused(self.lights.active)
-                .view(look.palette);
+                .focused(self.lights.active);
+            return by_pointer::by_pointer(place.view(look.palette));
         }
         let ink = if active { Color::WHITE } else { look.fg };
         let weight = if active { Weight::Semibold } else { Weight::Medium };
@@ -749,7 +750,7 @@ impl App {
         if widgets::nevoa() {
             let glass = symbol(sym::MAGNIFYINGGLASS, 12.0, Weight::Medium).class(cosmic::style::Text::Color(look.fg_subtle));
             let mut input = widget::text_input("Search settings…", &self.query)
-                .leading_icon(widget::container(glass).padding([0.0, 7.0, 0.0, 0.0]).into())
+                .leading_icon(glass.into())
                 .width(Length::Fill)
                 .id(SEARCH_ID.clone())
                 .on_input(Message::Query)

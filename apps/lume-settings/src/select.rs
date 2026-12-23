@@ -55,6 +55,16 @@ impl Menu {
         }
     }
 
+    /// What its popup has around it for its shadow: above, at each side, below.
+    /// Today's has none.
+    fn room() -> [f32; 3] {
+        if !nevoa() {
+            return [0.0; 3];
+        }
+        let t = &lume_ui::tokens::now().sheet;
+        [(t.shadow_blur - t.shadow_y).max(0.0), t.shadow_blur, t.shadow_blur + t.shadow_y].map(f32::ceil)
+    }
+
     /// `count` rows and the gaps between them.
     fn rows_h(&self, count: usize) -> f32 {
         if count == 0 { 0.0 } else { count as f32 * (self.row_h + self.gap) - self.gap }
@@ -240,8 +250,10 @@ fn take_result(select_id: u64) -> Option<usize> {
 /// Builds Wayland `SctkPopupSettings` anchoring the blurred `xdg_popup` cleanly
 /// 6 px below and right-aligned with the trigger (`docs/dropdown-lume.html`).
 pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenRequest) -> SctkPopupSettings {
-    let h = Menu::now().height(req.labels.len()).round();
-    let w = MENU_W.round();
+    let [above, side, below] = Menu::room();
+    let menu_h = Menu::now().height(req.labels.len()).round();
+    let h = menu_h + above + below;
+    let w = MENU_W.round() + 2.0 * side;
 
     let x = req.trigger.x.round() as i32;
     let y = req.trigger.y.round() as i32;
@@ -257,7 +269,8 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
         anchor_rect: Rectangle { x, y, width: tw, height: th },
         anchor: Anchor::BottomRight,
         gravity: Gravity::BottomLeft,
-        offset: (0, 6),
+        // The menu itself is 6 under the field, their right sides in line.
+        offset: (side as i32, 6 - above as i32),
         // Slide X/Y + Flip X/Y (xdg_positioner::ConstraintAdjustment bitmask = 15).
         constraint_adjustment: 15,
         reactive: true,
@@ -270,7 +283,8 @@ pub fn popup_settings(parent: window::Id, popup_id: window::Id, req: &OpenReques
         parent_size: None,
         grab: true,
         close_with_children: false,
-        input_zone: None,
+        // A click on the shadow is a click outside.
+        input_zone: (side > 0.0).then(|| vec![Rectangle { x: side, y: above, width: MENU_W.round(), height: menu_h }]),
     }
 }
 
@@ -301,7 +315,9 @@ pub fn popup_view<'a, M: Clone + 'static>(
             .scroll_id(state.scroll_id.clone())
             .lit(state.hovered);
         let gone = on_hover(None);
-        return widget::mouse_area(list.on_pointer(move |i| on_hover(Some(i)))).on_exit(gone).into();
+        let list = widget::mouse_area(list.on_pointer(move |i| on_hover(Some(i)))).on_exit(gone);
+        let [top, side, bottom] = Menu::room();
+        return widget::container(list).padding(Padding { top, right: side, bottom, left: side }).into();
     }
     let dark = look.dark;
     // On the popups' material (F70), the card lume-comp works its glass out for.
