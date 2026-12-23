@@ -293,14 +293,14 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Switch<'
         let set = tokens::now();
         let d = Drawn::new(set, &self.palette, state.progress(Instant::now()), enabled, hovered, state.pressed);
         let k = knob_at(bounds, self.measures(), d.progress, if state.pressed { set.switch.press_stretch } else { 0.0 });
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: Border { radius: (bounds.height / 2.0).into(), width: set.switch.edge_w, color: d.edge },
-                ..renderer::Quad::default()
-            },
-            plate(d.track),
-        );
+        let (track, ring) = d.borders(set, bounds.height / 2.0);
+        renderer.fill_quad(renderer::Quad { bounds, border: track, ..renderer::Quad::default() }, plate(d.track));
+        if let Some(border) = ring {
+            renderer.fill_quad(
+                renderer::Quad { bounds, border, ..renderer::Quad::default() },
+                Background::Color(Color::TRANSPARENT),
+            );
+        }
         renderer.fill_quad(
             renderer::Quad {
                 bounds: k,
@@ -358,6 +358,19 @@ struct Drawn {
 }
 
 impl Drawn {
+    /// The track's border, and the ring laid over the track. A border takes
+    /// the place of the plate under it, so that a faint one leaves a hollow
+    /// all round and the track smaller: `nevoa`'s ring, which goes out as the
+    /// switch goes on, is a quad of its own.
+    fn borders(&self, set: &Set, radius: f32) -> (Border, Option<Border>) {
+        let edge = Border { radius: radius.into(), width: set.switch.edge_w, color: self.edge };
+        if set.nevoa() {
+            (Border { width: 0.0, color: Color::TRANSPARENT, ..edge }, (self.edge.a > 0.0).then_some(edge))
+        } else {
+            (edge, None)
+        }
+    }
+
     fn new(set: &Set, p: &Palette, progress: f32, enabled: bool, hovered: bool, pressed: bool) -> Drawn {
         let t = &set.switch;
         let ink = |c: Color, a: f32| Color { a, ..c };
@@ -519,6 +532,23 @@ mod tests {
             assert_eq!(lit.edge.a, 0.0);
             for t in lit.track {
                 assert!(palette::contrast(t, ground) >= 3.0 && palette::contrast(lit.knob, t) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn in_nevoa_the_track_is_whole_under_its_ring() {
+        for visual in ["hoje", "nevoa"] {
+            let set = set(visual);
+            for (dark, on) in [(false, 0.0), (false, 0.5), (false, 1.0), (true, 0.0), (true, 0.5), (true, 1.0)] {
+                let d = Drawn::new(&set, &pal(&set, dark), on, true, false, false);
+                let (track, ring) = d.borders(&set, 11.0);
+                if visual == "nevoa" {
+                    assert_eq!(track.width, 0.0, "dark {dark}, {on} on: nothing takes the plate's place");
+                    assert_eq!(ring.map(|r| (r.width, r.color)), (on < 1.0).then_some((set.switch.edge_w, d.edge)));
+                } else {
+                    assert_eq!((track.width, track.color, ring), (set.switch.edge_w, d.edge, None));
+                }
             }
         }
     }
