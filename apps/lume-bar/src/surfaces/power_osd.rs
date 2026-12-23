@@ -12,7 +12,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
 use cosmic::iced::widget::{column, pin, row, stack};
-use cosmic::iced::{Border, Color, Event, Padding, Shadow, Subscription, Vector, event, mouse, window};
+use cosmic::iced::{Border, Color, Event, Padding, Subscription, event, mouse, window};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::power::{self, PowerAction};
 use lume_ui::relief::{Relief, relief};
@@ -137,18 +137,13 @@ impl PlateOf {
     fn relief(self, set: &tokens::Set, p: &Look) -> Relief {
         let kind = if matches!(self, PlateOf::Chosen | PlateOf::ChosenHover) { button::Kind::Primary } else { button::Kind::Neutral };
         let (look, t) = (button::Look::new(kind, p), &set.control);
-        let [top, base] = match self {
+        let ends = match self {
             PlateOf::Hover | PlateOf::ChosenHover => look.hover,
             PlateOf::Off => look.rest.map(|c| Color { a: c.a * t.disabled, ..c }),
             PlateOf::Rest | PlateOf::Chosen => look.rest,
         };
-        let cast = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
-        let shadows = match self {
-            PlateOf::Off => Default::default(),
-            _ => [cast(t.shadow_y, t.shadow_blur, p.control.shadow), cast(t.contact_y, t.contact_blur, p.control.contact)],
-        };
-        let none = Color::TRANSPARENT;
-        Relief { fill: [top, palette::mix(top, base, 0.5), base], mid: 0.5, ring: none, top: none, bottom: none, wire: none, shadows, lens: None }
+        let plate = button::raised(set, p, ends);
+        if self == PlateOf::Off { Relief { shadows: Default::default(), ..plate } } else { plate }
     }
 }
 
@@ -605,7 +600,7 @@ mod tests {
         // off, it fades and is no longer raised
         let off = relief(PlateOf::Off);
         assert!((off.fill[0].a - neutral.rest[0].a * set.control.disabled).abs() < 1e-6);
-        assert_eq!(off.shadows, <[Shadow; 2]>::default());
+        assert_eq!(off.shadows, <[cosmic::iced::Shadow; 2]>::default());
         assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
     }
 
