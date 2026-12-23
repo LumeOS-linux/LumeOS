@@ -437,7 +437,7 @@ fn question<'a>(s: &'a WizardSession, target: usize, p: Look) -> Vec<Element<'a,
     }
     let look_for = format!("Look for the glowing #{number} beacon ({} · {}) relative to this screen.", m.label, m.name);
     vec![
-        said(format!("Step {} of {}", s.choices.len() + 1, s.queue.len()), Style::Subheadline, true, p.accent),
+        said(format!("Step {} of {}", s.choices.len() + 1, s.queue.len()), Style::Subheadline, true, p.accent_text()),
         said(format!("Where is Display {number} located?"), Style::Title2, true, p.fg),
         said(look_for, Style::Body, false, p.fg_subtle),
         compass.into(),
@@ -460,10 +460,11 @@ fn review<'a>(s: &'a WizardSession, p: Look) -> Vec<Element<'a, Msg>> {
         widget::column::with_children(rows.collect::<Vec<_>>()).spacing(6)
     });
     let mut col = vec![
-        said("Ready to Apply", Style::Subheadline, true, p.accent),
+        said("Ready to Apply", Style::Subheadline, true, p.accent_text()),
         said("Zero-Gap Display Arrangement", Style::Title2, true, p.fg),
         said("Aligned with zero gaps, zero overlaps, and saved to your EDID profile.", Style::Body, false, p.fg_subtle),
-        summary.padding([12.0, 16.0]).width(Length::Fill).view(),
+        // A little more air than the column's: the card is a part of its own.
+        container(summary.padding([12.0, 16.0]).width(Length::Fill).view()).padding(Padding { top: 4.0, ..Padding::ZERO }).into(),
     ];
     if s.failed {
         col.push(said(NOT_APPLIED, Style::Callout, false, p.danger));
@@ -486,7 +487,7 @@ fn beacon<'a>(s: &'a WizardSession, local: usize, lit: bool, look: Look) -> Elem
         widget::column::with_children(vec![
             number,
             said(format!("{} · {}", m.label, m.name), Style::Title2, true, p.fg),
-            said(s.beacon_says(local), Style::Body, lit, if lit { p.accent } else { p.fg_subtle }),
+            said(s.beacon_says(local), Style::Body, lit, if lit { p.accent_text() } else { p.fg_subtle }),
         ])
         .spacing(12)
         .align_x(Alignment::Center)
