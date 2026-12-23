@@ -1845,8 +1845,7 @@ impl Registry {
                 self.reach = Reach::Nothing;
                 return Task::none();
             }
-            Request::Toggle(n, w) => (norm(n), w),
-            Request::Open(n, w) => (norm(n), w),
+            Request::Toggle(n, w) | Request::Open(n, w) => (norm(n), w),
         };
         if let Some(piece) = self.slot(name).and_then(|s| s.piece()).filter(|p| !self.pieces.owns(p)) {
             log::info!("lume-bar: {name} is the QML shell's (piece {piece} is not in settings.json rust_owns)");
@@ -2334,8 +2333,6 @@ impl Registry {
         self.slots().into_iter().any(|s| s.host().is_open() && is_applet(s.name(), s.placement(), s.modal(), s.menu()))
     }
 
-    /// With an applet's card open, the pointer over another applet's pill
-    /// opens its card (`hover_switch` in `[applets]`).
     /// The pointer rested on `name`'s pill, which opened its card: the first
     /// click on the pill after that is the same opening and keeps the card,
     /// however late it comes; the second one closes it. The pointer leaving
@@ -2360,6 +2357,8 @@ impl Registry {
         }
     }
 
+    /// With an applet's card open, the pointer over another applet's pill
+    /// opens its card (`hover_switch` in `[applets]`).
     pub fn hover_switch(&self, name: &str) -> bool {
         let applet = |s: &dyn AnySlot| is_applet(s.name(), s.placement(), s.modal(), s.menu());
         let Some(slot) = self.slot(name) else { return false };

@@ -1525,9 +1525,12 @@ impl Application for Bar {
                     return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
                 }
                 "edge_top_right_down" => {
+                    // A gesture is not the click that came with the rest.
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("cc", None)));
                 }
                 "edge_top_left_down" => {
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("notifications", None)));
                 }
                 "swipe_3_up" => {
