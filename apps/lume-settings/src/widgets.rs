@@ -49,7 +49,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
+            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 * lume_ui::text::scale().max(1.0) }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
