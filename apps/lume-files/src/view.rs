@@ -102,7 +102,7 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         tops.push(y);
         return Rows::tops(tops.into(), (LIST_PAD_TOP, list_pad_bottom()));
     }
-    let pads = (GRID_PAD, GRID_PAD);
+    let pads = (GRID_PAD, grid_pad_bottom());
     let columns = grid_columns(layout, content_w);
     let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -299,6 +299,10 @@ const LIST_PAD_TOP: f32 = 16.0;
 /// clear of that.
 fn list_pad_bottom() -> f32 {
     if look::nevoa() { SELECTION_H + SELECTION_BELOW + 6.0 } else { 24.0 }
+}
+/// The same under the grid.
+fn grid_pad_bottom() -> f32 {
+    if look::nevoa() { list_pad_bottom() } else { GRID_PAD }
 }
 /// What says what is selected, and what is under it.
 const SELECTION_H: f32 = 26.0;
@@ -1252,7 +1256,7 @@ fn grid<'a>(
             None => rows = rows.push(row),
         }
     }
-    widget::container(rows).padding([GRID_PAD + top_inset, GRID_PAD, GRID_PAD, GRID_PAD]).into()
+    widget::container(rows).padding([GRID_PAD + top_inset, GRID_PAD, grid_pad_bottom(), GRID_PAD]).into()
 }
 
 /// Tahoe Suave smooth cubic 8-stop top fade matching `lume-settings`:
