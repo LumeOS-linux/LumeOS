@@ -84,6 +84,15 @@ impl Look {
         }
     }
 
+    /// The look to write with on the window's bar and sidebar, whose glass may
+    /// have anything behind it. The same one where they are solid.
+    pub fn on_glass(self) -> Look {
+        if !crate::widgets::nevoa() {
+            return self;
+        }
+        Look::of_palette(lume_ui::sidebar::on_glass(&self.palette))
+    }
+
     pub fn new(dark: bool, accent: Color) -> Look {
         if crate::widgets::nevoa() {
             return Look::of_palette(lume_ui::palette::Palette::new(dark, accent, 1.0));

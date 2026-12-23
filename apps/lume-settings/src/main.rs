@@ -687,10 +687,10 @@ impl App {
     /// LumeOS account card at the top of the sidebar (matches settings-lume.html `.s-profile`).
     fn account_row(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
-        let look = self.ctx.look;
+        let look = self.ctx.look.on_glass();
         let (name, initials) = (&self.account.0, &self.account.1);
         let avatar = if widgets::nevoa() {
-            lume_ui::shell::avatar::avatar(initials.as_str(), 0, look.palette)
+            lume_ui::shell::avatar::avatar(initials.as_str(), 0, self.ctx.look.palette)
         } else {
             widgets::squircle_gradient(
                 0x2563EB,
@@ -704,9 +704,11 @@ impl App {
         } else {
             "LumeOS 1.0 · Hyprland"
         };
+        // Read on the veil under the pointer too.
+        let faint = look.palette.on_row(look.fg_subtle, lume_ui::palette::READS);
         let names = widget::column::with_children(vec![
             text::<Message>(name.as_str(), 13.0, look.fg, Weight::Semibold).wrapping(iced::widget::text::Wrapping::None).into(),
-            text::<Message>(subtitle, 11.0, look.fg_subtle, Weight::Normal).into(),
+            text::<Message>(subtitle, 11.0, faint, Weight::Normal).into(),
         ])
         .spacing(1)
         .width(Length::Fill);
@@ -747,7 +749,7 @@ impl App {
     /// The search field (canonical `TOOLBAR_H` = 28 px, `RADIUS_TOOLBAR` = 9 px).
     fn search_field(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
-        let look = self.ctx.look;
+        let look = self.ctx.look.on_glass();
         let subtle = Color { a: 0.45, ..look.fg };
         if widgets::nevoa() {
             let input = widget::text_input("Search settings…", &self.query)
@@ -825,7 +827,7 @@ impl App {
         let mut nav = widget::column::with_capacity(groups.len() * 2 + 1).spacing(2);
         if groups.is_empty() {
             nav = nav.push(
-                widget::container(text::<Message>("No Results", 12.5, look.fg_subtle, Weight::Normal))
+                widget::container(text::<Message>("No Results", 12.5, look.on_glass().fg_subtle, Weight::Normal))
                     .center_x(Length::Fill)
                     .padding([16, 0, 0, 0]),
             );
@@ -910,14 +912,16 @@ impl App {
         use lume_ui::shell::window::{self as frame, Event as Bar};
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
+        // What is written on the bar; the bar and the page make their own.
+        let ink = self.ctx.look.on_glass().palette;
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
-            let ink = if on { p.fg } else { p.off(p.fg, t.control.disabled) };
-            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(ink))).center(t.control.height);
+            let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
+            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(t.control.height);
             if !on {
                 return glyph.into();
             }
-            widget::mouse_area(widgets::hover_bg(glyph, p.control.fill_2, t.control.radius_small))
+            widget::mouse_area(widgets::hover_bg(glyph, ink.control.fill_2, t.control.radius_small))
                 .interaction(iced::mouse::Interaction::Pointer)
                 .on_press(message)
                 .into()
@@ -927,19 +931,19 @@ impl App {
             arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
         ])
         .spacing(2);
-        let name = |section: Section, ink: Color, strong: bool| {
+        let name = |section: Section, color: Color, strong: bool| {
             lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
                 .wrapping(iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(ink))
+                .class(cosmic::style::Text::Color(color))
         };
-        let here = name(self.section, if self.frame_lights().active { p.fg } else { p.fg_subtle }, true);
+        let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
         let title: Element<'_, Message> = match self.section.parent() {
             Some(parent) => widget::row::with_children(vec![
-                widget::mouse_area(name(parent, p.fg_subtle, false))
+                widget::mouse_area(name(parent, ink.fg_subtle, false))
                     .interaction(iced::mouse::Interaction::Pointer)
                     .on_press(Message::Select(parent))
                     .into(),
-                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(p.fg_subtle)).into(),
+                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(ink.fg_subtle)).into(),
                 here.into(),
             ])
             .spacing(8)
