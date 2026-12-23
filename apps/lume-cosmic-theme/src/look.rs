@@ -157,7 +157,7 @@ fn paint(set: &Set, dark: bool, accent: Color, v: Pair<Paint>) -> Color {
                 Ground::Pill => paint(set, dark, accent, set.palette.pill),
                 Ground::Card => paint(set, dark, accent, set.palette.card.bg),
                 Ground::Accent => accent,
-                Ground::White => Color::new(1.0, 1.0, 1.0, 1.0),
+                Ground::White => ground.fixed().expect("white is a colour of its own"),
             };
             let ink = match ink {
                 Ink::Color(c) => c,
@@ -210,7 +210,7 @@ fn on_accent(set: &Set, accent: Color, token: Color) -> Color {
     if contrast(token, accent) >= 4.5 {
         return token;
     }
-    let white = Color::new(1.0, 1.0, 1.0, 1.0);
+    let white = paint(set, false, accent, set.palette.fg_on_accent);
     let ink = paint(set, false, accent, set.palette.fg);
     if contrast(white, accent) < 2.5 && contrast(ink, accent) > contrast(white, accent) { ink } else { white }
 }
