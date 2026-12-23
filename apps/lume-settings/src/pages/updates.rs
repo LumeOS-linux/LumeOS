@@ -586,7 +586,6 @@ impl Page {
     }
 
     /// A sheet of the page as it is asked for, for a picture of it.
-    #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
         self.confirm_reboot = which == "reiniciar";
     }

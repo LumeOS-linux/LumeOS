@@ -151,8 +151,6 @@ macro_rules! pages {
                     _ => false,
                 }
             }
-
-            #[cfg(test)]
             pub(crate) fn stage(&mut self, section: Section, which: &str) {
                 match section {
                     Section::Wifi => self.wifi.as_mut().unwrap().stage(which),

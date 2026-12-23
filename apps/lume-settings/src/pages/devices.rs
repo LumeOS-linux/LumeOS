@@ -1316,7 +1316,6 @@ impl Page {
     // ─── Modals ──────────────────────────────────────────────────────────────
 
     /// A sheet of the page as it is asked for, for a picture of it.
-    #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
         self.modal = match which {
             "parear" => Some(ModalKind::PairDevice),

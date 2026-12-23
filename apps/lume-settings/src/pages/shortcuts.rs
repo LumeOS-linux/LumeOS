@@ -1239,7 +1239,6 @@ impl Page {
         dialog_frame(col.into(), 404.0, Msg::CloseNewModal, self.modal_progress(), look)
     }
     /// A sheet of the page as it is asked for, for a picture of it.
-    #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
         self.new_modal_open = true;
         self.new_name = "Notes".into();

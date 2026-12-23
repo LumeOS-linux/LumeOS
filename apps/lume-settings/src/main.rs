@@ -1259,6 +1259,22 @@ impl App {
             }
             Message::SheetOpener(at) => self.sheet_opener = at,
             Message::Instance(req) => match req {
+                // Only for pictures: `page/folha:which` shows a sheet as it is asked for.
+                Request::Open(id) if id.contains("/folha:") => {
+                    let (page, which) = id.split_once("/folha:").unwrap();
+                    let task = self.show(open_target(page));
+                    let section = self.section;
+                    self.pages.stage(section, which);
+                    let open = match (section, which) {
+                        (Section::Appearance, "cor") => Some(PageMsg::Appearance(pages::appearance::Msg::OpenPicker)),
+                        (Section::Decorations, "cor") => Some(PageMsg::Decorations(pages::decorations::Msg::BorderPick(0))),
+                        _ => None,
+                    };
+                    return match open {
+                        Some(m) => Task::batch([task, self.update(Message::Page(m))]),
+                        None => task,
+                    };
+                }
                 Request::Open(id) => return self.show(open_target(&id)),
                 Request::Close => return self.hide(),
                 Request::Status => {}

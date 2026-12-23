@@ -604,7 +604,6 @@ impl Page {
     }
 
     /// A sheet of the page as it is asked for, for a picture of it.
-    #[cfg(test)]
     pub(crate) fn stage(&mut self, which: &str) {
         self.connect_error = which == "senha-erro";
         self.password_input = Secret::new(if which == "senha" { String::new() } else { "not a real one".into() });
