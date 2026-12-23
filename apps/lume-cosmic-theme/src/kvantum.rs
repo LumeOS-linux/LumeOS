@@ -23,7 +23,7 @@ pub fn drawing(look: &Look) -> Result<String, String> {
     if look.dark { recolour(look, SVG_DARK, &DARK) } else { recolour(look, SVG_LIGHT, &LIGHT) }
 }
 
-/// Not a colour that shows (a hint, a mask, a shadow): as it is.
+/// Not a colour that shows (a hint, a shadow of black): as it is.
 const KEEP: &str = "";
 
 type Table = [(&'static str, &'static str)];
@@ -100,14 +100,11 @@ const DARK: [(&str, &str); 33] = [
 ];
 
 /// Parts whose colour means something else than elsewhere in the drawing.
-const PARTS: [(&str, &str); 8] = [
+const PARTS: [(&str, &str); 5] = [
     ("itemview-toggled", "solid-chosen"),
     ("itemview-pressed", "solid-chosen"),
     ("scrollbarslider", "ink-3"),
     ("tooltip-normal", "page"),
-    ("tooltip-shadow", KEEP),
-    ("menu-shadow", KEEP),
-    ("mask", KEEP),
     ("mdi-close-pressed", "close-pressed"),
 ];
 
@@ -249,7 +246,7 @@ mod tests {
     fn an_unknown_colour_is_said() {
         let look = Look::new(lume_tokens::now(), true, lume_tokens::accent(None, true));
         assert!(recolour(&look, "<svg><rect id=\"menu\" style=\"fill:#123456\"/></svg>", &DARK).unwrap_err().contains("#123456"));
-        let kept = "<svg><use href=\"#abc\"/><g id=\"menu-shadow-top\"><path style=\"fill:#ffffff\"/></g></svg>";
+        let kept = "<svg><use href=\"#abc\"/><g id=\"menu-shadow-top\"><path style=\"fill:#000006\"/></g></svg>";
         assert_eq!(recolour(&look, kept, &DARK).unwrap(), kept, "a reference, or a shadow, is not repainted");
     }
 }
