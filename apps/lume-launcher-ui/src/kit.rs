@@ -32,7 +32,12 @@ pub fn tinted<'a, M: 'a>(icon: svg::Handle, size: f32, color: Color) -> Element<
 
 /// What stands for a file, or for a program without an icon.
 pub fn disc<'a, M: 'a>(content: Element<'a, M>, size: f32, p: &Palette) -> Element<'a, M> {
-    let (fill, radius) = (p.control.fill_2, tokens::now().label.radius);
+    badge(content, size, p.control.fill_2)
+}
+
+/// The same, of another colour.
+pub fn badge<'a, M: 'a>(content: Element<'a, M>, size: f32, fill: Color) -> Element<'a, M> {
+    let radius = tokens::now().label.radius;
     container(content)
         .center(size)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {

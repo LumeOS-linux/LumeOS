@@ -2595,7 +2595,11 @@ impl Application for Launcher {
                         .into()
                 };
                 let eq_badge = match &look.kit {
-                    Some(p) => kit::disc(eq(p.fg).into(), ICON_SIZE, p),
+                    Some(p) => {
+                        let eq = lume_ui::text::styled("=", lume_ui::text::Style::Footnote, true);
+                        let eq = eq.class(cosmic::style::Text::Color(p.control.on_accent));
+                        kit::badge(eq.into(), ICON_SIZE, p.accent)
+                    }
                     None => today(),
                 };
                 let gap = if look.kit.is_some() { 12 } else { 10 };
@@ -2677,6 +2681,11 @@ impl Application for Launcher {
             container(lume_ui::text::body(self.mode.empty()).class(cosmic::style::Text::Color(look.sub)))
                 .width(Length::Fill)
                 .height(BODY_H)
+                // In the middle of what the list shows, over the footer.
+                .padding(Padding {
+                    bottom: if look.kit.is_some() { BODY_H - LIST_CLIP_H } else { 0.0 },
+                    ..Padding::ZERO
+                })
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .into()
@@ -3610,7 +3619,8 @@ impl Launcher {
             }
         } else {
             let initial = r.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            let initial = lume_ui::text::subheadline(initial);
+            // As a program's name in the new look.
+            let initial = lume_ui::text::styled(initial, lume_ui::text::Style::Subheadline, look.kit.is_some());
             if let Some(p) = &look.kit {
                 kit::disc(initial.class(cosmic::style::Text::Color(p.fg)).into(), ICON_SIZE, p)
             } else {
