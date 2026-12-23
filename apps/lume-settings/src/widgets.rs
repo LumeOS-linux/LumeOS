@@ -1506,6 +1506,19 @@ pub fn lead_row<'a, M: 'a>(
         .into()
 }
 
+/// How tall a row of [`lead_row`] with two lines is: it grows with the letter.
+/// For a list that counts its rows without laying them out.
+pub fn two_lines_h() -> f32 {
+    two_lines_at(lume_ui::text::scale())
+}
+
+/// The same with the letter `scale` times its size.
+pub(crate) fn two_lines_at(scale: f32) -> f32 {
+    let t = &tokens::now().group;
+    let words = line_px(FONT_ROW * scale) + t.detail_gap + line_px(FONT_SUB * scale);
+    (words + 2.0 * t.row_pad[0]).max(t.row_min_h)
+}
+
 /// What a card says instead of its rows.
 pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
     let words = styled::<M>(s, lume_ui::text::Style::Callout, false, look.fg_subtle);

@@ -2044,6 +2044,46 @@ fn sheets_snapshot() {
     lume_ui::text::set_scale(was);
 }
 
+/// In the new look an app's row is as tall as the list counts it, its two lines
+/// are inside it with the room of any row, and it grows with the letter. The
+/// letter is the program's, and the other tests draw meanwhile: it is only
+/// counted here, up to the largest there is.
+#[test]
+fn an_apps_row_holds_its_two_lines() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    if !widgets::nevoa() {
+        return;
+    }
+    struct Words(Vec<(String, Rectangle)>);
+    impl Operation<Vec<(String, Rectangle)>> for Words {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Vec<(String, Rectangle)>>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_string(), bounds));
+        }
+        fn finish(&self) -> Outcome<Vec<(String, Rectangle)>> {
+            Outcome::Some(self.0.clone())
+        }
+    }
+    let mut b = Bench::new(Section::Applications);
+    let _ = b.app.update(Message::Page(PageMsg::Applications(pages::applications::Msg::Read(sample_apps(40)))));
+    let _ = b.draw();
+    let words = b.operate(Words(Vec::new())).expect("the words of the window");
+    let at = |of: &str| words.iter().position(|(t, _)| t == of).unwrap_or_else(|| panic!("no {of:?} in the window"));
+    let (h, pad) = (widgets::two_lines_h(), lume_ui::tokens::now().group.row_pad[0]);
+    for i in 0..3 {
+        let name = at(&format!("Application {i:02}"));
+        let (top, foot) = (words[name].1.y, words[name + 1].1.y + words[name + 1].1.height);
+        assert_eq!(words[name + 1].0, "Utility", "row {i}");
+        let next = words[at(&format!("Application {:02}", i + 1))].1.y;
+        assert!((next - top - h).abs() < 0.6, "row {i}: {} apart, {h} counted", next - top);
+        assert!(foot - top + 2.0 * pad <= h + 0.6, "row {i}: {} of words in {h}", foot - top);
+    }
+    let sizes = [1.0, 14.0 / 13.0, 16.0 / 13.0, 18.0 / 13.0].map(widgets::two_lines_at);
+    assert!(sizes.windows(2).all(|w| w[0] <= w[1]) && sizes[0] < sizes[3], "{sizes:?}");
+}
+
 /// Where the words `of` are in the bar of the new look, from the window's left.
 fn word_in_the_bar(b: &mut Bench, of: &'static str) -> Option<Rectangle> {
     use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
