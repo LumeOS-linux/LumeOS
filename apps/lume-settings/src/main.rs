@@ -852,7 +852,12 @@ impl App {
             }
         }
         // The window's only see-through part, over the compositor's blur.
-        let bg = lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active);
+        let bg = if widgets::nevoa() {
+            // Of one sheet with the bar over it.
+            lume_ui::sidebar::sheet(&look.palette, self.lights.active)
+        } else {
+            lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active)
+        };
 
         let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),

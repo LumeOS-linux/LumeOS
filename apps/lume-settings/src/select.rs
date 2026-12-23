@@ -28,7 +28,7 @@ use lume_ui::shell::fast_wheel::fast_wheel;
 use tokio::sync::mpsc;
 
 use crate::look::Look;
-use crate::widgets::{nevoa, plain, raised_plate, text as styled_text};
+use crate::widgets::{nevoa, plain, text as styled_text};
 
 const MENU_PAD: f32 = 5.0;
 const ROW_H: f32 = crate::widgets::ROW_CTL_H;
@@ -286,25 +286,38 @@ pub fn popup_view<'a, M: Clone + 'static>(
     on_hover: impl Fn(Option<usize>) -> M + 'a,
     on_pick: impl Fn(usize) -> M + 'a,
 ) -> Element<'a, M> {
+    if nevoa() {
+        use lume_ui::shell::menu::{item, menu};
+        // On the popups' material, at the theme's tone, where there is one.
+        let p = look.palette.with_popup_material(popup_opacity);
+        let p = if popup_opacity.is_some() { p.popup_look(p.popup_tone()).on_sheet() } else { p };
+        let lines = state.labels.iter().enumerate();
+        let lines = lines.map(|(i, label)| item(label.as_str(), on_pick(i)).checked(state.selected == Some(i)).into()).collect();
+        let list = menu(lines, p)
+            .width(Length::Fill)
+            .tall()
+            .marks_left()
+            .scroll(MAX_MENU_H - 2.0 * Menu::now().pad)
+            .scroll_id(state.scroll_id.clone())
+            .lit(state.hovered);
+        let gone = on_hover(None);
+        return widget::mouse_area(list.on_pointer(move |i| on_hover(Some(i)))).on_exit(gone).into();
+    }
     let dark = look.dark;
     // On the popups' material (F70), the card lume-comp works its glass out for.
     let surface = lume_ui::palette::PopupSurface::new(dark, shell_opacity, blur_enabled).under_material(popup_opacity);
     let menu_bg = surface.bg;
     let menu = Menu::now();
-    let menu_edge = if nevoa() {
-        surface.edge
-    } else if dark {
+    let menu_edge = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.16)
     } else {
         Color::from_rgba(0.059, 0.090, 0.165, 0.14)
     };
     // Hover Sutil (`html[data-hover="soft"] .lume-opt:hover` in dropdown-lume.html).
-    let row_hover_bg = if nevoa() {
-        raised_plate(look)
-    } else if dark {
-        Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.10))
+    let row_hover_bg = if dark {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
     } else {
-        Background::Color(Color::from_rgba(0.059, 0.090, 0.165, 0.06))
+        Color::from_rgba(0.059, 0.090, 0.165, 0.06)
     };
     let fg = look.fg;
 
@@ -348,7 +361,7 @@ pub fn popup_view<'a, M: Clone + 'static>(
             .align_y(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
                 cosmic::iced::widget::container::Style {
-                    background: is_hovered.then_some(row_hover_bg),
+                    background: is_hovered.then_some(Background::Color(row_hover_bg)),
                     border: Border { radius: menu.row_radius.into(), ..Default::default() },
                     ..Default::default()
                 }
@@ -419,16 +432,9 @@ where
         let press = || on_select(selected.unwrap_or(0));
         let field = |open: bool| -> Element<'a, M> {
             let says = current_label.to_string();
-            let field = lume_ui::shell::select::select(says, open, Some(press()), Length::Shrink, look.palette);
-            // Before the field, until it can take an icon of its own.
             let icon = icons.and_then(|icons| selected.and_then(|i| icons.get(i).cloned()));
-            match icon {
-                Some(icon) => widget::row::with_children(vec![widget::icon(icon).size(18).into(), field])
-                    .spacing(8)
-                    .align_y(Alignment::Center)
-                    .into(),
-                None => field,
-            }
+            let icon = icon.map(|icon| widget::icon(icon).size(18).into());
+            lume_ui::shell::select::with_icon(icon, says, open, Some(press()), Length::Shrink, look.palette)
         };
         let (trigger, open) = (field(false), Some(field(true)));
         return Element::new(LumeSelect { trigger, open, labels, selected, on_select: Box::new(on_select), look: *look });

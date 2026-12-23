@@ -625,11 +625,6 @@ fn button_style(bg: Color, fg: Color, radius: f32) -> widget::button::Style {
     s
 }
 
-/// A raised control's plate at rest in the new look.
-pub fn raised_plate(look: &Look) -> Background {
-    plate([look.palette.control.top, look.palette.control.base])
-}
-
 fn plate([top, base]: [Color; 2]) -> Background {
     let down = cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(std::f32::consts::PI));
     Background::Gradient(down.add_stop(0.0, top).add_stop(1.0, base).into())
