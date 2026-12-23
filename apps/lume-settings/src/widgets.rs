@@ -115,7 +115,13 @@ pub const ROW_PAD: f32 = 10.0;
 /// Minimum height of a card row.
 pub const ROW_MIN_H: f32 = 46.0;
 /// Card padding left/right.
-pub const CARD_PAD_H: f32 = 15.0;
+const CARD_PAD_H: f32 = 15.0;
+
+/// What a card keeps clear at the sides of its rows.
+pub fn card_pad_h() -> f32 {
+    if nevoa() { tokens::now().group.row_pad[1] } else { CARD_PAD_H }
+}
+
 /// Extra vertical padding inside a card.
 pub const CARD_PAD_V: f32 = 0.0;
 /// Space between the blocks of a page (settings-lume.html `.s-page-col`).
@@ -441,7 +447,7 @@ pub fn card<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M>
 
 /// The card look around any content (padded like a SettingsCard).
 pub fn card_raw<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
-    card_flush(widget::container(content).padding([CARD_PAD_V, CARD_PAD_H]).width(Length::Fill), look)
+    card_flush(widget::container(content).padding([CARD_PAD_V, card_pad_h()]).width(Length::Fill), look)
 }
 
 /// The plate of `shell::group`, for the cards whose rows a page lays out.
@@ -1361,7 +1367,7 @@ pub fn color_field<'a, M: Clone + 'static>(
 /// A SettingsCard with its own `contentMargins` all round (the lists: 2;
 /// a card of facts: 14) instead of the row-list padding.
 pub fn card_pad<'a, M: 'a>(content: impl Into<Element<'a, M>>, pad: f32, look: &Look) -> Element<'a, M> {
-    card_raw(widget::container(content).padding([pad - CARD_PAD_V, pad - CARD_PAD_H]).width(Length::Fill), look)
+    card_raw(widget::container(content).padding([pad - CARD_PAD_V, (pad - card_pad_h()).max(0.0)]).width(Length::Fill), look)
 }
 
 /// A list row `height` tall (Wi-Fi, Bluetooth, saved networks) with, but
