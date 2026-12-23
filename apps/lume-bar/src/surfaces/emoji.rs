@@ -510,7 +510,7 @@ impl Emoji {
                     None
                 };
                 // 1 px up: where the icon fonts' baseline puts them.
-                let disc = container(kit::icon(icon, size, if current { look.accent } else { look.fg_subtle }))
+                let disc = container(kit::icon(icon, size, if current { kit::accent_ink(look, skin.selection) } else { look.fg_subtle }))
                     .padding(Padding { bottom: 2.0, ..Padding::ZERO })
                     .center(28)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {

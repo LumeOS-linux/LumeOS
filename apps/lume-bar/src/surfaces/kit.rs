@@ -798,6 +798,12 @@ pub fn check_ink(look: &Look, on: bool) -> Color {
     if on { look.on_card().mark() } else { look.mark() }
 }
 
+/// A symbol in the accent, straight on the sheet or on `plate`: as near the
+/// accent as it is seen there.
+pub fn accent_ink(look: &Look, plate: Color) -> Color {
+    if nevoa() { look.on_soft_icon(look.accent, plate) } else { look.accent }
+}
+
 /// What a [`disc_row`]'s symbol is drawn in.
 pub fn disc_ink(look: &Look, on: bool) -> Color {
     if on { look.control.on_accent } else { look.fg }
@@ -1438,6 +1444,35 @@ mod tests {
                             let c = contrast(ink, ground);
                             assert!(c >= 4.48, "dark {dark}, on {on}, {ink:?}: {c:.2}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A symbol in the accent (the transcription's microphone, the category of
+    /// emoji in use, a copy's kind) at 3:1 over the worst wallpaper, on what it
+    /// lies on. Today's are the accent.
+    #[test]
+    fn a_symbol_in_the_accent_is_seen_on_its_plate() {
+        use lume_ui::palette::{atop, contrast};
+        for dark in [false, true] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), lume_ui::theme::accent(None, dark)] {
+                for opacity in [0.92, lume_ui::palette::POPUP_OPACITY_DEFAULT] {
+                    let base = Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(opacity));
+                    let look = base.popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
+                    let sheet = atop(look.card.bg, if dark { Color::WHITE } else { Color::BLACK });
+                    // A copy's tile is on the chosen row or on none, in one colour.
+                    let tile = atop(look.sheet.card, look.control.fill_2);
+                    let grounds = [(Color::TRANSPARENT, Color::TRANSPARENT), (look.control.fill_2, look.control.fill_2), (tile, tile), (tile, look.sheet.card)];
+                    for (of, plate) in grounds {
+                        let ink = accent_ink(&look, of);
+                        if !nevoa() {
+                            assert_eq!(ink, look.accent);
+                            continue;
+                        }
+                        let c = contrast(ink, atop(plate, sheet));
+                        assert!(c >= 2.98, "dark {dark}, {accent:?} at {opacity} on {plate:?}: {c:.2}");
                     }
                 }
             }
