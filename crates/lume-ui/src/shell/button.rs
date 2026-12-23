@@ -41,6 +41,8 @@ pub enum Size {
     Small,
     /// As tall as a row's, with less room: several in a narrow place.
     Tight,
+    /// A round one with an icon, inside a field.
+    Inset,
     /// A row's, a toolbar's.
     #[default]
     Normal,
@@ -64,6 +66,7 @@ impl Size {
             Size::Tiny => (t.height_tiny, t.pad_x_tiny, t.text_tiny, t.radius_tiny),
             Size::Small => (t.height_small, t.pad_x_small, t.text_small, t.radius_small),
             Size::Tight => (t.height, t.pad_x_tight, t.text_tight, t.radius),
+            Size::Inset => (t.height_inset, 0.0, t.text_small, t.radius_inset),
             Size::Normal => (t.height, t.pad_x, t.text, t.radius),
             Size::Large => (t.height_large, t.pad_x_large, t.text_large, t.radius_large),
         };
@@ -177,12 +180,12 @@ pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, key: None, lit: false, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, on_press: None, palette }
 }
 
 /// One with an icon alone, square unless [`Button::width`] says.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, key: None, lit: false, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -194,6 +197,7 @@ pub struct Button<'a, M> {
     size: Size,
     width: Length,
     strong: bool,
+    trailing: Option<icon::Handle>,
     key: Option<Cow<'a, str>>,
     lit: bool,
     on_press: Option<M>,
@@ -230,6 +234,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
     #[must_use]
     pub fn strong(mut self) -> Self {
         self.strong = true;
+        self
+    }
+
+    /// An icon after the label: the arrows of what opens a list.
+    #[must_use]
+    pub fn trailing(mut self, icon: icon::Handle) -> Self {
+        self.trailing = Some(icon);
         self
     }
 
@@ -271,9 +282,10 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let square = self.label.is_none();
         // One with an icon alone is square until it is told how wide it is.
         let wide = if self.width == Length::Shrink { Length::Fixed(m.height) } else { self.width };
-        let mut content = widget::row::with_capacity(3).spacing(t.gap).align_y(Alignment::Center);
+        let mut content = widget::row::with_capacity(4).spacing(t.gap).align_y(Alignment::Center);
+        let glyph = text::px(if self.size == Size::Inset { t.icon_inset } else { t.icon }).round() as u16;
         if let Some(icon) = self.icon {
-            content = content.push(widget::icon::icon(icon).size(text::px(t.icon).round() as u16));
+            content = content.push(widget::icon::icon(icon).size(glyph));
         }
         if let Some(label) = self.label {
             let strong = self.strong || self.size == Size::Large;
@@ -283,6 +295,9 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(ink)),
             );
+        }
+        if let Some(icon) = self.trailing {
+            content = content.push(widget::icon::icon(icon).size(glyph));
         }
         if let Some(key) = self.key {
             let ink = if on { p.fg_subtle } else { ink };
