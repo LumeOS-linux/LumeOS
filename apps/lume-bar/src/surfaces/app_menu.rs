@@ -90,11 +90,11 @@ fn build_rows(app_name: &str, target: Option<&Target>) -> Vec<Row> {
         enabled,
     };
     vec![
-        item(IconKind::Symbol("desktop_windows"), "New Window".into(), Some("⌘ N"), MenuAction::NewWindow, has_win),
+        item(IconKind::Symbol("desktop_windows"), "New Window".into(), None, MenuAction::NewWindow, has_win),
         item(
             IconKind::Symbol(if fullscreen { "fullscreen_exit" } else { "fullscreen" }),
             if fullscreen { "Exit Full Screen".into() } else { "Enter Full Screen".into() },
-            Some("⌃ ⌘ F"),
+            Some("Super+F"),
             MenuAction::Window(WinAction::Fullscreen),
             has_win,
         ),
@@ -106,8 +106,8 @@ fn build_rows(app_name: &str, target: Option<&Target>) -> Vec<Row> {
             has_win,
         ),
         Row::Sep,
-        item(IconKind::None, format!("Hide {app_name}"), Some("⌘ H"), MenuAction::Window(WinAction::Minimize), can_hide),
-        item(IconKind::Symbol("power"), format!("Quit {app_name}"), Some("⌘ Q"), MenuAction::Window(WinAction::Close), has_win),
+        item(IconKind::None, format!("Hide {app_name}"), Some("Super+M"), MenuAction::Window(WinAction::Minimize), can_hide),
+        item(IconKind::Symbol("power"), format!("Quit {app_name}"), Some("Super+Q"), MenuAction::Window(WinAction::Close), has_win),
     ]
 }
 
@@ -329,5 +329,32 @@ fn menu_row<'a>(
             .into()
     } else {
         body.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        Target { address: "0x1".into(), workspace: 2, ..Default::default() }
+    }
+
+    #[test]
+    fn the_shortcuts_are_the_ones_of_lume_comp() {
+        for fullscreen in [false, true] {
+            let shown: Vec<_> = build_rows("Terminal", Some(&Target { fullscreen, ..target() }))
+                .into_iter()
+                .filter_map(|row| match row {
+                    Row::Item { title, kbd: Some(kbd), .. } => Some((title, kbd)),
+                    _ => None,
+                })
+                .collect();
+            let full = if fullscreen { "Exit Full Screen" } else { "Enter Full Screen" };
+            // `match_key` of lume-comp: ToggleFullscreen, MinimizeFocused and CloseFocused. No key opens another
+            // window of a program.
+            let expected = [(full, "Super+F"), ("Hide Terminal", "Super+M"), ("Quit Terminal", "Super+Q")];
+            assert_eq!(shown, expected.map(|(title, kbd)| (title.to_string(), kbd)));
+        }
     }
 }

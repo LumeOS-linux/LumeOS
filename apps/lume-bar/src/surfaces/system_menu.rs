@@ -97,7 +97,7 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
         item(IconKind::InfoCircle, "About This System", None, SysAction::About, true),
         Row::Sep,
         item(IconKind::Symbol("gear_alt_fill"), "System Settings…", None, SysAction::Settings, true),
-        item(IconKind::Symbol("speedometer"), "Task Manager…", Some("⌃ ⇧ ⎋"), SysAction::TaskManager, true),
+        item(IconKind::Symbol("speedometer"), "Task Manager…", Some("Ctrl+Shift+Esc"), SysAction::TaskManager, true),
         Row::Sep,
         item(IconKind::Symbol("moon_zzz_fill"), "Sleep", None, SysAction::Power(PowerAction::Suspend), true),
     ];
@@ -120,7 +120,7 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
         ),
         item(IconKind::Symbol("power"), "Shut Down…", None, SysAction::Power(PowerAction::PowerOff), true),
         Row::Sep,
-        item(IconKind::Symbol("lock_fill"), "Lock Screen", Some("⌘ ⇧ N"), SysAction::LockScreen, true),
+        item(IconKind::Symbol("lock_fill"), "Lock Screen", Some("Super+Shift+N"), SysAction::LockScreen, true),
         item(IconKind::Symbol("login"), "Log Out", None, SysAction::LogOut, true),
     ]);
     rows
@@ -361,5 +361,23 @@ fn menu_row<'a>(
             .into()
     } else {
         body.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shortcuts_are_the_ones_of_lume_comp() {
+        let shown: Vec<_> = build_rows(true)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Item { title, kbd: Some(kbd), .. } => Some((title, kbd)),
+                _ => None,
+            })
+            .collect();
+        // `match_key` of lume-comp: ToggleProcs and LockSession.
+        assert_eq!(shown, [("Task Manager…", "Ctrl+Shift+Esc"), ("Lock Screen", "Super+Shift+N")]);
     }
 }
