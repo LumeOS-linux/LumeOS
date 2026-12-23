@@ -2051,7 +2051,12 @@ fn count_text(items: usize, selected: usize, free: Option<u64>) -> String {
 
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
 pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
-    let count = count_text(tab.visible.len(), tab.selected.len(), tab.free);
+    // Other Locations is not a folder: its disks and servers are not counted.
+    let count = if tab.is_other_locations() && !tab.showing_search() {
+        String::new()
+    } else {
+        count_text(tab.visible.len(), tab.selected.len(), tab.free)
+    };
     let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
         lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
     } else {
