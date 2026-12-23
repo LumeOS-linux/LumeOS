@@ -1589,6 +1589,15 @@ impl Palette {
         over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
     }
 
+    /// The lines lume-hints lays over the whole screen, whatever is there.
+    pub fn hint_line(&self) -> Color {
+        if !self.nevoa {
+            return self.pill_edge;
+        }
+        let t = &tokens::now().hint;
+        Color { a: t.grid_alpha, ..over(self.sheet.solid, self.fg, t.grid_ink) }
+    }
+
     /// The accent of an edge: of what has the focus, or takes what is dropped.
     /// On a window's glass it is seen as a mark is ([`Palette::mark`]).
     pub(crate) fn edge_accent(&self) -> Color {
@@ -1815,6 +1824,20 @@ mod popup_material {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_hints_lines_are_the_drawing_s_and_today_s_are_the_pill_s_edge() {
+        let set = tokens::now();
+        for (dark, drawn) in [(true, [92, 93, 95]), (false, [181, 182, 181])] {
+            let p = Palette::of(set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
+            if !set.nevoa() {
+                assert_eq!(p.hint_line(), p.pill_edge);
+                continue;
+            }
+            let [r, g, b, a] = p.hint_line().into_rgba8();
+            assert_eq!(([r, g, b], a), (drawn, 140), "dark {dark}");
         }
     }
 

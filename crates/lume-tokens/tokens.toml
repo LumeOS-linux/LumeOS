@@ -685,6 +685,10 @@ parts_line_w = 2.0
 key_line_w = 1.25
 grid_size = { w = 34.0, h = 22.0 }
 grid_text = 12.5
+# The grid's lines, 1 px (`Palette::hint_line`): so much of the ink in the
+# sheet's solid colour, and its opacity. In `hoje` they are the pill's edge.
+grid_ink = 0.0
+grid_alpha = 1.0
 part_size = { w = 22.0, h = 20.0 }
 part_text = 11.5
 bar_h = 34.0
@@ -1258,6 +1262,8 @@ ws_idle = 0.84
 highlight_radius = 12.0
 
 [nevoa.hint]
+grid_ink = 0.30
+grid_alpha = 0.55
 cell_line_w = 1.5
 key_line_w = 1.0
 height = 18.0
