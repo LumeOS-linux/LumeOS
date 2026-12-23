@@ -689,7 +689,7 @@ fn a_press_is_of_the_file_it_was_on() {
 fn a_double_click_is_on_one_file() {
     let clicked = |sim: &mut Sim, name: &str| {
         let pos = sim.pos(name);
-        sim.send(Message::Click(pos));
+        sim.send(Message::Click(sim.dir.join(name)));
         pos
     };
     let mut sim = Sim::new(View::List, true);

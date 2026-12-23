@@ -648,7 +648,9 @@ pub enum Message {
     Scanned(Scan),
     ToggleExpand(PathBuf),
     FolderScanned(FolderScan),
-    Click(usize),
+    /// The items pressed are told by their `tab::key`: the listing may change
+    /// before the press is heard.
+    Click(PathBuf),
     Key(Modifiers, Key),
     Modifiers(Modifiers),
     Scrolled(u64, f32, f32),
@@ -772,7 +774,7 @@ pub enum Message {
     RenameStart,
     RenameInput(String),
     RenameSubmit,
-    ContextItem(usize, Option<Point>),
+    ContextItem(PathBuf, Option<Point>),
     ContextEmpty(Option<Point>),
     FolderMenuToggle,
     FolderMenuReady(u64, Vec<menu::Template>),
@@ -1489,7 +1491,7 @@ impl App {
                 }
                 return Task::batch(tasks);
             }
-            Message::Click(pos) => {
+            Message::Click(which) => {
                 self.menu = None;
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
@@ -1499,8 +1501,7 @@ impl App {
                 self.tab_mut().rename = None;
                 let id = self.tab().id;
                 let now = Instant::now();
-                let Some(item) = self.tab().item_at(pos) else { return Task::none() };
-                let which = item.path_opt().cloned().unwrap_or_else(|| item.name.clone().into());
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 let double =
                     matches!(&self.last_click, Some((t, w, at)) if *t == id && *w == which && now - *at < DOUBLE_CLICK);
                 let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
@@ -2156,7 +2157,7 @@ impl App {
             Message::TrashChanged => {
                 self.refresh_places();
                 let affected = ops::Affected { trash: true, ..Default::default() };
-                return self.rescan_affected(&affected, &[]);
+                return self.rescan_affected(&affected, &[], Instant::now());
             }
             Message::Open => return self.activate(),
             Message::OpenInNewTab => {
@@ -2455,10 +2456,11 @@ impl App {
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
             }
-            Message::ContextItem(pos, point) => {
+            Message::ContextItem(which, point) => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
@@ -2755,7 +2757,7 @@ impl App {
                             .unwrap_or_else(Task::none)
                     };
                     self.sync_close_notice();
-                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected, done.began);
                     return match action {
                         CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
                         CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
@@ -3079,7 +3081,9 @@ impl App {
         }
     }
 
-    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf]) -> Task<Message> {
+    /// What the operation that `began` then made is chosen once listed, unless
+    /// the person chose since: the next Delete is of what they chose.
+    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf], began: Instant) -> Task<Message> {
         let sizes = self.sizes;
         let starred_paths = self.starred.paths_vec();
         let mut tasks = Vec::new();
@@ -3113,7 +3117,7 @@ impl App {
             if !root_hit && expanded_hits.is_empty() {
                 continue;
             }
-            if !selected.is_empty() {
+            if !selected.is_empty() && !tab.chose_since(began) {
                 let mut tab_dirs = std::collections::HashSet::new();
                 if let Some(dir) = tab.location.path_opt() {
                     tab_dirs.insert(ops::normalize_dir(dir));
@@ -4122,7 +4126,7 @@ impl App {
         let item = tab.item_at(pos)?.clone();
         let tab = self.tab_mut();
         if tab.selected.contains(&pos) {
-            tab.cursor = Some(pos);
+            tab.put_cursor(pos);
         } else {
             tab.click(pos, false, false);
         }
@@ -5817,8 +5821,8 @@ mod args_tests {
             let mut this = Self { app, dir };
             this.scan();
             let tab = this.app.tab_mut();
-            tab.selected = chosen.iter().copied().collect();
-            tab.cursor = Some(shown);
+            chosen.iter().for_each(|&pos| tab.click(pos, true, false));
+            tab.put_cursor(shown);
             let _ = this.app.handle(Message::QuickLook);
             this
         }
@@ -5890,6 +5894,26 @@ mod args_tests {
         look.gone(2, "a");
         look.scan();
         assert_eq!(look.shown(), None);
+    }
+
+    #[test]
+    fn what_an_operation_made_does_not_take_the_place_of_what_was_chosen_since() {
+        for since in [false, true] {
+            let mut look = Looking::new(&format!("made-{since}"), &["a", "b"], &[0], 0);
+            look.app.quick_look = None;
+            let to = look.dir.clone();
+            let _ = look.app.ops.start(Operation::Copy { paths: vec![look.dir.join("a")], to });
+            if since {
+                let _ = look.app.update(Message::Click(look.dir.join("b")));
+            }
+            let copy = look.dir.join("a (Copy)");
+            std::fs::write(&copy, "x").expect("a file");
+            let made = cosmic_files::operation::OperationSelection { selected: vec![copy.clone()], ..Default::default() };
+            let _ = look.app.update(Message::Op(ops::Event::Complete(0, made)));
+            look.scan();
+            let want = if since { look.dir.join("b") } else { copy };
+            assert_eq!(look.app.tab().selected_paths(), [want]);
+        }
     }
 
     #[test]
