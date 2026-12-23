@@ -34,7 +34,7 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::mouse::{self, Interaction};
 use cosmic::iced::widget::{pin, stack};
 use cosmic::iced::{
-    Alignment, Border, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
+    Alignment, Border, Color, ContentFit, Event, Length, Limits, Point, Rectangle, Size, Subscription, Transformation, Vector, event,
     window,
 };
 use cosmic::iced::runtime::image as image_cache;
