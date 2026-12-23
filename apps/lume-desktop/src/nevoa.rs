@@ -169,7 +169,8 @@ struct Drawn {
 impl Drawn {
     fn now(veil: Color) -> Drawn {
         let fonts = graphics::text::font_system().read().map(|f| f.version()).unwrap_or_default();
-        Drawn { font: Style::Callout.font(), size: Style::Callout.size(), fonts, veil, far: tokens::now().wall.shade }
+        let wall = tokens::now().wall;
+        Drawn { font: Style::Callout.font(), size: Style::Callout.size(), fonts, veil: Color { a: wall.name_shade, ..veil }, far: wall.shade }
     }
 }
 
@@ -241,7 +242,7 @@ fn draw_shade(words: &Words, room: f32, scale: f32, of: &Drawn, cache: &mut cosm
     }
     let [r, g, b] = [of.veil.r, of.veil.g, of.veil.b].map(|v| (v * 255.0).round() as u8);
     let alpha = shade_around(&letters, w, h, scale, of.far);
-    let rgba: Vec<u8> = alpha.into_iter().flat_map(|a| [r, g, b, (a * 255.0).round() as u8]).collect();
+    let rgba: Vec<u8> = alpha.into_iter().flat_map(|a| [r, g, b, (a * of.veil.a * 255.0).round() as u8]).collect();
     Shade { picture: Handle::from_rgba(w as u32, h as u32, rgba), pixels, from }
 }
 
@@ -436,7 +437,7 @@ mod tests {
     /// full, and on two.
     #[test]
     fn at_any_scale_a_name_reads_on_white() {
-        for scale in [1.0, 1.0667, 1.25, 1.5, 2.0] {
+        for scale in [1.0, 1.0667, 1.25, 1.3333, 1.5, 2.0] {
             for (name, lines) in [("a.md", 2), ("notes.md", 1), (LONG, 1), (LONG, 2)] {
                 // The letters, on black; then the name with its shade, on white.
                 let (w, letters) = shot(name, lines, scale, false, Color::BLACK);
@@ -481,7 +482,7 @@ mod tests {
                 let (w, h) = (width as usize, height as usize);
                 let edge = |i: usize| i % w == 0 || i % w == w - 1 || i / w == 0 || i / w == h - 1;
                 assert!((0..w * h).filter(|i| edge(*i)).all(|i| pixels[4 * i + 3] == 0), "{name} at {scale}, on {lines}");
-                assert!(pixels.chunks(4).any(|p| p[3] > 200), "{name} at {scale}: it is dark somewhere");
+                assert!(pixels.chunks(4).any(|p| p[3] > 150), "{name} at {scale}: it is dark somewhere");
             }
         }
     }
@@ -495,7 +496,7 @@ mod tests {
         let letters: Vec<f32> = (0..w * h).map(|i| if (18..22).contains(&(i % w)) && (8..32).contains(&(i / w)) { 1.0 } else { 0.0 }).collect();
         let shade = shade_around(&letters, w, h, 2.0, tokens::now().wall.shade);
         let at = |x: usize| shade[20 * w + x];
-        let white = |x: usize| lume_ui::palette::contrast(Color::WHITE, lume_ui::palette::over(Color::WHITE, Color::BLACK, at(x)));
+        let white = |x: usize| lume_ui::palette::contrast(Color::WHITE, lume_ui::palette::over(Color::WHITE, Color::BLACK, at(x) * tokens::now().wall.name_shade));
         assert!(white(16) >= lume_ui::palette::READS && white(17) >= lume_ui::palette::READS, "{} {}", white(16), white(17));
         assert!(at(17) >= at(15) && at(15) >= at(14) && at(14) > at(12), "it goes out");
         assert_eq!(at(10), 0.0);

@@ -742,6 +742,9 @@ middle = 0.62
 shade = 0.24
 shade_y = 3.0
 shade_y_small = 1.0
+# How much of the shade a name of the desktop has of its own is laid under it:
+# no more than white letters take to read on white.
+name_shade = 0.78
 
 # A notification that came, and the bar's cards of the day.
 [toast]
