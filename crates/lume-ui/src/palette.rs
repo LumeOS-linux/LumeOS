@@ -109,6 +109,8 @@ pub struct Palette {
     pub accent_outline: Color,
     /// Good news: a full battery ring (Theme.success).
     pub success: Color,
+    /// To be looked at, and not yet wrong.
+    pub warn: Color,
     pub link: Color,
     /// List popouts (launcher, clipboard): the selected row, a glyph's
     /// disc, the separator between groups.
@@ -126,6 +128,14 @@ pub struct Palette {
     pub control: ControlColors,
     /// A window's page and the buttons of its bar.
     pub window: WindowColors,
+    pub sheet: SheetColors,
+    pub avatar: AvatarColors,
+    pub mark: MarkColors,
+    pub picture: PictureColors,
+    /// Of a dark wallpaper and of a light one, whatever the theme is.
+    pub bar: Pair<BarColors>,
+    /// What it writes on, which `sheet` and `card` set.
+    pub place: Place,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -243,6 +253,77 @@ pub struct ControlColors {
     pub success_soft: Color,
 }
 
+/// What is written on: it settles which inks read there. The widgets ask it;
+/// a program writes with the palette it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Place {
+    /// Nothing shows through.
+    #[default]
+    Solid,
+    /// The sheet of a popup, with glass behind it.
+    Sheet,
+    /// A card on that sheet.
+    Card,
+}
+
+/// A sheet and the card on it (`shell::sheet`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SheetColors {
+    pub solid: Color,
+    pub line: Color,
+    pub shadow: Color,
+    pub contact: Color,
+    /// The card, with glass behind and on a solid sheet.
+    pub card: Color,
+    pub card_solid: Color,
+    pub card_shadow: Color,
+    pub card_contact: Color,
+    /// Over the window, under a dialog.
+    pub scrim: Color,
+    /// Over the whole screen, while a part of it is chosen.
+    pub scrim_capture: Color,
+}
+
+/// What is going on: a recording, a focus, music.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkColors {
+    pub recording: Color,
+    pub focus: Color,
+    pub music: Color,
+}
+
+/// On a picture, whatever it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureColors {
+    pub plate: Color,
+    pub button: Color,
+    pub ink: Color,
+}
+
+/// On the bar, over the wallpaper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarColors {
+    pub ink: Color,
+    pub ink_2: Color,
+    pub veil: Color,
+    pub hover: Color,
+    pub on: Color,
+    pub rule: Color,
+    pub ws_on: Color,
+    pub ws_line: Color,
+    pub ws_shadow: Color,
+    pub art_shadow: Color,
+}
+
+/// Behind a person's letter, and the letter (`shell::avatar`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AvatarColors {
+    pub own: Color,
+    pub other: Color,
+    pub on_own: Color,
+    pub on_other: Color,
+}
+
 /// A window's page and the buttons of its bar (`shell::window`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowColors {
@@ -326,7 +407,7 @@ impl Palette {
         let pill = with(plain(values.pill.get(dark)), plate_a);
         let bg = with(plain(values.card.bg.get(dark)), glass);
         // What `tokens.toml` says a colour is made of, with this accent.
-        let paint = |p: Pair<Paint>| match p.get(dark) {
+        let mixed = |p: Paint| match p {
             Paint::Color { opaque, blurred } => color(if blur_enabled { blurred } else { opaque }),
             Paint::Over { ground, ink, amount, alpha } => {
                 let ground = match ground {
@@ -344,6 +425,22 @@ impl Palette {
                 with(c, alpha.unwrap_or(c.a))
             }
             Paint::Accent { scale: k, alpha } => with(scale(accent, k), alpha.unwrap_or(accent.a)),
+        };
+        let paint = |p: Pair<Paint>| mixed(p.get(dark));
+        let bar = |dark: bool| {
+            let (v, paint) = (&values.bar, |p: Pair<Paint>| mixed(p.get(dark)));
+            BarColors {
+                ink: paint(v.ink),
+                ink_2: paint(v.ink_2),
+                veil: paint(v.veil),
+                hover: paint(v.hover),
+                on: paint(v.on),
+                rule: paint(v.rule),
+                ws_on: paint(v.ws_on),
+                ws_line: paint(v.ws_line),
+                ws_shadow: paint(v.ws_shadow),
+                art_shadow: paint(v.art_shadow),
+            }
         };
         // LumeOS's own accent has a pair drawn for it.
         let own = accent == plain(values.accent.get(dark));
@@ -389,6 +486,7 @@ impl Palette {
             accent_soft_hover: paint(values.accent_soft_hover),
             accent_outline: paint(values.accent_outline),
             success: paint(values.success),
+            warn: paint(values.warn),
             link: paint(values.link),
             selection: paint(values.selection),
             glyph_bg: paint(values.glyph_bg),
@@ -430,6 +528,36 @@ impl Palette {
                 close_pressed: paint(values.window.close_pressed),
                 on_close: paint(values.window.on_close),
             },
+            sheet: SheetColors {
+                solid: paint(values.sheet.solid),
+                line: paint(values.sheet.line),
+                shadow: paint(values.sheet.shadow),
+                contact: paint(values.sheet.contact),
+                card: paint(values.sheet.card),
+                card_solid: paint(values.sheet.card_solid),
+                card_shadow: paint(values.sheet.card_shadow),
+                card_contact: paint(values.sheet.card_contact),
+                scrim: paint(values.sheet.scrim),
+                scrim_capture: paint(values.sheet.scrim_capture),
+            },
+            avatar: AvatarColors {
+                own: paint(values.avatar.own),
+                other: paint(values.avatar.other),
+                on_own: paint(values.avatar.on_own),
+                on_other: paint(values.avatar.on_other),
+            },
+            mark: MarkColors {
+                recording: paint(values.mark.recording),
+                focus: paint(values.mark.focus),
+                music: paint(values.mark.music),
+            },
+            picture: PictureColors {
+                plate: paint(values.picture.plate),
+                button: paint(values.picture.button),
+                ink: paint(values.picture.ink),
+            },
+            bar: Pair { dark: bar(true), light: bar(false) },
+            place: Place::Solid,
             glass: None,
             tokens: 0,
         }
@@ -1107,6 +1235,36 @@ impl Palette {
     /// ([`PopupGlass::fg_on_bubble`]), else `fg_subtle`.
     pub fn subtle_on_bubble(&self) -> Color {
         self.glass.map_or(self.fg_subtle, |g| g.fg_on_bubble)
+    }
+
+    /// The palette to write with straight on a popup's sheet.
+    #[must_use]
+    pub fn on_sheet(mut self) -> Palette {
+        // Only the glass changes what reads; in `hoje`, nothing does.
+        if self.glass.is_some() && tokens::now().nevoa() {
+            self.place = Place::Sheet;
+        }
+        self
+    }
+
+    /// The palette to write with on a card of that sheet.
+    #[must_use]
+    pub fn on_card(mut self) -> Palette {
+        if self.place == Place::Sheet {
+            self.place = Place::Card;
+        }
+        self
+    }
+
+    /// The ink of what is written in `color` on its own soft plate, or on a
+    /// field: over glass, not every one of them reads.
+    pub(crate) fn on_soft(&self, color: Color) -> Color {
+        let reads = match self.place {
+            Place::Solid => true,
+            Place::Sheet => self.dark && color != self.accent,
+            Place::Card => !self.dark,
+        };
+        if reads { color } else { self.fg }
     }
 
     /// `ink`, written or drawn on a plate that is off, where plate and ink

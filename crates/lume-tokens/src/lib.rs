@@ -32,7 +32,8 @@ pub use set::Set;
 
 impl Set {
     /// Whether it is the new look. Only for a widget drawn another way in it,
-    /// where no value would do; it goes with `hoje`. Never for a program.
+    /// where no value would do; it goes with `hoje`. A program asks
+    /// it in one module at most, for what no token settles.
     pub fn nevoa(&self) -> bool {
         self.visual == "nevoa"
     }
