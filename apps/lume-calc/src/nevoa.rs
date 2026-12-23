@@ -113,36 +113,36 @@ fn exponent(label: &str) -> (String, String) {
     (base, label.chars().filter_map(plain).collect())
 }
 
-/// The accent as it is drawn on the page and on a raised key: as it is where
-/// it reads there, else as near to it as does. The user picks any.
+/// The accent as it is drawn on the page and on a key: as it is where it reads
+/// there, else as near to it as does. The user picks any.
 fn mark(p: &Palette) -> Color {
     let c = &p.control;
     let page = p.window.page;
-    let under = [page, over(page, c.top, c.top.a), over(page, c.base, c.base.a), over(page, c.hover, c.hover.a), over(page, p.window.pressed, p.window.pressed.a)];
+    let under = [Color::TRANSPARENT, c.top, c.hover, c.pressed, c.row_on, c.row_on_hover, c.row_on_pressed].map(|plate| over(page, plate, plate.a));
     let ink = accent_text(p.accent, p.dark);
     (0..=10).map(|i| mix(ink, p.fg, i as f32 / 10.0)).find(|ink| under.iter().all(|u| contrast(*ink, *u) >= READS)).unwrap_or(p.fg)
 }
 
-/// A key's plate and what is written on it.
+/// A key's plate and what is written on it. Flat: at rest a digit's is the
+/// lightest and a function's is darker, an operator is its sign's colour, and
+/// pressed they are all as dark.
 fn face(role: Role, key: Key_, p: &Palette) -> (plate::Raised, Color) {
     let set = tokens::now();
-    let raised = button::raised(set, p, [p.control.top, p.control.base]);
+    let c = &p.control;
+    let flat = button::raised(set, p, [c.top, c.base]);
     let radius = set.sheet.card_radius;
-    let held = [p.window.pressed; 2];
     match role {
         Role::Operator if key == Key_::Equals => {
             let l = Look::new(Kind::Primary, p);
-            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: raised, radius }, l.ink)
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: flat, radius }, l.ink)
         }
         Role::Digit | Role::Operator => {
             let l = Look::new(Kind::Neutral, p);
             let ink = if role == Role::Operator { mark(p) } else { p.fg };
-            (plate::Raised { rest: l.rest, hover: l.hover, pressed: held, relief: raised, radius }, ink)
+            (plate::Raised { rest: l.rest, hover: l.hover, pressed: l.pressed, relief: flat, radius }, ink)
         }
         Role::Tool | Role::Function => {
-            let (rest, hover) = ([p.control.fill; 2], [p.control.fill_2; 2]);
-            let relief = lume_ui::relief::Relief { shadows: Default::default(), ..raised };
-            (plate::Raised { rest, hover, pressed: held, relief, radius }, p.fg)
+            (plate::Raised { rest: [c.hover; 2], hover: [c.row_on; 2], pressed: [c.pressed; 2], relief: flat, radius }, p.fg)
         }
     }
 }
@@ -236,7 +236,9 @@ impl App {
             icon_color: Some(ink),
             ..Default::default()
         };
-        let rest = on.then_some(p.control.chosen);
+        let c = p.control;
+        let rest = on.then_some(c.row_on);
+        let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
         let icon = symbol(icon, size, text::WEIGHT_ROW).class(cosmic::theme::Text::Color(ink));
         widget::button::custom(container(icon).center(Length::Fill))
             .on_press(message)
@@ -246,8 +248,8 @@ impl App {
             .class(cosmic::theme::Button::Custom {
                 active: Box::new(move |_, _| style(rest)),
                 disabled: Box::new(move |_| style(rest)),
-                hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-                pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+                hovered: Box::new(move |_, _| style(Some(hover))),
+                pressed: Box::new(move |_, _| style(Some(pressed))),
             })
             .into()
     }
@@ -347,7 +349,7 @@ impl App {
                     .on_press(Message::Pick(i))
                     .padding([7.5, 10.0])
                     .width(Length::Fill)
-                    .class(crate::flat(p.control.fill, p.control.fill_2, tokens::now().control.radius))
+                    .class(crate::flat(p.control.fill, p.control.pressed, tokens::now().control.radius))
                     .into()
             });
             self.tape_of(rows.collect(), p.window.page)
@@ -411,6 +413,29 @@ mod tests {
     fn the_largest_figures_are_whole() {
         assert!(FIGURES_MAX * 1.22 <= FIGURES_H);
         assert!(CARET_GAP + 1.0 < TEXT_IN);
+    }
+
+    /// Of one colour and without a shadow; a digit and a function are told
+    /// apart at rest, and each state from the one before it.
+    #[test]
+    fn the_keys_are_flat_and_told_apart() {
+        let set = set();
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, false);
+            for pad in BASIC.iter().chain(&FUNCTIONS) {
+                let (plate, _) = face(pad.role, pad.key, &p);
+                for [top, base] in [plate.rest, plate.hover, plate.pressed] {
+                    assert_eq!(top, base, "{} dark {dark}", pad.label);
+                }
+                assert!(plate.relief.shadows.iter().all(|s| s.color.a == 0.0), "{} dark {dark}", pad.label);
+                if pad.key != Key_::Equals {
+                    assert!(plate.rest[0].a < plate.hover[0].a && plate.hover[0].a < plate.pressed[0].a, "{} dark {dark}", pad.label);
+                }
+            }
+            let rest = |role| face(role, Key_::Point, &p);
+            assert_ne!(rest(Role::Digit).0.rest, rest(Role::Function).0.rest);
+            assert_ne!(rest(Role::Digit).1, rest(Role::Operator).1);
+        }
     }
 
     #[test]
