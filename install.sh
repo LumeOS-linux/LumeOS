@@ -1256,10 +1256,19 @@ install_greeter() {
     greeter_bin="${BIN_DIR}/lume-greeter"
   fi
   [[ -x "$comp_bin" && -x "$greeter_bin" ]] || { warn "Greeter skipped: lume-comp or lume-greeter is not built"; return 0; }
+  has_cmd patchelf || { warn "Greeter skipped: patchelf is not installed"; return 0; }
+  # The library lume-comp was built with goes along with it.
+  local display_info
+  display_info="$(ldd "$comp_bin" 2>/dev/null | sed -n 's/^[[:space:]]*libdisplay-info[^ ]* => \(\/[^ ]*\) .*/\1/p' || true)"
+  [[ -f "$display_info" ]] || { warn "Greeter skipped: the libdisplay-info of ${comp_bin} is not installed"; return 0; }
   # The installer only takes binaries from a package directory with MD5SUMS.
   local pkg
   pkg="$(mktemp -d)"
-  "${ASSETS_ROOT}/scripts/greeter/make-package.sh" "$pkg" "$comp_bin" "$greeter_bin"
+  if ! "${ASSETS_ROOT}/scripts/greeter/make-package.sh" "$pkg" "$comp_bin" "$greeter_bin" "$display_info"; then
+    rm -rf "$pkg"
+    warn "Greeter skipped: its package could not be made"
+    return 0
+  fi
   if [[ $EUID -eq 0 ]]; then
     "${pkg}/install-greeter.sh"
   elif has_cmd sudo; then
