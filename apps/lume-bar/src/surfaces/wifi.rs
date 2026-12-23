@@ -16,10 +16,13 @@ use cosmic::iced::{
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_shell_core::{captive, net, shell};
 use lume_ui::palette;
-use lume_ui::shell::{fast_wheel, row, switch};
+use lume_ui::shell::button::{Kind, Size, button};
+use lume_ui::shell::{fast_wheel, field, row, switch};
+use lume_ui::text::{Style as TextStyle, styled};
 
 use crate::{Look, glyphs};
 
+use super::bluetooth::{answers, asking, panel_column};
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
 
@@ -256,6 +259,9 @@ impl Surface for Wifi {
         let net_state = &shared.sv.net;
         let wifi_on = self.wifi_enabled(net_state.wifi_enabled);
         let busy = self.connecting_ssid.is_some();
+        if kit::nevoa() {
+            return self.panel(shared, wifi_on, busy);
+        }
 
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
 
@@ -453,6 +459,109 @@ impl Surface for Wifi {
 }
 
 impl Wifi {
+    /// The approved panel: the network in use, the others, and the settings.
+    fn panel<'a>(&'a self, shared: &Shared<'a>, on: bool, busy: bool) -> Element<'a, Msg> {
+        let (look, net_state) = (&shared.look, &shared.sv.net);
+        let radio = switch::switch(on, Msg::ToggleWifi, *look).animated(shared.animations).view();
+        let mut col = vec![kit::head(look, "Wi-Fi", Some(radio))];
+        if on {
+            col.push(kit::rule(look));
+        }
+        if on && self.scan_wait && self.aps.is_empty() {
+            let words = styled("Searching for networks…", TextStyle::Subheadline, false).class(cosmic::style::Text::Color(look.fg_subtle));
+            let line = vec![spinner_svg(13.0, look.fg_subtle, self.spin_phase), words.into()];
+            let line = widget::row::with_children(line).spacing(8).align_y(Alignment::Center);
+            col.push(container(line).padding([0.0, PAD]).height(32).align_y(Alignment::Center).into());
+        } else if on {
+            let (current, others): (Vec<&net::Ap>, Vec<&net::Ap>) = self.aps.iter().partition(|a| a.in_use);
+            let heading = if current.is_empty() { "Networks" } else { "Other Networks" };
+            let has_current = !current.is_empty();
+            let mut list: Vec<Element<'a, Msg>> = Vec::new();
+            for ap in current {
+                // The bar's own signal, so that its symbol and this one agree.
+                let signal = if net_state.wifi_connected { net_state.signal } else { ap.signal };
+                list.push(self.network(look, ap, signal, busy));
+            }
+            if self.portal_url.is_some() {
+                list.push(kit::row_item(look, Some("login"), "Sign in to network…".into(), false, false, Msg::OpenPortal));
+            }
+            if has_current {
+                list.push(kit::gap(6.0));
+            }
+            let scan = if self.show_scanning() {
+                spinner_svg(11.0, look.fg_subtle, self.spin_phase)
+            } else {
+                button("Scan", *look).size(Size::Tiny).on_press(Msg::ScanClick).view()
+            };
+            list.push(kit::heading(look, heading.into(), Some(scan)));
+            if others.is_empty() {
+                let words = if self.show_scanning() { "Searching…" } else { "No other networks" };
+                list.push(kit::note(look, words.into()));
+            }
+            list.extend(others.into_iter().map(|ap| self.network(look, ap, ap.signal, busy)));
+            let scrolled = fast_wheel::fast_wheel(widget::column::with_children(list))
+                .width(Length::Fill)
+                .height(Length::Shrink)
+                .step(80.0)
+                .animations(shared.animations)
+                .on_scroll(Msg::Scrolled);
+            col.push(row::hover_gate(container(scrolled).width(Length::Fill).max_height(MAX_LIST_H)));
+        }
+        col.push(kit::rule(look));
+        col.push(kit::row_item(look, None, "Wi-Fi Settings…".into(), false, true, Msg::OpenSettings));
+        let Some(ssid) = &self.pending_ssid else { return panel_column(col) };
+
+        let line = |s: &'a str, style, strong, color| -> Element<'a, Msg> {
+            styled(s, style, strong).class(cosmic::style::Text::Color(color)).into()
+        };
+        let input = widget::text_input::text_input("Password", self.password.as_str())
+            .id(WidgetId::new(PW_INPUT_ID))
+            .password()
+            .on_input(|s| Msg::PasswordChanged(Typed(s)))
+            .on_submit(|_| Msg::SubmitPassword)
+            .width(Length::Fill);
+        let name = styled(ssid.as_str(), TextStyle::Title3, true).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg));
+        let mut ask: Vec<Element<'a, Msg>> = vec![
+            line("Connect to", TextStyle::Callout, false, look.fg_subtle),
+            container(name).width(Length::Fill).clip(true).into(),
+            field::field(input, self.connect_error, *look).into(),
+        ];
+        if self.connect_error {
+            let words = "Wrong password or connection failed. Try again.";
+            ask.push(line(words, TextStyle::Subheadline, false, look.danger));
+        }
+        let can_join = !self.password.is_empty() && !busy;
+        let join = button(if busy { "…" } else { "Join" }, *look).strong().kind(Kind::Primary).width(92);
+        let cancel = button("Cancel", *look).strong().width(92).on_press(Msg::CancelPassword);
+        let answers = answers(10.0, cancel, join.on_press_maybe(can_join.then_some(Msg::SubmitPassword)));
+        ask.push(container(answers).padding(Padding { top: 5.0, ..Padding::ZERO }).into());
+        let ask = widget::column::with_children(ask).spacing(8);
+        asking(panel_column(col), MODAL_MIN_H, kit::ask(look, Self::WIDTH - 30.0, ask, Msg::CancelPassword))
+    }
+
+    fn network<'a>(&'a self, look: &Look, ap: &net::Ap, signal: u8, busy: bool) -> Element<'a, Msg> {
+        let connecting = self.connecting_ssid.as_deref() == Some(ap.ssid.as_str());
+        let mark = svg(glyphs::wifi(signal, kit::disc_ink(look, ap.in_use))).width(15).height(15);
+        let row = kit::disc_row(look, mark, ap.ssid.clone())
+            .on(ap.in_use)
+            .detail(state_of(ap, connecting))
+            .on_press_maybe((!busy).then(|| Msg::RowClick(ap.ssid.clone(), ap.secure)));
+        if connecting {
+            return row.trailing(spinner_svg(13.0, look.fg_subtle, self.spin_phase)).view();
+        }
+        let mut end: Vec<Element<'a, Msg>> = Vec::new();
+        if ap.secure {
+            end.push(kit::icon("lock_fill", 13.0, look.fg_subtle));
+        }
+        if ap.in_use {
+            end.push(kit::icon("checkmark_alt", 13.5, kit::check_ink(look, true)));
+        }
+        if end.is_empty() {
+            return row.view();
+        }
+        row.trailing(widget::row::with_children(end).spacing(6).align_y(Alignment::Center)).view()
+    }
+
     fn password_modal<'a>(&'a self, look: &Look, ssid: &'a str, busy: bool) -> Element<'a, Msg> {
         // Decision surface stays opaque (`Theme.modalBg`: solid pill tone). On the popups' material
         // the pill is a light veil, white once opaque: there the card's own gray, opaque.
@@ -593,8 +702,8 @@ fn section_divider<'a>(look: &Look) -> Element<'a, Msg> {
 }
 
 /// One Wi-Fi network row (`WifiNetworkRow.qml`): signal gauge inside a 26 px
-/// disc (accent when connected), SSID, and trailing lock / checkmark or
-/// spinner + "Connecting…".
+/// disc (accent when connected), SSID with its state under it, and trailing
+/// lock / checkmark or spinner.
 fn network_row<'a>(
     look: &Look,
     ap: &net::Ap,
@@ -625,15 +734,7 @@ fn network_row<'a>(
         })));
     let disc = kit::disc(look, 14.0, ap.in_use.then_some(look.accent), disc);
 
-    let sub = if connecting {
-        "Connecting…"
-    } else if ap.in_use {
-        "Connected"
-    } else if ap.secure {
-        "Secured"
-    } else {
-        "Open network"
-    };
+    let sub = state_of(ap, connecting);
     let label_lines: Vec<Element<'a, Msg>> = vec![
         text(ap.ssid.clone())
             .size(lume_ui::text::px(13.0))
@@ -655,13 +756,6 @@ fn network_row<'a>(
     let mut trail: Vec<Element<'a, Msg>> = Vec::new();
     if connecting {
         trail.push(spinner_svg(13.0, look.fg_subtle, spin_phase));
-        trail.push(
-            text("Connecting…")
-                .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .into(),
-        );
     } else {
         if ap.secure {
             trail.push(kit::icon("lock_fill", 13.0, look.fg_subtle));
@@ -690,6 +784,16 @@ fn network_row<'a>(
     let row = kit::row_veil(look, button, radius).enabled(enabled);
     let row: Element<'a, Msg> = if glass && ap.in_use { kit::bubble(look, radius, row) } else { row.into() };
     container(row).padding([0, 6]).into()
+}
+
+/// What a network's row says under its name.
+fn state_of(ap: &net::Ap, connecting: bool) -> &'static str {
+    match () {
+        () if connecting => "Connecting…",
+        () if ap.in_use => "Connected",
+        () if ap.secure => "Secured",
+        () => "Open network",
+    }
 }
 
 /// 92 × 32 px modal action button (`WifiView.qml` `cancelBtn` / `connectBtn`).
