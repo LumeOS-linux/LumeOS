@@ -39,9 +39,13 @@ use lume_settings_core::hypr_studio::{
     ShortcutOverrides, cubic_bezier, eval_spring, save_lume_motion_config, write_gui_overrides,
 };
 use lume_shell_core::hypr;
+use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
+use lume_ui::text::Style as TextStyle;
+use lume_ui::tokens;
 use lume_shell_core::monitors::lume_wm;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use crate::demo::{Drawn, Playhead, Run};
 use crate::look::Look;
 use crate::widgets::{
@@ -56,6 +60,28 @@ const LOOP_PAUSE_MS: u64 = 650;
 
 const GENIE_GRID_LABELS: &[&str] = &["12 × 12", "16 × 16", "24 × 24", "32 × 32"];
 const GENIE_GRID_VALUES: &[u32] = &[12, 16, 24, 32];
+
+/// How lume-comp opens a window: of all of [`STYLES`] it tells these three
+/// apart, each with the style that says it best.
+const EFFECTS: [(&str, &str); 3] = [("Pop in", "popin 92%"), ("Slide", "slide"), ("Fade", "fade")];
+const EFFECT_NAMES: &[&str] = &[EFFECTS[0].0, EFFECTS[1].0, EFFECTS[2].0];
+
+/// The one of [`EFFECTS`] a stored `style` is there (its `OpenStyle`).
+fn effect_of(style: &str) -> usize {
+    let style = style.trim().to_ascii_lowercase();
+    if style.starts_with("slide") {
+        1
+    } else if style.starts_with("fade") {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether the page offers [`EFFECTS`] and not every one of [`STYLES`].
+fn by_effect() -> bool {
+    widgets::nevoa() && hypr::is_lume_comp()
+}
 
 /// Which transition scene is previewed & edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +415,9 @@ impl Page {
                 let eff_ms = (self.cfg.genie.duration_ms as f32 * self.cfg.global_speed).round() as u32;
                 let style = self.cfg.genie.style;
                 let prefix = if lume_comp { "minimize" } else { "lume_winanim" };
-                if style.uses_mesh() {
+                if style.uses_mesh() && !shown(Unread::GenieMesh) {
+                    format!("{prefix} · {style} · {eff_ms} ms · curve {:.2}", self.cfg.genie.curve)
+                } else if style.uses_mesh() {
                     format!(
                         "{prefix} · {style} {g}×{g} · {eff_ms} ms · curve {:.2}",
                         self.cfg.genie.curve,
@@ -411,7 +439,8 @@ impl Page {
                     _ => "window open",
                 };
                 let eff_ms = (anim.dur_ms as f32 * self.cfg.global_speed).round() as u32;
-                format!("{leaf} · {} · {eff_ms} ms · {}", anim.style, anim.curve_name)
+                let style = if by_effect() { EFFECTS[effect_of(&anim.style)].0 } else { anim.style.as_str() };
+                format!("{leaf} · {style} · {eff_ms} ms · {}", anim.curve_name)
             }
         }
     }
@@ -462,6 +491,16 @@ impl Page {
             Msg::SetGlobalSpeed(speed) => {
                 self.cfg.global_speed = ((speed * 20.0).round() / 20.0).clamp(0.50, 1.60);
                 return self.schedule_commit();
+            }
+            // The effect in use already: what is stored may be another of its names.
+            Msg::SetStyle(idx) if by_effect() => {
+                if effect_of(&self.active_bezier().style) == idx {
+                    self.replay();
+                } else if let Some(&(_, style)) = EFFECTS.get(idx) {
+                    self.active_bezier_mut().style = style.to_string();
+                    self.replay();
+                    return self.commit_now(ctx);
+                }
             }
             Msg::SetStyle(idx) => {
                 if let Some(&style) = STYLES.get(idx) {
@@ -587,14 +626,15 @@ impl Page {
     // 1. Live Preview Stage Card
     // -------------------------------------------------------------------------
     fn stage_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let mut scenes = vec![(Scene::Open, "Open / Close"), (Scene::Move, "Move (Spring)"), (Scene::Genie, "Minimize")];
+        if shown(Unread::WorkspaceMotion) {
+            scenes.push((Scene::Workspace, "Workspaces"));
+        }
+        if shown(Unread::PopupMotion) {
+            scenes.push((Scene::Popup, "Popups"));
+        }
         let scene_bar = widgets::segmented_control(
-            &[
-                (Scene::Open, "Open / Close"),
-                (Scene::Move, "Move (Spring)"),
-                (Scene::Genie, "Minimize"),
-                (Scene::Workspace, "Workspaces"),
-                (Scene::Popup, "Popups"),
-            ],
+            &scenes,
             self.scene,
             Msg::SelectScene,
             true,
@@ -623,21 +663,46 @@ impl Page {
             .height(Length::Fixed(STAGE_H))
             .into();
 
-        let stage_edge = if look.dark {
+        let stage_edge = if widgets::nevoa() {
+            look.palette.control.line
+        } else if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.14)
         } else {
             Color::from_rgba(0.059, 0.090, 0.165, 0.14)
         };
+        let stage_radius = if widgets::nevoa() { tokens::now().control.radius } else { 12.0 };
         let stage_frame = container(stage_canvas)
             .width(Length::Fill)
             .height(Length::Fixed(STAGE_H))
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| {
                 cosmic::iced::widget::container::Style {
-                    border: Border { radius: 12.0.into(), width: 1.0, color: stage_edge },
+                    border: Border { radius: stage_radius.into(), width: 1.0, color: stage_edge },
                     ..Default::default()
                 }
             })));
+
+        if widgets::nevoa() {
+            let small = |says, icon: Option<&str>, on: bool, msg| {
+                let kind = if on { Kind::Chosen } else { Kind::Neutral };
+                let new = button(says, look.palette).kind(kind).size(ButtonSize::Small).on_press(msg);
+                match icon {
+                    Some(name) => new.icon(crate::icons::glyph_handle(name)).view(),
+                    None => new.view(),
+                }
+            };
+            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look);
+            let foot = widget::row::with_children(vec![
+                container(says).width(Length::Fill).clip(true).into(),
+                small("Loop", Some("repeat"), self.loop_mode, Msg::ToggleLoop),
+                small("0.25× Slow-Mo", None, self.slow_mo, Msg::ToggleSlowMo),
+                small("Replay", Some("play_fill"), false, Msg::Replay),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center);
+            let body = widget::column::with_children(vec![scene_bar, stage_frame.into(), foot.into()]).spacing(10).width(Length::Fill);
+            return card_flush(container(body).padding(12).width(Length::Fill), look);
+        }
 
         // Playback controls sit cleanly in the stage footer so tabs never crowd them.
         let loop_btn = widgets::toolbar_button("↻ Loop")
@@ -741,6 +806,30 @@ impl Page {
                 .width(Length::Fixed(46.0))
                 .height(Length::Fixed(26.0))
                 .into();
+
+                if widgets::nevoa() {
+                    let says = |s, style, strong, ink| {
+                        widgets::styled::<Msg>(s, style, strong, ink)
+                            .wrapping(Wrapping::None)
+                            .align_x(Horizontal::Center)
+                            .width(Length::Fill)
+                            .into()
+                    };
+                    let inner = widget::column::with_children(vec![
+                        container(mini_curve).center_x(Length::Fill).into(),
+                        says(preset.label(), TextStyle::Readout, active, look.fg),
+                        says(preset.meta(), TextStyle::Footnote, false, look.fg_subtle),
+                    ])
+                    .spacing(3)
+                    .width(Length::Fill);
+                    let plate = card_flush(container(inner).padding([9, 6]).width(Length::Fill), look);
+                    let card = widgets::chosen(plate, active, tokens::now().group.radius, look);
+                    return container(
+                        widget::mouse_area(card).interaction(mouse::Interaction::Pointer).on_press(Msg::ApplyPreset(preset)),
+                    )
+                    .width(Length::FillPortion(1))
+                    .into();
+                }
 
                 let inner = widget::column::with_children(vec![
                     container(mini_curve).center_x(Length::Fill).into(),
@@ -962,6 +1051,14 @@ impl Page {
     }
 
     fn plot_well<'a>(canvas: Element<'a, Msg>, caption: String, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            let inside = widget::column::with_children(vec![canvas, mono(caption, TextStyle::Footnote, look).into()])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .width(Length::Fixed(PLOT_SIZE));
+            let edge = Border { radius: tokens::now().control.radius.into(), ..Default::default() };
+            return widgets::plain(inside, look.palette.control.fill, edge).padding(8).into();
+        }
         let well_bg = look.content_bg;
         let well_edge = look.card_edge;
         container(
@@ -1017,10 +1114,15 @@ impl Page {
         } else {
             "Hyprland leaf style for this transition"
         };
+        let styles = if by_effect() {
+            widgets::select(EFFECT_NAMES, Some(effect_of(&anim.style)), Msg::SetStyle, look)
+        } else {
+            widgets::select(STYLES, selected_style, Msg::SetStyle, look)
+        };
         let style_row = mini_dropdown_row(
             "Animation style",
             style_hint,
-            widgets::select(STYLES, selected_style, Msg::SetStyle, look),
+            styles,
             look,
         );
 
@@ -1172,7 +1274,7 @@ impl Page {
         .height(Length::Fixed(PLOT_SIZE))
         .into();
 
-        let plot_caption = if g.style.uses_mesh() {
+        let plot_caption = if g.style.uses_mesh() && shown(Unread::GenieMesh) {
             if hypr::is_lume_comp() {
                 format!("{} · grid {}×{}", g.style, g.grid, g.grid)
             } else {
@@ -1197,13 +1299,7 @@ impl Page {
             look,
         );
         let style_row: Element<'a, Msg> = widget::column::with_children(vec![
-            widget::column::with_children(vec![
-                text::<Msg>("Minimize effect", 12.5, look.fg, Weight::Medium).into(),
-                text::<Msg>(g.style.description(), 11.0, look.fg_subtle, Weight::Normal).into(),
-            ])
-            .spacing(1)
-            .width(Length::Fill)
-            .into(),
+            mini_title("Minimize effect", g.style.description(), look).into(),
             style_picker,
         ])
         .spacing(6)
@@ -1258,7 +1354,9 @@ impl Page {
             );
 
             controls.push(curve_row);
-            controls.push(grid_row);
+            if shown(Unread::GenieMesh) {
+                controls.push(grid_row);
+            }
         }
 
         let footer = widget::row::with_children(vec![
@@ -1299,20 +1397,31 @@ impl Page {
 // Compact Editor Row Helpers
 // =============================================================================
 
+/// Figures and formulas under a drawing.
+fn mono<'a>(s: String, style: TextStyle, look: &Look) -> widget::Text<'a, cosmic::Theme> {
+    lume_ui::text::mono(s, style).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle))
+}
+
+/// A compact row's title and what it is for.
+fn mini_title<'a>(title: &'a str, hint: &'a str, look: &Look) -> widget::Column<'a, Msg, cosmic::Theme> {
+    let (title, hint) = if widgets::nevoa() {
+        (
+            widgets::styled::<Msg>(title, TextStyle::Row, false, look.fg),
+            widgets::styled::<Msg>(hint, TextStyle::Subheadline, false, look.fg_subtle),
+        )
+    } else {
+        (text::<Msg>(title, 12.5, look.fg, Weight::Medium), text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal))
+    };
+    widget::column::with_children(vec![title.into(), hint.into()]).spacing(1).width(Length::Fill)
+}
+
 fn mini_dropdown_row<'a>(
     title: &'a str,
     hint: &'a str,
     control: Element<'a, Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let left = widget::column::with_children(vec![
-        text::<Msg>(title, 12.5, look.fg, Weight::Medium).into(),
-        text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal).into(),
-    ])
-    .spacing(1)
-    .width(Length::Fill);
-
-    widget::row::with_children(vec![left.into(), control])
+    widget::row::with_children(vec![mini_title(title, hint, look).into(), control])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -1327,13 +1436,7 @@ fn mini_slider_row<'a>(
     look: &Look,
 ) -> Element<'a, Msg> {
     let header = widget::row::with_children(vec![
-        widget::column::with_children(vec![
-            text::<Msg>(title, 12.5, look.fg, Weight::Medium).into(),
-            text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal).into(),
-        ])
-        .spacing(1)
-        .width(Length::Fill)
-        .into(),
+        mini_title(title, hint, look).into(),
         widget::text(value)
             .size(12.0)
             .font(Font::MONOSPACE)
@@ -2632,6 +2735,17 @@ mod tests {
     /// Before, the dot was kept by the playhead's place alone: at rest
     /// (`t = 1`) a new curve redrew the plot and left the dot where the old
     /// curve ended (off the new one) until the next play.
+    #[test]
+    fn a_stored_style_is_the_effect_lume_comp_makes_of_it() {
+        let made: Vec<usize> = STYLES.iter().map(|s| effect_of(s)).collect();
+        assert_eq!(made, [0, 0, 1, 1, 2, 0]);
+        // the style each is stored as is one the page knows, and the effect itself
+        for (i, (_, style)) in EFFECTS.iter().enumerate() {
+            assert!(STYLES.contains(style));
+            assert_eq!(effect_of(style), i);
+        }
+    }
+
     #[test]
     fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
