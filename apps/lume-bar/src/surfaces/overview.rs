@@ -34,7 +34,7 @@ use lume_shell_core::hypr::{self, Client};
 use lume_shell_core::overview::{self as ov, Cell, Desk, Grid, Input, Key as CellKey, Kind, Rect};
 use lume_shell_core::icons;
 
-use super::{Cx, Placement, Screen, Shared, Surface, run};
+use super::{Cx, Placement, Screen, Shared, Surface, kit, run};
 use crate::symbols;
 
 mod skin;
@@ -530,7 +530,7 @@ impl Surface for Overview {
                 let mut col = column![].spacing(2).align_x(Alignment::Center);
                 if !glyph.is_empty() {
                     let size = if small { 16.0 } else { 18.0 };
-                    col = col.push(glyph_el(&glyph, size, if here { look.accent } else { look.fg_subtle }));
+                    col = col.push(glyph_el(&glyph, size, if here { kit::accent_ink(look, Color::TRANSPARENT) } else { look.fg_subtle }));
                 }
                 if !name.is_empty() {
                     col = col.push(skin.say(name, false, if here { look.fg } else { look.fg_subtle }));

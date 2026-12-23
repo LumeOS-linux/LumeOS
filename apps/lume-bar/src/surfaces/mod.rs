@@ -1540,10 +1540,13 @@ impl Registry {
         match event {
             Event::Request(r) => self.request(r, shared.config.island_enabled, env),
             Event::Ipc(verb, name) => {
+                // A shortcut is not the click that came with the rest.
+                self.hovered = None;
                 let request = match (verb.as_str(), Registry::resolve(&name)) {
                     ("close-all", _) => Request::CloseAll,
-                    ("toggle", Some(n)) => Request::Toggle(n, None),
-                    ("open", Some(n)) => Request::Open(n, None),
+                    // The Log Out card reads before it opens (logout.rs): below.
+                    ("toggle", Some(n)) if n != "logout" || self.is_open(n) => Request::Toggle(n, None),
+                    ("open", Some(n)) if n != "logout" => Request::Open(n, None),
                     ("close", Some(n)) => Request::Close(n),
                     // A popup's tone by hand (`lume-bar msg tone-dark lume_wifi_island`),
                     // by the same one way in lume-comp's measured tone is to use (`tone`).
@@ -1626,6 +1629,9 @@ impl Registry {
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
+                if fx.close {
+                    self.rest_over(Some(name));
+                }
                 if !fx.open {
                     self.reach = if fx.close {
                         Reach::Only(self.close_reach(name))
@@ -1719,6 +1725,7 @@ impl Registry {
                 }
             }
             Event::Scrim => {
+                self.hovered = None;
                 self.place_gen = self.place_gen.wrapping_add(1);
                 if !self.press.down {
                     self.press.down = true;
@@ -1803,6 +1810,8 @@ impl Registry {
                 n
             }
         };
+        // Whatever is asked, the rest is answered once: the next click is a click.
+        let rested = self.hovered.take();
         let (name, widget) = match request {
             Request::CloseAll => {
                 self.place_gen = self.place_gen.wrapping_add(1);
@@ -1810,13 +1819,19 @@ impl Registry {
             }
             Request::Close(n) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                self.cancel_placing(n);
                 self.reach = Reach::Only(self.close_reach(n));
                 return self.close(n);
             }
             Request::Toggle(n, _) if self.is_open(norm(n)) => {
                 let n = norm(n);
-                self.place_gen = self.place_gen.wrapping_add(1);
+                // The first click after the pointer's rest opened it: it is
+                // the same opening, not a second click (F82).
+                if rested == Some(n) {
+                    self.reach = Reach::Nothing;
+                    return Task::none();
+                }
+                self.cancel_placing(n);
                 if n == "island" {
                     // Back into its pill, as with a click outside: no state
                     // changes here; `Msg::Close` drives the morph and reach.
@@ -2138,6 +2153,7 @@ impl Registry {
     /// successor never set them off, and they stayed whole, taking clicks,
     /// till their time ran out).
     pub fn close(&mut self, name: &str) -> Task<Message> {
+        self.rest_over(Some(name));
         let along = if self.slot(name).is_some_and(|s| s.modal()) { self.waiting_away() } else { Task::none() };
         Task::batch([along, self.close_one(name)])
     }
@@ -2316,6 +2332,30 @@ impl Registry {
     /// An applet's card is open.
     pub fn applet_open(&self) -> bool {
         self.slots().into_iter().any(|s| s.host().is_open() && is_applet(s.name(), s.placement(), s.modal(), s.menu()))
+    }
+
+    /// The pointer rested on `name`'s pill, which opened its card: the first
+    /// click on the pill after that is the same opening and keeps the card,
+    /// however late it comes; the second one closes it. The pointer leaving
+    /// the pill ([`Registry::rest_over`]), any other request, a shortcut, a
+    /// tap outside or the card closing forgets it.
+    pub fn hovered(&mut self, name: &'static str) {
+        self.hovered = Some(name);
+    }
+
+    /// The pointer left `name`'s pill (None: the bar): its rest is over.
+    pub fn rest_over(&mut self, name: Option<&str>) {
+        if name.is_none_or(|n| self.hovered == Some(n)) {
+            self.hovered = None;
+        }
+    }
+
+    /// `name` closes: if its bounds are in flight, they open nothing.
+    fn cancel_placing(&mut self, name: &'static str) {
+        if self.placing == Some(name) {
+            self.place_gen = self.place_gen.wrapping_add(1);
+            self.placing = None;
+        }
     }
 
     /// With an applet's card open, the pointer over another applet's pill
@@ -2891,11 +2931,18 @@ macro_rules! surfaces {
             reach: Reach,
             /// What each overlay's layers showed when they were drawn last.
             showing: Vec<overlay::Showing>,
-            /// Bumped on every placement/close so rapid sequential clicks drop
-            /// stale in-flight bounds measurements.
+            /// Bumped on every placement so rapid sequential clicks drop
+            /// stale in-flight bounds measurements, and by a close of what is
+            /// being placed. A close of another one leaves it (F82: the sound
+            /// card closing as the Control Center was measured took the
+            /// Control Center with it).
             place_gen: u64,
             /// Whose opening `place_gen` waits for (`Event::Placed`).
             placing: Option<&'static str>,
+            /// What the pointer's rest on its pill opened, while the pointer
+            /// stays on that pill and nothing else was asked
+            /// ([`Registry::hovered`]).
+            hovered: Option<&'static str>,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
             /// The popups go without glass (`follow_material`).
@@ -2915,6 +2962,7 @@ macro_rules! surfaces {
                     showing: Vec::new(),
                     place_gen: 0,
                     placing: None,
+                    hovered: None,
                     overlays_ready: true,
                     bare: false,
                 }
@@ -3597,6 +3645,78 @@ mod popover_tests {
         out
     }
 
+    /// `open logout` from the socket is `leave log-out`: opened at once, after
+    /// the bar was held up with both waiting, the card would not know yet what
+    /// to say, nor how tall it has to be for it.
+    #[test]
+    fn the_log_out_card_reads_before_it_opens() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        reg.set_overlays_ready(false);
+        for (verb, name) in [("leave", "log-out"), ("open", "logout"), ("toggle", "logout")] {
+            let _ = reg.handle(Event::Ipc(verb.into(), name.into()), &shared, b.env());
+            // Not on its way either: a card opens only once it is placed.
+            assert_eq!(reg.placing, None, "{verb} {name}: not before it was read");
+            assert!(!reg.is_open("logout"));
+        }
+        let unsaved = |app: &str| lume_shell_core::unsaved::Unsaved { app: app.into(), what: "“a” couldn’t be saved.".into() };
+        let read = ["A", "B", "C"].map(unsaved).to_vec();
+        let first = logout::Msg::First(logout::Way::LogOut, read);
+        let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+        assert_eq!(reg.placing, Some("logout"), "read, it opens");
+        let at = reg.place_gen;
+        placed(&mut reg, &b, at, "logout");
+        assert!(reg.is_open("logout"));
+        let height = reg.logout.surface.max_height(&b.screen);
+        assert!(height > logout::LogOut::default().max_height(&b.screen), "as tall as three programs need: {height}");
+        let _ = reg.handle(Event::Ipc("toggle".into(), "logout".into()), &shared, b.env());
+        assert!(!reg.is_open("logout"), "open, it closes");
+        // Any other surface goes straight to its place, as ever.
+        let _ = reg.handle(Event::Ipc("open".into(), "battery".into()), &shared, b.env());
+        assert_eq!(reg.placing, Some("battery"));
+    }
+
+    /// The power menu acted as the button went down: on whatever was under it.
+    #[test]
+    fn the_power_menu_waits_for_the_button_to_be_let_go() {
+        use cosmic::iced::runtime::Action as RtAction;
+        let left = |asked: &Asked| {
+            asked._kept.iter().any(|a| {
+                matches!(a, RtAction::Output(cosmic::Action::App(Message::Surfaces(Event::Ipc(verb, way))))
+                    if verb == "leave" && way == "restart")
+            })
+        };
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let shared = b.shared();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("power_osd", None, None, false, &shared, b.env()));
+        let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::power_osd(msg)), &shared, b.env()));
+        // Restart is the third one.
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))) && reg.is_open("power_osd"));
+        assert!(!left(&on(&mut reg, power_osd::Msg::Release(3))) && reg.is_open("power_osd"), "its neighbour");
+        assert!(!left(&on(&mut reg, power_osd::Msg::Press(2))));
+        assert!(left(&on(&mut reg, power_osd::Msg::Release(2))), "it asks to restart");
+        assert!(!reg.is_open("power_osd"));
+    }
+
+    /// With nothing unsaved too: Restart and Shut Down did as told at once.
+    #[test]
+    fn leaving_is_always_asked() {
+        for way in [logout::Way::LogOut, logout::Way::Restart, logout::Way::ShutDown] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let shared = b.shared();
+            let mut reg = Registry::default();
+            reg.set_overlays_ready(false);
+            let first = logout::Msg::First(way, Vec::new());
+            let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+            assert_eq!(reg.placing, Some("logout"), "{way:?}");
+        }
+    }
+
     /// The window switcher opened by the host (`lume-bar msg open switcher`)
     /// was measured before it had its list: the layer had the empty card's
     /// width and cut the thumbnails at its edge.
@@ -4047,6 +4167,127 @@ mod popover_tests {
         assert_eq!(reg.scrims.len(), 1);
         assert!(reg.scrims[0].active);
         assert_eq!(reg.press.scrims, None);
+    }
+
+    /// F82: with the sound card open, a click on the Control Center's pill
+    /// closed the sound card and opened nothing, now and then. The pointer's
+    /// rest on the pill had opened the Control Center before the click, and
+    /// the click closed it again. The first click after the rest keeps the
+    /// card, however late it comes; the second one closes it.
+    #[test]
+    fn the_first_click_after_the_rest_that_opened_a_card_keeps_it() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let ev = |reg: &mut Registry, e: Event| {
+            let _ = reg.event(e, &b.shared(), b.env());
+        };
+        let click = |reg: &mut Registry| ev(reg, Event::Request(Request::Toggle("cc", None)));
+        // The rest on the Control Center's pill, the sound card open: asked,
+        // measured, open.
+        let rested = || {
+            let mut reg = Registry::default();
+            let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+            let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+            reg.hovered("cc");
+            assert!(reg.is_open("cc") && !reg.is_open("sound"));
+            reg
+        };
+
+        // Rest, click, click: open, then closed.
+        let mut reg = rested();
+        click(&mut reg);
+        assert!(reg.is_open("cc"), "the click after the rest closed the card it opened");
+        click(&mut reg);
+        assert!(!reg.is_open("cc"), "the second click did not close it");
+
+        // A click without a rest opens it, the next one closes it.
+        let mut reg = Registry::default();
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // A rest somewhere else is not this card's.
+        let mut reg = Registry::default();
+        reg.hovered("wifi");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Rest, out of the pill, back, click: closed.
+        let mut reg = rested();
+        reg.rest_over(Some("cc"));
+        click(&mut reg);
+        assert!(!reg.is_open("cc"), "the pointer left the pill and its rest held on");
+
+        // Out of another pill: the rest holds.
+        let mut reg = rested();
+        reg.rest_over(Some("sound"));
+        click(&mut reg);
+        assert!(reg.is_open("cc"));
+
+        // Out of the bar.
+        let mut reg = rested();
+        reg.rest_over(None);
+        click(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // Another card asked for.
+        let mut reg = rested();
+        ev(&mut reg, Event::Request(Request::Toggle("wifi", None)));
+        assert_eq!(reg.hovered, None, "another card opened and the rest held on");
+
+        // A tap outside.
+        let mut reg = rested();
+        ev(&mut reg, Event::Scrim);
+        assert_eq!(reg.hovered, None, "a tap outside and the rest held on");
+
+        // Esc, or anything of the card's own that closes it, ends in `close`.
+        let mut reg = rested();
+        let _ = reg.close("cc");
+        assert_eq!(reg.hovered, None, "the card closed and the rest held on");
+
+        // A shortcut toggles it as a click without a rest.
+        let mut reg = rested();
+        ev(&mut reg, Event::Ipc("toggle".into(), "cc".into()));
+        assert!(!reg.is_open("cc"), "the shortcut was taken for the click after the rest");
+    }
+
+    /// F82: what closes while a card's bounds are in flight takes only its
+    /// own opening with it: the sound card closing took the Control Center's.
+    #[test]
+    fn a_card_measured_opens_though_another_one_closed_meanwhile() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let ev = |reg: &mut Registry, e: Event| {
+            let _ = reg.event(e, &b.shared(), b.env());
+        };
+        let placed = |g| Event::Placed(g, "cc", None, None, false);
+
+        let mut reg = Registry::default();
+        let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let g = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("sound")));
+        ev(&mut reg, placed(g));
+        assert!(reg.is_open("cc"), "the sound card's close took the Control Center's opening");
+
+        // Its own close takes it.
+        let mut reg = Registry::default();
+        ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+        let g = reg.place_gen;
+        ev(&mut reg, Event::Request(Request::Close("cc")));
+        ev(&mut reg, placed(g));
+        assert!(!reg.is_open("cc"));
+
+        // So do a newer opening and a click outside.
+        for then in [Event::Request(Request::Toggle("wifi", None)), Event::Scrim] {
+            let mut reg = Registry::default();
+            ev(&mut reg, Event::Request(Request::Toggle("cc", None)));
+            let g = reg.place_gen;
+            ev(&mut reg, then);
+            ev(&mut reg, placed(g));
+            assert!(!reg.is_open("cc"));
+        }
     }
 
     /// The popups a tap outside closes (the Control Center, the pills'

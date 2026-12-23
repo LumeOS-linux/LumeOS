@@ -227,7 +227,7 @@ impl Surface for ProjectionOsd {
                         }
                     })
                     .collect();
-                picker_card("Display Mode", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Msg::Frame)
+                picker_card("Display Mode", &self.picker, colors, tiles, Msg::Hover, Msg::Press, None, Msg::Frame)
             }
         }
     }

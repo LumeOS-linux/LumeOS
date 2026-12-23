@@ -1459,6 +1459,7 @@ impl App {
                     .on_window_focused(|| Message::WindowFocused)
                     .on_window_unfocused(|| Message::WindowUnfocused)
                     .cursor_animation(self.cursor_animation)
+                    .cursor_line(nevoa::cursor_line())
                     .opacity(box_opacity)
                     .padding(pad)
                     .sharp_corners(true)
@@ -1514,6 +1515,7 @@ impl App {
                         .on_window_focused(|| Message::WindowFocused)
                         .on_window_unfocused(|| Message::WindowUnfocused)
                         .cursor_animation(self.cursor_animation)
+                        .cursor_line(nevoa::cursor_line())
                         .opacity(box_opacity)
                         .padding(pad)
                         .sharp_corners(true)
@@ -2240,8 +2242,8 @@ impl App {
                 let changed = self.win_size != size;
                 self.win_size = size;
                 let blur_task = self.sync_blur_region();
-                if changed && let Some(popup_id) = self.menu_popup {
-                    return Task::batch([blur_task, self.reposition_menu_popup(popup_id)]);
+                if changed {
+                    return Task::batch([blur_task, self.menu_popup_resized()]);
                 }
                 return blur_task;
             }

@@ -122,10 +122,18 @@ impl Sim {
 
     /// `read` looks at the widgets once they have the event.
     fn event_read(&mut self, event: Event, read: Option<&mut Reader>) {
+        self.event_at(event, Point::new(500.0, 400.0), read);
+    }
+
+    fn point(&mut self, at: Point) {
+        self.event_at(Event::Mouse(mouse::Event::CursorMoved { position: at }), at, None);
+    }
+
+    fn event_at(&mut self, event: Event, at: Point, read: Option<&mut Reader>) {
         let mut messages = Vec::new();
         let mut ui =
             UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
-        let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
+        let cursor = mouse::Cursor::Available(at);
         let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
         if let Some(read) = read {
             ui.operate(&self.renderer, read);
@@ -341,7 +349,7 @@ fn a_search_in_another_tab_does_not_scroll_this_one() {
 }
 
 /// The item the keys go to is in sight: under the toolbar and over the end of
-/// the pane.
+/// the pane, and over what says what is selected there.
 #[test]
 fn the_item_chosen_is_in_sight() {
     for view in [View::List, View::Grid] {
@@ -360,7 +368,7 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
-            assert!(top >= -0.5 && end <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
+            assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
     }
 }
@@ -449,4 +457,65 @@ fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
     sim.app.tab_mut().scroll_y = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
     assert!(asked(&sim, 25) && asked(&sim, 22) && !asked(&sim, 11));
+}
+
+/// A suggestion of Go to Folder is lit while the pointer is on it, no longer:
+/// Enter goes where the text says.
+#[test]
+fn a_suggestion_the_pointer_left_is_not_lit() {
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let cwd = std::path::Path::new("/srv");
+    let mut edit = pathbar::PathEdit::new(String::new());
+    let (request, dir) = edit.input("/srv/a".into(), cwd).expect("the folder is asked for");
+    edit.listed(request, dir, vec!["alpha".into(), "area".into()], cwd);
+    sim.app.path_edit = Some(edit);
+    let pointed = |sim: &Sim| sim.app.path_edit.as_ref().expect("the field").pointed;
+    let mut seen = Vec::new();
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        if seen.last() != Some(&pointed(&sim)) {
+            seen.push(pointed(&sim));
+        }
+    }
+    assert_eq!(seen, [None, Some(0), Some(1), None]);
+    // What the arrows picked stays picked, wherever the pointer goes.
+    sim.app.path_edit.as_mut().expect("the field").step(true);
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        assert_eq!(sim.app.path_edit.as_ref().expect("the field").selected, Some(0), "at {y}");
+    }
+}
+
+/// The field a name is written in has the room its letters ask for, inside
+/// the item, and the items under it are where the pointer finds them.
+#[test]
+fn a_name_is_written_without_a_cut() {
+    struct Field(Option<f32>);
+    impl Operation for Field {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
+            self.0 = Some(bounds.height);
+        }
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new();
+        sim.read(view, 40);
+        for pos in [0, 7, 39] {
+            let from = sim.app.tab().path_at(pos).unwrap();
+            let field = tab::Rename { from, text: "gjpqyç".into(), id: widget::Id::unique(), opened: sim.now };
+            sim.app.tab_mut().rename = Some(field);
+            let mut seen = Field(None);
+            sim.operate(&mut seen);
+            let ring = if look::nevoa() { 0.0 } else { 2.0 };
+            let (is, asks) = (seen.0.expect("the field"), view::rename_h() - ring);
+            assert!(is >= asks - 1.0, "{view:?}, item {pos}: {is} px, it asks for {asks}");
+            sim.app.tab_mut().rename = None;
+        }
+    }
 }

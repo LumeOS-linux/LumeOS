@@ -41,6 +41,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **Shift+Delete cuts the selection** of a `text_input` as Ctrl+X does; the field kept it all but one letter. With none neither does anything (Ctrl+X took the next letter), and a hidden text's goes by Shift+Delete without a copy.
 - **The selected text of a `text_input` reads:** `theme/style/text_input.rs` writes it in the theme's on-accent colour only while that is 4.5:1 on the accent, else in white or black.
 - **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size or in a new font is measured again. What is typed is drawn as it is measured, tracking and all, so the caret and the selection are where its letters are. Opt-in `on_copy`: what is copied or cut goes to the application instead of the clipboard, and nothing is dragged out. The context menu no longer copies or cuts a hidden text (`password()`), as the keyboard never did, and its Paste goes to `on_paste` where there is one.
+- **`iced/runtime` and `iced/winit`:** each event of a batch reaches the widgets with where the pointer was as it happened (`UserInterface::update_at`), not where it is when the program is free to look: a click found late is of what was under the pointer then. Moves with nothing between them are given where the last one ended.
 - **`iced/winit`:** a `window::resize` that winit applies at once (Wayland, a floating window) reaches the app as a resize event.
 - **F11 of the app's own:** `Core::set_f11_maximizes(false)` for an app that uses the key itself (full screen in the Viewer and the Player), so that one press does not maximize the window as well.
 
@@ -65,6 +66,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 ### 5. `third_party/iced_video_player`
 - **Power & idle efficiency:** Eliminated unnecessary redraws when playback is paused and removed `RedrawRequest::At` high-frequency timers during audio-only playback.
 - **Seeking back from the end:** a seek ends the end of the stream, so that playing from the new position does not start the video over.
+- **The frame on screen:** `Video::shown` says when it starts and ends, and `Video::frames` how many there were, for stepping from what is seen.
 
 ---
 

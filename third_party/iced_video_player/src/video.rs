@@ -78,6 +78,45 @@ mod tests {
     }
 
     #[test]
+    fn what_is_shown_is_the_frame_there_and_not_where_it_was_sent() {
+        let mut video = card();
+        video.set_paused(true);
+        let (before, since) = (video.frames(), Instant::now());
+        video.seek(Duration::from_millis(1010), true).unwrap();
+        let is_there = |(start, end): (Duration, Duration)| {
+            start <= Duration::from_millis(1010) && end.abs_diff(Duration::from_secs(31) / 30) < Duration::from_millis(1)
+        };
+        while !video.shown().is_some_and(is_there) {
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", video.shown());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(video.frames() > before);
+    }
+
+    #[test]
+    fn a_frame_cut_by_a_seek_ends_where_it_did() {
+        gst::init().unwrap();
+        let ms = gst::ClockTime::from_mseconds;
+        let span = |cut: u64, from: u64, stop: Option<u64>| {
+            let mut segment = gst::FormattedSegment::<gst::ClockTime>::new();
+            segment.set_start(ms(from));
+            segment.set_time(ms(from));
+            segment.set_stop(stop.map(ms));
+            let mut buffer = gst::Buffer::new();
+            let own = buffer.get_mut().unwrap();
+            own.set_pts(ms(cut));
+            own.set_duration(ms(1040 - cut));
+            Frame(gst::Sample::builder().buffer(&buffer).segment(&segment).build()).span().unwrap()
+        };
+        let end = Duration::from_millis(1040);
+        assert_eq!(span(1000, 0, None), (Duration::from_secs(1), end));
+        assert_eq!(span(1020, 1020, None), (Duration::from_millis(1020), end));
+        // One that begins before the segment, or goes on after it.
+        assert_eq!(span(1000, 1020, None), (Duration::from_secs(1), end));
+        assert_eq!(span(1000, 0, Some(1030)), (Duration::from_secs(1), end));
+    }
+
+    #[test]
     fn variable_framerate_is_valid() {
         assert!(is_valid_framerate(0.0));
     }
@@ -105,6 +144,18 @@ impl Frame {
             None
         }
     }
+    /// lume: when it starts and ends, counted from the start of the media. An
+    /// exact seek cuts what is before it off the frame it is in, so only the
+    /// end is always the frame's own. Either may be outside of the segment.
+    pub fn span(&self) -> Option<(Duration, Duration)> {
+        let segment = self.0.segment()?.downcast_ref::<gst::ClockTime>()?;
+        let buffer = self.0.buffer()?;
+        let (start, length) = (buffer.pts()?, buffer.duration().unwrap_or_default());
+        let at = |time: gst::ClockTime| {
+            Some(segment.to_stream_time_full(time)?.positive().map_or(Duration::ZERO, Duration::from))
+        };
+        Some((at(start)?, at(start + length)?))
+    }
     pub fn readable(&self) -> Option<gst::BufferMap<gst::buffer::Readable>> {
         self.0.buffer().map(|x| x.map_readable().ok()).flatten()
     }
@@ -129,6 +180,8 @@ pub(crate) struct Internal {
 
     pub(crate) frame: Arc<Mutex<Frame>>,
     pub(crate) upload_frame: Arc<AtomicBool>,
+    /// lume: see [`Video::frames`].
+    pub(crate) frames: Arc<AtomicU64>,
     pub(crate) redrawing: Arc<AtomicBool>,
     pub(crate) last_frame_time: Arc<Mutex<Instant>>,
     pub(crate) looping: bool,
@@ -382,11 +435,13 @@ impl Video {
         // NV12 = 12bpp
         let frame = Arc::new(Mutex::new(Frame::new()));
         let upload_frame = Arc::new(AtomicBool::new(false));
+        let frames = Arc::new(AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         let last_frame_time = Arc::new(Mutex::new(Instant::now()));
 
         let frame_ref = Arc::clone(&frame);
         let upload_frame_ref = Arc::clone(&upload_frame);
+        let frames_ref = Arc::clone(&frames);
         let alive_ref = Arc::clone(&alive);
         let last_frame_time_ref = Arc::clone(&last_frame_time);
 
@@ -423,6 +478,7 @@ impl Video {
                         let mut frame_guard =
                             frame_ref.lock().map_err(|_| gst::FlowError::Error)?;
                         *frame_guard = Frame(sample);
+                        frames_ref.fetch_add(1, Ordering::SeqCst);
                     }
 
                     upload_frame_ref.swap(true, Ordering::SeqCst);
@@ -494,6 +550,7 @@ impl Video {
 
             frame,
             upload_frame,
+            frames,
             redrawing: Arc::new(AtomicBool::new(false)),
             last_frame_time,
             looping: false,
@@ -620,6 +677,19 @@ impl Video {
                 .query_position::<gst::ClockTime>()
                 .map_or(0, |pos| pos.nseconds()),
         )
+    }
+
+    /// lume: when the frame on screen starts and ends, as `position` counts,
+    /// the same if it is not known for how long it is there. The start can be
+    /// later than the frame's own after an exact seek. The position follows
+    /// the clock: paused, it can be in the frame before.
+    pub fn shown(&self) -> Option<(Duration, Duration)> {
+        self.read().frame.lock().ok()?.span()
+    }
+
+    /// lume: how many frames there were so far, to tell a new one.
+    pub fn frames(&self) -> u64 {
+        self.read().frames.load(Ordering::SeqCst)
     }
 
     /// Get the media duration.
