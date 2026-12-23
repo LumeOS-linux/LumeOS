@@ -1041,34 +1041,20 @@ impl Wifi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surfaces::bluetooth::tests::heights;
 
     /// With one network the panel is shorter than what it asks: the buttons were cut off.
     #[test]
     fn the_prompt_has_its_room_over_a_short_list() {
-        use cosmic::iced::Size;
-        use cosmic::iced::core::{layout, renderer::Headless, widget::Tree};
-        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
-        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
-        let (sv, media) = (super::super::Services::default(), Default::default());
-        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
-        // The panel's height, and that of the prompt over it.
-        let tall = |wifi: &Wifi| {
-            let mut drawn = wifi.view(&shared);
-            let mut tree = Tree::new(&drawn);
-            let limits = layout::Limits::new(Size::ZERO, Size::new(Wifi::WIDTH, 686.0));
-            let node = drawn.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            let prompt = node.children().get(1).and_then(|ask| ask.children().first()).map_or(0.0, |sheet| sheet.size().height);
-            (node.size().height, prompt)
-        };
         let home = net::Ap { ssid: "Home".into(), signal: 80, secure: true, in_use: false, path: String::new() };
-        let on = Some((true, sv.net.wifi_enabled));
+        let on = Some((true, super::super::Services::default().net.wifi_enabled));
         let mut wifi = Wifi { aps: vec![home], wifi_override: on, ..Wifi::default() };
-        let short = tall(&wifi).0;
+        let short = heights(&wifi).0;
         assert!(short < MODAL_MIN_H, "{short}");
         wifi.pending_ssid = Some("Home".into());
         for wrong in [false, true] {
             wifi.connect_error = wrong;
-            let (panel, prompt) = tall(&wifi);
+            let (panel, prompt) = heights(&wifi);
             assert_eq!(panel, MODAL_MIN_H);
             assert!(prompt > 100.0 && prompt < panel, "wrong {wrong}: {prompt} in {panel}");
         }

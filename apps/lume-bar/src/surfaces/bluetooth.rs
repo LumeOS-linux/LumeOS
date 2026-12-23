@@ -25,8 +25,9 @@ use crate::Look;
 
 /// Maximum viewport height for the scrollable device list (BluetoothView.qml `maxListH`).
 const MAX_LIST_H: f32 = 300.0;
-/// Minimum card height while the forget modal is open (BluetoothView.qml `modalOpen ? 300 : 0`).
-const MODAL_MIN_H: f32 = 300.0;
+/// Minimum card height while the forget modal is open: the Wi-Fi password's, and enough for the
+/// longest name it says ([`ForgetTarget::shown`]).
+const MODAL_MIN_H: f32 = 240.0;
 /// Device row height (LumeOS two-line `.pop-row` height).
 const ROW_H: f32 = 44.0;
 /// Smooth scroll distance per wheel notch (~2 rows, BluetoothView.qml `FastWheel.step: 80`).
@@ -97,6 +98,18 @@ struct RowError {
 struct ForgetTarget {
     mac: String,
     name: String,
+}
+
+impl ForgetTarget {
+    /// The name as the question says it: BlueZ takes 248 bytes, and one that
+    /// long would leave no room for the buttons.
+    fn shown(&self) -> std::borrow::Cow<'_, str> {
+        const MOST: usize = 48;
+        match self.name.char_indices().nth(MOST) {
+            None => self.name.as_str().into(),
+            Some(_) => format!("{}…", self.name.chars().take(MOST - 1).collect::<String>().trim_end()).into(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -326,7 +339,7 @@ impl Bluetooth {
         col.push(kit::row_item(look, None, "Bluetooth Settings…".into(), false, true, Msg::OpenSettings));
         let Some(target) = &self.forget_target else { return panel_column(col) };
 
-        let name = &target.name;
+        let name = target.shown();
         let words = format!("\"{name}\" will be unpaired. You'll have to pair it again to use it.");
         let ask = widget::column::with_children(vec![
             lume_ui::text::styled("Forget this device?", TextStyle::Body, true).class(cosmic::style::Text::Color(look.fg)).into(),
@@ -428,7 +441,7 @@ impl Bluetooth {
         })
         .on_press(Msg::ConfirmForget);
 
-        let msg = format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.name);
+        let msg = format!("\"{}\" will be unpaired. You'll have to pair it again to use it.", target.shown());
         let body = widget::column::with_children(vec![
             text("Forget this device?")
                 .size(lume_ui::text::px(13.0))
@@ -989,4 +1002,57 @@ fn modal_btn_style(bg: Color, fg: Color) -> widget::button::Style {
     s.text_color = Some(fg);
     s.icon_color = Some(fg);
     s
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// The height of the open `surface`, and that of what it asks over its panel.
+    pub(crate) fn heights<S: Surface>(surface: &S) -> (f32, f32) {
+        use cosmic::iced::Size;
+        use cosmic::iced::core::{layout, renderer::Headless, widget::Tree};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let mut drawn = surface.view(&shared);
+        let mut tree = Tree::new(&drawn);
+        let node = drawn.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(S::WIDTH, S::MAX_HEIGHT)));
+        let asked = node.children().get(1).and_then(|ask| ask.children().first()).map_or(0.0, |sheet| sheet.size().height);
+        (node.size().height, asked)
+    }
+
+    #[test]
+    fn a_long_name_is_cut_where_a_letter_ends() {
+        let shown = |name: &str| ForgetTarget { mac: String::new(), name: name.into() }.shown().into_owned();
+        assert_eq!(shown("Desk Keyboard"), "Desk Keyboard");
+        assert_eq!(shown(&"é".repeat(48)), "é".repeat(48));
+        assert_eq!(shown(&"é".repeat(49)), "é".repeat(47) + "…");
+    }
+
+    /// With the longest name BlueZ takes, and with the letter at 18 too. The scale is the
+    /// whole process's: that one runs in its own.
+    #[test]
+    fn forgetting_a_device_has_its_room_over_a_short_list() {
+        const BIG: &str = "LUME_TEST_LETTER_18";
+        let big = std::env::var_os(BIG).is_some();
+        if big {
+            lume_ui::text::set_scale(18.0 / 13.0);
+        }
+        for name in ["Desk Keyboard".to_owned(), "Harbor ".repeat(35), "W".repeat(248)] {
+            let target = ForgetTarget { mac: "02:00:00:00:00:02".into(), name };
+            let bt = Bluetooth { power_pending: Some(true), forget_target: Some(target), ..Bluetooth::default() };
+            let (panel, asked) = heights(&bt);
+            assert!((panel - lume_ui::text::px(MODAL_MIN_H)).abs() < 1.0, "{panel}");
+            assert!(asked > 100.0 && asked < panel, "{asked} in {panel}");
+        }
+        if !big {
+            let module = module_path!().split_once("::").expect("the crate's name first").1;
+            let here = format!("{module}::forgetting_a_device_has_its_room_over_a_short_list");
+            let child = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &here]).env(BIG, "1").output().unwrap();
+            let said = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && said.contains("1 passed"), "{said}");
+        }
+    }
 }
