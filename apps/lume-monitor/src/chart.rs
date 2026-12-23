@@ -123,6 +123,8 @@ fn ink(scale: f32) -> f32 {
 pub struct Graph<'a, M> {
     pub series: Vec<Series<'a>>,
     pub now: f64,
+    /// The values at the bottom and at the top.
+    pub min: f32,
     pub max: f32,
     pub stacked: bool,
     pub grid: Color,
@@ -140,7 +142,7 @@ impl<M> Graph<'_, M> {
             s.line.0.len().hash(&mut h);
         }
         self.now.to_bits().hash(&mut h);
-        self.max.to_bits().hash(&mut h);
+        [self.min, self.max].map(f32::to_bits).hash(&mut h);
         self.scale.to_bits().hash(&mut h);
         h.finish()
     }
@@ -156,7 +158,8 @@ impl<M> Graph<'_, M> {
         }
         let ink = ink(scale);
         // The ink stays inside at both ends.
-        let y = |v: f32| ink / 2.0 + (height - ink) * (1.0 - (v / self.max.max(f32::EPSILON)).clamp(0.0, 1.0));
+        let span = (self.max - self.min).max(f32::EPSILON);
+        let y = |v: f32| ink / 2.0 + (height - ink) * (1.0 - ((v - self.min) / span).clamp(0.0, 1.0));
         let time = |edge: f32| self.now - SPAN + SPAN * f64::from(edge / width);
         let mut under = vec![Some(0.0f32); columns + 1];
         for s in &self.series {
