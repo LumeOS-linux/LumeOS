@@ -23,6 +23,11 @@ impl<'a, M: 'a> Lift<'a, M> {
     }
 }
 
+/// `relief` as it is drawn: held, without the shadows. A line stays.
+fn drawn(relief: Relief, held: bool) -> Relief {
+    if held { Relief { shadows: Default::default(), ..relief } } else { relief }
+}
+
 /// Whether it is held down.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Held(bool);
@@ -114,8 +119,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Lift<'_, M> {
     ) {
         let (bounds, held) = (layout.bounds(), tree.state.downcast_ref::<Held>().0);
         // As the button in it: held, and the pointer still on it.
-        if !(held && cursor.is_over(bounds)) && bounds.intersects(&viewport.expand(8.0)) {
-            relief::draw(renderer, bounds, self.radius, &self.relief, style.scale_factor as f32);
+        if bounds.intersects(&viewport.expand(8.0)) {
+            let relief = drawn(self.relief, held && cursor.is_over(bounds));
+            relief::draw(renderer, bounds, self.radius, &relief, style.scale_factor as f32);
         }
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
     }
@@ -145,6 +151,18 @@ impl<'a, M: 'a> From<Lift<'a, M>> for Element<'a, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_it_loses_its_shadows_and_keeps_its_line() {
+        use cosmic::iced::{Color, Shadow};
+        let shadow = Shadow { color: Color::BLACK, ..Default::default() };
+        let clear = Color::TRANSPARENT;
+        let relief =
+            Relief { fill: [clear; 3], mid: 0.5, ring: clear, top: clear, bottom: clear, wire: Color::WHITE, shadows: [shadow; 2], lens: None };
+        assert_eq!(drawn(relief, false), relief);
+        assert_eq!(drawn(relief, true), Relief { shadows: Default::default(), ..relief });
+        assert_eq!(drawn(relief, true).wire, Color::WHITE);
+    }
 
     #[test]
     fn it_is_held_from_a_press_on_it_to_the_release() {

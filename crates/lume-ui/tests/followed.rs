@@ -117,3 +117,27 @@ fn the_apps_that_take_an_ink_built_in_are_the_ones_the_log_names() {
         assert_eq!(kept_by.get(path.as_str()).cloned().unwrap_or_default(), named, "{path}: who keeps it, and who the log names");
     }
 }
+
+/// The segmented control of before `shell::segmented` takes constants: the
+/// log says so of each one it takes, while a program still has it.
+#[test]
+fn the_old_segmented_control_is_named_while_a_program_has_it() {
+    const TERMINAL: &str = "in the Terminal";
+    let root = workspace();
+    let read = |f: &std::path::Path| Source::new(&std::fs::read_to_string(f).unwrap()).code;
+    let who: BTreeSet<String> = rust_files(&root)
+        .into_iter()
+        .filter(|f| read(f).contains("lume_ui::segmented("))
+        .map(|f| f.strip_prefix(&root).unwrap().iter().nth(1).unwrap().to_string_lossy().to_string())
+        .collect();
+    assert!(who.iter().all(|w| w == "lume-term"), "the log names only the Terminal: {who:?}");
+    let code = read(&root.join("crates/lume-ui/src/lib.rs"));
+    let taken: BTreeSet<String> = code
+        .split("tokens::segmented::")
+        .skip(1)
+        .map(|rest| rest.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect::<String>())
+        .map(|name| format!("segmented.{}", name.to_lowercase()))
+        .collect();
+    let named: BTreeSet<String> = paths().into_iter().filter(|p| kept(p).is_some_and(|n| n.contains(TERMINAL))).collect();
+    assert_eq!(named, if who.is_empty() { BTreeSet::new() } else { taken });
+}

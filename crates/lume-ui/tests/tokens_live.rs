@@ -61,6 +61,8 @@ fn a_saved_token_reaches_the_screens() {
     assert_eq!(p.danger, Color::from_rgb8(0x11, 0x22, 0x33));
     assert_ne!(p.tokens, first.tokens);
     // What is written on its button is `danger` too, in the set `hoje`.
+    let written = if lume_tokens::values::VISUAL == "hoje" { p.danger } else { first.control.on_danger_solid };
+    assert_eq!(p.control.on_danger_solid, written);
     let control = ControlColors { on_danger_solid: first.control.on_danger_solid, ..p.control };
     assert_eq!(Palette { danger: first.danger, control, tokens: first.tokens, ..p }, first, "nothing else changed");
     assert_eq!(PopupSurface::new(true, 0.9, true), popup);

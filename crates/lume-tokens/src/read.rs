@@ -295,8 +295,13 @@ impl Reader {
         if let Toml::Table(inner) = value
             && !is_value(inner)
         {
-            for (key, value) in inner {
-                self.token(out, &format!("{at}.{key}"), key, value)?;
+            // The values before the tables of them: what is wrong with a
+            // colour is said of it, not of a widget's that takes it.
+            let group = |v: &Toml| v.as_table().is_some_and(|t| !is_value(t));
+            for groups in [false, true] {
+                for (key, value) in inner.iter().filter(|(_, v)| group(v) == groups) {
+                    self.token(out, &format!("{at}.{key}"), key, value)?;
+                }
             }
             return Ok(());
         }
@@ -358,7 +363,28 @@ impl Reader {
         })
     }
 
+    /// The value a colour of the palette has on this side, by its name.
+    fn named(&self, name: &str, mode: Mode) -> Option<(&'static str, Toml)> {
+        let side = match mode {
+            Mode::Dark => "dark",
+            Mode::Light => "light",
+        };
+        self.palette.get(name)?.get(side).cloned().map(|v| (side, v))
+    }
+
     fn paint(&mut self, v: &Toml, mode: Mode) -> Result<Paint> {
+        // Another's name takes it as it is, a mix or an alpha too.
+        if let Toml::String(name) = v
+            && !self.base.contains_key(name)
+            && let Some((side, v)) = self.named(name, mode)
+        {
+            if let Toml::String(s) = &v
+                && self.palette.contains_key(s)
+            {
+                return Err(format!("`{name}` is itself another colour's name"));
+            }
+            return self.paint(&v, mode).map_err(|e| format!("palette.{name}: {side}: {e}"));
+        }
         if let Toml::Table(t) = v {
             if let Some(over) = t.get("over") {
                 only(t, &["over", "with", "amount", "alpha"])?;
@@ -421,21 +447,16 @@ impl Reader {
                     self.used.insert(name.to_string());
                     self.raw(name)
                 }
-                (name, Some(mode)) => {
-                    let side = match mode {
-                        Mode::Dark => "dark",
-                        Mode::Light => "light",
-                    };
-                    match self.palette.get(name).and_then(|v| v.get(side)).cloned() {
-                        // One step only, so that none goes round in circles.
-                        Some(Toml::String(s)) if self.palette.contains_key(&s) => Err(format!("`{name}` is itself another colour's name")),
-                        // What is wrong with it is said by its own name.
-                        Some(v @ (Toml::String(_) | Toml::Array(_))) => {
-                            self.color(&v, Some(mode)).map_err(|e| format!("palette.{name}: {side}: {e}"))
-                        }
-                        _ => Err(format!("no plain colour is called `{name}`")),
+                (name, Some(mode)) => match self.named(name, mode) {
+                    // One step only, so that none goes round in circles.
+                    Some((_, Toml::String(s))) if self.palette.contains_key(&s) => Err(format!("`{name}` is itself another colour's name")),
+                    // What is wrong with it is said by its own name.
+                    Some((side, v @ (Toml::String(_) | Toml::Array(_)))) => {
+                        self.color(&v, Some(mode)).map_err(|e| format!("palette.{name}: {side}: {e}"))
                     }
-                }
+                    Some((side, _)) => Err(format!("palette.{name}: {side}: a mix or an alpha, and only a plain colour is laid over another")),
+                    None => Err(format!("no plain colour is called `{name}`")),
+                },
                 (name, None) => Err(format!("no colour is called `{name}`")),
             },
             _ => Err("not a colour".into()),

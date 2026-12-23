@@ -117,7 +117,8 @@ impl Look {
         let share = set.control.disabled;
         let faded = |c: Color| Color { a: c.a * share, ..c };
         let rest = self.rest.map(faded);
-        Look { rest, hover: rest, pressed: rest, ink: p.off(self.ink, share), raised: false, line: faded(self.line) }
+        // Of lines it has only that of [`around_off`].
+        Look { rest, hover: rest, pressed: rest, ink: p.off(self.ink, share), raised: false, line: Color::TRANSPARENT }
     }
 }
 
@@ -425,6 +426,7 @@ mod tests {
                 assert!((c - want).abs() <= 0.12, "{kind:?} dark {dark}: {c:.2}, drawn {want}");
                 assert!(!l.raised && l.hover == l.rest);
             }
+            assert_eq!(Look::new(Kind::Chosen, &p).off(&set, &p).line.a, 0.0, "one line, not two");
             // On a page it has a hairline then, on glass none.
             let line = around_off(&set, &p);
             assert!((line.wire.a - 0.065).abs() < 1e-3 && line.shadows.iter().all(|s| s.color.a == 0.0));

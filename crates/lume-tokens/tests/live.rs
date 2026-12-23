@@ -100,6 +100,24 @@ mod live {
         assert!(e.contains("text.style.body: `sise` means nothing here"), "{e}");
     }
 
+    /// The controls of `hoje` are the plain button and `danger`, by name.
+    #[test]
+    fn a_colour_named_by_another_may_be_a_mix_or_have_an_alpha() {
+        let of = |tokens: &str| tried(&format!("[tokens]\nvisual = \"hoje\"\n{tokens}")).unwrap().set.palette;
+        let p = of("[tokens.palette.button]\ndark = { over = \"panel\", with = \"white\", amount = 0.2 }\n");
+        assert!(matches!(p.button.dark, Paint::Over { .. }));
+        assert_eq!((p.control.top.dark, p.control.danger_solid.dark), (p.button.dark, p.button.dark));
+        assert_eq!(p.control.top.light, of("").button.light, "the other side stays");
+        let p = of("[tokens.palette.danger]\nlight = { color = \"#112233\", alpha = 0.5 }\n");
+        assert!(matches!(p.danger.light, Paint::Color { opaque, .. } if opaque.a == 0.5));
+        assert_eq!(p.control.on_danger_solid.light, p.danger.light);
+        let p = of("[tokens.palette.button_hover]\ndark = { accent = 1.1 }\n");
+        assert_eq!(p.control.hover.dark, p.button_hover.dark);
+        // One step only.
+        let e = tried("[tokens]\nvisual = \"hoje\"\n[tokens.palette.button]\ndark = \"danger\"\n").unwrap_err();
+        assert!(e.contains("`button` is itself another colour's name"), "{e}");
+    }
+
     /// Each of these brought a program down, or would draw nothing.
     #[test]
     fn a_value_out_of_its_range_is_refused_by_name() {
@@ -147,7 +165,7 @@ mod live {
             ("[tokens.popup_glass]\nopacity = 0.3", "popup_glass: agreed with the compositor"),
         ] {
             let e = tried(text).unwrap_err();
-            assert!(e.contains(says), "{text} said {e}");
+            assert!(e.starts_with(says) || !says.starts_with("palette.") && e.contains(says), "{text} said {e}");
         }
         assert!(tried("[tokens\n").is_err());
     }
