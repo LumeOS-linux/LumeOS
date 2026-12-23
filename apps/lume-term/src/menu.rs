@@ -742,6 +742,21 @@ fn step_menu_frame(
     None
 }
 
+/// What becomes of the menu's popup when the window it is on changes size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuMove {
+    Follow(window::Id),
+    Drop(window::Id),
+}
+
+/// Open, the popup follows the window. Parked, it is let go: moved, it would
+/// be drawn again, and the compositor sends an invisible surface one frame a
+/// second. The draw waits for it, and the whole window with it. The next
+/// pointer over `⋯` makes another ([`App::menu_prewarm`]).
+fn menu_popup_after_resize(menu: bool, menu_popup: &mut Option<window::Id>) -> Option<MenuMove> {
+    if menu { (*menu_popup).map(MenuMove::Follow) } else { menu_popup.take().map(MenuMove::Drop) }
+}
+
 impl App {
     pub(crate) fn menu_shape(&self) -> Shape {
         let tabs = self.pane_model.active().map_or(0, |tabs| tabs.iter().count());
@@ -815,9 +830,17 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
-        let shape = self.menu_shape();
-        reposition_popup_task(popup_id, self.win_size, shape, self.core.window.is_maximized)
+    pub(crate) fn menu_popup_resized(&mut self) -> Task<Message> {
+        match menu_popup_after_resize(self.menu, &mut self.menu_popup) {
+            Some(MenuMove::Follow(id)) => {
+                reposition_popup_task(id, self.win_size, self.menu_shape(), self.core.window.is_maximized)
+            }
+            Some(MenuMove::Drop(id)) => {
+                self.menu_popup_ready = false;
+                cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(id)
+            }
+            None => Task::none(),
+        }
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
@@ -835,7 +858,7 @@ impl App {
             }
             if self.menu_popup_maximized != self.core.window.is_maximized {
                 self.menu_popup_maximized = self.core.window.is_maximized;
-                let reposition = reposition_popup_task(old_id, self.win_size, shape, self.menu_popup_maximized);
+                let reposition = self.menu_popup_resized();
                 if self.menu_active() {
                     let card_zone = popup_card_zone(self.win_size, shape, self.menu_popup_maximized);
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
@@ -1725,6 +1748,18 @@ mod tests {
         assert_eq!(parked.opacity, Some(0.0));
         let opening_start = menu_surface_look(Some(lume_ui::Anim::open(OPEN_MS)), ONE, place);
         assert!(opening_start.opacity.is_some_and(|o| o > 0.0));
+    }
+
+    #[test]
+    fn a_resize_takes_the_open_menu_along_and_lets_the_parked_one_go() {
+        let id = window::Id::unique();
+        let mut popup = Some(id);
+        assert_eq!(menu_popup_after_resize(true, &mut popup), Some(MenuMove::Follow(id)));
+        assert_eq!(popup, Some(id));
+        // Gone at the first size of a drag, and none left for the next ones.
+        assert_eq!(menu_popup_after_resize(false, &mut popup), Some(MenuMove::Drop(id)));
+        assert_eq!(popup, None, "the next pointer over the button makes another");
+        assert_eq!(menu_popup_after_resize(false, &mut popup), None);
     }
 
     #[test]
