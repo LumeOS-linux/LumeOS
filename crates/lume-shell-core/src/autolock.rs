@@ -29,13 +29,15 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use tokio::sync::watch;
 
-/// How long lume-idle may be away before the notification.
-/// Past the restarter's 30 s pause after five falls in a minute, so that one
-/// does not flash it either.
+/// How long lume-idle may be away before the notification: past the
+/// restarter's five quick restarts (1 s each). Its sixth fall in a minute (30 s
+/// pause, then one every 30 s until it lasts a minute) is the loop, said.
 pub const ABSENT_FOR: Duration = Duration::from_secs(35);
-/// Alive this long in a row before it counts as back.
-pub const STAYS: Duration = Duration::from_secs(10);
-/// Looking again soon: a notice that could not be sent.
+/// Alive this long in a row before it counts as back: as long as the
+/// restarter's own (`_KEEP_UP`), so one that lives a while and falls again
+/// keeps the count going.
+pub const STAYS: Duration = Duration::from_secs(60);
+/// Looking again soon: a notice that could not be sent, the first time.
 const RETRY: Duration = Duration::from_secs(5);
 /// Looking again now and then while nothing is to be said (the lock off,
 /// kept awake, or said already: then Always Active may close it).
@@ -89,6 +91,8 @@ pub struct Watch {
     said: bool,
     /// The notification on screen or in the list (its id).
     shown: Option<u32>,
+    /// Sends that failed in a row (the first one is logged).
+    fails: u32,
 }
 
 impl Watch {
@@ -108,7 +112,9 @@ impl Watch {
         self.alive_since = None;
         let since = *self.gone_since.get_or_insert(now);
         if !wanted.warns() {
-            // Kept awake on purpose, or the lock turned off: nothing to say.
+            // Kept awake on purpose, or the lock turned off: nothing to say,
+            // and said again once that ends with lume-idle still away.
+            self.said = false;
             return self.close();
         }
         if self.said || now.saturating_duration_since(since) < ABSENT_FOR {
@@ -131,11 +137,21 @@ impl Watch {
     /// The notification went out with this id.
     pub fn shown(&mut self, id: u32) {
         self.shown = Some(id);
+        self.fails = 0;
     }
 
-    /// The notification could not be sent: tried again at the next look.
-    pub fn unsay(&mut self) {
+    /// The notification could not be sent: tried again at the next look (5 s
+    /// the first time, then 60 s). Returns whether it is the first failure of
+    /// a row: the one worth a line in the log.
+    pub fn unsay(&mut self) -> bool {
         self.said = false;
+        self.fails += 1;
+        self.fails == 1
+    }
+
+    /// Whether the last send failed: the next one is a retry, not logged again.
+    pub fn retrying(&self) -> bool {
+        self.fails > 0
     }
 
     /// When to look again with nothing else happening: never while lume-idle
@@ -150,7 +166,11 @@ impl Watch {
             return Some(LOOK_AGAIN);
         }
         let left = (gone + ABSENT_FOR).saturating_duration_since(now);
-        Some(if left.is_zero() { RETRY } else { left })
+        Some(match (left.is_zero(), self.fails) {
+            (false, _) => left,
+            (true, 0 | 1) => RETRY,
+            (true, _) => LOOK_AGAIN,
+        })
     }
 }
 
@@ -192,10 +212,16 @@ async fn run() {
         match w.step(alive, wanted, Instant::now(), lume_settings_core::power::lume_idle_running) {
             Act::Nothing => {}
             Act::Show => {
-                log::warn!("autolock: lume-idle away for {}s: the screen will not lock by itself", ABSENT_FOR.as_secs());
+                if !w.retrying() {
+                    log::warn!("autolock: lume-idle away for {}s: the screen will not lock by itself", ABSENT_FOR.as_secs());
+                }
                 match notify(&conn).await {
-                    Some(id) => w.shown(id),
-                    None => w.unsay(),
+                    Ok(id) => w.shown(id),
+                    Err(err) => {
+                        if w.unsay() {
+                            log::warn!("autolock: Notify failed: {err} (tried again, quietly, until it goes)");
+                        }
+                    }
                 }
             }
             Act::Close(id) => close(&conn, id).await,
@@ -254,7 +280,7 @@ async fn idle_inhibited() -> bool {
     mgr.get_property::<String>("BlockInhibited").await.is_ok_and(|w| w.split(':').any(|k| k == "idle"))
 }
 
-async fn notify(conn: &zbus::Connection) -> Option<u32> {
+async fn notify(conn: &zbus::Connection) -> zbus::Result<u32> {
     let mut hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
     hints.insert("urgency", zbus::zvariant::Value::from(1u8));
     hints.insert("suppress-sound", zbus::zvariant::Value::from(true));
@@ -268,13 +294,7 @@ async fn notify(conn: &zbus::Connection) -> Option<u32> {
             &("System", 0u32, "system-lock-screen", SUMMARY, BODY, actions, hints, -1i32),
         )
         .await;
-    match reply.and_then(|m| m.body().deserialize::<u32>()) {
-        Ok(id) => Some(id),
-        Err(err) => {
-            log::warn!("autolock: Notify failed: {err}");
-            None
-        }
-    }
+    reply.and_then(|m| m.body().deserialize::<u32>())
 }
 
 async fn close(conn: &zbus::Connection, id: u32) {
@@ -303,8 +323,8 @@ mod tests {
         assert_eq!(w.next_look(ON, t), None, "steady: nothing looked at");
         assert_eq!(w.step(false, ON, t, none), Act::Nothing);
         assert_eq!(w.step(true, ON, t + 2 * S, none), Act::Nothing);
-        assert_eq!(w.step(true, ON, t + 12 * S, none), Act::Nothing, "back after STAYS");
-        assert_eq!(w.next_look(ON, t + 12 * S), None);
+        assert_eq!(w.step(true, ON, t + 2 * S + STAYS, none), Act::Nothing, "back after STAYS");
+        assert_eq!(w.next_look(ON, t + 2 * S + STAYS), None);
         assert_eq!(w.step(true, ON, t + ABSENT_FOR * 3, none), Act::Nothing);
     }
 
@@ -351,6 +371,62 @@ mod tests {
             }
         }
         assert_eq!((shows, closes), (1, 0));
+    }
+
+    /// One that lives a while (30 s) between falls: not back, the count goes on, said once.
+    /// With 10 s to count as back (7612555e) it was reset at every fall and never said.
+    #[test]
+    fn a_lume_idle_living_a_while_between_falls_is_said() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let mut shows = 0;
+        for i in 0..10u32 {
+            let at = t + Duration::from_secs(35) * i;
+            for (alive, dt) in [(false, 0), (true, 5), (true, 34)] {
+                if let Act::Show = w.step(alive, ON, at + Duration::from_secs(dt), none) {
+                    shows += 1;
+                    w.shown(1);
+                }
+            }
+        }
+        assert!(STAYS >= Duration::from_secs(60));
+        assert_eq!(shows, 1);
+    }
+
+    /// Closed because a video or Always Active kept the screen awake: said again once that
+    /// ends, lume-idle still away. Before, the absence stayed «said» and nothing came back.
+    #[test]
+    fn a_notice_closed_by_a_video_comes_back_after_it() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let awake = Wanted { kept_awake: true, ..ON };
+        w.step(false, ON, t, none);
+        assert_eq!(w.step(false, ON, t + ABSENT_FOR, none), Act::Show);
+        w.shown(3);
+        assert_eq!(w.step(false, awake, t + ABSENT_FOR * 2, none), Act::Close(3));
+        assert_eq!(w.step(false, awake, t + ABSENT_FOR * 3, none), Act::Nothing);
+        assert_eq!(w.next_look(awake, t + ABSENT_FOR * 3), Some(LOOK_AGAIN));
+        assert_eq!(w.step(false, ON, t + ABSENT_FOR * 4, none), Act::Show, "the video ended");
+    }
+
+    /// Sends that fail: 5 s, then 60 s apart, one log line per row; a send that works starts over.
+    /// Before, every 5 s without end, each one logged.
+    #[test]
+    fn failed_sends_back_off_and_log_once() {
+        let t = Instant::now();
+        let mut w = Watch::default();
+        w.step(false, ON, t, none);
+        assert_eq!(w.step(false, ON, t + ABSENT_FOR, none), Act::Show);
+        assert!(!w.retrying());
+        assert!(w.unsay(), "the first failure is logged");
+        assert_eq!(w.next_look(ON, t + ABSENT_FOR), Some(RETRY));
+        assert_eq!(w.step(false, ON, t + ABSENT_FOR + RETRY, none), Act::Show);
+        assert!(w.retrying());
+        assert!(!w.unsay(), "the next ones are not");
+        assert_eq!(w.next_look(ON, t + ABSENT_FOR + RETRY), Some(LOOK_AGAIN));
+        assert_eq!(w.step(false, ON, t + ABSENT_FOR + RETRY + LOOK_AGAIN, none), Act::Show);
+        w.shown(9);
+        assert!(!w.retrying());
     }
 
     /// Back and gone again after it stayed: a new absence, said again after its own ABSENT_FOR.
@@ -438,6 +514,63 @@ mod tests {
             w.step(false, other, t, none);
             assert_eq!(w.step(false, other, t + ABSENT_FOR * 10, none), Act::Nothing);
         }
+    }
+
+    /// lume-idle's life as the restarter makes it: `falls` falls, `life` alive each time,
+    /// 1 s before each of the first five restarts, 30 s after; then alive for good.
+    /// Looks at every change and when `next_look` says, as `run` does. Returns (shown, closed).
+    fn restarter(falls: u32, life: Duration) -> (u32, u32) {
+        let mut changes = Vec::new();
+        let mut at = Duration::ZERO;
+        for n in 1..=falls {
+            changes.push((at, false));
+            at += if n <= 5 { S } else { 30 * S } + Duration::from_millis(100);
+            changes.push((at, true));
+            at += life;
+        }
+        let t = Instant::now();
+        let mut w = Watch::default();
+        let (mut shown, mut closed) = (0, 0);
+        let mut alive = true;
+        let mut now = Duration::ZERO;
+        let mut next = changes.into_iter().peekable();
+        while now < at + 10 * STAYS {
+            let look = w.next_look(ON, t + now).map(|d| now + d);
+            match (next.peek().copied(), look) {
+                (Some((c, a)), l) if l.is_none_or(|l| c <= l) => {
+                    next.next();
+                    (now, alive) = (c, a);
+                }
+                (_, Some(l)) => now = l,
+                (_, None) => break,
+            }
+            match w.step(alive, ON, t + now, none) {
+                Act::Show => {
+                    shown += 1;
+                    w.shown(1);
+                }
+                Act::Close(_) => closed += 1,
+                Act::Nothing => {}
+            }
+        }
+        (shown, closed)
+    }
+
+    /// The restarter bringing it back, up to its five quick restarts in a row: nothing said.
+    #[test]
+    fn the_restarter_bringing_it_back_says_nothing() {
+        for falls in 1..=5 {
+            for life in [Duration::ZERO, Duration::from_millis(300), 3 * S] {
+                assert_eq!(restarter(falls, life), (0, 0), "{falls} falls, {life:?} alive");
+            }
+        }
+    }
+
+    /// A sixth fall in a minute (the restarter's 30 s pause): said once, closed once it stayed.
+    #[test]
+    fn the_restarters_pause_is_said_and_closed() {
+        assert_eq!(restarter(6, Duration::from_millis(300)), (1, 1));
+        assert_eq!(restarter(9, Duration::from_millis(300)), (1, 1));
     }
 
     /// Past the restarter's longest pause (30 s after five falls in a minute).
