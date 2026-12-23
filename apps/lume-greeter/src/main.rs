@@ -20,6 +20,9 @@ mod assets;
 mod greetd;
 #[path = "../../lume-lock/src/layout.rs"]
 mod layout;
+mod login;
+#[path = "../../lume-lock/src/nevoa.rs"]
+mod nevoa;
 mod power;
 mod sessions;
 #[path = "../../lume-lock/src/style.rs"]
@@ -58,7 +61,7 @@ use cosmic::iced::{
 };
 use cosmic::widget::{self, button, container, image, svg, text};
 use cosmic::{Application, Element, executor};
-use lume_ui::palette::PopupGlass;
+use lume_ui::palette::{Palette, PopupGlass};
 use lume_ui::relief::{Relief, relief};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -72,6 +75,8 @@ const APP_ID: &str = "dev.lumeos.Greeter";
 const BACKDROP_NAMESPACE: &str = "lume-greeter";
 /// The popups' material, as every `lume_*_popover`.
 const CONTROLS_NAMESPACE: &str = "lume_greeter_popover";
+/// The same in the visual `nevoa`, whose sheets are solid: no glass.
+const SHEETS_NAMESPACE: &str = "lume-greeter-sheets";
 
 /// The card's opacity and the glass's tone: what the owner chose for the
 /// popups (22/12), always on the dark glass, since the text here is white
@@ -280,7 +285,8 @@ enum Message {
     SurfaceSized(window::Id, Size),
     OutputCreated(WlOutput),
     OutputRemoved(WlOutput),
-    WallpaperLoaded(usize, Option<image::Handle>),
+    /// The picture, and how light it is behind the clock.
+    WallpaperLoaded(usize, Option<(image::Handle, f32)>),
     AvatarLoaded(usize, Option<image::Handle>),
     Ready,
     WallpaperLate,
@@ -308,6 +314,9 @@ struct GreeterApp {
     selected_user: usize,
     avatar: Option<image::Handle>,
     wallpaper: Option<image::Handle>,
+    /// Of the visual `nevoa`, and `None` in today's, which has colours of its own.
+    look: Option<Palette>,
+    wall_dark: bool,
     sessions: Vec<SessionEntry>,
     selected_session: usize,
     session_menu_open: bool,
@@ -383,15 +392,17 @@ impl GreeterApp {
             async move {
                 tokio::task::spawn_blocking(move || {
                     let path = assets::wallpaper_for(cli.as_deref(), &name)?;
-                    wallpaper::load_wallpaper_image(&path, wallpaper::MAX_WALLPAPER_DIMENSION)
+                    let picture = wallpaper::load_wallpaper_image(&path, wallpaper::MAX_WALLPAPER_DIMENSION)?;
+                    let light = nevoa::light_behind_clock(picture.width, picture.height, &picture.rgba);
+                    Some((picture, light))
                 })
                 .await
                 .ok()
                 .flatten()
             },
             move |img| {
-                let handle = img.map(|d| image::Handle::from_rgba(d.width, d.height, d.rgba));
-                cosmic::Action::App(Message::WallpaperLoaded(who, handle))
+                let loaded = img.map(|(d, light)| (image::Handle::from_rgba(d.width, d.height, d.rgba), light));
+                cosmic::Action::App(Message::WallpaperLoaded(who, loaded))
             },
         );
         let avatar = Task::perform(
@@ -476,7 +487,8 @@ impl GreeterApp {
         let id = window::Id::unique();
         target.controls = Some(id);
         target.size = None;
-        let show = layer(id, &target.output, Layer::Overlay, CONTROLS_NAMESPACE, KeyboardInteractivity::Exclusive);
+        let namespace = if self.look.is_some() { SHEETS_NAMESPACE } else { CONTROLS_NAMESPACE };
+        let show = layer(id, &target.output, Layer::Overlay, namespace, KeyboardInteractivity::Exclusive);
         let before = self.active.replace(oid);
         if let Some(m) = before.and_then(|o| self.monitors.get_mut(&o)) {
             self.old_controls = m.controls.take();
@@ -513,6 +525,9 @@ impl GreeterApp {
 
     /// Tells lume-comp where the glass is.
     fn sync_glass(&self) -> Task<Message> {
+        if self.look.is_some() {
+            return Task::none();
+        }
         let Some(m) = self.active.as_ref().and_then(|o| self.monitors.get(o)) else {
             return Task::none();
         };
@@ -571,6 +586,9 @@ impl GreeterApp {
     // ---- views ----
 
     fn view_backdrop(&self, active: bool) -> Element<'_, Message> {
+        if let Some(look) = self.look {
+            return login::backdrop(self, look, active);
+        }
         let wall: Element<'_, Message> = match &self.wallpaper {
             Some(handle) => image(handle.clone())
                 .width(Length::Fill)
@@ -628,6 +646,9 @@ impl GreeterApp {
     fn view_controls(&self) -> Element<'_, Message> {
         if self.leaving {
             return widget::Space::new().width(Length::Fill).height(Length::Fill).into();
+        }
+        if let Some(look) = self.look {
+            return login::controls(self, look);
         }
         let mut layers: Vec<Element<'_, Message>> = vec![
             placed(self.view_status(), Horizontal::Right, Vertical::Top, Padding { top: 16.0, right: 22.0, ..Padding::ZERO }),
@@ -728,24 +749,28 @@ impl GreeterApp {
         .into()
     }
 
-    fn view_password(&self) -> Element<'_, Message> {
+    /// The password field, in either visual, without its looks.
+    fn password_input(&self) -> widget::TextInput<'_, Message> {
         let busy = self.authenticating;
-        let mut input = widget::TextInput::new(if busy { "Verifying…" } else { "Enter Password" }, self.password.as_str())
+        let input = widget::TextInput::new(if busy { "Verifying…" } else { "Enter Password" }, self.password.as_str())
             .id(PASSWORD_INPUT_ID.clone())
             .password()
-            .width(Length::Fill)
-            .size(14.5)
-            .padding([8, 12])
-            .style(frosted_input_style());
-        if !busy {
-            input = input
-                .on_input(|v| Message::PasswordChanged(Typed(Zeroizing::new(v))))
-                .on_paste(|mut v| {
-                    v.zeroize();
-                    Message::PasteRefused
-                })
-                .on_submit(|_| Message::Submit);
+            .width(Length::Fill);
+        if busy {
+            return input;
         }
+        input
+            .on_input(|v| Message::PasswordChanged(Typed(Zeroizing::new(v))))
+            .on_paste(|mut v| {
+                v.zeroize();
+                Message::PasteRefused
+            })
+            .on_submit(|_| Message::Submit)
+    }
+
+    fn view_password(&self) -> Element<'_, Message> {
+        let busy = self.authenticating;
+        let input = self.password_input().size(14.5).padding([8, 12]).style(frosted_input_style());
         let mut items: Vec<Element<'_, Message>> = vec![input.into()];
         if let Some(l) = &self.layout {
             items.push(text(l.as_str()).size(11.0).font(semibold_font()).class(white_text(0.75)).into());
@@ -955,6 +980,8 @@ impl Application for GreeterApp {
             selected_user,
             avatar: None,
             wallpaper: None,
+            look: nevoa::on().then(nevoa::look),
+            wall_dark: true,
             sessions,
             selected_session,
             session_menu_open: false,
@@ -1153,9 +1180,10 @@ impl Application for GreeterApp {
             },
             Message::OutputCreated(_) => {}
             Message::OutputRemoved(output) => return self.remove_output(&output),
-            Message::WallpaperLoaded(who, handle) => {
-                if who == self.selected_user && handle.is_some() {
-                    self.wallpaper = handle;
+            Message::WallpaperLoaded(who, loaded) => {
+                if let Some((handle, light)) = loaded.filter(|_| who == self.selected_user) {
+                    self.wallpaper = Some(handle);
+                    self.wall_dark = nevoa::wall_is_dark(Some(light));
                 }
                 return self.show_waiting();
             }
