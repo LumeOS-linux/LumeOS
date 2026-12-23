@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn the_keys_fill_the_window() {
-        let bar = set().window.bar_h;
+        let bar = set().window.bar_h_tools;
         // The bar of the set built in, which may not be this one's.
         let tall = |h: f32| h - bar + window::height();
         for n in [BASIC_COLS, SCIENTIFIC_COLS] {

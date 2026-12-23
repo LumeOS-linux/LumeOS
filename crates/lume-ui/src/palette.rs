@@ -345,6 +345,9 @@ pub struct PictureColors {
     pub plate: Color,
     pub button: Color,
     pub ink: Color,
+    /// Under what is chosen on the wallpaper, and the line round it.
+    pub chosen: Color,
+    pub chosen_line: Color,
 }
 
 /// On the bar, over the wallpaper.
@@ -376,8 +379,14 @@ pub struct AvatarColors {
 pub struct WindowColors {
     /// Opaque: the page, and the bar.
     pub page: Color,
-    /// A button's disc when pressed; the one that closes under the pointer
-    /// and pressed, and its × then.
+    /// A button's disc: at rest, under the pointer, pressed, and at rest in a
+    /// window that has not the focus.
+    pub disc: Color,
+    pub disc_hover: Color,
+    pub disc_pressed: Color,
+    pub disc_off: Color,
+    /// Of an app's own control in the bar, pressed; the disc of the one that
+    /// closes under the pointer and pressed, and its × then.
     pub pressed: Color,
     pub close_hover: Color,
     pub close_pressed: Color,
@@ -575,6 +584,10 @@ impl Palette {
             },
             window: WindowColors {
                 page: paint(values.window.page),
+                disc: paint(values.window.disc),
+                disc_hover: paint(values.window.disc_hover),
+                disc_pressed: paint(values.window.disc_pressed),
+                disc_off: paint(values.window.disc_off),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -611,6 +624,8 @@ impl Palette {
                 plate: paint(values.picture.plate),
                 button: paint(values.picture.button),
                 ink: paint(values.picture.ink),
+                chosen: paint(values.picture.chosen),
+                chosen_line: paint(values.picture.chosen_line),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
@@ -1458,8 +1473,11 @@ impl Palette {
         for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
             *plate = was.weakened(*plate, READS);
         }
-        // Only a glyph is on this one.
-        self.window.pressed = was.weakened(self.window.pressed, SEEN);
+        // Only a glyph is on these.
+        let w = &mut self.window;
+        for plate in [&mut w.pressed, &mut w.disc, &mut w.disc_hover, &mut w.disc_pressed, &mut w.disc_off] {
+            *plate = was.weakened(*plate, SEEN);
+        }
         let plain = |ink: Color| was.on_plates(ink, grounds, READS, false);
         self.fg_subtle = plain(self.fg_subtle);
         self.control.ink_3 = plain(self.control.ink_3);
@@ -1728,6 +1746,10 @@ impl Palette {
             pressed: p.button_pressed,
             fill: g.hover,
             fill_2: g.pressed,
+            row_on: p.button,
+            row_on_hover: p.button_hover,
+            row_on_pressed: p.button_pressed,
+            thumb: p.button,
             ink_3: g.fg_subtle,
             danger_solid: red(self.control.danger_solid, self.button, p.button),
             danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
@@ -1877,6 +1899,11 @@ mod popup_material {
     /// At the factory's opacity none has to go that far.
     #[test]
     fn in_nevoa_every_ink_of_a_popup_reads_over_what_may_be_behind() {
+        // How dark and how light a sheet may get is agreed with lume-comp, and
+        // is of the set both were built with.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
         let behind = [0xFFFFFF, 0x000000, 0xB0522D, 0x2D5FB0, 0xE8C070, 0x808080_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
         for dark in [false, true] {

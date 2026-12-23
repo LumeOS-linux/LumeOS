@@ -12,10 +12,10 @@
 //! with a compositor that has no glass for windows
 //! ([`crate::tone::window_glass_confirmed`]).
 //!
-//! In `nevoa` the bar along the top (`shell::window`) is of the same glass, one
-//! sheet with the sidebar: [`declare`] has both, [`declare_bar`] the bar of a
-//! window without one, and [`sheet`] is what either is drawn on, once. Where
-//! nothing is chosen it is as clear as the popups are.
+//! In `nevoa` the sidebar goes to the top of the window, under the beginning of
+//! its bar (`shell::window`); the rest of the bar is of the page, and solid.
+//! [`sheet`] is what the sidebar is drawn on, once. Where nothing is chosen it
+//! is as clear as the popups are.
 //!
 //! One sidebar per process. The app's `view` draws it ([`plate`]) and declares
 //! it ([`declare`]) from the same state, so the compositor has the blur and the
@@ -79,11 +79,11 @@ struct Sidebar {
     app_id: Option<&'static str>,
     opacity: Opacity,
     fullscreen: bool,
-    /// The bar is in what was declared, for a window focused or not.
-    bar: Option<bool>,
+    /// One was declared in `nevoa`, for a window focused or not.
+    declared: Option<bool>,
 }
 
-static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false, bar: None });
+static SIDEBAR: Mutex<Sidebar> = Mutex::new(Sidebar { app_id: None, opacity: Opacity::SOLID, fullscreen: false, declared: None });
 
 fn sidebar() -> std::sync::MutexGuard<'static, Sidebar> {
     SIDEBAR.lock().unwrap_or_else(PoisonError::into_inner)
@@ -158,33 +158,30 @@ pub fn alpha(focused: bool) -> f32 {
 /// Farther than any window reaches, and far from overflowing.
 const FAR: f32 = 32767.0;
 
-/// Tells the compositor of the sidebar, `width` wide, with the next frame; in
-/// `nevoa`, of the bar over it and the page too. From the `view` that draws
-/// it, before the bar is made.
+/// Tells the compositor of the sidebar, `width` wide and as tall as the
+/// window, with the next frame. From the `view` that draws it, before the bar
+/// is made.
 pub fn declare(id: window::Id, width: f32, focused: bool) {
-    let t = &tokens::now();
-    if t.nevoa() {
-        sidebar().bar = Some(focused);
-        return set_glass(id, (alpha(focused) < 1.0).then(|| regions_with_bar(width, t.window.bar_h, t.window.page_radius)));
+    if tokens::now().nevoa() {
+        sidebar().declared = Some(focused);
     }
     set_glass(id, (alpha(focused) < 1.0).then(|| regions(width)));
 }
 
-/// The same of a window with a bar (`shell::window`) and no sidebar. In
-/// `hoje` its bar is solid and nothing is asked for.
-pub fn declare_bar(id: window::Id, focused: bool) {
-    let t = tokens::now();
-    if t.nevoa() {
-        sidebar().bar = Some(focused);
-        set_glass(id, (alpha(focused) < 1.0).then(|| regions_top(t.window.bar_h)));
+/// The same of a window with a bar (`shell::window`) and no sidebar: nothing
+/// of it is glass.
+pub fn declare_bar(id: window::Id, _focused: bool) {
+    if tokens::now().nevoa() {
+        sidebar().declared = None;
+        set_glass(id, None);
     }
 }
 
-/// In `nevoa`, what the bar and the sidebar are drawn on: the sheet's gray, as
-/// clear as they are now; solid where the glass is not, or was not declared.
-/// One layer of it under each: two would be darker.
+/// In `nevoa`, what the sidebar is drawn on: the sheet's gray, as clear as it
+/// is now; solid where the glass is not, or was not declared. One layer of it
+/// under each part: two would be darker.
 pub fn sheet(palette: &Palette, focused: bool) -> Color {
-    let opacity = if sidebar().bar.is_some() { alpha(focused) } else { 1.0 };
+    let opacity = if sidebar().declared.is_some() { alpha(focused) } else { 1.0 };
     if opacity >= 1.0 {
         return palette.sheet.solid;
     }
@@ -194,13 +191,12 @@ pub fn sheet(palette: &Palette, focused: bool) -> Color {
 
 /// [`sheet`] of the window as it was last declared.
 pub(crate) fn sheet_declared(palette: &Palette) -> Color {
-    let focused = sidebar().bar.unwrap_or(true);
+    let focused = sidebar().declared.unwrap_or(true);
     sheet(palette, focused)
 }
 
-/// The palette to write with on the window's bar and side, as clear as they
-/// are now. What `shell::side`, `shell::window` and `shell::tabs` draw takes it
-/// by itself; an app's own words there, and a `shell::field`, are given it.
+/// The palette to write with on the window's side, as clear as it is now.
+/// What `shell::side` draws takes it by itself; an app's own words there, and a `shell::field`, are given it.
 /// `palette` itself where they are solid, and in `hoje`.
 ///
 /// For what is written there and nothing else: its `card.bg` is the glass's, and
@@ -224,24 +220,7 @@ pub(crate) fn over_glass(palette: &Palette, tint: Color) -> Palette {
     made
 }
 
-/// The bar, `bar` high, and the sidebar in one piece; and the page, but for
-/// its corner by them, `corner` round, through which they are seen.
-fn regions_with_bar(width: f32, bar: f32, corner: f32) -> Glass {
-    let (width, bar, corner) = (width.ceil(), bar.ceil(), corner.ceil());
-    Glass {
-        blur: vec![
-            Rectangle { x: 0.0, y: 0.0, width: FAR, height: bar },
-            Rectangle { x: 0.0, y: bar, width, height: FAR },
-            Rectangle { x: width, y: bar, width: corner, height: corner },
-        ],
-        opaque: vec![
-            Rectangle { x: width + corner, y: bar, width: FAR, height: corner },
-            Rectangle { x: width, y: bar + corner, width: FAR, height: FAR },
-        ],
-    }
-}
-
-/// The same of a toolbar, `height` high along the window's top.
+/// The glass of a toolbar, `height` high along the window's top.
 pub fn declare_top(id: window::Id, height: f32, focused: bool) {
     set_glass(id, (alpha(focused) < 1.0).then(|| regions_top(height)));
 }
@@ -328,21 +307,6 @@ mod tests {
         let solid = json!([{"class": FILES, "active": 1, "inactive": 1}]);
         assert_eq!(of(json!({"hypr_decorations": every, "opacity_exceptions": solid})), Opacity::SOLID);
         assert_eq!(of(json!({"blur_enabled": false})), Opacity::SOLID);
-    }
-
-    /// Every point of the window is of the glass or opaque, never both.
-    #[test]
-    fn the_bar_and_the_sidebar_are_one_glass() {
-        let Glass { blur, opaque } = regions_with_bar(247.6, 40.0, 16.0);
-        let within = |of: &[Rectangle], x: f32, y: f32| {
-            of.iter().filter(|r| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height).count()
-        };
-        for x in [0.0, 100.0, 247.0, 248.0, 263.0, 264.0, 900.0] {
-            for y in [0.0, 39.0, 40.0, 55.0, 56.0, 700.0] {
-                let glass = y < 40.0 || x < 248.0 || (x < 264.0 && y < 56.0);
-                assert_eq!((within(&blur, x, y), within(&opaque, x, y)), if glass { (1, 0) } else { (0, 1) }, "{x}, {y}");
-            }
-        }
     }
 
     /// In the four opacities it was asked for, on the worst there is behind it:
@@ -460,12 +424,14 @@ mod tests {
         assert_eq!(sheet(&p, true), p.sheet.solid, "not declared");
         declare(id, 215.6, true);
         if tokens::now().nevoa() {
-            assert_eq!(glass(id), Some(regions_with_bar(215.6, tokens::window::BAR_H, tokens::window::PAGE_RADIUS)));
             assert_eq!((sheet(&p, true).a, sheet(&p, false)), (0.7, p.sheet.solid));
             assert_eq!(sheet_declared(&p), sheet(&p, true));
-        } else {
-            assert_eq!(glass(id), Some(regions(215.6)));
+            // The bar of a window without one is the page's.
+            declare_bar(id, true);
+            assert_eq!((glass(id), on_glass(&p)), (None, p));
+            declare(id, 215.6, true);
         }
+        assert_eq!(glass(id), Some(regions(215.6)));
         assert_eq!(plate(Color::WHITE, true).a, 0.7);
         // Solid without the focus, and in full screen: nothing is asked for.
         declare(id, 215.6, false);
@@ -477,6 +443,6 @@ mod tests {
         declare(id, 215.6, true);
         assert!(glass(id).is_some());
         sidebar().opacity = Opacity::SOLID;
-        sidebar().bar = None;
+        sidebar().declared = None;
     }
 }
