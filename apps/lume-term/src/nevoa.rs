@@ -762,6 +762,15 @@ fn tile<'a>(content: Element<'a, Message>, selected: bool, press: Option<Message
     .view()
 }
 
+/// The preferences' `card` in the middle of the window. It comes from a little
+/// under its place, over what dims the window, which stays where it is.
+fn prefs_place<'a>(card: impl Into<Element<'a, Message>>, shown: f32) -> Element<'a, Message> {
+    let card = container(card).max_width(PREFS_W).max_height(PREFS_H);
+    // One container alone round it: the card fills what it is given, so that
+    // a second one would be as wide as the window, with the card at its left.
+    container(lume_ui::appear(card, shown, 8.0, 0.96)).padding(22).center_x(Length::Fill).center_y(Length::Fill).into()
+}
+
 /// One of the font's symbols, for a button: as heavy as the menus' own.
 fn glyph<'a>(of: Symbol, size: f32) -> text::Text<'a> {
     symbol(of, size, Style::Row.weight())
@@ -797,12 +806,8 @@ impl App {
         let content = widget::column::with_children(vec![head.into(), rule(&p), body.into()]).height(Length::Fill);
         let card: Element<'_, Message> = sheet::sheet(p, |_| content).width(Length::Fill).view();
         let card = widget::mouse_area(card).on_press(send(PrefsMsg::Nop));
-        let card = container(card).max_width(PREFS_W).max_height(PREFS_H);
-        // It comes from a little under its place, over what dims the window,
-        // which stays where it is.
-        let card = container(container(lume_ui::appear(card, shown, 8.0, 0.96)).padding(22)).center_x(Length::Fill).center_y(Length::Fill);
         let under = dialog::scrim(widget::Space::new(), Some(send(PrefsMsg::Close)), p);
-        iced::widget::Stack::with_children(vec![lume_ui::appear(under, shown, 0.0, 1.0), card.into()]).into()
+        iced::widget::Stack::with_children(vec![lume_ui::appear(under, shown, 0.0, 1.0), prefs_place(card, shown)]).into()
     }
 
     fn nevoa_appearance(&self, p: &Palette) -> Element<'_, Message> {
@@ -1020,6 +1025,24 @@ mod tests {
             let more = More { theme: AppTheme::System, shape, maximized: false, zoom: 100, focused: None };
             let menu = more_menu(&config, more, Palette::current());
             assert!((menu.height() - menu_height(shape)).abs() < 0.01, "{shape:?}: {} and {}", menu.height(), menu_height(shape));
+        }
+    }
+
+    #[test]
+    fn the_preferences_are_in_the_middle_of_the_window() {
+        use cosmic::iced::advanced::renderer::Headless;
+
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = iced::futures::executor::block_on(new).expect("tiny-skia");
+        for (window, card) in [
+            (Size::new(1024.0, 768.0), Rectangle { x: 172.0, y: 22.0, width: 680.0, height: 724.0 }),
+            (Size::new(1600.0, 1000.0), Rectangle { x: 460.0, y: 120.0, width: 680.0, height: 760.0 }),
+            (Size::new(500.0, 400.0), Rectangle { x: 22.0, y: 22.0, width: 456.0, height: 356.0 }),
+        ] {
+            let mut placed = prefs_place(widget::Space::new().width(Length::Fill).height(Length::Fill), 1.0);
+            let mut tree = Tree::new(&placed);
+            let node = placed.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, window));
+            assert_eq!((node.size(), node.children()[0].bounds()), (window, card));
         }
     }
 
