@@ -519,3 +519,77 @@ fn a_name_is_written_without_a_cut() {
         }
     }
 }
+
+/// Back and forward are in the corner, by the window's menu, however wide the
+/// window is, whether there is where to go and whatever is open; the title is
+/// over the names.
+#[test]
+fn back_and_forward_never_move() {
+    #[derive(Default)]
+    struct Bar(Vec<(String, Rectangle)>);
+    impl Operation for Bar {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if bounds.y < 40.0 {
+                self.0.push((text.to_string(), bounds));
+            }
+        }
+    }
+    if !look::nevoa() {
+        return;
+    }
+    for (w, title) in [(640.0, "Home"), (1000.0, "Home"), (1000.0, "A folder of a name so long that it does not fit in the bar"), (1900.0, "Home")] {
+        let mut sim = sim(View::List);
+        for history in [false, true] {
+            sim.app.window_w = w;
+            sim.app.tab_mut().title = title.into();
+            if history {
+                sim.send(Message::Go(Location::Path("/tmp/elsewhere".into())));
+                sim.app.tab_mut().title = title.into();
+            }
+            let size = Size::new(w, SIZE.height);
+            let mut bar = Bar::default();
+            let mut ui = UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+            ui.operate(&sim.renderer, &mut bar);
+            sim.cache = ui.into_cache();
+            // From left to right: whatever letter the symbols have here.
+            let [back, forward, name, ..] = &bar.0[..] else { panic!("{w}: {:?}", bar.0) };
+            assert!((back.1.center_x() - 69.0).abs() < 1.0, "{w}: back is at {back:?}");
+            assert!((forward.1.center_x() - 101.0).abs() < 1.0, "{w}: forward is at {forward:?}");
+            let starts = sim.app.title_x();
+            assert!(name.0 == title && (name.1.x - starts).abs() < 1.0, "{w}: {name:?} is not at {starts}");
+
+            // An arrow does what it did, all over it; with nowhere to go it
+            // does nothing, nor is it the bar, which drags the window and,
+            // pressed twice, maximizes it.
+            let mut press = |x: f32, then: f32| {
+                let (at, then) = (Point::new(x, 20.0), Point::new(then, 20.0));
+                let mut said = Vec::new();
+                let [down, up] = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased].map(|e| e(mouse::Button::Left));
+                let to = |position| mouse::Event::CursorMoved { position };
+                for (event, at) in [(to(at), at), (down, at), (to(then), then), (up, then), (down, then), (up, then)] {
+                    let mut ui =
+                        UserInterface::build(Application::view(&sim.app), size, std::mem::take(&mut sim.cache), &mut sim.renderer);
+                    let cursor = mouse::Cursor::Available(at);
+                    let _ = ui.update(&[Event::Mouse(event)], cursor, &mut sim.renderer, &mut clipboard::Null, &mut said);
+                    sim.cache = ui.into_cache();
+                }
+                (
+                    said.iter().any(|m| matches!(m, Message::Back)),
+                    said.iter().any(|m| matches!(m, Message::Forward)),
+                    said.iter().any(|m| matches!(m, Message::Drag | Message::ToggleMaximize)),
+                )
+            };
+            for x in [55.0, 83.0] {
+                assert_eq!(press(x, x), (history, false, false), "{w}, {x}: back");
+            }
+            for x in [87.0, 115.0] {
+                assert_eq!(press(x, x), (false, false, false), "{w}, {x}: forward, with nowhere to go");
+            }
+            assert_eq!(press(130.0, starts - 10.0), (false, false, true), "{w}: the bar past them");
+        }
+    }
+}
