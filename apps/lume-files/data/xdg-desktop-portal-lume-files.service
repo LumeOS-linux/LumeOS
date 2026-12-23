@@ -1,6 +1,7 @@
 [Unit]
 Description=LumeOS Files XDG Desktop Portal (FileChooser)
-PartOf=graphical-session.target
+# With the portal: each login starts that one again, and this one with it.
+PartOf=graphical-session.target xdg-desktop-portal.service
 After=graphical-session.target
 
 [Service]
