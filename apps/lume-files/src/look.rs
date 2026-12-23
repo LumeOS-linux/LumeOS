@@ -477,6 +477,13 @@ pub fn bar_h() -> f32 {
     if nevoa() { lume_ui::shell::window::height() } else { 0.0 }
 }
 
+/// The corners of what is painted from the page's own top: the one by the
+/// sidebar is as round as the page is inside its line
+/// (`lume_ui::shell::window::page`), or its paint would be square over it.
+pub fn page_corners() -> cosmic::iced::border::Radius {
+    if nevoa() { [(lume_ui::tokens::now().window.page_radius - 1.0).max(0.0), 0.0, 0.0, 0.0].into() } else { 0.0.into() }
+}
+
 /// The strip of the tabs, when there are any.
 pub fn tabs_h() -> f32 {
     if nevoa() { 36.0 } else { lume_ui::tokens::TAB_H + 4.0 }

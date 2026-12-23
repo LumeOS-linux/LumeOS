@@ -593,3 +593,65 @@ fn back_and_forward_never_move() {
         }
     }
 }
+
+/// The page's corner by the sidebar is round, whatever is shown there and
+/// however far it is scrolled: its line goes round it, and nothing is painted
+/// over that.
+#[test]
+fn the_page_s_corner_is_round_under_whatever_is_on_it() {
+    use cosmic::iced::Color;
+    use cosmic::iced::advanced::renderer::Style;
+    if !look::nevoa() {
+        return;
+    }
+    // How far the line in the corner is from the page's own colour, and how
+    // far the page is a little in, where it is only the page.
+    let corner = |sim: &mut Sim| {
+        let mut ui =
+            UserInterface::build(Application::view(&sim.app), SIZE, std::mem::take(&mut sim.cache), &mut sim.renderer);
+        let ink = Style { icon_color: Color::BLACK, text_color: Color::BLACK, scale_factor: 1.0 };
+        ui.draw(&mut sim.renderer, &cosmic::theme::active(), &ink, mouse::Cursor::Unavailable);
+        sim.cache = ui.into_cache();
+        let (w, h) = (SIZE.width as u32, SIZE.height as u32);
+        let shot = Headless::screenshot(&mut sim.renderer, Size::new(w, h), 1.0, Color::BLACK);
+        let page = look::palette().window.page.into_rgba8();
+        let (x, y) = (sim.app.content_x() as usize, look::bar_h() as usize);
+        let off = |x: usize, y: usize| {
+            let at = 4 * (y * w as usize + x);
+            (0..3).map(|c| shot[at + c].abs_diff(page[c])).max().unwrap()
+        };
+        // The line crosses the diagonal some 5 px in.
+        let line = (2..8).map(|k| off(x + k, y + k)).max().unwrap();
+        (line, off(x + 24, y + 2))
+    };
+    for (what, view, n, tabs) in [
+        ("a list", View::List, 600, 1),
+        ("a grid", View::Grid, 600, 1),
+        ("an empty folder", View::List, 0, 1),
+        ("a list with tabs", View::List, 600, 2),
+        ("a grid with tabs", View::Grid, 600, 2),
+    ] {
+        let mut sim = Sim::new();
+        sim.read(view, n);
+        if tabs > 1 {
+            sim.open(view, n);
+        }
+        // The tab has come in.
+        std::thread::sleep(Duration::from_millis(400));
+        sim.frames();
+        for scrolled in [false, true] {
+            if scrolled && n > 0 {
+                sim.key(Named::End);
+            }
+            let (line, page) = corner(&mut sim);
+            assert!(line >= 8, "{what}, scrolled {scrolled}: the corner is painted over ({line})");
+            assert!(page <= 2, "{what}, scrolled {scrolled}: that is not the page ({page})");
+        }
+    }
+    let mut sim = Sim::new();
+    sim.read(View::List, 40);
+    sim.send(Message::SearchInput("item".into()));
+    sim.frames();
+    let (line, _) = corner(&mut sim);
+    assert!(line >= 8, "a search: the corner is painted over ({line})");
+}
