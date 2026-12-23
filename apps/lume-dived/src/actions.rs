@@ -167,7 +167,8 @@ impl Presses {
             Self::Leaves
         } else if ADDS.iter().any(|begins| format!("{name} ").starts_with(begins)) {
             // "Adicionar e pagar".
-            if asks_for_a_deed(&name) { Self::Once } else { Self::Adds }
+            const MONEY: &[&str] = &["saldo", "credito", "creditos", "funds", "credit", "credits"];
+            if asks_for_a_deed(&name) || name.split(' ').any(|word| MONEY.contains(&word)) { Self::Once } else { Self::Adds }
         } else if role == "link" && !name.is_empty() && !is(UNSURE) && !does_something() {
             Self::Leaves
         } else {
@@ -599,6 +600,8 @@ pub struct Aim {
     pub under: Option<(&'static str, String, Rect)>,
     /// It was in an open menu, by what the step calls it: what the tree has there is behind the menu.
     pub menu: Option<String>,
+    /// By the right button, which only brings a menu up.
+    pub right: bool,
     /// Nobody knows what that window shows.
     pub blank: bool,
     /// What is there takes a text.
@@ -696,7 +699,7 @@ impl Hand {
         }
     }
 
-    fn aims(&mut self, at: &Target, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
+    fn aims(&mut self, at: &Target, right: bool, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
         // No window has the keyboard for other reasons too, and lume-comp knows of the menus of GTK and Qt.
         let open = aimed.in_menu && (wm.popup_window != Some(None) || scene.is_some_and(Scene::menu_open));
         let menu = open.then(|| at.text.clone().unwrap_or_default());
@@ -718,6 +721,7 @@ impl Hand {
             about: None,
             among: None,
             menu,
+            right,
         });
     }
 }
@@ -2905,12 +2909,12 @@ async fn shown_now(shared: &Arc<Mutex<SharedState>>) -> Option<WordsShown> {
 
 /// Keeps where a step is about to press, and whether this request pressed it already. The model may have decided on
 /// another screen, and the user came back to this one meanwhile.
-async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Target, aimed: &Aimed) -> bool {
+async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Target, right: bool, aimed: &Aimed) -> bool {
     let client = { shared.lock().await.scene_client.clone() };
     let scene = client.latest().await;
     #[cfg(test)]
     let scene = tests::screen().or(scene);
-    hand.aims(at, aimed, &shared.lock().await.wm_state, scene.as_deref());
+    hand.aims(at, right, aimed, &shared.lock().await.wm_state, scene.as_deref());
     let Some(aim) = &mut hand.saw.aim else { return false };
     // What sends or goes on is another button only at another address, and that is told by pages alone.
     const AT_MOST: Duration = Duration::from_millis(100);
@@ -2951,7 +2955,7 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let mut aimed = resolve(shared, at, space).await?;
-            if aims_again(shared, hand, at, &aimed).await {
+            if aims_again(shared, hand, at, *button == DiveMouseButton::Right, &aimed).await {
                 return Err(REPEATED.into());
             }
             let name = name_of(&aimed, at);
@@ -3012,7 +3016,7 @@ async fn run_step(
             let mut own = None;
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
-                let pressed = aims_again(shared, hand, at, &aimed).await;
+                let pressed = aims_again(shared, hand, at, false, &aimed).await;
                 if pressed && !hand.saw.aim.as_ref().is_some_and(|aim| aim.editable) {
                     return Err(REPEATED.into());
                 }
@@ -3534,7 +3538,7 @@ pub(crate) mod tests {
             ("button", "Próximo", Opens), ("button", "Leia mais", Opens), ("button", "Editar", Opens), ("button", "Fechar", Opens), ("button", "Salvar", Leaves), ("link", "Salvar", Leaves), ("button", "Arquivar", Leaves), ("link", "Archive", Leaves),
             ("button", "Adicionar", Adds), ("link", "Adicionar ao carrinho", Adds), ("link", "Adicionar “Feijão” ao carrinho", Adds), ("button", "Adicionar à cesta", Adds), ("link", "Produtos", Leaves), ("link", "Página 3", Leaves), ("link", "Reenviar convite", Leaves), ("link", "Candidatar-se", Leaves),
             ("link", "Meus pedidos", Leaves), ("link", "Agenda", Leaves), ("link", "Assinatura", Leaves), ("link", "Agende agora", Once), ("button", "Fazer pedido", Once), ("link", "Fazer pedido", Once), ("link", "Realizar pagamento", Once), ("link", "Novo pedido", Once), ("link", "Place order", Once),
-            ("button", "Adicionar e pagar", Once),
+            ("button", "Adicionar e pagar", Once), ("button", "Adicionar saldo", Once), ("button", "Add funds", Once), ("menu", "Arquivo", Opens),
             ("button", "Produtos", Once), ("button", "", Once), ("link", "", Once), ("button", "Próximo e pagar", Once), ("link", "Enviar mensagem", Once), ("link", "Curtir", Once),
         ].into_iter().chain(["Enviar", "Pagar", "Confirmar", "Excluir", "OK", "Continuar"].into_iter().flat_map(|name| [("button", name, Once), ("link", name, Once)])) {
             assert_eq!(Presses::of(role, name), presses, "{role} {name}");

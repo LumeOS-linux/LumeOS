@@ -4310,6 +4310,8 @@ struct Page {
     /// It only opens a menu, and the one it was in has closed since.
     opener: bool,
     reopened: bool,
+    /// By the right button, which does nothing but bring a menu up.
+    right: bool,
 }
 
 impl Page {
@@ -4416,7 +4418,13 @@ impl Once {
     fn of(step: &Step, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
         let focused = || scene.focused_field().map(|e| known_as(&e.name));
         match step {
-            Step::Click { at, .. } => Self::click(at, scene, capture),
+            Step::Click { at, button, .. } => {
+                let mut once = Self::click(at, scene, capture);
+                if let Some(Self::Click { on, .. }) = &mut once {
+                    on.right = *button == lume_wm::DiveMouseButton::Right;
+                }
+                once
+            }
             Step::Type { at, text, submit } => {
                 Some(Self::text(at, text, *submit, scene))
             }
@@ -4512,6 +4520,7 @@ impl Once {
             about: Some(aim.about.clone().unwrap_or_default()),
             among: aim.among,
             menu: aim.menu.is_some(),
+            right: aim.right,
             opener: on.opener || known.is_some_and(|(role, ..)| role == "menu"),
             ..Page::default()
         };
@@ -4544,6 +4553,9 @@ impl Once {
         if is_other_window(&on.window, window) {
             return false;
         }
+        if matches!(next, Self::Click { on: next, .. } if on.right || next.right) {
+            return false;
+        }
         let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
@@ -4563,7 +4575,11 @@ impl Once {
         {
             let named = !here.is_empty() && !now.is_empty();
             let close = || at.zip(*spot).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 24.0);
-            return if named { here.iter().any(|name| now.contains(name)) } else { on.menu && next.menu && close() };
+            let beside = on.menu && next.menu && close();
+            // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
+            let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
+            // "Exportar" and "Exportar…".
+            return if named { here.iter().any(|name| now.contains(name)) || beside && does_it_again(here, now) } else { beside || shown() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
