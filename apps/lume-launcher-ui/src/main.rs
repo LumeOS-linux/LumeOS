@@ -2039,7 +2039,9 @@ impl Application for Launcher {
                         return Task::none();
                     }
                     let at = had.get(self.selected).and_then(|r| r.address.as_ref());
-                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(0);
+                    // Gone too: the one that is in its place.
+                    let there = self.selected.min(resp.rows.len().saturating_sub(1));
+                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(there);
                     stay = Some(self.place());
                 }
                 self.row_bespoke_icons = resp
@@ -3252,6 +3254,13 @@ impl Launcher {
         match kind {
             ActionKind::OpenPrimary => self.activate(self.selected),
             ActionKind::RevealInFolder => self.reveal_row(self.selected),
+            // Chosen before the wheel left it behind: first it is seen.
+            ActionKind::CloseWindow if !self.place().1 => {
+                let scroll = self.scroll_showing(self.scroll_anim.target());
+                self.list_expanded = scroll > 0.0;
+                self.scroll_anim.set_target(scroll);
+                self.decode_missing_icons()
+            }
             ActionKind::CloseWindow => self.close_window_row(self.selected),
             ActionKind::CopyValue(v) => {
                 copy_clipboard(&v);
@@ -5084,6 +5093,26 @@ mod tests {
         let rows = (0..40).map(window).collect();
         let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
         assert_eq!((app.selected, app.scroll_anim.target()), (0, 30.0 * ROW_H));
+
+        // By the keyboard the one chosen is shown first, and another press closes it.
+        TOLD.with(|t| t.borrow_mut().clear());
+        app.closed_at = None;
+        let shift_enter = |app: &mut Launcher| press(app, keyboard::key::Named::Enter, keyboard::Modifiers::SHIFT);
+        shift_enter(&mut app);
+        assert_eq!((app.rows.rows.len(), app.scroll_anim.target()), (40, 0.0));
+        assert!(TOLD.with(|t| t.borrow().is_empty()));
+        shift_enter(&mut app);
+        assert_eq!(TOLD.with(|t| t.borrow().clone()), [lume_wm::WmAction::CloseWindow { id: "0".into() }]);
+
+        // The one chosen went by itself: the next is in its place, and not the first of all.
+        let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
+        let _ = app.select(30);
+        app.next_id += 1;
+        app.quiet_query = Some(app.next_id - 1);
+        let rows = (0..40).filter(|n| *n != 30).map(window).collect();
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!((app.selected, app.rows.rows[30].address.as_deref()), (30, Some("31")));
+        shows(&app);
     }
 
     #[test]
