@@ -3,6 +3,7 @@
 //! the keyboard says which it is; the buttons have no name of their own.
 
 use cosmic::iced::advanced::widget::operation::focusable::{self, Focusable};
+use cosmic::iced::advanced::widget::operation::then;
 use cosmic::iced::advanced::widget::{Id, Operation, operate};
 use cosmic::iced::{Rectangle, Task};
 
@@ -16,6 +17,12 @@ pub fn held() -> Task<cosmic::Action<Message>> {
 /// Puts the keyboard on what [`held`] said, or on nothing.
 pub fn back(at: Option<usize>) -> Task<cosmic::Action<Message>> {
     at.map_or_else(Task::none, |at| operate(Nth { at, seen: 0 }))
+}
+
+/// The keyboard on the first of the two buttons a question ends with: Enter
+/// alone says no.
+pub fn on_cancel<T: Send + 'static>() -> impl Operation<T> {
+    then(focusable::count(), |c| Nth { at: c.total.saturating_sub(2), seen: 0 })
 }
 
 /// Focuses the widget at a place, and no other.

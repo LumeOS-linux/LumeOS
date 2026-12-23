@@ -1811,6 +1811,41 @@ fn a_sheet_gives_the_keyboard_back() {
     assert_eq!(b.operate(count()).unwrap().focused, was);
 }
 
+/// A question of the shortcuts comes up with the keyboard on Cancel: Enter
+/// changes nothing.
+#[test]
+fn enter_alone_says_no_to_a_question_of_the_shortcuts() {
+    use lume_settings_core::comp_shortcuts::Recorded;
+    use pages::shortcuts::{Msg, sample};
+    let mut b = Bench::new(Section::Shortcuts);
+    let s = |m| Message::Page(PageMsg::Shortcuts(m));
+    for ask in [
+        vec![Msg::ResetAll],
+        vec![Msg::StartRecord("toggle_fullscreen".into()), Msg::Recorded(Ok(Recorded { keys: "Ctrl+C".into(), taken_by: None }))],
+    ] {
+        let _ = b.app.update(s(sample()));
+        for m in ask {
+            let _ = b.app.update(s(m));
+        }
+        assert!(b.app.pages.has_modal(Section::Shortcuts));
+        let _ = b.draw();
+        let _ = b.operate::<()>(sheet_focus::on_cancel());
+        let enter = Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: cosmic::iced::keyboard::key::Physical::Code(cosmic::iced::keyboard::key::Code::Enter),
+            location: cosmic::iced::keyboard::Location::Standard,
+            modifiers: Modifiers::default(),
+            text: None,
+            repeat: false,
+        });
+        let (msgs, _) = b.send(enter);
+        assert!(msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Shortcuts(Msg::CloseNewModal)))), "{msgs:?}");
+        assert!(!msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::Shortcuts(Msg::Confirmed)))));
+        assert!(!b.app.pages.has_modal(Section::Shortcuts));
+    }
+}
+
 /// While the compositor records a key, no password can be typed in the window:
 /// whatever puts a sheet up, of any page, or shows another page ends it.
 #[test]

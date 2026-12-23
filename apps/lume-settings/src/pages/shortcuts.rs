@@ -524,10 +524,10 @@ impl Page {
             Question::Everywhere { id, keys } => {
                 let (name, shown) = (self.title_of(id), shown_keys(&comp_shortcuts::shown(keys)));
                 let lost = match in_apps(keys) {
-                    Some(does) => format!("In most apps, {shown} is {does}. It will stop working there"),
-                    None => format!("Apps won't receive {shown} any more, whatever it does in them"),
+                    Some(does) => format!("In most apps, {shown} is {does}. It will stop working there and do \u{201c}{name}\u{201d} instead."),
+                    None => format!("Apps won't receive {shown} any more. It will do \u{201c}{name}\u{201d} everywhere."),
                 };
-                let words = format!("{lost}, and will do \u{201c}{name}\u{201d} everywhere. Shortcuts with Super don't take keys from apps.");
+                let words = format!("{lost} Shortcuts with Super don't take keys from apps.");
                 (format!("Use {shown} in every app?"), words, "Use Anyway", Kind::Primary)
             }
         };
@@ -859,7 +859,7 @@ impl Page {
                     }
                     Ok(key) if apps_use(&key.keys) => {
                         live.question = Some(Question::Everywhere { id, keys: key.keys.clone() });
-                        Task::none()
+                        keyboard_on_cancel()
                     }
                     Ok(key) => self.give(id, Keys::To(key.keys.clone()), "Shortcut changed."),
                     Err(refused) => self.refusal(refused, None).map_or_else(Task::none, |why| self.set_status(why, true)),
@@ -876,7 +876,7 @@ impl Page {
             Msg::ResetAll => {
                 live.question = Some(Question::ResetAll);
                 self.stop_recording();
-                Task::none()
+                keyboard_on_cancel()
             }
             Msg::CloseNewModal => {
                 live.question = None;
@@ -903,6 +903,9 @@ impl Page {
         }
         match msg {
             Msg::Read(groups) => {
+                if self.live.is_some() {
+                    self.stop_recording();
+                }
                 self.live = None;
                 self.groups = groups;
                 self.loaded = true;
@@ -1742,6 +1745,11 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
     .into()
 }
 
+/// A question of the page's comes up with the keyboard on its Cancel.
+fn keyboard_on_cancel() -> Task<Msg> {
+    cosmic::iced::advanced::widget::operate(crate::sheet_focus::on_cancel::<()>()).discard()
+}
+
 /// Whether the apps use such keys (`Ctrl+C`, `Alt+Left`): a shortcut of the
 /// compositor takes them from all of them. With Super they do not.
 fn apps_use(keys: &str) -> bool {
@@ -2425,6 +2433,26 @@ mod tests {
         assert!(page.all_entries().iter().any(|e| e.modified), "nothing went back");
     }
 
+    /// A compositor that takes no change (one of before is put back under the
+    /// open window): the page only shows them again, and what was going on ends.
+    #[test]
+    fn an_older_compositor_is_only_shown_again() {
+        let (mut page, mut ctx) = live_page("older");
+        let _ = page.update(Msg::StartRecord("close_window".into()), &mut ctx);
+        let _ = page.update(Msg::Read(keybinds::lume_comp_defaults()), &mut ctx);
+        assert!(page.live.is_none() && page.all_entries().iter().all(|e| e.live.is_none()));
+        for msg in [
+            Msg::StartRecord("close_window".into()),
+            pressed("Super+K", None),
+            Msg::ResetBind("close_window".into()),
+            Msg::ResetAll,
+            Msg::Confirmed,
+        ] {
+            let _ = page.update(msg, &mut ctx);
+        }
+        assert!(page.recording.is_none() && !page.modal_open() && page.status.is_none());
+    }
+
     /// Keys that the apps use are given only once it was asked, and the
     /// question says what is lost.
     #[test]
@@ -2433,6 +2461,7 @@ mod tests {
             ("Ctrl+C", true),
             ("Alt+K", true),
             ("Ctrl+Shift+T", true),
+            ("Alt+C", true),
             ("Super+C", false),
             ("Super+Ctrl+C", false),
             ("Ctrl+Alt+K", true),
@@ -2442,6 +2471,9 @@ mod tests {
         ] {
             assert_eq!(apps_use(keys), asked, "{keys}");
         }
+        // What everybody knows them for is of Ctrl and the letter alone.
+        assert_eq!(in_apps("Ctrl+C"), Some("Copy"));
+        assert!(["Ctrl+Shift+C", "Ctrl+Alt+C", "Alt+C", "Ctrl+K"].iter().all(|keys| in_apps(keys).is_none()));
         let (mut page, mut ctx) = live_page("everywhere");
         let record = |page: &mut Page, ctx: &mut Ctx, keys: &str| {
             let _ = page.update(Msg::StartRecord("toggle_fullscreen".into()), ctx);
