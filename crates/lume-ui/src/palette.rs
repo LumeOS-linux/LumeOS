@@ -140,6 +140,8 @@ pub struct Palette {
     pub place: Place,
     /// Its values are the set `nevoa`'s.
     pub nevoa: bool,
+    /// The accent is one the user picked, not the set's.
+    pub picked: bool,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -574,6 +576,7 @@ impl Palette {
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
             place: Place::Solid,
             nevoa: set.nevoa(),
+            picked: !own,
             glass: None,
             tokens: 0,
         }
@@ -1195,11 +1198,14 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     Color { r, g, b, a: accent.a }
 }
 
-/// `ink` as a label reads on all of `under` (4.5:1): itself if it does, else
-/// its hue at the nearest lightness that does; `or`, where none does.
-fn readable(ink: Color, under: &[Color], or: Color) -> Color {
-    const READS: f64 = 4.5;
-    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= READS);
+/// The contrast (WCAG) of a label, and of an icon.
+const READS: f64 = 4.5;
+const SEEN: f64 = 3.0;
+
+/// `ink` with a contrast of `least` on all of `under`: itself if it has it,
+/// else its hue at the nearest lightness that does; `or`, where none does.
+fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least);
     if reads(ink) {
         return ink;
     }
@@ -1324,16 +1330,27 @@ impl Palette {
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if !reads {
-            return self.fg;
-        }
-        // Today's are as they are.
-        if !self.nevoa {
+        if reads { self.on_plates(color, &[plate], READS) } else { self.fg }
+    }
+
+    /// The same of an icon. On a page it is the word's, as one; over glass,
+    /// where the word may not be in `color`, it still is, at 3:1.
+    pub(crate) fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
+        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN) }
+    }
+
+    /// `color` as it reads (`least`) on every one of `plates`, at rest and under
+    /// the pointer, where this palette writes.
+    fn on_plates(&self, color: Color, plates: &[Color], least: f64) -> Color {
+        // Today's are as they are, and so are the colours of the drawing.
+        if !self.nevoa || !self.picked || color != self.accent {
             return color;
         }
         let under = |ground: Color| {
-            let rest = over(ground, plate, plate.a);
-            [rest, over(rest, self.control.fill, self.control.fill.a)]
+            plates.iter().flat_map(move |plate| {
+                let rest = over(ground, *plate, plate.a);
+                [rest, over(rest, self.control.fill, self.control.fill.a)]
+            })
         };
         let page = self.sheet.solid;
         let grounds = match self.place {
@@ -1347,7 +1364,7 @@ impl Palette {
                 vec![if self.place == Place::Card { over(sheet, self.sheet.card, self.sheet.card.a) } else { sheet }]
             }
         };
-        readable(color, &grounds.into_iter().flat_map(under).collect::<Vec<Color>>(), self.fg)
+        readable(color, &grounds.into_iter().flat_map(under).collect::<Vec<Color>>(), least, self.fg)
     }
 
     /// `ink`, written or drawn on a plate that is off, where plate and ink
@@ -1364,7 +1381,15 @@ impl Palette {
         if self.place == Place::Card && self.dark {
             return self.fg;
         }
-        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+        match self.glass {
+            Some(g) => g.accent_text(self.accent),
+            // On a page, and on a raised control: a menu's line that is lit.
+            None if self.nevoa => {
+                let c = &self.control;
+                self.on_plates(self.accent, &[Color::TRANSPARENT, c.top, c.base], READS)
+            }
+            None => self.accent,
+        }
     }
 
     /// This palette with the popups' material on at `opacity` (None: off).
