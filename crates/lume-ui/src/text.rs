@@ -340,7 +340,9 @@ pub fn mono<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
     build(s, style, style.font_mono())
 }
 
-/// The theme's monospace, for what is read or typed digit by digit.
+/// The theme's monospace, the one chosen in the settings, for what is read
+/// or typed digit by digit. [`mono`] is not it: that one is the interface's
+/// own, the same whatever is chosen.
 pub fn code_font(weight: Weight) -> Font {
     Font { weight, ..cosmic::font::mono() }
 }
