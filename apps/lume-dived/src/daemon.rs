@@ -4736,6 +4736,10 @@ impl TurnLog {
         let mut out = proof.in_doubt().unwrap_or_else(|| not_done(error, self.left.first().map(String::as_str)));
         if !self.done.is_empty() {
             out.push_str(&format!(" O que já fiz: {}.", self.did()));
+            if error.starts_with(NO_ACCOUNT) {
+                // The user asks again later, and may ask for all of it.
+                out.push_str(" Confira na tela antes de pedir de novo.");
+            }
         }
         if self.left.len() > 1 {
             out.push_str(&format!(" O que ficou depois disso: {}.", self.left[1..].join("; ")));
@@ -16440,6 +16444,13 @@ sys.stdin.read()
             let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
             assert_eq!((turn.ok, turn.asked.len()), (false, 1));
             assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+            // a click of the same plan went out before it: what was done is told, and not done again
+            let two = r#"{"ops":[{"type":"click","x":5,"y":5},{"type":"click","target":"o botão Enviar"}]}"#;
+            let half = Report { done: vec!["clicked \"Abrir\"".into()], fates: vec![Fate::Ran, Fate::Refused], ..failed(&refused(limit)) };
+            let turn = run("aim-after-click", &[two; 3], vec![half]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h. O que já fiz: cliquei"), "{}", turn.answer);
+            assert!(turn.answer.contains(" Confira na tela antes de pedir de novo."), "{}", turn.answer);
         }
 
         #[tokio::test]
