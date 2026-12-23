@@ -41,7 +41,6 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 - **A shortcut is no text:** a letter with Super or Alt held is not written in a `text_input`, as with Ctrl. AltGr (a level of the layout) still writes.
 - **Shift+Delete cuts the selection** of a `text_input` as Ctrl+X does; the field kept it all but one letter.
 - **`text_input`:** opt-in `align_right`, `steady_caret` (no frames of its own while focused) and `caret_color`, for the Calculator's display; the same text at a new size is measured again. Opt-in `on_copy`: what is copied or cut goes to the application instead of the clipboard, and nothing is dragged out. The context menu no longer copies or cuts a hidden text (`password()`), as the keyboard never did, and its Paste goes to `on_paste` where there is one.
-- **`iced/runtime` and `iced/winit`:** each event of a batch reaches the widgets with where the pointer was as it happened (`UserInterface::update_at`), not where it is when the program is free to look: a click found late is of what was under the pointer then. Moves with nothing between them are given where the last one ended.
 - **`iced/winit`:** a `window::resize` that winit applies at once (Wayland, a floating window) reaches the app as a resize event.
 - **F11 of the app's own:** `Core::set_f11_maximizes(false)` for an app that uses the key itself (full screen in the Viewer and the Player), so that one press does not maximize the window as well.
 
