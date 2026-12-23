@@ -4483,6 +4483,7 @@ mod tests {
         assert_eq!((dot_room(), shape().dot_off, shape().dot_focused), (13.0, 4.0, 12.0));
         // As drawn: 9.5 over the icon under the pointer, whose top is 68.5 off the edge there, and
         // 7 over the plate; an icon that grows more takes them up with it, one that does not grow no lower.
+        drop(drawn);
         up.peek = Some(("app0".into(), 600.0));
         for (scale, off) in [(core::MAGNIFY, 78.0), (0.6, 8.0 + 13.0 + 38.0 * 1.6 + 9.5), (0.0, 78.0)] {
             dock.cfg.magnify_scale = scale;
