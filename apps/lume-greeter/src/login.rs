@@ -42,6 +42,7 @@ fn screen(app: &GreeterApp, look: Palette) -> Screen<'_> {
     let said = match (&app.error_message, &app.notice) {
         (Some(why), _) => Said::Wrong(why),
         (None, _) if app.authenticating => Said::Busy,
+        (None, _) if app.prevented.is_some() => Said::Warn(app.prevented.as_deref().unwrap_or_default()),
         (None, _) if app.caps_lock => Said::CapsLock,
         (None, Some(notice)) => Said::Note(notice),
         (None, None) => Said::Hint("Press Enter to log in"),
@@ -137,5 +138,5 @@ fn power<'a>(look: Palette) -> Element<'a, Message> {
             .push(one(PowerAction::ShutDown, SHUT_DOWN, p))
             .spacing(28)
     });
-    sheet.padding(Padding { top: 10.0, right: 24.0, bottom: 8.0, left: 24.0 }).view()
+    sheet.padding(Padding { top: 10.0, right: 24.0, bottom: 8.0, left: 24.0 }).low().view()
 }

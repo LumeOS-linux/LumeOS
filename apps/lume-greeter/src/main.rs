@@ -346,6 +346,9 @@ struct GreeterApp {
     ready: bool,
     spinner_phase: u8,
     error_message: Option<String>,
+    /// Why the computer did not sleep, restart or shut down: nothing to do
+    /// with the password, whose field stays as it is.
+    prevented: Option<String>,
     /// How often in a row this account's password was refused.
     refused: u32,
     notice: Option<String>,
@@ -572,6 +575,7 @@ impl GreeterApp {
             return Task::none();
         }
         self.error_message = None;
+        self.prevented = None;
         self.session_menu_open = false;
         let glass = self.sync_glass();
         let username = self.current_user().username.clone();
@@ -841,6 +845,8 @@ impl GreeterApp {
             line(err, error_text())
         } else if self.authenticating {
             line("Authenticating…", white_text(0.76))
+        } else if let Some(why) = &self.prevented {
+            line(why, caps_text())
         } else if self.caps_lock {
             line("Caps Lock is on", caps_text())
         } else if let Some(notice) = &self.notice {
@@ -1018,6 +1024,7 @@ impl Application for GreeterApp {
             ready: false,
             spinner_phase: 0,
             error_message: None,
+            prevented: None,
             refused: 0,
             notice: (std::env::var(NOTICE_ENV).ok().filter(|s| !s.trim().is_empty()))
                 .or(ended.map(|name| format!("The desktop of {name} closed as soon as it opened"))),
@@ -1109,6 +1116,7 @@ impl Application for GreeterApp {
                     // The old value is wiped as it is dropped.
                     self.password = val;
                     self.error_message = None;
+                    self.prevented = None;
                 }
             }
             Message::PasteRefused => {}
@@ -1125,6 +1133,7 @@ impl Application for GreeterApp {
                 }
                 self.password.zeroize();
                 self.error_message = None;
+                self.prevented = None;
                 return focus_password();
             }
             Message::Submit => return self.start_authentication(),
@@ -1156,6 +1165,7 @@ impl Application for GreeterApp {
                     self.selected_user = i;
                     self.password.zeroize();
                     self.error_message = None;
+                    self.prevented = None;
                     self.refused = 0;
                     self.avatar = None;
                     return Task::batch([self.load_images(), focus_password()]);
@@ -1177,6 +1187,7 @@ impl Application for GreeterApp {
             }
             Message::PowerHover(action) => self.power_hover = action,
             Message::PowerPressed(action) => {
+                self.prevented = None;
                 if self.mode == RunMode::Demo {
                     self.notice = Some(format!("Demo: {}", action.label()));
                 } else if self.authenticating || self.ask.is_some() {
@@ -1226,7 +1237,8 @@ impl Application for GreeterApp {
             Message::Look(look) => self.look = look.or(self.look),
             Message::PowerFinished(res) => {
                 if let Err(err) = res {
-                    self.error_message = Some(err);
+                    self.error_message = None;
+                    self.prevented = Some(err);
                 }
             }
             Message::PointerOnSurface(id) => {

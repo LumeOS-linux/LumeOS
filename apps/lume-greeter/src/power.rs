@@ -88,10 +88,15 @@ fn held_up_by(action: PowerAction, held: &[Inhibitor]) -> Option<String> {
     }
     let first = names.first()?;
     let who = match names.len() - 1 {
-        0 => format!("{first} does"),
-        n => format!("{first} and {n} more do"),
+        0 => format!("{first} is"),
+        n => format!("{first} and {n} more are"),
     };
-    Some(format!("{who} not allow {} now", action.label()))
+    let held = match action {
+        PowerAction::Sleep => "sleep",
+        PowerAction::Restart => "a restart",
+        PowerAction::ShutDown => "a shutdown",
+    };
+    Some(format!("{who} preventing {held} right now"))
 }
 
 /// Who has a desktop or a text login open: the full name is the caller's to
@@ -267,10 +272,10 @@ mod tests {
         let held = |what: &str, who: &str, mode: &str| (what.to_string(), who.to_string(), "why".to_string(), mode.to_string(), 0, 1);
         let say = |action, held: &[Inhibitor]| held_up_by(action, held);
         let updating = held("shutdown:sleep", "Package manager", "block");
-        assert_eq!(say(PowerAction::ShutDown, &[updating.clone()]).unwrap(), "Package manager does not allow Shut Down now");
-        assert_eq!(say(PowerAction::Sleep, &[updating.clone()]).unwrap(), "Package manager does not allow Sleep now");
+        assert_eq!(say(PowerAction::ShutDown, &[updating.clone()]).unwrap(), "Package manager is preventing a shutdown right now");
+        assert_eq!(say(PowerAction::Sleep, &[updating.clone()]).unwrap(), "Package manager is preventing sleep right now");
         let two = [updating.clone(), updating, held("shutdown", "backup", "block")];
-        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more do not allow Restart now");
+        assert_eq!(say(PowerAction::Restart, &two).unwrap(), "Package manager and 1 more are preventing a restart right now");
         // Those that only delay it, or hold something else, are not in the way.
         let others = [held("sleep:shutdown", "NetworkManager", "delay"), held("handle-lid-switch", "desktop", "block")];
         assert_eq!(say(PowerAction::ShutDown, &others), None);

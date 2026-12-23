@@ -120,8 +120,12 @@ pub enum Said<'a> {
     Wrong(&'a str),
     Busy,
     CapsLock,
-    /// Something that is being done, or was.
+    /// Something that is being done, or was. A login's.
+    #[allow(dead_code)]
     Note(&'a str),
+    /// Something that did not happen, but not the password's. A login's.
+    #[allow(dead_code)]
+    Warn(&'a str),
     Hint(&'a str),
 }
 
@@ -265,10 +269,10 @@ fn password<'a, M: Clone + 'static>(f: Field<'a, M>, said: Said<'a>, p: Palette)
         _ if f.covered => WellState::Rest,
         Said::Busy => WellState::Busy,
         Said::Wrong(_) => WellState::Error,
-        Said::CapsLock | Said::Note(_) | Said::Hint(_) => WellState::Focused,
+        Said::CapsLock | Said::Note(_) | Said::Warn(_) | Said::Hint(_) => WellState::Focused,
     };
     let mut row = row![f.input].spacing(11).align_y(Alignment::Center);
-    if let Some(layout) = f.layout {
+    if let Some(layout) = f.layout.filter(|l| is_layout(l)) {
         row = row.push(line(layout, Style::Subheadline, true, p.fg_subtle));
     }
     if f.caps_lock {
@@ -285,6 +289,12 @@ fn password<'a, M: Clone + 'static>(f: Field<'a, M>, said: Said<'a>, p: Palette)
             .view()
     };
     container(well(row.push(go), state, p)).width(BOX).into()
+}
+
+/// Whether it is the name of a layout people know (BR, US, PT…), and not of a
+/// file of somebody's own ("custom"), which says nothing.
+fn is_layout(name: &str) -> bool {
+    matches!(name.len(), 2 | 3) && name.bytes().all(|b| b.is_ascii_alphabetic()) || name.eq_ignore_ascii_case("latam")
 }
 
 /// The style of the input in the box, which draws none of its own.
@@ -316,6 +326,7 @@ fn said<'a, M: 'a>(said: Said<'a>, p: Palette) -> Element<'a, M> {
         Said::Wrong(why) => (why, p.danger),
         Said::Busy => ("Authenticating…", p.fg_subtle),
         Said::CapsLock => ("Caps Lock is on", p.warn),
+        Said::Warn(why) => (why, p.warn),
         Said::Note(what) => (what, p.accent_text()),
         Said::Hint(how) => (how, p.fg_subtle),
     };
@@ -412,6 +423,12 @@ mod tests {
         then(super::screen(screen, field, Around { people: None, desktop: None, foot: widget::Space::new().into() }), renderer)
     }
 
+    #[test]
+    fn only_a_layout_people_know_is_named() {
+        assert!(["BR", "US", "PT", "ARA", "LATAM"].into_iter().all(is_layout));
+        assert!(!["CUSTOM", "", "B", "MINE", "B1"].into_iter().any(is_layout));
+    }
+
     /// The boxes of the drawing: 272 for the password, and the sheet around
     /// it, whose height a second line of a message does not change.
     #[test]
@@ -438,7 +455,7 @@ mod tests {
         };
         let hint = sheet(Said::Hint("Press Enter to unlock"));
         assert_eq!(hint, 246.0);
-        for said in [Said::Busy, Said::CapsLock, Said::Wrong("The account is locked due to 3 failed logins. (10 minutes left to unlock)")] {
+        for said in [Said::Busy, Said::CapsLock, Said::Warn("Package manager and 1 more are preventing a restart right now"), Said::Wrong("The account is locked due to 3 failed logins. (10 minutes left to unlock)")] {
             assert_eq!(sheet(said), hint, "{said:?}");
         }
     }
