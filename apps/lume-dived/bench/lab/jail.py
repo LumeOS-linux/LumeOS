@@ -180,7 +180,7 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
         env |= {"PATH": f"{TOOLS}/bin:{env.get('PATH', '/usr/bin')}", "PYTHONPATH": str(TOOLS / "py")}
     if brain and KEYPER:
         real = (HOME / ".local/bin/claude").resolve()
-        cmd += ["--ro-bind", str(real), "/run/claude/claude", "--ro-bind", str(KEYPER_WAY), KEYPER_DOOR, "--ro-bind", str(KEYPER_KEY), str(BOX_CONFIG / "lumeos/keyper.key")]
+        cmd += ["--perms", "0755", "--dir", "/run/claude", "--ro-bind", str(real), "/run/claude/claude", "--ro-bind", str(KEYPER_WAY), KEYPER_DOOR, "--ro-bind", str(KEYPER_KEY), str(BOX_CONFIG / "lumeos/keyper.key")]
         env |= {"BENCH_KEYPER": "1", "DISABLE_AUTOUPDATER": "1", "PATH": f"/run/claude:{env.get('PATH', '/usr/bin')}"}
     elif brain:
         claude = HOME / ".local/bin/claude"
