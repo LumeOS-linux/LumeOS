@@ -467,6 +467,11 @@ mod tests {
                     ("a field's hint", p.fg_subtle, p.subtle_on(c.fill), c.fill, false, 4.5),
                     ("a segment", p.fg_subtle, p.subtle_on(c.fill_2), c.fill_2, false, 4.5),
                     ("a row's detail", p.fg_subtle, p.subtle_on(p.card.row_pressed), p.card.row_pressed, false, 4.5),
+                    ("a row's second line", p.fg_subtle, p.on_row(p.fg_subtle, 4.5), Color::TRANSPARENT, true, 4.5),
+                    ("a row's red", p.danger, p.on_row(p.danger, 4.5), Color::TRANSPARENT, true, 4.5),
+                    ("a row's green", p.success, p.on_row(p.success, 4.5), Color::TRANSPARENT, true, 4.5),
+                    ("a row's amber", p.warn, p.on_row(p.warn, 4.5), Color::TRANSPARENT, true, 4.5),
+                    ("a row's mark", p.accent, p.mark(), Color::TRANSPARENT, true, 3.0),
                     ("Stop's icon", p.danger, p.on_soft_icon(p.danger, c.danger_soft), c.danger_soft, true, 3.0),
                     ("Good's icon", p.success, p.on_soft_icon(p.success, c.success_soft), c.success_soft, true, 3.0),
                     ("Chosen's icon", p.accent, p.on_soft_icon(p.accent, c.chosen), c.chosen, true, 3.0),
@@ -478,7 +483,7 @@ mod tests {
                     assert!(is >= want, "dark {dark} {:?}, {what}: {is:.2}", p.place);
                     // What takes the whole ink on such a place does by the drawing.
                     assert!(was < want || now == drawn || now == p.fg, "dark {dark} {:?}, {what}: it read, {was:.2}", p.place);
-                    assert!(now == p.fg || now == drawn || is <= want + 0.15, "dark {dark} {:?}, {what}: {is:.2}", p.place);
+                    assert!(now == p.fg || now == drawn || is <= want + 0.15 || what.ends_with("mark"), "dark {dark} {:?}, {what}: {is:.2}", p.place);
                 }
             }
         }
@@ -512,6 +517,15 @@ mod tests {
                         let under = over(ground, plate, plate.a);
                         let (word, icon) = (contrast(l.ink, under), contrast(l.icon, under));
                         assert!(word >= 4.5 && icon >= 3.0, "{accent:?} dark {dark} {:?}: {word:.2}, {icon:.2}", p.place);
+                    }
+                    // The one check, on a row under the pointer and on a menu's lit.
+                    if p.glass.is_some() {
+                        let (mark, c) = (p.mark(), &p.control);
+                        let lit = if p.place == crate::palette::Place::Sheet { [c.top, c.base] } else { [c.fill; 2] };
+                        for plate in [Color::TRANSPARENT, c.fill].into_iter().chain(lit) {
+                            let seen = contrast(mark, over(ground, plate, plate.a));
+                            assert!(seen >= 3.0, "a mark, {accent:?} dark {dark} {:?}: {seen:.2}", p.place);
+                        }
                     }
                 }
                 // The mark of a menu's line, lit too.

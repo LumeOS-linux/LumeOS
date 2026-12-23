@@ -1209,9 +1209,10 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     Color { r, g, b, a: accent.a }
 }
 
-/// The contrast (WCAG) of a label, and of an icon.
-const READS: f64 = 4.5;
-const SEEN: f64 = 3.0;
+/// The least contrast (WCAG) of words.
+pub const READS: f64 = 4.5;
+/// And of a mark, or an icon.
+pub const SEEN: f64 = 3.0;
 
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else its hue at the nearest lightness that does; `or`, where none does.
@@ -1375,6 +1376,26 @@ impl Palette {
         self.on_plates(self.fg_subtle, &[plate], READS, false)
     }
 
+    /// `color`, written or drawn straight where this palette writes, on a row
+    /// that takes the veil under the pointer: at `least` ([`READS`] for words,
+    /// [`SEEN`] for a mark) in both, as near to itself as that lets it be.
+    /// Itself on a page, but for an accent the user picked, and always in `hoje`.
+    pub fn on_row(&self, color: Color, least: f64) -> Color {
+        self.on_plates(color, &[Color::TRANSPARENT], least, true)
+    }
+
+    /// The check of what is chosen, in a menu or in a list: the accent, at
+    /// [`SEEN`] at rest and on what is under the pointer, in one colour.
+    pub fn mark(&self) -> Color {
+        let c = &self.control;
+        match self.place {
+            // A page's, and `hoje`'s.
+            Place::Solid => self.accent_text(),
+            Place::Sheet => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base], SEEN, false),
+            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
+        }
+    }
+
     fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
         let reads = match self.place {
             Place::Solid => true,
@@ -1386,7 +1407,7 @@ impl Palette {
 
     /// The same of an icon. On a page it is the word's, as one; over glass,
     /// where the word may not be in `color`, it still is, at 3:1.
-    pub(crate) fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
+    pub fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
         if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN, true) }
     }
 
@@ -1404,7 +1425,7 @@ impl Palette {
             plates.iter().flat_map(move |plate| {
                 let rest = over(ground, *plate, plate.a);
                 let veiled = over(rest, self.control.fill, self.control.fill.a);
-                [rest, if pointed || picked { veiled } else { rest }]
+                [rest, if pointed || (picked && least >= READS) { veiled } else { rest }]
             })
         };
         let page = self.sheet.solid;
