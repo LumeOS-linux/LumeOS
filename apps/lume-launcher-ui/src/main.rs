@@ -2924,7 +2924,7 @@ impl Launcher {
                     danger: false,
                     kind: ActionKind::OpenPrimary,
                 }];
-                if let Some(id) = &r.id {
+                if let Some(id) = r.id.as_ref().filter(|_| !is_settings(r)) {
                     v.push(ActionEntry {
                         label: "Copy .desktop ID",
                         key: None,
@@ -3793,12 +3793,18 @@ fn copy_clipboard(text: &str) {
     lume_shell_core::detached::copy_text(text);
 }
 
+/// The shell's own settings: a part of the system, not one of the programs.
+fn is_settings(r: &Row) -> bool {
+    r.kind == "app" && r.id.as_deref() == Some("org.lumeos.Settings")
+}
+
 fn kind_label(r: &Row) -> &'static str {
     match r.kind.as_str() {
         "running" => "Window",
         "file" if r.is_dir == Some(true) => "Folder",
         "file" => "File",
         "shell" => "System",
+        _ if is_settings(r) => "System",
         _ => "Application",
     }
 }
@@ -4452,6 +4458,14 @@ mod tests {
         let rows = vec![window("Documents", "org.lumeos.Files"), window("Files", "an.unknown.program")];
         let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
         assert_eq!(app.row_bespoke_icons.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false]);
+    }
+
+    #[test]
+    fn the_settings_are_the_system_s() {
+        let app = launcher_of(Mode::Apps, vec![app_row("org.lumeos.Settings", "/tmp/s.png")]);
+        assert_eq!(kind_label(&app.rows.rows[0]), "System");
+        assert_eq!(app.context_actions().iter().map(|a| a.label).collect::<Vec<_>>(), ["Open Application"]);
+        assert_eq!(kind_label(&app_row("org.lumeos.Files", "/tmp/f.png")), "Application");
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
