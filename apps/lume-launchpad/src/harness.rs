@@ -233,12 +233,13 @@ impl Bench {
         self.send(Event::Mouse(mouse::Event::CursorMoved { position }))
     }
 
-    /// Presses and lets go, as the app hears it.
+    /// Presses and lets go, and what that was to something in the view.
     fn click(&mut self) -> Vec<Message> {
         self.meet_the_clock();
         let (mut sent, _) = self.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
         let (more, _) = self.send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
         sent.extend(more);
+        sent.retain(|m| !matches!(m, Message::PointerPressed(_) | Message::PointerReleased(_)));
         sent
     }
 
