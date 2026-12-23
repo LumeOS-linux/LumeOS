@@ -15,6 +15,7 @@ use cosmic_files::item::Item;
 use serde::{Deserialize, Serialize};
 
 use crate::Message;
+use crate::look::{self, Act};
 
 /// What kind of XDG FileChooser portal request we are serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,7 +368,7 @@ impl ChooserState {
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
         let accent: Color = theme.cosmic().accent_color().into();
-        let dim = Color { a: if dark { 0.58 } else { 0.54 }, ..fg };
+        let dim = if look::nevoa() { look::palette().fg_subtle } else { Color { a: if dark { 0.58 } else { 0.54 }, ..fg } };
         let divider = Color { a: if dark { 0.11 } else { 0.09 }, ..fg };
         let bg = if dark {
             Color::from_rgb8(0x1E, 0x20, 0x28)
@@ -386,6 +387,7 @@ impl ChooserState {
                 .on_input(|s| Message::Chooser(Event::SaveNameInput(s)))
                 .on_submit(|_| Message::Chooser(Event::Confirm))
                 .width(Length::Fill);
+            let input = look::field(input);
             rows.push(
                 widget::row::with_capacity(2)
                     .push(label)
@@ -419,11 +421,9 @@ impl ChooserState {
             for (idx, choice) in self.choices.iter().enumerate() {
                 if choice.options.is_empty() {
                     let checked = choice.selected.eq_ignore_ascii_case("true");
-                    choice_row = choice_row.push(
-                        widget::checkbox(checked)
-                            .label(choice.label.as_str())
-                            .on_toggle(move |on| Message::Chooser(Event::ToggleChoiceBool(idx, on))),
-                    );
+                    choice_row = choice_row.push(look::tick(checked, choice.label.as_str(), move |on| {
+                        Message::Chooser(Event::ToggleChoiceBool(idx, on))
+                    }));
                 } else {
                     let current_opt_label = choice
                         .options
@@ -498,6 +498,7 @@ impl ChooserState {
                 self.accept_label(),
                 can_confirm.then_some(Message::Chooser(Event::Confirm)),
                 accent,
+                Act::Main,
             ))
             .spacing(10)
             .align_y(Alignment::Center)
@@ -508,6 +509,11 @@ impl ChooserState {
         let content = widget::column::with_children(rows)
             .spacing(10)
             .width(Length::Fill);
+
+        if look::nevoa() {
+            let bar = widget::container(content).padding([11.0, 16.0]).width(Length::Fill);
+            return widget::column::with_capacity(2).push(look::rule()).push(bar).width(Length::Fill).into();
+        }
 
         let bar = widget::container(content)
             .padding(Padding::from([11.0, 16.0]))
@@ -540,6 +546,18 @@ impl ChooserState {
     pub fn filter_menu_view(&self) -> Option<Element<'_, Message>> {
         if !self.filter_menu_open || self.req.filters.is_empty() {
             return None;
+        }
+        if look::nevoa() {
+            use lume_ui::shell::menu;
+            let row = |label: &str, chosen: bool, target| -> menu::Line<'_, Message> {
+                menu::item(label.to_string(), Message::Chooser(Event::SelectFilter(target))).checked(chosen).into()
+            };
+            let named = self.req.filters.iter().enumerate();
+            let mut lines: Vec<_> = named.map(|(i, f)| row(&f.name, self.active_filter == Some(i), Some(i))).collect();
+            if self.has_all_files_fallback {
+                lines.push(row("All Files", self.active_filter.is_none(), None));
+            }
+            return Some(menu::menu(lines, look::palette()).marks_left().width(240.0).view());
         }
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;
@@ -644,14 +662,23 @@ impl ChooserState {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "this folder".into());
 
+        let body = format!(
+            "A file named \"{name}\" already exists in \"{folder}\". Replacing it will overwrite its current contents."
+        );
+        if look::nevoa() {
+            return Some(
+                look::ask("Replace existing file?", 420.0)
+                    .part(look::said(body))
+                    .action("Cancel", Act::Plain, Some(Message::Chooser(Event::OverwriteCancel)))
+                    .action("Replace", Act::Overwrite, Some(Message::Chooser(Event::OverwriteConfirm)))
+                    .view(),
+            );
+        }
         let theme = cosmic::theme::active();
         let dark = theme.cosmic().is_dark;
         let fg: Color = theme.cosmic().on_bg_color().into();
         let destructive = Color::from_rgb8(0xE5, 0x48, 0x4D);
 
-        let body = format!(
-            "A file named \"{name}\" already exists in \"{folder}\". Replacing it will overwrite its current contents."
-        );
         let actions = widget::row::with_capacity(3)
             .push(widget::space::horizontal())
             .push(secondary_pill(
@@ -665,13 +692,14 @@ impl ChooserState {
                 "Replace".to_string(),
                 Some(Message::Chooser(Event::OverwriteConfirm)),
                 destructive,
+                Act::Overwrite,
             ))
             .spacing(10)
             .align_y(Alignment::Center);
 
         let content = widget::column::with_capacity(3)
             .push(lume_ui::text::headline("Replace existing file?"))
-            .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(lume_ui::dim)))
+            .push(lume_ui::text::body(body).class(cosmic::style::Text::Custom(crate::look::dim)))
             .push(actions)
             .spacing(14);
 
@@ -836,6 +864,9 @@ fn secondary_pill<'a>(
     dark: bool,
     with_chevron: bool,
 ) -> Element<'a, Message> {
+    if look::nevoa() {
+        return if with_chevron { look::chooser_button(label, msg) } else { look::new_button(label, Act::Plain, msg) };
+    }
     let base = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.11)
     } else {
@@ -900,7 +931,10 @@ fn secondary_pill<'a>(
     .into()
 }
 
-fn primary_pill<'a>(label: String, msg: Option<Message>, accent: Color) -> Element<'a, Message> {
+fn primary_pill<'a>(label: String, msg: Option<Message>, accent: Color, act: Act) -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::new_button(label, act, msg);
+    }
     let hover = Color {
         r: (accent.r * 0.90).clamp(0.0, 1.0),
         g: (accent.g * 0.90).clamp(0.0, 1.0),

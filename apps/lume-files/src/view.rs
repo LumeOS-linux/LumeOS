@@ -16,6 +16,7 @@ use cosmic_files::location::Location;
 
 use crate::Message;
 use crate::layout::{Layout, View};
+use crate::look;
 use crate::starred::Starred;
 use crate::tab::{self, Rename, Tab};
 use crate::viewprefs::{Column, Columns, Place, SortBy, SortSpec, ViewPrefs};
@@ -45,7 +46,7 @@ fn group_header<'a>(label: &str) -> Element<'a, Message> {
     widget::container(
         lume_ui::text::headline(label.to_string())
             .wrapping(text::Wrapping::None)
-            .class(cosmic::style::Text::Custom(lume_ui::dim)),
+            .class(cosmic::style::Text::Custom(crate::look::dim)),
     )
     .height(GROUP_HEADER_H)
     .width(Length::Fill)
@@ -153,6 +154,9 @@ fn name_lines(name: &str, w: f32) -> u8 {
 /// The folder pane's fill: LumeOS window body (`#17191F` dark / `#F5F7FB` light,
 /// matching `docs/settings-lume.html` and `docs/topbar-tahoe.html`).
 pub fn content_bg(theme: &cosmic::Theme) -> Color {
+    if look::nevoa() {
+        return look::palette().window.page;
+    }
     if theme.cosmic().is_dark { Color::from_rgb8(0x17, 0x19, 0x1F) } else { Color::from_rgb8(0xF5, 0xF7, 0xFB) }
 }
 
@@ -169,6 +173,9 @@ pub fn fill(color: fn(&cosmic::Theme) -> Color) -> cosmic::style::Container<'sta
 }
 
 fn on_bg(theme: &cosmic::Theme) -> Color {
+    if look::nevoa() {
+        return look::palette().fg;
+    }
     theme.cosmic().on_bg_color().into()
 }
 
@@ -181,12 +188,14 @@ fn item_class(selected: bool, radius: f32) -> cosmic::style::Button {
     const PRESSED_OVERLAY_ALPHA: f32 = (0.09 - crate::motion::HOVER_ALPHA) / (1.0 - crate::motion::HOVER_ALPHA);
     let style = move |theme: &cosmic::Theme, pressed: bool| {
         let mut s = widget::button::Style::new();
-        if pressed && !selected {
+        if pressed && !selected && look::nevoa() {
+            s.background = Some(Background::Color(look::palette().control.fill));
+        } else if pressed && !selected {
             let mut c = on_bg(theme);
             c.a = PRESSED_OVERLAY_ALPHA;
             s.background = Some(Background::Color(c));
         }
-        s.border_radius = radius.into();
+        s.border_radius = look::object_radius(radius).into();
         s.text_color = Some(on_bg(theme));
         s.icon_color = Some(on_bg(theme));
         s
@@ -212,7 +221,7 @@ fn size_text(item: &Item) -> String {
 }
 
 fn dim_text<'a>(s: impl Into<std::borrow::Cow<'a, str>> + 'a) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
-    lume_ui::text::body(s).class(cosmic::style::Text::Custom(lume_ui::dim))
+    lume_ui::text::body(s).class(cosmic::style::Text::Custom(crate::look::dim))
 }
 
 fn dim_cell<'a>(
@@ -266,8 +275,14 @@ fn location_cell<'a>(item: &Item, base: &Location, w: f32) -> Element<'a, Messag
         .into()
 }
 
+/// Starred has each item's folder under its name; a search has the Location
+/// column for it.
+fn folder_under_name(tab: &Tab) -> bool {
+    tab.is_starred() && !tab.showing_search()
+}
+
 fn list_row_h(tab: &Tab, layout: &Layout) -> f32 {
-    if tab.is_search_results { layout.row_h.max(46.0) } else { layout.row_h }
+    if folder_under_name(tab) { layout.row_h.max(46.0) } else { layout.row_h }
 }
 
 /// The star column (its star 20 px before the row's end).
@@ -320,6 +335,8 @@ fn column_cell<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column, w: f32, 
         Column::DetailedType => text_cell(item.mime.essence_str().to_string()),
         Column::OriginalLocation => text_cell(tab::item_original_location(item)),
         Column::Location => location_cell(item, &tab.location, w_text),
+        // Not known of what is in the trash: its date is of its deletion.
+        Column::Modified if item.metadata.modified().is_none() => text_cell(String::new()),
         Column::Modified | Column::TrashedOn => {
             let rel = tab.modified.get(i).map(String::as_str).unwrap_or("");
             let full = tab.modified_full.get(i).map(String::as_str).unwrap_or("");
@@ -441,6 +458,7 @@ fn cell_text<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column) -> Option<
         Column::Permissions => Cow::Owned(tab::item_permissions(item)),
         Column::DetailedType => Cow::Borrowed(item.mime.essence_str()),
         Column::OriginalLocation => Cow::Owned(tab::item_original_location(item)),
+        Column::Modified if item.metadata.modified().is_none() => Cow::Borrowed(""),
         Column::Modified | Column::TrashedOn => Cow::Borrowed(tab.modified.get(i).map_or("", String::as_str)),
         Column::Created => Cow::Owned(extra().map(|d| d.created.clone()).unwrap_or_default()),
         Column::Accessed | Column::Recency => Cow::Owned(extra().map(|d| d.accessed.clone()).unwrap_or_default()),
@@ -457,7 +475,7 @@ pub fn sized_columns(tab: &Tab, cols: Columns, sort: SortSpec) -> Columns {
     let place = place_of(tab);
     let shown = cols.shown(place);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (tab.visible.len(), cols.visible_bits(), sort.by as u8).hash(&mut h);
+    (tab.visible.len(), place as u8, cols.visible_bits(), sort.by as u8).hash(&mut h);
     for &i in &tab.visible {
         let Some(item) = tab.items.get(i) else { continue };
         item.metadata.file_size().hash(&mut h);
@@ -603,8 +621,8 @@ fn column_title_style(theme: &cosmic::Theme, bg: f32) -> widget::button::Style {
 
 fn column_title_style_a(theme: &cosmic::Theme, bg: f32, fg: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
-    s.background = (bg > 0.0).then(|| Background::Color(crate::chrome::fg_a(theme, bg)));
-    s.border_radius = 7.0.into();
+    s.background = (bg > 0.0).then(|| Background::Color(crate::chrome::veil(theme, bg)));
+    s.border_radius = if look::nevoa() { lume_ui::tokens::now().control.radius_small } else { 7.0 }.into();
     s.text_color = Some(crate::chrome::fg_a(theme, fg));
     s.icon_color = Some(crate::chrome::icon_a(theme, fg));
     s
@@ -643,10 +661,15 @@ fn rename_input<'a>(rename: &'a Rename) -> Element<'a, Message> {
     let input = widget::text_input("", rename.text.as_str())
         .id(rename.id.clone())
         .double_click_select_delimiter('.')
-        .padding([2, 6])
         .on_input(Message::RenameInput)
         .on_submit(|_| Message::RenameSubmit)
         .width(Length::Fill);
+    let input = look::field(input).padding([2, 6]);
+    if look::nevoa() {
+        // The field has its own ring.
+        let p = rename.opening(std::time::Instant::now()).clamp(0.0, 1.0);
+        return crate::motion::fade_scale(widget::container(input).width(Length::Fill), p, 0.96 + 0.04 * p);
+    }
     let ringed = widget::container(input)
         .padding(1)
         .width(Length::Fill)
@@ -1030,7 +1053,7 @@ fn list<'a>(
         let renaming = tab.rename.as_ref().filter(|r| item.path_opt() == Some(&r.from));
         let name: Element<'a, Message> = if let Some(rename) = renaming {
             rename_input(rename)
-        } else if tab.is_search_results {
+        } else if folder_under_name(tab) {
             let mut col = widget::column::with_capacity(2)
                 .push(Item::list_display_name(item.display_name.as_str()))
                 .width(Length::Fill);
@@ -1039,7 +1062,7 @@ fn list<'a>(
                     lume_ui::text::subheadline(dir)
                         .wrapping(text::Wrapping::None)
                         .ellipsize(text::Ellipsize::Middle(text::EllipsizeHeightLimit::Lines(1)))
-                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                        .class(cosmic::style::Text::Custom(crate::look::dim)),
                 );
             }
             col.into()
@@ -1527,11 +1550,15 @@ pub fn drop_target<'a>(
     hovered: bool,
     radius: f32,
 ) -> Element<'a, Message> {
+    let beside = matches!(key, crate::DropHover::Sidebar(_));
     let content: Element<'a, Message> = if hovered {
         widget::container(content)
             .class(cosmic::style::Container::Custom(Box::new(move |t: &cosmic::Theme| {
+                if look::nevoa() {
+                    return if beside { look::place_under_drop() } else { look::object(false, true, false) };
+                }
                 let mut accent: Color = t.cosmic().accent_color().into();
-                let fill = Color { a: if t.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                let fill = drop_fill(t);
                 accent.a = 0.9;
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(fill)),
@@ -1545,6 +1572,12 @@ pub fn drop_target<'a>(
         widget::container(content).into()
     };
     crate::drop_spot::DropSpot::new(content, to, key).into()
+}
+
+/// The accent under what a drag would drop into.
+pub fn drop_fill(theme: &cosmic::Theme) -> Color {
+    let accent: Color = theme.cosmic().accent_color().into();
+    Color { a: if theme.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent }
 }
 
 /// Where a drop onto the pane of `tab` goes: its folder, or the Trash.
@@ -1641,7 +1674,7 @@ pub fn items<'a>(
             .height(Length::Fill)
             .into();
     }
-    let cols = sized_columns(tab, prefs.columns, prefs.sort);
+    let cols = sized_columns(tab, prefs.columns_of(tab), tab.sort);
     if tab.visible.is_empty() {
         let is_network = matches!(tab.location, Location::Network(..));
         let text = match (
@@ -1748,9 +1781,10 @@ pub fn items<'a>(
         .on_right_press_window_position();
     let shown: Element<'a, Message> = match tab.view {
         View::List => {
-            let fade_h = list_inset + 34.0;
+            // The new look has nothing of the toolbar over the folder.
+            let fade_h = list_inset + if look::nevoa() { 8.0 } else { 34.0 };
             let hold = (top_inset + HEADER_ROW_H * 0.65) / fade_h;
-            let col_hdr = widget::container(list_header(prefs.sort, cols, place_of(tab)))
+            let col_hdr = widget::container(list_header(tab.sort, cols, place_of(tab)))
                 .padding([top_inset, 0.0, 0.0, 0.0])
                 .width(Length::Fill);
             cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold), col_hdr]
@@ -1761,8 +1795,8 @@ pub fn items<'a>(
         }
         View::Grid => {
             // 84 px for single-tab (top_inset = 52 + 32 = 84), matching lume-settings Tahoe Suave.
-            let fade_h = top_inset + 32.0;
-            let hold = ((top_inset - 16.0).max(0.0) / fade_h).max(0.42);
+            let fade_h = if look::nevoa() { 0.0 } else { top_inset + 32.0 };
+            let hold = ((top_inset - 16.0).max(0.0) / fade_h.max(1.0)).max(0.42);
             cosmic::iced::widget::stack![area, tahoe_top_fade(fade_h, hold)]
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -1804,6 +1838,9 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
                 );
             }
         }
+        if look::nevoa() {
+            return lume_ui::shell::sheet::card(look::palette(), |_| widget::container(col).clip(true)).width(Length::Fill).view();
+        }
         widget::container(col)
             .width(Length::Fill)
             .clip(true)
@@ -1842,7 +1879,7 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
             .push(lume_ui::text::body(entry.name.as_str()))
             .push(
                 lume_ui::text::subheadline(entry.subtitle.as_str())
-                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    .class(cosmic::style::Text::Custom(crate::look::dim)),
             )
             .spacing(2)
             .width(Length::Fill);
@@ -1854,7 +1891,7 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
         if let Some(usage) = entry.usage {
             row = row.push(
                 lume_ui::text::subheadline(usage.summary())
-                    .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                    .class(cosmic::style::Text::Custom(crate::look::dim)),
             );
         }
         if let Some((key, item)) = &entry.eject {
@@ -1902,7 +1939,7 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
             if !entry.subtitle.is_empty() {
                 labels = labels.push(
                     lume_ui::text::subheadline(entry.subtitle.as_str())
-                        .class(cosmic::style::Text::Custom(lume_ui::dim)),
+                        .class(cosmic::style::Text::Custom(crate::look::dim)),
                 );
             }
             let mut row = widget::row::with_capacity(3)
@@ -1955,10 +1992,9 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
     }
     let connect_row = widget::row::with_capacity(3)
         .push(lume_ui::text::emphasized("Connect to Server", lume_ui::text::Style::Body))
-        .push(input)
+        .push(look::field(input))
         .push(
-            widget::button::suggested(connect_label)
-                .on_press_maybe(can_connect.then_some(Message::ConnectServerSubmit)),
+            look::button(connect_label, look::Act::Main, can_connect.then_some(Message::ConnectServerSubmit)),
         )
         .spacing(12)
         .align_y(Alignment::Center);
@@ -1970,11 +2006,9 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
     .width(Length::Fill)
     .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
         let c = t.cosmic();
+        let ground = if look::nevoa() { content_bg(t) } else { Color { a: 1.0, ..c.primary(t.transparent).base.into() } };
         cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(Color {
-                a: 1.0,
-                ..c.primary(t.transparent).base.into()
-            })),
+            background: Some(Background::Color(ground)),
             text_color: Some(on_bg(t)),
             icon_color: Some(on_bg(t)),
             ..Default::default()
@@ -1983,7 +2017,7 @@ fn other_locations<'a>(other: &'a crate::other::OtherLocations) -> Element<'a, M
 
     widget::column::with_capacity(3)
         .push(scroll)
-        .push(widget::divider::horizontal::light())
+        .push(if look::nevoa() { look::rule() } else { widget::divider::horizontal::light().into() })
         .push(footer)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2000,11 +2034,7 @@ pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
 pub fn breadcrumb<'a>(location: &Location, compact: bool) -> Element<'a, Message> {
     let ancestors = location.ancestors();
     if ancestors.is_empty() {
-        let name = match location {
-            Location::Recents => "Recent".to_string(),
-            Location::Trash => "Trash".to_string(),
-            other => other.title(),
-        };
+        let name = crate::tab::title_of(location);
         return lume_ui::text::emphasized(name, lume_ui::text::Style::Body).into();
     }
     let n = ancestors.len();
@@ -2036,16 +2066,27 @@ pub fn free_space(path: &std::path::Path) -> Option<u64> {
     Some(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
-/// Finder's bottom bar: the breadcrumb, then the item count and free space.
-pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
-    let count = match (tab.visible.len(), tab.selected.len()) {
+/// "1 item", "19 items, 214,6 GB available", "5 of 19 selected".
+fn count_text(items: usize, selected: usize, free: Option<u64>) -> String {
+    let mut text = match (items, selected) {
+        (1, 0) => "1 item".to_string(),
         (n, 0) => format!("{n} items"),
         (n, s) => format!("{s} of {n} selected"),
     };
-    let free = tab
-        .free
-        .map(|b| format!(", {} available", crate::units::size(b)))
-        .unwrap_or_default();
+    if let Some(bytes) = free {
+        text += &format!(", {} available", crate::units::size(bytes));
+    }
+    text
+}
+
+/// Finder's bottom bar: the breadcrumb, then the item count and free space.
+pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
+    // Other Locations is not a folder: its disks and servers are not counted.
+    let count = if tab.is_other_locations() && !tab.showing_search() {
+        String::new()
+    } else {
+        count_text(tab.visible.len(), tab.selected.len(), tab.free)
+    };
     let crumb: Element<'a, Message> = if tab.is_starred() || tab.is_other_locations() {
         lume_ui::text::emphasized(tab.title.as_str(), lume_ui::text::Style::Body).into()
     } else {
@@ -2054,11 +2095,13 @@ pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
     widget::container(
         widget::row::with_capacity(2)
             .push(widget::container(crumb).width(Length::Fill))
-            .push(lume_ui::text::subheadline(format!("{count}{free}")).class(cosmic::style::Text::Custom(lume_ui::dim)))
+            .push(lume_ui::text::subheadline(count).class(cosmic::style::Text::Custom(crate::look::dim)))
             .align_y(Alignment::Center)
             .spacing(12),
     )
-    .padding([3, 10])
+    .padding(if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] })
+    .height(if look::nevoa() { Length::Fixed(24.0) } else { Length::Shrink })
+    .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
 }
@@ -2116,6 +2159,9 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
         .padding([0.0, 11.0, 1.0, 11.0])
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
+            if look::nevoa() {
+                return Default::default();
+            }
             let mut tint = crate::chrome::fg(t);
             tint.a = 0.1 * tint.a;
             cosmic::iced::widget::container::Style {
@@ -2125,6 +2171,11 @@ pub fn selection_bar<'a>(tab: &'a Tab) -> Option<Element<'a, Message>> {
                 ..Default::default()
             }
         })));
+    let bar: Element<'a, Message> = if look::nevoa() {
+        lume_ui::shell::sheet::sheet(look::palette(), |_| bar).corners(lume_ui::tokens::now().control.radius).view()
+    } else {
+        bar.into()
+    };
     Some(
         widget::container(bar)
             .width(Length::Fill)
@@ -2161,6 +2212,37 @@ mod tests {
             Columns::default(),
         );
         tab
+    }
+
+    #[test]
+    fn a_folder_is_under_the_name_only_where_there_is_no_column_for_it() {
+        let layout = Layout::default();
+        let mut tab = drag_tab(View::List);
+        assert_eq!(list_row_h(&tab, &layout), layout.row_h);
+        assert!(tab.start_search("b".into(), cosmic_files::config::IconSizes::default()));
+        assert!(tab.showing_search() && Columns::default().shown(place_of(&tab)).contains(&Column::Location));
+        assert!(!folder_under_name(&tab));
+        assert_eq!(list_row_h(&tab, &layout), layout.row_h);
+        let starred = Tab::new_starred(2, View::List);
+        assert!(!Columns::default().shown(place_of(&starred)).contains(&Column::Location));
+        assert!(folder_under_name(&starred));
+    }
+
+    #[test]
+    fn the_trash_does_not_say_a_deletion_is_a_change() {
+        // Of one in the trash, as any with no date of its own; also in a search.
+        let mut tab = drag_tab(View::List);
+        tab.modified[0] = "Last week".into();
+        tab.items[0].metadata = cosmic_files::item::ItemMetadata::SimpleDir { entries: 0 };
+        assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::Modified).as_deref(), Some(""));
+        assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::TrashedOn).as_deref(), Some("Last week"));
+    }
+
+    #[test]
+    fn one_item_is_not_items() {
+        assert_eq!([0, 1, 2].map(|n| count_text(n, 0, None)), ["0 items", "1 item", "2 items"]);
+        assert_eq!(count_text(1, 1, None), "1 of 1 selected");
+        assert_eq!(count_text(1, 0, Some(596)), "1 item, 596 bytes available");
     }
 
     #[test]
