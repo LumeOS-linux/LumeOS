@@ -3966,6 +3966,7 @@ dependencies = [
 name = "iced_video_player"
 version = "0.6.0"
 dependencies = [
+ "env_logger",
  "glib",
  "gstreamer",
  "gstreamer-app",
