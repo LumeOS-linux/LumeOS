@@ -301,12 +301,12 @@ impl App {
     }
 
     /// Glass while there is some to see: the compositor blurs behind the
-    /// window only then. With the frame that is drawn now.
+    /// window only then, and in the new look never, for its notices are on a
+    /// page. With the frame that is drawn now.
     fn declare_glass(&self) {
         let Some(id) = self.core.main_window_id() else { return };
-        // For what the new look draws on it to be as clear.
-        sidebar::declare_whole(self.focused);
-        let clear = (self.phase != Phase::Live || self.before.is_some()) && sidebar::alpha(self.focused) < 1.0;
+        let notice = self.phase != Phase::Live || self.before.is_some();
+        let clear = !nevoa::on() && notice && sidebar::alpha(self.focused) < 1.0;
         // Past any size it gets: it ends where the window does.
         let all = Rectangle { x: 0.0, y: 0.0, width: 32767.0, height: 32767.0 };
         // Declared with none too: a window without any is taken for opaque, and
