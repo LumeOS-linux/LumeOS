@@ -12,7 +12,8 @@ pub fn whitesur(relative: &str) -> cosmic::widget::icon::Handle {
 }
 
 /// The program's own glyph for a WhiteSur one, which is not always installed:
-/// what the new look draws.
+/// what the new look draws. They are Framework7's and are not in [`F7`]: WhiteSur's
+/// fill their box, and so do these, in the same one.
 pub fn own_glyph(relative: &str) -> &'static str {
     match relative.rsplit('/').next().unwrap_or(relative) {
         "network-wireless-signal-good-symbolic.svg" => "wifi_2",
@@ -24,7 +25,11 @@ pub fn own_glyph(relative: &str) -> &'static str {
         "go-down-symbolic.svg" => "chevron_down",
         "content-loading-symbolic.svg" => "search",
         "dialog-error-symbolic.svg" => "exclamationmark_circle_fill",
-        _ => "wifi",
+        "network-wireless-symbolic.svg" | "network-wireless-signal-excellent-symbolic.svg" => "wifi",
+        name => {
+            log::warn!("no glyph of its own for {name:?}");
+            "wifi"
+        }
     }
 }
 

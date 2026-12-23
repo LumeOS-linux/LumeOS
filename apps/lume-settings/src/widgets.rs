@@ -1483,6 +1483,12 @@ pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) ->
     widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
 }
 
+/// A name on one line: where it does not fit it ends in `…`, and today it is
+/// cut there.
+pub fn on_a_line<'a>(name: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
+    if nevoa() { one_line(name) } else { name.wrapping(Wrapping::None) }
+}
+
 /// `t` on one line, with `…` where it does not fit.
 pub fn one_line<'a>(t: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
     use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
