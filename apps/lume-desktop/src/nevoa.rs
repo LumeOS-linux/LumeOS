@@ -222,13 +222,17 @@ fn shade_around(letters: &[f32], w: usize, h: usize, far: f32) -> Vec<f32> {
     through.into_iter().map(|t| 1.0 - t).collect()
 }
 
-/// A name chosen, or the plate of its picture: `fill` under it.
-pub fn plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, fill: Option<Color>, radius: f32, padding: [f32; 2]) -> Element<'a, M> {
+/// A name chosen, or the plate of its picture: under it a fill, and its line
+/// where it has one.
+pub fn plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, drawn: Option<[Color; 2]>, radius: f32, padding: [f32; 2]) -> Element<'a, M> {
     container(content)
         .padding(padding)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: fill.map(Background::Color),
-            border: Border { radius: radius.into(), ..Default::default() },
+            background: drawn.map(|[fill, _]| Background::Color(fill)),
+            border: match drawn {
+                Some([_, line]) if line.a > 0.0 => Border { radius: radius.into(), width: 1.0, color: line },
+                _ => Border { radius: radius.into(), ..Default::default() },
+            },
             ..Default::default()
         })))
         .into()
