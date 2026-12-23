@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use cosmic::iced::advanced::text;
-use cosmic::iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use cosmic::iced::{Alignment, Background, Color, Length};
 use cosmic::widget;
 use cosmic::{Element, theme};
@@ -2360,6 +2359,11 @@ fn count_text(items: usize, selected: usize, free: Option<u64>) -> String {
     text
 }
 
+/// The status bar's height: 24, and with a large text as much around it.
+fn status_h() -> f32 {
+    (lume_ui::text::Style::Body.line_height() + 8.0).max(24.0)
+}
+
 /// Finder's bottom bar: the breadcrumb, then the item count and free space.
 pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
     // Other Locations is not a folder: its disks and servers are not counted.
@@ -2381,7 +2385,7 @@ pub fn status_bar<'a>(tab: &'a Tab) -> Element<'a, Message> {
             .spacing(12),
     )
     .padding(if look::nevoa() { [0.0, 16.0, 0.0, 10.0] } else { [3.0, 10.0, 3.0, 10.0] })
-    .height(if look::nevoa() { Length::Fixed(24.0) } else { Length::Shrink })
+    .height(if look::nevoa() { Length::Fixed(status_h()) } else { Length::Shrink })
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
@@ -2548,6 +2552,18 @@ mod tests {
             let w = label(px as f32);
             assert_eq!(lines_at(&mut known, w, measure), if w < 130.0 { 2 } else { 1 }, "{px}");
         }
+    }
+
+    #[test]
+    fn the_status_bar_is_as_far_from_the_edge_with_a_large_text() {
+        let _turn = crate::icons::PACE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let was = lume_ui::text::scale();
+        for size in [11.0, 12.5, 13.0, 18.0, 24.0] {
+            lume_ui::text::set_scale(size / 13.0);
+            let line = lume_ui::text::Style::Body.line_height();
+            assert!(status_h() >= 24.0 && status_h() - line >= 8.0, "{size}: {line} in {}", status_h());
+        }
+        lume_ui::text::set_scale(was);
     }
 
     #[test]

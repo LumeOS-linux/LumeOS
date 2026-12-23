@@ -5026,15 +5026,6 @@ fn toolbar_symbol<'a>(name: &str) -> cosmic::iced::widget::Text<'a, cosmic::Them
     lume_ui::symbol::scaled(symbol_or_dot(name), Body.size(), Body.weight(), lume_ui::symbol::Scale::Large)
 }
 
-/// A symbol greyed when its control does nothing.
-fn dim_unless<'a>(
-    text: cosmic::iced::widget::Text<'a, cosmic::Theme, cosmic::Renderer>,
-    enabled: bool,
-    look: lume_ui::glass::Look,
-) -> Element<'a, Message> {
-    if enabled { text.into() } else { text.class(cosmic::style::Text::Color(Color { a: 0.3, ..look.fg })).into() }
-}
-
 /// A button with no plate, its text in `fg`.
 fn plain_button(fg: Color) -> widget::button::Style {
     let mut s = widget::button::Style::new();
