@@ -1690,7 +1690,7 @@ impl Topbar {
             || self.island_absorb_at.is_some();
         let radius = s.config.topbar_radius;
         let dark = s.base_look.dark;
-        let opaque_mode = s.base_look.card.bg.a >= 0.995;
+        let opaque_mode = s.base_look.panel.a >= 0.995;
         let alpha = if opaque_mode { 1.0 } else { s.base_look.shell.clamp(0.76, 0.94) };
         let pill_bg = if dark {
             Color::from_rgba(0.086, 0.094, 0.125, alpha)

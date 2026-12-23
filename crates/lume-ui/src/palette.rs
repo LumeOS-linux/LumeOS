@@ -186,6 +186,18 @@ pub fn popup_alpha(shell_opacity: f32, blur_enabled: bool) -> f32 {
     }
 }
 
+/// Whether the cards of popups are opaque until the material is on them: in
+/// `nevoa`, whose sheet is glass of its own values or solid; and in `hoje`
+/// under a compositor whose glass is of others.
+fn solid_cards(set: &Set) -> bool {
+    set.nevoa() || lume_tokens::glass_foreign()
+}
+
+/// [`popup_alpha`] of a card without the material, with the tokens of `set`.
+pub fn card_alpha(set: &Set, shell_opacity: f32, blur_enabled: bool) -> f32 {
+    popup_alpha(shell_opacity, blur_enabled && !solid_cards(set))
+}
+
 impl PopupSurface {
     pub fn new(dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
         Self::of(tokens::now(), dark, shell_opacity, blur_enabled)
@@ -193,6 +205,7 @@ impl PopupSurface {
 
     /// Of the tokens of `set`.
     pub fn of(set: &Set, dark: bool, shell_opacity: f32, blur_enabled: bool) -> Self {
+        let blur_enabled = blur_enabled && !solid_cards(set);
         let a = popup_alpha(shell_opacity, blur_enabled);
         let of = |p: Pair<Paint>, blurred| match p.get(dark) {
             Paint::Color { blurred: c, .. } if blurred => color(c),
@@ -424,7 +437,7 @@ impl Palette {
         let shell = shell_opacity.clamp(0.0, 1.0);
         let surface = if blur_enabled { 1.0 - (1.0 - shell) * (1.0 - shell) } else { 1.0 };
         // Unified popup/card alpha across lume-bar, lume-launcher-ui and lume-settings.
-        let glass = popup_alpha(shell, blur_enabled);
+        let glass = card_alpha(set, shell, blur_enabled);
         let panel_a = if blur_enabled { shell.clamp(0.50, 1.0) } else { 1.0 };
         let plate_a = if blur_enabled { shell } else { 1.0 };
         let with = |c: Color, a: f32| Color { a, ..c };
@@ -714,6 +727,15 @@ pub fn is_tinted_namespace(namespace: &str) -> bool {
     namespace == WIDGET_NAMESPACE
         || is_popup_namespace(namespace)
         || namespace.strip_suffix("/part").is_some_and(|of| of.starts_with("lume_") && !of.contains('/'))
+}
+
+/// Whether the layer of `namespace` has no glass under it while its popups'
+/// material is off and their cards are solid ([`crate::tone::popups_solid`]).
+/// Those of the material alone: one with a glass and a tint of its own (the
+/// Dock, the island, Launchpad's veil) keeps it, and so does the top bar,
+/// which is not a card and stays clear.
+pub fn is_solid_namespace(namespace: &str) -> bool {
+    is_tinted_namespace(namespace) && namespace != "lume_bar"
 }
 
 /// `a` to `b` by `t`, every channel (straight alpha).
@@ -1970,6 +1992,42 @@ mod popup_material {
         // Halfway through a turn, halfway veiled.
         let half = PopupGlass::new(0.335, 0.5);
         assert!((half.bubble.fill[0].a - (l.bubble.fill[0].a + d.bubble.fill[0].a) / 2.0).abs() < 1e-6);
+    }
+
+    /// The answers of a lume-comp of other values, of an older one, of one
+    /// that refuses and of none leave a popup without the material: solid in
+    /// `nevoa`, whatever Shell transparency and Blur say.
+    #[test]
+    fn without_the_material_a_popup_of_nevoa_is_solid() {
+        let nevoa = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            for shell in [0.5, 0.86, 0.92, 1.0] {
+                let p = Palette::of(&nevoa, dark, accent(), shell, true);
+                assert_eq!(p.card.bg.a, 1.0, "{shell}");
+                assert_eq!(p.popup_look_of(&nevoa, p.popup_tone()).card.bg.a, 1.0, "{shell}");
+                let s = PopupSurface::of(&nevoa, dark, shell, true);
+                assert_eq!(s.under_material(None).bg.a, 1.0, "{shell}");
+                // With it, its glass.
+                let look = p.with_popup_material(Some(0.7)).popup_look_of(&nevoa, p.popup_tone());
+                assert!((look.card.bg.a - 0.7).abs() < 1e-6 && look.glass.is_some());
+                assert!((s.under_material(Some(0.7)).bg.a - 0.7).abs() < 1e-6);
+                // What is not a card stays with the shell: the top bar.
+                assert_eq!(p.panel.a, shell, "{shell}");
+                // Today's, as it was.
+                let p = today(dark, accent(), shell, true);
+                assert_eq!(p.card.bg.a, popup_alpha(shell, true), "{shell}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_what_is_of_the_material_loses_its_glass() {
+        for ns in ["lume_control_centre", "lume_dock/part", "lume_launchpad/part", WIDGET_NAMESPACE] {
+            assert!(is_solid_namespace(ns), "{ns}");
+        }
+        for ns in ["lume_launchpad", "lume_dock", "lume_island", "lume_desktop", "lume_bar", "lume_popup_scrim"] {
+            assert!(!is_solid_namespace(ns), "{ns}");
+        }
     }
 
     #[test]

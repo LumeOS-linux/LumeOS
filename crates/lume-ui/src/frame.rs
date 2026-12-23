@@ -439,7 +439,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{FRAME_LINE_DARK, FRAME_LINE_LIGHT, Palette, over, popup_alpha};
+    use crate::palette::{FRAME_LINE_DARK, FRAME_LINE_LIGHT, Palette, card_alpha, over};
     use renderer::Renderer as _;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -655,7 +655,7 @@ mod tests {
                     assert_eq!(p.card.frame.outer.a, 1.0, "{what}");
                     assert_eq!(p.card.frame.inner.a, 1.0, "{what}");
                     // The panel keeps the opacity Settings gives it.
-                    assert!((p.card.bg.a - popup_alpha(opacity, blur)).abs() < 1e-6, "{what}");
+                    assert!((p.card.bg.a - card_alpha(crate::tokens::now(), opacity, blur)).abs() < 1e-6, "{what}");
                     let solid = Color { a: 1.0, ..p.card.bg };
                     if dark {
                         assert_eq!(p.card.frame.outer, FRAME_LINE_DARK, "{what}");

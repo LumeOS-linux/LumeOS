@@ -109,3 +109,15 @@ grep -qs -- '--accent-bg-color: #006ece;' "$gtk4" || fail "a full disk halfway: 
 [[ -z "$(find "$home/.config" -type f -name '*.??????')" ]] || fail "a full disk halfway: something was left behind"
 ok "a full disk halfway: gtk.css and Kvantum's whole, nothing left behind"
 run; grep -q 'a400 ' "$css" && grep -q 'accent.css' "$css" && grep -qx 'highlight.color=#006ece' "$kv" || fail "room again"; ok "room again: written"
+
+# Nautilus running, with a window or copying files without one: never ended,
+# nor asked anything; the new accent is for the next time it starts.
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
+fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; rm -f "$tmp/called"
+stub pgrep 'exit 0'
+for cmd in nautilus pkill killall gapplication; do stub "$cmd" "echo $cmd >> '$tmp/called'"; done
+run; everywhere '#006ece' "Nautilus running"
+[[ ! -e "$tmp/called" ]] || fail "Nautilus was touched: $(cat "$tmp/called")"
+grep -q 'Nautilus is running and is left alone' "$tmp/out" || fail "Nautilus running: not said"; ok "Nautilus is never ended, and it is said when it changes"
+run; ! grep -q Nautilus "$tmp/out" && [[ ! -e "$tmp/called" ]] || fail "the same accent"; ok "the same accent again: nothing said of Nautilus"
+stub pgrep 'exit 1'; settings '{"accent":"#0f8"}'; run; ! grep -q Nautilus "$tmp/out" && [[ ! -e "$tmp/called" ]] || fail "Nautilus not running"; ok "Nautilus not running: nothing said, nothing started"

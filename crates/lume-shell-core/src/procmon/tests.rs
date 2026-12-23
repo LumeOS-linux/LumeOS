@@ -934,6 +934,12 @@ fn on_lume_comp_an_app_is_asked_to_close_its_windows_first() {
     assert_eq!(next_step(&Default::default(), &other, &windows), Some(Step::Term));
 }
 
+/// This crate's folder. Asked for when it runs, never `env!`: worktrees that share a target
+/// directory share this test too, and it would run the scripts of the one it was compiled in.
+fn here() -> String {
+    std::env::var("CARGO_MANIFEST_DIR").expect("run by cargo")
+}
+
 /// The sampler itself (`scripts/procmon.py`), on this machine's /proc.
 #[tokio::test]
 async fn paused_the_sampler_says_nothing_and_back_it_starts_from_now() {
@@ -941,7 +947,7 @@ async fn paused_the_sampler_says_nothing_and_back_it_starts_from_now() {
         interval_secs: 0.5,
         dry_run: true,
         only: String::new(),
-        script: Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/procmon.py"))),
+        script: Some(PathBuf::from(format!("{}/../../scripts/procmon.py", here()))),
         want_full: false,
         initial: None,
         first_sample_timeout: Duration::from_secs(20),
@@ -996,7 +1002,7 @@ async fn paused_before_the_first_sample_is_no_failure_to_start() {
 /// units are named; what they opened is.
 #[test]
 fn the_pieces_of_the_session_are_never_ended() {
-    let here = env!("CARGO_MANIFEST_DIR");
+    let here = here();
     let out = std::process::Command::new("python3")
         .args(["-I", "-B", &format!("{here}/src/procmon/pieces_test.py"), &format!("{here}/../../scripts/procmon.py")])
         .output()
