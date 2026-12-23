@@ -22,6 +22,8 @@ const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
 const WIRELESS: &str = "org.freedesktop.NetworkManager.Device.Wireless";
 const ACCESS_POINT: &str = "org.freedesktop.NetworkManager.AccessPoint";
 const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+const SETTINGS: &str = "org.freedesktop.NetworkManager.Settings";
+const SETTINGS_PATH: &str = "/org/freedesktop/NetworkManager/Settings";
 const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
@@ -111,7 +113,7 @@ pub async fn connect(ssid: &str, password: &str) -> Result<(), String> {
     connect_on(&conn, ssid, password, &PATIENCE).await
 }
 
-/// Whether `ssid` takes a password and none is saved for it: there is nothing to try before asking.
+/// Whether `ssid` takes a password and nothing is saved for it: there is nothing to try before asking.
 /// `nmcli` tries all the same, and leaves a profile without a password behind.
 pub async fn needs_password(ssid: &str) -> bool {
     match timeout(ANSWER, zbus::Connection::system()).await {
@@ -123,9 +125,26 @@ pub async fn needs_password(ssid: &str) -> bool {
 async fn needs_password_on(conn: &zbus::Connection, ssid: &str) -> bool {
     let Ok(devices) = wifi_devices(conn).await else { return false };
     match find(conn, &devices, ssid).await {
-        Some(network) if network.security.takes_a_password() => saved_profile(conn, &network).await.is_none(),
+        // A saved one that cannot be read is still a saved one.
+        Some(network) if network.security.takes_a_password() => !is_known(conn, &network.ssid).await.unwrap_or(true),
         _ => false,
     }
+}
+
+/// Whether there is a profile of any kind for `ssid`, an attempt's aside. Not only one that takes the
+/// password, as in [`saved_profile`]: `nmcli` connects with the others too.
+async fn is_known(conn: &zbus::Connection, ssid: &[u8]) -> Result<bool, String> {
+    let profiles: Vec<OwnedObjectPath> = call(conn, SETTINGS_PATH, SETTINGS, "ListConnections", &(), "").await?;
+    for profile in profiles {
+        if property::<u32>(conn, profile.as_str(), PROFILE, "Flags").await.unwrap_or(0) & VOLATILE != 0 {
+            continue;
+        }
+        let settings: Settings = call(conn, profile.as_str(), PROFILE, "GetSettings", &(), "").await?;
+        if setting::<Vec<u8>>(&settings, "802-11-wireless", "ssid").as_deref() == Some(ssid) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Left halfway, by the deadline or by the program, it leaves a volatile profile at most.
@@ -492,6 +511,8 @@ mod tests {
         never_ends: bool,
         /// The saved one does not connect, whatever its password.
         saved_fails: bool,
+        /// It does not say what is in a profile.
+        unreadable: bool,
         /// It takes calls and answers none.
         mute: bool,
         /// The profile of an attempt that nobody ended.
@@ -504,6 +525,7 @@ mod tests {
     type Shared = Arc<Mutex<World>>;
 
     struct Manager(Shared);
+    struct Profiles(Shared);
     struct Device(Shared, u32);
     struct Wireless(Shared);
     struct AccessPoint(Shared);
@@ -587,6 +609,15 @@ mod tests {
         }
     }
 
+    #[interface(name = "org.freedesktop.NetworkManager.Settings")]
+    impl Profiles {
+        fn list_connections(&self) -> Vec<OwnedObjectPath> {
+            let world = self.0.lock().unwrap();
+            let left = world.left.then(|| path(NEW));
+            left.into_iter().chain(world.saved.iter().map(|_| path(SAVED))).collect()
+        }
+    }
+
     #[interface(name = "org.freedesktop.NetworkManager.Device")]
     impl Device {
         #[zbus(property)]
@@ -651,14 +682,20 @@ mod tests {
             if self.1 == "new" { VOLATILE } else { 0 }
         }
 
-        fn get_settings(&self) -> Settings {
-            let mut settings = copy_of(self.0.lock().unwrap().saved.as_ref().unwrap());
+        fn get_settings(&self) -> zbus::fdo::Result<Settings> {
+            let world = self.0.lock().unwrap();
+            if world.unreadable {
+                return Err(zbus::fdo::Error::Failed("no".into()));
+            }
+            let mut settings = copy_of(world.saved.as_ref().unwrap());
             // As NetworkManager does.
-            settings.get_mut(SECURITY).unwrap().remove("psk");
+            if let Some(security) = settings.get_mut(SECURITY) {
+                security.remove("psk");
+            }
             if self.1 == "new" {
                 settings.get_mut("connection").unwrap().insert("timestamp".into(), owned(9u64));
             }
-            settings
+            Ok(settings)
         }
 
         fn update2(
@@ -729,6 +766,7 @@ mod tests {
             .unwrap()
             .p2p()
             .serve_at(NM_PATH, Manager(w()))
+            .and_then(|s| s.serve_at(SETTINGS_PATH, Profiles(w())))
             .and_then(|s| s.serve_at(CABLE, Device(w(), 1)))
             .and_then(|s| s.serve_at(DEV, Device(w(), 2)))
             .and_then(|s| s.serve_at(DEV, Wireless(w())))
@@ -852,7 +890,24 @@ mod tests {
         // `nmcli` has something to do in these.
         let open = World::default();
         let enterprise = World { security: (1, 0, 0x200), ..World::default() };
-        for (world, asked) in [(new, true), (known, false), (open, false), (enterprise, false)] {
+        let attempted = World { security: WPA2, left: true, ..World::default() };
+        // A saved one that does not take the password, and one that cannot be read, are saved all the same.
+        let both_ways = World { security: (1, 0, PSK | 0x200), saved: Some(saved("wpa-eap")), ..World::default() };
+        let mut no_password = saved("none");
+        no_password.remove(SECURITY);
+        let was_open = World { security: WPA2, saved: Some(no_password), ..World::default() };
+        let silent = World { security: WPA2, saved: Some(saved("wpa-psk")), unreadable: true, ..World::default() };
+        let worlds = [
+            (new, true),
+            (attempted, true),
+            (known, false),
+            (open, false),
+            (enterprise, false),
+            (both_ways, false),
+            (was_open, false),
+            (silent, false),
+        ];
+        for (world, asked) in worlds {
             let world: Shared = Arc::new(Mutex::new(world));
             let (_server, client) = talk_to(&world).await;
             assert_eq!(needs_password_on(&client, "Home").await, asked);
