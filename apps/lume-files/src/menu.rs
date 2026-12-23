@@ -126,23 +126,21 @@ pub fn load_templates() -> Vec<Template> {
 }
 
 
-/// Mac's glyphs for the Files' shortcuts (Ctrl is ⌃; Return is ⏎, as SF
-/// Pro draws it; the trash key is Delete, forward delete, ⌦; AppKit's order
-/// ⌃⌥⇧).
+/// The Files' shortcuts as they are on the keys (`App::on_key`).
 mod accel {
-    pub const OPEN: &str = "⏎";
-    pub const TRASH: &str = "⌦";
-    pub const INFO: &str = "⌥⏎";
+    pub const OPEN: &str = "Enter";
+    pub const TRASH: &str = "Delete";
+    pub const INFO: &str = "Alt+Enter";
     pub const RENAME: &str = "F2";
-    pub const COPY: &str = "⌃C";
-    pub const PASTE: &str = "⌃V";
+    pub const COPY: &str = "Ctrl+C";
+    pub const PASTE: &str = "Ctrl+V";
     pub const QUICK_LOOK: &str = "Space";
-    pub const MOVE_HERE: &str = "⌥⌃V";
-    pub const NEW_WINDOW: &str = "⌃N";
-    pub const NEW_FOLDER: &str = "⌃⇧N";
-    pub const PHONE: &str = "⌃⇧P";
-    pub const HIDDEN: &str = "⌃H";
-    pub const SIDEBAR: &str = "⌃D";
+    pub const MOVE_HERE: &str = "Ctrl+Alt+V";
+    pub const NEW_WINDOW: &str = "Ctrl+N";
+    pub const NEW_FOLDER: &str = "Ctrl+Shift+N";
+    pub const PHONE: &str = "Ctrl+Shift+P";
+    pub const HIDDEN: &str = "Ctrl+H";
+    pub const SIDEBAR: &str = "Ctrl+D";
 }
 
 /// The lume's own entries, in their section before the menu ends.
@@ -283,7 +281,7 @@ fn group_rows<'a>(tab: &Tab) -> Vec<Row<'a>> {
 }
 
 /// The view background's menu (the Finder's: New Folder | Get Info |
-/// Paste | Sort By, Show View Options). With ⌥ held, Paste is the
+/// Paste | Sort By, Show View Options). With Alt held, Paste is the
 /// Finder's Move Item Here.
 pub fn empty_rows<'a>(tab: &Tab, sub: Option<Sub>, alt: bool) -> Vec<Row<'a>> {
     use lume_ui::symbol::sym;

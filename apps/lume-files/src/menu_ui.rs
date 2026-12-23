@@ -2,7 +2,7 @@
 //! The menu card every menu of the Files draws, as macOS Tahoe's Finder does
 //! (2026-12-11, the owner's pick for the suite): 24 pt rows, a 5 pt inset,
 //! the row under the pointer filled with the accent and lettered white (the
-//! shortcut too), shortcuts in grey on the right as Mac glyphs, submenus
+//! shortcut too), shortcuts in grey on the right, submenus
 //! opening in cascade beside their row. Opaque: no glass.
 //!
 //! The pointer's row is kept by the menu's owner (`on_hover`), since the
@@ -29,9 +29,6 @@ pub mod metrics {
     pub const ACCEL_GAP: f32 = 28.0;
     /// Uniform fixed card width across all menus regardless of item label length.
     pub const FIXED_W: f32 = 248.0;
-    /// The shortcuts' face, the Mac's: SF Pro Text has ⏎ ⌦ ⌃ ⇧ ⌥ (the
-    /// UI font has none, and its fallback drew a colour emoji).
-    pub const ACCEL_FONT: cosmic::iced::Font = cosmic::iced::Font::with_name("SF Pro Text");
 }
 use metrics::*;
 
@@ -239,7 +236,7 @@ pub fn card_capped<'a>(
                 }
                 line = line.push(widget::container(text(label, fg_c)).width(Length::Fill).clip(true));
                 if !accel.is_empty() {
-                    line = line.push(text(accel, grey_c).font(ACCEL_FONT));
+                    line = line.push(text(accel, grey_c));
                 }
                 // A choice made in place (a sort, a toggle) leaves the menu
                 // open, as the Finder's view options do.

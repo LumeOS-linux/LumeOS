@@ -732,7 +732,7 @@ pub enum Message {
     Paste,
     /// The clipboard's items into a folder; moved when true (Move Item Here).
     PasteContents(PathBuf, ClipboardPaste, bool),
-    /// The Finder's Move Item Here (⌥⌃V): the clipboard's items moved.
+    /// The Finder's Move Item Here (Ctrl+Alt+V): the clipboard's items moved.
     PasteMove,
     /// The Finder's Quick Look of the item at the cursor: open or closed.
     QuickLook,
