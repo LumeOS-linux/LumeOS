@@ -279,6 +279,12 @@ impl Skin {
         }
     }
 
+    /// On the popups' material a window's tile is a bubble of the glass, with
+    /// its light at the edge: today's only.
+    pub fn bubbles(&self) -> bool {
+        !self.drawn
+    }
+
     /// The selection ring; today's glows.
     pub fn ring(&self) -> Face {
         let ring = Face::plain(Color::TRANSPARENT, self.look.accent, crate::geo::RING_W);
@@ -436,5 +442,53 @@ impl Skin {
             (Color::from_rgba(0.98, 0.98, 1.0, 0.88), at(0.35, Color::WHITE))
         };
         (Face::plain(rest, line, 1.0), p.fg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skins(visual: &str) -> [Skin; 2] {
+        let set = tokens::now();
+        [true, false].map(|dark| {
+            let look = Palette::new(dark, Color::from_rgb8(0x3B, 0x82, 0xF6), 1.0);
+            if visual == "nevoa" { Skin::nevoa(set, &look) } else { Skin::today(&look) }
+        })
+    }
+
+    #[test]
+    fn today_a_tile_is_as_it_was() {
+        for s in skins("hoje") {
+            let p = s.look;
+            let hair = |a: f32| if p.dark { Color::from_rgba(1.0, 1.0, 1.0, a) } else { Color::from_rgba(0.0, 0.0, 0.0, a) };
+            assert_eq!(s.tile(At::Grid, false, false, 1.0), Face::plain(p.plate, hair(0.08), 1.0));
+            assert_eq!(s.tile(At::Grid, true, true, 1.0).line, p.accent_outline);
+            assert_eq!(s.tile(At::Icons, false, false, 1.0).fill, None);
+            assert_eq!((s.tile(At::List, true, false, 1.0).line_w, s.tile(At::Strip(0), true, false, 1.0).line_w), (1.5, 2.0));
+            assert_eq!(s.over(Over::Min(At::List)).face.fill, Some(Background::Color(Color::from_rgba(0.75, 0.52, 0.12, 0.78))));
+            assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
+            assert!(s.bubbles());
+        }
+    }
+
+    #[test]
+    fn drawn_nothing_glows_and_the_chosen_one_is_told_from_the_one_under_the_pointer() {
+        // Its colours are only in a build of its own (LUME_VISUAL).
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for s in skins("nevoa") {
+            assert_eq!(s.ring().shadow, Shadow::default());
+            assert!(!s.bubbles());
+            for place in [At::Grid, At::Icons, At::List, At::Strip(0), At::Strip(1)] {
+                let [chosen, over, rest] = [(true, false), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
+                assert!(chosen.fill != over.fill && over.fill != rest.fill && chosen.shadow == Shadow::default(), "{place:?}");
+            }
+            // What is over a picture hides it.
+            for what in [Over::Place, Over::Min(At::Grid), Over::Count] {
+                assert!(matches!(s.over(what).face.fill, Some(Background::Color(c)) if c.a == 1.0), "{what:?}");
+            }
+        }
     }
 }

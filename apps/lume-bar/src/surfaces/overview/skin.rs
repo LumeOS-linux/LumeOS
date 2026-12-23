@@ -165,7 +165,7 @@ impl Skin {
         let ink = if linked { p.accent } else { self.faint() };
         let fills = if self.drawn {
             let c = &p.control;
-            [if linked { c.fill_2 } else { Color::TRANSPARENT }, c.fill, c.fill_2]
+            [if linked { c.fill_2 } else { Color::TRANSPARENT }, c.fill_2, c.fill]
         } else if linked {
             [self.veil(0.16), self.veil(0.24), self.veil(0.17)]
         } else {

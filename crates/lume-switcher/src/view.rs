@@ -456,7 +456,7 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let inner = widget::column::with_children(vec![thumb, meta.into()]).spacing(6).padding(TAHOE_CARD_PAD);
 
             let card = container(inner).width(geo.cell_w).height(geo.cell_h);
-            let card: Element<'a, M> = match glass_tile(look, selected, hovered) {
+            let card: Element<'a, M> = match glass_tile(look, selected, hovered).filter(|_| skin.bubbles()) {
                 Some(relief) => lume_ui::relief::relief(card, relief, skin.corners.tile).into(),
                 None => card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)).into(),
             };
