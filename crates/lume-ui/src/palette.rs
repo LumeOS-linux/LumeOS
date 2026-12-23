@@ -1408,7 +1408,9 @@ impl Palette {
     /// is over what is behind it. How clear that is was chosen by the user: here
     /// the inks go as near the whole one as it takes to read on the worst there
     /// can be, and a plate under them is weakened where even the whole ink would
-    /// not. Itself where nothing shows through, and in `hoje`.
+    /// not. Under some 64 % in the dark theme, and 54 % in the light one, the
+    /// whole ink is under [`READS`] too: there it is what is written with.
+    /// Itself where nothing shows through, and in `hoje`.
     #[must_use]
     pub(crate) fn on_window(mut self, tint: Color) -> Palette {
         if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
@@ -1509,6 +1511,12 @@ impl Palette {
     /// where the word may not be in `color`, it still is, at 3:1.
     pub fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
         if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN, true) }
+    }
+
+    /// The accent as the ring of the keyboard's focus is seen (3:1), on a page
+    /// and on a card.
+    pub fn focus_ink(&self) -> Color {
+        self.on_plates(self.accent, &[Color::TRANSPARENT], SEEN, true)
     }
 
     /// `color` as it reads (`least`) on every one of `plates`, at rest and, if

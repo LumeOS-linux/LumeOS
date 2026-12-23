@@ -170,6 +170,9 @@ margin = 3.0
 padding = 8.0
 # `fast_wheel`: the scroller never shorter than this.
 min_scroller = 16.0
+# How much of the third ink (`palette.control.ink_3`) the scroller has, at rest
+# and held; 0.0, and it is of the theme's own colours.
+ink = 0.0
 
 # Boxed lists, action rows, flat buttons, popovers (libadwaita).
 [list]
@@ -615,6 +618,15 @@ pad_r = 13.0
 line_w = 2.0
 # While what is in it is looked at.
 busy = 0.7
+
+# What an icon does, under the pointer after a while (`shell::focus::tip`).
+[tip]
+height = 24.0
+pad_x = 10.0
+radius = 9.0
+text = 12.0
+gap = 6.0
+delay_ms = 500
 
 # A person, by their first letter (`shell::avatar`).
 [avatar]
@@ -1149,7 +1161,12 @@ tahoe_height = 24.0
 tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
 
+[nevoa.scrollbar]
+# 0.7 as drawn; on the light page that is 2.96, and a scroller is seen at 3.
+ink = 0.72
+
 [nevoa.stepper]
+sign = 12.0
 height = 30.0
 pad = [0.0, 0.0]
 button = 30.0
