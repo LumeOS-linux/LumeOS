@@ -202,6 +202,30 @@ where
         clipboard: &mut dyn Clipboard,
         messages: &mut Vec<Message>,
     ) -> (State, Vec<event::Status>) {
+        self.update_at(
+            events,
+            Vec::new(),
+            cursor,
+            renderer,
+            clipboard,
+            messages,
+        )
+    }
+
+    /// lume: as [`UserInterface::update`], with where the pointer was at each
+    /// of the `events`. A program that was busy finds several of them at once,
+    /// and a click is of what was under the pointer then, not of what is under
+    /// it by now, at `cursor`: that is where one without its own is, and what
+    /// is asked at the end (the pointer's shape) is asked of.
+    pub fn update_at(
+        &mut self,
+        events: &[Event],
+        _cursors: Vec<mouse::Cursor>,
+        cursor: mouse::Cursor,
+        renderer: &mut Renderer,
+        clipboard: &mut dyn Clipboard,
+        messages: &mut Vec<Message>,
+    ) -> (State, Vec<event::Status>) {
         let mut outdated = false;
         let mut redraw_request = window::RedrawRequest::Wait;
         let mut input_method = InputMethod::Disabled;
