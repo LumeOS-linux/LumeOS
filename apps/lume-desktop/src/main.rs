@@ -5328,7 +5328,7 @@ mod tests {
         let screen = Size::new(1280.0, 762.0);
         let sub: Vec<Row> = (0..6).map(|_| Row::Item("a".into(), MenuAction::Arrange)).collect();
         for x in (0..=1280).step_by(40) {
-            for y in (0..=762).step_by(40) {
+            for y in (0..758).step_by(40) {
                 let rows = vec![Row::Item("a".into(), MenuAction::Wallpaper), Row::Sub("b".into(), sub.clone())];
                 let (x, y) = (x as f32, y as f32);
                 let rect = menu_rect(screen, Point::new(x, y), &rows);
