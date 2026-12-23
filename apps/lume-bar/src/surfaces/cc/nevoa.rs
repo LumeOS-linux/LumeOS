@@ -428,6 +428,7 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
 
 #[cfg(test)]
 mod tests {
+    use super::super::TILE_DEFAULTS;
     use super::*;
 
     /// Only of a build in the new look: today's palette lights them its own way.
@@ -437,11 +438,14 @@ mod tests {
             return;
         }
         for dark in [false, true] {
-            let look = Look::new(dark, Look::current().accent, 1.0);
-            for id in [TileId::Wifi, TileId::NightLight, TileId::Caffeine, TileId::Dnd] {
-                let (fill, ink) = lit(id, &look);
-                let c = lume_ui::palette::contrast(ink, fill);
-                assert!(c >= 4.5, "{id:?}, dark {dark}: {c:.2}");
+            // The factory's accent, light in the dark theme, and a deep one.
+            for chosen in [None, Some("#006ECE")] {
+                let look = Look::new(dark, lume_ui::theme::accent(chosen, dark), 1.0);
+                for id in TILE_DEFAULTS {
+                    let (fill, ink) = lit(id, &look);
+                    let c = lume_ui::palette::contrast(ink, fill);
+                    assert!(c >= 4.5, "{id:?}, dark {dark}, {chosen:?}: {c:.2}");
+                }
             }
         }
     }
