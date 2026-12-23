@@ -2058,6 +2058,12 @@ impl Tab {
         self.click(to, false, extend);
     }
 
+    /// Moves the keyboard cursor to the first item, or the last (Home, End).
+    pub fn move_to_end(&mut self, last: bool, extend: bool) {
+        let Some(end) = self.visible.len().checked_sub(1) else { return };
+        self.click(if last { end } else { 0 }, false, extend);
+    }
+
     pub fn select_all(&mut self) {
         self.choose((0..self.visible.len()).collect());
     }
@@ -2299,6 +2305,21 @@ pub(crate) mod tests {
         let scan =
             Scan { tab: 1, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
         tab.scanned(scan, Columns::default());
+    }
+
+    /// Home and End go to the first and the last, also with nothing chosen.
+    #[test]
+    fn home_goes_to_the_first_item_with_nothing_chosen() {
+        for (last, end) in [(false, 0), (true, 2)] {
+            let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+            tab.move_to_end(last, false);
+            assert_eq!(tab.cursor, None, "an empty folder has neither");
+            listed(&mut tab, &["b", "c", "d"]);
+            tab.move_to_end(last, false);
+            assert_eq!(tab.cursor, Some(end));
+            tab.move_to_end(!last, true);
+            assert_eq!((tab.selected_paths().len(), tab.cursor), (3, Some(2 - end)), "with Shift, all between");
+        }
     }
 
     /// A file comes in while another is being chosen: the one chosen stays so,

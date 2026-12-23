@@ -38,6 +38,8 @@ pub struct PathEdit {
     pub error: bool,
     /// Suggestion picked with ↑/↓.
     pub selected: Option<usize>,
+    /// Suggestion under the pointer: lit, and Enter does not go there.
+    pub pointed: Option<usize>,
     pub suggestions: Vec<Suggestion>,
     /// The folder being completed and its subfolders' names.
     listing: Option<(PathBuf, Vec<String>)>,
@@ -128,6 +130,7 @@ impl PathEdit {
             id: widget::Id::unique(),
             error: false,
             selected: None,
+            pointed: None,
             suggestions: Vec::new(),
             listing: None,
             pending: None,
@@ -141,6 +144,7 @@ impl PathEdit {
         self.text = text;
         self.error = false;
         self.selected = None;
+        self.pointed = None;
         let (dir, _) = split(&self.text, cwd);
         if self.listing.as_ref().is_some_and(|(d, _)| *d == dir) {
             self.refilter(cwd);
@@ -205,6 +209,7 @@ impl PathEdit {
         if n == 0 {
             return;
         }
+        self.pointed = None;
         self.selected = Some(match (self.selected, down) {
             (None, true) => 0,
             (None, false) => n - 1,
@@ -223,6 +228,12 @@ impl PathEdit {
             None => String::new(),
         };
         self.input(format!("{head}{pick}/"), cwd)
+    }
+
+    /// The line lit: what Enter opens, or what is under the pointer while
+    /// Enter goes where the text says.
+    fn lit(&self) -> Option<usize> {
+        self.selected.or(self.pointed)
     }
 
     /// Where Enter goes: the picked suggestion, or the typed path.
@@ -264,7 +275,7 @@ impl PathEdit {
             };
             // Over the folder, in the window: nothing shows through it.
             let lines = self.suggestions.iter().enumerate().map(line).collect();
-            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.selected).on_pointer(Message::PathPoint).view());
+            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.lit()).on_pointer(Message::PathPoint).view());
         }
         let rows = self
             .suggestions
@@ -288,5 +299,26 @@ impl PathEdit {
             })
             .collect::<Vec<Element<'_, Message>>>();
         Some(lume_ui::popover_card(widget::column::with_children(rows)).width(Length::Fill).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Enter goes where the text says, or to what the arrows picked: a
+    /// pointer that rests on the list only lights a line.
+    #[test]
+    fn the_pointer_on_a_suggestion_does_not_change_where_enter_goes() {
+        let cwd = Path::new("/srv");
+        let mut edit = PathEdit::new(String::new());
+        let (request, dir) = edit.input("/srv/a".into(), cwd).expect("the folder is asked for");
+        edit.listed(request, dir, vec!["alpha".into(), "area".into()], cwd);
+        edit.pointed = Some(1);
+        assert_eq!((edit.target(cwd), edit.lit()), (PathBuf::from("/srv/a"), Some(1)), "typed, pointed at the second");
+        edit.step(true);
+        assert_eq!((edit.target(cwd), edit.pointed), (PathBuf::from("/srv/alpha"), None), "picked with the arrow");
+        edit.pointed = Some(1);
+        assert_eq!((edit.target(cwd), edit.lit()), (PathBuf::from("/srv/alpha"), Some(0)), "picked, then pointed at the other");
     }
 }

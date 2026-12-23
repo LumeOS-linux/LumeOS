@@ -2087,7 +2087,7 @@ impl App {
             }
             Message::PathPoint(i) => {
                 if let Some(edit) = &mut self.path_edit {
-                    edit.selected = Some(i);
+                    edit.pointed = Some(i);
                 }
             }
             Message::PathPick(i) => {
@@ -4648,9 +4648,7 @@ impl App {
             return self.update(Message::QuickLook);
         }
         if named(Named::Home) || named(Named::End) {
-            let n = self.tab().visible.len() as isize;
-            let delta = if named(Named::Home) { -n } else { n };
-            self.tab_mut().move_cursor(delta, shift);
+            self.tab_mut().move_to_end(named(Named::End), shift);
             return self.reveal_cursor();
         }
         if named(Named::Enter) {
