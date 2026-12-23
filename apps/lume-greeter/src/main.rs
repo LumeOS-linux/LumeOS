@@ -19,6 +19,8 @@
 mod ask;
 mod assets;
 mod greetd;
+#[path = "../../lume-lock/src/harden.rs"]
+mod harden;
 #[path = "../../lume-lock/src/layout.rs"]
 mod layout;
 mod login;
@@ -193,6 +195,7 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<Cli, String
 }
 
 fn main() -> cosmic::iced::Result {
+    harden::no_dump();
     let flags = match parse_cli_args(std::env::args()) {
         Ok(Cli::Run(flags)) => flags,
         Ok(Cli::Sync(dir)) => {

@@ -34,6 +34,7 @@ mod wallpaper;
 
 mod auth;
 mod cli;
+mod harden;
 mod layout;
 mod nevoa;
 mod ready;
@@ -81,6 +82,7 @@ const LOCK_CONFIRM_MAX: Duration = Duration::from_secs(10);
 static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
 
 fn main() {
+    harden::no_dump();
     let flags = match cli::parse(std::env::args()) {
         Ok(Some(flags)) => flags,
         Ok(None) => {

@@ -34,7 +34,8 @@ text_login() {
     say "falling back to the text login"
     : > "$STATE/rescue" 2>/dev/null
     printf '\n  LumeOS could not show its login screen.\n'
-    printf '  Log in here with your user name and password.\n\n'
+    printf '  Log in here with your user name and password.\n'
+    printf '  If this text comes back instead of the desktop, press Ctrl+Alt+F3 and log in there.\n\n'
     local session
     session=$(cat "$ETC/session" 2>/dev/null)
     exec agreety --cmd "${session:-/bin/bash}"

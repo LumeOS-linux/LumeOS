@@ -53,7 +53,7 @@ finish() {
     if (( CHANGING )); then
         (( rc )) || rc=1
         printf '\033[31mStopped:\033[0m the installation failed (the reason is above). Putting everything back...\n' >&2
-        if rollback; then echo "Everything was put back: the login screen is the old one, as before." >&2
+        if rollback; then echo "Everything was put back: the login screen is $(login_manager), as before the first installation." >&2
         else echo "NOT everything was put back, see above. Do not restart before asking for help." >&2; rc=$HALF_DONE; fi
     fi
     exit "$rc"
@@ -340,6 +340,7 @@ rollback() {
     fi
     if [[ -d "$d" ]]; then mv "$d" "$BACKUP/undone-$(date +%Y%m%d-%H%M%S)-$$"; fi
     echo "Back to $(login_manager). It counts from the next restart."
+    echo "Restart now, and do not log out before that: until then there is no login screen to come back to."
 }
 
 main() {
