@@ -64,6 +64,8 @@ fn widest(scale: f32, screen: f32) -> f32 {
 }
 /// A thumbnail's side, px: 32 at up to 3x.
 const THUMB: u32 = 96;
+/// How long what went wrong stays, ms: only the toast says why.
+const FAULT_HOLD: u64 = 5000;
 /// How long a player's new state must hold to count (Chromium flips twice).
 const MEDIA_HOLD: Duration = Duration::from_millis(150);
 
@@ -188,7 +190,7 @@ impl Content {
                         }
                         .into();
                         card.failed = true;
-                        card.hold = 2500;
+                        card.hold = FAULT_HOLD;
                     }
                     _ => {}
                 }
@@ -220,7 +222,7 @@ impl Content {
                             _ => "Couldn't copy it",
                         }
                         .into();
-                        card.hold = 2500;
+                        card.hold = FAULT_HOLD;
                     }
                     ("in", _) => {
                         card.line = format!("From {}", from());
@@ -254,6 +256,9 @@ impl Content {
                         .into();
                         // With no reason there was no device to send to: only a copy.
                         card.failed = !e.reason.is_empty();
+                        if card.failed {
+                            card.hold = FAULT_HOLD;
+                        }
                     }
                     _ => {}
                 }
@@ -902,8 +907,28 @@ mod tests {
         assert_eq!(hold("text", "copied", "out"), 3500);
         assert_eq!(hold("image", "incoming", "in"), 15_000);
         assert_eq!(hold("mirror", "connecting", ""), 30_000);
-        assert_eq!(hold("mirror", "failed", ""), 2500);
         assert_eq!(hold("mirror", "started", ""), 1000);
+    }
+
+    /// Whatever went wrong stays five seconds, and nothing else changes with it.
+    #[test]
+    fn a_fault_stays_long_enough_to_be_read() {
+        let hold = |dir: &str, kind: &str, state: &str, reason: &str| {
+            Content::File(Event { reason: reason.into(), ..clip(dir, kind, state) }).card().hold
+        };
+        for reason in ["offline", "no-peers", "too-big", "unsupported", "other"] {
+            assert_eq!(hold("out", "text", "local", reason), 5000, "{reason}");
+        }
+        for reason in ["too-big", "unsupported", ""] {
+            assert_eq!(hold("in", "image", "refused", reason), 5000, "{reason}");
+        }
+        for reason in ["unreachable", "no-adb", "scrcpy", ""] {
+            assert_eq!(hold("", "mirror", "failed", reason), 5000, "{reason}");
+        }
+        // Only a copy, one that went, and a password, which is no fault.
+        assert_eq!(hold("out", "text", "local", ""), 1000);
+        assert_eq!(hold("out", "text", "sent", ""), 1000);
+        assert_eq!(hold("out", "text", "local", "sensitive"), 2500);
     }
 
     #[test]
