@@ -15,7 +15,7 @@ use cosmic::widget;
 
 use super::Ctx;
 use crate::icons::glyph;
-use crate::widgets::{card, card_pad, fill, group_flush, label, list_row_full, page, row, text, text_button};
+use crate::widgets::{card, card_pad, fill, group_flush, label, list_row_full, nevoa, page, row, text, text_button};
 use lume_settings_core::network::{self, PROXY_LABELS, PROXY_MODES, Status};
 
 pub struct Page {
@@ -141,23 +141,26 @@ impl Page {
             .width(Length::Fill)
             .into()
         };
+        let new = nevoa();
         let line = |icon: &str, first: bool, connected: bool, body: Element<'a, Msg>, toggle: Msg| -> Element<'a, Msg> {
             let content = widget::row::with_children(vec![
                 glyph(icon, 18.0, if connected { look.accent } else { look.fg_subtle }),
                 body,
                 text_button(if connected { "Disconnect" } else { "Connect" }).compact().view(Some(toggle), look),
             ])
-            .spacing(10)
+            .spacing(if new { lume_ui::tokens::now().group.row_gap } else { 10.0 })
             .align_y(Alignment::Center);
+            if new {
+                return content.into();
+            }
             list_row_full(content.into(), 52.0, first, look)
         };
 
         let wired = if s.wired.is_empty() {
             let t = if self.loaded { "No wired connection detected" } else { "Loading…" };
-            widget::column::with_capacity(1)
-                .push(widget::container(label(t, 12.0, look.fg_subtle)).center_x(Length::Fill).padding([10, 0]))
+            vec![widget::container(label(t, 12.0, look.fg_subtle)).center_x(Length::Fill).padding(if new { [0, 0] } else { [10, 0] }).into()]
         } else {
-            widget::column::with_children(s.wired.iter().enumerate().map(|(i, w)| {
+            s.wired.iter().enumerate().map(|(i, w)| {
                 let connected = w.state == "connected";
                 let state = network::state_label(&w.state);
                 let sub = if w.connection.is_empty() { state } else { format!("{state}  ·  {}", w.connection) };
@@ -168,21 +171,23 @@ impl Page {
                     two_lines(w.device.clone(), connected, sub),
                     Msg::Wired(w.device.clone(), !connected),
                 )
-            }))
+            })
+            .collect::<Vec<_>>()
         };
 
         let mut vpn = if s.vpn.is_empty() {
-            widget::column::with_capacity(2).push(
+            vec![
                 widget::container(text::<Msg>(
                     "No VPN connections configured. Use the button below to import.",
                     12.0,
                     look.fg_subtle,
                     Weight::Normal,
                 ))
-                .padding([10, 0, 4, 0]),
-            )
+                .padding(if new { [0; 4] } else { [10, 0, 4, 0] })
+                .into(),
+            ]
         } else {
-            widget::column::with_children(s.vpn.iter().enumerate().map(|(i, v)| {
+            s.vpn.iter().enumerate().map(|(i, v)| {
                 let sub = format!(
                     "{}  ·  {}",
                     network::type_label(&v.kind),
@@ -195,14 +200,27 @@ impl Page {
                     two_lines(v.name.clone(), v.connected, sub),
                     Msg::Vpn(v.name.clone(), !v.connected),
                 )
-            }))
-            .push(fill(look.row_divider, Length::Fill, 1))
+            })
+            .collect::<Vec<_>>()
         };
-        vpn = vpn.push(
-            widget::container(text_button("Import…").glyph("file_download").compact().view(Some(Msg::Import), look))
-                .align_right(Length::Fill)
-                .padding([8, 0, 2, 0]),
-        );
+        if !new && !s.vpn.is_empty() {
+            vpn.push(fill(look.row_divider, Length::Fill, 1));
+        }
+        let import: Element<'a, Msg> = if new {
+            use lume_ui::shell::button::{Size, button};
+            button("Import…", look.palette)
+                .size(Size::Small)
+                .trailing(crate::icons::glyph_handle("file_download"))
+                .on_press(Msg::Import)
+                .into()
+        } else {
+            text_button("Import…").glyph("file_download").compact().view(Some(Msg::Import), look)
+        };
+        vpn.push(widget::container(import).align_right(Length::Fill).padding(if new { [0; 4] } else { [8, 0, 2, 0] }).into());
+        // The new look's rows are the card's own; today they are laid here.
+        let listed = |rows: Vec<Element<'a, Msg>>| {
+            if new { card(rows, look) } else { card_pad(widget::column::with_children(rows), 14.0, look) }
+        };
 
         let mode_index = PROXY_MODES.iter().position(|m| *m == s.proxy.mode).unwrap_or(0);
         let mut proxy = vec![row(
@@ -226,8 +244,8 @@ impl Page {
         }
 
         page(vec![
-            group_flush("Wired", card_pad(wired, 14.0, look), look),
-            crate::widgets::group("VPN", card_pad(vpn, 14.0, look), look),
+            group_flush("Wired", listed(wired), look),
+            crate::widgets::group("VPN", listed(vpn), look),
             crate::widgets::group("Network Proxy", card(proxy, look), look),
             widget::Space::new().height(8).into(),
         ])

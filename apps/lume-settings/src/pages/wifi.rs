@@ -39,6 +39,12 @@ const COPY_REST: Duration = Duration::from_millis(60_000 - 1400);
 const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
+/// The new look's: the line of the switch, the network in use's own and its
+/// facts', and what a signal's number has.
+const TOP_H: f32 = 34.0;
+const ACTIVE_H: f32 = 50.0;
+const FACT_H: f32 = 36.0;
+const SIGNAL_W: f32 = 30.0;
 
 static PASSWORD_INPUT_ID: LazyLock<widget::Id> = LazyLock::new(|| widget::Id::new("wifi-password-input"));
 
@@ -757,7 +763,12 @@ impl Page {
         use lume_ui::symbol::{sym, symbol};
         let busy = self.rescanning || self.scan_wait;
         let can_scan = self.wifi_enabled && !busy;
-        let icon_color = if self.wifi_enabled { look.fg } else { Color { a: 0.45, ..look.fg } };
+        let new = widgets::nevoa();
+        let icon_color = match self.wifi_enabled {
+            true => look.fg,
+            false if new => look.palette.off(look.fg, lume_ui::tokens::now().control.disabled),
+            false => Color { a: 0.45, ..look.fg },
+        };
         let inner: Element<'a, Msg> = if busy {
             crate::widgets::spinner(15.0, self.spin_step, look.accent)
         } else {
@@ -766,11 +777,16 @@ impl Page {
                 .into()
         };
         // Full circular LumeOS icon button (28×28, radius 14, subtle 1 px glass edge).
-        let scan_btn = widget::button::custom(widget::container(inner).center(28))
-            .width(28)
-            .height(28)
+        // In the new look a square, as the other controls.
+        let (size, radius) = match lume_ui::tokens::now().control {
+            ref t if new => (t.height, t.radius),
+            _ => (28.0, 14.0),
+        };
+        let scan_btn = widget::button::custom(widget::container(inner).center(size))
+            .width(size)
+            .height(size)
             .padding(0)
-            .class(crate::widgets::round_button_class(look, 14.0))
+            .class(crate::widgets::round_button_class(look, radius))
             .on_press_maybe(can_scan.then_some(Msg::Rescan));
 
         let mut controls: Vec<Element<'a, Msg>> = Vec::with_capacity(4);
@@ -781,14 +797,13 @@ impl Page {
         controls.push(scan_btn.into());
         controls.push(switch(self.wifi_enabled, Msg::ToggleWifi, look));
 
+        let controls = widget::row::with_children(controls).spacing(8).align_y(Alignment::Center).width(Length::Fill);
+        if new {
+            return widget::container(controls).center_y(TOP_H).into();
+        }
         // An Item 38 px tall, 2 px under the page top, the controls
         // centred on its right.
-        widget::container(
-            widget::row::with_children(controls)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        )
+        widget::container(controls)
         .padding(cosmic::iced::Padding { top: 2.0, ..cosmic::iced::Padding::ZERO })
         .height(40)
         .center_y(40)
@@ -796,6 +811,9 @@ impl Page {
     }
 
     fn active_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return self.active_card_new(look);
+        }
         let header = widget::row::with_children(vec![
             symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, look.accent),
             widget::container(
@@ -822,8 +840,70 @@ impl Page {
         card_pad(widget::column::with_children(vec![header.into(), facts.into()]).spacing(10), 14.0, look)
     }
 
+    fn active_card_new<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let header = widget::row::with_children(vec![
+            symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 22, widgets::chosen_ink(look)),
+            clipped(widgets::styled::<Msg>(self.active.ssid.as_str(), Style::Title3, true, look.fg)),
+            widgets::text_button("Disconnect").compact().view(Some(Msg::Disconnect), look),
+        ])
+        .spacing(lume_ui::tokens::now().group.row_gap)
+        .align_y(Alignment::Center);
+        let facts = [
+            mono_value_row("IP Address", &self.active.ip, look),
+            mono_value_row("Gateway", &self.active.gateway, look),
+            mono_value_row("DNS", &self.active.dns, look),
+            value_row("Security", wifi::display_security(&self.active.security), look),
+        ];
+        let mut lines = vec![widgets::line(header, ACTIVE_H).into()];
+        lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
+        widgets::card_lines(lines, look)
+    }
+
+    fn available_card_new<'a>(&'a self, avail: &[&'a WifiNetwork], look: &Look) -> Element<'a, Msg> {
+        let t = &lume_ui::tokens::now().group;
+        let more = avail.len() > COLLAPSED_NETS;
+        let shown = if self.show_all { avail.len() } else { avail.len().min(COLLAPSED_NETS) };
+        let n = shown + usize::from(more);
+        let accent = look.palette.on_row(look.accent, lume_ui::palette::READS);
+        let mut lines: Vec<Element<'a, Msg>> = Vec::with_capacity(n);
+        for (i, net) in avail.iter().take(shown).enumerate() {
+            let mut row = widget::row::with_capacity(5)
+                .spacing(t.row_gap)
+                .align_y(Alignment::Center)
+                .push(symbolic_icon(signal_icon_path(net.signal), 18, look.fg))
+                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+            if self.connecting_ssid.as_deref() == Some(net.ssid.as_str()) {
+                row = row.push(label("Connecting…", widgets::FONT_SUB, accent));
+            }
+            if !net.security.is_empty() {
+                row = row.push(symbolic_icon("status/symbolic/changes-prevent-symbolic.svg", 12, look.fg_subtle));
+            }
+            let signal = label(format!("{}%", net.signal), widgets::FONT_SUB, look.fg_subtle);
+            row = row.push(widget::container(signal).align_right(SIGNAL_W));
+            let press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
+            lines.push(widgets::line_button(widgets::line(row, t.row_min_h), widgets::line_corners(i, n), press, look));
+        }
+        if more {
+            let (icon, says) = if self.show_all {
+                ("actions/symbolic/go-up-symbolic.svg", "Show less".to_string())
+            } else {
+                ("actions/symbolic/go-down-symbolic.svg", format!("Show {} more", avail.len() - COLLAPSED_NETS))
+            };
+            let row = widget::row::with_children(vec![
+                symbolic_icon(icon, 12, accent),
+                widgets::styled::<Msg>(says, Style::Callout, true, accent).wrapping(Wrapping::None).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center);
+            let row = widgets::line(widget::container(row).center_x(Length::Fill), t.row_min_h);
+            lines.push(widgets::line_button(row, widgets::line_corners(n - 1, n), Some(Msg::ToggleShowAll), look));
+        }
+        widgets::card_lines(lines, look)
+    }
+
     fn available_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let avail: Vec<&WifiNetwork> = self.available.iter().filter(|n| !n.in_use).collect();
+        let new = widgets::nevoa();
         if avail.is_empty() {
             let empty: Element<'a, Msg> = if self.scan_wait {
                 widget::container(
@@ -835,15 +915,18 @@ impl Page {
                     .align_y(Alignment::Center),
                 )
                 .center_x(Length::Fill)
-                .padding([14, 0])
+                .padding(if new { [0, 0] } else { [14, 0] })
                 .into()
             } else {
                 widget::container(label("No networks available", 12.0, look.fg_subtle))
                     .center_x(Length::Fill)
-                    .padding([8, 0])
+                    .padding(if new { [0, 0] } else { [8, 0] })
                     .into()
             };
-            return card_pad(empty, 2.0, look);
+            return if new { widgets::card(vec![empty], look) } else { card_pad(empty, 2.0, look) };
+        }
+        if new {
+            return self.available_card_new(&avail, look);
         }
 
         let visible_count = if self.show_all { avail.len() } else { avail.len().min(COLLAPSED_NETS) };
@@ -911,6 +994,9 @@ impl Page {
     }
 
     fn saved_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            return widgets::card(self.saved.iter().map(|net| saved_row_new(net, look)).collect(), look);
+        }
         let mut col = widget::column::with_capacity(self.saved.len());
         for (i, net) in self.saved.iter().enumerate() {
             col = col.push(list_row(saved_row(net, look), 46.0, i == 0, look));
@@ -1471,6 +1557,39 @@ fn saved_row<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
     .align_y(Alignment::Center);
 
     widget::container(row).padding(cosmic::iced::Padding { left: 10.0, right: 6.0, ..cosmic::iced::Padding::ZERO }).width(Length::Fill).into()
+}
+
+/// [`saved_row`] in the new look: the same, on the card's own row.
+fn saved_row_new<'a>(net: &'a SavedNetwork, look: &Look) -> Element<'a, Msg> {
+    let set = lume_ui::tokens::now();
+    // "manual" stays whole beside a name that does not fit.
+    let name = widget::container(widgets::styled::<Msg>(net.name.as_str(), Style::Row, false, look.fg).wrapping(Wrapping::None)).clip(true);
+    let name: Element<'a, Msg> = if net.autoconnect {
+        name.into()
+    } else {
+        let manual = widgets::styled::<Msg>("manual", Style::Footnote, false, look.fg_subtle).wrapping(Wrapping::None);
+        widgets::head_and_tail(name, manual, 10.0)
+    };
+    let t = &set.control;
+    let eye = symbolic_icon("actions/symbolic/view-reveal-symbolic.svg", 14, look.fg);
+    let show = widget::button::custom(widget::container(eye).center(t.height_small))
+        .padding(0)
+        .class(button_class(look, t.radius_small))
+        .on_press(Msg::ShowPassword(net.name.clone()));
+    widget::row::with_children(vec![
+        symbolic_icon("status/symbolic/network-wireless-symbolic.svg", 14, look.fg_subtle),
+        widget::container(name).width(Length::Fill).into(),
+        lume_ui::shell::focus::named(show, "Show password", t.radius_small, &look.palette).into(),
+        widgets::text_button("Forget").compact().view(Some(Msg::Forget(net.name.clone())), look),
+    ])
+    .spacing(set.group.row_gap)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// A name on one line, cut where the row's controls begin.
+fn clipped<'a>(name: widget::Text<'a, cosmic::Theme>) -> Element<'a, Msg> {
+    widget::container(name.wrapping(Wrapping::None)).width(Length::Fill).clip(true).into()
 }
 
 fn icon_button<'a>(
