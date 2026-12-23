@@ -196,8 +196,8 @@ impl Dock {
         if hovered {
             let toggle = Msg::ToggleWinMin(w.address.clone(), w.workspace.name.clone(), w.workspace.id);
             let actions = widget::row::with_children(vec![
-                action(if minimized { "↗" } else { "−" }, toggle, p),
-                action("×", Msg::CloseWin(w.address.clone()), p),
+                action(if minimized { "↗" } else { "−" }, toggle, [p.picture.plate, p.picture.plate], p.picture.ink, p),
+                action("×", Msg::CloseWin(w.address.clone()), [p.window.close_hover, p.window.close_pressed], p.window.on_close, p),
             ])
             .spacing(5.0);
             let x = size.width - 2.0 * ACTION - 5.0 - TILE_PAD;
@@ -207,23 +207,24 @@ impl Dock {
     }
 }
 
-/// A round button over a picture, the same whatever the theme.
-fn action<'a>(sign: &'static str, message: Msg, p: &Look) -> Element<'a, Msg> {
+/// A round button over a picture, the same whatever the theme; its plate under
+/// the pointer and pressed, and its sign then.
+fn action<'a>(sign: &'static str, message: Msg, [hover, pressed]: [Color; 2], lit: Color, p: &Look) -> Element<'a, Msg> {
     let c = p.picture;
-    let style = move |plate: Color| {
+    let style = move |plate: Color, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(plate.into());
-        s.text_color = Some(c.ink);
+        s.text_color = Some(ink);
         s.border_radius = (ACTION / 2.0).into();
         s
     };
     widget::button::custom(container(ui_text::text(sign, Style::Callout)).center_x(ACTION).center_y(ACTION))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(c.button)),
-            disabled: Box::new(move |_| style(c.button)),
-            hovered: Box::new(move |_, _| style(c.plate)),
-            pressed: Box::new(move |_, _| style(c.plate)),
+            active: Box::new(move |_, _| style(c.button, c.ink)),
+            disabled: Box::new(move |_| style(c.button, c.ink)),
+            hovered: Box::new(move |_, _| style(hover, lit)),
+            pressed: Box::new(move |_, _| style(pressed, lit)),
         })
         .on_press(message)
         .into()
