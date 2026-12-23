@@ -704,7 +704,8 @@ mod tests {
                 if !set.nevoa() {
                     // Today's: untouched by all this.
                     let bg = if dark { lume::DARK_BG } else { lume::LIGHT_BG };
-                    assert_eq!(theme.background(false).base, rgba(bg));
+                    // libcosmic keeps it in 8 bits.
+                    assert!(near(theme.background(false).base, Color::new(bg[0], bg[1], bg[2], 1.0)), "dark {dark}: the window");
                     assert_eq!(theme.corner_radii, radii());
                     continue;
                 }
