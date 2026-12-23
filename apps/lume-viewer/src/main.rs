@@ -513,7 +513,8 @@ fn apply_loaded(
         Err(e) => {
             log::warn!("{}: {e}", path.display());
             viewport.set_image(None, None, false);
-            *error = Some(e);
+            // The decoder's own words are for the log.
+            *error = Some("Something went wrong while reading it".to_string());
         }
     }
 }
@@ -1085,5 +1086,11 @@ mod tests {
         let shown = viewport.image().expect("prefetched neighbor displayed");
         assert_eq!((shown.width, shown.height), (120, 80));
         assert!(Arc::ptr_eq(viewport.working_image().unwrap(), &neighbor_arc));
+
+        // What could not be read is said in words, never the decoder's.
+        let raw = Err("Format error decoding Png: Invalid PNG signature.".to_string());
+        apply_loaded(Some(&current), &mut viewport, &mut canvas_cache, &mut error, &current, raw);
+        assert_eq!(error.as_deref(), Some("Something went wrong while reading it"));
+        assert!(viewport.image().is_none());
     }
 }
