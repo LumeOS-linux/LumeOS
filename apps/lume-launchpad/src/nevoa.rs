@@ -172,8 +172,24 @@ pub fn menu<'a>(of: &'a ContextMenu, p: Palette) -> menu::Menu<'a, Message> {
 }
 
 /// A folder's name while it is being typed.
-pub fn name_field<'a>(input: impl Into<Element<'a, Message>>, width: f32, p: Palette) -> Element<'a, Message> {
+pub fn name_field<'a>(input: widget::TextInput<'a, Message>, width: f32, p: Palette) -> Element<'a, Message> {
+    use cosmic::widget::text_input::{Appearance, StyleSheet};
+    let of = |was: fn(&cosmic::Theme, &cosmic::theme::TextInput) -> Appearance| -> Box<dyn Fn(&cosmic::Theme) -> Appearance> {
+        Box::new(move |theme| selected(was(theme, &cosmic::theme::TextInput::Inline), &p))
+    };
+    let input = input.style(cosmic::theme::TextInput::Custom {
+        active: of(StyleSheet::active),
+        error: of(StyleSheet::error),
+        hovered: of(StyleSheet::hovered),
+        focused: of(StyleSheet::focused),
+        disabled: of(StyleSheet::disabled),
+    });
     container(field::well(input, field::WellState::Focused, p)).width(width).into()
+}
+
+/// `look` with what is selected as in every other field.
+fn selected(look: cosmic::widget::text_input::Appearance, p: &Palette) -> cosmic::widget::text_input::Appearance {
+    cosmic::widget::text_input::Appearance { selected_text_color: p.control.on_accent, selected_fill: p.accent, ..look }
 }
 
 /// `content` in the middle of the screen, dimmed; a press outside sends `close`.
@@ -238,6 +254,20 @@ mod tests {
             p.card.bg.a = 1.0;
             assert!((veil(&p, Some(0.92)).top.a - 0.92).abs() < 1e-6);
             assert_eq!(veil(&p, None).top, p.sheet.solid);
+        }
+    }
+
+    /// The theme's own is black on the dark one's accent: 4.12 to 1 there.
+    #[test]
+    fn the_name_reads_while_it_is_selected() {
+        use cosmic::widget::text_input::StyleSheet;
+        for dark in [true, false] {
+            let p = Palette::new_with_blur(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 0.92, true);
+            let theme = if dark { cosmic::Theme::dark() } else { cosmic::Theme::light() };
+            let of = selected(theme.focused(&cosmic::theme::TextInput::Inline), &p);
+            assert_eq!(of.selected_fill, p.accent);
+            let reads = lume_ui::palette::contrast(of.selected_text_color, of.selected_fill);
+            assert!(reads >= 4.5, "dark {dark}: {reads:.2}");
         }
     }
 }
