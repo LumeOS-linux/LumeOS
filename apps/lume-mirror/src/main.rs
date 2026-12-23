@@ -821,6 +821,8 @@ fn open_settings() {
 
 #[cfg(test)]
 mod tests {
+    use cosmic::Application;
+
     use super::*;
 
     fn options(args: &[&str]) -> Result<Options, String> {
@@ -863,7 +865,7 @@ mod tests {
     /// The phone's first picture has not quite the shape the window opens with.
     #[test]
     fn a_window_that_opens_under_the_pointer_has_its_capsules() {
-        let mut app = <App as cosmic::Application>::init(Core::default(), options(&["nobody's"]).unwrap()).0;
+        let mut app = App::init(Core::default(), options(&["nobody's"]).unwrap()).0;
         let id = window::Id::unique();
         app.core.set_main_window_id(Some(id));
         let takes = |app: &mut App, shape: (u32, u32)| {

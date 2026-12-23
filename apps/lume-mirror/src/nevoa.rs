@@ -80,7 +80,7 @@ pub fn notice<'a, M: Clone + 'static>(
         .class(cosmic::style::Text::Color(p.fg_subtle));
     let buttons = notice.buttons(who).into_iter().map(|(label, main, press)| {
         let kind = if main { Kind::Primary } else { Kind::Neutral };
-        button(label, p).size(Tall::Large).kind(kind).width(Length::Fill).on_press(on(press)).view()
+        button(label, *p).size(Tall::Large).kind(kind).width(Length::Fill).on_press(on(press)).view()
     });
     let block = widget::column::with_children(vec![
         container(icon).center_x(Length::Fill).into(),
