@@ -1550,11 +1550,12 @@ pub fn drop_target<'a>(
     hovered: bool,
     radius: f32,
 ) -> Element<'a, Message> {
+    let beside = matches!(key, crate::DropHover::Sidebar(_));
     let content: Element<'a, Message> = if hovered {
         widget::container(content)
             .class(cosmic::style::Container::Custom(Box::new(move |t: &cosmic::Theme| {
                 if look::nevoa() {
-                    return look::object(false, true, false);
+                    return if beside { look::place_under_drop() } else { look::object(false, true, false) };
                 }
                 let mut accent: Color = t.cosmic().accent_color().into();
                 let fill = Color { a: if t.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };

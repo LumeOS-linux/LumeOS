@@ -42,8 +42,12 @@ pub fn fg_a(theme: &cosmic::Theme, alpha: f32) -> Color {
 
 /// Under a control: `alpha` of the text color.
 pub fn veil(theme: &cosmic::Theme, alpha: f32) -> Color {
+    veil_in(theme, alpha, look::palette)
+}
+
+fn veil_in(theme: &cosmic::Theme, alpha: f32, palette: fn() -> lume_ui::palette::Palette) -> Color {
     if look::nevoa() {
-        let c = look::palette().control;
+        let c = palette().control;
         return if alpha > 0.12 { c.fill_2 } else { c.fill };
     }
     fg_a(theme, alpha)
@@ -75,14 +79,14 @@ pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
 
 fn button_style(theme: &cosmic::Theme, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
-    s.background = (bg > 0.0).then(|| Background::Color(veil(theme, bg)));
+    s.background = (bg > 0.0).then(|| Background::Color(veil_in(theme, bg, look::on_glass)));
     s.border_radius = radius.into();
     s.icon_color = Some(icon_a(theme, icon));
     s.text_color = Some(fg_a(theme, icon));
     s
 }
 
-/// libadwaita's flat button: nothing at rest (`checked`: 10 %), 7 % of the
+/// A place's button in the sidebar, libadwaita's flat one: nothing at rest (`checked`: 10 %), 7 % of the
 /// text color on hover, 16 % pressed.
 pub fn flat(checked: bool, radius: f32) -> cosmic::style::Button {
     let rest = if checked { 0.10 } else { 0.0 };

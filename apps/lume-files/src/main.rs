@@ -4823,7 +4823,7 @@ impl App {
 
         // The menu's button and the two gaps are of the sidebar's width too.
         let over_sidebar = (self.sidebar_w() + 16.0 - set.window.pad_x - set.window.button - 2.0 * set.window.gap).max(0.0);
-        let go = |s, on: bool, message| look::glyph_button(glyph(s, 13.0), BAR_GLYPH, on.then_some(message));
+        let go = |s, on: bool, message| look::bar_button(glyph(s, 13.0), BAR_GLYPH, false, on.then_some(message));
         let nav = widget::row::with_capacity(2)
             .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
             .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
@@ -4834,14 +4834,14 @@ impl App {
                 look::choice(named("list.bullet", 16.0), tab.view == View::List, Message::SetView(View::List)),
                 look::choice(named("square.grid.2x2", 15.0), tab.view == View::Grid, Message::SetView(View::Grid)),
             ]))
-            .push(look::glyph_button_of(
+            .push(look::bar_button(
                 glyph(sym::CHEVRON_DOWN, 12.0),
                 BAR_GLYPH,
                 menu_open(menu::Kind::View),
                 Some(Message::ViewMenuToggle),
             ))
             .spacing(2);
-        let more = look::glyph_button_of(
+        let more = look::bar_button(
             named("ellipsis", 16.0),
             BAR_GLYPH,
             menu_open(menu::Kind::Folder),
@@ -4849,7 +4849,7 @@ impl App {
         );
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
-            look::field(
+            look::field_on_glass(
                 widget::text_input::search_input("Search", query)
                     .id(self.search_id.clone())
                     .on_input(Message::SearchInput)

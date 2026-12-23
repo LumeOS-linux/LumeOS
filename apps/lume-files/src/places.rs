@@ -444,7 +444,7 @@ pub fn view<'a>(
                 (false, false) => [14.0, 0.0, 4.0, 8.0],
             };
             let ink = if new {
-                cosmic::style::Text::Color(look::palette().control.ink_3)
+                cosmic::style::Text::Color(look::on_glass().control.ink_3)
             } else {
                 cosmic::style::Text::Custom(crate::look::dim)
             };
@@ -613,7 +613,7 @@ fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
 
 fn usage_bar<'a>(ratio: f32) -> Element<'a, Message> {
     if look::nevoa() {
-        return look::progress(ratio);
+        return look::usage(ratio);
     }
     let filled = (ratio.clamp(0.0, 1.0) * 1000.0).round() as u16;
     let empty = 1000u16.saturating_sub(filled);
@@ -665,7 +665,7 @@ fn row<'a>(
             .on_input(Message::BookmarkRenameInput)
             .on_submit(|_| Message::BookmarkRenameSubmit)
             .width(Length::Fill);
-        let input = look::field(input).padding([2, 6]);
+        let input = look::field_on_glass(input).padding([2, 6]);
         let content = widget::row::with_capacity(2)
             .push(symbol(place.symbol, active))
             .push(input)
@@ -732,10 +732,17 @@ fn row<'a>(
         content = content.height(Length::Fixed(row_h()));
     }
     if let Some((key, item)) = &place.eject {
+        let ink = if look::nevoa() {
+            let p = look::on_glass();
+            // On the plate of the one shown it takes more to be read.
+            cosmic::style::Text::Color(if active { p.subtle_on(p.control.top) } else { p.fg_subtle })
+        } else {
+            cosmic::style::Text::Custom(crate::look::dim)
+        };
         content = content.push(
             widget::button::custom(
                 lume_ui::symbol::symbol(sf("eject"), 12.0, cosmic::iced::font::Weight::Normal)
-                    .class(cosmic::style::Text::Custom(crate::look::dim)),
+                    .class(ink),
             )
                 .padding([2.0, 4.0])
                 .class(lume_ui::flat_class(0.0, 6.0))

@@ -35,6 +35,19 @@ pub fn palette() -> Palette {
     })
 }
 
+/// The palette of what is written on the window's bar and beside its places,
+/// which show what is behind them. Never a menu's, a dialog's or the page's:
+/// they would show it too.
+pub fn on_glass() -> Palette {
+    lume_ui::sidebar::on_glass(&palette())
+}
+
+/// The accent of a line or of a mark there; the palette's own where nothing
+/// shows through.
+fn glass_accent(p: &Palette) -> Color {
+    if p.place == lume_ui::palette::Place::Window { p.mark() } else { p.accent }
+}
+
 /// The theme, the accent or the tokens changed: it is read again.
 pub fn changed() {
     PALETTE.set(None);
@@ -171,6 +184,13 @@ pub fn progress<'a>(value: f32) -> Element<'a, Message> {
     cosmic::iced::widget::progress_bar(0.0..=1.0, value).girth(4.0).into()
 }
 
+/// How full a disc is, under its name in the sidebar.
+pub fn usage<'a>(value: f32) -> Element<'a, Message> {
+    use lume_ui::shell::level;
+    let p = on_glass();
+    level::level(value, level::Kind::Accent, Palette { accent: glass_accent(&p), ..p })
+}
+
 /// How tall a [`progress`] is.
 pub fn progress_h() -> f32 {
     if nevoa() { lume_ui::tokens::now().level.height } else { 4.0 }
@@ -252,17 +272,27 @@ pub fn new_button<'a>(label: impl Into<Cow<'a, str>>, act: Act, message: Option<
 
 /// A button that is only its glyph until the pointer is on it, `side` square.
 pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, message: Option<Message>) -> Element<'a, Message> {
-    glyph_button_of(glyph, side, false, message)
+    glyph_button_in(palette(), glyph, side, false, message)
 }
 
-/// The same; `open` while the menu it opens is.
-pub fn glyph_button_of<'a>(
+/// The same, on the window's bar; `open` while the menu it opens is.
+pub fn bar_button<'a>(
     glyph: impl Into<Element<'a, Message>>,
     side: f32,
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    let p = palette();
+    glyph_button_in(on_glass(), glyph, side, open, message)
+}
+
+fn glyph_button_in<'a>(
+    p: Palette,
+    glyph: impl Into<Element<'a, Message>>,
+    side: f32,
+    open: bool,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let ring = glass_accent(&p);
     let radius = lume_ui::tokens::now().control.radius_small.min(side / 2.0);
     let ink = if message.is_some() { p.fg } else { p.control.ink_3 };
     let style = move |veil: Option<cosmic::iced::Color>, focused: bool| {
@@ -273,7 +303,7 @@ pub fn glyph_button_of<'a>(
         s.icon_color = Some(ink);
         if focused {
             s.outline_width = lume_ui::tokens::now().control.focus_w;
-            s.outline_color = p.accent;
+            s.outline_color = ring;
         }
         s
     };
@@ -297,8 +327,17 @@ pub fn close_button<'a>(message: Message) -> Element<'a, Message> {
 
 /// What is pointed at, chosen or about to take a drop.
 pub fn object(chosen: bool, drop: bool, hovered: bool) -> cosmic::iced::widget::container::Style {
+    object_in(palette(), chosen, drop, hovered)
+}
+
+/// A place in the sidebar that is about to take a drop.
+pub fn place_under_drop() -> cosmic::iced::widget::container::Style {
+    object_in(on_glass(), false, true, false)
+}
+
+fn object_in(p: Palette, chosen: bool, drop: bool, hovered: bool) -> cosmic::iced::widget::container::Style {
     use cosmic::iced::{Background, Border, Color};
-    let (p, set) = (palette(), lume_ui::tokens::now());
+    let set = lume_ui::tokens::now();
     let fill = match (drop, chosen, hovered) {
         (true, ..) => Some(p.control.chosen),
         (_, true, _) => Some(if FOCUSED.get() { p.control.chosen } else { p.control.fill_2 }),
@@ -306,7 +345,7 @@ pub fn object(chosen: bool, drop: bool, hovered: bool) -> cosmic::iced::widget::
         _ => None,
     };
     let (width, color) = if drop {
-        (DROP_RING_W, p.accent)
+        (DROP_RING_W, glass_accent(&p))
     } else if chosen && p.dark && FOCUSED.get() {
         (1.0, p.control.chosen_line)
     } else {
@@ -339,7 +378,7 @@ pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::
 /// window without the focus.
 pub fn raised(opacity: f32) -> (cosmic::iced::Background, [cosmic::iced::Shadow; 2]) {
     use cosmic::iced::{Background, Color, Gradient, Radians, Shadow, gradient::Linear};
-    let (p, set) = (palette(), lume_ui::tokens::now());
+    let (p, set) = (on_glass(), lume_ui::tokens::now());
     let faded = |c: Color| Color { a: c.a * opacity, ..c };
     if !FOCUSED.get() {
         return (Background::Color(faded(p.control.fill)), [Shadow::default(); 2]);
@@ -387,7 +426,12 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
     field_of(input, false)
 }
 
-/// The same; `wrong` when what is in it is.
+/// The same, on the window's bar or beside its places.
+pub fn field_on_glass(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::field(input, false, on_glass()) } else { input }
+}
+
+/// The same as [`field`]; `wrong` when what is in it is.
 pub fn field_of(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
     if nevoa() { lume_ui::shell::field::field(input, wrong, palette()) } else { input }
 }
@@ -408,10 +452,10 @@ pub fn over_items() -> f32 {
     if nevoa() { 0.0 } else { lume_ui::unified::STRIP_H }
 }
 
-/// What is chosen among a few, raised in the track of its group.
+/// What is chosen among a few on the bar, raised in the track of its group.
 pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message: Message) -> Element<'a, Message> {
     use lume_ui::shell::button;
-    let (p, set) = (palette(), lume_ui::tokens::now());
+    let (p, set) = (on_glass(), lume_ui::tokens::now());
     let t = &set.segmented;
     let (radius, h) = (t.thumb_radius, t.height - 2.0 * t.gap);
     let ink = if chosen { p.fg } else { p.fg_subtle };
@@ -438,7 +482,7 @@ pub fn choice<'a>(glyph: impl Into<Element<'a, Message>>, chosen: bool, message:
 
 /// The track of a group of [`choice`]s.
 pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    let (p, t) = (palette(), &lume_ui::tokens::now().segmented);
+    let (p, t) = (on_glass(), &lume_ui::tokens::now().segmented);
     let (fill, radius, gap) = (p.control.fill_2, t.radius, t.gap);
     widget::container(widget::row::with_children(items).spacing(gap))
         .padding(gap)
@@ -450,16 +494,17 @@ pub fn choices(items: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .into()
 }
 
-/// A field that is not typed in yet: pressing it opens it.
+/// The bar's field that is not typed in yet: pressing it opens it.
 pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, message: Message) -> Element<'a, Message> {
-    let (p, t) = (palette(), &lume_ui::tokens::now().field);
+    let (p, t) = (on_glass(), &lume_ui::tokens::now().field);
+    let ink = p.subtle_on(p.control.fill);
     let style = move |_: bool| {
         let mut s = widget::button::Style::new();
         s.background = Some(cosmic::iced::Background::Color(p.control.fill));
         s.border_radius = t.radius.into();
         s.border_width = t.edge_w;
         s.border_color = p.control.line;
-        s.text_color = Some(p.fg_subtle);
+        s.text_color = Some(ink);
         s
     };
     widget::button::custom(widget::container(content).center_y(t.height).padding([0.0, t.pad_x]))
