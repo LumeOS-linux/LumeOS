@@ -183,6 +183,11 @@ macro_rules! pages {
                 }
             }
 
+            /// The compositor records no key any more. Whether it was.
+            pub fn end_recording(&mut self) -> bool {
+                self.shortcuts.as_mut().is_some_and(|p| p.end_recording())
+            }
+
             pub fn allow_secret(&mut self, allowed: bool) {
                 if let Some(p) = &mut self.wifi {
                     p.secret_allowed = allowed;

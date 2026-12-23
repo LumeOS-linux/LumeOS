@@ -738,6 +738,21 @@ impl Page {
         self.sync_scroll(&ctx.page_scroll, false);
     }
 
+    /// The compositor waits for a key.
+    pub(crate) fn records(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.asking.is_some())
+    }
+
+    /// Ends what the compositor records, if it does; the keys of a new
+    /// shortcut, taken here, go on.
+    pub fn end_recording(&mut self) -> bool {
+        let was = self.records();
+        if was {
+            self.stop_recording();
+        }
+        was
+    }
+
     /// No key is waited for any more.
     fn stop_recording(&mut self) {
         self.recording = None;

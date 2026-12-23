@@ -1811,6 +1811,61 @@ fn a_sheet_gives_the_keyboard_back() {
     assert_eq!(b.operate(count()).unwrap().focused, was);
 }
 
+/// While the compositor records a key, no password can be typed in the window:
+/// whatever puts a sheet up, of any page, or shows another page ends it.
+#[test]
+fn a_key_is_recorded_only_with_nothing_over_the_shortcuts() {
+    use pages::shortcuts::{Msg, sample};
+    use pages::{bluetooth, devices, wifi};
+    let s = |m| Message::Page(PageMsg::Shortcuts(m));
+    let w = |m| Message::Page(PageMsg::Wifi(m));
+    let start = || s(Msg::StartRecord("close_window".into()));
+    let asks = || w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false });
+    type Way = (&'static str, Vec<Message>);
+    let ways: Vec<Way> = vec![
+        ("another page", vec![Message::Select(Section::Wifi)]),
+        ("back", vec![Message::Back]),
+        ("a result of the search", vec![Message::Query("wi-fi".into()), Message::SearchSubmit]),
+        ("the page's own question", vec![s(Msg::ResetAll)]),
+        // A network left alone asks for its password under another page.
+        ("the password of a network", vec![asks()]),
+        ("a saved password", vec![w(wifi::Msg::ShowPassword("Home".into()))]),
+        ("the pairing", vec![Message::Page(PageMsg::Devices(devices::Msg::OpenPairModal))]),
+        ("the window", vec![Message::Key(Key::Named(Named::Escape), Modifiers::default())]),
+    ];
+    for (name, away) in ways {
+        let mut b = Bench::new(Section::Shortcuts);
+        for other in [Section::Wifi, Section::Devices, Section::Bluetooth, Section::Shortcuts] {
+            let _ = b.app.update(Message::Select(other));
+        }
+        let _ = b.app.update(s(sample()));
+        let _ = b.app.update(start());
+        let records = |b: &Bench| b.app.pages.shortcuts().is_some_and(|p| p.records());
+        assert!(records(&b), "{name}: it records");
+        if name == "the window" {
+            // Escape is the recording's while it lasts; the window goes by its own button.
+            let _ = b.app.update(Message::CloseRequested(b.app.win.unwrap()));
+        } else {
+            for m in away {
+                let _ = b.app.update(m);
+            }
+        }
+        assert!(!records(&b), "{name}");
+        assert!(b.app.shortcut_recording.is_none(), "{name}");
+    }
+
+    // With one up, none begins.
+    let mut b = Bench::new(Section::Wifi);
+    let _ = b.app.update(asks());
+    b.app.section = Section::Shortcuts;
+    let _ = b.app.update(Message::Page(PageMsg::Bluetooth(bluetooth::Msg::PromptDismiss)));
+    let _ = b.app.pages.show(Section::Shortcuts, &b.app.ctx);
+    let _ = b.app.update(s(sample()));
+    assert!(b.app.pages.has_modal(Section::Wifi), "the password is still asked");
+    let _ = b.app.update(start());
+    assert!(!b.app.pages.shortcuts().is_some_and(|p| p.records()));
+}
+
 /// The shortcuts of a compositor that takes changes, drawn off screen as
 /// [`sheets_snapshot`]: at rest, waiting for a key, and with keys refused.
 #[test]

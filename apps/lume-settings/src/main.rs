@@ -486,6 +486,18 @@ impl App {
         title
     }
 
+    /// After every message: the compositor records a key of this window only
+    /// while the Shortcuts page is what it shows, with nothing over it. No
+    /// field of a password is ever there with it: they are all in sheets, of
+    /// other pages. The compositor cannot tell, a field says what it is late.
+    fn guard_recording(&mut self) {
+        let sheet = || sections::ALL.iter().any(|i| self.pages.has_modal(i.section));
+        let alone = self.win.is_some() && self.section == Section::Shortcuts && self.select_popup.is_none() && !sheet();
+        if !alone && self.pages.end_recording() {
+            self.shortcut_recording = None;
+        }
+    }
+
     fn close_select_popup(&mut self) -> Task<Message> {
         select::set_active_select(None);
         match self.select_popup.take() {
@@ -1485,6 +1497,7 @@ impl Application for App {
             _ => private_title::Event::Changed,
         };
         let task = self.handle(message);
+        self.guard_recording();
         Task::batch([task, self.guard_secret(event)])
     }
 
