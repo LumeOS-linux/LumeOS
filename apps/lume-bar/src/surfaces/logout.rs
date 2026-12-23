@@ -37,7 +37,7 @@ const BODY_LINE: f32 = 15.0;
 /// old for it. Super+Shift+E logs out.») takes three; the text, two, centred.
 const BODY_H: f32 = LINES as f32 * BODY_LINE;
 const LINES: usize = 3;
-/// Two programs of two lines, and how many more there are.
+/// What they are, three programs, and how many more there are.
 const LINES_MAX: usize = 5;
 /// The characters a line of the body has room for, with some to spare for wide ones.
 const LINE_CHARS: usize = 34;
@@ -58,7 +58,11 @@ const CARD_W: f32 = 300.0;
 const CARD_W_NEVOA: f32 = 316.0;
 const CARD_H: f32 = TOP_PAD + ICON_SIZE + 10.0 + TITLE_H + 3.0 + BODY_H + 12.0 + BUTTON_H + PAD;
 
-const BODY: &str = "Open apps will close, and anything not saved will be lost.";
+const BODY: &str = "Open apps will close.\nUnsaved work will be lost.";
+/// Over the programs, when there are more than one.
+const SEVERAL: &str = "These couldn’t be saved:";
+/// What a program says after the names of its files, see `unsaved`.
+const COULDNT: &str = "couldn’t be saved.";
 
 /// How the card lies on its screen: it grows with the text, up to so much from the sides.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -459,7 +463,7 @@ impl LogOut {
             self.worse_at = Some(now);
         }
         self.was_unsaved |= !unsaved.is_empty();
-        // The card names two at most.
+        // The card doesn't name them all.
         unsaved.sort_by_key(|u| Reverse(self.asked_for.iter().rposition(|app| *app == u.app)));
         self.unsaved = unsaved;
     }
@@ -524,26 +528,38 @@ impl LogOut {
 
 /// The lines [`lost`] wants for so many programs.
 fn lines_for(programs: usize) -> usize {
-    match programs {
-        0 | 1 => LINES,
-        2 => LINES_MAX - 1,
-        _ => LINES_MAX,
-    }
+    (programs + 1).clamp(LINES, LINES_MAX)
 }
 
-/// Whose work would be lost, in so many lines of so many characters: two for a program, one for how
-/// many more there are.
+/// Whose work would be lost, in so many lines of so many characters: one in its own words, more as a
+/// list, a line for each and one for how many more there are.
 fn lost(unsaved: &[Unsaved], lines: usize, chars: usize) -> String {
-    let more = |shown| unsaved.len() - shown;
-    let fits = |&shown: &usize| 2 * shown + usize::from(more(shown) > 0) <= lines;
-    let shown = (1..=unsaved.len().min(2)).rev().find(fits).unwrap_or(1);
-    let mut said: Vec<String> = unsaved[..shown].iter().map(|u| one(u, chars)).collect();
-    match more(shown) {
+    if let [only] = unsaved {
+        return one(only, chars);
+    }
+    let room = lines.saturating_sub(1).max(1);
+    let shown = if unsaved.len() <= room { unsaved.len() } else { room.saturating_sub(1).max(1) };
+    let mut said = vec![SEVERAL.to_string()];
+    said.extend(unsaved[..shown].iter().map(|u| of_several(u, chars)));
+    match unsaved.len() - shown {
         0 => {}
         1 => said.push("and 1 more app".into()),
         n => said.push(format!("and {n} more apps")),
     }
     said.join("\n")
+}
+
+/// «Text Editor: “notes.txt” and 1 more», under [`SEVERAL`]. A long name loses its middle.
+fn of_several(u: &Unsaved, chars: usize) -> String {
+    let app = middle_out(&u.app, chars / 2);
+    let room = chars.saturating_sub(app.chars().count() + 2);
+    let Some((name, rest)) = u.what.strip_prefix('“').and_then(|w| w.split_once('”')) else {
+        return format!("{app}: {}", middle_out(&u.what, room));
+    };
+    let more = rest.trim().trim_end_matches(COULDNT).trim();
+    let more = if more.is_empty() { String::new() } else { format!(" {}", middle_out(more, room / 2)) };
+    let name = middle_out(name, room.saturating_sub(2 + more.chars().count()));
+    format!("{app}: “{name}”{more}")
 }
 
 /// «Text Editor: “notes.txt” couldn’t be saved.», in one line, or with what happened in a second
@@ -673,14 +689,20 @@ mod tests {
         let long = unsaved("Text Editor", "“report-on-the-whole-year-final.txt” couldn’t be saved.");
         assert_eq!(one(&long, LINE_CHARS), "Text Editor: “report-on…final.txt”\ncouldn’t be saved.");
 
-        let many = vec![notes; 4];
-        for (n, end) in [(1, "saved."), (2, "saved."), (3, "and 1 more app"), (4, "and 2 more apps")] {
+        let sheets = unsaved("Sheets", "“budget.ods” and 2 more couldn’t be saved.");
+        let two = "These couldn’t be saved:\nText Editor: “notes.txt”\nSheets: “budget.ods” and 2 more";
+        assert_eq!(lost(&[notes.clone(), sheets], lines_for(2), LINE_CHARS), two);
+        let many = vec![notes; 6];
+        let line = "Text Editor: “notes.txt”";
+        for (n, end) in [(2, line), (3, line), (4, line), (5, "and 2 more apps"), (6, "and 3 more apps")] {
             let said = lost(&many[..n], lines_for(n), LINE_CHARS);
             assert!(said.ends_with(end), "{said}");
-            assert!(said.lines().count() <= lines_for(n), "{said}");
+            assert_eq!(said.lines().count(), lines_for(n), "{said}");
         }
-        // Opened before it was read: there is room for one.
-        assert_eq!(lost(&many, LINES, LINE_CHARS), "Text Editor: “notes.txt”\ncouldn’t be saved.\nand 3 more apps");
+        // Opened before it was read: there is room for one, or for two and no more.
+        let said = |n: usize| lost(&many[..n], LINES, LINE_CHARS);
+        assert_eq!(said(3), format!("These couldn’t be saved:\n{line}\nand 2 more apps"));
+        assert_eq!(said(2), format!("These couldn’t be saved:\n{line}\n{line}"));
     }
 
     #[test]
@@ -699,6 +721,8 @@ mod tests {
                 assert!(said.lines().count() <= 2, "{said}");
                 let mut lines = said.lines().map(|l| l.chars().count());
                 assert!(lines.next().unwrap_or(0) <= chars && lines.all(|l| l <= LINE_CHARS), "{said}");
+                let said = of_several(&unsaved(app, &what), chars);
+                assert!(said.lines().count() == 1 && said.chars().count() <= chars, "{said}");
             }
         }
     }
@@ -813,9 +837,10 @@ mod tests {
         let all = |n| vec![unsaved("A", "a"), unsaved("B", "b"), clock(n)];
         card.show(all(0), at(0));
         assert!(!press(&mut card, 1, all(1)));
-        assert!(card.body(LINE_CHARS).starts_with("Clock: 1"), "{}", card.body(LINE_CHARS));
+        let first = |card: &LogOut| card.body(LINE_CHARS).lines().nth(1).map(str::to_string);
+        assert_eq!(first(&card).as_deref(), Some("Clock: 1"));
         card.looked(all(1), at(2));
-        assert!(card.body(LINE_CHARS).starts_with("Clock: 1"));
+        assert_eq!(first(&card).as_deref(), Some("Clock: 1"));
     }
 
     #[test]
