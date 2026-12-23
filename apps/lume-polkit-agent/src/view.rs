@@ -13,7 +13,7 @@ use cosmic::iced::widget::Space;
 use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{Alignment, Color, Length, Padding, Pixels};
 use cosmic::widget::{Column, Id, Row, button, container, image, mouse_area, scrollable, svg};
-use lume_ui::palette::{Palette, mix};
+use lume_ui::palette::{Palette, READS, mix, over, toward};
 use lume_ui::shell::avatar::avatar;
 use lume_ui::shell::button::{Kind, Size, button as control};
 use lume_ui::shell::field::{WellState, well};
@@ -240,8 +240,7 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
     let named = id.real_name != id.name;
     let (picked, lit) = (at == d.picked, d.lit() == Some(at));
     let plate = row_plate(p, picked, lit);
-    // The second line reads on the plate of the one in use as on the card.
-    let under = if picked { p.subtle_on(p.control.row_on_hover) } else { p.fg_subtle };
+    let under = if picked { subtle_on_picked(p) } else { p.fg_subtle };
     let mut names = Column::with_capacity(2)
         .push(line(id.real_name.as_str(), Style::Row, p.fg))
         .width(Length::Fill);
@@ -287,6 +286,15 @@ fn row_plate(p: &Palette, picked: bool, lit: bool) -> Option<Color> {
         (false, true) => Some(p.card.row_hover),
         (false, false) => None,
     }
+}
+
+/// The second line of the row in use, lit or not. [`Palette::subtle_on`] is
+/// for what is behind glass and leaves the ink of a solid sheet as it is,
+/// which in the dark is just under [`READS`] on this plate.
+fn subtle_on_picked(p: &Palette) -> Color {
+    let plate = p.control.row_on_hover;
+    let card = over(p.sheet.solid, p.sheet.card, p.sheet.card.a);
+    toward(p.subtle_on(plate), p.fg, &[over(card, plate, plate.a)], READS)
 }
 
 fn note<'a>(n: &'a Note, p: &Palette) -> Element<'a, Msg> {
@@ -598,19 +606,22 @@ mod tests {
     /// is not taken for the one that is lit; all on it still reads.
     #[test]
     fn the_user_in_use_has_a_plate_of_its_own() {
-        use lume_ui::palette::{READS, SEEN, contrast, over};
+        use lume_ui::palette::{SEEN, contrast};
         if !lume_ui::tokens::now().nevoa() {
             return;
         }
         let mut faint = Vec::new();
         // The set's own accent, and some a user picks: a mid blue is the
         // nearest to the plate in the dark, a yellow in the light.
-        for (accent, dark, opacity) in [None, Some("#006ECE"), Some("#F5C211"), Some("#808080")]
+        // On the solid sheet, and on the glass there is once lume-comp tells it.
+        for (accent, dark, glass) in [None, Some("#006ECE"), Some("#F5C211"), Some("#808080")]
             .into_iter()
             .flat_map(|a| [(a, true), (a, false)])
-            .flat_map(|(a, dark)| [(a, dark, 1.0), (a, dark, 0.92)])
+            .flat_map(|(a, dark)| [None, Some(1.0), Some(0.92)].map(|glass| (a, dark, glass)))
         {
-            let look = Palette::new(dark, lume_ui::theme::accent(accent, dark), opacity);
+            let look = Palette::new(dark, lume_ui::theme::accent(accent, dark), 1.0);
+            let look = look.with_popup_material(glass).popup_look(f32::from(u8::from(dark)));
+            assert_eq!(look.glass.is_some(), glass.is_some());
             sheet(look, |p| card(p, |p| {
                 let on = |picked, lit| row_plate(&p, picked, lit);
                 let all = [on(false, false), on(false, true), on(true, false), on(true, true)];
@@ -621,10 +632,10 @@ mod tests {
                 for plate in [on(true, false), on(true, true)].into_iter().flatten() {
                     let under = over(ground, plate, plate.a);
                     let seen = |ink: Color| contrast(over(under, ink, ink.a), under);
-                    let (name, login, check) = (seen(p.fg), seen(p.subtle_on(p.control.row_on_hover)), seen(p.mark()));
-                    println!("{accent:?} dark={dark} {opacity} name={name:.2} login={login:.2} check={check:.2}");
+                    let (name, login, check) = (seen(p.fg), seen(subtle_on_picked(&p)), seen(p.mark()));
+                    println!("{accent:?} dark={dark} glass={glass:?} name={name:.2} login={login:.2} check={check:.2}");
                     if name < READS || login < READS || check < SEEN {
-                        faint.push(format!("{accent:?} dark={dark} {opacity}: {name:.2} {login:.2} {check:.2}"));
+                        faint.push(format!("{accent:?} dark={dark} glass={glass:?}: {name:.2} {login:.2} {check:.2}"));
                     }
                 }
                 Element::<Msg>::from(Space::new())
