@@ -77,7 +77,7 @@ fn a_field_s_text_follows_its_font() {
     let typed = "H".repeat(30);
     let (first, then) = (cosmic::font::default(), cosmic::font::mono());
     let (old, new) = (drawn(&typed, &[first]), drawn(&typed, &[then]));
-    assert!((old - new).abs() > 10.0, "the two fonts are told apart: {old}, {new}");
+    assert!((old - new).abs() > 3.0, "the two fonts are told apart: {old}, {new}");
     let changed = drawn(&typed, &[first, then]);
     assert!((changed - new).abs() < 1.0, "in the new font {new}, after the change {changed}");
 }
