@@ -1945,3 +1945,28 @@ fn sheets_snapshot() {
     }
     lume_ui::text::set_scale(was);
 }
+
+#[test]
+#[ignore = "photos"]
+fn pairing_photos() {
+    let out = "/tmp/lume-settings-folhas";
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).unwrap();
+    for (name, chosen) in [("gabriel", Some("#006ECE")), ("fabrica", None)] {
+        for dark in [false, true] {
+            for letter in [13, 18] {
+                lume_ui::text::set_scale(letter as f32 / 13.0);
+                let mut b = Bench::with_look(Section::Bluetooth, dark);
+                let accent = lume_ui::theme::accent(chosen, dark);
+                b.app.ctx.look = Look::new(dark, accent);
+                b.size = Size::new(1100.0, 760.0);
+                b.app.pages.stage(Section::Bluetooth, "parear-mostra");
+                let look = if dark { "escuro" } else { "claro" };
+                let [r, g, bl, _] = accent.into_rgba8();
+                println!("MEDIDA {name} #{r:02X}{g:02X}{bl:02X} {look} {letter}: {}", pages::bluetooth::measured(&b.app.ctx.look));
+                std::fs::write(format!("{out}/{name}-{look}-{letter}.rgba"), b.screenshot()).unwrap();
+            }
+        }
+    }
+    lume_ui::text::set_scale(1.0);
+}

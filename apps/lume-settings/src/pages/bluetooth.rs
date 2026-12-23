@@ -233,6 +233,17 @@ fn next_key(look: &Look) -> (Color, Color) {
     (plate, written(look, plate))
 }
 
+/// Contrasts of the code's keys, for the photo's words.
+#[cfg(test)]
+pub(crate) fn measured(look: &Look) -> String {
+    use lume_ui::palette::contrast;
+    let (plate, ink) = next_key(look);
+    let over = |top: Color, under: Color| mix(Color { a: 1.0, ..top }, under, top.a);
+    let base = over(look.control_bg, look.card_bg);
+    let of = |ink: Color| contrast(over(ink, base), base);
+    format!("next {:.2}, its ring on the sheet {:.2}, typed {:.2}, to come {:.2}", contrast(ink, plate), contrast(look.accent, look.card_bg), of(look.fg_subtle), of(look.fg))
+}
+
 /// The accent as an ink on `plate`: in the new look, as it is read there.
 fn written(look: &Look, plate: Color) -> Color {
     if widgets::nevoa() { look.palette.on_soft(look.accent, plate) } else { look.accent }
