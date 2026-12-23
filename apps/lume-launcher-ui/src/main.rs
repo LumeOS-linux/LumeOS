@@ -280,8 +280,9 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Popover {
+    #[default]
     None,
     Modes,
     Actions,
@@ -335,7 +336,7 @@ struct Launcher {
     enter_down: bool,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
-    /// Goes up with each key, and as it opens: see [`Hand`].
+    /// Goes up with each key, as it opens and as its rows are others: see [`Hand`].
     presses: u32,
     hovered: Option<usize>,
     popover: Popover,
@@ -915,13 +916,16 @@ struct ListState {
     hand: Hand,
 }
 
+/// The last key or change of the list, and what is open over it.
+type Still = (u32, Popover);
+
 /// Whether the pointer is being moved by a hand. A list that comes, or changes,
 /// under one that rests, or a desk that is knocked, must not take the choice
 /// from who is typing.
 #[derive(Default)]
 struct Hand {
-    /// The key it was still at, of [`Launcher::presses`].
-    key: u32,
+    /// What it was still at, of [`Launcher::still_at`].
+    key: Still,
     /// Where the pointer was first seen since.
     from: Option<Point>,
     moving: bool,
@@ -931,8 +935,8 @@ impl Hand {
     /// How far it goes before it counts.
     const SLACK: f32 = 4.0;
 
-    /// The pointer is at `at`, after `key`: if what is under it is to know.
-    fn moved(&mut self, key: u32, at: Point) -> bool {
+    /// The pointer is at `at`, over the list as it is since `key`: if what is under it is to know.
+    fn moved(&mut self, key: Still, at: Point) -> bool {
         if self.key != key {
             *self = Self { key, ..Self::default() };
         }
@@ -967,8 +971,8 @@ struct PositionedList<'a> {
     undecoded_rows: Vec<f32>,
     /// The new look: instead of the veils, the shell's scroller in this ink.
     scroller: Option<Color>,
-    /// The new look, where the pointer chooses: only a [`Hand`] does, since this key.
-    by_hand: Option<u32>,
+    /// The new look, where the pointer chooses: only a [`Hand`] does, since this.
+    by_hand: Option<Still>,
     items: Vec<ListItem<'a>>,
 }
 
@@ -2100,6 +2104,7 @@ impl Application for Launcher {
                     })
                     .collect();
                 self.rows = resp;
+                self.presses = self.presses.wrapping_add(1);
                 // What was open was of a row of the ones before.
                 if self.popover == Popover::Actions {
                     self.popover = Popover::None;
@@ -2423,6 +2428,7 @@ impl Application for Launcher {
             Message::Nop => {
                 if self.popover != Popover::None {
                     self.popover = Popover::None;
+                    self.presses = self.presses.wrapping_add(1);
                 }
                 if self.window.is_some() {
                     widget::text_input::focus(INPUT_ID.clone())
@@ -2692,7 +2698,7 @@ impl Application for Launcher {
                 capacity,
             );
             list_items.scroller = look.kit.map(|p| p.fg_subtle);
-            list_items.by_hand = look.kit.is_some().then_some(self.presses);
+            list_items.by_hand = look.kit.is_some().then_some(self.still_at());
 
             // GPU-direct sliding elevated selection card (Tahoe Depth: crisp floating
             // white/elevated plate + soft contact shadow). Rendered FIRST in the same
@@ -3743,6 +3749,7 @@ impl Launcher {
     /// Its program takes a while to go, or asks first and stays: the row goes
     /// now, and comes back if the window is there after that.
     fn drop_row(&mut self, index: usize) {
+        self.presses = self.presses.wrapping_add(1);
         let place = self.place();
         let mut rows = Response::clone(&self.rows);
         rows.rows.remove(index);
@@ -3759,6 +3766,11 @@ impl Launcher {
         if self.popover == Popover::Actions {
             self.popover = Popover::None;
         }
+    }
+
+    /// See [`Hand`].
+    fn still_at(&self) -> Still {
+        (self.presses, self.popover)
     }
 
     fn move_selection(&mut self, delta: isize) -> Task<Message> {
@@ -4574,6 +4586,40 @@ mod tests {
         assert_eq!(app.selected, 5);
         assert_eq!(to(&mut app, x + 8.0, y), (5, None), "it rests: the key has it");
         assert_eq!(to(&mut app, x, y), (4, None), "back, from inside its row");
+        // Other rows under a hand that was moving: it starts again.
+        let others = |app: &mut Launcher, n: usize, from: usize| {
+            let id = app.next_id;
+            app.next_id += 1;
+            let rows = (from..from + n).map(|i| app_row(&format!("app.{i:04}"), "")).collect();
+            let _ = app.update(Message::Results(Arc::new(Response { id, rows, ..Response::default() })));
+        };
+        others(&mut app, 30, 100);
+        assert_eq!(app.selected, 0);
+        for off in [1.0, 2.0, 3.0] {
+            assert_eq!(to(&mut app, x + off, y), (0, None), "{off} after other rows");
+        }
+        assert_eq!(to(&mut app, x + 5.0, y), (4, None), "a hand again");
+        // The same when one of them goes.
+        app.drop_row(0);
+        assert_eq!(app.selected, 3);
+        assert_eq!(to(&mut app, x + 6.0, y), (3, None));
+        assert_eq!(to(&mut app, x + 9.0, y), (3, None), "3 after one is gone");
+        assert_eq!(to(&mut app, x + 10.0, y), (4, None));
+        // Asked by no one's hand and the same: it goes on.
+        app.quiet_query = Some(app.next_id);
+        let same = app.rows.rows.clone();
+        let id = app.next_id;
+        app.next_id += 1;
+        let _ = app.update(Message::Results(Arc::new(Response { id, rows: same, ..Response::default() })));
+        let y = middle(&app, 5);
+        assert_eq!(to(&mut app, x + 10.0, y), (5, None), "nothing changed under it");
+        // A menu that closes is a change too.
+        app.popover = Popover::Actions;
+        let _ = to(&mut app, x + 10.0, y);
+        let _ = app.update(Message::Nop);
+        down(&mut app);
+        assert_eq!(to(&mut app, x + 11.0, y), (6, None), "1 after the menu");
+        app.selected = 4;
         // What a menu is open on stays.
         app.popover = Popover::Actions;
         let y = middle(&app, 6);
