@@ -2104,7 +2104,7 @@ pub fn network_root() -> Location {
 
 pub fn title_of(location: &Location) -> String {
     match location {
-        Location::Recents => "Recent".into(),
+        Location::Recents => "Recents".into(),
         Location::Trash => "Trash".into(),
         Location::Network(uri, name, _) => {
             if !name.is_empty() {

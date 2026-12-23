@@ -2000,11 +2000,7 @@ pub fn scroll_task(y: f32) -> cosmic::app::Task<Message> {
 pub fn breadcrumb<'a>(location: &Location, compact: bool) -> Element<'a, Message> {
     let ancestors = location.ancestors();
     if ancestors.is_empty() {
-        let name = match location {
-            Location::Recents => "Recent".to_string(),
-            Location::Trash => "Trash".to_string(),
-            other => other.title(),
-        };
+        let name = crate::tab::title_of(location);
         return lume_ui::text::emphasized(name, lume_ui::text::Style::Body).into();
     }
     let n = ancestors.len();
