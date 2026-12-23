@@ -7,7 +7,7 @@
 //! Confirmed, it asks the compositor to end the session ([`hypr::end_session`]), or logind for the
 //! others; a compositor that cannot (an older lume-comp) says why on the card, which stays open.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
@@ -42,6 +42,8 @@ const LINES_MAX: usize = 5;
 const LINE_CHARS: usize = 34;
 /// How often it is read again while the card is open: a program may save meanwhile.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// Something more would be lost: a press so soon after was meant for what was there before.
+const READ_MIN: Duration = Duration::from_millis(500);
 const BUTTON_H: f32 = 28.0;
 const BUTTON_GAP: f32 = 10.0;
 const CARD_W: f32 = 260.0;
@@ -94,11 +96,21 @@ pub(super) fn leave(way: Way, cx: &mut Cx<'_, '_>) {
     cx.send(Message::Surfaces(Event::Ipc("leave".into(), way.into())));
 }
 
+async fn look() -> Option<Vec<Unsaved>> {
+    unsaved::list()
+        .await
+        .inspect_err(|err| log::warn!("lume-bar: logind didn't say whether something is unsaved: {err}"))
+        .ok()
+}
+
+/// To leave: a logind that doesn't answer keeps nobody here.
 async fn read() -> Vec<Unsaved> {
-    unsaved::list().await.unwrap_or_else(|err| {
-        log::warn!("lume-bar: logind didn't say whether something is unsaved: {err}");
-        Vec::new()
-    })
+    look().await.unwrap_or_default()
+}
+
+/// Whether `now` has something that `before` didn't.
+fn worse(now: &[Unsaved], before: &[Unsaved]) -> bool {
+    now.iter().any(|u| !before.contains(u))
 }
 
 #[derive(Debug, Clone)]
@@ -107,11 +119,15 @@ pub enum Msg {
     Leave(Way),
     /// What is unsaved, before the card opens.
     First(Way, Vec<Unsaved>),
-    /// And while it is open.
+    /// And while it is open; without an answer the card says what it said.
     Look,
-    Now(Vec<Unsaved>),
+    Now(Option<Vec<Unsaved>>),
     Cancel,
+    /// The pointer or a finger went down.
+    Pressed,
     Confirm,
+    /// What is unsaved as it is about to leave.
+    Act(Vec<Unsaved>),
     /// What the compositor answered.
     Ended(Result<(), String>),
 }
@@ -126,6 +142,12 @@ pub struct LogOut {
     lines: usize,
     /// Read already: it opens as it is.
     ready: bool,
+    /// What the card said as the button went down, and when.
+    pressed: Option<(Instant, Vec<Unsaved>)>,
+    /// What the user agreed to lose.
+    accepted: Vec<Unsaved>,
+    /// Since when it says that something more would be lost.
+    worse_at: Option<Instant>,
     /// Asked, no answer yet.
     asking: bool,
     /// Why it could not, shown instead of the body.
@@ -150,12 +172,14 @@ impl Surface for LogOut {
             return Task::none();
         }
         *self = Self::default();
-        cosmic::task::future(async { Msg::Now(read().await) })
+        cosmic::task::future(async { Msg::Now(look().await) })
     }
 
     /// What it says stays for the fade; opening starts over.
     fn on_close(&mut self) {
         self.ready = false;
+        // Canceled as it was read once more: it stays.
+        self.asking = false;
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
@@ -169,27 +193,36 @@ impl Surface for LogOut {
             }
             Msg::First(way, unsaved) => {
                 let lines = lines_for(unsaved.len());
-                *self = Self { way, was_unsaved: !unsaved.is_empty(), unsaved, lines, ready: true, ..Self::default() };
+                *self = Self { way, lines, ready: true, ..Self::default() };
+                self.show(unsaved, Instant::now());
                 cx.open();
             }
-            Msg::Look => return cosmic::task::future(async { Msg::Now(read().await) }),
+            Msg::Look => return cosmic::task::future(async { Msg::Now(look().await) }),
             Msg::Now(unsaved) => {
-                self.was_unsaved |= !unsaved.is_empty();
-                self.unsaved = unsaved;
+                if let Some(unsaved) = unsaved {
+                    self.show(unsaved, Instant::now());
+                }
             }
             Msg::Cancel => cx.close(),
-            Msg::Confirm if self.way != Way::LogOut => {
-                let action = if self.way == Way::Restart { PowerAction::Reboot } else { PowerAction::PowerOff };
-                cx.close();
-                return after_exit(cx.shared.animations, power::act(action));
-            }
+            Msg::Pressed => self.pressed = Some((Instant::now(), self.unsaved.clone())),
             Msg::Confirm => {
-                if self.asking {
+                if self.confirmed(Instant::now()) {
+                    return cosmic::task::future(async { Msg::Act(read().await) });
+                }
+            }
+            Msg::Act(unsaved) => {
+                if !self.may_act(unsaved, Instant::now()) {
                     return Task::none();
                 }
-                self.asking = true;
-                self.error = None;
-                return cosmic::task::future(async { Msg::Ended(hypr::end_session().await) });
+                let action = match self.way {
+                    Way::LogOut => {
+                        return cosmic::task::future(async { Msg::Ended(hypr::end_session().await) });
+                    }
+                    Way::Restart => PowerAction::Reboot,
+                    Way::ShutDown => PowerAction::PowerOff,
+                };
+                cx.close();
+                return after_exit(cx.shared.animations, power::act(action));
             }
             Msg::Ended(result) => {
                 self.asking = false;
@@ -279,7 +312,9 @@ impl Surface for LogOut {
             return Subscription::none();
         }
         Subscription::batch([
-            event::listen_with(|ev, _, _| key_msg(&ev)),
+            event::listen_with(|ev, _, _| {
+                key_msg(&ev).or_else(|| (super::press_of(&ev) == Some(true)).then_some(Msg::Pressed))
+            }),
             cosmic::iced::time::every(LOOK_AGAIN).map(|_| Msg::Look),
         ])
     }
@@ -296,6 +331,39 @@ impl Surface for LogOut {
 }
 
 impl LogOut {
+    fn show(&mut self, unsaved: Vec<Unsaved>, now: Instant) {
+        if worse(&unsaved, &self.unsaved) {
+            self.worse_at = Some(now);
+        }
+        self.was_unsaved |= !unsaved.is_empty();
+        self.unsaved = unsaved;
+    }
+
+    /// The button was let go. Whether it counts: what is unsaved is then read once more.
+    fn confirmed(&mut self, now: Instant) -> bool {
+        // From the keyboard nothing went down.
+        let (at, accepted) = self.pressed.take().unwrap_or_else(|| (now, self.unsaved.clone()));
+        if self.asking || self.worse_at.is_some_and(|w| at >= w && at.duration_since(w) < READ_MIN) {
+            return false;
+        }
+        self.accepted = accepted;
+        self.asking = true;
+        self.error = None;
+        true
+    }
+
+    /// Not if something would be lost that the card didn't say as the button went down: it says so
+    /// now, and waits for another press.
+    fn may_act(&mut self, unsaved: Vec<Unsaved>, now: Instant) -> bool {
+        if !self.asking {
+            return false;
+        }
+        let more = worse(&unsaved, &self.accepted);
+        self.show(unsaved, now);
+        self.asking = !more;
+        !more
+    }
+
     fn title(&self) -> String {
         let rest = if self.unsaved.is_empty() { "?" } else { " Without Saving?" };
         format!("{}{rest}", self.way.verb())
@@ -444,6 +512,47 @@ mod tests {
             assert!(said.lines().count() <= 2, "{said}");
             assert!(said.lines().all(|l| l.chars().count() <= LINE_CHARS), "{said}");
         }
+    }
+
+    #[test]
+    fn nothing_is_lost_that_the_card_did_not_say() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let notes = || vec![unsaved("Text Editor", "“notes.txt” couldn’t be saved.")];
+        let both = || [notes(), vec![unsaved("Notes", "“a.txt” couldn’t be saved.")]].concat();
+        for way in [Way::LogOut, Way::Restart, Way::ShutDown] {
+            // Saved while the button was down: as agreed.
+            let mut card = LogOut { way, ..LogOut::default() };
+            card.show(both(), at(0));
+            card.pressed = Some((at(600), card.unsaved.clone()));
+            card.show(notes(), at(650));
+            assert!(card.confirmed(at(700)));
+            assert!(card.may_act(vec![], at(701)));
+
+            // Unsaved while it was down, or as it was read once more: not before another press.
+            for shown in [true, false] {
+                let mut card = LogOut { way, ..LogOut::default() };
+                card.pressed = Some((at(600), vec![]));
+                if shown {
+                    card.show(notes(), at(650));
+                }
+                assert!(card.confirmed(at(700)));
+                assert!(!card.may_act(notes(), at(701)));
+                assert_eq!(card.title(), format!("{} Without Saving?", way.verb()));
+                // The second half of a double click.
+                card.pressed = Some((at(900), card.unsaved.clone()));
+                assert!(!card.confirmed(at(950)));
+                card.pressed = Some((at(1201), card.unsaved.clone()));
+                assert!(card.confirmed(at(1250)));
+                assert!(card.may_act(notes(), at(1251)));
+            }
+        }
+
+        // Canceled before logind answered.
+        let mut card = LogOut::default();
+        assert!(card.confirmed(at(0)));
+        card.on_close();
+        assert!(!card.may_act(vec![], at(1)));
     }
 
     #[test]
