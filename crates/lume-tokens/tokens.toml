@@ -1103,6 +1103,7 @@ opacity = 0.86
 mono_family = "Adwaita Mono"
 
 [nevoa.island]
+opacity = 0.74
 open_opacity = 0.86
 
 [nevoa.control]
