@@ -278,7 +278,9 @@ enum Popover {
     Actions,
 }
 
-#[derive(Debug, Clone)]
+const SHIFT_ENTER: &[&str] = &["⇧", "↵"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ActionKind {
     OpenPrimary,
     RevealInFolder,
@@ -2053,6 +2055,13 @@ impl Application for Launcher {
                             return Task::none();
                         }
                         keyboard::Key::Named(Named::Enter) => {
+                            // An action's own shortcut goes before the lit one.
+                            if mods.shift()
+                                && self.popover == Popover::Actions
+                                && let Some(kind) = self.shifted_action()
+                            {
+                                return self.update(Message::RunAction(kind));
+                            }
                             return self.activate_popover_item();
                         }
                         _ => {}
@@ -2076,12 +2085,10 @@ impl Application for Launcher {
                             copy_clipboard(&val);
                             return self.hide();
                         }
-                        if mods.shift() {
-                            match self.mode {
-                                Mode::Files => return self.reveal_row(self.selected),
-                                Mode::Running => return self.close_window_row(self.selected),
-                                Mode::Apps => {}
-                            }
+                        if mods.shift()
+                            && let Some(kind) = self.shifted_action()
+                        {
+                            return self.run_action(kind);
                         }
                         return self.activate(self.selected);
                     }
@@ -2896,7 +2903,7 @@ impl Launcher {
                     },
                     ActionEntry {
                         label: "Reveal in Folder",
-                        keys: &["⇧", "↵"],
+                        keys: SHIFT_ENTER,
                         danger: false,
                         kind: ActionKind::RevealInFolder,
                     },
@@ -2920,12 +2927,17 @@ impl Launcher {
                 },
                 ActionEntry {
                     label: "Close Window",
-                    keys: &["⇧", "↵"],
+                    keys: SHIFT_ENTER,
                     danger: true,
                     kind: ActionKind::CloseWindow,
                 },
             ],
         }
+    }
+
+    /// What Shift+Enter does to the selected row, with the actions open or not.
+    fn shifted_action(&self) -> Option<ActionKind> {
+        self.context_actions().into_iter().find(|a| a.keys == SHIFT_ENTER).map(|a| a.kind)
     }
 
     fn popover_item_count(&self) -> usize {
@@ -4296,6 +4308,45 @@ mod tests {
             ..Response::default()
         })));
         (app, id)
+    }
+
+    /// The files or the windows there would be to choose from, nothing of
+    /// which can be opened from a test.
+    fn launcher_of(mode: Mode, rows: Vec<Row>) -> Launcher {
+        let (mut app, _) = populated_launcher(0, true);
+        app.mode = mode;
+        app.rows = Arc::new(Response { rows, ..Response::default() });
+        app.row_bespoke_icons = vec![None; app.rows.rows.len()];
+        app
+    }
+
+    fn row_of(kind: &str, name: &str, is_dir: Option<bool>) -> Row {
+        serde_json::from_value(serde_json::json!({ "kind": kind, "name": name, "isDir": is_dir })).unwrap()
+    }
+
+    fn press(app: &mut Launcher, named: keyboard::key::Named, mods: keyboard::Modifiers) {
+        let _ = app.update(Message::Key(keyboard::Key::Named(named), mods, event::Status::Ignored));
+    }
+
+    #[test]
+    fn shift_enter_does_what_the_actions_say_it_does() {
+        let files = launcher_of(Mode::Files, vec![row_of("file", "a.txt", Some(false))]);
+        assert_eq!(files.shifted_action(), Some(ActionKind::RevealInFolder));
+        let windows = launcher_of(Mode::Running, vec![row_of("running", "a window", None)]);
+        assert_eq!(windows.shifted_action(), Some(ActionKind::CloseWindow));
+        assert_eq!(populated_launcher(1, true).0.shifted_action(), None);
+
+        // With the actions open and the first of them lit: closing a window
+        // leaves the search there, going to it does not.
+        use keyboard::key::Named;
+        for (mods, stays) in [(keyboard::Modifiers::SHIFT, true), (keyboard::Modifiers::empty(), false)] {
+            let mut app = launcher_of(Mode::Running, vec![row_of("running", "a window", None)]);
+            app.popover = Popover::Actions;
+            app.pop_selected = 0;
+            press(&mut app, Named::Enter, mods);
+            assert_eq!(app.popover, Popover::None);
+            assert_eq!(app.window.is_some(), stays, "{mods:?}");
+        }
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
