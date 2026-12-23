@@ -300,7 +300,7 @@ impl App {
         self.current()
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Image Viewer".to_string())
+            .unwrap_or_else(|| "Viewer".to_string())
     }
 
     /// The zoom in percent of the image's real size, for the header. The
