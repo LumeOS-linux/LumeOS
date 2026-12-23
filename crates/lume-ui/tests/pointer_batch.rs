@@ -375,8 +375,20 @@ fn cost() {
     };
     // Within one target, and across the whole grid.
     for (what, step) in [("within", 0.5_f32), ("across", 23.0)] {
-        for with_menu in [false, true] {
-            let view = || if with_menu { menu(many()) } else { many() };
+        for with_menu in ["none", "small, beside", "real, under the pointer"] {
+            let view = || match with_menu {
+                "none" => many(),
+                "small, beside" => menu(many()),
+                _ => {
+                    let rows = (0..20).map(|_| {
+                        let name = cosmic::widget::text::body("A row of a menu");
+                        Element::from(cosmic::widget::button::custom(name).padding(0).width(280.0).height(19.0).on_press(Said::Row("real")))
+                    });
+                    let rows = cosmic::widget::column::with_children(rows);
+                    let over = cosmic::widget::popover::Position::Point(Point::new(10.0, 5.0));
+                    cosmic::widget::popover(many()).popup(rows).position(over).into()
+                }
+            };
             let mut told: [(Vec<f64>, usize, usize); 2] = Default::default();
             let (mut renderer, mut messages) = (software(), Vec::new());
             let mut uis = [(); 2].map(|()| UserInterface::build(view(), WINDOW, Cache::default(), &mut renderer));
@@ -399,9 +411,18 @@ fn cost() {
                     told[way].2 += messages.len();
                 }
             }
+            // It is what it says: a click where all this was is the menu's.
+            if with_menu == "real, under the pointer" {
+                for ui in &mut uis {
+                    messages.clear();
+                    let click = [to(Point::new(125.0, 200.0)), PRESS, RELEASE];
+                    let _ = ui.update_at(&click, instants(&click), mouse::Cursor::Available(Point::new(125.0, 200.0)), &mut renderer, &mut clipboard::Null, &mut messages);
+                    assert_eq!(messages, [Said::Row("real")]);
+                }
+            }
             for (way, (mut us, redraws, messages)) in ["before", "now"].into_iter().zip(told) {
                 us.sort_by(f64::total_cmp);
-                println!("{what} menu {with_menu} {way}: median {:.2} us, p95 {:.2} us, redraws {redraws}, messages {messages}", us[2000], us[3800]);
+                println!("{what} [menu: {with_menu}] {way}: median {:.2} us, p95 {:.2} us, redraws {redraws}, messages {messages}", us[2000], us[3800]);
             }
         }
     }
