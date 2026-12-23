@@ -130,6 +130,7 @@ pub struct TerminalBox<'a, Message> {
     sharp_corners: bool,
     disabled: bool,
     cursor_animation: CursorAnimation,
+    cursor_line: Option<f32>,
 }
 
 impl<'a, Message> TerminalBox<'a, Message>
@@ -158,7 +159,15 @@ where
             sharp_corners: false,
             disabled: false,
             cursor_animation: CursorAnimation::Off,
+            cursor_line: None,
         }
+    }
+
+    /// lume: how thick the bar and the underline cursors are, on whole pixels.
+    /// Without it they are 1 px, wherever the widget is laid out.
+    pub fn cursor_line(mut self, thickness: Option<f32>) -> Self {
+        self.cursor_line = thickness;
+        self
     }
 
     /// lume: kitty's cursor trail and fading blink (see `cursor_anim`).
@@ -870,26 +879,17 @@ where
                 let top_left = view_position
                     + Vector::new((col as f32 * width).floor(), (line as f32 * height).floor());
                 match cursor.shape {
-                    CursorShape::Beam => {
-                        let quad = Quad {
-                            bounds: Rectangle::new(top_left, Size::new(1.0, height)),
-                            ..Default::default()
-                        };
-                        renderer.fill_quad(quad, color);
-                    }
-                    CursorShape::Underline => {
-                        let quad = Quad {
-                            bounds: Rectangle::new(
-                                view_position
-                                    + Vector::new(
-                                        (col as f32 * width).floor(),
-                                        ((line + 1) as f32 * height).floor(),
-                                    ),
-                                Size::new(width, 1.0),
-                            ),
-                            ..Default::default()
-                        };
-                        renderer.fill_quad(quad, color);
+                    // lume: as thick as `cursor_line` asks (see `line_cursor`)
+                    CursorShape::Beam | CursorShape::Underline => {
+                        let cell = [width, height];
+                        if let Some(rect) = line_cursor(cursor.shape, col, line, cell, self.cursor_line) {
+                            let quad = Quad {
+                                bounds: rect + (view_position - Point::ORIGIN),
+                                snap: self.cursor_line.is_some(),
+                                ..Default::default()
+                            };
+                            renderer.fill_quad(quad, color);
+                        }
                     }
                     CursorShape::Block if !state.is_focused => {
                         let quad = Quad {
@@ -969,7 +969,7 @@ where
                 cosmic::iced::window::Event::RedrawRequested(now) => {
                     // lume: step the cursor's trail and blink.
                     if self.cursor_animation != CursorAnimation::Off {
-                        let frame = cursor_frame(self.terminal, &terminal);
+                        let frame = cursor_frame(self.terminal, &terminal, self.cursor_line);
                         match state.cursor_anim.step(*now, frame, self.cursor_animation, state.is_focused) {
                             Some(cosmic::iced::window::RedrawRequest::NextFrame) => shell.request_redraw(),
                             Some(at) => shell.request_redraw_at(at),
@@ -2145,9 +2145,22 @@ fn ss3(code: &str, modifiers: u8) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorAnimation, EdgeScrollDirection, accumulate_wheel_lines, edge_scroll_adjustment,
-        should_restart_cursor_blink,
+        CursorAnimation, CursorShape, EdgeScrollDirection, Point, Rectangle, Size,
+        accumulate_wheel_lines, edge_scroll_adjustment, line_cursor, should_restart_cursor_blink,
     };
+
+    #[test]
+    fn a_line_cursor_as_thick_as_asked_stays_in_its_own_line() {
+        let cell = [8.4, 17.0];
+        let at = |shape, thickness| line_cursor(shape, 3, 2, cell, thickness).unwrap();
+        // As COSMIC Terminal draws them.
+        assert_eq!(at(CursorShape::Beam, None), Rectangle::new(Point::new(25.0, 34.0), Size::new(1.0, 17.0)));
+        assert_eq!(at(CursorShape::Underline, None), Rectangle::new(Point::new(25.0, 51.0), Size::new(8.4, 1.0)));
+        // Thicker, the bar grows right, and the underline ends with its line.
+        assert_eq!(at(CursorShape::Beam, Some(2.0)), Rectangle::new(Point::new(25.0, 34.0), Size::new(2.0, 17.0)));
+        assert_eq!(at(CursorShape::Underline, Some(2.0)), Rectangle::new(Point::new(25.0, 49.0), Size::new(8.4, 2.0)));
+        assert_eq!(line_cursor(CursorShape::Block, 3, 2, cell, Some(2.0)), None);
+    }
 
     #[test]
     fn cursor_blink_restarts_only_for_keys_consumed_by_the_terminal() {
@@ -2400,9 +2413,34 @@ mod tests {
     }
 }
 
+/// lume: the bar or the underline cursor in its cell, relative to the text
+/// area. Without a `thickness` the underline is COSMIC Terminal's, on the
+/// first pixel of the next line; with one it is all in its own.
+fn line_cursor(
+    shape: CursorShape,
+    col: usize,
+    line: i32,
+    [w, h]: [f32; 2],
+    thickness: Option<f32>,
+) -> Option<Rectangle> {
+    let left = (col as f32 * w).floor();
+    let bottom = ((line + 1) as f32 * h).floor();
+    match shape {
+        CursorShape::Beam => Some(Rectangle::new(
+            Point::new(left, (line as f32 * h).floor()),
+            Size::new(thickness.unwrap_or(1.0), h),
+        )),
+        CursorShape::Underline => Some(match thickness {
+            Some(thick) => Rectangle::new(Point::new(left, bottom - thick), Size::new(w, thick)),
+            None => Rectangle::new(Point::new(left, bottom), Size::new(w, 1.0)),
+        }),
+        _ => None,
+    }
+}
+
 /// lume: the cursor as drawn (see the end of `draw`), relative to the text
 /// area, for the trail.
-fn cursor_frame(id: &Mutex<Terminal>, terminal: &Terminal) -> CursorFrame {
+fn cursor_frame(id: &Mutex<Terminal>, terminal: &Terminal, thickness: Option<f32>) -> CursorFrame {
     let term = terminal.term.lock();
     let cursor = term.renderable_content().cursor;
     let scrolled = term.grid().display_offset() > 0;
@@ -2418,11 +2456,9 @@ fn cursor_frame(id: &Mutex<Terminal>, terminal: &Terminal) -> CursorFrame {
     let rect = match cursor.shape {
         _ if scrolled => None,
         CursorShape::Hidden => None,
-        CursorShape::Beam => Some(Rectangle::new(at, Size::new(1.0, h))),
-        CursorShape::Underline => Some(Rectangle::new(
-            Point::new(at.x, ((line + 1) as f32 * h).floor()),
-            Size::new(w, 1.0),
-        )),
+        CursorShape::Beam | CursorShape::Underline => {
+            line_cursor(cursor.shape, cursor.point.column.0, line, [w, h], thickness)
+        }
         CursorShape::Block | CursorShape::HollowBlock => Some(Rectangle::new(at, Size::new(w, h))),
     };
     CursorFrame {
