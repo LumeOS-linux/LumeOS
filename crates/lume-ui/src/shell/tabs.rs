@@ -180,7 +180,7 @@ impl<'a, M: Clone + 'static> Tabs<'a, M> {
         if let Some(Track { after, aside, lit }) = self.track {
             let edge = lit.map(|lit| (set.side.drop_w, lit));
             let children: Vec<_> = items.chain(std::iter::once(after)).collect();
-            return Element::new(Trail { children, active, aside, fill: p.control.track, edge, t: &set.tab });
+            return Element::new(Trail { children, active, aside, fill: p.control.track, edge, set });
         }
         Element::new(Line {
             children: items.collect(),
@@ -542,7 +542,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Titled<'_, M> {
 }
 
 /// How wide each of `n` tabs in a track is, and the track, in `room`.
-fn track_widths(t: &lume_tokens::Tab, n: usize, room: f32) -> (f32, f32) {
+fn track_widths(set: &Set, n: usize, room: f32) -> (f32, f32) {
+    let t = &set.tab;
     let between = 2.0 * t.track_inset + t.track_inset * n.saturating_sub(1) as f32;
     let each = ((room - between) / n.max(1) as f32).clamp(t.track_least, t.track_w);
     (each, (each * n as f32 + between).min(room.max(0.0)))
@@ -556,7 +557,7 @@ struct Trail<'a, M> {
     fill: Color,
     /// How wide, and in what, the line that says something may be dropped is.
     edge: Option<(f32, Color)>,
-    t: &'static lume_tokens::Tab,
+    set: &'static Set,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -597,16 +598,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fixed(self.t.track_h))
+        Size::new(Length::Fill, Length::Fixed(self.set.tab.track_h))
     }
 
     fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
-        let (t, all) = (self.t, limits.max().width);
+        let (t, all) = (&self.set.tab, limits.max().width);
         let n = self.children.len() - 1;
         let after = self.children[n].as_widget_mut().layout(&mut tree.children[n], renderer, &layout::Limits::new(Size::ZERO, Size::new(all, t.track_h)));
         let own = t.track_after + after.size().width;
         let room = (all - own).max(0.0);
-        let (each, width) = track_widths(t, n, room);
+        let (each, width) = track_widths(self.set, n, room);
         let x = window::centred(width, room, [self.aside[0], self.aside[1] + own]).floor();
         let (step, view) = (each + t.track_inset, (width - 2.0 * t.track_inset).max(0.0));
         let state = tree.state.downcast_mut::<Scrolled>();
@@ -664,7 +665,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
             && state.most > 0.0
         {
             let by = match *delta {
-                mouse::ScrollDelta::Lines { x, y } => (if x == 0.0 { y } else { x }) * self.t.track_least,
+                mouse::ScrollDelta::Lines { x, y } => (if x == 0.0 { y } else { x }) * self.set.tab.track_least,
                 mouse::ScrollDelta::Pixels { x, y } => if x.abs() > y.abs() { x } else { y },
             };
             let to = (state.by - by).clamp(0.0, state.most);
@@ -711,9 +712,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Trail<'_, M> {
         let state = tree.state.downcast_ref::<Scrolled>();
         let n = self.children.len() - 1;
         let (width, color) = self.edge.unwrap_or((0.0, Color::TRANSPARENT));
-        let border = cosmic::iced::Border { width, color, radius: (self.t.track_h / 2.0).into() };
+        let border = cosmic::iced::Border { width, color, radius: (self.set.tab.track_h / 2.0).into() };
         renderer.fill_quad(renderer::Quad { bounds: state.view(layout, 0.0), border, snap: true, ..Default::default() }, self.fill);
-        let view = state.view(layout, self.t.track_inset);
+        let view = state.view(layout, self.set.tab.track_inset);
         let parts = || self.children.iter().zip(&tree.children).zip(layout.children());
         let tabs = |renderer: &mut cosmic::Renderer, viewport: &Rectangle| {
             for ((child, tree), at) in parts().take(n) {
@@ -1031,7 +1032,7 @@ mod tests {
         let t = &nevoa().tab;
         let mut children: Vec<Element<'_, ()>> = (0..n).map(|_| widget::Space::new().width(Length::Fill).height(Length::Fill).into()).collect();
         children.push(widget::Space::new().width(30.0).height(30.0).into());
-        let mut trail = Trail { children, active, aside, fill: Color::BLACK, edge: None, t };
+        let mut trail = Trail { children, active, aside, fill: Color::BLACK, edge: None, set: nevoa() };
         let mut tree = Tree::empty();
         tree.state = Widget::<(), _, _>::state(&trail);
         tree.children = Widget::<(), _, _>::children(&trail);
