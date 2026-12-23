@@ -18,3 +18,9 @@ name = "Dive's orb"
 file = "apps/lume-dive/src/orb.rs"
 kinds = ["color"]
 reason = "a drawing (its gradients, SVG): the colours are the picture's, the same on both themes"
+
+[[exception]]
+name = "the colours of Kvantum's old drawing"
+file = "apps/lume-cosmic-theme/src/kvantum.rs"
+kinds = ["color"]
+reason = "read, never drawn: each is looked for in KvLibadwaita's SVG and a token's takes its place"
