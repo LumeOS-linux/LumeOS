@@ -28,6 +28,7 @@ use lume_ui::text::{self as ui_text, Style as TextStyle};
 
 use self::deck::{GroupSpring, NotificationDeck};
 use self::pill::{CLOSE_OVERHANG, Msgs, Opts, Tokens};
+use super::cc::nevoa::lined;
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
 
@@ -546,7 +547,7 @@ impl Surface for NotificationCenter {
         // LumeOS Live Glance Widget Card (aligned flush with notification cards).
         sections.push(
             container(live_glance_widget(shared))
-                .padding(Padding { top: 4.0, left: CLOSE_OVERHANG, ..Padding::ZERO })
+                .padding(Padding { top: if kit::nevoa() { 10.0 } else { 4.0 }, left: CLOSE_OVERHANG, ..Padding::ZERO })
                 .width(Length::Fill)
                 .into(),
         );
@@ -1041,16 +1042,16 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
 
     let top = widget::row::with_children(vec![
         widget::column::with_children(vec![
-            text(weekday).size(lume_ui::text::px(13.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
-            text(time_str).size(lume_ui::text::px(hour_size)).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
+            lined(text(weekday), 16.0).size(lume_ui::text::px(13.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            lined(text(time_str), 50.0).size(lume_ui::text::px(hour_size)).font(cosmic::font::light()).class(cosmic::style::Text::Color(white)).into(),
         ])
         .spacing(0)
         .width(Length::Fill)
         .into(),
         widget::column::with_children(vec![
-            text(date_str).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
-            text(bat_str).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
-            text(net_str).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
+            lined(text(date_str), 16.0).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            lined(text(bat_str), 14.0).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
+            lined(text(net_str), 14.0).size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(soft)).into(),
         ])
         .spacing(3)
         .align_x(Alignment::End)
@@ -1060,8 +1061,8 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
 
     let stat = |label: &'static str, value: String, clickable: Option<Msg>| -> Element<'a, Msg> {
         let col = widget::column::with_children(vec![
-            text(label).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(soft)).into(),
-            text(value).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
+            lined(text(label), 16.0).size(lume_ui::text::px(10.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(soft)).into(),
+            lined(text(value), 16.0).size(lume_ui::text::px(12.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(white)).into(),
         ])
         .spacing(3)
         .align_x(Alignment::Center);

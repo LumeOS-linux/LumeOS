@@ -5,7 +5,7 @@
 //! asked there, once for each piece.
 
 use cosmic::Element;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
 use cosmic::iced::gradient::Linear;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
@@ -22,6 +22,12 @@ use super::{
 };
 use crate::surfaces::{Shared, kit};
 use crate::{F7_SCALE, Look};
+
+/// `t` on lines of `height` in the new look, which sets each; today's leaves
+/// them to the text.
+pub(in crate::surfaces) fn lined<'a>(t: widget::Text<'a, cosmic::Theme, cosmic::Renderer>, height: f32) -> widget::Text<'a, cosmic::Theme, cosmic::Renderer> {
+    if kit::nevoa() { t.line_height(LineHeight::Absolute(lume_ui::text::px(height).round().into())) } else { t }
+}
 
 /// A symbol's size as the screens have it: most are drawn at `F7_SCALE` of
 /// the size they are asked at.
@@ -335,8 +341,8 @@ pub(super) fn media<'a>(look: &Look, title: &'a str, artist: &'a str, playing: b
     let cover = square(kit::icon("music_note", 16.0, look.picture.ink), 38.0, 38.0).class(cosmic::style::Container::Custom(Box::new(
         move |_| container::Style { background: Some(fill.into()), border: Border { radius: radius.into(), ..Default::default() }, ..Default::default() },
     )));
-    let line = |s: &'a str, size: f32, font, ink| {
-        text(s)
+    let line = |s: &'a str, size: f32, height: f32, font, ink| {
+        lined(text(s), height)
             .size(lume_ui::text::px(size))
             .font(font)
             .wrapping(Wrapping::None)
@@ -345,8 +351,8 @@ pub(super) fn media<'a>(look: &Look, title: &'a str, artist: &'a str, playing: b
             .class(cosmic::style::Text::Color(ink))
     };
     let words = widget::column::with_children(vec![
-        line(title, 12.5, cosmic::font::semibold(), look.fg).into(),
-        line(artist, 11.0, cosmic::font::default(), look.fg_subtle).into(),
+        line(title, 12.5, 16.0, cosmic::font::semibold(), look.fg).into(),
+        line(artist, 11.0, 14.0, cosmic::font::default(), look.fg_subtle).into(),
     ])
     .spacing(1);
     let what = mouse_area(

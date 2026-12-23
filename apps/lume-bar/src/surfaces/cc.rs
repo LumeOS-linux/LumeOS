@@ -1306,9 +1306,9 @@ impl ControlCenter {
             });
             let pct = format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32);
             let heading = widget::row::with_children(vec![
-                text("Display").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                nevoa::lined(text("Display"), 15.0).size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
+                nevoa::lined(text(pct), 15.0).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1340,9 +1340,9 @@ impl ControlCenter {
             // popover); AudioView is reached by `lume-bar msg cc audio`.
             let vol_pct = if a.muted { "Muted".to_string() } else { format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32) };
             let heading = widget::row::with_children(vec![
-                text("Sound").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                nevoa::lined(text("Sound"), 15.0).size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
+                nevoa::lined(text(vol_pct), 15.0).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1648,14 +1648,14 @@ impl ControlCenter {
         let look = &shared.look;
         let hidden = self.settings.hidden_controls();
 
-        let title: Element<'a, Msg> = text("Add Controls")
+        let title: Element<'a, Msg> = nevoa::lined(text("Add Controls"), 16.0)
             .size(lume_ui::text::px(12.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(look.fg))
             .into();
 
         let body: Element<'a, Msg> = if hidden.is_empty() {
-            text("Every control is in Control Center. Use \u{2212} to remove one.")
+            nevoa::lined(text("Every control is in Control Center. Use \u{2212} to remove one."), 14.0)
                 .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .width(Length::Fill)
