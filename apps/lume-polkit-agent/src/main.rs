@@ -83,6 +83,13 @@ enum Message {
     FadedOut(window::Id),
 }
 
+/// What is typed, pasted or gone to with the arrows is in the field and its
+/// list: a button that Tab went to lets go of the focus, and Enter is theirs.
+fn to_the_field() -> Task<Message> {
+    use cosmic::iced::advanced::widget::{operate, operation::focusable};
+    if lume_ui::tokens::now().nevoa() { operate(focusable::unfocus()) } else { Task::none() }
+}
+
 struct App {
     core: Core,
     to_manager: mpsc::UnboundedSender<FromUi>,
@@ -334,23 +341,21 @@ impl App {
                     let answer = std::mem::replace(&mut d.password, Secret::field());
                     d.checking = answer.chars();
                     d.busy = true;
-                    d.users_open = false;
+                    d.show_users(false);
                     self.send(FromUi::Submit { serial, answer });
                 }
             }
             Msg::Cancel => self.send(FromUi::Cancel { serial }),
             Msg::ToggleDetails => d.details_open = !d.details_open,
             Msg::ToggleUsers => {
-                d.users_open = !d.users_open;
-                d.marked = None;
+                d.show_users(!d.users_open);
                 return view::to_marked(d);
             }
-            Msg::Mark(i) => d.marked = Some(i),
+            Msg::Over(i, on) => d.pointed(i, on),
             Msg::Pick(i) => {
                 if i < d.shown.identities.len() && !d.busy {
                     d.picked = i;
-                    d.marked = None;
-                    d.users_open = false;
+                    d.show_users(false);
                     d.password.wipe();
                     d.note = None;
                     // The new user starts from the plain password field, not
@@ -469,7 +474,7 @@ impl Application for App {
                             return Task::none();
                         };
                         if d.step(matches!(key, dialog::Key::Down)) {
-                            view::to_marked(d)
+                            Task::batch([view::to_marked(d), to_the_field()])
                         } else {
                             Task::none()
                         }
@@ -491,28 +496,23 @@ impl Application for App {
                     }
                     key => {
                         let edited = self.dialog.as_mut().is_some_and(|d| d.edit(&key));
-                        // Typing is in the field: a button that Tab went to lets
-                        // go of the focus, and Enter sends again.
-                        if edited && lume_ui::tokens::now().nevoa() {
-                            use cosmic::iced::advanced::widget::{operate, operation::focusable};
-                            return operate(focusable::unfocus());
-                        }
-                        Task::none()
+                        if edited { to_the_field() } else { Task::none() }
                     }
                 }
             }
             Message::Pasted(serial, text) => {
                 if let (Some(d), Some(t)) = (self.dialog.as_mut(), text)
                     && d.serial == serial
+                    && d.edit(&dialog::Key::Text(t))
                 {
-                    d.edit(&dialog::Key::Text(t));
+                    return to_the_field();
                 }
                 Task::none()
             }
             Message::Escape => {
                 if let Some(d) = self.dialog.as_mut() {
                     if d.users_open {
-                        d.users_open = false;
+                        d.show_users(false);
                     } else {
                         let serial = d.serial;
                         self.send(FromUi::Cancel { serial });

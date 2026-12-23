@@ -261,7 +261,7 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
     let row = if named { row } else { row.height(USER_ROW) };
     // Not a button: Tab passes by, or the row with the focus and the one marked
     // could be two.
-    let veil = (d.marked == Some(at)).then(|| p.card.row_hover.into());
+    let veil = (d.lit() == Some(at)).then(|| p.card.row_hover.into());
     let row = row.class(cosmic::style::Container::custom(move |_| container::Style {
         background: veil,
         border: cosmic::iced::Border {
@@ -272,7 +272,7 @@ fn user<'a>(id: &'a Identity, at: usize, d: &Dialog, p: &Palette) -> Element<'a,
     }));
     // The one in use is not picked again, which would take what is typed.
     let press = if at == d.picked { Msg::ToggleUsers } else { Msg::Pick(at) };
-    mouse_area(row).on_enter(Msg::Mark(at)).on_press(press).into()
+    mouse_area(row).on_enter(Msg::Over(at, true)).on_exit(Msg::Over(at, false)).on_press(press).into()
 }
 
 fn note<'a>(n: &'a Note, p: &Palette) -> Element<'a, Msg> {
@@ -509,6 +509,74 @@ mod tests {
         assert!(said.is_empty() && !taken);
         d.users_open = false;
         assert_eq!(d.enter(), Enter::Submit);
+    }
+
+    /// The dialog after the pointer went from one height of the sheet to the
+    /// other, with what each step said done to it, and the rows it came to.
+    fn pointed(d: &mut Dialog, way: impl Iterator<Item = u32>) -> Vec<usize> {
+        use cosmic::iced::core::renderer::Headless;
+        use cosmic::iced::core::{Event, Point, Size, mouse};
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 13.0.into(), Some("tiny-skia"));
+        let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
+        let look = lume_ui::palette::Palette::new(true, cosmic::iced::Color::from_rgb8(1, 2, 3), 1.0);
+        let size = Size::new(SURFACE.0 as f32, SURFACE.1 as f32);
+        let (mut cache, mut came) = (Cache::default(), Vec::new());
+        for y in way {
+            let at = Point::new(size.width / 2.0, y as f32);
+            let mut said = Vec::new();
+            let mut ui = UserInterface::build(view(d, &look, 0.0), size, cache, &mut renderer);
+            let moved = Event::Mouse(mouse::Event::CursorMoved { position: at });
+            let _ = ui.update(&[moved], mouse::Cursor::Available(at), &mut renderer, &mut cosmic::iced::core::clipboard::Null, &mut said);
+            cache = ui.into_cache();
+            for m in said {
+                let Msg::Over(row, on) = m else { panic!("{m:?}") };
+                d.pointed(row, on);
+                if on {
+                    came.push(row);
+                }
+            }
+        }
+        came
+    }
+
+    #[test]
+    fn the_pointer_lights_a_row_and_enter_still_sends() {
+        if !lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        use crate::dialog::{Enter, Key};
+        use crate::secret::Secret;
+        let text = |t: &str| Key::Text(Secret::new(t.into()));
+        let mut d = Dialog::new(1, Arc::new(crate::manager::tests::shown(3)), 0);
+        assert!(d.edit(&text("typed")));
+        d.show_users(true);
+        // Down the list and out of it, and up again: one row lit at a time.
+        assert_eq!(pointed(&mut d, 0..SURFACE.1), [0, 1, 2]);
+        assert_eq!(d.lit(), None);
+        assert_eq!(d.enter(), Enter::Submit);
+        assert_eq!(pointed(&mut d, (0..SURFACE.1).rev()), [2, 1, 0]);
+        assert_eq!(d.lit(), None);
+        // Left on another user.
+        d.pointed(2, true);
+        d.pointed(1, true);
+        d.pointed(2, false);
+        assert_eq!(d.lit(), Some(1));
+        assert_eq!(d.enter(), Enter::Submit);
+        // The arrows start from the user in use, and what they mark is what
+        // is lit and what Enter takes, wherever the pointer is.
+        d.step(true);
+        assert_eq!((d.lit(), d.enter()), (Some(1), Enter::Pick(1)));
+        d.step(true);
+        d.pointed(1, false);
+        d.pointed(0, true);
+        assert_eq!((d.lit(), d.enter()), (Some(2), Enter::Pick(2)));
+        // Typed again: it is sent, and nobody is picked.
+        assert!(d.edit(&text("more")));
+        assert_eq!(d.enter(), Enter::Submit);
+        assert_eq!((d.picked, d.password.chars()), (0, 9));
+        d.show_users(false);
+        assert_eq!(d.lit(), None);
     }
 
     #[test]

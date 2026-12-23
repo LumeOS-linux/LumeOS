@@ -55,8 +55,8 @@ pub enum Msg {
     ToggleDetails,
     ToggleUsers,
     Pick(usize),
-    /// The pointer is on this row of the list of users.
-    Mark(usize),
+    /// The pointer came to this row of the list of users, or left it.
+    Over(usize, bool),
 }
 
 /// What Enter does, when no button took it.
@@ -102,9 +102,11 @@ pub struct Dialog {
     pub shown: Arc<Shown>,
     pub picked: usize,
     pub users_open: bool,
-    /// The row the arrows or the pointer went to, in the open list of users.
-    /// The rows are not on Tab's way: there is this one mark, and Enter takes it.
+    /// The row the arrows went to, in the open list of users: the one Enter
+    /// takes. The rows are not on Tab's way.
     pub marked: Option<usize>,
+    /// The row under the pointer. It is only lit: a click takes it, not Enter.
+    pub over: Option<usize>,
     pub details_open: bool,
     /// What is typed: a fixed buffer, wiped on every way out.
     pub password: Secret,
@@ -135,6 +137,7 @@ impl Dialog {
             picked,
             users_open: false,
             marked: None,
+            over: None,
             details_open: false,
             password: Secret::field(),
             checking: 0,
@@ -171,6 +174,28 @@ impl Dialog {
         });
         self.users_open = true;
         true
+    }
+
+    /// Opens or closes the list of users, with no row marked.
+    pub fn show_users(&mut self, open: bool) {
+        self.users_open = open;
+        self.marked = None;
+        self.over = None;
+    }
+
+    /// The pointer came to a row of the list, or left it: going up, it comes to
+    /// the next one before it has left this one.
+    pub fn pointed(&mut self, at: usize, on: bool) {
+        if on {
+            self.over = Some(at);
+        } else if self.over == Some(at) {
+            self.over = None;
+        }
+    }
+
+    /// The one row that is lit: with the arrows in use, the one Enter takes.
+    pub fn lit(&self) -> Option<usize> {
+        self.marked.or(self.over)
     }
 
     pub fn enter(&self) -> Enter {
@@ -386,6 +411,10 @@ impl Dialog {
             Key::Paste | Key::Submit | Key::Up | Key::Down => return false,
         }
         let changed = self.password.chars() != before;
+        if changed {
+            // Typing is in the field again, and Enter sends what is there.
+            self.marked = None;
+        }
         if changed && matches!(self.note, Some(Note::Refused(_))) {
             self.note = None;
         }
