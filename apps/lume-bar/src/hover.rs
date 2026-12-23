@@ -20,6 +20,7 @@ use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Size, Widget, layo
 use cosmic::iced::{Background, Border, Color, Length, Vector, touch, window};
 use cosmic::Element;
 use lume_ui::anim::ease;
+use lume_ui::relief::{self, Relief};
 
 /// In: quick enough to sit under the pointer. Out: slower, so a pointer
 /// crossing a row leaves a trail instead of a blink.
@@ -38,13 +39,14 @@ pub fn set_animated(on: bool) {
 /// `content` over a veil of `color` (its resting opacity when hovered) with
 /// corners of `radius`, drawn at the content's bounds.
 pub fn veil<'a, M: 'a>(content: impl Into<Element<'a, M>>, color: Color, radius: f32) -> Veil<'a, M> {
-    Veil { content: content.into(), color, pressed: None, radius, enabled: true }
+    Veil { content: content.into(), color, pressed: None, relief: None, radius, enabled: true }
 }
 
 pub struct Veil<'a, M> {
     content: Element<'a, M>,
     color: Color,
     pressed: Option<Color>,
+    relief: Option<Relief>,
     radius: f32,
     enabled: bool,
 }
@@ -54,6 +56,13 @@ impl<M> Veil<'_, M> {
     /// fade: a press is answered in the same frame.
     pub fn pressed(mut self, color: Color) -> Self {
         self.pressed = Some(color);
+        self
+    }
+
+    /// Under the pointer it is this plate, with its shadows, not the flat tint;
+    /// held, the pressed tint alone.
+    pub fn relief(mut self, relief: Relief) -> Self {
+        self.relief = Some(relief);
         self
     }
 
@@ -230,11 +239,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Veil<'_, M> {
             (Some(fade), Some(now)) => fade.value(now),
             _ => 0.0,
         };
-        let tint = match self.pressed {
-            Some(pressed) if state.pressed && state.fade.is_some_and(|f| f.on) => pressed,
-            _ => Color { a: self.color.a * lit, ..self.color },
-        };
-        if tint.a > 0.0 {
+        let held = self.pressed.filter(|_| state.pressed && state.fade.is_some_and(|f| f.on));
+        let tint = held.unwrap_or(Color { a: self.color.a * lit, ..self.color });
+        if let (Some(plate), None) = (self.relief, held) {
+            if lit > 0.0 {
+                let of = |c: Color| Color { a: c.a * lit, ..c };
+                let shadows = plate.shadows.map(|s| cosmic::iced::Shadow { color: of(s.color), ..s });
+                let plate = Relief { fill: plate.fill.map(of), shadows, ..plate };
+                relief::draw(renderer, layout.bounds(), self.radius, &plate, style.scale_factor as f32);
+            }
+        } else if tint.a > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: layout.bounds(),
