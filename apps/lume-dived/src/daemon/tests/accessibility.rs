@@ -86,6 +86,9 @@ async fn after_a_crash_it_still_knows_what_it_was_like() {
     wake_soon(&shared).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(noted(&note)["enabled"], false, "the first note counts");
+    turn(&shared, false).await;
+    turn(&shared, true).await;
+    assert_eq!((NOW.get(), noted(&note)["enabled"].clone()), (Some(ALL_ON), json!(false)), "a click does not take its own for what was there");
     // a computer that started again: the session comes up off, and the setting is still there
     NOW.set(Some(State { enabled: false, setting: Some(true) }));
     turn(&shared, false).await;
@@ -231,7 +234,7 @@ async fn at_a_login_it_is_turned_on_with_nothing_read_before() {
 /// A note that says nothing, or a state that nobody could read: whose it is nobody knows, and the user is told.
 #[tokio::test]
 async fn what_cannot_be_read_offers_nothing_and_is_not_kept_quiet() {
-    for text in ["", "{", r#"{"enabled": "no"}"#] {
+    for text in ["", "{", r#"{"enabled": "no"}"#, r#"{"enabled": false, "setting": null}"#] {
         session(ALL_ON);
         let (shared, note) = off("a11y-garbage");
         fs::write(&note, text).unwrap();
