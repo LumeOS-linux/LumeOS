@@ -4135,6 +4135,10 @@ mod tests {
         // At the 0.335 of 21/12 and at the default since 22/12 (0.55).
         for opacity in [0.335, lume_ui::palette::POPUP_OPACITY_DEFAULT] {
             let on = palette_of(&lume_ui::theme::Inputs { popup_opacity: Some(opacity), ..inputs });
+            // The new look is not drawn with this card: `the_new_look_reads`.
+            if on.nevoa {
+                return;
+            }
             let toned = lume_ui::tone::look_for(NAMESPACE, &on).expect("the launcher is a popup of the material");
             let look = Look::glass(&toned).expect("the material");
             let g = look.glass.unwrap();
@@ -4258,6 +4262,10 @@ mod tests {
                 popup_opacity: Some(opacity),
             };
             let on = palette_of(&inputs);
+            // As above.
+            if on.nevoa {
+                return;
+            }
             let light = Look::glass(&on.popup_look(0.0)).unwrap();
             let dark = Look::glass(&on.popup_look(1.0)).unwrap();
 
@@ -4759,6 +4767,38 @@ mod tests {
             said.extend(step(&mut app, mouse::Event::ButtonReleased(mouse::Button::Left), slipped));
             let chosen = said.iter().filter(|m| matches!(m, Message::SetMode(Mode::Files))).count();
             assert_eq!(chosen, 1, "round {round}: {said:?}");
+        }
+    }
+
+    /// Every ink of the list, on the solid sheet, on the chosen row and on a
+    /// file's disc there: 4.5:1, in both themes, in the accent it comes with
+    /// and in the one Gabriel has.
+    #[test]
+    fn the_new_look_reads() {
+        use lume_ui::palette::{atop, contrast};
+        for dark in [false, true] {
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+                let p = Palette::new(dark, accent, 1.0);
+                if !p.nevoa {
+                    return;
+                }
+                let look = Look::kit(&p);
+                assert_eq!(look.plate.a, 1.0, "with no glass the sheet is solid");
+                for (what, ground) in [
+                    ("the sheet", look.plate),
+                    ("a row under the pointer", atop(look.hover, look.plate)),
+                    ("the chosen row's top", atop(p.control.top, look.plate)),
+                    ("its foot", atop(p.control.base, look.plate)),
+                ] {
+                    for (name, ink) in [("name", look.fg), ("subtitle", look.sub), ("kind", look.kind)] {
+                        let r = contrast(ink, ground);
+                        assert!(r >= 4.5, "dark {dark}, {name} on {what}: {r:.2}");
+                    }
+                    let disc = atop(look.glyph_bg, ground);
+                    assert!(contrast(look.fg, disc) >= 4.5, "dark {dark}, a letter on its disc on {what}");
+                }
+            }
         }
     }
 
