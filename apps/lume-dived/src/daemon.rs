@@ -3323,10 +3323,11 @@ async fn start_prompt_turn(
         // Deep: the model works through Dive's MCP tools.
         let times = { shared_clone.lock().await.times.clone() };
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
+        let mut used_a_tool = false;
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(long_request(Arc::clone(&shared_clone), config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -3338,6 +3339,7 @@ async fn start_prompt_turn(
                 // Said before the next tool was used, and maybe turned down: only the last message is the answer.
                 TurnEvent::Delta(_) => {}
                 TurnEvent::Step(step) => {
+                    used_a_tool |= step.kind == "tool";
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
                 TurnEvent::Spent(spent) => {
@@ -3355,9 +3357,7 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        // What was done before it stays done, and the user has to know.
-                        let done = st.proof.line().map(|line| format!(" {line}")).unwrap_or_default();
-                        model_failure(&summary) + &done
+                        long_failure(&summary, used_a_tool)
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3374,52 +3374,25 @@ async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
-/// A request the model carries out with Dive's tools. When Keyper stumbles it begins once more, but only while
-/// nothing was done: after that a second model would do it again.
-#[allow(clippy::too_many_arguments)]
+/// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
+/// may have acted by then, and a second model would do it again.
 async fn long_request(
-    shared: Arc<Mutex<SharedState>>,
     config: DiveConfig,
     mode: DiveMode,
     wm_state: WmState,
     prompt: String,
-    cancel_rx: watch::Receiver<bool>,
+    mut cancel_rx: watch::Receiver<bool>,
     epoch: u64,
     tx: mpsc::Sender<TurnEvent>,
 ) {
-    let mut summary = keyper::is_there().await.err();
-    for last in [false, true] {
-        if summary.is_some() || *cancel_rx.borrow() {
-            break;
-        }
-        let (to, mut from) = mpsc::channel(64);
-        let run = run_subscription_turn(config.clone(), mode, ExecutionTier::Deep, wm_state.clone(), prompt.clone(), cancel_rx.clone(), epoch, to);
-        let pass_on = async {
-            while let Some(event) = from.recv().await {
-                match event {
-                    TurnEvent::Finished { ok: false, summary } => return Some(summary),
-                    event => {
-                        let over = matches!(event, TurnEvent::Finished { .. });
-                        let _ = tx.send(event).await;
-                        if over {
-                            break;
-                        }
-                    }
-                }
-            }
-            None
-        };
-        let ((), failed) = tokio::join!(run, pass_on);
-        let Some(why) = failed else { return };
-        let untouched = shared.lock().await.proof.acts().is_empty();
-        if last || !untouched || !crate::refusal::may_pass(&why) {
-            summary = Some(why);
-        } else {
-            log::warn!("lume-dived: the Deep turn stumbled before it did anything, once more: {why}");
-            summary = keyper::is_there_again().await.err();
-        }
+    let there = tokio::select! {
+        there = keyper::is_there() => there,
+        () = async { _ = cancel_rx.wait_for(|stop| *stop).await } => Err("Cancelled by user.".into()),
+    };
+    match there {
+        Ok(()) => run_subscription_turn(config, mode, ExecutionTier::Deep, wm_state, prompt, cancel_rx, epoch, tx).await,
+        Err(summary) => _ = tx.send(TurnEvent::Finished { ok: false, summary }).await,
     }
-    let _ = tx.send(TurnEvent::Finished { ok: false, summary: summary.unwrap_or_else(|| "Cancelled by user.".into()) }).await;
 }
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
@@ -3788,6 +3761,19 @@ fn why_no_answer(error: &str) -> String {
 
 fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
+}
+
+const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+
+/// The same for a long request. What its tools did stays done, so asking again may do it twice.
+fn long_failure(error: &str, used_a_tool: bool) -> String {
+    if crate::refusal::is_cut(error) {
+        format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
+    } else if used_a_tool {
+        format!("{} {MAYBE_DONE}", model_failure(error))
+    } else {
+        model_failure(error)
+    }
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
@@ -13007,14 +12993,10 @@ sys.stdin.read()
         }
     }
 
-    /// A `claude` for long requests whose first answer broke off, and a request made to it.
-    async fn long_request_that_stumbles(name: &str, acted: bool) -> (usize, bool, String) {
-        let mark = std::env::temp_dir().join(format!("lume-dived-long-{}-{name}", std::process::id()));
-        let _ = fs::remove_file(&mark);
-        let line = |error: bool, said: &str| json!({ "type": "result", "is_error": error, "result": said }).to_string();
-        let (broke, fine) = (line(true, "API Error: Connection closed mid-response."), line(false, "Comparei os dois."));
-        let at = mark.display();
-        let claude = FakeCli::saying(name, &format!("read -r l; if [ -e '{at}' ]; then echo '{fine}'; else touch '{at}'; sleep 0.3; echo '{broke}'; fi"));
+    /// A long request to a `claude` that says these lines and ends.
+    async fn long_request_that_ends(name: &str, lines: &[Value]) -> (usize, bool, String) {
+        let said: String = lines.iter().map(|line| format!("echo '{line}'; ")).collect();
+        let claude = FakeCli::saying(name, &format!("read -r l; {said}"));
         let (sock, _) = fake_comp(name, "ok");
         let shared = acting(&sock);
         let mut events = {
@@ -13023,20 +13005,41 @@ sys.stdin.read()
             st.events_tx.subscribe()
         };
         assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
-        if acted {
-            shared.lock().await.proof.add(Act::new(Kind::Click, "clicar em \"Enviar\"".into(), Some(Fate::Seen)));
-        }
         let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
-        let _ = fs::remove_file(&mark);
         (claude.count(), ok, summary)
     }
 
     #[tokio::test]
-    async fn a_long_request_begins_again_only_while_nothing_was_done() {
-        assert_eq!(long_request_that_stumbles("long-again", false).await, (2, true, "Comparei os dois.".into()));
-        let (asked, ok, summary) = long_request_that_stumbles("long-acted", true).await;
-        assert_eq!((asked, ok), (1, false), "what was done would be done twice");
-        assert_eq!(summary, "Não consegui: a conexão com o Keyper caiu antes de a resposta chegar inteira. Peça de novo. Fiz: clicar em \"Enviar\".");
+    async fn a_long_request_never_begins_again_and_says_that_a_part_may_be_done() {
+        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_act_batch", "input": {} }] } });
+        let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
+        let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
+            for (used, lines) in [("tool", vec![tool.clone(), failed(said)]), ("none", vec![failed(said)])] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), &lines).await, (1, false, cut.into()), "{said}");
+            }
+        }
+        let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
+        let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
+        assert_eq!(long_request_that_ends("long-room", &[failed(no_room)]).await, (1, false, told.into()));
+        let (_, _, summary) = long_request_that_ends("long-room-tool", &[tool, failed(no_room)]).await;
+        assert_eq!(summary, format!("{told} Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo."));
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_waits_for_the_tunnel_stops_when_asked_to() {
+        crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+        let (stop, stopped) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let began = Instant::now();
+        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), stopped, 1, tx);
+        let ((), ()) = tokio::join!(request, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        crate::session::KEYPER_MISSES.with(|left| left.set(0));
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     }
 
     #[tokio::test]

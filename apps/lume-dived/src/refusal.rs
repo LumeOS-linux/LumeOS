@@ -44,7 +44,7 @@ fn kind(error: &str) -> Option<Refusal> {
         (Refusal::Out, &["keyper does not answer", "connectionrefused", "econnrefused", "connection refused", "unable to connect", "can't reach"]),
         (Refusal::BrokeOff, &[
             "econnreset", "connection closed", "connection lost", "connection error", "socket hang up", "mid-response", "mid-stream",
-            "response was produced", "never arrived", "stopped arriving", "malformed",
+            "response was produced", "never arrived", "stopped arriving", "response stream was malformed",
         ]),
         (Refusal::Stumbled, &["api error: 5", "overloaded", "not your usage limit"]),
         (Refusal::Limit, &["limit"]),
@@ -76,6 +76,11 @@ pub fn of_the_account(error: &str) -> Option<String> {
 /// Whether it is worth asking once more. Never for the account, and never for one that took its time.
 pub fn may_pass(error: &str) -> bool {
     matches!(kind(error), Some(Refusal::Out | Refusal::BrokeOff | Refusal::Stumbled))
+}
+
+/// Whether the connection went while a model was at work, and not before it began.
+pub fn is_cut(error: &str) -> bool {
+    error != crate::keyper::NOT_THERE && matches!(kind(error), Some(Refusal::Out | Refusal::BrokeOff))
 }
 
 /// When the limit is over: "em 28/12, à 1h", or "à 1h" when it gives no day, for it is the next one.
@@ -217,7 +222,8 @@ mod tests {
             assert_eq!((may_pass(said), of_the_account(said).as_deref()), (true, Some(told)), "{said}");
         }
         for said in [crate::engine::NO_ANSWER, "Cancelled by user.", "API Error: 400 bad", "Claude worker exited unexpectedly", "You've hit your weekly limit"] {
-            assert!(!may_pass(said), "{said}");
+            assert!(!may_pass(said) && !is_cut(said), "{said}");
         }
+        assert!(!is_cut(crate::keyper::NOT_THERE), "nothing had begun");
     }
 }
