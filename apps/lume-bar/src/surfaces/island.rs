@@ -836,7 +836,7 @@ impl Tokens {
         if !self.drawn_anew {
             return self.ink;
         }
-        let under = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(plate, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
+        let under = glass::ENDS.map(|behind| palette::atop(plate, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
         palette::toward(self.ink, self.fg, &under, palette::SEEN)
     }
 
@@ -850,7 +850,7 @@ impl Tokens {
             let track = palette::atop(self.well, palette::atop(self.shell_bg, behind));
             [track, palette::atop(self.veil_hover, track), palette::atop(self.veil_pressed, track)]
         };
-        palette::toward(self.sec, self.fg, &[on(Color::BLACK), on(Color::WHITE)].concat(), WORDS)
+        palette::toward(self.sec, self.fg, &glass::ENDS.map(on).concat(), WORDS)
     }
 
     /// What an empty scratchpad says, on its field: as near the faint ink as it
@@ -859,7 +859,7 @@ impl Tokens {
         if !self.drawn_anew {
             return self.ter;
         }
-        let under = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(self.ctl_bg, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
+        let under = glass::ENDS.map(|behind| palette::atop(self.ctl_bg, palette::atop(self.card_bg, palette::atop(self.shell_bg, behind))));
         palette::toward(self.ter, self.fg, &under, WORDS)
     }
 
@@ -921,7 +921,7 @@ fn held_on_cards(p: Look, drawn: &palette::ControlColors) -> (Look, Option<[Colo
 }
 
 fn hold_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, Option<[Color; 2]>) {
-    let card = [Color::BLACK, Color::WHITE].map(|behind| palette::atop(p.sheet.card, palette::atop(p.card.bg, behind)));
+    let card = glass::ENDS.map(|behind| palette::atop(p.sheet.card, palette::atop(p.card.bg, behind)));
     let fg = p.fg;
     let part = |c: Color, k: f32| Color { a: c.a * k, ..c };
     // `plate` over `under`, with `over` on it.

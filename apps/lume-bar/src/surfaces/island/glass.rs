@@ -176,6 +176,10 @@ impl Handle {
     }
 }
 
+/// The two ends of what can be behind the island: what reads over both reads
+/// over anything.
+pub(crate) const ENDS: [Color; 2] = [Color::BLACK, Color::WHITE];
+
 /// What the inks beside the main one are held to: a little over
 /// [`lume_ui::palette::READS`], so that what is drawn in 8 bits is not under it.
 const READS: f64 = 4.6;
@@ -218,7 +222,7 @@ impl IslandGlass {
         use lume_ui::palette::{atop, toward};
         let on = |dark: bool, pick: fn(&crate::Look) -> Color| {
             let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
-            let under = [Color::BLACK, Color::WHITE].map(|behind| atop(sheet, behind));
+            let under = ENDS.map(|behind| atop(sheet, behind));
             toward(pick(&p), p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], READS)
         };
         let ink = |pick: fn(&crate::Look) -> Color| match self.tone {
@@ -309,7 +313,7 @@ impl IslandGlass {
                 return ink;
             }
             let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
-            let under = [Color::BLACK, Color::WHITE].map(|behind| atop(sheet, behind));
+            let under = ENDS.map(|behind| atop(sheet, behind));
             toward(ink, p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], SEEN)
         };
         match self.tone {
