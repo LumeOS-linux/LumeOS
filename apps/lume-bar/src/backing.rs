@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What the bar writes on in the `Transparent` style of the new look: the
+//! wallpaper, a flat veil over it, and the plate of an open item. Whatever the
+//! wallpaper, what the bar writes reads at [`READS`].
+//!
+//! No blur and nothing measured on screen: the picture is read from its file,
+//! once, and the veil is as strong as its worst part under the text needs.
+
+use cosmic::iced::Color;
+use lume_ui::palette::{BarColors, contrast, mix};
+use lume_ui::tokens::{self, Pair};
+
+/// The least contrast of the bar's text.
+pub const READS: f64 = 4.5;
+
+/// The veil's gradient: where, down the layer, and how much of it is left.
+pub const FALL: [(f32, f32); 4] = [(0.0, 1.0), (0.36, 0.62), (0.68, 0.22), (1.0, 0.0)];
+
+/// How much of the veil is left at `y` (0 to 1) down its layer.
+fn left_at(y: f32) -> f32 {
+    let at = FALL.windows(2).find(|w| y <= w[1].0).map(|w| w[0].1 + (w[1].1 - w[0].1) * (y - w[0].0) / (w[1].0 - w[0].0));
+    at.unwrap_or(0.0)
+}
+
+/// How much of the veil is left under the bar's text, at its foot, where it
+/// is the weakest.
+pub fn left_under_text() -> f32 {
+    left_at((crate::BAR_H + crate::FONT_PX) / 2.0 / crate::SCRIM_H)
+}
+
+/// The hardest parts of a wallpaper to read on: for the light ink, and for the
+/// dark one. All but the worst twentieth of the picture reads better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hard {
+    light: [u8; 3],
+    dark: [u8; 3],
+}
+
+impl Hard {
+    /// Of a wallpaper that cannot be read: any, white and black at once.
+    pub const ANY: Hard = Hard { light: [255; 3], dark: [0; 3] };
+
+    pub fn flat(c: [u8; 3]) -> Hard {
+        Hard { light: c, dark: c }
+    }
+
+    /// From the colours of a picture under the bar.
+    pub fn of(seen: &[[u8; 3]], bar: &Pair<BarColors>) -> Option<Hard> {
+        let hardest = |light: bool| {
+            let c = bar.get(light);
+            // As the veil leaves them: a white one hides less of a pure blue
+            // than of the gray as light as it.
+            let reads = |s: &[u8; 3]| contrast(c.ink, veiled(color(*s), c, tokens::now().bar.veil_opacity));
+            let mut all: Vec<_> = seen.iter().map(|s| (reads(s), *s)).collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            all.get(all.len() / 20).map(|(_, s)| *s)
+        };
+        Some(Hard { light: hardest(true)?, dark: hardest(false)? })
+    }
+
+    fn for_ink(&self, light: bool) -> Color {
+        color(if light { self.light } else { self.dark })
+    }
+}
+
+fn color(c: [u8; 3]) -> Color {
+    Color::from_rgb8(c[0], c[1], c[2])
+}
+
+fn veiled(wall: Color, c: &BarColors, veil: f32) -> Color {
+    mix(wall, Color { a: 1.0, ..c.veil }, veil)
+}
+
+/// The least veil that brings `c`'s ink to [`READS`] on `wall`.
+fn needed(wall: Color, c: &BarColors) -> f32 {
+    let reads = |veil: f32| contrast(c.ink, veiled(wall, c, veil)) >= READS;
+    if reads(0.0) {
+        return 0.0;
+    }
+    let (mut short, mut enough) = (0.0, 1.0);
+    for _ in 0..12 {
+        let half = (short + enough) / 2.0;
+        *(if reads(half) { &mut enough } else { &mut short }) = half;
+    }
+    enough
+}
+
+/// What the settings and the moment say of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ask {
+    /// None: a wallpaper that cannot be read.
+    pub wall: Option<Hard>,
+    /// The ink picked in Settings; None: the one that takes less veil.
+    pub ink: Option<bool>,
+    /// The veil picked, or its own, at the top of the layer; none with it off.
+    pub floor: f32,
+    /// Light ink with nothing to choose by, on a dark theme.
+    pub theme_dark: bool,
+}
+
+/// What the bar writes with, and on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Backing {
+    /// In light ink.
+    pub light: bool,
+    /// How strong the veil is at the top of its layer.
+    pub veil: f32,
+    /// The plate of an item with its card open.
+    pub on: Color,
+}
+
+impl Ask {
+    /// `now`: the ink it is in, kept when both take the same veil.
+    pub fn answer(&self, bar: &Pair<BarColors>, now: bool) -> Backing {
+        let wall = self.wall.unwrap_or(Hard::ANY);
+        let need = |light: bool| needed(wall.for_ink(light), bar.get(light));
+        let light = self.ink.unwrap_or_else(|| {
+            if self.wall.is_none() {
+                return self.theme_dark;
+            }
+            let (l, d) = (need(true), need(false));
+            if l == d { now } else { l < d }
+        });
+        let c = bar.get(light);
+        let left = left_under_text();
+        let veil = self.floor.max(need(light) / left).min(1.0);
+        // The plate too: in the veil's colour where the ink's would be too
+        // near the ink.
+        let under = veiled(wall.for_ink(light), c, veil * left);
+        let plate = Color { a: 1.0, ..c.on };
+        let on = if contrast(c.ink, mix(under, plate, c.on.a)) >= READS { c.on } else { Color { a: c.on.a, ..c.veil } };
+        Backing { light, veil, on }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar() -> Pair<BarColors> {
+        crate::Look::new(false, Color::BLACK, 1.0).bar
+    }
+
+    fn ask(wall: Option<Hard>) -> Ask {
+        Ask { wall, ink: None, floor: tokens::now().bar.veil_opacity, theme_dark: false }
+    }
+
+    /// Reads on every colour of `seen`, open or not.
+    fn reads(seen: &[[u8; 3]], b: &Backing, what: &str) {
+        let pair = bar();
+        let c = pair.get(b.light);
+        for s in seen {
+            let under = veiled(color(*s), c, b.veil * left_under_text());
+            let open = mix(under, Color { a: 1.0, ..b.on }, b.on.a);
+            for (state, ground) in [("at rest", under), ("open", open)] {
+                let r = contrast(c.ink, ground);
+                assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
+            }
+        }
+    }
+
+    fn colors() -> Vec<[u8; 3]> {
+        let steps = [0, 64, 128, 192, 255];
+        let grays = (0..=255).map(|v| [v; 3]);
+        grays.chain(steps.iter().flat_map(|r| steps.iter().flat_map(move |g| steps.iter().map(move |b| [*r, *g, *b])))).collect()
+    }
+
+    /// Whatever the wallpaper, the veil on or off, and the ink picked or not.
+    #[test]
+    fn the_bar_reads_on_any_flat_wallpaper() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for s in colors() {
+            let wall = Hard::of(&[s], &bar());
+            assert_eq!(wall, Some(Hard::flat(s)));
+            for floor in [0.0, tokens::now().bar.veil_opacity, 0.75] {
+                for ink in [None, Some(true), Some(false)] {
+                    let b = Ask { floor, ink, ..ask(wall) }.answer(&bar(), false);
+                    assert!(b.veil >= floor && ink.is_none_or(|i| i == b.light));
+                    reads(&[s], &b, "flat");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bar_reads_on_a_wallpaper_half_black_half_white_and_on_one_it_cannot_read() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        let halves: Vec<[u8; 3]> = (0..100).map(|i| if i < 50 { [0; 3] } else { [255; 3] }).collect();
+        let wall = Hard::of(&halves, &bar());
+        assert_eq!(wall, Some(Hard::ANY));
+        for floor in [0.0, tokens::now().bar.veil_opacity] {
+            reads(&halves, &Ask { floor, ..ask(wall) }.answer(&bar(), false), "halves");
+            for theme_dark in [false, true] {
+                let b = Ask { floor, theme_dark, ..ask(None) }.answer(&bar(), !theme_dark);
+                assert_eq!(b.light, theme_dark, "the theme says, with nothing to read");
+                reads(&halves, &b, "unread");
+            }
+        }
+    }
+
+    /// On its own dark and light wallpapers the veil is the drawing's, and an
+    /// open item keeps the plate of the ink's colour.
+    #[test]
+    fn where_it_reads_already_nothing_is_added() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for (v, light) in [(20, true), (240, false)] {
+            let b = ask(Some(Hard::flat([v; 3]))).answer(&bar(), !light);
+            assert_eq!((b.light, b.veil), (light, tokens::now().bar.veil_opacity));
+            assert_eq!(b.on, bar().get(light).on);
+            assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, 0.0);
+        }
+    }
+
+    /// A few pixels of another colour (a star, a lamp) say nothing.
+    #[test]
+    fn the_worst_twentieth_is_let_go() {
+        let mut night = vec![[10u8; 3]; 97];
+        night.extend([[255; 3]; 3]);
+        assert_eq!(Hard::of(&night, &bar()).map(|h| h.light), Some([10; 3]));
+        assert_eq!(Hard::of(&[], &bar()), None);
+    }
+
+    #[test]
+    fn the_veil_falls_as_drawn() {
+        assert_eq!([0.0, 0.36, 0.68, 1.0].map(left_at), [1.0, 0.62, 0.22, 0.0]);
+        let foot = left_under_text();
+        assert!(foot > 0.62 && foot < 0.8, "{foot}");
+    }
+}

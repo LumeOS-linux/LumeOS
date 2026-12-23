@@ -406,6 +406,12 @@ pub struct TopbarConfig {
     pub notification_width: f32,
 }
 
+/// Whether the veil over the wallpaper is on until Settings says, which is to
+/// read the same.
+fn veil_on() -> bool {
+    surfaces::kit::nevoa()
+}
+
 impl Default for TopbarConfig {
     fn default() -> Self {
         Self {
@@ -420,7 +426,7 @@ impl Default for TopbarConfig {
             island_orbs: OrbLayout::default(),
             island_modules: IslandModules::default(),
             topbar_tahoe_ink: TahoeInk::Auto,
-            topbar_tahoe_scrim: false,
+            topbar_tahoe_scrim: veil_on(),
             topbar_tahoe_scrim_opacity: tokens::now().bar.veil_opacity,
             topbar_border: true,
             topbar_radius: 11.0,
@@ -496,7 +502,7 @@ impl TopbarConfig {
                 .and_then(|x| x.as_str())
                 .map(TahoeInk::parse)
                 .unwrap_or_default(),
-            topbar_tahoe_scrim: flag("topbar_tahoe_scrim", false),
+            topbar_tahoe_scrim: flag("topbar_tahoe_scrim", veil_on()),
             topbar_tahoe_scrim_opacity: num("topbar_tahoe_scrim_opacity", tokens::now().bar.veil_opacity, 0.04, 0.75),
             topbar_border: flag("topbar_border", true),
             topbar_radius: num("topbar_radius", 11.0, 6.0, 16.0),
@@ -2753,12 +2759,12 @@ pub(crate) fn item_veil<'a>(look: &Look, item: impl Into<Element<'a, Msg>>) -> c
 }
 
 /// `item` lit for as long as what it opened is there (the new look's; today's
-/// token for it is clear).
-pub(crate) fn lit<'a>(s: &Ctx<'_>, seg: Seg, item: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
+/// token for it is clear), and by that plate alone, also under the pointer.
+pub(crate) fn lit<'a>(s: &Ctx<'_>, seg: Seg, item: crate::hover::Veil<'a, Msg>) -> Element<'a, Msg> {
     let on = seg.surface().is_some_and(|name| s.open.contains(&name));
     let plate = s.look.bar.get(s.look.dark).on;
     let plate = if on { plate } else { Color { a: 0.0, ..plate } };
-    container(item).class(crate::fill(plate, tokens::now().bar.item_radius)).into()
+    container(item.unless(plate.a > 0.0)).class(crate::fill(plate, tokens::now().bar.item_radius)).into()
 }
 
 /// Whatever popover is open closes (main owns them).
