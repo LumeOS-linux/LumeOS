@@ -107,6 +107,10 @@ impl Media {
     /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
     /// otherwise the nearest keyframe (fast, for scrubbing).
     pub fn seek(&mut self, secs: f64, exact: bool) {
+        // From the end to the end: it is over still, and playing starts it over.
+        if self.video.eos() && at_end(secs, self.duration()) {
+            return;
+        }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
         if let Err(err) = self.video.seek(to, exact) {
             log::warn!("seek to {secs:.2}s failed: {err}");
@@ -206,6 +210,12 @@ impl Media {
     }
 }
 
+/// Whether nothing is left to be seen from `secs` on: a frame before the end
+/// is not it.
+fn at_end(secs: f64, duration: f64) -> bool {
+    secs > 0.0 && secs >= duration - 0.001
+}
+
 impl Drop for Media {
     fn drop(&mut self) {
         // Upstream pauses before dropping: the pipeline's teardown is quicker
@@ -226,4 +236,19 @@ fn language_name(code: &str) -> Option<String> {
         std::ffi::CStr::from_ptr(ptr)
     };
     name.to_str().ok().map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::at_end;
+
+    #[test]
+    fn the_end_is_where_nothing_is_left() {
+        assert!(at_end(525.0, 525.0) && at_end(530.0, 525.0));
+        // The frame before, as `step_back` asks for it.
+        for fps in [24.0, 30.0, 120.0, 240.0] {
+            assert!(!at_end(525.0 - 1.0 / fps - 0.001, 525.0), "{fps}");
+        }
+        assert!(!at_end(520.0, 525.0) && !at_end(0.0, 0.1) && !at_end(0.0, 0.0));
+    }
 }
