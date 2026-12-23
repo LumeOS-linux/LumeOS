@@ -1056,8 +1056,9 @@ impl Application for GreeterApp {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape), ..
                 }) => Some(Message::ClearInput),
-                // Left by the field and the buttons: only the question listens.
-                Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) if status == event::Status::Ignored => {
+                // Left by the field and the buttons: only the question listens. Not to a key still held
+                // from before: it would answer at once.
+                Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: false, .. }) if status == event::Status::Ignored => {
                     ask::key(&key).map(Message::AskKey)
                 }
                 _ => None,

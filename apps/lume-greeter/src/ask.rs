@@ -33,6 +33,8 @@ pub fn key(key: &keyboard::Key) -> Option<Key> {
     match key {
         keyboard::Key::Named(Named::Tab | Named::ArrowLeft | Named::ArrowRight) => Some(Key::Other),
         keyboard::Key::Named(Named::Enter | Named::Space) => Some(Key::Press),
+        // What the space bar is on Wayland.
+        keyboard::Key::Character(c) if c == " " => Some(Key::Press),
         _ => None,
     }
 }
@@ -40,9 +42,10 @@ pub fn key(key: &keyboard::Key) -> Option<Key> {
 impl Ask {
     /// `who` by their logins; empty when that could not be told.
     pub fn new(action: PowerAction, who: Vec<String>, users: &[UserEntry]) -> Ask {
+        // Only the names this screen shows anyway: not root's, over ssh.
         let full = |login: &String| {
             let known = users.iter().find(|u| u.username == *login);
-            known.map_or_else(|| login.clone(), |u| u.display_name.clone())
+            known.map_or("Somebody", |u| u.display_name.as_str())
         };
         let why = match who.as_slice() {
             [] => "Somebody may still be signed in. Unsaved work will be lost.".to_string(),
@@ -92,7 +95,7 @@ mod tests {
     #[test]
     fn it_says_who_would_lose_their_work() {
         assert_eq!(asked(&["ana"]).why, "Ana Braga is still signed in. Unsaved work will be lost.");
-        assert_eq!(asked(&["rui"]).why, "rui is still signed in. Unsaved work will be lost.");
+        assert_eq!(asked(&["rui"]).why, "Somebody is still signed in. Unsaved work will be lost.");
         assert_eq!(asked(&["ana", "rui"]).why, "2 people are still signed in. Unsaved work will be lost.");
         assert_eq!(asked(&[]).why, "Somebody may still be signed in. Unsaved work will be lost.");
     }
@@ -107,5 +110,7 @@ mod tests {
         assert_eq!(ask.pressed(press(Named::ArrowLeft).unwrap()), None);
         assert_eq!(ask.pressed(press(Named::Space).unwrap()), Some(false));
         assert_eq!(press(Named::F3), None);
+        assert_eq!(key(&keyboard::Key::Character(" ".into())), Some(Key::Press));
+        assert_eq!(key(&keyboard::Key::Character("a".into())), None);
     }
 }
