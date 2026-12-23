@@ -6445,15 +6445,18 @@ pub(crate) mod tests {
                         }
                         assert_eq!(desk.lock().unwrap().acted.len(), 1 + usize::from(second_goes), "{asked}");
                     }
-                    // and the keys that close
-                    let close = [json!({ "type": "key_combo", "keys": ["ctrl", "w"] })];
-                    asks_for(&shared, "fecha o editor sem salvar").await;
-                    later(&shared).await;
-                    assert_eq!(run_at(&shared, &close).await.error, None);
+                    // and the keys that close, by the word of the user: those of a model are asked about each time
+                    let close = async || {
+                        let ops = [DiveInputOp::KeyCombo { keys: vec!["ctrl".into(), "w".into()] }];
+                        said_by_user(dispatch_ops(&shared, &ops)).await
+                    };
+                    asks_for(&shared, "fecha a aba sem salvar").await;
+                    assert_eq!(close().await.err(), None);
                     let sent = desk.lock().unwrap().sent.len();
-                    later(&shared).await;
-                    let (report, _) = tokio::join!(run_at(&shared, &close), user(&mut hud, vec![(false, nothing())]));
-                    assert_eq!((report.error.as_deref(), desk.lock().unwrap().sent.len()), (Some(confirm::SAID_NO), sent));
+                    assert!(close().await.unwrap_err().contains("closes something"));
+                    assert_eq!(desk.lock().unwrap().sent.len(), sent);
+                    asks_for(&shared, "fecha tudo sem salvar").await;
+                    assert_eq!((close().await.err(), close().await.err()), (None, None));
                 });
             }
 
