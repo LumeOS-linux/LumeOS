@@ -167,7 +167,9 @@ pub fn bar<'a, M: Clone + 'static>(look: &Palette, live: bool, on: impl Fn(Tool)
     ];
     if live {
         let phone = |bytes, name, tool| key(bytes, name, square, own, &inked, on(tool));
-        let rule = inked.card.divider;
+        // See-through, as a menu's: a card's is opaque, and over what is behind the glass it is
+        // lost or stands out.
+        let rule = inked.control.line;
         let rule = container(widget::Space::new().width(RULE.width).height(RULE.height)).class(
             cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                 background: Some(Background::Color(rule)),

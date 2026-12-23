@@ -345,6 +345,9 @@ pub struct PictureColors {
     pub plate: Color,
     pub button: Color,
     pub ink: Color,
+    /// Under what is chosen on the wallpaper, and the line round it.
+    pub chosen: Color,
+    pub chosen_line: Color,
 }
 
 /// On the bar, over the wallpaper.
@@ -611,6 +614,8 @@ impl Palette {
                 plate: paint(values.picture.plate),
                 button: paint(values.picture.button),
                 ink: paint(values.picture.ink),
+                chosen: paint(values.picture.chosen),
+                chosen_line: paint(values.picture.chosen_line),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
@@ -1728,6 +1733,10 @@ impl Palette {
             pressed: p.button_pressed,
             fill: g.hover,
             fill_2: g.pressed,
+            row_on: p.button,
+            row_on_hover: p.button_hover,
+            row_on_pressed: p.button_pressed,
+            thumb: p.button,
             ink_3: g.fg_subtle,
             danger_solid: red(self.control.danger_solid, self.button, p.button),
             danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
@@ -1877,6 +1886,11 @@ mod popup_material {
     /// At the factory's opacity none has to go that far.
     #[test]
     fn in_nevoa_every_ink_of_a_popup_reads_over_what_may_be_behind() {
+        // How dark and how light a sheet may get is agreed with lume-comp, and
+        // is of the set both were built with.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
         let behind = [0xFFFFFF, 0x000000, 0xB0522D, 0x2D5FB0, 0xE8C070, 0x808080_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
         for dark in [false, true] {

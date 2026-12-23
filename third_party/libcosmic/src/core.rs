@@ -33,6 +33,9 @@ pub struct Window {
     pub content_container: bool,
     pub context_is_overlay: bool,
     pub sharp_corners: bool,
+    /// lume: whether the main window draws a line around itself, in a pixel of
+    /// its own. Not needed where the compositor draws one.
+    pub frame: bool,
     /// lume: the main window's own corners, in place of the theme's.
     #[cfg(wayland_platform)]
     pub corner_radius: Option<iced_runtime::platform_specific::wayland::CornerRadius>,
@@ -46,6 +49,15 @@ pub struct Window {
     pub border_padding: Option<u16>,
     height: f32,
     width: f32,
+}
+
+impl Window {
+    /// lume: how thick the line around the main window's content is, and so
+    /// how far from the window's edge the content starts.
+    #[must_use]
+    pub fn frame_width(&self) -> u16 {
+        u16::from(self.frame && !self.is_maximized)
+    }
 }
 
 #[bitflags]
@@ -167,6 +179,7 @@ impl Default for Core {
                 content_container: true,
                 context_is_overlay: true,
                 sharp_corners: false,
+                frame: true,
                 #[cfg(wayland_platform)]
                 corner_radius: None,
                 show_context: false,
