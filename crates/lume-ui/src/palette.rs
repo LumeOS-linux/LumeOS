@@ -1841,6 +1841,8 @@ mod popup_material {
                 let look = p.with_popup_material(Some(0.7)).popup_look_of(&nevoa, p.popup_tone());
                 assert!((look.card.bg.a - 0.7).abs() < 1e-6 && look.glass.is_some());
                 assert!((s.under_material(Some(0.7)).bg.a - 0.7).abs() < 1e-6);
+                // What is not a card stays with the shell: the top bar.
+                assert_eq!(p.panel.a, shell, "{shell}");
                 // Today's, as it was.
                 let p = today(dark, accent(), shell, true);
                 assert_eq!(p.card.bg.a, popup_alpha(shell, true), "{shell}");
