@@ -82,7 +82,7 @@ const TABS_GAP: f32 = 12.0;
 const SEARCH_W: f32 = 175.0;
 const ACTION_GLYPH: f32 = 14.5;
 /// What holds a dialog: the keyboard goes round its buttons and no others.
-const DIALOG: widget::Id = widget::Id::new("dialog");
+const DIALOG: &str = "dialog";
 /// The window opens on numbers this old at most, or on none.
 const STALE: Duration = Duration::from_secs(5);
 
@@ -406,7 +406,7 @@ impl cosmic::Application for App {
         if let Some(dialog) = &self.dialog {
             let says =
                 over::Says { cancel: Message::CloseDialog, quit: Message::Quit(false), force: Message::Quit(true) };
-            let card = container(over::dialog(dialog, &self.icons, look, says)).id(DIALOG);
+            let card = container(over::dialog(dialog, &self.icons, look, says)).id(widget::Id::new(DIALOG));
             // Nothing under it is to be pressed or scrolled.
             layers.push(if look.nevoa {
                 shell::dialog::scrim(card, None, look.palette)
@@ -1217,9 +1217,9 @@ fn key_pressed(key: &Pressed, modifiers: keyboard::Modifiers, repeat: bool, text
 fn focus_in_dialog(by: isize) -> Task<Message> {
     use iced::advanced::widget::operation::{focusable, scoped};
     if by < 0 {
-        iced::runtime::task::widget(scoped(DIALOG, focusable::focus_previous()))
+        iced::runtime::task::widget(scoped(widget::Id::new(DIALOG), focusable::focus_previous()))
     } else {
-        iced::runtime::task::widget(scoped(DIALOG, focusable::focus_next()))
+        iced::runtime::task::widget(scoped(widget::Id::new(DIALOG), focusable::focus_next()))
     }
 }
 
