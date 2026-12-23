@@ -16,7 +16,7 @@ use crate::palette::{Palette, Place, SEEN};
 use crate::relief::Relief;
 use crate::shell::faint::faint;
 use crate::shell::lift::Lift;
-use crate::shell::{button, row, sheet, stop};
+use crate::shell::{button, hand, row, sheet, stop};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -265,7 +265,9 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
 
     /// The line lit, by its place in the list: where the keyboard is, or the
     /// one whose menu is open. The one under the pointer is lit too, unless
-    /// it is told to the program ([`Menu::on_pointer`]): then no other is.
+    /// it is told to the program ([`Menu::on_pointer`]): then no other is. While
+    /// Tab or an arrow has the keyboard on a line, that one is, and not the
+    /// one under a pointer that is still.
     #[must_use]
     pub fn lit(mut self, line: Option<usize>) -> Self {
         self.lit = line;
@@ -312,6 +314,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let told = on_pointer.is_some();
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
         let lines = self.lines;
+        let takes: Vec<bool> = lines.iter().map(Line::takes).collect();
         sheet::sheet(self.palette, |p| {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
                 let lit = on == Some(i);
@@ -331,6 +334,8 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
                 }
             });
             let rows: Element<'a, M> = widget::column::with_children(rows.collect::<Vec<Element<'a, M>>>()).into();
+            // Where the program says it, it says of the keyboard, too.
+            let rows = if p.nevoa && !told { hand::hand(rows, takes) } else { rows };
             let rows = match most {
                 Some(most) => {
                     let rows = widget::scrollable(rows);
