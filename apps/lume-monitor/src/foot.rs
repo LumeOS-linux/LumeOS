@@ -197,7 +197,8 @@ pub fn swatch<'a, M: 'a>(color: Color) -> Element<'a, M> {
 
 fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: Length, look: &Look) -> Element<'a, M> {
     let plate = container(content).padding([10.0, 12.5]).width(Length::Fill).height(Length::Fill);
-    container(relief(plate, look.card(), RADIUS)).width(width).height(Length::Fill).into()
+    let radius = if look.nevoa { lume_ui::tokens::now().sheet.card_radius } else { RADIUS };
+    container(relief(plate, look.card(), radius)).width(width).height(Length::Fill).into()
 }
 
 /// A card's title and, at its right, what it says of its graph.
@@ -279,7 +280,7 @@ fn parts<'a, M: 'a>(s: &System, look: &Look) -> Element<'a, M> {
     if rest > 0 {
         bar.push(Space::new().width(Length::FillPortion(rest)).into());
     }
-    let track = look.track;
+    let track = look.empty;
     let bar = container(widget::row::with_children(bar).spacing(1.25))
         .width(Length::Fill)
         .height(BAR)
@@ -290,7 +291,7 @@ fn parts<'a, M: 'a>(s: &System, look: &Look) -> Element<'a, M> {
         })));
     let part = |(name, v, color): (&'static str, u64, Color)| -> Fact<'a> { (name, fmt::bytes(v), Some(color)) };
     let left = vec![part(list[0]), part(list[2]), part(list[4])];
-    let right = vec![part(list[1]), part(list[3]), part(("Available", m.available, look.track))];
+    let right = vec![part(list[1]), part(list[3]), part(("Available", m.available, look.empty))];
     let legend = widget::row::with_children(vec![facts(left, false, look), facts(right, false, look)]).spacing(20);
     let body = widget::column::with_children(vec![
         heading("What is using it", Vec::new(), look),
@@ -501,6 +502,8 @@ fn sentence(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use lume_ui::palette::Palette;
+
     use super::*;
 
     fn system(at: f64) -> System {
@@ -509,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_graph_tells_what_was_at_the_pointer() {
-        let look = Look::new(true, Color::WHITE);
+        let look = Look::new(Palette::new(true, Color::WHITE, 1.0), true);
         let mut h = History::default();
         h.push(&system(100.0));
         h.push(&system(102.0));
@@ -530,7 +533,7 @@ mod tests {
 
     #[test]
     fn pressure_has_words() {
-        let look = Look::new(false, Color::WHITE);
+        let look = Look::new(Palette::new(false, Color::WHITE, 1.0), true);
         assert_eq!([0.0, 12.0, 50.0].map(|p| pressure(p, &look).0), ["Normal", "Elevated", "High"]);
     }
 }

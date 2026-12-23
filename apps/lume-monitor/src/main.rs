@@ -31,6 +31,7 @@ mod grid;
 mod icons;
 mod link;
 mod look;
+mod nevoa;
 mod over;
 mod table;
 mod text;
@@ -55,7 +56,8 @@ use lume_shell_core::proctable::{self, Id, Sample, What};
 use lume_shell_core::{hypr, procmon};
 use lume_ui::palette::Palette;
 use lume_ui::symbol::sym;
-use lume_ui::{glass, lights, sidebar, unified, virtual_list};
+use lume_ui::window_state::Mode;
+use lume_ui::{glass, lights, shell, sidebar, unified, virtual_list};
 
 use link::Verb;
 use look::Look;
@@ -78,6 +80,7 @@ const TITLE_X: f32 = 103.0;
 const ACTIONS_X: f32 = 209.0;
 const TABS_GAP: f32 = 12.0;
 const SEARCH_W: f32 = 175.0;
+const ACTION_GLYPH: f32 = 14.5;
 /// The window opens on numbers this old at most, or on none.
 const STALE: Duration = Duration::from_secs(5);
 
@@ -182,7 +185,7 @@ enum Message {
     Awake(Option<HashSet<u32>>),
     WarmEnd(u64),
     Focus(window::Id, bool),
-    Fullscreen(window::Id, bool),
+    Mode(window::Id, Mode),
     Resized(window::Id, Size),
     Scale(window::Id, f32),
     CloseRequested(window::Id),
@@ -250,6 +253,8 @@ struct App {
     size: Size,
     scale: f32,
     focused: bool,
+    /// As the compositor last said of it.
+    mode: Mode,
     /// False while minimized or on another desktop: the sampler is paused.
     seen: bool,
     warm_gen: u64,
@@ -284,7 +289,7 @@ impl cosmic::Application for App {
     fn init(core: Core, flags: Flags) -> (Self, Task<Message>) {
         let mut app = App {
             core,
-            look: look_of(&lume_ui::theme::current()),
+            look: Look::new(lume_ui::theme::current(), false),
             material: glass::Material::current(),
             lights: lights::State::default(),
             table: Table::default(),
@@ -300,6 +305,7 @@ impl cosmic::Application for App {
             size: SIZE,
             scale: 1.0,
             focused: false,
+            mode: Mode::default(),
             seen: true,
             warm_gen: 0,
             menu: None,
@@ -338,9 +344,11 @@ impl cosmic::Application for App {
         if self.win != Some(id) {
             return Space::new().into();
         }
-        // With the frame that draws the strip.
-        sidebar::declare_top(id, self.strip_height(), self.focused);
         let look = &self.look;
+        // With the frame that draws the strip. The new look's is solid.
+        if !look.nevoa {
+            sidebar::declare_top(id, self.strip_height(), self.focused);
+        }
         let says = grid::Says {
             select: |k| Message::Select(Some(k)),
             open: |k| Message::Details(Some(k)),
@@ -367,7 +375,8 @@ impl cosmic::Application for App {
             .width(Length::Fill)
             .height(Length::Fill)
             .class(foot::fill(look.bg));
-        let page = widget::column::with_children(vec![self.strip(), body.into()]);
+        let strip = if look.nevoa { self.bar() } else { self.strip() };
+        let page = widget::column::with_children(vec![strip, shell::window::page(body, false, &look.palette)]);
         let mut layers: Vec<Element<'_, Message>> = vec![page.into()];
         if let Some(hover) = self.hover
             && self.dialog.is_none()
@@ -376,21 +385,28 @@ impl cosmic::Application for App {
             layers.push(over::tip(hover.point(), lines, note, self.size.width, look));
         }
         if let Some(lit) = self.menu {
-            let menu = over::menu(self.table.scope, lit, look, Message::Scope, Message::MenuLit);
+            let (menu, x, y) = if look.nevoa {
+                let (x, y) = nevoa::MENU_AT;
+                (nevoa::scopes(self.table.scope, over::MENU_W, look), x, y)
+            } else {
+                let menu = over::menu(self.table.scope, lit, look, Message::Scope, Message::MenuLit);
+                (menu, TITLE_X - 8.0, 46.0)
+            };
             let away = mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Message::Menu(false));
             layers.push(away.into());
-            layers.push(pin(menu).x(TITLE_X - 8.0).y(46.0).into());
+            layers.push(pin(menu).x(x).y(y).into());
         }
         if let Some(dialog) = &self.dialog {
             let says =
                 over::Says { cancel: Message::CloseDialog, quit: Message::Quit(false), force: Message::Quit(true) };
             let card = over::dialog(dialog, &self.icons, look, says);
-            let veil = container(card)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
-                .class(foot::fill(Color::from_rgba(0.0, 0.0, 0.0, 0.18)));
             // Nothing under it is to be pressed or scrolled.
-            layers.push(iced::widget::opaque(veil));
+            layers.push(if look.nevoa {
+                shell::dialog::scrim(card, None, look.palette)
+            } else {
+                let veil = container(card).center_x(Length::Fill).center_y(Length::Fill);
+                iced::widget::opaque(veil.class(foot::fill(Color::from_rgba(0.0, 0.0, 0.0, 0.18))))
+            });
         }
         stack(layers).into()
     }
@@ -438,12 +454,14 @@ impl cosmic::Application for App {
             Message::Focus(id, focused) => {
                 if self.win == Some(id) {
                     self.focused = focused;
+                    self.look.focused = focused;
                     self.lights.update(lights::Event::Focus(focused));
                 }
             }
-            Message::Fullscreen(id, on) => {
+            Message::Mode(id, mode) => {
                 if self.win == Some(id) {
-                    sidebar::set_fullscreen(on);
+                    self.mode = mode;
+                    sidebar::set_fullscreen(mode.fullscreen);
                 }
             }
             Message::Resized(id, size) => {
@@ -658,22 +676,12 @@ impl App {
         let lights = container(lights::view(self.lights, look.dark, Message::Lights))
             .width(TITLE_X)
             .padding(Padding { left: lights::LEFT, ..Padding::ZERO });
-        let scoped = self.table.tab != Tab::Network;
-        let sub = if scoped { self.table.scope.label() } else { "Interfaces" };
-        let mut under: Vec<Element<'_, Message>> = vec![text::label(sub, 11.0, Weight::Normal, look.sub).into()];
-        if scoped {
-            under.push(text::glyph(sym::CHEVRON_DOWN, 7.5, Weight::Semibold, look.sub).into());
-        }
-        let under = widget::row::with_children(under).spacing(4).height(14).align_y(Alignment::Center);
-        let title = container(text::label("Monitor", 14.0, Weight::Semibold, look.fg)).height(18).align_y(Alignment::Center);
-        let title = container(widget::column::with_children(vec![title.into(), under.into()])).width(ACTIONS_X - TITLE_X);
-        let title: Element<'_, Message> =
-            if scoped { mouse_area(title).on_press(Message::Menu(self.menu.is_none())).into() } else { title.into() };
+        let title = self.title(Length::Fixed(ACTIONS_X - TITLE_X));
 
         let target = self.table.target();
         let action = |glyph, on: Option<Message>| {
             let color = if on.is_some() { look.fg } else { Color { a: 0.35, ..look.fg } };
-            let glyph = container(text::glyph(glyph, 14.5, Weight::Medium, color)).center_x(Length::Fixed(20.0));
+            let glyph = container(text::glyph(glyph, ACTION_GLYPH, Weight::Medium, color)).center_x(Length::Fixed(20.0));
             glass::button(glyph, on, glass)
         };
         let free = target.as_ref().is_some_and(|t| t.guard.is_free());
@@ -721,12 +729,66 @@ impl App {
         unified::strip(strip, Message::Drag, Message::Zoom)
     }
 
+    /// The window's name over what the table shows, which opens its menu.
+    fn title(&self, width: Length) -> Element<'_, Message> {
+        let look = &self.look;
+        let size = if look.nevoa { nevoa::row_size() } else { 14.0 };
+        let ink = if look.nevoa && !self.focused { look.sub } else { look.fg };
+        let scoped = self.table.tab != Tab::Network;
+        let sub = if scoped { self.table.scope.label() } else { "Interfaces" };
+        let mut under: Vec<Element<'_, Message>> = vec![text::label(sub, 11.0, Weight::Normal, look.sub).into()];
+        if scoped {
+            under.push(text::glyph(sym::CHEVRON_DOWN, 7.5, Weight::Semibold, look.sub).into());
+        }
+        let under = widget::row::with_children(under).spacing(4).height(14).align_y(Alignment::Center);
+        let title = container(text::label("Monitor", size, Weight::Semibold, ink)).height(18).align_y(Alignment::Center);
+        let title = container(widget::column::with_children(vec![title.into(), under.into()])).width(width);
+        if scoped { mouse_area(title).on_press(Message::Menu(self.menu.is_none())).into() } else { title.into() }
+    }
+
+    /// The new look's: the window's menu at the left and its buttons at the
+    /// right, and this app's controls between them with no capsule.
+    fn bar(&self) -> Element<'_, Message> {
+        let look = &self.look;
+        let target = self.table.target();
+        let action = |glyph, on: Option<Message>| {
+            let ink = nevoa::action_ink(on.is_some(), look);
+            nevoa::action(text::glyph(glyph, ACTION_GLYPH, Weight::Medium, ink), on, look)
+        };
+        let free = target.as_ref().is_some_and(|t| t.guard.is_free());
+        let actions = [
+            action(sym::XMARK_OCTAGON, free.then_some(Message::AskQuit)),
+            action(sym::INFO_CIRCLE, target.is_some().then_some(Message::Details(None))),
+        ];
+        let tabs = Tab::ALL.map(|tab| (tab.label().into(), tab == self.table.tab, Message::Tab(tab)));
+        let tabs = shell::segmented::segmented(tabs.into(), look.palette).view();
+        let search = nevoa::search(self.search_row(), self.searching, nevoa::search_width(self.size.width), look);
+        let search = mouse_area(search).on_press(Message::FocusSearch).into();
+        nevoa::bar(self.lights, self.mode.maximized, look, self.title(Length::Fill), actions, tabs, search)
+    }
+
     fn strip_height(&self) -> f32 {
         grid::snap(unified::STRIP_H, self.scale)
     }
 
     fn search(&self, glass: glass::Look) -> Element<'_, Message> {
+        let pad = glass::CAPSULE_PAD;
+        let field = container(self.search_row()).width(SEARCH_W - 2.0 * pad).padding([0.0, 9.0 - pad]);
+        let mut glass = glass;
+        if self.searching {
+            glass.edge = Some(self.look.accent);
+        }
+        mouse_area(glass::capsule(field, glass)).on_press(Message::FocusSearch).into()
+    }
+
+    /// The magnifier and what is typed.
+    fn search_row(&self) -> Element<'_, Message> {
         let look = self.look;
+        let (size, on_selected, selected) = if look.nevoa {
+            (lume_ui::text::px(nevoa::row_size()), look.on_accent, look.accent)
+        } else {
+            (12.5, look.fg, Color { a: 0.35, ..look.accent })
+        };
         let style = move |_: &cosmic::Theme| widget::text_input::Appearance {
             background: Color::TRANSPARENT.into(),
             border_radius: 0.0.into(),
@@ -735,17 +797,17 @@ impl App {
             border_color: Color::TRANSPARENT,
             label_color: look.sub,
             placeholder_color: look.sub,
-            selected_text_color: look.fg,
+            selected_text_color: on_selected,
             icon_color: None,
             text_color: Some(look.fg),
-            selected_fill: Color { a: 0.35, ..look.accent },
+            selected_fill: selected,
         };
         let input = widget::text_input::inline_input("Search", self.table.query.as_str())
             .id(self.search_id.clone())
             .on_input(Message::Search)
             .on_focus(Message::SearchFocus(true))
             .on_unfocus(Message::SearchFocus(false))
-            .size(12.5)
+            .size(size)
             .font(cosmic::font::default())
             .style(cosmic::style::TextInput::Custom {
                 active: Box::new(style),
@@ -756,19 +818,13 @@ impl App {
             })
             .padding(0)
             .width(Length::Fill);
-        let row = widget::row::with_children(vec![
+        widget::row::with_children(vec![
             text::glyph(sym::MAGNIFYINGGLASS, 12.5, Weight::Medium, look.sub).into(),
             input.into(),
         ])
         .spacing(6)
-        .align_y(Alignment::Center);
-        let pad = glass::CAPSULE_PAD;
-        let field = container(row).width(SEARCH_W - 2.0 * pad).padding([0.0, 9.0 - pad]);
-        let mut glass = glass;
-        if self.searching {
-            glass.edge = Some(look.accent);
-        }
-        mouse_area(glass::capsule(field, glass)).on_press(Message::FocusSearch).into()
+        .align_y(Alignment::Center)
+        .into()
     }
 
     /// Shows the window, or raises it when it is up but not in use.
@@ -802,6 +858,7 @@ impl App {
         self.seen = true;
         self.lights = lights::State::default();
         link::SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.mode = Mode::default();
         sidebar::set_fullscreen(false);
         self.dress(&lume_ui::theme::current());
         if self.sampler.is_none() && self.read_at.is_none_or(|at| at.elapsed() > STALE) {
@@ -850,7 +907,7 @@ impl App {
     }
 
     fn dress(&mut self, palette: &Palette) {
-        self.look = look_of(palette);
+        self.look = Look::new(*palette, self.focused);
         self.material = glass::Material::current();
         sidebar::reload();
     }
@@ -1042,10 +1099,6 @@ fn owner(pid: i64, ids: &[Id]) -> Option<Id> {
     ids.iter().copied().find(|id| i64::from(id.pid) == pid)
 }
 
-fn look_of(palette: &Palette) -> Look {
-    Look::new(palette.dark, palette.accent)
-}
-
 /// Brings the window that is up to the desktop looked at, in front and focused.
 async fn raise() {
     if !hypr::is_lume_comp() {
@@ -1137,7 +1190,10 @@ fn window_events() -> Subscription<Message> {
                 _ => None,
             }
         }
-        ev => sidebar::fullscreen_event(&ev).map(|on| Message::Fullscreen(id, on)),
+        IcedEvent::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+            event::wayland::WindowEvent::WindowState(state),
+        ))) => Some(Message::Mode(id, Mode::from_state(state))),
+        _ => None,
     })
 }
 

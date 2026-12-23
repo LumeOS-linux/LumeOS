@@ -10,14 +10,15 @@ use cosmic::iced::font::Weight;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point};
 use cosmic::widget::{self, Space, container, mouse_area};
 use lume_ui::relief::relief;
+use lume_ui::shell::button::Kind;
 use lume_ui::symbol::sym;
 
 use crate::icons::Icons;
 use crate::look::Look;
 use crate::table::{Scope, Target};
-use crate::{fmt, foot, text};
+use crate::{fmt, foot, nevoa, text};
 
-const MENU_W: f32 = 180.0;
+pub const MENU_W: f32 = 180.0;
 const DIALOG_W: f32 = 330.0;
 
 /// What a dialog asks or tells.
@@ -105,27 +106,43 @@ pub struct Says<M> {
 }
 
 pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &Look, say: Says<M>) -> Element<'a, M> {
-    let button = |label: &'static str, ink: Color, rest: Color, hover: Color, on: M| -> Element<'a, M> {
+    let nevoa = look.nevoa;
+    let button = |kind: Kind, label: &'static str, ink: Color, rest: Color, hover: Color, on: M| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::press(label, kind, look.palette, on);
+        }
         let label = container(text::label(label, 12.5, Weight::Medium, ink)).center_x(Length::Fill).center_y(Length::Fill);
         plate(label, rest, hover, 15.0, on).width(Length::Fill).height(30).into()
     };
-    let quiet = |label, on| button(label, look.fg, look.button, look.button_hover, on);
+    let quiet = |label, on| button(Kind::Neutral, label, look.fg, look.button, look.button_hover, on);
     let main = |label, on| {
         let deeper = lume_ui::palette::over(look.accent, Color::BLACK, 0.10);
-        button(label, look.on_accent, look.accent, deeper, on)
+        button(Kind::Primary, label, look.on_accent, look.accent, deeper, on)
     };
     let mark = |target: &Target| icons.view(&target.mark, 45.0, look.sub);
-    let title = |words: String| widget::text(words).size(lume_ui::text::px(14.0)).font(heading()).class(ink(look.fg));
-    let body = |words: Cow<'a, str>| widget::text(words).size(lume_ui::text::px(12.0)).class(ink(look.sub));
+    let title = |words: String| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::heading(words, look);
+        }
+        widget::text(words).size(lume_ui::text::px(14.0)).font(heading()).class(ink(look.fg)).into()
+    };
+    let body = |words: Cow<'a, str>| -> Element<'a, M> {
+        if nevoa {
+            return nevoa::body(words, look);
+        }
+        widget::text(words).size(lume_ui::text::px(12.0)).class(ink(look.sub)).into()
+    };
+    // Under the mark, under the title, over the buttons, between them.
+    let [under_mark, under_title, over_buttons, between] = if nevoa { [6.0, 6.0, 18.0, 8.0] } else { [10.0, 5.0, 17.5, 7.5] };
 
     let mut items: Vec<Element<'a, M>> = Vec::new();
     let space = |items: &mut Vec<Element<'a, M>>, h: f32| items.push(Space::new().height(h).into());
     let buttons = match dialog {
         Dialog::Quit { target, again } => {
             items.push(mark(target));
-            space(&mut items, 10.0);
-            items.push(title(format!("Quit “{}”?", target.name)).into());
-            space(&mut items, 5.0);
+            space(&mut items, under_mark);
+            items.push(title(format!("Quit “{}”?", target.name)));
+            space(&mut items, under_title);
             let many = target.ids.len();
             let words = match (*again, many) {
                 (again, _) if !target.others.is_empty() => {
@@ -142,17 +159,17 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
                     fmt::count(many as u64)
                 ),
             };
-            items.push(body(words.into()).into());
+            items.push(body(words.into()));
             vec![
                 quiet("Cancel", say.cancel),
-                button("Force Quit", look.danger, look.button, look.button_hover, say.force),
+                button(Kind::Danger, "Force Quit", look.danger, look.button, look.button_hover, say.force),
                 main("Quit", say.quit),
             ]
         }
         Dialog::Details(target) => {
             items.push(mark(target));
-            space(&mut items, 10.0);
-            items.push(title(target.name.to_string()).into());
+            space(&mut items, under_mark);
+            items.push(title(target.name.to_string()));
             space(&mut items, 10.0);
             let u = &target.usage;
             let mut list = vec![
@@ -170,14 +187,17 @@ pub fn dialog<'a, M: Clone + 'static>(dialog: &'a Dialog, icons: &Icons, look: &
             vec![quiet("Close", say.cancel)]
         }
         Dialog::Failed(name, why) => {
-            items.push(title(format!("“{name}” could not be quit")).into());
-            space(&mut items, 5.0);
-            items.push(body(why.as_str().into()).into());
+            items.push(title(format!("“{name}” could not be quit")));
+            space(&mut items, under_title);
+            items.push(body(why.as_str().into()));
             vec![main("OK", say.cancel)]
         }
     };
-    space(&mut items, 17.5);
-    items.push(widget::row::with_children(buttons).spacing(7.5).into());
+    space(&mut items, over_buttons);
+    items.push(widget::row::with_children(buttons).spacing(between).into());
+    if nevoa {
+        return nevoa::dialog(items, DIALOG_W, look);
+    }
     let card = container(widget::column::with_children(items)).padding(20).width(DIALOG_W);
     relief(card, look.floating(), 18.0).into()
 }
@@ -229,12 +249,17 @@ pub fn tip<'a, M: 'a>(
         .collect();
     items.extend(note.map(|n| container(text::number(n, 11.0, Weight::Normal, look.sub)).height(LINE).into()));
     let height = many as f32 * LINE + 10.0;
-    let card = container(widget::column::with_children(items)).padding([5.0, 8.0]);
-    let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
+    let lines = widget::column::with_children(items);
+    let card: Element<'a, M> = if look.nevoa {
+        nevoa::tip(lines, look)
+    } else {
+        let floating = lume_ui::relief::Relief { shadows: look.card().shadows, ..look.floating() };
+        relief(container(lines).padding([5.0, 8.0]), floating, 8.0).into()
+    };
     // The widest tip there is stays inside.
     let x = (at.x + 12.0).min(width - 160.0).max(8.0);
     let y = (at.y - height - 8.0).max(8.0);
-    cosmic::iced::widget::pin(relief(card, floating, 8.0)).x(x.round()).y(y.round()).into()
+    cosmic::iced::widget::pin(card).x(x.round()).y(y.round()).into()
 }
 
 #[cfg(test)]
