@@ -289,7 +289,13 @@ fn disc<'a, M: Clone + 'static>(
         })
         .on_press(on_press);
     let button = focus::ring(focus::called(button, name), t.disc / 2.0, &p).in_bar();
-    Element::new(Reach { content: button.into(), size: t.button })
+    reach(button, t.button)
+}
+
+/// `content` in the middle of a square of `size`, pressed from anywhere in it
+/// and drawn as large as it is: one of these buttons where there is no bar.
+pub fn reach<'a, M: 'a>(content: impl Into<Element<'a, M>>, size: f32) -> Element<'a, M> {
+    Element::new(Reach { content: content.into(), size })
 }
 
 /// The page under the bar: solid, with a line where they meet. `beside`: right
