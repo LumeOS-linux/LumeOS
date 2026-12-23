@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 libcosmic.workspace = true
 lume-ui.workspace = true
+lume-tokens = { path = "../../crates/lume-tokens" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

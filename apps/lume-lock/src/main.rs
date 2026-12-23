@@ -179,8 +179,8 @@ enum Message {
     WallpaperLoaded(Option<(image::Handle, f32)>),
     AvatarLoaded(Option<image::Handle>),
     ForceExit,
-    /// The theme or the accent changed.
-    Look(Palette),
+    /// The theme and the accent, when they could be read.
+    Look(Option<Palette>),
 }
 
 struct LockApp {
@@ -203,6 +203,8 @@ struct LockApp {
     wallpaper: Option<image::Handle>,
     /// Of the visual `nevoa`, and `None` in today's, which has colours of its own.
     look: Option<Palette>,
+    /// One at a time: it may never end.
+    reading_look: bool,
     wall_dark: bool,
 
     password: Zeroizing<String>,
@@ -276,6 +278,15 @@ impl LockApp {
         Task::perform(auth::authenticate(username, password), |res| {
             cosmic::Action::App(Message::AuthFinished(res))
         })
+    }
+
+    /// Follows the theme, in the visual that has one.
+    fn read_look(&mut self) -> Task<Message> {
+        if self.look.is_none() || self.reading_look {
+            return Task::none();
+        }
+        self.reading_look = true;
+        Task::perform(nevoa::read_look(), |look| cosmic::Action::App(Message::Look(look)))
     }
 
     fn load_images(&self, wallpaper_override: Option<PathBuf>) -> Task<Message> {
@@ -606,7 +617,7 @@ impl Application for LockApp {
 
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         let user = users::current_user();
-        let app = Self {
+        let mut app = Self {
             core,
             ready_fd: flags.ready_fd.map(ready::ReadyFd::new),
             outputs: HashMap::new(),
@@ -618,7 +629,8 @@ impl Application for LockApp {
             user,
             avatar: None,
             wallpaper: None,
-            look: nevoa::on().then(nevoa::look),
+            look: nevoa::on().then(nevoa::first_look),
+            reading_look: false,
             wall_dark: true,
             password: Zeroizing::new(String::new()),
             layout: None,
@@ -634,7 +646,8 @@ impl Application for LockApp {
         // a suspend never waits on a wallpaper decode.
         let images = app.load_images(flags.wallpaper);
         let timeout = Task::perform(tokio::time::sleep(LOCK_CONFIRM_MAX), |_| cosmic::Action::App(Message::LockTimeout));
-        (app, Task::batch([request_session_lock(), images, timeout]))
+        let look = app.read_look();
+        (app, Task::batch([request_session_lock(), look, images, timeout]))
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -666,9 +679,6 @@ impl Application for LockApp {
                 _ => None,
             }),
         ];
-        if self.look.is_some() {
-            subs.push(lume_ui::theme::subscription().map(Message::Look));
-        }
         if self.authenticating {
             subs.push(iced::time::every(Duration::from_millis(240)).map(|_| Message::SpinnerTick));
         }
@@ -679,15 +689,15 @@ impl Application for LockApp {
         match message {
             Message::ClockTick => {
                 let now = ClockSnapshot::now();
-                if now != self.clock {
-                    self.clock = now;
-                }
+                // Once a minute: it may get dark while it is locked.
+                let look = if now == self.clock { Task::none() } else { self.read_look() };
+                self.clock = now;
                 self.refresh_layout();
                 self.status_poll_counter = self.status_poll_counter.wrapping_add(1);
                 if self.status_poll_counter.is_multiple_of(30) {
                     self.system_status = SystemStatus::read();
                 }
-                Task::none()
+                look
             }
             Message::SpinnerTick => {
                 self.spinner_phase = self.spinner_phase.wrapping_add(1);
@@ -813,7 +823,8 @@ impl Application for LockApp {
                 Task::none()
             }
             Message::Look(look) => {
-                self.look = self.look.is_some().then_some(look);
+                self.reading_look = false;
+                self.look = look.or(self.look);
                 Task::none()
             }
         }
