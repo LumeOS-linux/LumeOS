@@ -10,9 +10,10 @@ use cosmic::Element;
 
 use lume_shell_core::dock;
 use lume_shell_core::hypr::Client;
+use lume_ui::tokens;
 
-use crate::surfaces::preview;
-use crate::topbar::{AppIcon, Ctx, Dragged, HOVER_PREVIEWS, Msg, Topbar, bar_hit, bar_hit_x, item_veil};
+use crate::surfaces::{kit, preview};
+use crate::topbar::{AppIcon, Ctx, Dragged, HOVER_PREVIEWS, Msg, Topbar, Measures, TopbarStyle, bar_hit, bar_hit_x, item_veil, lit};
 use crate::{APP_ICON, Look, PILL_H, Seg, fill, halo, label, mix};
 
 type Area<'a> = MouseArea<'a, Msg, cosmic::Theme, cosmic::Renderer>;
@@ -39,14 +40,14 @@ impl Topbar {
             .padding([0, 7])
             .align_y(Alignment::Center);
         let system_chip = bar_hit(
-            mouse_area(item_veil(&look, system_chip_box))
+            mouse_area(lit(s, Seg::SystemMenu, item_veil(&look, system_chip_box)))
                 .interaction(mouse::Interaction::Pointer)
                 .on_press(Msg::Press(Seg::SystemMenu)),
         );
 
         let app_chip_box = container(
             widget::text(app_name)
-                .size(lume_ui::text::px(13.0))
+                .size(lume_ui::text::px(tokens::now().bar.text_strong))
                 .font(cosmic::font::bold())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -56,7 +57,7 @@ impl Topbar {
         .padding([0, 7])
         .align_y(Alignment::Center);
         let app_chip = bar_hit(
-            mouse_area(item_veil(&look, app_chip_box))
+            mouse_area(lit(s, Seg::AppMenu, item_veil(&look, app_chip_box)))
                 .interaction(mouse::Interaction::Pointer)
                 .on_press(Msg::Press(Seg::AppMenu)),
         );
@@ -73,11 +74,7 @@ impl Topbar {
         let now = Instant::now();
         let sw = *self.ws_switch.borrow();
         let (mut from, mut to) = (None, None);
-        let sep_color = if look.dark {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-        } else {
-            Color::from_rgba(0.059, 0.090, 0.165, 0.16)
-        };
+        let sep_color = look.bar.get(look.dark).rule;
 
         let dragging_ws = self.drag.as_ref().is_some_and(|d| d.active && !matches!(d.what, Dragged::Group(_)));
         let mut items: Vec<Element<'a, Msg>> = Vec::new();
@@ -124,7 +121,7 @@ impl Topbar {
         let special = self.special_pill(s, look);
         let ws_strip = container(row![pills, special_sep, special].spacing(2).align_y(Alignment::Center))
             .height(PILL_H)
-            .padding([0, 2])
+            .padding([0.0, Measures::now().strip_pad])
             .align_y(Alignment::Center);
 
         let interactive = bar_hit(mouse_area(ws_strip).on_scroll(|d| {
@@ -145,17 +142,13 @@ impl Topbar {
         let look = s.look;
         let tracked = self.ws_strip_only(s);
         if s.config.topbar_show_app {
-            let sep_color = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-            } else {
-                Color::from_rgba(0.059, 0.090, 0.165, 0.16)
-            };
+            let sep_color = look.bar.get(look.dark).rule;
             let sep = container(widget::Space::new())
                 .width(1)
                 .height(12)
                 .class(fill(sep_color, 0.0));
             row![self.app_chip_only(s), sep, tracked]
-                .spacing(6)
+                .spacing(Measures::now().rule_gap)
                 .align_y(Alignment::Center)
                 .into()
         } else {
@@ -167,15 +160,11 @@ impl Topbar {
     pub(crate) fn workspace_pill<'a>(&'a self, s: &Ctx<'a>, id: i32, look: Look, act: f32) -> Element<'a, Msg> {
         let windows = s.sv.hypr.windows_of(id);
         let has = !windows.is_empty();
-        let idle_ink = if has {
-            Color { a: 0.78, ..look.fg }
-        } else {
-            Color { a: 0.46, ..look.fg }
-        };
-        let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
+        let idle_ink = idle_ink(&look, has);
+        let active_ink = active_ink(&look);
         let num_color = mix(idle_ink, active_ink, act);
         let num_text = widget::text(id.to_string())
-            .size(lume_ui::text::px(13.0))
+            .size(lume_ui::text::px(tokens::now().bar.text_strong))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(num_color));
         let num: Element<'a, Msg> = if has && HOVER_PREVIEWS {
@@ -199,13 +188,14 @@ impl Topbar {
                 .map(|(i, members)| {
                     let c = members[0].0;
                     let minimized = members.iter().all(|(_, m)| *m);
+                    let shown = if minimized { 0.4_f32 } else { icon_opacity(act) };
                     let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
                     let icon: Element<'a, Msg> = match self.icons.get(&c.class) {
-                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).opacity(if minimized { 0.4_f32 } else { 1.0_f32 }).into(),
+                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).opacity(shown).into(),
                         Some(Some(AppIcon::Raster(h))) => image(h.clone())
                             .width(APP_ICON)
                             .height(APP_ICON)
-                            .opacity(if minimized { 0.4_f32 } else { 1.0_f32 })
+                            .opacity(shown)
                             .into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
                         None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
@@ -244,7 +234,7 @@ impl Topbar {
                     )
                 })
                 .collect();
-            content.push(row(icons).spacing(4).align_y(Alignment::Center).into());
+            content.push(row(icons).spacing(Measures::now().ws_gap).align_y(Alignment::Center).into());
         }
         let drag = self.drag.as_ref().filter(|d| d.active && !matches!(d.what, Dragged::Group(_) | Dragged::Orb(_)));
         let source = drag.is_some_and(|d| matches!(d.what, Dragged::Desk(s) if s == id));
@@ -255,56 +245,12 @@ impl Topbar {
         });
         let drop_here = drag.is_some() && self.ws_hover == Some(id) && from != Some(id);
 
-        // LumeOS `.ws-slider` active chip inside `.ws-strip` (calm frosted slider, no blue blob).
-        let tahoe_light = s.config.topbar_style == crate::topbar::TopbarStyle::Transparent && !look.dark;
-        let (bg, edge, shadow) = if drop_here {
-            (Color { a: 0.28, ..look.accent }, look.accent, 0.0)
-        } else if act > 0.01 {
-            let active_fill = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.16 * act)
-            } else if tahoe_light {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.44 * act)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.92 * act)
-            };
-            let active_edge = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.095 * act)
-            } else {
-                Color::from_rgba(0.059, 0.090, 0.165, if tahoe_light { 0.10 } else { 0.12 } * act)
-            };
-            (active_fill, active_edge, act)
-        } else {
-            (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
-        };
-        let dark = look.dark;
         let is_active = id == s.sv.hypr.active;
-        let mut pill = container(row(content).spacing(4).align_y(Alignment::Center))
+        let mut pill = container(row(content).spacing(Measures::now().ws_gap).align_y(Alignment::Center))
             .padding([0, 6])
             .height(PILL_H - 4.0)
             .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: (bg.a > 0.0).then_some(bg.into()),
-                border: cosmic::iced::Border {
-                    radius: 6.0.into(),
-                    width: if edge.a > 0.0 { 1.0 } else { 0.0 },
-                    color: edge,
-                },
-                shadow: if shadow > 0.05 {
-                    cosmic::iced::Shadow {
-                        color: Color::from_rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            if dark { 0.20 } else if tahoe_light { 0.05 } else { 0.09 } * shadow,
-                        ),
-                        offset: cosmic::iced::Vector::new(0.0, 1.0),
-                        blur_radius: 4.0,
-                    }
-                } else {
-                    cosmic::iced::Shadow::default()
-                },
-                ..Default::default()
-            })));
+            .class(ws_chip(s, &look, act, drop_here));
         if is_active {
             pill = pill.id(Seg::WsActive.id());
         }
@@ -322,15 +268,11 @@ impl Topbar {
         let has = !windows.is_empty();
         let open = s.sv.hypr.special_open();
         let act = if open { 1.0_f32 } else { 0.0_f32 };
-        let idle_ink = if has {
-            Color { a: 0.78, ..look.fg }
-        } else {
-            Color { a: 0.46, ..look.fg }
-        };
-        let active_ink = if look.dark { Color::WHITE } else { Color::from_rgb8(0x14, 0x17, 0x1F) };
+        let idle_ink = idle_ink(&look, has);
+        let active_ink = active_ink(&look);
         let label_color = mix(idle_ink, active_ink, act);
         let badge_text: Element<'a, Msg> = widget::text("S")
-            .size(lume_ui::text::px(13.0))
+            .size(lume_ui::text::px(tokens::now().bar.text_strong))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(label_color))
             .into();
@@ -346,8 +288,8 @@ impl Topbar {
                     let c = members[0].0;
                     let addresses: Vec<String> = members.iter().map(|(w, _)| w.address.clone()).collect();
                     let icon: Element<'a, Msg> = match self.icons.get(&c.class) {
-                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).into(),
-                        Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).into(),
+                        Some(Some(AppIcon::Svg(h))) => svg(h.clone()).width(APP_ICON).height(APP_ICON).opacity(icon_opacity(act)).into(),
+                        Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).opacity(icon_opacity(act)).into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
                         None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
                         Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
@@ -384,59 +326,16 @@ impl Topbar {
                     )
                 })
                 .collect();
-            content.push(row(icons).spacing(4).align_y(Alignment::Center).into());
+            content.push(row(icons).spacing(Measures::now().ws_gap).align_y(Alignment::Center).into());
         }
 
         let drag_app = self.drag.as_ref().filter(|d| d.active && matches!(d.what, Dragged::App { ws, .. } if ws != SPECIAL_WS));
         let drop_here = drag_app.is_some() && self.ws_hover == Some(SPECIAL_WS);
-        let tahoe_light = s.config.topbar_style == crate::topbar::TopbarStyle::Transparent && !look.dark;
-        let (bg, edge, shadow) = if drop_here {
-            (Color { a: 0.28, ..look.accent }, look.accent, 0.0)
-        } else if open {
-            let active_fill = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.16)
-            } else if tahoe_light {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.44)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.92)
-            };
-            let active_edge = if look.dark {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.095)
-            } else {
-                Color::from_rgba(0.059, 0.090, 0.165, if tahoe_light { 0.10 } else { 0.12 })
-            };
-            (active_fill, active_edge, 1.0)
-        } else {
-            (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
-        };
-        let dark = look.dark;
-        let pill = container(row(content).spacing(4).align_y(Alignment::Center))
+        let pill = container(row(content).spacing(Measures::now().ws_gap).align_y(Alignment::Center))
             .padding([0, 6])
             .height(PILL_H - 4.0)
             .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: (bg.a > 0.0).then_some(bg.into()),
-                border: cosmic::iced::Border {
-                    radius: 6.0.into(),
-                    width: if edge.a > 0.0 { 1.0 } else { 0.0 },
-                    color: edge,
-                },
-                shadow: if shadow > 0.05 {
-                    cosmic::iced::Shadow {
-                        color: Color::from_rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            if dark { 0.20 } else if tahoe_light { 0.05 } else { 0.09 } * shadow,
-                        ),
-                        offset: cosmic::iced::Vector::new(0.0, 1.0),
-                        blur_radius: 4.0,
-                    }
-                } else {
-                    cosmic::iced::Shadow::default()
-                },
-                ..Default::default()
-            })));
+            .class(ws_chip(s, &look, act, drop_here));
         let area = mouse_area(pill)
             .interaction(if drag_app.is_some() { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
             .on_press(Msg::ToggleSpecial);
@@ -451,6 +350,72 @@ impl Topbar {
         }
         area.on_enter(Msg::WsHover(ws, true)).on_exit(Msg::WsHover(ws, false))
     }
+}
+
+/// A desk's number and letter at rest: fainter with no window in it.
+fn idle_ink(look: &Look, has: bool) -> Color {
+    let t = &tokens::now().bar;
+    Color { a: if has { t.ws_idle } else { t.ws_empty }, ..look.fg }
+}
+
+/// And on the desk in use.
+fn active_ink(look: &Look) -> Color {
+    match (kit::nevoa(), look.dark) {
+        (true, _) => look.fg,
+        (false, true) => Color::WHITE,
+        (false, false) => Color::from_rgb8(0x14, 0x17, 0x1F),
+    }
+}
+
+/// A desk's icons, `act` of the way to being the one in use: in the new look
+/// they rest as faint as its number.
+fn icon_opacity(act: f32) -> f32 {
+    if kit::nevoa() {
+        let rest = tokens::now().bar.ws_idle;
+        rest + (1.0 - rest) * act.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// The plate of a desk `act` of the way to being the one in use, or where
+/// what is dragged would land (`drop`).
+fn ws_chip(s: &Ctx<'_>, look: &Look, act: f32, drop: bool) -> cosmic::style::Container<'static> {
+    let (t, c) = (&tokens::now().bar, look.bar.get(look.dark));
+    let at = |c: Color| Color { a: c.a * act, ..c };
+    // On a light bar (not straight on the wallpaper) today's plate is whiter.
+    let on_light_bar = !look.dark && s.config.topbar_style != TopbarStyle::Transparent && !kit::nevoa();
+    let (bg, edge, shadow) = if drop {
+        (Color { a: 0.28, ..look.accent }, look.accent, Color::TRANSPARENT)
+    } else if act > 0.01 {
+        let shadow = if act > 0.05 { at(c.ws_shadow) } else { Color::TRANSPARENT };
+        let (fill, line) = (c.ws_on, c.ws_line);
+        if on_light_bar {
+            (at(Color { a: 0.92, ..fill }), at(Color { a: 0.12, ..line }), at(Color { a: 0.09, ..Color::BLACK }))
+        } else {
+            (at(fill), at(line), shadow)
+        }
+    } else {
+        (Color::TRANSPARENT, Color::TRANSPARENT, Color::TRANSPARENT)
+    };
+    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: (bg.a > 0.0).then_some(bg.into()),
+        border: cosmic::iced::Border {
+            radius: t.ws_radius.into(),
+            width: if edge.a > 0.0 { 1.0 } else { 0.0 },
+            color: edge,
+        },
+        shadow: if shadow.a > 0.0 {
+            cosmic::iced::Shadow {
+                color: shadow,
+                offset: cosmic::iced::Vector::new(0.0, t.ws_shadow_y),
+                blur_radius: t.ws_shadow_blur,
+            }
+        } else {
+            cosmic::iced::Shadow::default()
+        },
+        ..Default::default()
+    }))
 }
 
 /// A workspace's windows by app (the dock's key, the class in lowercase),

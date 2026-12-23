@@ -12,8 +12,10 @@ use cosmic::Element;
 use lume_shell_core::{hypr, net, tray};
 
 use cosmic::app::Task;
+use lume_ui::tokens;
 
-use crate::topbar::{Ctx, Dragged, Msg, Topbar, bar_hit, color_rgba8, is_svg, item_veil, reveal_box};
+use crate::surfaces::kit;
+use crate::topbar::{Ctx, Dragged, Msg, Topbar, Measures, bar_hit, color_rgba8, is_svg, item_veil, lit, reveal_box};
 use crate::{F7_SCALE, Look, Message, PILL_H, Seg, glyph, glyphs, label, pill_class, run, symbols, trayglyphs};
 
 /// Sentinel index for `Seg::Tray(_)` marking the Mouseless entry (which is
@@ -121,7 +123,7 @@ fn segment<'a>(
         .padding(Padding { top: 0.0, bottom: 0.0, left: pad.0, right: pad.1 })
         .height(PILL_H)
         .align_y(Alignment::Center);
-    let mut area = mouse_area(item_veil(&s.look, boxed).enabled(!group_drag))
+    let mut area = mouse_area(lit(s, seg, item_veil(&s.look, boxed).enabled(!group_drag)))
         .interaction(if group_drag { mouse::Interaction::Grabbing } else { mouse::Interaction::Pointer })
         // A group segment is pressed as a possible drag: released in place
         // it is a click (topbar.rs, Msg::DragEnd).
@@ -173,7 +175,7 @@ fn render_tray_icon(icon: crate::surfaces::trayflyout::TrayIcon, look: Look) -> 
 
 /// Clean bare row of bar items (no heavy opaque outer card box — matches docs/topbar-tahoe.html).
 fn group<'a>(_look: Look, items: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
-    row(items).spacing(1).align_y(Alignment::Center).into()
+    row(items).spacing(Measures::now().gap).align_y(Alignment::Center).into()
 }
 
 struct GroupSeg<'a> {
@@ -214,16 +216,16 @@ impl Topbar {
                 Some(Msg::MediaCmd(lume_shell_core::media::Command::PlayPause)),
                 None,
             ));
-            out.push(widget::Space::new().width(2).into());
+            out.push(widget::Space::new().width(Measures::now().group_gap).into());
         }
         if let Some(t) = self.tray_pill(s) {
             out.push(t);
-            out.push(widget::Space::new().width(2).into());
+            out.push(widget::Space::new().width(Measures::now().group_gap).into());
         }
         out.push(self.load_pill(s));
-        out.push(widget::Space::new().width(2).into());
+        out.push(widget::Space::new().width(Measures::now().group_gap).into());
         out.push(self.connections_pill(s));
-        out.push(widget::Space::new().width(2).into());
+        out.push(widget::Space::new().width(Measures::now().group_gap).into());
         out
     }
 
@@ -246,7 +248,7 @@ impl Topbar {
             self,
             s,
             Seg::TrayChevron,
-            container(f7(chevron, 13.0, look.fg)).center_x(20).into(),
+            container(f7(chevron, 13.0, look.fg)).center_x(if kit::nevoa() { 25 } else { 20 }).into(),
             (0.0, 0.0),
             (!self.tray_overflow).then_some(Msg::Collapse(Seg::TrayChevron)),
             None,
@@ -286,12 +288,13 @@ impl Topbar {
                 ));
             }
         }
-        Some(row(items).spacing(1).align_y(Alignment::Center).into())
+        Some(row(items).spacing(Measures::now().gap).align_y(Alignment::Center).into())
     }
 
     fn group_segment<'a>(&'a self, s: &Ctx<'a>, id: &str) -> Option<GroupSeg<'a>> {
         let look = s.look;
         let n = &s.sv.net;
+        let link = Measures::now().link_pad;
         let dim = |on: bool| if on { look.fg } else { look.fg_subtle };
         match id {
             "wifi" => {
@@ -318,7 +321,7 @@ impl Topbar {
                 Some(GroupSeg {
                     seg: Seg::Wifi,
                     content: row(c).spacing(0).align_y(Alignment::Center).into(),
-                    pad: (8.0, 8.0),
+                    pad: (link, link),
                     on_right: Some(Msg::Collapse(Seg::Wifi)),
                     reveal: 1.0,
                     present: true,
@@ -341,7 +344,7 @@ impl Topbar {
                 Some(GroupSeg {
                     seg: Seg::Uplink,
                     content: row(c).spacing(6).align_y(Alignment::Center).into(),
-                    pad: (8.0, 8.0),
+                    pad: (link, link),
                     on_right: None,
                     reveal,
                     present,
@@ -363,7 +366,7 @@ impl Topbar {
                 Some(GroupSeg {
                     seg: Seg::Vpn,
                     content: row(c).spacing(0).align_y(Alignment::Center).into(),
-                    pad: (8.0, 8.0),
+                    pad: (link, link),
                     on_right: Some(Msg::Collapse(Seg::Vpn)),
                     reveal: 1.0,
                     present: true,
@@ -374,8 +377,8 @@ impl Topbar {
                 let icon = if s.sv.bt.powered { "bluetooth" } else { "bluetooth_disabled" };
                 Some(GroupSeg {
                     seg: Seg::Bluetooth,
-                    content: sym(icon, 16.0, dim(!s.sv.bt.connected.is_empty())),
-                    pad: (8.0, 8.0),
+                    content: sym(icon, if kit::nevoa() { 15.0 } else { 16.0 }, dim(!s.sv.bt.connected.is_empty())),
+                    pad: (link, link),
                     on_right: None,
                     reveal: 1.0,
                     present: true,
@@ -385,7 +388,7 @@ impl Topbar {
             "devices" => Some(GroupSeg {
                 seg: Seg::Devices,
                 content: self.devices_content(s),
-                pad: (8.0, 6.0),
+                pad: (link, link - 2.0),
                 on_right: None,
                 reveal: 1.0,
                 present: true,
@@ -396,7 +399,7 @@ impl Topbar {
                 Some(GroupSeg {
                     seg: Seg::Clipsync,
                     content: f7("doc_on_doc", 16.0, dim(active)),
-                    pad: (8.0, 8.0),
+                    pad: (link, link),
                     on_right: None,
                     reveal,
                     present,
@@ -459,7 +462,7 @@ impl Topbar {
         let Some(top) = floating else {
             return group(look, items);
         };
-        let row_el: Element<'a, Msg> = row(items).spacing(1).align_y(Alignment::Center).into();
+        let row_el: Element<'a, Msg> = row(items).spacing(Measures::now().gap).align_y(Alignment::Center).into();
         container(stack![row_el, top])
             .height(PILL_H)
             .align_y(Alignment::Center)
@@ -515,7 +518,7 @@ impl Topbar {
                 label(shown, look.fg).wrapping(cosmic::iced::widget::text::Wrapping::None),
             ];
             row![sym(icon, 16.0, look.fg), value]
-                .spacing(4)
+                .spacing(Measures::now().load_gap)
                 .align_y(Alignment::Center)
                 .into()
         };
@@ -881,15 +884,16 @@ impl Topbar {
         parts.push(row(time_cells).spacing(0).align_y(Alignment::Center).into());
         let unread = s.sv.notifications.list.len();
         if s.sv.notifications.dnd {
-            parts.push(glyph("bell_slash_fill", 13.0, look.fg_subtle));
+            parts.push(glyph("bell_slash_fill", 13.0, if kit::nevoa() { look.fg } else { look.fg_subtle }));
         } else if unread > 0 {
             let badge_bg = look.accent;
-            let badge_fg = look.fg_on_accent;
+            let badge_fg = if kit::nevoa() { look.control.on_accent } else { look.fg_on_accent };
+            let badge_radius = tokens::now().bar.badge_radius;
             let count_txt = if unread > 99 { "99+".to_string() } else { unread.to_string() };
             parts.push(
                 container(
                     text(count_txt)
-                        .size(lume_ui::text::px(10.0))
+                        .size(lume_ui::text::px(tokens::now().bar.text_badge))
                         .font(cosmic::font::bold())
                         .class(cosmic::style::Text::Color(badge_fg)),
                 )
@@ -898,7 +902,7 @@ impl Topbar {
                 .align_y(Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(badge_bg.into()),
-                    border: Border { radius: 6.0.into(), ..Default::default() },
+                    border: Border { radius: badge_radius.into(), ..Default::default() },
                     ..Default::default()
                 })))
                 .into(),
@@ -910,7 +914,7 @@ impl Topbar {
             .height(PILL_H)
             .align_y(Alignment::Center);
         bar_hit(
-            mouse_area(item_veil(&look, btn))
+            mouse_area(lit(s, Seg::Bell, item_veil(&look, btn)))
                 .interaction(mouse::Interaction::Pointer)
                 .on_press(Msg::Press(Seg::Bell)),
         )
@@ -922,7 +926,7 @@ impl Topbar {
         let look = s.look;
         let mut segs: Vec<(Seg, Element<'a, Msg>)> = Vec::new();
         if self.brightness {
-            segs.push((Seg::Brightness, glyph("sun_max_fill", 15.0 * F7_SCALE, look.fg)));
+            segs.push((Seg::Brightness, glyph("sun_max_fill", if kit::nevoa() { 14.0 } else { 15.0 * F7_SCALE }, look.fg)));
         }
         let buds = buds_out(s);
         let sound_icon: Element<'a, Msg> = if buds {
@@ -941,7 +945,7 @@ impl Topbar {
                 row![
                     svg(self.battery.clone()).width(25).height(12),
                     text(format!("{}%", (s.sv.power.level * 100.0).round() as i32))
-                        .size(lume_ui::text::px(11.5))
+                        .size(lume_ui::text::px(tokens::now().bar.text_small))
                         .font(cosmic::font::semibold())
                         .class(cosmic::style::Text::Color(look.fg)),
                 ]
@@ -963,13 +967,13 @@ impl Topbar {
         let items: Vec<Element<'a, Msg>> = segs
             .into_iter()
             .map(|(seg, el)| {
-                let pad_x = if seg == Seg::Battery { 7.0 } else { 6.5 };
+                let pad_x = if seg == Seg::Battery { 7.0 } else { Measures::now().item_pad };
                 let seg_box = container(el)
                     .id(seg.id())
                     .padding([0.0, pad_x])
                     .height(PILL_H)
                     .align_y(Alignment::Center);
-                let mut area = mouse_area(item_veil(&look, seg_box))
+                let mut area = mouse_area(lit(s, seg, item_veil(&look, seg_box)))
                     .interaction(mouse::Interaction::Pointer)
                     .on_press(Msg::Press(seg));
                 // With an applet's card open, resting here opens this one's.
@@ -988,7 +992,7 @@ impl Topbar {
                 }
             })
             .collect();
-        row(items).spacing(1).align_y(Alignment::Center).into()
+        row(items).spacing(Measures::now().gap).align_y(Alignment::Center).into()
     }
 }
 
