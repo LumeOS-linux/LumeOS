@@ -10,7 +10,7 @@ use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
 use crate::relief::{Relief, relief};
-use crate::shell::{button, sheet};
+use crate::shell::{button, focus, sheet};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -105,7 +105,7 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
             }
             s
         };
-        widget::button::custom(content)
+        let row = widget::button::custom(content)
             .padding(0)
             .width(Length::Fill)
             .class(cosmic::style::Button::Custom {
@@ -114,8 +114,8 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
                 hovered: Box::new(move |focused, _| style(Some(hover), focused)),
                 pressed: Box::new(move |focused, _| style(Some(pressed), focused)),
             })
-            .on_press(message)
-            .into()
+            .on_press(message);
+        focus::ring(row, corners, &p).inside().into()
     }
 }
 

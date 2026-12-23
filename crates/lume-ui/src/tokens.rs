@@ -33,7 +33,7 @@ pub use lume_tokens::values::{
     TAB_GLASS_SHADOW, TAB_H, TAB_INSET, TAB_TEXT, TAB_TRACK_TONES, TAB_W, avatar, bar, card,
     checkbox, control, dialog, dim, dock, edge_fade, field, glance, group, header, island, key,
     label, level, list, menu, neutral_slider, row, scrollbar, segmented, select, sheet, shell, side,
-    slider, stepper, switch, tab, toast, wall, well, window,
+    slider, stepper, switch, tab, tip, toast, wall, well, window,
 };
 
 /// Which of [`TAB_TRACK_TONES`] is in use, on both themes.

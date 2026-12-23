@@ -2819,7 +2819,7 @@ impl Application for Launcher {
                 // The same two lines, in the room a control's icon has.
                 let lines = MENU_LINES.replace("0 0 18 18", "2.25 2.25 13.5 13.5");
                 let lines = widget::icon::from_svg_bytes(lines.into_bytes()).symbolic(true);
-                let modes = icon_button(lines, *p)
+                let modes = icon_button(lines, "Launcher Modes", *p)
                     .width(36.0)
                     .lit(self.popover == Popover::Modes)
                     .on_press(Message::TogglePopover(Popover::Modes));

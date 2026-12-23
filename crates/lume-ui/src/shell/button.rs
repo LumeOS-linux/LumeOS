@@ -13,6 +13,7 @@ use lume_tokens::Set;
 
 use crate::palette::{Palette, Place, shadow};
 use crate::relief::Relief;
+use crate::shell::focus;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
 use crate::tokens;
@@ -169,8 +170,12 @@ pub(crate) fn lifted(set: &Set, p: &Palette) -> Relief {
     }
 }
 
-/// The ring of what has the keyboard's focus, a gap out of its edge.
+/// The outline of what has the keyboard's focus in `hoje`, a gap out of its
+/// edge; the other set's is [`focus::ring`]'s.
 pub(crate) fn ring(s: &mut widget::button::Style, set: &Set, p: &Palette) {
+    if p.nevoa {
+        return;
+    }
     // The border, unseen, is the gap.
     s.border_width = set.control.focus_gap;
     s.border_color = Color::TRANSPARENT;
@@ -185,18 +190,21 @@ pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+    Button { label: Some(label.into()), name: None, tip: false, icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
-/// One with an icon alone, square unless [`Button::width`] says.
-pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+/// One with an icon alone, square unless [`Button::width`] says. `name` is
+/// what it does, for who hears the screen and in the tip under the pointer.
+pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, name: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
+    Button { label: None, name: Some(name.into()), tip: true, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
 #[allow(missing_debug_implementations)]
 pub struct Button<'a, M> {
     label: Option<Cow<'a, str>>,
+    name: Option<Cow<'a, str>>,
+    tip: bool,
     icon: Option<icon::Handle>,
     kind: Kind,
     size: Size,
@@ -254,6 +262,14 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
     #[must_use]
     pub fn key(mut self, key: impl Into<Cow<'a, str>>) -> Self {
         self.key = Some(key.into());
+        self
+    }
+
+    /// No tip under the pointer: its name is written by it, or there is no
+    /// room for one.
+    #[must_use]
+    pub fn no_tip(mut self) -> Self {
+        self.tip = false;
         self
     }
 
@@ -350,12 +366,20 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                 pressed: Box::new(move |focused, _| style(look.pressed, focused)),
             })
             .on_press_maybe(self.on_press);
+        let button = match &self.name {
+            Some(name) => focus::called(button, name.clone()),
+            None => button,
+        };
         let around = match (on, look.raised) {
             (true, true) => lifted(set, &p),
             (true, false) => Relief { shadows: Default::default(), ..lifted(set, &p) },
             (false, _) => around_off(set, &p),
         };
-        Lift::new(button, around, m.radius).into()
+        let button = focus::ring(Lift::new(button, around, m.radius), m.radius, &p).written_in(ink).marked(marked && on);
+        match self.name {
+            Some(name) if self.tip => focus::tip(button, name, p),
+            _ => button.into(),
+        }
     }
 }
 
