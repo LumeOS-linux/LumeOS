@@ -1205,15 +1205,23 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
             }
         }
 
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            child_layout.with_virtual_offset(layout.virtual_offset()),
-            child_cursor,
-            viewport,
-        );
+        // The rows go under what is over them as they scroll, but for the
+        // page's round corner, which that leaves clear.
+        let bounds = layout.bounds();
+        let clear = crate::look::uncovered(crate::view::LIST_PAD_X).min(self.sticky_top);
+        let covered = Rectangle { y: bounds.y + clear, height: (bounds.height - clear).max(0.0), ..bounds };
+        let shown = if clear > 0.0 { covered.intersection(viewport) } else { Some(*viewport) };
+        if let Some(shown) = shown {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child_layout.with_virtual_offset(layout.virtual_offset()),
+                child_cursor,
+                &shown,
+            );
+        }
 
         // A drop into the folder shown (not one of ours from it): a ring
         // inside the pane.

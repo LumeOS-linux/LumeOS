@@ -668,6 +668,22 @@ fn the_page_s_corner_is_round_under_whatever_is_on_it() {
             check(&mut sim, &format!("{what}, scrolled {scrolled}"));
         }
     }
+    // The plates of the rows chosen go under the header and the tabs, which
+    // leave the curve clear: a plate's top, its middle and its bottom there.
+    for tabs in [1, 2] {
+        let mut sim = Sim::new();
+        sim.read(View::List, 600);
+        if tabs > 1 {
+            sim.open(View::List, 600);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        sim.app.tab_mut().select_all();
+        for y in [200.0, 206.0, 212.0, 218.0, 224.0] {
+            sim.app.scroll_to(y);
+            assert!((sim.at() - y).abs() < 1.0, "{tabs} tabs: it is not at {y}");
+            check(&mut sim, &format!("rows chosen, {tabs} tabs, scrolled to {y}"));
+        }
+    }
     let mut sim = Sim::new();
     sim.read(View::List, 40);
     sim.send(Message::SearchInput("item".into()));

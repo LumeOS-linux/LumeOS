@@ -499,6 +499,18 @@ pub fn page_corners() -> cosmic::iced::border::Radius {
     if nevoa() { [lume_ui::tokens::now().window.page_radius + 2.0, 0.0, 0.0, 0.0].into() } else { 0.0.into() }
 }
 
+/// How far down what has [`page_corners`] leaves uncovered, `x` from its left
+/// and past that: what goes under it there is not to be drawn, or it would be
+/// over the page's line.
+pub fn uncovered(x: f32) -> f32 {
+    if !nevoa() {
+        return 0.0;
+    }
+    let r = lume_ui::tokens::now().window.page_radius + 2.0;
+    let short = (r - x).max(0.0);
+    (r - (r * r - short * short).max(0.0).sqrt()).ceil()
+}
+
 /// The strip of the tabs, when there are any.
 pub fn tabs_h() -> f32 {
     if nevoa() { 36.0 } else { lume_ui::tokens::TAB_H + 4.0 }

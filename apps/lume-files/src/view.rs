@@ -309,7 +309,7 @@ const SORT_ARROW: f32 = 0.16;
 /// The column titles' row.
 const HEADER_ROW_H: f32 = 24.0;
 /// The list's margin at each side (rows start 8 px into the content).
-const LIST_PAD_X: f32 = 8.0;
+pub(crate) const LIST_PAD_X: f32 = 8.0;
 /// Above the first row and under the last (the listview's padding).
 const LIST_PAD_TOP: f32 = 16.0;
 /// In the new look what is selected is said over it, and the last row scrolls
