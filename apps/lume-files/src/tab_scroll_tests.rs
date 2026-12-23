@@ -489,32 +489,54 @@ fn a_suggestion_the_pointer_left_is_not_lit() {
     }
 }
 
-/// The field a name is written in has the room its letters ask for, inside
-/// the item, and the items under it are where the pointer finds them.
+/// The field a name is written in has the room its letters ask for, and the
+/// items around it stay where they are.
 #[test]
 fn a_name_is_written_without_a_cut() {
-    struct Field(Option<f32>);
-    impl Operation for Field {
+    #[derive(Default)]
+    struct Seen {
+        field: Option<f32>,
+        names: Vec<(String, f32)>,
+    }
+    impl Operation for Seen {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
             operate(self);
         }
 
         fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
-            self.0 = Some(bounds.height);
+            self.field = Some(bounds.height);
+        }
+
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            if text.starts_with("Item ") {
+                self.names.push((text.to_string(), bounds.y));
+            }
         }
     }
+    let see = |sim: &mut Sim| {
+        let mut seen = Seen::default();
+        sim.operate(&mut seen);
+        seen
+    };
     for view in [View::List, View::Grid] {
         let mut sim = Sim::new();
         sim.read(view, 40);
+        let before = see(&mut sim).names;
         for pos in [0, 7, 39] {
             let from = sim.app.tab().path_at(pos).unwrap();
+            let own = format!("Item {pos:04}.txt");
             let field = tab::Rename { from, text: "gjpqyç".into(), id: widget::Id::unique(), opened: sim.now };
             sim.app.tab_mut().rename = Some(field);
-            let mut seen = Field(None);
-            sim.operate(&mut seen);
+            let seen = see(&mut sim);
             let ring = if look::nevoa() { 0.0 } else { 2.0 };
-            let (is, asks) = (seen.0.expect("the field"), view::rename_h() - ring);
+            let (is, asks) = (seen.field.expect("the field"), view::rename_h() - ring);
             assert!(is >= asks - 1.0, "{view:?}, item {pos}: {is} px, it asks for {asks}");
+            let others = before.iter().filter(|(name, _)| *name != own);
+            assert!(others.clone().count() > 30, "{view:?}: {} names", before.len());
+            for (name, y) in others {
+                let now = seen.names.iter().find(|(n, _)| n == name).expect("the item").1;
+                assert!((now - y).abs() < 0.5, "{view:?}, item {pos} written: {name} went from {y} to {now}");
+            }
             sim.app.tab_mut().rename = None;
         }
     }
@@ -592,4 +614,20 @@ fn back_and_forward_never_move() {
             assert_eq!(press(130.0, starts - 10.0), (false, false, true), "{w}: the bar past them");
         }
     }
+}
+
+/// An item as tall as the window is seen from its top, whatever is said over
+/// its end.
+#[test]
+fn a_tall_item_is_seen_from_its_top() {
+    let mut sim = sim(View::Grid);
+    let (eff, w) = (sim.app.effective_layout(), sim.app.content_w());
+    let rows = view::rows(sim.app.tab(), &eff, w);
+    let inset = view::rows_inset(View::Grid, sim.app.header_h());
+    sim.app.tab_mut().viewport_h = inset + rows.top(4) - rows.top(3) + 10.0;
+    sim.app.tab_mut().cursor = Some(3 * view::grid_columns(&eff, w));
+    let task = sim.app.reveal_cursor();
+    drop(task);
+    let at = sim.app.tab().scroll_y;
+    assert!(at <= rows.top(3) + 0.5 && at > 0.0, "at {at}, the item is at {}", rows.top(3));
 }

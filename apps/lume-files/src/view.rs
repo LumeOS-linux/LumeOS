@@ -107,9 +107,10 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (columns, layout.grid_icon_draw.to_bits(), tab.visible.len()).hash(&mut h);
-    // The row of the name being written is as tall as its field asks.
+    // The row of the name being written is as tall as its field asks, past
+    // what it takes of the gap under it.
     let written = tab.rename.as_ref().and_then(|r| {
-        let field = (rename_h() - FIELD_SPARE).max(0.0);
+        let field = (rename_h() - FIELD_SPARE - GRID_GAP).max(0.0);
         tab.visible.iter().position(|&i| tab.items.get(i).is_some_and(|item| item.path_opt() == Some(&r.from))).map(|pos| (pos, field))
     });
     written.map(|(pos, field)| (pos, field.to_bits())).hash(&mut h);
@@ -1249,6 +1250,7 @@ fn grid<'a>(
         }
         let gap = if r + 1 < at.count() { GRID_GAP } else { 0.0 };
         let cell_h = grid_row_h(tab, &at, &starts, r);
+        let mut in_gap = 0.0_f32;
         let mut row = widget::row::with_capacity(columns).spacing(GRID_GAP);
         for (c, &i) in tab.visible[first..end].iter().enumerate() {
             let pos = first + c;
@@ -1269,11 +1271,17 @@ fn grid<'a>(
                 .spacing(GRID_CELL_PAD - crate::icons::MARGIN)
                 .align_x(Alignment::Center)
                 .width(Length::Fill);
-            // A field takes some of what is under a name.
-            let below = match renaming {
-                Some(_) => (cell_h - layout.grid_icon_draw - 2.0 * GRID_CELL_PAD - rename_h()).clamp(GRID_CELL_PAD - FIELD_SPARE, GRID_CELL_PAD),
-                None => GRID_CELL_PAD,
+            // A field takes some of what is under a name, and then of the gap
+            // under the row: the next one stays where it is.
+            let (below, past) = match renaming {
+                Some(_) => {
+                    let room = cell_h - layout.grid_icon_draw - 2.0 * GRID_CELL_PAD - rename_h();
+                    let least = GRID_CELL_PAD - FIELD_SPARE;
+                    (room.clamp(least, GRID_CELL_PAD), (least - room).clamp(0.0, GRID_GAP))
+                }
+                None => (GRID_CELL_PAD, 0.0),
             };
+            in_gap = in_gap.max(past);
             // As wide as its icon asks and as tall as its name, at the top
             // middle of its column.
             let button = widget::button::custom(cell)
@@ -1285,10 +1293,10 @@ fn grid<'a>(
             let cell = cosmic_files::mouse_area::MouseArea::new(button)
                 .on_right_press(move |point| Message::ContextItem(crate::tab::key(item).into_owned(), point))
                 .on_right_press_window_position();
-            row = row.push(widget::container(cell).width(column_w).height(cell_h).padding([0.0, 0.0, 0.0, beside]));
+            row = row.push(widget::container(cell).width(column_w).height(cell_h + past).padding([0.0, 0.0, 0.0, beside]));
         }
         // The gap under each row is spaced by hand: the headers have none.
-        let row = widget::container(row).padding([0.0, 0.0, gap, 0.0]);
+        let row = widget::container(row).padding([0.0, 0.0, (gap - in_gap).max(0.0), 0.0]);
         match r.checked_sub(first_row).and_then(|k| tab.motion.cascade_at(k, clock)) {
             Some((opacity, rise)) => rows = rows.push(crate::motion::fade_rise(row, opacity, rise)),
             None => rows = rows.push(row),
