@@ -14,7 +14,7 @@
 use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
-use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
+pub(super) use cosmic::iced::platform_specific::shell::commands::blur::blur as set_blur_region;
 use cosmic::iced::platform_specific::shell::commands::motion::material_region as set_material_region;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_anchor, set_input_zone,
@@ -175,8 +175,9 @@ pub(super) struct OWin {
     geometry: Geometry,
     input: Vec<Rectangle>,
     blur: Option<Vec<Rectangle>>,
-    /// The [`Overlay::blur_key`] `blur` was made at, and whether hidden.
-    blur_key: Option<(u64, bool)>,
+    /// The [`Overlay::blur_key`] `blur` was made at, whether hidden, and whether
+    /// without glass.
+    blur_key: Option<(u64, bool, bool)>,
     /// The [`Overlay::material_region`] sent.
     material: Vec<Rectangle>,
     keyboard: KeyboardInteractivity,
@@ -233,7 +234,8 @@ pub(super) trait AnyOverlay {
     /// Brings its layers in line with what it wants (none unless `live`):
     /// made, moved, given their input, or destroyed. Also reports whether any
     /// existing layer flipped its `hidden` flag (requiring a view rebuild).
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool);
+    /// `bare`: the popups go without glass, its own too if it is one.
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool, bare: bool) -> (Task<Message>, bool);
 }
 
 impl<O: Overlay> AnyOverlay for OSlot<O> {
@@ -260,7 +262,8 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             .collect()
     }
 
-    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool) -> (Task<Message>, bool) {
+    fn sync(&mut self, screens: &[(Screen, WlOutput)], open: &[&'static str], live: bool, bare: bool) -> (Task<Message>, bool) {
+        let bare = bare && lume_ui::palette::is_popup_namespace(O::NAMESPACE);
         let had_part = has_part(&self.windows);
         let wanted = if live { self.overlay.outputs() } else { Vec::new() };
         let hidden = O::HIDE_UNDER.iter().any(|n| open.contains(n));
@@ -278,10 +281,12 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             let Some((screen, output)) = screens.iter().find(|(s, _)| s.name == *name) else { continue };
             let geometry = self.overlay.geometry(screen);
             let input = if hidden { Vec::new() } else { self.overlay.input(name) };
-            let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden));
+            let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden, bare));
             let known = blur_key.is_some() && self.windows.iter().any(|w| w.output == *name && w.blur_key == blur_key);
             let blur = if known {
                 None
+            } else if bare {
+                Some(Vec::new())
             } else {
                 match self.overlay.blur_region(name, geometry) {
                     Some(_) if hidden => Some(Vec::new()),
@@ -289,7 +294,7 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
                 }
             };
             // Made with the glass, at the same key; none while hidden.
-            let material = if known || hidden { Vec::new() } else { self.overlay.material_region(name) };
+            let material = if known || hidden || bare { Vec::new() } else { self.overlay.material_region(name) };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             let opaque = !hidden && self.overlay.opaque(name);
             let whole = || {
