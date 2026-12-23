@@ -8,7 +8,7 @@
 //! - Active click-through overlay items with automatic TTL expiration
 //! - Persistent subscription-backed AI turns (`agy` / `claude`)
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -58,6 +58,8 @@ use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
 use crate::titles::same_title;
+use crate::keyper;
+use crate::refusal::NO_ACCOUNT;
 use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
@@ -112,6 +114,14 @@ pub(crate) struct SharedState {
     pub(crate) switch: Switch,
     /// Where `config` is saved.
     settings_file: PathBuf,
+    /// One at a time turns the accessibility of the session on or off.
+    pub(crate) a11y_gate: Arc<Mutex<()>>,
+    /// Accessibility that was asked for before there was any state.
+    pub(crate) a11y_asked: Option<crate::a11y::Asked>,
+    /// Since when it is on, in ticks of the machine.
+    pub(crate) a11y_since: Option<u64>,
+    /// See `a11y::came_too_early`.
+    pub(crate) a11y_blind: crate::a11y::Blinds,
     /// Where it stands that the user stopped the programs outside: see `shut_outside`.
     esc_mark: PathBuf,
     pub(crate) status: DiveStatus,
@@ -148,6 +158,18 @@ pub(crate) struct SharedState {
     pub(crate) tts_cancel: Option<watch::Sender<bool>>,
     /// [`VOICE_READY`]; only a test changes it.
     voice_ready: bool,
+    /// The last input was an Escape for an open menu, which may still be there.
+    pub(crate) escaped: crate::brake::Escaped,
+    /// The window whose open menu held a step for another one back, for as long as that menu is there.
+    pub(crate) menu_met: Option<String>,
+    /// That menu was given its time to close.
+    menu_waited: bool,
+    /// How often the model looked at the screen.
+    pub(crate) looks: u64,
+    /// [`crate::brake::POPUP_RULE`]; only a test changes it.
+    pub(crate) popup_rule: bool,
+    /// How often the user turned the Dive on or off.
+    clicks: u64,
     pub(crate) mic_gate: Arc<MicGate>,
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) comp: LumeCompBackend,
@@ -201,6 +223,11 @@ pub(crate) struct SharedState {
     pub(crate) misses: u64,
     /// Which window was in front in this turn, and what the Dive did to change it.
     front: Front,
+    /// The last window in front, in a request or not.
+    last_front: Option<String>,
+    /// Why the last request that ended for another window did. A new one that nobody can place is asked about.
+    #[allow(dead_code)] // for the card that asks (D9)
+    left: Option<Left>,
     /// Why the turn that runs was stopped, as the user reads it.
     stopped_by: Option<&'static str>,
     /// The newest lease so far, and the newest that was over for good when the turn began: what is
@@ -212,6 +239,9 @@ pub(crate) struct SharedState {
     /// The window in front when the model last saw the screen, or the one it brought there itself: a key or a text
     /// that names no place is for it.
     pub(crate) looked: Option<String>,
+    /// The last window that was in `looked`, kept while a menu of it has the keyboard and no window is in front:
+    /// Escape closes the menu of that one, and of no other.
+    pub(crate) looked_under: Option<String>,
     lease_before_turn: u64,
     /// When a menu that is open was opened by a step: a picture of before does not show it.
     pub(crate) menu_came: Option<Instant>,
@@ -221,6 +251,8 @@ pub(crate) struct SharedState {
     ear: Option<Ear>,
     /// How many of those there were.
     ears: u64,
+    /// [`OUTSIDE_MAY_ACT`]; only a test changes it.
+    outside_may_act: bool,
     /// [`HEARS_OUTSIDE_FOR`]; only a test changes it.
     hears_outside_for: Duration,
     /// A program outside asked for the turn that runs, and [`SharedState::sent`] as it began.
@@ -248,11 +280,16 @@ impl SharedState {
             last_message: None,
             off_notice: None,
             outside_shut: false,
+            accessibility: None,
         };
         let switch = Switch::new(config.enabled);
         Self {
             config,
             settings_file: session::settings_file(),
+            a11y_gate: Arc::default(),
+            a11y_asked: None,
+            a11y_since: None,
+            a11y_blind: HashMap::new(),
             esc_mark: session::esc_mark(),
             status,
             wm_state: WmState::default(),
@@ -277,6 +314,12 @@ impl SharedState {
             realtime_input: None,
             tts_cancel: None,
             voice_ready: VOICE_READY,
+            escaped: crate::brake::Escaped::No,
+            menu_met: None,
+            menu_waited: false,
+            looks: 0,
+            popup_rule: crate::brake::POPUP_RULE,
+            clicks: 0,
             mic_gate: Arc::new(MicGate::default()),
             events_tx,
             comp: session::comp(),
@@ -305,16 +348,20 @@ impl SharedState {
             deaf: true,
             misses: 0,
             front: Front::default(),
+            last_front: None,
+            left: None,
             leased_turn: None,
             stopped_by: None,
             newest_lease: 0,
             windows_news: 0,
             looked: None,
+            looked_under: None,
             lease_before_turn: 0,
             comp_turn: None,
             menu_came: None,
             ear: None,
             ears: 0,
+            outside_may_act: OUTSIDE_MAY_ACT,
             hears_outside_for: HEARS_OUTSIDE_FOR,
             turn_of_outside: None,
             overlay_wake: Arc::new(tokio::sync::Notify::new()),
@@ -409,6 +456,33 @@ impl SharedState {
         }
     }
 
+    /// Where it stands what the accessibility of the session was like before the Dive.
+    pub(crate) fn a11y_note(&self) -> PathBuf {
+        crate::a11y::note_beside(&self.settings_file)
+    }
+
+    /// Writes down whether the Dive is on.
+    fn save_control(&self, config: &DiveConfig) -> io::Result<()> {
+        let saved = session::save_switch(config, &self.settings_file);
+        trace::emit("control.set", json!({ "on": config.enabled, "error": saved.as_ref().err().map(ToString::to_string) }));
+        if let Err(err) = &saved {
+            log::warn!("lume-dived: cannot save {}: {err}", self.settings_file.display());
+        }
+        saved
+    }
+
+    /// On or off, as `config` says, and why it is off when the user did not turn it off.
+    fn turn(&mut self, config: DiveConfig, notice: Option<String>) {
+        // The click is enough: it acts or only looks, as the user had it.
+        let mode = self.status.mode;
+        self.allow(mode, config.enabled);
+        self.awake.send_replace(!config.enabled);
+        self.config = config.clone();
+        self.status.off_notice = notice;
+        self.broadcast_status();
+        let _ = self.events_tx.send(DaemonEvent::ConfigUpdated { config });
+    }
+
     /// The Dive is off: what runs ends, and what was read of the screen is forgotten. The warm models
     /// end in `rest`, which has to wait for them.
     fn go_dark(&mut self) {
@@ -423,7 +497,7 @@ impl SharedState {
         self.mark_outside();
         // Nobody listens to lume-comp now: what acts waits for its next word.
         self.deaf = true;
-        (self.looked, self.last_look) = (None, None);
+        (self.looked, self.looked_under, self.last_look) = (None, None, None);
         self.status.phase = DivePhase::Idle;
         self.clear_overlays();
         if let Some(voice) = self.voice_stop.take() {
@@ -462,16 +536,66 @@ impl SharedState {
         self.lent_to.filter(|(_, epoch)| *epoch == self.halt.load(Ordering::Acquire)).map(|(id, _)| id)
     }
 
-    /// The Dive is about to do something that brings `what` to the front.
-    pub(crate) fn acts(&mut self, what: Brings) {
-        self.front.stood = names(&self.wm_state);
-        self.front.acted = Some((Instant::now(), what));
+    /// What the Dive did last, to put back with [`SharedState::did_not_act`].
+    pub(crate) fn last_act(&self) -> LastAct {
+        LastAct { acted: self.front.acted.clone(), stood: self.front.stood.clone(), front: self.front.last.clone(), sent: self.sent() }
     }
 
-    /// The program of what is about to open, so that its window is known when it was there all along.
-    fn opens(&mut self, names: Vec<String>) {
-        if let Some((_, Brings::Opened(of))) = &mut self.front.acted {
-            *of = names;
+    /// Nothing of the input went out, so what the Dive did last is what it was before it: a try while the user holds
+    /// the button is no reason for the window that they go to.
+    pub(crate) fn did_not_act(&mut self, before: LastAct) {
+        if self.sent() != before.sent {
+            // Something else did, as an app that opened meanwhile.
+            return;
+        }
+        self.front.acted = match (before.acted, self.front.acted.take()) {
+            // What that act was to bring may have come meanwhile, and it brings no other.
+            (Some((at, _)), Some((_, now))) if self.front.last != before.front => Some((at, now)),
+            (acted, _) => acted,
+        };
+        self.front.stood = before.stood;
+    }
+
+    /// The Dive is about to do something that brings `what` to the front.
+    pub(crate) fn acts(&mut self, what: Brings) {
+        let front = &mut self.front;
+        if let Brings::Opened { bin, site } = &what {
+            front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
+        }
+        if let Brings::This(id) = &what
+            && let Some(w) = self.wm_state.windows.iter().find(|w| w.id == *id)
+        {
+            // It goes on in what opened, which may have shown itself by nothing else.
+            front.has_opened(w);
+        }
+        front.stood = names(&self.wm_state);
+        front.acted = Some((Instant::now(), what));
+    }
+
+    /// The Dive goes to the window `id` on purpose: from here on it may act there.
+    pub(crate) fn goes_to(&mut self, id: &str) {
+        self.front.went.insert(id.into());
+    }
+
+    /// Whether the act that comes asks for a window of the same program, by its keys or by the name of what it
+    /// presses. It holds for every try of it.
+    pub(crate) fn asks_for_a_window(&mut self, asks: bool) {
+        self.front.asks = asks;
+    }
+
+    /// The program that is about to open, or show `url`, so that a window of it is known when it was there all along.
+    fn opens(&mut self, program: &str, url: Option<&str>) {
+        if let Some((_, Brings::Opened { bin, site })) = &mut self.front.acted {
+            *bin = program.into();
+            *site = url.map(host_of);
+            self.front.opening = Some(Opening { at: Instant::now(), bin: bin.clone(), site: site.clone(), pid: None, came: None });
+        }
+    }
+
+    /// The process that began for it.
+    fn opened_as(&mut self, pid: Option<u32>) {
+        if let Some(opening) = &mut self.front.opening {
+            opening.pid = pid;
         }
     }
 
@@ -488,29 +612,135 @@ impl SharedState {
         }
     }
 
-    /// Whether the window the model decided on is gone, and another one took its place that it did not see yet.
+    /// A request begins with the windows of now. The HUD has the keyboard while the user asks, so the window of the
+    /// request is the last one that had it.
+    fn begins_in_front(&mut self) {
+        self.front.begin(&self.wm_state, self.last_front.as_deref());
+    }
+
+    /// Refuses an act in the window `id` that is not of the request, and that the Dive did not go to on purpose: it may only
+    /// be what was behind. The model is told so once for each, see [`Self::was_told`], and then the request ends.
+    pub(crate) fn keeps_off(&mut self, id: &str) -> Result<(), &'static str> {
+        if self.may_act_on(id) {
+            return Ok(());
+        }
+        // A program outside knows of no request, and does not end the one of the user.
+        if !self.front.refused.contains(id) || OUTSIDE.try_with(|_| ()).is_ok() {
+            self.front.refuses = Some(id.into());
+            return Err(GO_FIRST);
+        }
+        let front = &self.front;
+        let gone = |id: &String| front.began.contains_key(id) && !self.wm_state.windows.iter().any(|w| w.id == *id);
+        let there = in_front(&self.wm_state).is_some_and(|w| front.has(&w.id));
+        self.leave(if there {
+            // The window of the request is still where it was.
+            Left::Elsewhere
+        } else if front.ours.iter().chain(&front.went).any(gone) {
+            Left::Closed
+        } else if front.put_away {
+            Left::PutAway
+        } else {
+            Left::Elsewhere
+        });
+        Err(STOPPED)
+    }
+
+    /// What it was told to do came to an end, with `error`. One step may ask for a window more than once, and only now the
+    /// model reads that it did not go there.
+    pub(crate) fn was_told(&mut self, error: Option<&str>) {
+        let refused = self.front.refuses.take().filter(|_| error.is_some_and(|error| error.contains(GO_FIRST)) && OUTSIDE.try_with(|_| ()).is_err());
+        self.front.refused.extend(refused);
+    }
+
+    /// Whether an act may go to the window `id`.
+    pub(crate) fn may_act_on(&self, id: &str) -> bool {
+        !self.turn_open || self.mode() != DiveMode::Act || !self.front.known && self.front.ours.is_empty() || self.front.has(id)
+    }
+
+    /// The Dive closed the window `id`, or put it away.
+    pub(crate) fn puts_away(&mut self, id: &str) {
+        self.front.put_away |= self.front.has(id);
+    }
+
+    /// Whether the window the model decided on is gone, and another one is in front that it did not see yet.
     pub(crate) fn looks_first(&self) -> bool {
         let front = in_front(&self.wm_state).map(|w| &w.id);
-        front.is_some() && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
+        front.is_some_and(|front| self.front.has(front)) && front == self.front.uncovered.as_ref() && front != self.looked.as_ref()
+    }
+
+    /// Whose the window in front is, as far as the request knows.
+    #[allow(dead_code)] // for what counts as the effect of an act (D7)
+    pub(crate) fn whose_is_the_front(&self) -> Whose {
+        match in_front(&self.wm_state) {
+            Some(_) if self.front.doubt.is_some() => Whose::Unknown,
+            Some(front) if self.front.has(&front.id) => Whose::Request,
+            Some(_) => Whose::User,
+            None => Whose::Unknown,
+        }
+    }
+
+    fn leave(&mut self, why: Left) {
+        trace::emit("front.left", json!({ "why": format!("{why:?}") }));
+        self.left = Some(why);
+        self.end_what_runs(why.said());
+        self.clear_overlays();
+    }
+
+    /// Why a step stays in while a menu of the window `of`, which it is not for, is open. Whoever opened it may close it
+    /// at once: the model looks again, and only a menu that is still there then ends the request.
+    pub(crate) fn meets_menu_of(&mut self, of: &str) -> &'static str {
+        if self.menu_met.replace(of.into()).as_deref() == Some(of) { crate::actions::MENU_OF_ANOTHER } else { FRONT_CHANGED }
+    }
+
+    /// Whether a step waits for the menu of another window that held one back before. Not after `enough`.
+    pub(crate) fn waits_for_a_menu(&mut self, enough: bool) -> bool {
+        self.menu_waited |= enough && self.menu_met.is_some();
+        self.menu_met.is_some() && !self.menu_waited
+    }
+
+    /// The model looked at the screen, with this window in front. Empty or none: no window was.
+    pub(crate) fn looks_at(&mut self, id: Option<String>) {
+        self.looks += 1;
+        self.shows(id);
+    }
+
+    /// The same for the screen that comes with an answer, whether the model reads it or not.
+    pub(crate) fn shows(&mut self, id: Option<String>) {
+        let id = id.filter(|id| !id.is_empty());
+        if id.is_some() {
+            self.looked_under.clone_from(&id);
+        }
+        self.looked = id;
+    }
+
+    /// The window that the model has seen, when a menu of it has the keyboard: an Escape is for that menu.
+    pub(crate) fn menu_seen(&self) -> Option<&lume_wm::WmWindow> {
+        crate::brake::menu_owner(&self.wm_state).filter(|w| self.last_seen() == Some(w.id.as_str()))
+    }
+
+    /// The last window that the model has seen, whatever is over it.
+    pub(crate) fn last_seen(&self) -> Option<&str> {
+        self.looked.as_deref().or(self.looked_under.as_deref())
     }
 
     /// How long until it is known whether the user went to the window in front. `None`: nothing is in doubt.
     pub(crate) fn doubts_the_front(&self) -> Option<Duration> {
-        self.front.doubt.as_ref()?;
-        let left = self.front.acted.as_ref().map_or(Duration::ZERO, |(at, _)| Front::TAKES.saturating_sub(at.elapsed()));
+        let left = self.front.unsure_for(self.front.doubt.as_ref()?);
         Some(left.max(Duration::from_millis(10)))
     }
 
     /// Ends the request once the window in front of `wm` is another one because the user went there.
     fn follow_the_front(&mut self, wm: &WmState) {
+        if let Some(front) = in_front(wm) {
+            self.last_front = Some(front.id.clone());
+        }
         if !self.turn_open || self.mode() != DiveMode::Act {
             self.front = Front::default();
             return;
         }
         let busy = self.lent().is_some();
-        if let Some(why) = self.front.left(wm, busy) {
-            self.end_what_runs(why);
-            self.clear_overlays();
+        if let Some(why) = self.front.left(&self.wm_state, wm, busy) {
+            self.leave(why);
         }
     }
 
@@ -526,6 +756,10 @@ impl SharedState {
         if shut {
             // It stopped everything there was to stop.
             self.ear = None;
+        }
+        if !self.outside_may_act {
+            // There is nobody to stop, and nothing for the window to say.
+            return;
         }
         self.write_esc_mark(shut);
         if self.status.outside_shut != shut {
@@ -566,7 +800,7 @@ impl SharedState {
     fn let_go_of_turn(&mut self) {
         let acted = self.outside_acted();
         self.turn_of_outside = None;
-        if let Some(turn) = self.comp_turn.take().filter(|_| acted && !self.status.outside_shut && self.config.enabled) {
+        if let Some(turn) = self.comp_turn.take().filter(|_| acted && self.outside_may_act && !self.status.outside_shut && self.config.enabled) {
             self.hear_outside(turn);
         }
     }
@@ -770,24 +1004,17 @@ fn comes_up_shut(mark: &Path) -> bool {
 
 /// Starts the resident `lume-dived` daemon.
 pub async fn run_daemon() -> io::Result<()> {
-    // Before anyone can ask the Dive for anything.
-    let (config, off_notice) = come_up(&session::settings_file());
+    // Before accessibility, for a second daemon ends here and has nothing to ask for.
     let sock_path = session::daemon_socket();
     let listener = bind_socket(&sock_path)?;
+    // Whoever connects meanwhile is answered in the loop below, once all of this is done.
+    let shared = start_from(&session::settings_file(), trace::init, |state| {
+        state.status.outside_shut = state.outside_may_act && comes_up_shut(&state.esc_mark);
+        crate::peer::know_the_hud();
+    })
+    .await;
+
     log::info!("lume-dived listening on {}", sock_path.display());
-    trace::init();
-
-    let (events_tx, _) = broadcast::channel::<DaemonEvent>(256);
-    let mut state = SharedState::new(config, events_tx);
-    state.status.off_notice = off_notice;
-    state.status.outside_shut = comes_up_shut(&state.esc_mark);
-    let shared = Arc::new(Mutex::new(state));
-
-    // The HUD connects at once; what needs the windows waits for them (`awake`).
-    wake_soon(&shared).await;
-
-    // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
-    spawn_compositor_watcher(Arc::clone(&shared), session::comp().socket_path().to_path_buf());
 
     // Background task: expire timed overlay items every 250ms.
     spawn_overlay_sweeper(Arc::clone(&shared));
@@ -805,6 +1032,28 @@ pub async fn run_daemon() -> io::Result<()> {
             }
         });
     }
+}
+
+/// From the settings to a Dive that hears lume-comp. Accessibility goes first; then `init`, for what else the daemon
+/// needs, and `with`, which finishes the state before anything goes by it.
+async fn start_from(settings: &Path, init: impl FnOnce(), with: impl FnOnce(&mut SharedState)) -> Arc<Mutex<SharedState>> {
+    let asked = crate::a11y::at_once(settings);
+    init();
+    let (config, off_notice) = come_up(settings);
+    let mut state = SharedState::new(config, broadcast::channel::<DaemonEvent>(256).0);
+    state.status.off_notice = off_notice;
+    state.a11y_asked = asked.filter(|_| state.config.enabled);
+    with(&mut state);
+    let socket = state.comp.socket_path().to_path_buf();
+    let shared = Arc::new(Mutex::new(state));
+
+    // The HUD connects at once; what needs the windows waits for them (`awake`).
+    wake_soon(&shared).await;
+    offer_soon(&shared);
+
+    // Background task: live lume-comp event stream (WmState + DiveLease + hardware DiveAborted).
+    spawn_compositor_watcher(Arc::clone(&shared), socket);
+    shared
 }
 
 /// Reads the screen for the first time and warms the models up, if the Dive is on: when the daemon
@@ -847,10 +1096,16 @@ async fn awake(shared: &Arc<Mutex<SharedState>>, req: &ClientRequest, at_most: D
 }
 
 async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
-    // Without this flag no app publishes where its buttons are. Session-scoped, never persisted.
+    // Without this flag no app publishes where its buttons are. It outlives the Dive (`a11y.rs`).
+    let (came_on, clicked) = { let st = shared.lock().await; (st.came_on, st.clicks > 0) };
     let flag = async {
-        match SceneClient::enable_session_accessibility().await {
-            Ok(()) => trace::emit("a11y.enabled", json!({})),
+        match crate::a11y::light_up(shared, clicked).await {
+            // How long an app that opened with the session had to ask in vain.
+            // From the start of the process as well: until it asked, and until the bus had answered.
+            Ok(times) => {
+                let (asked, answered) = times.unwrap_or_default();
+                trace::emit("a11y.enabled", json!({ "ms": came_on.map(|at| at.elapsed().as_millis() as u64), "asked_ms": asked, "answered_ms": answered }));
+            }
             Err(err) => {
                 log::warn!("cannot enable session accessibility: {err}");
                 trace::emit("a11y.enabled", json!({ "error": err }));
@@ -871,6 +1126,12 @@ async fn get_ready(shared: &Arc<Mutex<SharedState>>) {
     if flagged.is_err() {
         flag.await;
     }
+}
+
+/// Asks the user about the accessibility that a Dive that is off left on. Nobody waits for it.
+fn offer_soon(shared: &Arc<Mutex<SharedState>>) {
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move { crate::a11y::offer(&shared).await });
 }
 
 /// Ends the models that wait for the next turn, once the Dive is off.
@@ -932,6 +1193,15 @@ pub(crate) fn update_wm_state(st: &mut SharedState, wm: WmState) {
         .map(|w| w.title.clone());
     st.arrivals.note(&st.wm_state, &wm);
     st.follow_the_front(&wm);
+    if st.menu_met.is_some() && wm.popup_window.as_ref().and_then(Option::as_ref) != st.menu_met.as_ref() {
+        (st.menu_met, st.menu_waited) = (None, false);
+    }
+    let menu = |wm: &WmState| wm.popup_window.as_ref().is_some_and(Option::is_some);
+    if menu(&st.wm_state) && !menu(&wm) {
+        // What was turned down for it may go on.
+        st.turn_guard.way_is_free();
+        st.agent_guard.way_is_free();
+    }
     st.wm_state = wm;
     st.windows_news += 1;
 }
@@ -949,30 +1219,89 @@ fn spawn_compositor_watcher(shared: Arc<Mutex<SharedState>>, socket: std::path::
     });
 }
 
-/// Hears lume-comp until the subscription breaks off for good.
+/// Hears lume-comp until the subscription breaks off for good, or until the one that speaks turns out to be too old.
+///
+/// Each connection may be to another lume-comp, so it is asked what it can do before anything acts through it. Until
+/// it says so the Dive stays deaf: nothing acts, nothing is turned off, and it is asked again.
 async fn listen(shared: &Arc<Mutex<SharedState>>, mut rx: DiveHearer) {
+    // When to ask again, and how long to wait after that. `None`: it answered, or nobody is there.
+    let mut ask: Option<(Instant, Duration)> = None;
+    let mut known = false;
     loop {
         let doubt = shared.lock().await.doubts_the_front();
-        let heard = match doubt {
-            None => rx.hear().await,
-            Some(left) => match tokio::time::timeout(left, rx.hear()).await {
-                Ok(heard) => heard,
-                Err(_) => {
-                    // Nothing new, and the time that a click takes is over.
-                    let mut st = shared.lock().await;
+        let again = ask.map(|(at, _)| at.saturating_duration_since(Instant::now()));
+        let heard = match doubt.into_iter().chain(again).min() {
+            None => Some(rx.hear().await),
+            Some(left) => tokio::time::timeout(left, rx.hear()).await.ok(),
+        };
+        let event = match heard {
+            Some(Some(Heard::Event(event))) => Some(event),
+            Some(Some(Heard::Missed)) => {
+                missed(&mut *shared.lock().await);
+                None
+            }
+            Some(None) => break,
+            None => {
+                // Nothing new, and the time that a click takes may be over.
+                let mut st = shared.lock().await;
+                if st.doubts_the_front().is_some() {
                     let wm = st.wm_state.clone();
                     st.follow_the_front(&wm);
-                    continue;
                 }
-            },
+                None
+            }
         };
+        if event == Some(DiveStreamEvent::Disconnected) {
+            (known, ask) = (false, None);
+        } else if !known && (ask.is_some_and(|(at, _)| at <= Instant::now()) || ask.is_none() && event.is_some()) {
+            let socket = shared.lock().await.comp.socket_path().to_path_buf();
+            match DiveLeaseClient::can_act_at(&socket).await {
+                Ok(true) => (known, ask) = (true, None),
+                Ok(false) => return turn_off_for_update(shared).await,
+                Err(err) => {
+                    trace::emit("session.unasked", json!({ "error": err.to_string() }));
+                    let wait = ask.map_or(ASKS_AGAIN, |(_, wait)| (wait * 2).min(ASKS_AT_LEAST));
+                    ask = Some((Instant::now() + wait, wait));
+                }
+            }
+        }
         let mut st = shared.lock().await;
-        match heard {
-            Some(Heard::Event(event)) => hear(&mut st, event),
-            Some(Heard::Missed) => missed(&mut st),
-            None => break,
+        if let Some(event) = event {
+            hear(&mut st, event);
+            ask_what_opened(shared, &mut st);
+        }
+        if ask.is_some() {
+            st.deaf = true;
+        } else if known {
+            st.deaf = false;
         }
     }
+}
+
+/// How soon lume-comp is asked again what it can do when it did not say, and how seldom after a while.
+const ASKS_AGAIN: Duration = Duration::from_millis(250);
+const ASKS_AT_LEAST: Duration = Duration::from_secs(2);
+
+/// Another lume-comp took the place of the one the Dive was turned on with, and it cannot do what the Dive needs. It is
+/// off from here on, in its file as well, and only the click turns it on again.
+async fn turn_off_for_update(shared: &Arc<Mutex<SharedState>>) {
+    {
+        let mut st = shared.lock().await;
+        if !st.config.enabled {
+            return;
+        }
+        if st.turn_open {
+            st.stopped_by.get_or_insert(SIGN_OUT);
+        }
+        let mut config = st.config.clone();
+        config.switch(false);
+        let saved = st.save_control(&config);
+        st.turn(config, Some(if saved.is_ok() { NEEDS_UPDATE.into() } else { format!("{NEEDS_UPDATE} {OFF_NOT_SAVED}") }));
+    }
+    // Whoever called this ends with the Dive.
+    offer_soon(shared);
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move { rest(&shared).await });
 }
 
 fn hear(st: &mut SharedState, event: DiveStreamEvent) {
@@ -991,7 +1320,8 @@ fn hear(st: &mut SharedState, event: DiveStreamEvent) {
                 st.broadcast_status();
             }
         }
-        DiveStreamEvent::Lease(lease) => st.set_lease_active(lease.active),
+        // One that only looks is the daemon asking what lume-comp can do.
+        DiveStreamEvent::Lease(lease) => st.set_lease_active(lease.active && lease.mode != Some(DiveMode::Guide)),
         DiveStreamEvent::Aborted { lease_id, reason, turn } => {
             on_aborted(st, lease_id, reason, turn);
             trace::emit("lease.aborted", json!({ "reason": format!("{reason:?}"), "lease_id": lease_id, "turn": turn }));
@@ -1027,45 +1357,226 @@ fn unheard(st: &mut SharedState) {
 struct Front {
     /// The last one in front, whatever is over it now: the HUD, the bar and Spotlight are no windows.
     last: Option<String>,
+    /// The program of that one.
+    program: (String, u32),
     /// The windows of the beginning.
     began: HashMap<String, String>,
     /// The windows and their titles as the Dive last did something.
     stood: HashMap<String, String>,
     /// When that was, and what it brings.
     acted: Option<(Instant, Brings)>,
+    /// What the Dive opened and whose window did not come yet. The first one of the day may take long.
+    opening: Option<Opening>,
+    /// The act asked for a window of the same program.
+    asks: bool,
     /// One that was there before came to the front right after input to another: a link brings the browser that
-    /// way, and the user may have gone there. From which window, and to which.
-    doubt: Option<(String, String)>,
-    /// The one that came to the front because the Dive closed the one over it.
+    /// way, and the user may have gone there.
+    doubt: Option<Doubt>,
+    /// A window that floats and left the list: lume-comp 25 does not list it while its title bar is dragged, and nothing
+    /// has the focus meanwhile.
+    held: Option<(lume_wm::WmWindow, Instant)>,
+    /// The request began, with the windows of `began`, also when none of them was in front.
+    known: bool,
+    /// The windows of the request: the one it began on, what the Dive opened, a dialog or a window that its act asked for,
+    /// the browser that a link brought, the one on the desktop the user sent it to, and another id of any. Only
+    /// [`Front::begin`] and [`Front::takes`] put one here.
+    ours: HashSet<String>,
+    /// Those that the Dive went to on purpose, and those in which it was told that it did not. `refuses`: the one of the
+    /// step that runs.
+    went: HashSet<String>,
+    refused: HashSet<String>,
+    refuses: Option<String>,
+    /// The Dive closed a window of the request, or put it away.
+    put_away: bool,
+    /// What came to the front because the one over it closed.
     uncovered: Option<String>,
+}
+
+#[derive(Debug)]
+struct Opening {
+    at: Instant,
+    bin: String,
+    /// The host, when it is a page.
+    site: Option<String>,
+    pid: Option<u32>,
+    /// When its window came. Some apps show a small one first.
+    came: Option<Instant>,
+}
+
+impl Opening {
+    fn is_its(&self, w: &lume_wm::WmWindow) -> bool {
+        if self.site.is_some() { may_show_site(&w.app_id, &self.bin) } else { is_window_of(&w.app_id, &self.bin) || self.pid.is_some_and(|pid| descends(w.pid, pid)) }
+    }
+
+    fn awaited(&self) -> bool {
+        self.at.elapsed() < Front::OPENS && self.came.is_none_or(|at| at.elapsed() < Front::AT_ONCE)
+    }
+}
+
+/// Whether the process `pid` is `from`, or began in it.
+fn descends(mut pid: u32, from: u32) -> bool {
+    for _ in 0..12 {
+        if pid <= 1 {
+            return false;
+        }
+        if pid == from {
+            return true;
+        }
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        // The name stands in brackets, and may have any of them in it: the parent is the second after the last.
+        pid = stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)?.parse().ok()).unwrap_or(0);
+    }
+    false
+}
+
+/// Whether this is the box for a file that the system shows for another program, by its process and not by its title.
+fn is_portal(w: &lume_wm::WmWindow) -> bool {
+    w.pid != 0 && fs::read_link(format!("/proc/{}/exe", w.pid)).is_ok_and(|exe| is_portal_program(&exe, &w.app_id) && is_installed(w.pid, &exe))
+}
+
+/// By the file that it runs. The one of LumeOS is the same program that shows folders.
+fn is_portal_program(exe: &Path, app_id: &str) -> bool {
+    #[cfg(test)]
+    if tests::PORTAL.with_borrow(|portal| portal.as_deref() == Some(exe)) {
+        return true;
+    }
+    let name = exe.file_name().unwrap_or_default().to_string_lossy();
+    exe.starts_with("/usr") && (name.starts_with("xdg-desktop-portal") || name == "lume-files" && app_id == "org.lumeos.Files.Chooser")
+}
+
+/// See [`SharedState::whose_is_the_front`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    /// It began there, the user named it, or the Dive opened it or was told to go there.
+    Request,
+    /// Nothing of the request explains it.
+    User,
+    /// A window in doubt, or none.
+    Unknown,
+}
+
+/// Why a request ends for the window in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// The user went to a window that was there.
+    Switched,
+    /// Who brought it is not known.
+    Moved,
+    /// The window of the request closed, or the Dive put it away, and another one is in front.
+    Closed,
+    PutAway,
+    /// The next step was for a window that is not of the request, and nothing happened to the one that is.
+    Elsewhere,
+}
+
+impl Left {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Switched => SWITCHED,
+            Self::Moved => FRONT_MOVED,
+            Self::Closed => CLOSED,
+            Self::PutAway => PUT_AWAY,
+            Self::Elsewhere => ELSEWHERE,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Doubt {
+    from: String,
+    to: String,
+    /// When it came to the front. What a link opened changes its title at once, and what the user does there later
+    /// changes it too.
+    since: Instant,
+    /// It opened just now, in the program of the last act. Only what kind of window it is tells: a dialog, an alert
+    /// or a box for a file, as the app says. (A window without tabs that a page opens is to be another sign, once
+    /// it is measured.)
+    new: bool,
+    /// That was asked for, and what came of it.
+    asked: bool,
+    dialog: Option<bool>,
+}
+
+/// Whether `now` is the window `held`, let go somewhere else.
+fn is_the_same(held: &lume_wm::WmWindow, now: &lume_wm::WmWindow) -> bool {
+    let of = |w: &lume_wm::WmWindow| (w.pid, w.app_id.clone(), w.title.clone(), w.width, w.height, w.floating);
+    held.floating && held.pid != 0 && of(held) == of(now)
 }
 
 fn names(wm: &WmState) -> HashMap<String, String> {
     wm.windows.iter().map(|w| (w.id.clone(), w.title.clone())).collect()
 }
 
+/// See [`SharedState::last_act`].
+pub(crate) struct LastAct {
+    acted: Option<(Instant, Brings)>,
+    stood: HashMap<String, String>,
+    front: Option<String>,
+    sent: u64,
+}
+
 /// The window that something the Dive does brings to the front.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum Brings {
     /// The one it is for.
     This(String),
     /// Any: another one closed, or the user named it.
     Any,
-    /// Any: an app or a page opens. The names of the app, when there is one.
-    Opened(Vec<String>),
+    /// Those of a desktop.
+    Desktop(i32),
+    /// An app opens, or the page of a site in a browser.
+    Opened { bin: String, site: Option<String> },
 }
 
 impl Front {
     /// From something the Dive did to the window it brings to the front. A link took up to 0.85 s in a VM, and a
     /// program that saves before it closes may take longer.
     const TAKES: Duration = Duration::from_secs(3);
-    /// Until then no other explanation is asked for of what opens an app or a page, or acts on a window.
+    /// Until then no other explanation is asked for of what acts on a window, and one that opened may still turn out to
+    /// be a dialog.
     const AT_ONCE: Duration = Duration::from_secs(1);
 
-    /// What the Dive opened is here, in the window `id`: it brings no other one after that.
-    fn has_come(&mut self, id: &str) {
-        if let Some((_, what @ (Brings::Any | Brings::Opened(_)))) = &mut self.acted {
-            *what = Brings::This(id.into());
+    /// How long the user may drag a window of the request.
+    const DRAGGED: Duration = Duration::from_secs(10);
+    /// A program that never opens is not waited for: a window of it that comes later is of the user. A small app took
+    /// up to 1.1 s in a VM, and a browser on a busy machine takes many times that.
+    const OPENS: Duration = Duration::from_secs(20);
+
+    /// Whether the Dive may be at work in the window `id`.
+    fn has(&self, id: &str) -> bool {
+        self.ours.contains(id) || self.went.contains(id)
+    }
+
+    fn begin(&mut self, wm: &WmState, last: Option<&str>) {
+        // One that is put away, or on another desktop, is not what the user looks at.
+        let shown = |w: &lume_wm::WmWindow| !w.minimized && wm.outputs.iter().find(|o| o.name == w.output).is_none_or(|o| o.active_workspace == w.workspace_id);
+        // While a menu of GTK or Qt is open no window has the keyboard, and the request is on the one that it is of.
+        let front = in_front(wm).or_else(|| crate::brake::menu_owner(wm)).or_else(|| wm.windows.iter().find(|w| Some(w.id.as_str()) == last && shown(w)));
+        self.program = front.map(|w| (w.app_id.clone(), w.pid)).unwrap_or_default();
+        self.last = front.map(|w| w.id.clone());
+        (self.began, self.stood, self.known) = (names(wm), names(wm), true);
+        self.ours = self.last.iter().cloned().collect();
+    }
+
+    /// The window `w` is one of the request from here on.
+    fn takes(&mut self, w: &lume_wm::WmWindow) {
+        self.ours.insert(w.id.clone());
+        self.has_opened(w);
+        if let Some((_, what @ (Brings::Any | Brings::Opened { .. }))) = &mut self.acted {
+            *what = Brings::This(w.id.clone());
+        }
+    }
+
+    /// Another window takes the place of `id`, which did not close then.
+    fn instead_of(&mut self, id: &str) {
+        self.ours.remove(id);
+        self.went.remove(id);
+    }
+
+    /// What the Dive opened shows in `w`, if it is of that program: only a splash may still come before its window.
+    fn has_opened(&mut self, w: &lume_wm::WmWindow) {
+        if let Some(opening) = self.opening.as_mut().filter(|opening| opening.is_its(w)) {
+            opening.came.get_or_insert_with(Instant::now);
         }
     }
 
@@ -1074,76 +1585,185 @@ impl Front {
         self.stood.get(&w.id).is_some_and(|title| !same_title(title, &w.title, false))
     }
 
-    /// Why the request ends, when the window in front of `wm` is not one that the Dive brought. `busy`: input of
-    /// the Dive is on its way.
-    fn left(&mut self, wm: &WmState, busy: bool) -> Option<&'static str> {
+    /// How long until `doubt` is over. A window that was there comes to the front for a file or a link and may show its
+    /// name only later: it has as long as what the Dive did takes. One that opened only has to be told from a dialog.
+    fn unsure_for(&self, doubt: &Doubt) -> Duration {
+        if doubt.new {
+            return Self::AT_ONCE.saturating_sub(doubt.since.elapsed());
+        }
+        self.acted.as_ref().map_or(Duration::ZERO, |(at, _)| Self::TAKES.saturating_sub(at.elapsed()))
+    }
+
+    /// Why the request ends, when the window in front of `wm`, which follows `then`, is not one that the Dive
+    /// brought. `busy`: input of the Dive is on its way. That it goes on makes a window none of the request.
+    fn left(&mut self, then: &WmState, wm: &WmState, busy: bool) -> Option<Left> {
         let age = self.acted.as_ref().map(|(at, _)| at.elapsed());
         let recent = busy || age.is_some_and(|age| age < Self::TAKES);
         let front = in_front(wm);
+        let there = |wm: &WmState, id: &str| wm.windows.iter().any(|w| w.id == id);
         // Whatever is over the windows by now.
-        if let Some((from, to)) = self.doubt.clone() {
-            if wm.windows.iter().any(|w| w.id == to && self.is_another(w)) {
-                // What the click opened.
+        if let Some(doubt) = self.doubt.clone() {
+            let late = self.unsure_for(&doubt).is_zero();
+            let Doubt { from, to, new, dialog, .. } = doubt;
+            // The next page of an assistant: its window takes the place of the one before, a moment later. So that one
+            // is given its second, whatever the app says of the new one.
+            let may_go = new && self.has(&from);
+            let replaced = may_go && !late && there(then, &from) && !there(wm, &from);
+            let over = late || dialog == Some(false) && !(may_go && there(wm, &from));
+            let brought = wm.windows.iter().find(|w| w.id == to && (dialog == Some(true) || replaced || !over && self.is_another(w)));
+            if let Some(w) = brought {
                 self.doubt = None;
-                self.has_come(&to);
-            } else if !recent && front.is_none_or(|w| w.id != from) {
+                if replaced {
+                    self.instead_of(&from);
+                }
+                self.takes(w);
+            } else if over && !busy && front.is_none_or(|w| w.id != from) {
                 self.doubt = None;
-                return Some(FRONT_MOVED);
+                if !new {
+                    return Some(Left::Moved);
+                }
             }
+        }
+        if let Some(held) = self.last.as_ref().and_then(|last| then.windows.iter().find(|w| w.id == *last)).filter(|w| !there(wm, &w.id)) {
+            self.held = Some((held.clone(), Instant::now()));
         }
         let now = front?;
-        let Some(before) = self.last.replace(now.id.clone()) else {
-            (self.began, self.stood) = (names(wm), names(wm));
+        let held = self.held.take();
+        let program = std::mem::replace(&mut self.program, (now.app_id.clone(), now.pid));
+        let last = self.last.replace(now.id.clone());
+        if last.is_none() && (!self.known || self.acted.is_none() && self.began.contains_key(&now.id)) {
+            // No window had the keyboard yet: the request is on the first one of those that were there.
+            if !self.known {
+                (self.began, self.stood) = (names(wm), names(wm));
+            }
+            self.takes(now);
             return None;
-        };
+        }
+        let before = last.unwrap_or_default();
         if before == now.id {
             if self.is_another(now) {
-                self.has_come(&now.id);
+                self.has_opened(now);
             }
             return None;
         }
-        let from = self.doubt.take().map_or_else(|| before.clone(), |(from, _)| from);
-        let gone = !wm.windows.iter().any(|w| w.id == before);
-        let new = !self.stood.contains_key(&now.id);
-        if new && !gone && self.acted.is_none() {
-            // The Dive did nothing yet, so it is not its own. One in the place of another may only have a new id.
-            return Some(FRONT_MOVED);
+        let from = self.doubt.take().map_or_else(|| before.clone(), |doubt| doubt.from);
+        let gone = !before.is_empty() && !there(wm, &before);
+        self.uncovered = Some(now.id.clone()).filter(|_| gone && self.began.contains_key(&before) && self.stood.contains_key(&now.id));
+        if !self.stood.contains_key(&now.id) {
+            let same = program == self.program || program.1 != 0 && program.1 == now.pid;
+            let opened = self.opening.as_ref().is_some_and(|opening| opening.is_its(now) && opening.awaited());
+            // One that takes the place of another in one go only got a new id.
+            let dropped = held.is_some_and(|(held, at)| {
+                let back = wm.windows.iter().filter(|w| !self.stood.contains_key(&w.id) && is_the_same(&held, w)).count();
+                held.id == before && at.elapsed() < Self::DRAGGED && back == 1 && is_the_same(&held, now)
+            });
+            let swapped = gone && same && (there(then, &before) || dropped);
+            let asked = self.acted.is_some() && recent && (is_portal(now) || same && self.asks);
+            if opened || asked || swapped && self.has(&before) {
+                if swapped {
+                    self.instead_of(&before);
+                }
+                self.takes(now);
+                // One act asks for one window.
+                self.asks &= opened;
+                return None;
+            }
+            if swapped {
+                return None;
+            }
+            if self.acted.is_none() {
+                // Nothing the Dive did brought it.
+                return Some(Left::Moved);
+            }
+            // Whatever else opens after an act is not of the request and ends nothing: the Dive goes there on purpose
+            // if that is what it was for. Only a dialog, as the app says, is of it at once.
+            if recent && same {
+                self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), new: true, asked: false, dialog: None });
+            }
+            return None;
         }
-        // One that opened, one that opened in this turn and closed (a dialog gives the front back), and one that was
-        // only covered for a moment.
-        if new || gone && !self.began.contains_key(&before) || from == now.id {
-            self.has_come(&now.id);
+        // One that was only covered for a moment, or by one that opened in this turn and closed.
+        if from == now.id || gone && !self.began.contains_key(&before) {
             return None;
         }
         if !recent {
-            return Some(if gone { FRONT_MOVED } else { SWITCHED });
+            return Some(if gone || before.is_empty() { Left::Moved } else { Left::Switched });
         }
         let at_once = age.is_some_and(|age| age < Self::AT_ONCE);
-        let closed = gone && matches!(&self.acted, Some((_, Brings::This(id))) if *id == before);
-        let brought = match self.acted.as_ref().map(|(_, what)| what) {
-            Some(Brings::This(id)) => closed || *id == now.id,
-            Some(Brings::Any) => at_once || gone,
-            Some(Brings::Opened(of)) => at_once || of.iter().any(|name| is_of_app(&now.app_id, name)),
-            None => false,
+        let (explained, taken) = match self.acted.as_ref().map(|(_, what)| what) {
+            Some(Brings::This(id)) => (*id == now.id || gone && *id == before, false),
+            Some(Brings::Any) => (at_once || gone, false),
+            Some(Brings::Desktop(id)) => (at_once, at_once && now.workspace_id == *id),
+            Some(Brings::Opened { bin, site: None }) => {
+                let its = is_window_of(&now.app_id, bin) || at_once && may_be_of(&now.app_id, bin);
+                (its, its)
+            }
+            // Later on, another window of the same browser is no page that opened, unless it shows that site already.
+            Some(Brings::Opened { bin, site: Some(host) }) => {
+                // The page may take longer than its browser to come.
+                let comes = at_once && self.opening.as_ref().is_some_and(|opening| opening.came.is_none());
+                let its = may_show_site(&now.app_id, bin) && (comes || names_site(&now.title, host));
+                (its, its)
+            }
+            None => (false, false),
         };
-        if closed {
-            self.uncovered = Some(now.id.clone());
-        }
-        if brought || self.is_another(now) {
-            self.has_come(&now.id);
-        } else {
-            self.doubt = Some((from, now.id.clone()));
+        if taken || !explained && self.is_another(now) {
+            self.takes(now);
+        } else if !explained {
+            self.doubt = Some(Doubt { from, to: now.id.clone(), since: Instant::now(), new: false, asked: true, dialog: None });
         }
         None
     }
 }
 
-/// Whether a window with this `app_id` is of the app called `name`: "com.discordapp.Discord" of "discord",
-/// "google-chrome" of "google-chrome-stable".
-fn is_of_app(app_id: &str, name: &str) -> bool {
-    let last = |text: &str| text.rsplit(['.', '/']).next().unwrap_or_default().to_lowercase();
-    let (app, name) = (last(app_id), last(name));
-    app.len().min(name.len()) >= 3 && (app == name || app.starts_with(&format!("{name}-")) || name.starts_with(&format!("{app}-")))
+/// Asks the app what kind of window opened, once, when only that tells whether the Dive opened it.
+pub(crate) fn ask_what_opened(shared: &Arc<Mutex<SharedState>>, st: &mut SharedState) {
+    let Some(doubt) = st.front.doubt.as_mut().filter(|doubt| doubt.new && !doubt.asked) else { return };
+    doubt.asked = true;
+    let (shared, id, since) = (Arc::clone(shared), doubt.to.clone(), doubt.since);
+    tokio::spawn(async move {
+        // Its tree may come a moment after the window.
+        while since.elapsed() < Front::AT_ONCE {
+            let (client, wm) = {
+                let st = shared.lock().await;
+                (st.scene_client.clone(), st.wm_state.clone())
+            };
+            let role = client.role_in_front(&wm).await;
+            let mut st = shared.lock().await;
+            let Some(doubt) = st.front.doubt.as_mut().filter(|doubt| doubt.to == id && doubt.since == since) else { return };
+            if let Some((role, modal)) = role.filter(|_| in_front(&wm).is_some_and(|w| w.id == id)) {
+                doubt.dialog = Some(modal || crate::scene::DIALOG_ROLES.contains(&role));
+                trace::emit("front.opened", json!({ "role": role, "modal": modal, "ms": since.elapsed().as_millis() as u64 }));
+                let now = st.wm_state.clone();
+                st.follow_the_front(&now);
+                return;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    });
+}
+
+/// The host of an address.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase()
+}
+
+/// Whether the title of a page names the site `host`: "YouTube", "Mercado Livre" of `mercadolivre.com.br`.
+fn names_site(title: &str, host: &str) -> bool {
+    let title: String = crate::router::fold_accents(title).chars().filter(|c| c.is_alphanumeric()).collect();
+    host.split('.').any(|part| part.len() > 3 && part.chars().any(char::is_alphabetic) && title.contains(&part.replace('-', "")))
+}
+
+/// Waits until it is known who brought the window in front, so that the user going there is not taken for what an
+/// action did. Only a window that was there before is ever in doubt, and not for long.
+pub(crate) async fn known_front(shared: &Arc<Mutex<SharedState>>) {
+    let deadline = Instant::now() + Front::TAKES;
+    while shared.lock().await.doubts_the_front().is_some() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        refresh_windows(shared).await;
+    }
 }
 
 /// What the user reads after the Dive stopped.
@@ -1154,12 +1774,22 @@ const LOST: &str = "Parei: perdi o controle da tela.";
 const SWITCHED: &str = "Parei: você trocou de janela.";
 /// It may have been the Dive itself.
 const FRONT_MOVED: &str = "Parei: a janela da frente mudou.";
+const CLOSED: &str = "Parei: a janela fechou, e na frente ficou outra.";
+const PUT_AWAY: &str = "Parei: a janela do pedido saiu da frente, e ficou outra.";
+/// For the model.
+pub(crate) const GO_FIRST: &str = "that window is not one this request works in, so nothing was sent: if the user asked for something in it, bring it up first with \
+     focus_window in `window`, and then act; if not, finish and say what was done";
+const ELSEWHERE: &str = "Parei: o próximo passo seria em outra janela.";
 /// Asked for something while nobody would hear Esc.
 pub(crate) const DEAF: &str = "Perdi o contato com a tela. Tente de novo em alguns segundos.";
 const OFF_SINCE_UPDATE: &str = "This update turned it off. Click Turn on once and it works as before.";
 const OFF_NOT_SAVED: &str = "The Dive is off, but dive.json could not be written. Check its permissions.";
 const ON_NOT_SAVED: &str = "The Dive is still off: dive.json could not be written. Check its permissions.";
-const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa a versão antiga do LumeOS. Saia da sessão e entre de novo.";
+const SIGN_OUT: &str = "Não consigo agir nesta sessão: a tela ainda usa uma versão antiga do LumeOS. Atualize o LumeOS, saia da sessão e entre de novo.";
+/// The same for the window of the settings: why the Dive is off, and what turns it on.
+const NEEDS_UPDATE: &str = "The Dive is off: this session still runs an older LumeOS. Update LumeOS, sign out and sign in again. Then just click Turn on.";
+/// Nobody knows what lume-comp can do.
+const NOT_ASKED: &str = "The Dive is still off: it could not ask LumeOS what this session can do. Try again in a few seconds.";
 /// Asked for something while the Dive still reads the windows for the first time.
 const WAKING: &str = "O Dive ainda está começando. Tente de novo em alguns segundos.";
 const WAKES_IN: Duration = Duration::from_secs(4);
@@ -1213,6 +1843,10 @@ struct CompTurn {
     /// It is an [`Ear`] from now on.
     wake: Arc<tokio::sync::Notify>,
 }
+
+/// In this version no program outside acts. No setting and no request changes that, or a program could let itself. What
+/// is here for Esc twice between two of their batches waits for the version that gives them a turn of their own.
+const OUTSIDE_MAY_ACT: bool = false;
 
 /// How long Esc twice is listened for after a program outside acted. The Dive lets go of the controls after each batch
 /// of theirs, and lume-comp hears nothing without a lease or a turn: pressed between two, it would stop neither.
@@ -1318,7 +1952,7 @@ fn hold(shared: &Arc<Mutex<SharedState>>, mut client: DiveTurnClient, number: u6
 async fn listen_after_outside(shared: &Arc<Mutex<SharedState>>) {
     let (socket, number) = {
         let mut st = shared.lock().await;
-        if st.status.outside_shut || !st.config.enabled {
+        if !st.outside_may_act || st.status.outside_shut || !st.config.enabled {
             return;
         }
         let until = Instant::now() + st.hears_outside_for;
@@ -1402,6 +2036,7 @@ fn takes_controls(req: &ClientRequest) -> bool {
         | R::GetConfig
         | R::UpdateConfig { .. }
         | R::SetControl { .. }
+        | R::GiveAccessibilityBack
         | R::SetMode { .. }
         | R::SetEngine { .. }
         | R::SetVoiceReply { .. }
@@ -1526,10 +2161,16 @@ async fn serve(stream: UnixStream, shared: Arc<Mutex<SharedState>>, peer: Peer, 
         let outside = peer != Peer::Model && crate::peer::acts(&req);
         let epoch = {
             let st = shared.lock().await;
-            if outside && st.status.outside_shut {
+            let why = match peer {
+                _ if !outside => None,
+                Peer::Other if !st.outside_may_act => Some(("outside", crate::peer::NOT_FROM_OUTSIDE)),
+                _ if st.status.outside_shut => Some(("esc", crate::peer::OUTSIDE_SHUT)),
+                _ => None,
+            };
+            if let Some((short, why)) = why {
                 drop(st);
-                trace::emit("client.refused", json!({ "peer": format!("{peer:?}"), "why": "esc" }));
-                send_reply(&mut write_half, &DaemonReply::err(crate::peer::OUTSIDE_SHUT)).await?;
+                trace::emit("client.refused", json!({ "peer": format!("{peer:?}"), "why": short }));
+                send_reply(&mut write_half, &DaemonReply::err(why)).await?;
                 continue;
             }
             st.halt.load(Ordering::Acquire)
@@ -1614,6 +2255,7 @@ fn begins_work(req: &ClientRequest, st: &SharedState) -> bool {
         | ClientRequest::GetConfig
         | ClientRequest::UpdateConfig { .. }
         | ClientRequest::SetControl { .. }
+        | ClientRequest::GiveAccessibilityBack
         | ClientRequest::SetMode { .. }
         | ClientRequest::SetEngine { .. }
         | ClientRequest::VoiceStop
@@ -1655,29 +2297,43 @@ async fn set_control(shared: &Arc<Mutex<SharedState>>, on: bool) -> DaemonReply 
         // The button said what it knew before this. The click that counts is one on what it says now.
         return DaemonReply::err(if read_again(&mut st) { READ_AGAIN } else { UNREADABLE });
     }
-    let mut config = st.config.clone();
-    config.switch(on);
-    let saved = session::save_switch(&config, &st.settings_file);
-    trace::emit("control.set", json!({ "on": on, "error": saved.as_ref().err().map(ToString::to_string) }));
-    if let Err(err) = &saved {
-        log::warn!("lume-dived: cannot save {}: {err}", st.settings_file.display());
-        if on {
-            return DaemonReply::err(ON_NOT_SAVED);
+    st.clicks += 1;
+    if on && !st.config.enabled {
+        // The one that runs, and not the one on the disk: that one begins at the next login.
+        let (click, socket) = (st.clicks, st.comp.socket_path().to_path_buf());
+        drop(st);
+        let able = DiveLeaseClient::can_act_at(&socket).await;
+        st = shared.lock().await;
+        if st.clicks != click {
+            // The user clicked again meanwhile, and that one counts.
+            return DaemonReply::ok_status(st.status.clone());
+        }
+        let why = match able {
+            Ok(true) => None,
+            Ok(false) => Some(NEEDS_UPDATE),
+            Err(_) => Some(NOT_ASKED),
+        };
+        if let Some(why) = why {
+            trace::emit("control.refused", json!({ "too_old": why == NEEDS_UPDATE, "error": able.err().map(|err| err.to_string()) }));
+            st.status.off_notice = Some(why.into());
+            st.broadcast_status();
+            return DaemonReply::err(why);
         }
     }
-    // The click is enough: it acts or only looks, as the user had it.
-    let mode = st.status.mode;
-    st.allow(mode, on);
-    st.awake.send_replace(!on);
-    st.config = config.clone();
-    st.status.off_notice = st.config.unreadable.then(|| UNREADABLE.into());
-    st.broadcast_status();
-    let _ = st.events_tx.send(DaemonEvent::ConfigUpdated { config });
+    let mut config = st.config.clone();
+    config.switch(on);
+    let saved = st.save_control(&config);
+    if on && saved.is_err() {
+        return DaemonReply::err(ON_NOT_SAVED);
+    }
+    let notice = config.unreadable.then(|| UNREADABLE.into());
+    st.turn(config, notice);
     let status = st.status.clone();
     drop(st);
     if on {
         wake_soon(shared).await;
     } else {
+        offer_soon(shared);
         rest(shared).await;
     }
     match saved {
@@ -1770,10 +2426,14 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                 .events_tx
                 .send(DaemonEvent::ConfigUpdated { config: config.clone() });
             drop(st);
+            if !config.enabled {
+                offer_soon(shared);
+            }
             rest(shared).await;
             DaemonReply::ok_payload(serde_json::to_value(&config).unwrap_or_default())
         }
         ClientRequest::SetControl { on } => set_control(shared, on).await,
+        ClientRequest::GiveAccessibilityBack => crate::a11y::give_back(shared).await,
         ClientRequest::SetMode { mode } => {
             let mut st = shared.lock().await;
             let enabled = st.config.enabled;
@@ -1902,7 +2562,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
 
             let mode = {
                 let mut st = shared.lock().await;
-                st.looked = in_front(&wm_state).map(|w| w.id.clone());
+                st.looks_at(in_front(&wm_state).map(|w| w.id.clone()));
                 st.mode()
             };
             DaemonReply::ok_payload(json!({
@@ -1984,7 +2644,7 @@ async fn carry_out(req: ClientRequest, shared: &Arc<Mutex<SharedState>>) -> Daem
                         // The picture of a window behind says nothing of the one in front.
                         let front = in_front(&wm_state).map(|w| w.id.clone());
                         if window_id.is_none() || window_id == front {
-                            st.looked = front;
+                            st.looks_at(front);
                         }
                         st.last_look = frame.sight.clone();
                         st.last_capture = Some(LastCaptureBounds {
@@ -2041,7 +2701,7 @@ async fn act_on_window(shared: &Arc<Mutex<SharedState>>, action: lume_wm::WmActi
         Ok(()) => {
             // The model chose this one, so what it does next is for it.
             if let lume_wm::WmAction::FocusWindow { id } | lume_wm::WmAction::RestoreWindow { id } = &action {
-                shared.lock().await.looked = Some(id.clone());
+                shared.lock().await.shows(Some(id.clone()));
             }
             DaemonReply::ok()
         }
@@ -2143,9 +2803,7 @@ async fn execute_mcp_open(
         Ok(admitted) => admitted.brake,
         Err(why) => return DaemonReply::err(why),
     };
-    if url.is_none() {
-        shared.lock().await.opens(app.iter().chain([&bin]).cloned().collect());
-    }
+    shared.lock().await.opens(&bin, url.as_deref());
     cmd.args(&final_args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2153,18 +2811,24 @@ async fn execute_mcp_open(
 
     let sent_at = Instant::now();
     // It either started or did not, with nothing to wait for in between.
-    let started = brake.start(&mut cmd);
-    if started.is_ok() {
-        delivered();
-        shared.lock().await.went_out();
-    }
+    let started = {
+        // Counted under the same lock: a stop between the two would take it for a request that did nothing.
+        let mut st = shared.lock().await;
+        let started = brake.start(&mut cmd);
+        if let Ok(child) = &started {
+            delivered();
+            st.went_out();
+            st.opened_as(child.id());
+        }
+        started
+    };
     match started {
         Ok(_child) => {
             marks.acted(sent_at);
             let desc = format!("Opened {bin} {}", final_args.join(" ")).trim().to_string();
             let mut st = shared.lock().await;
             // What comes next is for the window of this app, which may take a moment, and not for the one of before.
-            st.looked = None;
+            (st.looked, st.looked_under) = (None, None);
             let cache = st.screen_cache.clone();
             let (cx, cy) = focused_anchor_pos(&st.wm_state, st.agent_cursor_pos);
             st.agent_cursor_pos = (cx, cy);
@@ -2520,6 +3184,7 @@ pub(crate) async fn refresh_windows(shared: &Arc<Mutex<SharedState>>) -> bool {
         // lume-comp said something meanwhile, and which of the two is newer is not known: what it said stays.
         if st.windows_news == news {
             update_wm_state(&mut st, now);
+            ask_what_opened(shared, &mut st);
             break;
         }
     }
@@ -2546,7 +3211,7 @@ pub(crate) async fn voice_view(shared: &Arc<Mutex<SharedState>>, trigger: &str) 
     const NEWS: Duration = Duration::from_secs(60);
     let scene = refresh_scene(shared, trigger).await;
     let mut st = shared.lock().await;
-    st.looked = Some(scene.window_id.clone());
+    st.looks_at(Some(scene.window_id.clone()));
     let before = st.before_action.as_ref().filter(|(_, at)| at.elapsed() < NEWS).map(|(s, _)| &**s);
     View { list: scene.to_prompt_after(before) }
 }
@@ -2611,7 +3276,24 @@ fn end_turn(st: &mut SharedState, turn: u64, ok: bool, summary: &str) -> Option<
             Instant::now(),
         ));
     }
-    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(stopped).unwrap_or(summary));
+    // The user went elsewhere, or has to say where to go on, and may ask again for what was sent already.
+    let went = stopped.and_then(|why| match why {
+        SWITCHED | FRONT_MOVED => Some(format!("{why} {}", st.proof.how_to_go_on(st.sent()))),
+        CLOSED | PUT_AWAY | ELSEWHERE => Some(match st.proof.what_went(st.sent()) {
+            // What went out is not to be asked for again.
+            Some((what, true)) => format!("{why} {what} Peça só o que falta, com o nome da janela."),
+            Some((what, false)) => format!("{why} {what} Confira na tela e peça só o que falta, com o nome da janela."),
+            None => format!("{why} Diga o pedido de novo, com o nome da janela."),
+        }),
+        // A long request, whose actions are not in the record: only that something went out is known.
+        LOST if st.proof.acts().is_empty() => st.proof.what_went(st.sent()).map(|(what, _)| format!("{why} {what} Confira na tela antes de pedir de novo.")),
+        _ => None,
+    });
+    let front = in_front(&st.wm_state).map(|w| w.id.clone());
+    // Whoever stopped it reads that alone.
+    let blind = if stopped.is_none() { crate::a11y::tell_blind(&mut st.a11y_blind, front.as_deref()) } else { None };
+    let blind = blind.map(|line| if summary.is_empty() { line } else { format!("{summary}\n{line}") });
+    let (ok, summary) = (ok && stopped.is_none(), doubt.as_deref().or(went.as_deref()).or(stopped).or(blind.as_deref()).unwrap_or(summary));
     st.halt_motion();
     st.ran_once.clear();
     st.unsure_text = false;
@@ -2752,10 +3434,12 @@ async fn start_prompt_turn(
         st.lease = None;
         st.let_go_of_turn();
         st.front = Front::default();
+        st.left = None;
+        (st.escaped, st.menu_met, st.menu_waited) = (crate::brake::Escaped::No, None, false);
         st.turn_of_outside = OUTSIDE.try_with(|_| ()).is_ok().then(|| st.sent());
         // A prompt may ask for less than the HUD allows, never for more, and only for itself.
         st.only_looks = (mode_override == Some(DiveMode::Guide)).then_some(st.turns);
-        st.proof = Proof::default();
+        st.proof = Proof::from(st.sent());
         st.ran_once.clear();
         st.unsure_text = false;
         st.turn_guard = TurnGuard::default();
@@ -2776,6 +3460,9 @@ async fn start_prompt_turn(
     let (config, mode, epoch, wm_state, route, cancel_rx, worker_pool, screen_cache) = {
         let focus_read = refresh_windows(shared).await;
         let mut st = shared.lock().await;
+        if st.turns == turn {
+            st.begins_in_front();
+        }
         if st.turns != turn {
             // Another prompt took over while the windows were read.
             return DaemonReply::ok_status(st.status.clone());
@@ -2792,7 +3479,13 @@ async fn start_prompt_turn(
         st.turn_gen = epoch;
 
         // The model begins with the windows of now.
-        st.looked = in_front(&st.wm_state).filter(|_| focus_read).map(|w| w.id.clone());
+        (st.looked, st.looked_under) = (None, None);
+        if focus_read {
+            let front = in_front(&st.wm_state).map(|w| w.id.clone());
+            st.looks_at(front);
+            // The user asked over the window that has a menu open.
+            st.looked_under = st.looked.clone().or_else(|| crate::brake::menu_owner(&st.wm_state).map(|w| w.id.clone()));
+        }
         let route = route_prompt(&prompt, st.acts_on_windows(), &st.config.app_aliases);
         if !focus_read && needs_the_windows(&route) {
             // An older state tells neither where the keys land nor which window the user means, and a model
@@ -3045,7 +3738,7 @@ async fn start_prompt_turn(
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -3074,7 +3767,7 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        model_failure(&summary)
+                        long_failure(&summary, st.proof.what_went(st.sent()).is_some())
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3091,11 +3784,32 @@ async fn start_prompt_turn(
     DaemonReply::ok_status(st.status.clone())
 }
 
+/// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
+/// may have acted by then, and a second model would do it again.
+async fn long_request(
+    config: DiveConfig,
+    mode: DiveMode,
+    wm_state: WmState,
+    prompt: String,
+    mut cancel_rx: watch::Receiver<bool>,
+    epoch: u64,
+    tx: mpsc::Sender<TurnEvent>,
+) {
+    let there = tokio::select! {
+        there = keyper::is_there() => there,
+        () = async { _ = cancel_rx.wait_for(|stop| *stop).await } => Err("Cancelled by user.".into()),
+    };
+    match there {
+        Ok(()) => run_subscription_turn(config, mode, ExecutionTier::Deep, wm_state, prompt, cancel_rx, epoch, tx).await,
+        Err(summary) => _ = tx.send(TurnEvent::Finished { ok: false, summary }).await,
+    }
+}
+
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
 /// "a step failed": the error itself is in English, and parts of it may come from a page.
 const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (DEAF, "o Dive perdeu o contato com a tela; tente de novo em alguns segundos"),
-    (SIGN_OUT, "a tela ainda usa a versão antiga do LumeOS: saia da sessão e entre de novo"),
+    (SIGN_OUT, "a tela ainda usa uma versão antiga do LumeOS: atualize, saia da sessão e entre de novo"),
     (FRONT_CHANGED, "a janela da frente mudou depois do seu pedido, então nada foi enviado"),
     (FRONT_UNREAD, "não consegui ver qual janela está na frente, então nada foi feito"),
     ("refused: the Dive is off", "o Dive está desligado (ligue no HUD, em Control)"),
@@ -3106,6 +3820,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("refused: no focused window", "não há janela em uso para receber isso"),
     ("refused: no window has the focus", "não há janela em uso para receber isso"),
     ("refused: a key or a button never goes down without coming up", NOT_UNDERSTOOD),
+    (ESCAPE_ALONE, NOT_UNDERSTOOD),
     ("refused: no text field has the keyboard, so this key ", "nenhum campo de texto estava em uso"),
     ("no text field has the keyboard, so ", "nenhum campo de texto estava em uso"),
     ("refused: a click or a key before it in the same batch may move the keyboard", "nenhum campo de texto estava em uso"),
@@ -3117,10 +3832,15 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (CHECK_BEFORE_ENTER, LEFT_WRITTEN),
     ("the text was typed, and it is not known whether Enter was pressed", proof::ENTER_SENT),
     (LOOK_AGAIN, ALWAYS_ANOTHER),
+    (GO_FIRST, "o próximo passo seria em outra janela"),
     (PICTURE_OLD, ALWAYS_ANOTHER),
-    (crate::actions::BUTTON_HELD, "o botão do mouse ficou apertado, ou há um menu de outra janela aberto, então o Dive não mexeu ali"),
-    (crate::actions::MENU_OPEN, "há um menu aberto; o Esc o fecha"),
-    (crate::actions::MENU_OPENED, "um menu abriu, e o que vinha depois foi escolhido antes de ele aparecer"),
+    (crate::actions::POINTER_ELSEWHERE, "o ponteiro caiu sobre outra coisa, então o Dive não clicou nem rolou ali"),
+    (crate::actions::POINTER_LEFT, "parte do passo saiu e o resto não, porque o ponteiro caiu sobre outra coisa"),
+    (crate::actions::BUTTON_HELD, "você está usando o mouse ou há um menu aberto em outra janela"),
+    (crate::actions::MENU_OF_ANOTHER, "há um menu aberto em outra janela; feche-o e peça de novo"),
+    (crate::actions::MENU_STAYED, "um menu ou uma lista continua aberta na tela, e o Esc não fechou"),
+    (crate::actions::MENU_OPEN, "um menu ou uma lista está aberta na tela; o Esc fecha"),
+    (crate::actions::MENU_OPENED, "um menu abriu e ficou aberto, e o que vinha depois foi escolhido antes de ele aparecer; o Esc o fecha"),
     (crate::actions::TWO_ENTRIES, "há mais de uma opção com esse nome no menu; diga qual delas"),
     (crate::actions::MENU_ELSEWHERE, "não dá para escolher neste menu; escolha você, e o Dive continua"),
     (RESIZED, "a janela mudou de tamanho toda vez que o Dive ia agir"),
@@ -3139,6 +3859,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("lume-comp input batch rejected: refused: session locked", "a tela está bloqueada"),
     ("lume-comp refused the scroll: refused: stopped by the user", INTERRUPTED),
     ("lume-comp refused ", "o sistema recusou o controle da tela"),
+    (UNCONFIRMED, APP_IS_SLOW),
+    (TAKEN_UNCONFIRMED, INTERRUPTED),
     ("lume-comp input batch rejected: ", "o sistema não confirmou o passo, que pode ter acontecido em parte"),
     ("lume-comp window action failed: ", "a janela não aceitou o comando"),
     ("a private ", "há um app ou uma aba privada na tela, e o Dive não mexe nem olha"),
@@ -3156,6 +3878,7 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("dive_open takes no arguments", "o Dive abre apps só pelo nome, sem comandos junto"),
     ("the alias '", "esse apelido precisa ser o nome de um app, e não um comando"),
     ("screen capture ", "não consegui ver a tela"),
+    ("failed to spawn grim: No such file", "falta o programa grim, que tira a foto da tela"),
     ("already done: ", "o Dive já tinha feito isso, e nada mudou"),
     ("NOT done: ", "o Dive já tinha tentado isso, sem sucesso"),
     ("stopped: ", "foram tentativas demais"),
@@ -3175,12 +3898,16 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
+    (NO_ACCOUNT, CLAUDE_FAILED),
 ];
+/// For an error that nobody thought of. See [`without_words`].
+const NO_WORDS: &str = "algo não saiu como o esperado";
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
+const CLAUDE_FAILED: &str = "o Claude não conseguiu responder";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
@@ -3234,6 +3961,8 @@ fn in_plain_words(error: &str) -> &'static str {
         "o Claude demorou demais para responder"
     } else if error.starts_with("lume-comp ") && error.contains("text_not_typeable") {
         "esse app erraria parte dos caracteres, então o Dive não digitou"
+    } else if error.starts_with("scrolled ") && error.ends_with(crate::glide::APP_DID_NOT_CONFIRM) {
+        APP_IS_SLOW
     } else if error.starts_with("scrolled ") && (error.ends_with("unless they ask") || error.ends_with("something else")) {
         "você retomou o controle"
     } else if error.ends_with("is on the sensitive-app blocklist") {
@@ -3245,7 +3974,34 @@ fn in_plain_words(error: &str) -> &'static str {
     } else if error.starts_with('\'') && error.ends_with("or an alias the user saved") {
         "o Dive não tem permissão para abrir esse app"
     } else {
-        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or("algo não saiu como o esperado", |(_, words)| words)
+        IN_PLAIN_WORDS.iter().find(|(beginning, _)| error.starts_with(beginning)).map_or(NO_WORDS, |(_, words)| words)
+    }
+}
+
+/// The line for the log when `part` of a request failed with an error the user reads as [`NO_WORDS`]: without it
+/// nobody could tell why. What stands in quotes may be of a page, and stays out with all between the first quote and
+/// the last: a name may have quotes in it too.
+fn without_words(part: &str, error: &str) -> Option<String> {
+    const MOST: usize = 200;
+    if in_plain_words(error) != NO_WORDS {
+        return None;
+    }
+    let quote = |c: char| "\"'`“”‘’«»".contains(c);
+    let clean = match (error.find(quote), error.char_indices().rfind(|(_, c)| quote(*c))) {
+        (Some(from), Some((to, last))) => {
+            // One alone may have lost its other end.
+            let rest = if from == to { "" } else { &error[to + last.len_utf8()..] };
+            format!("{}«…»{rest}", &error[..from])
+        }
+        _ => error.to_string(),
+    };
+    let clean: String = clean.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MOST).collect();
+    Some(format!("lume-dived: the Fast {part} failed: {clean}"))
+}
+
+fn log_without_words(part: &str, error: &str) {
+    if let Some(line) = without_words(part, error) {
+        log::warn!("{line}");
     }
 }
 
@@ -3269,6 +4025,9 @@ fn is_for_the_user(error: &str) -> bool {
 
 /// What the user reads when `what` was not done.
 fn not_done(error: &str, what: Option<&str>) -> String {
+    if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
+        return model_failure(said);
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -3434,21 +4193,28 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
-fn why_no_answer(error: &str) -> &'static str {
-    let lower = error.to_lowercase();
+fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
-        in_plain_words(error)
-    } else if lower.contains("limit") {
-        "o limite de uso do Claude acabou por enquanto"
-    } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
-        "o Claude pede para entrar na conta de novo"
-    } else {
-        "o Claude não conseguiu responder"
+        return in_plain_words(error).into();
     }
+    crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
 
 fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
+}
+
+const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+
+/// The same for a long request. What its tools did stays done, so asking again may do it twice.
+fn long_failure(error: &str, sent: bool) -> String {
+    if crate::refusal::is_cut(error) {
+        format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
+    } else if sent {
+        format!("{} {MAYBE_DONE}", model_failure(error))
+    } else {
+        model_failure(error)
+    }
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
@@ -3461,6 +4227,11 @@ const WINDOW_PATIENCE: Duration = Duration::from_millis(400);
 /// The same for the window of an app that was started, which takes longer. Without it the steps for
 /// that app would land on the window of before.
 const APP_PATIENCE: Duration = Duration::from_millis(2500);
+const MENU_OURS: &str = "Abri o menu e não escolhi nenhuma opção. Ele está aberto; o Esc o fecha.";
+const MENU_MAYBE_OURS: &str = "Parece que abri um menu, e não escolhi nenhuma opção. Se ele estiver aberto, o Esc o fecha.";
+const MENU_THEIRS: &str = "Há um menu aberto na tela, e não escolhi nenhuma opção; o Esc o fecha.";
+/// Something was clicked in it, and it is still there.
+const MENU_STILL: &str = "Há um menu aberto na tela; o Esc o fecha.";
 const TOO_MANY_LOOKS: &str = "o pedido precisava de mais passos do que o Dive dá de uma vez";
 const NO_SUCH_WINDOW: &str = "no window has the id ";
 const NOT_IN_FRONT: &str = "the window did not come to the front, so no step ran";
@@ -3691,6 +4462,10 @@ enum Effect {
 /// Whether the screen answered to `steps`. Only what `run_steps` observed counts, never what the
 /// model said it would do.
 fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&str>, prompt: &str) -> Effect {
+    if report.unseen {
+        // An entry that is expanded or selected now is a menu that is still open.
+        return Effect::Unseen;
+    }
     let presses = steps.iter().enumerate().any(|(i, step)| match step {
         // The click before typing only gives the field the keyboard, which typing checks.
         Step::Click { at, .. } => {
@@ -3748,6 +4523,51 @@ fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&st
     }
 }
 
+/// Whether a menu is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuNow {
+    No,
+    /// The window that was in front is there and has no keyboard: a menu took it, or the bar, or the launcher.
+    Maybe,
+    Open,
+}
+
+/// By the list of the screen or by lume-comp, which only tells who has the keyboard: that nothing of an app has it is no
+/// proof that no menu is open, so the list comes first. `under` is the window that was in front before it.
+fn menu_now(screen: &Scene, under: &str, now: &WmState) -> MenuNow {
+    match &now.popup_window {
+        _ if screen.menu_open() => MenuNow::Open,
+        // A window without an id is one too.
+        _ if !screen.window_id.is_empty() || !screen.title.is_empty() => MenuNow::No,
+        Some(Some(_)) => MenuNow::Open,
+        Some(None) => MenuNow::No,
+        None if !now.windows.iter().any(|w| w.id == under && !w.minimized) => MenuNow::No,
+        None => MenuNow::Maybe,
+    }
+}
+
+/// The menu that is open after a plan.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum LeftMenu {
+    #[default]
+    No,
+    /// It was not there before what the Dive did.
+    Ours(MenuNow),
+    /// It was.
+    Theirs,
+}
+
+/// Whether what comes up now is a list of suggestions: the last thing that the Dive did with a place was to write, or to
+/// click a field. `None`: nothing of the kind.
+fn writes_there(steps: &[Step], scene: &Scene) -> Option<bool> {
+    steps.iter().rev().find_map(|step| match step {
+        Step::Type { .. } => Some(true),
+        // The right button opens a menu on a field too.
+        Step::Click { at, button, .. } => Some(*button != lume_wm::DiveMouseButton::Right && element_of(at, scene).is_some_and(Element::is_editable)),
+        _ => None,
+    })
+}
+
 /// What really happened to a request so far: the only source of its final answer.
 #[derive(Default)]
 struct TurnLog {
@@ -3763,6 +4583,19 @@ struct TurnLog {
     effect: String,
     /// What a window was asked to do and did not do yet, and the windows of before.
     slow_window: Option<(lume_wm::WmAction, WmState)>,
+    /// See [`Waiting::in_menu`].
+    in_menu: bool,
+    /// See [`LeftMenu`]. What was asked does not count: an open menu is told of as what it is, to whoever only wanted
+    /// it open and to whoever wanted an entry.
+    menu: LeftMenu,
+    /// Something was clicked in it.
+    chose: bool,
+    /// The model had its extra look at it.
+    told_of_menu: bool,
+    /// See [`writes_there`].
+    writes: bool,
+    /// The last window that was in front.
+    under: String,
     /// Why the last plan did not get to its end.
     trouble: Option<&'static str>,
     retries: usize,
@@ -3917,6 +4750,42 @@ impl TurnLog {
         out
     }
 
+    /// Whether a menu is on `screen`. Not a list of suggestions, unless the app lists it as a menu.
+    fn menu_on(&self, screen: &Scene, now: &WmState) -> MenuNow {
+        if self.writes && !screen.menu_open() { MenuNow::No } else { menu_now(screen, &self.under, now) }
+    }
+
+    /// The menu that is open while nothing was clicked in it.
+    fn menu_unused(&self) -> Option<LeftMenu> {
+        Some(self.menu).filter(|menu| *menu != LeftMenu::No && !self.chose)
+    }
+
+    /// The fact, for any request, after whatever else was done. And whether nothing of that is in doubt.
+    fn with_menu(&self, menu: LeftMenu, proof: &Proof) -> (bool, String) {
+        let fact = match menu {
+            LeftMenu::Ours(MenuNow::Open) => MENU_OURS,
+            LeftMenu::Ours(_) => MENU_MAYBE_OURS,
+            _ => MENU_THEIRS,
+        };
+        let (others, sure) = proof.beside_the_menu();
+        (sure, others.map_or_else(|| fact.into(), |line| format!("{line} {fact}")))
+    }
+
+    /// `text`, and that there is a menu in which something was clicked.
+    fn still_open(&self, text: String) -> String {
+        if self.menu != LeftMenu::No && self.chose { format!("{text} {MENU_STILL}") } else { text }
+    }
+
+    /// For the extra look at the menu that was opened.
+    fn shows_the_menu(&mut self) {
+        self.tell(
+            json!({ "menu": "open, and none of its entries was chosen" }),
+            "A menu is open on the screen. If the request is for one of its entries, click on that entry now, by its name \
+             or on the image. If it was only to open the menu or to know what is in it, answer without actions, with \"done\": \
+             true, and in `say` what was asked, if anything: name the entries as the image shows them.",
+        );
+    }
+
     fn unconfirmed(&self, proof: &Proof) -> String {
         if let Some(mut out) = proof.in_doubt() {
             if !self.done.is_empty() {
@@ -4013,11 +4882,13 @@ struct Waiting {
     window: Option<(lume_wm::WmAction, WmState)>,
     /// The windows of before, and their processes.
     there: Vec<(String, u32)>,
+    /// The last press was in a menu, maybe one that the same plan opened, and nothing showed that it was chosen.
+    in_menu: bool,
 }
 
 /// Whether a press that showed nothing did work after all, from a later look.
 async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>, now: &Scene) -> bool {
-    let Some(Waiting { before, app, site, window, there }) = waiting else { return false };
+    let Some(Waiting { before, app, site, window, there, in_menu }) = waiting else { return false };
     let settled = if let Some((action, was)) = window {
         // Full screen and floating leave the same window in front: its state tells, and not the screen.
         let st = &mut *shared.lock().await;
@@ -4028,7 +4899,7 @@ async fn settle(shared: &Arc<Mutex<SharedState>>, waiting: &mut Option<Waiting>,
         }
         // A menu that closed meanwhile proves nothing.
         let by_key = shared.lock().await.proof.awaited() == Some(Kind::Key);
-        let in_menu = app.is_none() && !by_key && (before.menu_open() || before.window_id.is_empty());
+        let in_menu = app.is_none() && (*in_menu || !by_key && (before.menu_open() || before.window_id.is_empty()));
         if in_menu && crate::actions::only_the_menu(before, now, there) {
             return false;
         }
@@ -4119,6 +4990,10 @@ async fn run_plan(
         return Err(Halted::before_anything(REPEATED, plan));
     }
 
+    if steps.is_empty() {
+        // What opens or changes a window leaves no menu that anybody looked at.
+        (log.menu, log.chose) = (LeftMenu::No, false);
+    }
     let mut ran: Vec<Once> = Vec::new();
     let mut effect = Effect::Seen(String::new());
     let mut changed = None;
@@ -4225,7 +5100,9 @@ async fn run_plan(
             });
             log.done_raw.push(line.clone());
         }
-        let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
+        // Part of this one went out: it is not owed any more, and it does not run again.
+        let halfway = usize::from(report.error.as_deref() == Some(crate::actions::POINTER_LEFT) && count < steps.len());
+        let owed: Vec<Option<Once>> = step_keys[count + halfway..].to_vec();
         // Where each click ended up says more than how it was asked for.
         let mut step_keys = step_keys;
         for (i, saw) in report.saw.iter().enumerate() {
@@ -4234,7 +5111,7 @@ async fn run_plan(
                 once.ended_at(aim);
             }
         }
-        let mut pressed: Vec<Once> = step_keys.into_iter().take(count).flatten().collect();
+        let mut pressed: Vec<Once> = step_keys.into_iter().take(count + halfway).flatten().collect();
         // The click that gave a step the keyboard, on something that is known and no field. The one of
         // the step that failed too, whatever it was on.
         for (i, saw) in report.saw.iter().enumerate().filter(|(_, saw)| saw.clicked) {
@@ -4242,23 +5119,53 @@ async fn run_plan(
         }
         ran.append(&mut pressed);
         changed.clone_from(&report.changed);
+        log.in_menu = report.unseen;
+        if let Some(writes) = writes_there(&steps[..(count + halfway).min(steps.len())], scene) {
+            log.writes = writes;
+        }
+        if !scene.window_id.is_empty() {
+            log.under.clone_from(&scene.window_id);
+        }
+        if report.scene.as_ref().is_some_and(|after| after.window_id.is_empty()) {
+            // The news of lume-comp may come later than the menu.
+            refresh_windows(shared).await;
+        }
+        let wm_now = { shared.lock().await.wm_state.clone() };
+        let before = log.menu_on(scene, &wm_now);
+        let open = report.scene.as_ref().map_or(MenuNow::No, |after| log.menu_on(after, &wm_now));
+        log.menu = match (open, before, log.menu) {
+            (MenuNow::No, ..) => LeftMenu::No,
+            (_, MenuNow::No, _) | (_, _, LeftMenu::Ours(_)) => LeftMenu::Ours(open),
+            _ => LeftMenu::Theirs,
+        };
+        log.chose = log.menu != LeftMenu::No && (log.chose || report.in_menu);
+        let opened = before == MenuNow::No && open != MenuNow::No;
         if let Some(error) = report.error.clone() {
             // The text that went out without its Enter does not go out again either.
             if let (true, Some(Step::Type { text, at, .. })) = (report.saw.last().is_some_and(|saw| saw.typed), steps.get(count)) {
                 ran.push(Once::Text { text: text.clone(), field: element_of(at, scene).map(|e| known_as(&e.name)), sent: false });
             }
-            let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing;
+            let retry = report.fates.last().copied().unwrap_or_else(|| proof::fate_of_failure(&error, false)) == Fate::Nothing || halfway > 0;
             note_steps(shared, act, &steps, scene, words, &report, Some(&error)).await;
+            if opened {
+                shared.lock().await.proof.opened_a_menu();
+            }
             log.cross_off(&ran);
             spend(shared, turn, ran, true).await;
             log.left = steps[count..].iter().map(|s| step_words(s, scene, prompt)).collect();
             if !retry {
                 return Err(Halted::End(error));
             }
+            if halfway > 0 {
+                log.done_raw.push(format!("part of this step, which must not run again: {}", log.left[0]));
+            }
             log.owes(owed);
-            return Err(Halted::Retry { error, left: plan.ops[count..].to_vec(), changed });
+            return Err(Halted::Retry { error, left: plan.ops[count + halfway..].to_vec(), changed });
         }
-        let on_screen = if astray { Effect::Unseen } else { effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt) };
+        // A request that ended meanwhile shows what the user did, and proves nothing of the act.
+        let epoch = task_gen(shared).await;
+        let ended = !shared.lock().await.may_act(epoch);
+        let on_screen = if astray || ended { Effect::Unseen } else { effect_of(&steps, &report, scene, plan.expect.as_deref(), prompt) };
         if effect != Effect::Unseen {
             effect = on_screen;
         }
@@ -4270,6 +5177,9 @@ async fn run_plan(
             report.fates[last] = if effect == Effect::Unseen { Fate::Ran } else { Fate::Seen };
         }
         note_steps(shared, act, &steps, scene, words, &report, None).await;
+        if opened {
+            shared.lock().await.proof.opened_a_menu();
+        }
         after = report.scene;
     }
     let seen = effect != Effect::Unseen;
@@ -4348,6 +5258,7 @@ async fn came_up(shared: &Arc<Mutex<SharedState>>, before: &WmState, open: &Fast
             return None;
         }
         refresh_windows(shared).await;
+        known_front(shared).await;
         let now = { shared.lock().await.wm_state.clone() };
         let shown = if site { shows(&now, before) } else { front(&now).is_some_and(|w| may_be_of(&w.app_id, &program)) && face(&now) != face(before) };
         if shown || now.windows.iter().any(|w| (if site && crate::actions::is_browser(&w.app_id) { may_show_site(&w.app_id, &program) && !page_of(&w.title).is_empty() } else { may_be_of(&w.app_id, &program) }) && !before.windows.iter().any(|b| b.id == w.id)) {
@@ -4410,10 +5321,7 @@ fn is_window_of(app_id: &str, bin: &str) -> bool {
 
 /// What is opened, for the next model: never more of an address than its host.
 fn open_target(open: &FastOpenSpec) -> String {
-    let host = open.url.as_deref().map(|url| {
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_string()
-    });
+    let host = open.url.as_deref().map(host_of);
     let of = |what: &str, name: String| format!("{what} {}", proof::of_the_page(&name));
     [open.app.clone().map(|app| of("app", app)), host.map(|host| of("site", host))].into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
@@ -4440,7 +5348,9 @@ fn kind_of(step: &Step) -> Kind {
 /// Writes down that an action begins: its number, and how much had gone out before it.
 async fn begin_act(shared: &Arc<Mutex<SharedState>>, kind: Kind, what: String) -> (ActId, u64) {
     let mut st = shared.lock().await;
-    (st.proof.begin(kind, what), st.sent())
+    let sent = st.sent();
+    st.proof.sent_before(sent);
+    (st.proof.begin(kind, what), sent)
 }
 
 /// Writes down an action that was turned down before it began, where that happens: the ones before it in
@@ -4654,6 +5564,7 @@ async fn run_claude_skydive_loop(
         // What was not seen yet may be there by now, and then no picture is needed.
         let mut looked: Option<Arc<Scene>> = None;
         if waiting.is_some() {
+            known_front(&shared).await;
             let scene = {
                 let _time = times::part(&shared, Part::Tree).await;
                 refresh_scene(&shared, "claude_fast").await
@@ -4723,6 +5634,7 @@ async fn run_claude_skydive_loop(
                 f
             }
             Err(err) => {
+                log_without_words("picture", &err);
                 end = Some((false, log.ended_by(&err, &shared.lock().await.proof)));
                 break;
             }
@@ -4770,7 +5682,7 @@ async fn run_claude_skydive_loop(
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
-                end = Some((false, log.failed(why_no_answer(&err))));
+                end = Some((false, log.failed(&why_no_answer(&err))));
                 break;
             }
         };
@@ -4846,13 +5758,24 @@ async fn run_claude_skydive_loop(
                     log.showed();
                 }
             }
+            // It may have closed while the model thought.
+            let now = if log.menu == LeftMenu::No { Arc::clone(&scene) } else { refresh_scene(&shared, "claude_fast_menu").await };
             let st = shared.lock().await;
+            if log.menu_on(&now, &st.wm_state) == MenuNow::No {
+                log.menu = LeftMenu::No;
+            }
             let (proof, standing, unread_only) = (&st.proof, st.proof.standing(), st.proof.is_only_unread());
             // The answer stays, and under it what the Dive did: "Pronto, excluí a conta!" after a scroll.
             let with_acts = |say: String| proof.line().map_or_else(|| say.clone(), |line| format!("{say}\n{line}"));
             end = Some(match plan.done {
                 _ if log.is_blank() && !say.is_empty() => (true, say),
                 _ if log.is_blank() && !plan.guide.is_empty() => (true, ON_SCREEN.into()),
+                // What is on the screen first, whatever was asked, and then what the model says.
+                verdict if matches!(standing, Fate::Seen | Fate::Ran) && let Some(open) = log.menu_unused() => {
+                    let said = if say.is_empty() { String::new() } else { format!(" O modelo respondeu: {say}") };
+                    let (sure, fact) = log.with_menu(open, proof);
+                    (sure && verdict != Some(false), format!("{fact}{said}"))
+                }
                 Some(false) if !say.is_empty() => (false, format!("{} {say}", log.unconfirmed(proof))),
                 // Nothing ran: whatever the model says it did, it did not.
                 _ if log.done.is_empty() => (false, log.unconfirmed(proof)),
@@ -4913,9 +5836,18 @@ async fn run_claude_skydive_loop(
             let launch = open.and_then(|o| crate::open::plan(o.app.as_deref(), o.url.as_deref(), &[], config, &command_exists).ok());
             let site = open.is_some_and(|open| open.url.is_some());
             let window = log.slow_window.take().filter(|_| kind == Kind::Window);
-            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect() }
+            Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect(), in_menu: log.in_menu }
         });
+        if let Err(Halted::End(error) | Halted::Retry { error, .. }) = &result {
+            let kind = shared.lock().await.proof.acts().last().map(|act| act.kind);
+            log_without_words(&kind.map_or("plan".into(), |kind| format!("{kind:?} step")), error);
+        }
         match result {
+            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
+                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
+                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
+                break;
+            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -4934,9 +5866,21 @@ async fn run_claude_skydive_loop(
                     log.effect = words;
                 }
                 log.goes_on(changed.as_deref());
-                if !plan.continue_loop {
+                if let Some(open) = log.menu_unused().filter(|_| !plan.continue_loop) {
+                    // One more look, and then what is on the screen is told.
+                    if std::mem::replace(&mut log.told_of_menu, true) || step_idx + 1 == MAX_LOOKS {
+                        end = Some(log.with_menu(open, &shared.lock().await.proof));
+                        break;
+                    }
+                    if open == LeftMenu::Ours(MenuNow::Maybe) && !seen {
+                        // The window without the keyboard may be no menu at all, and the click may still show.
+                        log.looks_closer(changed.as_deref());
+                    } else {
+                        log.shows_the_menu();
+                    }
+                } else if !plan.continue_loop {
                     if seen && !log.doubt {
-                        end = Some((true, log.finished()));
+                        end = Some((true, log.still_open(log.finished())));
                         break;
                     }
                     if !seen {
@@ -4994,6 +5938,7 @@ async fn execute_mcp_act_batch(
     let _time = times::part(shared, Part::Hands).await;
     let reply = as_task(shared, act_batch_now(shared, window, ops, reason, coord_space)).await;
     let mut st = shared.lock().await;
+    st.was_told(reply.error.as_deref());
     if st.status.phase == DivePhase::Acting && st.turns == turn {
         st.status.phase = DivePhase::Idle;
         st.broadcast_status();
@@ -5058,6 +6003,8 @@ async fn act_batch_now(
         }
     }
 
+    // Nobody says what it clicks.
+    shared.lock().await.asks_for_a_window(false);
     let result = dispatch_to(shared, &ops, &Pinned::anywhere(window)).await;
 
     // 2. The animated GhostCursor and the live action badge, of what was done.
@@ -5561,7 +6508,8 @@ pub(crate) async fn dispatch(
 ) -> Result<&'static str, NotSent> {
     let gate = { Arc::clone(&shared.lock().await.lease_gate) };
     let _turn = gate.lock().await;
-    let Admitted { brake, ops } = Brake::admit(shared, &Action::Input { ops, only }).await?;
+    let before = shared.lock().await.last_act();
+    let Admitted { brake, ops, closes_menu } = Brake::admit(shared, &Action::Input { ops, only }).await?;
     // Nothing waits between taking the lease and giving it back but the send itself.
     let marks = times::mine(shared).await;
     let sent = shared.lock().await.way_out();
@@ -5589,34 +6537,56 @@ pub(crate) async fn dispatch(
     let mut on_its_way = OnItsWay(Some(sent));
     let result = lease.send(ops.clone(), only).await;
     let refused = result.as_ref().err().and_then(InputRefused::of);
-    if refused.is_some_and(|r| r.counted && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
+    // A 0 is no proof with a reason of doubt, nor with one that this version does not know.
+    let counts = |r: &InputRefused| r.counted && !matches!(r.reason, Some(DiveReason::NotConfirmed | DiveReason::Unknown));
+    if refused.is_some_and(|r| counts(r) && r.ops_done + r.typed == 0 || nothing_arrived(&ops, &r.error)) {
         on_its_way.never_left();
     }
+    let nothing = on_its_way.0.is_none();
     drop(on_its_way);
+    if !nothing {
+        shared.lock().await.escaped = if closes_menu { crate::brake::Escaped::Just } else { crate::brake::Escaped::No };
+    }
     if result.is_ok() {
         marks.acted(sent_at);
     }
     settle_lease(shared, lease, &result).await;
+    if nothing {
+        shared.lock().await.did_not_act(before);
+    }
     result.map(|()| "lume-comp").map_err(|err| {
         let Some(refused) = InputRefused::of(&err) else {
             let said = err.to_string();
             let why = if said == STOPPED { said } else { format!("{NOT_KNOWN}: {said}") };
             return NotSent { said: why.clone(), why, went: Went::Unknown, reason: None, surely_nothing: false };
         };
+        if refused.reason == Some(DiveReason::NotConfirmed) {
+            // Whatever it counts, the step may have happened, and may still happen.
+            let why = if refused.error == HAND_IN_BETWEEN { TAKEN_UNCONFIRMED } else { UNCONFIRMED }.to_string();
+            return NotSent { said: why.clone(), why, went: Went::Unknown, reason: refused.reason, surely_nothing: false };
+        }
         let (ops, typed) = (refused.ops_done, refused.typed);
         NotSent {
             said: format!("lume-comp input batch rejected: {refused}"),
             why: format!("lume-comp input batch rejected: {}", refused.error),
             went: match ops + typed {
-                0 if refused.counted => Went::Nothing,
+                0 if counts(refused) => Went::Nothing,
                 0 => Went::Unknown,
                 _ => Went::Part { ops, typed },
             },
             reason: refused.reason,
-            surely_nothing: refused.counted && ops + typed == 0,
+            surely_nothing: counts(refused) && ops + typed == 0,
         }
     })
 }
+
+/// What lume-comp says when it was the hand of the user that ended the wait for the app.
+pub(crate) const HAND_IN_BETWEEN: &str = "refused: the user took the pointer before the app confirmed the input";
+pub(crate) const UNCONFIRMED: &str = "the app did not confirm this step in time, and it may have happened or still happen: do NOT do it \
+     again, tell the user to look at the screen";
+pub(crate) const TAKEN_UNCONFIRMED: &str = "the user took the pointer before the app confirmed this step, and it may have happened: do NOT do it \
+     again unless they ask";
+const APP_IS_SLOW: &str = "o programa demorou a responder, e não sei se o passo aconteceu";
 
 /// No answer came to a batch that was sent.
 const NOT_KNOWN: &str = "it is not known whether this input went out: look at the screen before doing it again";
@@ -5647,6 +6617,10 @@ pub(crate) const NO_FRONT: &str = "refused: no focused window to send this input
 /// Why a key or a button that only goes down, or only up, is refused. It would stay down until
 /// something else let go of it; a click and a shortcut press and let go by themselves.
 const PRESSED_ALONE: &str = "refused: a key or a button never goes down without coming up in the same step";
+
+/// Why a batch with an Escape and something else is refused. lume-comp takes a batch at once, and the menu that the
+/// Escape closes would still be there for the rest of it (`brake::Escaped`).
+pub(crate) const ESCAPE_ALONE: &str = "refused: an Escape goes out alone, for the menu that it closes would take what comes with it";
 
 /// Whether `ops` only point or scroll. Looking further down in Pyxis gives no order; in a terminal nothing is
 /// harmless enough.
@@ -5680,6 +6654,9 @@ pub(crate) fn input_lands(
 ) -> Result<(Option<String>, BTreeSet<u32>), String> {
     if ops.iter().any(|op| matches!(op, DiveInputOp::KeySym { .. } | DiveInputOp::PointerButton { .. })) {
         return Err(PRESSED_ALONE.into());
+    }
+    if ops.len() > 1 && ops.iter().any(|op| crate::brake::escapes(std::slice::from_ref(op))) {
+        return Err(ESCAPE_ALONE.into());
     }
     let shown_ws: Vec<i32> = wm.workspaces.iter().filter(|w| w.active).map(|w| w.id).collect();
     let shown = |w: &&lume_wm::WmWindow| !w.minimized && (shown_ws.is_empty() || shown_ws.contains(&w.workspace_id));
@@ -5742,7 +6719,9 @@ pub(crate) fn input_lands(
         }
     }
     if keys || needs_focused {
-        let Some(win) = focused else {
+        // An Escape closes the menu that has the keyboard.
+        let menu = || crate::brake::menu_owner(wm).filter(|_| matches!(ops, [op] if crate::brake::escapes(std::slice::from_ref(op))));
+        let Some(win) = focused.or_else(menu) else {
             return Err(NO_FRONT.into());
         };
         if let Some(why) = left_alone(win, config, ops) {
@@ -6250,6 +7229,16 @@ pub(crate) mod tests {
 
     mod esc_between;
 
+    mod outside;
+
+    mod another_comp;
+
+    mod hidden_menu;
+
+    mod at_the_start;
+
+    mod accessibility;
+
     /// The sockets of compositors that press an Enter and never answer to it.
     static SILENT_ENTER: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -6284,10 +7273,15 @@ pub(crate) mod tests {
                 tokio::spawn(async move {
                     let (read, mut write) = stream.into_split();
                     let mut lines = BufReader::new(read).lines();
+                    // Only what it can do is asked, and nothing is taken for that.
+                    let mut looks = false;
                     while let Ok(Some(line)) = lines.next_line().await {
                         let req: Value = serde_json::from_str(&line).unwrap();
                         let mut note = req.clone();
-                        if req["op"] == "dive_acquire" && acquire == "ok" {
+                        looks |= req["op"] == "dive_acquire" && req["mode"] == "guide";
+                        if looks {
+                            note["op"] = json!(if req["op"] == "dive_acquire" { "can_act" } else { "can_act_over" });
+                        } else if req["op"] == "dive_acquire" && acquire == "ok" {
                             note["took"] = json!(id);
                         }
                         log.lock().unwrap().push(note);
@@ -6338,6 +7332,7 @@ pub(crate) mod tests {
                                 json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED })
                             }
                             Some("dive_acquire") if acquire == "comp25" => json!({ "ok": true, "lease_id": id }),
+                            Some("dive_acquire") if acquire == "comp26" => json!({ "ok": true, "lease_id": id, "features": ["pinned_target", "dive_turn"] }),
                             Some("dive_acquire") if acquire != "ok" => json!({ "ok": false, "error": acquire }),
                             Some("dive_acquire") => json!({ "ok": true, "lease_id": id, "features": lume_wm::lume_comp::NEEDED }),
                             // as lume-comp 26 does
@@ -6348,8 +7343,38 @@ pub(crate) mod tests {
                             Some("dive_input") if req["target_window_id"] == "half" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 1, "typed": 0 })
                             }
+                            // the pointer is over something else, and nothing went out
+                            Some("dive_input") if req["target_window_id"] == "astray" && req["ops"].to_string().contains("pointer") => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // the same, but for the first click
+                            Some("dive_input") if req["target_window_id"] == "slips-next" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("click")).count() > 1 => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // the same, once it is to scroll
+                            Some("dive_input") if req["target_window_id"] == "slips" && req["ops"].to_string().contains("scroll") => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // and in the middle of a scroll
+                            Some("dive_input") if req["target_window_id"] == "slips-late" && log.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("scroll")).count() > 3 => {
+                                json!({ "ok": false, "error": "refused: the pointer is not on the target window", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
+                            }
+                            // it went out, and the app said nothing: once it is to scroll, or at once
+                            Some("dive_input") if req["target_window_id"].as_str().is_some_and(|id| id.starts_with("unsure")) && req["ops"].to_string().contains(if req["target_window_id"].as_str().unwrap().contains("scroll") { "scroll" } else { "" }) => {
+                                let id = req["target_window_id"].as_str().unwrap();
+                                let (error, reason) = match id {
+                                    _ if id.ends_with("hand") => (HAND_IN_BETWEEN, "not_confirmed"),
+                                    _ if id.ends_with("new") => ("refused: the pen is down", "one_from_the_future"),
+                                    _ => ("refused: the app did not confirm the input in time", "not_confirmed"),
+                                };
+                                json!({ "ok": false, "error": error, "reason": reason, "ops_done": u8::from(!id.contains("zero") && !id.ends_with("new")), "typed": 0 })
+                            }
                             Some("dive_input") if req["target_window_id"] == "uncounted" => {
                                 json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere" })
+                            }
+                            // no menu of it is under the point
+                            Some("dive_input") if req["target_window_id"] == "no-menu" => {
+                                json!({ "ok": false, "error": "refused: target window mismatch", "reason": "pointer_elsewhere", "ops_done": 0, "typed": 0 })
                             }
                             Some("dive_input") if req["target_window_id"] == "hangs-up" => return,
                             // it never answers
@@ -6423,7 +7448,7 @@ pub(crate) mod tests {
 
     /// What reached lume-comp but questions: not its state, nor that a turn began.
     fn asked_to_act(seen: &std::sync::Mutex<Vec<Value>>) -> Vec<Value> {
-        let only_says = |op: &Value| ["snapshot", "dive_turn", "turn_over", "let_go"].iter().any(|quiet| op == quiet);
+        let only_says = |op: &Value| ["snapshot", "dive_turn", "turn_over", "let_go", "can_act", "can_act_over"].iter().any(|quiet| op == quiet);
         seen.lock().unwrap().iter().filter(|r| !only_says(&r["op"])).cloned().collect()
     }
 
@@ -6537,6 +7562,9 @@ pub(crate) mod tests {
         let mut st = SharedState::new(config, broadcast::channel(256).0);
         st.settings_file = file.to_path_buf();
         st.status.off_notice = notice;
+        // one that can do it all, unless the test has its own
+        let name = file.parent().and_then(Path::file_name).unwrap().to_string_lossy().into_owned();
+        st.comp = LumeCompBackend::with_socket(&fake_comp(&format!("of-{name}"), "ok").0);
         Arc::new(Mutex::new(st))
     }
 
@@ -7557,11 +8585,8 @@ pub(crate) mod tests {
         (ok, summary, asked, to.len())
     }
 
-    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
-    /// input went.
-    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
-        let (sock, seen) = fake_comp_showing(name, "ok", first);
-        let shared = acting(&sock);
+    /// A model that gives one of `plans` to each question, whoever asks, and then the last one.
+    fn answers_in_order(name: &str, plans: &[&str]) -> FakeCli {
         let answers: String = plans
             .iter()
             .enumerate()
@@ -7574,7 +8599,15 @@ pub(crate) mod tests {
             "f=$(dirname \"$0\")/asked\nwhile read -r line; do\n[ -n \"$line\" ] || continue\nn=$(($(cat \"$f\" 2>/dev/null || echo 0) + 1))\n\
              echo $n > \"$f\"\nsleep 0.3\ncase $n in\n{answers}esac\ndone"
         );
-        let claude = FakeCli::saying(name, &script);
+        FakeCli::saying(name, &script)
+    }
+
+    /// The same, with what is on the screen from each answer on. The last one of what it gives back is where the
+    /// input went.
+    async fn interrupted_by(name: &str, plans: &[&str], first: Vec<Option<WmState>>, shows: Vec<WmState>) -> (bool, String, usize, Vec<Value>) {
+        let (sock, seen) = fake_comp_showing(name, "ok", first);
+        let shared = acting(&sock);
+        let claude = answers_in_order(name, plans);
         let file = Path::new(&claude.bin).with_file_name("asked");
         let asked = move || fs::read_to_string(&file).ok().and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
         crate::capture::PICTURE.set(Some(CapturedFrame {
@@ -8327,6 +9360,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_dialog_of_another_program_is_looked_at_and_the_request_goes_on() {
         let mut portal = start(Path::new("/usr/bin/cat"), &[]);
+        PORTAL.set(Some(fs::canonicalize("/usr/bin/cat").unwrap()));
         let mut dialog = alone("1", "firefox", PLACE);
         dialog.windows[0].focused = false;
         dialog.windows.push(WmWindow { pid: portal.id(), ..window("3", "portal", PLACE, true) });
@@ -8341,6 +9375,7 @@ pub(crate) mod tests {
         ];
         let ended = interrupted_by("portal-goes-on", &plans, vec![Some(alone("1", "firefox", PLACE))], vec![]).await;
         assert!(ended.2 >= 2 && ended.3 == [json!("1"), json!("3")], "{ended:?}");
+        PORTAL.set(None);
         let _ = (portal.kill(), portal.wait());
     }
 
@@ -8761,6 +9796,8 @@ pub(crate) mod tests {
                     if how == "stays" || !scrolls || moved == first && !in_the_middle {
                         break (reply, seen);
                     }
+                    // One that does not count may not go to another window either.
+                    assert!(targets(&seen).iter().all(|at| at == "1" || Some(at.as_str().unwrap()) == to), "{name} {how}: {:?}", targets(&seen));
                     assert!(tries < 10, "{name} {how}: no scroll took as many steps as the first");
                 };
                 let kept = does.len() - last;
@@ -8887,6 +9924,7 @@ pub(crate) mod tests {
         {
             let mut st = shared.try_lock().unwrap();
             st.esc_mark = mark.clone();
+            st.outside_may_act = true;
             on_aborted(&mut st, 0, DiveAbortReason::DoubleEscape, None);
         }
         (shared, seen, mark)
@@ -8994,6 +10032,7 @@ pub(crate) mod tests {
     async fn a_batch_that_waits_when_esc_comes_does_not_go_after_it() {
         let (sock, seen) = fake_comp_showing("esc-waits", "ok", vec![Some(alone("1", "firefox", PLACE))]);
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let gate = { Arc::clone(&shared.lock().await.lease_gate) };
         let held = gate.lock().await;
         let (mut lines, mut write) = connect_as(&shared, Peer::Other);
@@ -9502,10 +10541,53 @@ pub(crate) mod tests {
         assert_eq!(as_task(&shared, dispatch_ops(&shared, &key())).await, Ok("lume-comp"), "what is asked next acts again");
     }
 
+    /// F88: what went out and was not confirmed may have happened. It is told so, it is not sent again, and the controls
+    /// stay. A 0 of lume-comp changes nothing of that. Nor does a reason that only a newer lume-comp knows.
+    #[tokio::test]
+    async fn a_step_that_the_app_did_not_confirm_is_in_doubt_and_not_done_again() {
+        const NEW: &str = "lume-comp input batch rejected: refused: the pen is down";
+        for (id, why, words) in [
+            ("unsure", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure-zero", UNCONFIRMED, APP_IS_SLOW),
+            ("unsure-hand", TAKEN_UNCONFIRMED, INTERRUPTED),
+            ("unsure-new", NEW, "o sistema não confirmou o passo, que pode ter acontecido em parte"),
+        ] {
+            let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.looked = Some(id.into());
+            let click = json!({ "type": "click", "x": 100, "y": 100 });
+            let down = json!({ "type": "key", "key": "Down" });
+            let report = as_task(&shared, crate::actions::run_steps(&shared, &[click, down], None, Some("global"), Actor::Agent, None)).await;
+            assert_eq!((report.error.as_deref(), &report.fates[..], inputs(&seen)), (Some(why), &[Fate::Unknown][..], 1), "{id}: {report:?}");
+            assert_eq!(in_plain_words(why), words, "{id}");
+            assert!(report.done.is_empty() && !report.missed_whole(), "{id}");
+            let mut st = shared.lock().await;
+            assert!(st.sent() > 0 && st.guard(Actor::Agent).was_not_turned_down(), "{id}");
+        }
+        // the lease is good for what comes next
+        for (id, why) in [("unsure", UNCONFIRMED), ("unsure-new", NEW)] {
+            let (sock, seen) = fake_comp_showing(&format!("{id}-lease"), "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.turn_open = true;
+            assert_eq!(as_task(&shared, dispatch_to(&shared, &key(), &Pinned::anywhere(id))).await, Err(why.into()));
+            assert!(shared.lock().await.lease.is_some() && acquired(&seen) == 1, "{id}");
+        }
+        // a scroll stops there, and says that nobody knows how far it went
+        for (id, ends, words) in [("unsure-scroll", crate::glide::APP_DID_NOT_CONFIRM, APP_IS_SLOW), ("unsure-scroll-hand", "unless they ask", "você retomou o controle")] {
+            let (sock, seen) = fake_comp_showing(id, "ok", vec![Some(alone(id, "firefox", PLACE))]);
+            let shared = acting(&sock);
+            let reach = crate::glide::Reach::By { dx: 0.0, dy: 600.0 };
+            let said = crate::glide::scroll(&shared, (100.0, 100.0), &Pinned::anywhere(id), reach, crate::glide::Pace::default()).await.unwrap_err();
+            assert!(said.starts_with("scrolled down ") && said.ends_with(ends), "{id}: {said}");
+            assert_eq!((in_plain_words(&said), proof::fate_of_failure(&said, true), inputs(&seen)), (words, Fate::Unknown, 2), "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn a_client_outside_a_turn_keeps_no_controls() {
         let (sock, seen) = fake_comp("outside", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (client, server) = UnixStream::pair().unwrap();
         tokio::spawn(handle_client(server, Arc::clone(&shared)));
         let (read, mut write) = client.into_split();
@@ -9692,6 +10774,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_stops_what_it_asked_for() {
         let (sock, seen) = fake_comp("goes-away", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (lines, mut write) = connect(&shared);
         send_line(&mut write, &slow_scroll()).await;
         until_sent(&seen, 5).await;
@@ -9713,7 +10796,8 @@ pub(crate) mod tests {
         assert_eq!(in_task(epoch, dispatch_ops(shared, &key())).await, Err(STOPPED.into()), "{how}");
         let _ = in_task(epoch, arm_kill_switch(shared)).await;
         let end = tokio::time::timeout(Duration::from_secs(2), finished(events)).await;
-        assert_eq!(end.expect(how), (false, LOST.to_string()), "{how}");
+        let maybe = if sent > 0 { " Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo." } else { "" };
+        assert_eq!(end.expect(how), (false, format!("{LOST}{maybe}")), "{how}");
         assert_eq!((acquired(seen), inputs(seen)), (1, sent), "{how}: no other lease in silence");
         let st = shared.lock().await;
         assert!(st.lease.is_none() && st.lent().is_none() && !st.status.lease_active && !st.turn_open, "{how}");
@@ -9723,6 +10807,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_with_the_lease_of_a_turn_ends_the_turn() {
         let (sock, seen) = fake_comp("away-in-turn", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("away-in-turn").bin);
         let mut events = shared.lock().await.events_tx.subscribe();
         turn_that_waits(&shared).await;
@@ -10094,6 +11179,7 @@ pub(crate) mod tests {
     async fn too_much_at_once_while_esc_is_listened_for_turns_programs_outside_down() {
         let (sock, seen) = fake_comp_showing("turn-missed-all", "ok", vec![Some(shows_one())]);
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let mut stream = watched(&shared, &sock).await;
         assert!(asks_as(&shared, Peer::Other, &a_key()).await.ok);
         assert!(shared.lock().await.ear.is_some());
@@ -10387,9 +11473,29 @@ pub(crate) mod tests {
         wm
     }
 
+    /// What the user reads when nothing had been done.
+    fn asks_again(why: &str) -> String {
+        format!("{why} Para continuar, peça de novo na janela certa.")
+    }
+
+    /// The same after something went out that nobody wrote down, as the tests send it.
+    fn asks_to_look(why: &str) -> String {
+        format!("{why} Talvez parte do pedido já tenha sido feita. Para continuar, confira na tela e peça só o que falta, na janela certa.")
+    }
+
     /// As if so much time went by since the Dive did something.
     fn later(st: &mut SharedState, ago: Duration) {
         if let Some((at, _)) = &mut st.front.acted {
+            *at = at.checked_sub(ago).unwrap();
+        }
+        if let Some(opening) = &mut st.front.opening {
+            opening.at = opening.at.checked_sub(ago).unwrap();
+            opening.came = opening.came.map(|at| at.checked_sub(ago).unwrap());
+        }
+        if let Some(doubt) = &mut st.front.doubt {
+            doubt.since = doubt.since.checked_sub(ago).unwrap();
+        }
+        if let Some((_, at)) = &mut st.front.held {
             *at = at.checked_sub(ago).unwrap();
         }
     }
@@ -10398,6 +11504,7 @@ pub(crate) mod tests {
     async fn a_turn_ends_when_the_user_goes_to_another_window_and_only_then() {
         const LATER: Duration = Duration::from_secs(4);
         const SLOWLY: Duration = Duration::from_millis(1500);
+        const A_MOMENT: Duration = Duration::from_millis(500);
         const AT_ONCE: Duration = Duration::ZERO;
         let of = |windows: &[&str], front: Option<&str>| showing(windows, front);
         let both = |front| names_two("Inbox", front);
@@ -10411,42 +11518,75 @@ pub(crate) mod tests {
             wm.windows.remove(0);
             wm
         };
+        let dialog = || {
+            let mut wm = of(&["1", "2", "3"], Some("3"));
+            wm.windows[2].title = "Opções".into();
+            wm
+        };
+        let other = |app: &str| {
+            let mut wm = of(&["1", "2", "3"], Some("3"));
+            (wm.windows[2].app_id, wm.windows[2].pid) = (app.into(), 1);
+            wm
+        };
         // what the Dive did last: a key to a window, or something that brings any window; what is seen after a turn
         // begins on window 1, of 1 and 2, and how long after what the Dive did
         let to = |id: &str| Brings::This(id.into());
-        let cases: [(&str, Option<&'static str>, Brings, Vec<(WmState, Duration)>); 33] = [
+        let app = |bin: &str| Brings::Opened { bin: bin.into(), site: None };
+        let page = |host: &str| Brings::Opened { bin: "xdg-open".into(), site: Some(host.into()) };
+        let cases: [(&str, Option<&'static str>, Brings, Vec<(WmState, Duration)>); 54] = [
             ("the user goes to 2", Some(SWITCHED), to("1"), vec![(both("2"), LATER)]),
             ("the user goes to 2 and comes back", Some(SWITCHED), to("1"), vec![(both("2"), LATER), (both("1"), LATER)]),
             ("the user closes the window of the request", Some(FRONT_MOVED), to("1"), vec![(of(&["2"], Some("2")), LATER)]),
             ("through Spotlight to 2", Some(SWITCHED), to("1"), vec![(of(&["1", "2"], None), LATER), (both("2"), LATER)]),
-            ("back from a window that the Dive opened", Some(SWITCHED), Brings::Opened(Vec::new()), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), LATER)]),
+            ("back from a window that the Dive opened", Some(SWITCHED), app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), LATER)]),
             ("2 comes right after a key of the Dive, and nothing says why", Some(FRONT_MOVED), to("1"), vec![(both("2"), AT_ONCE), (both("2"), LATER)]),
-            ("the same, and the count of 2 goes up", Some(FRONT_MOVED), to("1"), vec![(both("2"), AT_ONCE), (names_two("(3) Inbox", "2"), LATER)]),
+            ("the same, and the count of 2 goes up", Some(FRONT_MOVED), to("1"), vec![(both("2"), AT_ONCE), (names_two("(3) Inbox", "2"), A_MOMENT), (names_two("(3) Inbox", "2"), LATER)]),
             ("a link brings the browser", None, to("1"), vec![(both("2"), AT_ONCE), (names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "2"), LATER)]),
             ("a link brings the browser with its page already there", None, to("1"), vec![(names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "2"), LATER)]),
             ("2 is only a moment in front", None, to("1"), vec![(both("2"), AT_ONCE), (both("1"), AT_ONCE), (both("1"), LATER)]),
-            ("the Dive opens an app that is there", None, Brings::Opened(Vec::new()), vec![(both("2"), AT_ONCE), (both("2"), LATER)]),
-            ("the Dive opens a window, and the user goes back at once", Some(FRONT_MOVED), Brings::Opened(Vec::new()), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), LATER)]),
-            ("the Dive opens a page in 2, and the user goes back at once", Some(FRONT_MOVED), Brings::Opened(Vec::new()), vec![(names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "1"), AT_ONCE), (names_two("Pedido", "1"), LATER)]),
-            ("the Dive opens a page in 1, and the user goes to 2 at once", Some(FRONT_MOVED), Brings::Opened(Vec::new()), vec![(page_in_1("1"), AT_ONCE), (page_in_1("2"), AT_ONCE), (page_in_1("2"), LATER)]),
-            ("the Dive opens an app that comes with two windows", None, Brings::Opened(Vec::new()), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3", "4"], Some("4")), AT_ONCE), (of(&["1", "2", "3", "4"], Some("4")), LATER)]),
-            ("a slow link brings the browser", None, Brings::Opened(Vec::new()), vec![(both("2"), SLOWLY), (names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "2"), LATER)]),
-            ("a slow link brings the browser with its page already there", None, Brings::Opened(Vec::new()), vec![(names_two("Pedido", "2"), SLOWLY), (names_two("Pedido", "2"), LATER)]),
-            ("a link is slow, and the user goes to 2 meanwhile", Some(FRONT_MOVED), Brings::Opened(Vec::new()), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
-            ("a link opened nothing, and the user goes to 2", Some(SWITCHED), Brings::Opened(Vec::new()), vec![(both("1"), LATER), (both("2"), LATER)]),
+            ("the Dive opens an app that is there", None, app("notas"), vec![(both("2"), AT_ONCE), (both("2"), LATER)]),
+            ("the Dive opens a window, and the user goes back at once", Some(FRONT_MOVED), app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), AT_ONCE), (of(&["1", "2", "3"], Some("1")), LATER)]),
+            ("the Dive opens a page in 2, and the user goes back at once", Some(FRONT_MOVED), page("pedidos.example"), vec![(names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "1"), AT_ONCE), (names_two("Pedido", "1"), LATER)]),
+            ("the Dive opens a page in 1, and the user goes to 2 at once", Some(FRONT_MOVED), page("pedidos.example"), vec![(page_in_1("1"), AT_ONCE), (page_in_1("2"), AT_ONCE), (page_in_1("2"), LATER)]),
+            ("the Dive opens an app that comes with two windows", None, app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3", "4"], Some("4")), AT_ONCE), (of(&["1", "2", "3", "4"], Some("4")), LATER)]),
+            ("a slow link brings the browser", None, page("pedidos.example"), vec![(both("2"), SLOWLY), (names_two("Pedido", "2"), AT_ONCE), (names_two("Pedido", "2"), LATER)]),
+            ("a slow link brings the browser with its page already there", None, page("pedidos.example"), vec![(names_two("Pedido", "2"), SLOWLY), (names_two("Pedido", "2"), LATER)]),
+            ("a link is slow, and the user goes to 2 meanwhile", Some(FRONT_MOVED), page("pedidos.example"), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
+            ("a link opened nothing, and the user goes to 2", Some(SWITCHED), page("pedidos.example"), vec![(both("1"), LATER), (both("2"), LATER)]),
             ("the user goes to 2 a moment after a key", Some(FRONT_MOVED), to("1"), vec![(both("2"), SLOWLY), (both("2"), SLOWLY)]),
             ("a link that was clicked brings the browser slowly", None, to("1"), vec![(names_two("Pedido", "2"), SLOWLY), (names_two("Pedido", "2"), LATER)]),
-            ("an app that was there all along comes slowly", None, Brings::Opened(vec!["Firefox".into()]), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
-            ("the user goes to another app than the one that opens", Some(FRONT_MOVED), Brings::Opened(vec!["discord".into()]), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
+            ("an app that was there all along comes slowly", None, app("/usr/bin/firefox"), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
+            ("the user goes to another app than the one that opens", Some(FRONT_MOVED), app("discord"), vec![(both("2"), SLOWLY), (both("2"), LATER)]),
             ("the window of the Dive takes long to save and close", None, to("1"), vec![(without_1(), SLOWLY), (without_1(), LATER)]),
             ("the user closes 1 while the Dive works on another", Some(FRONT_MOVED), to("another"), vec![(without_1(), SLOWLY), (without_1(), LATER)]),
             ("the HUD opens while 2 is in doubt", Some(FRONT_MOVED), to("1"), vec![(both("2"), AT_ONCE), (both("none"), AT_ONCE), (both("none"), LATER)]),
             ("the HUD opens over the page of a link", None, to("1"), vec![(both("2"), AT_ONCE), (both("none"), AT_ONCE), (names_two("Pedido", "none"), AT_ONCE), (names_two("Pedido", "none"), LATER)]),
+            ("a link that was clicked brings the browser, and its page comes slowly", None, to("1"), vec![(both("2"), AT_ONCE), (names_two("Pedido", "2"), SLOWLY)]),
+            ("a link comes slowly, and its page a moment later", None, to("1"), vec![(both("2"), SLOWLY), (names_two("Pedido", "2"), A_MOMENT), (names_two("Pedido", "2"), LATER)]),
+            ("the user goes to another window of the browser before the page comes", None, page("pedidos.example"), vec![(both("2"), AT_ONCE), (both("2"), SLOWLY)]),
+            ("the site that opens is there already, with the same title", None, page("inbox.example"), vec![(both("2"), AT_ONCE), (both("2"), SLOWLY)]),
+            ("the user goes to another app than the one that opens, at once", Some(FRONT_MOVED), app("lume-calc"), vec![(both("2"), AT_ONCE), (both("2"), LATER)]),
+            ("the user looks at 2 right after a click, and comes back", None, to("1"), vec![(both("2"), AT_ONCE), (both("1"), Duration::from_secs(2))]),
             ("the Dive clicks on 2", None, to("2"), vec![(both("2"), AT_ONCE), (both("2"), LATER)]),
             ("the Dive closes its window", None, to("1"), vec![(without_1(), AT_ONCE), (without_1(), LATER)]),
             ("the HUD, the bar or Spotlight opens and closes", None, to("1"), vec![(of(&["1", "2"], None), LATER), (both("1"), LATER)]),
-            ("a window opens late, or gets another id", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), LATER)]),
-            ("a dialog opens and closes late", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), LATER), (both("1"), LATER)]),
+            ("a window of the same program opens half a second after a click, and is no dialog", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), A_MOMENT), (of(&["1", "2", "3"], Some("3")), SLOWLY)]),
+            ("a window of the same program opens two seconds after a click, and is no dialog", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(2)), (of(&["1", "2", "3"], Some("3")), SLOWLY)]),
+            ("a window of another program opens half a second after a click", None, to("1"), vec![(other("files"), A_MOMENT)]),
+            ("a window of another program opens two seconds after a click", None, to("1"), vec![(other("files"), Duration::from_secs(2))]),
+            ("a window of another program opens while an app is awaited", None, app("firefox"), vec![(other("files"), A_MOMENT)]),
+            ("a dialog opens at once", None, to("1"), vec![(dialog(), AT_ONCE), (dialog(), LATER)]),
+            ("a dialog opens two seconds after a click", None, to("1"), vec![(dialog(), Duration::from_secs(2)), (dialog(), LATER)]),
+            ("the user opens a window five seconds after a click", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(5))]),
+            ("a dialog comes five seconds after a click", None, to("1"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(5))]),
+            ("an app opens in six seconds", None, app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(6))]),
+            ("a browser opens a page in six seconds", None, page("pedidos.example"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(6))]),
+            ("an app never came, and the user opens it much later", None, app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(21))]),
+            ("a page never came, and the user opens the browser much later", None, page("pedidos.example"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(21))]),
+            ("the user opens a window while an app takes long", None, app("lume-calc"), vec![(of(&["1", "2", "3"], Some("3")), Duration::from_secs(6))]),
+            ("the user opens another window once the app came", None, app("firefox"), vec![(of(&["1", "2", "3"], Some("3")), AT_ONCE), (of(&["1", "2", "3", "4"], Some("4")), LATER)]),
+            ("a window gets another id", None, to("1"), vec![(of(&["9", "2"], Some("9")), LATER)]),
+            ("a dialog opens, and closes late", None, to("1"), vec![(dialog(), AT_ONCE), (both("1"), LATER)]),
             ("another window opens behind", None, to("1"), vec![(of(&["1", "2", "3"], Some("1")), LATER)]),
         ];
         for (what, ends, to, seen) in cases {
@@ -10461,11 +11601,16 @@ pub(crate) mod tests {
             for (shown, ago) in seen {
                 let mut st = shared.lock().await;
                 later(&mut st, ago);
-                update_wm_state(&mut st, shown);
+                update_wm_state(&mut st, shown.clone());
+                if let Some(doubt) = st.front.doubt.as_mut().filter(|doubt| doubt.new && in_front(&shown).is_some_and(|w| w.title == "Opções")) {
+                    // the app says what it is
+                    doubt.dialog = Some(true);
+                    update_wm_state(&mut st, shown);
+                }
             }
             assert_eq!(shared.lock().await.active_cancel.is_none(), ends.is_some(), "{what}");
             if let Some(why) = ends {
-                assert_eq!(finished(&mut events).await, (false, why.to_string()), "{what}");
+                assert_eq!(finished(&mut events).await, (false, asks_to_look(why)), "{what}");
                 assert_eq!(in_task(epoch, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()), "{what}");
                 // coming back opens nothing again; asking again does
                 update_wm_state(&mut *shared.lock().await, both("1"));
@@ -10475,9 +11620,10 @@ pub(crate) mod tests {
                 assert!(shared.lock().await.front.doubt.is_none(), "{what}");
                 // and once it is over nobody waits for anything
                 let mut st = shared.lock().await;
+                let since = Instant::now();
+                st.front.doubt = Some(Doubt { from: "1".into(), to: "2".into(), since, new: false, asked: true, dialog: None });
                 st.turn_open = false;
                 update_wm_state(&mut st, both("2"));
-                update_wm_state(&mut st, both("1"));
                 assert!(st.doubts_the_front().is_none(), "{what}");
             }
         }
@@ -10507,7 +11653,7 @@ pub(crate) mod tests {
                 assert!(next.is_ok() && asked.elapsed() < Front::TAKES / 2, "{next:?} after {:?}", asked.elapsed());
             } else {
                 assert_eq!(next, Err(STOPPED.into()));
-                assert_eq!(finished(&mut events).await, (false, FRONT_MOVED.to_string()));
+                assert_eq!(finished(&mut events).await, (false, asks_to_look(FRONT_MOVED)));
             }
             assert_eq!(inputs(&seen), 1 + usize::from(goes_on), "{name}");
         }
@@ -10526,7 +11672,7 @@ pub(crate) mod tests {
             in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
             if opened {
                 let mut st = shared.lock().await;
-                st.acts(Brings::Opened(Vec::new()));
+                st.acts(Brings::Opened { bin: "notas".into(), site: Some("notas.example".into()) });
                 later(&mut st, Duration::from_millis(1100));
             }
             let (ops, other) = (key(), Pinned::anywhere("2"));
@@ -10555,36 +11701,514 @@ pub(crate) mod tests {
         turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
         update_wm_state(&mut *shared.lock().await, showing(&["1", "2", "3"], Some("3")));
-        assert_eq!(finished(&mut events).await, (false, FRONT_MOVED.to_string()));
+        assert_eq!(finished(&mut events).await, (false, asks_again(FRONT_MOVED)));
         assert_eq!(in_task(epoch, dispatch_ops(&shared, &key())).await, Err(STOPPED.into()));
         assert_eq!(inputs(&seen), 0);
     }
 
     #[tokio::test]
-    async fn what_was_decided_on_a_window_that_closed_is_looked_at_again() {
-        let two = |front| showing(&["1", "2"], Some(front));
-        let (sock, seen) = fake_comp_showing("closed-since", "ok", vec![Some(two("1"))]);
+    async fn after_a_window_closed_the_request_only_goes_on_in_its_own() {
+        // whether window 2 was of the request before, or only the Dive goes there; whether it goes on
+        let point = json!({ "type": "click", "x": 100, "y": 100 });
+        for (name, before, named, goes_on, step) in [
+            ("closed-other", false, false, false, point.clone()),
+            ("closed-own", true, false, true, point.clone()),
+            ("closed-own-element", true, false, true, json!({ "type": "click", "element": 7 })),
+            ("closed-own-target", true, false, true, json!({ "type": "click", "target": "Excluir" })),
+            ("closed-own-key", true, false, true, json!({ "type": "key_combo", "keys": ["Tab"] })),
+            ("closed-went", false, true, true, point),
+        ] {
+            let click = || ClientRequest::McpSteps { steps: vec![step.clone()], reason: None, coord_space: Some("global".into()) };
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            if before {
+                shared.lock().await.front.ours.insert("2".into());
+            }
+            describes_nothing("1");
+            after_inputs(&sock, 1, showing(&["2"], Some("2")));
+            in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
+            // it takes a while to save
+            later(&mut *shared.lock().await, Duration::from_millis(1500));
+            update_wm_state(&mut *shared.lock().await, showing(&["2"], Some("2")));
+            assert!(shared.lock().await.active_cancel.is_some(), "{name}: that it closed ends nothing");
+            let mut screen = buttons(&showing(&["2"], Some("2")), &[("Excluir", 90.0, 90.0)]);
+            screen.elements[0].id = 7;
+            crate::actions::tests::describe_screen(Some(screen));
+            if named {
+                let there = lume_wm::WmAction::FocusWindow { id: "2".into() };
+                assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
+            }
+            if name == "closed-other" {
+                assert_eq!(in_task(epoch, dispatch_request(click(), &shared)).await.error.as_deref(), Some(GO_FIRST));
+            }
+            if before {
+                // the point was worked out on the one that closed, and nothing in it says so
+                let first = in_task(epoch, dispatch_request(click(), &shared)).await;
+                assert_eq!((first.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1), "{first:?}");
+            }
+            let reply = in_task(epoch, dispatch_request(click(), &shared)).await;
+            assert_eq!((reply.ok, inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {reply:?}");
+            if !goes_on {
+                assert!(finished(&mut events).await.1.starts_with(CLOSED), "{name}");
+                assert_eq!(shared.lock().await.left, Some(Left::Closed));
+            }
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_is_only_uncovered_gets_nothing() {
+        let without_1 = || {
+            let mut wm = names_two("Diário", "2");
+            wm.windows.remove(0);
+            wm
+        };
+        // how 1 went away, and whether the Dive went to 2 before
+        for (name, what, then, goes_on) in [
+            ("off-key", Brings::This("1".into()), without_1(), false),
+            ("off-close", Brings::Any, without_1(), false),
+            ("off-minimize", Brings::Any, names_two("Diário", "2"), false),
+            ("off-went", Brings::This("1".into()), without_1(), true),
+        ] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Diário", "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            st.begins_in_front();
+            if goes_on {
+                st.goes_to("2");
+            }
+            st.acts(what);
+            if name == "off-minimize" {
+                st.puts_away("1");
+            }
+            update_wm_state(&mut st, then);
+            assert!(st.active_cancel.is_some(), "{name}: it may still answer");
+            assert_eq!(st.whose_is_the_front(), if goes_on { Whose::Request } else { Whose::User }, "{name}");
+            assert_eq!((st.keeps_off("2").is_ok(), st.active_cancel.is_some()), (goes_on, true), "{name}: the model is told first");
+            st.was_told(Some(GO_FIRST));
+            assert_eq!((st.keeps_off("2").is_ok(), st.active_cancel.is_some()), (goes_on, goes_on), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn putting_the_window_of_the_request_away_opens_no_other_one_to_it() {
+        use lume_wm::WmAction as A;
+        let id = || "1".to_string();
+        let gone = showing(&["2"], Some("2"));
+        let behind = showing(&["1", "2"], Some("2"));
+        for (name, action, then) in [
+            ("away-close", A::CloseWindow { id: id() }, gone),
+            ("away-minimize", A::MinimizeWindow { id: id() }, behind.clone()),
+            ("away-move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }, behind),
+        ] {
+            // at once, and once the time in which it explains anything is over
+            for wait in [Duration::ZERO, Duration::from_millis(1500), Duration::from_secs(4)] {
+                let own = format!("{name}-{}", wait.as_millis());
+                let (sock, seen) = fake_comp_showing(&own, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+                let shared = acting(&sock);
+                shared.lock().await.config.claude_bin = Some(FakeCli::mute(&own).bin);
+                let mut events = shared.lock().await.events_tx.subscribe();
+                turn_that_waits(&shared).await;
+                let epoch = shared.lock().await.turn_gen;
+                let request = ClientRequest::McpWindowAction { action: action.clone() };
+                assert!(in_task(epoch, dispatch_request(request, &shared)).await.ok, "{name}");
+                later(&mut *shared.lock().await, wait);
+                after_inputs(&sock, 0, then.clone());
+                update_wm_state(&mut *shared.lock().await, then.clone());
+                describes_nothing("2");
+                // a look first, as a model does
+                in_task(epoch, dispatch_request(ClientRequest::McpContext { include_a11y: false }, &shared)).await;
+                {
+                    let mut st = shared.lock().await;
+                    if st.front.doubt.is_some() {
+                        later(&mut st, Front::TAKES);
+                    }
+                }
+                for step in [json!({ "type": "click", "x": 100, "y": 100 }), json!({ "type": "key_combo", "keys": ["Tab"] })] {
+                    let request = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: Some("global".into()) };
+                    assert!(!in_task(epoch, dispatch_request(request, &shared)).await.ok, "{name} {wait:?}");
+                }
+                assert_eq!(inputs(&seen), 0, "{name} {wait:?}");
+                let said = finished(&mut events).await.1;
+                assert!([FRONT_MOVED, SWITCHED, if name == "away-close" { CLOSED } else { PUT_AWAY }].iter().any(|why| said.starts_with(why)), "{name} {wait:?}: {said}");
+                crate::actions::tests::describe_screen(None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_under_a_dialog_that_the_user_closed_has_to_be_of_the_request() {
+        for (name, front, goes_on) in [("under-own", "1", true), ("under-other", "2", false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            st.acts(Brings::Opened { bin: "firefox".into(), site: None });
+            update_wm_state(&mut st, showing(&["1", "2", "3"], Some("3")));
+            later(&mut st, Duration::from_secs(10));
+            update_wm_state(&mut st, showing(&["1", "2"], Some(front)));
+            assert_eq!(st.keeps_off(front).is_ok(), goes_on, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_begins_with_no_window_in_front_knows_its_own() {
+        // the one that had the keyboard before the HUD, what comes, whether it goes on
+        for (name, last, then, goes_on) in [
+            ("none-back", Some("1"), showing(&["1", "2"], Some("1")), true),
+            ("none-other", Some("1"), showing(&["1", "2"], Some("2")), false),
+            ("none-new", None, showing(&["1", "2", "3"], Some("3")), false),
+            ("none-there", None, showing(&["1", "2"], Some("2")), true),
+            // it was put away before the request, so the first one that comes is the one
+            ("none-away", Some("1"), showing(&["1", "2"], Some("2")), true),
+            // the same for one on another desktop, and one on the desktop that is shown is the one
+            ("none-elsewhere", Some("1"), showing(&["1", "2"], Some("2")), true),
+            ("none-here", Some("1"), showing(&["1", "2"], Some("2")), false),
+        ] {
+            let mut first = showing(&["1", "2"], None);
+            first.windows[0].minimized = name == "none-away";
+            if ["none-elsewhere", "none-here"].contains(&name) {
+                first.outputs = vec![lume_wm::WmOutput { name: "DP-1".into(), active_workspace: 1, ..lume_wm::WmOutput::default() }];
+                first.windows[0].output = "DP-1".into();
+                first.windows[0].workspace_id = if name == "none-here" { 1 } else { 2 };
+            }
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(first)]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            shared.lock().await.last_front = last.map(String::from);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, then);
+            assert_eq!(st.active_cancel.is_some(), goes_on, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rest_of_a_batch_does_not_go_to_a_new_window_without_a_sign() {
+        for (name, role, targets_of) in [("batch-dialog", Some((16, false)), vec!["1", "3"]), ("batch-window", Some((23, false)), vec!["1"])] {
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            crate::scene::tests::ROLE.set(role);
+            describes_nothing(targets_of.last().unwrap());
+            after_inputs(&sock, 1, showing(&["1", "3"], Some("3")));
+            let steps = vec![json!({ "type": "key_combo", "keys": ["ctrl", "o"] }), json!({ "type": "type_text", "text": "nome" })];
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpSteps { steps, reason: None, coord_space: None }, &shared)).await;
+            assert_eq!(targets(&seen), targets_of, "{name}: {reply:?}");
+            crate::scene::tests::ROLE.set(None);
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_app_says_whether_a_window_that_opened_is_a_dialog() {
+        for (name, role, goes_on) in [("role-dialog", Some((16, false)), true), ("role-file", Some((19, false)), true), ("role-modal", Some((23, true)), true), ("role-window", Some((23, false)), false), ("role-none", None, false)] {
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            crate::scene::tests::ROLE.set(role);
+            after_inputs(&sock, 1, showing(&["1", "3"], Some("3")));
+            in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
+            let next = in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("3"))).await;
+            assert_eq!((next.is_ok(), inputs(&seen)), (goes_on, 1 + usize::from(goes_on)), "{name}: {next:?}");
+            // it ends nothing: the Dive has to go there first
+            assert_eq!((next.err(), shared.lock().await.left), ((!goes_on).then(|| GO_FIRST.to_string()), None), "{name}");
+            crate::scene::tests::ROLE.set(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_and_names_that_ask_for_a_window_bring_one_of_the_same_program() {
+        for (name, keys, goes_on) in [("asks-new", vec!["ctrl", "n"], true), ("asks-private", vec!["ctrl", "shift", "n"], true), ("asks-tab", vec!["ctrl", "t"], false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let keys = vec![DiveInputOp::KeyCombo { keys: keys.into_iter().map(String::from).collect() }];
+            in_task(epoch, dispatch_ops(&shared, &keys)).await.unwrap();
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, showing(&["1", "3"], Some("3")));
+            assert_eq!(st.front.doubt.is_none(), goes_on, "{name}");
+            assert_eq!(st.whose_is_the_front(), if goes_on { Whose::Request } else { Whose::Unknown }, "{name}");
+            // and only one
+            if goes_on {
+                update_wm_state(&mut st, showing(&["1", "3", "4"], Some("4")));
+                assert!(st.front.doubt.is_some(), "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_opens_after_an_act_is_worked_in_once_the_dive_goes_there() {
+        // another program, whose files can be read; it ends with the test
+        let other = start(Path::new("cat"), &[]);
+        // a click opens a file, a page to log in or a message to write, in this program or in another, soon or late
+        for (name, app, after) in [("came-link", "firefox", Duration::ZERO), ("came-file", "files", Duration::from_secs(2)), ("came-late", "notas", Duration::from_secs(9))] {
+            let one = || {
+                let mut wm = showing(&["1"], Some("1"));
+                (wm.windows[0].app_id, wm.windows[0].title) = ("notas".into(), "Notas".into());
+                wm
+            };
+            let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(one())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let mut two = one();
+            two.windows[0].focused = false;
+            two.windows.push(WmWindow { pid: other.id(), ..window("3", app, (0, 0, 800, 600), true) });
+            two.focused_window = Some("3".into());
+            in_task(epoch, dispatch_ops(&shared, &[DiveInputOp::KeyCombo { keys: vec!["Return".into()] }])).await.unwrap();
+            later(&mut *shared.lock().await, after);
+            after_inputs(&sock, 1, two.clone());
+            update_wm_state(&mut *shared.lock().await, two);
+            let (keys, there_only) = (key(), Pinned::anywhere("3"));
+            let act = || in_task(epoch, dispatch_to(&shared, &keys, &there_only));
+            assert_eq!((act().await, inputs(&seen)), (Err(GO_FIRST.into()), 1), "{name}: nothing lands there by itself");
+            let there = lume_wm::WmAction::FocusWindow { id: "3".into() };
+            assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
+            assert_eq!((act().await, inputs(&seen)), (Ok("lume-comp"), 2), "{name}");
+            assert!(shared.lock().await.active_cancel.is_some(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_written_in_a_window_that_the_user_opened() {
+        let new = || showing(&["1", "2", "3"], Some("3"));
+        let app = |bin: &str| Brings::Opened { bin: bin.into(), site: None };
+        // what the Dive did before, what came of it, and how long after that the user opens a window
+        for (name, did, came, after, id) in [
+            ("after-a-click", Brings::This("1".into()), None, 5, "3"),
+            ("app-never-came", app("firefox"), None, 21, "3"),
+            ("page-never-came", Brings::Opened { bin: "xdg-open".into(), site: Some("pedidos.example".into()) }, None, 21, "3"),
+            ("app-takes-long", app("lume-calc"), None, 6, "3"),
+            ("app-came", app("firefox"), Some(new()), 4, "4"),
+        ] {
+            let last = if id == "4" { showing(&["1", "2", "3", "4"], Some("4")) } else { new() };
+            let name = format!("users-own-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            {
+                let mut st = shared.lock().await;
+                st.acts(did);
+                if let Some(came) = came {
+                    update_wm_state(&mut st, came);
+                }
+                later(&mut st, Duration::from_secs(after));
+                update_wm_state(&mut st, last.clone());
+                // what opened may be in doubt for a second, and that is over
+                if let Some(doubt) = &mut st.front.doubt {
+                    doubt.since = doubt.since.checked_sub(Front::AT_ONCE).unwrap();
+                }
+                update_wm_state(&mut st, last.clone());
+                assert!(st.active_cancel.is_some() && !st.may_act_on(id), "{name}");
+            }
+            after_inputs(&sock, 0, last);
+            for step in [json!({ "type": "type_text", "text": "oi" }), json!({ "type": "key", "key": "Return" }), json!({ "type": "type_text", "text": "oi", "submit": true })] {
+                let ask = ClientRequest::McpSteps { steps: vec![step], reason: None, coord_space: None };
+                let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+                assert!(!reply.ok, "{name}: {reply:?}");
+                assert_eq!(inputs(&seen), 0, "{name}: not a letter and no Enter");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_model_reads_that_it_has_to_go_there_however_it_says_the_target() {
+        use crate::actions::tests::describe_screen;
+        let only_2 = || showing(&["2"], Some("2"));
+        // how it says the target, and whether it goes to the window then or insists
+        for way in ["element", "target", "mark", "point"] {
+            for goes in [true, false] {
+                let name = format!("told-{way}-{goes}");
+                let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+                let shared = acting(&sock);
+                shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+                let mut events = shared.lock().await.events_tx.subscribe();
+                turn_that_waits(&shared).await;
+                let epoch = shared.lock().await.turn_gen;
+                after_inputs(&sock, 0, only_2());
+                {
+                    // the Dive closed 1, and 2 was behind it
+                    let mut st = shared.lock().await;
+                    st.puts_away("1");
+                    st.acts(Brings::Any);
+                    update_wm_state(&mut st, only_2());
+                }
+                let mark = if way == "mark" { in_task(epoch, marked(&name, &shared)).await } else { ClientRequest::GetStatus };
+                let mut screen = buttons(&only_2(), &[("Salvar", 180.0, 190.0)]);
+                screen.elements[0].id = 7;
+                describe_screen(Some(screen));
+                let step = match way {
+                    "element" => json!({ "type": "click", "element": 7 }),
+                    "target" => json!({ "type": "click", "target": "Salvar" }),
+                    _ => json!({ "type": "click", "x": 200, "y": 200 }),
+                };
+                let click = || if way == "mark" { mark.clone() } else { ClientRequest::McpSteps { steps: vec![step.clone()], reason: None, coord_space: Some("global".into()) } };
+                let first = in_task(epoch, dispatch_request(click(), &shared)).await;
+                assert_eq!((first.error.as_deref(), inputs(&seen), shared.lock().await.active_cancel.is_some()), (Some(GO_FIRST), 0, true), "{name}");
+                if goes {
+                    let there = lume_wm::WmAction::FocusWindow { id: "2".into() };
+                    assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
+                }
+                let second = in_task(epoch, dispatch_request(click(), &shared)).await;
+                assert_eq!((second.ok, inputs(&seen)), (goes, usize::from(goes)), "{name}: {second:?}");
+                if !goes {
+                    assert!(finished(&mut events).await.1.starts_with(CLOSED), "{name}");
+                }
+                describe_screen(None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_refused_in_one_window_is_not_looked_for_in_another() {
+        use crate::actions::tests::{WHILE_READING, describe_screen};
+        /// Once the click was refused the window of the request is in front again, with a button of the same name.
+        fn goes_back(shared: Arc<Mutex<SharedState>>, sock: std::path::PathBuf, back: WmState) {
+            WHILE_READING.set(Some(Box::new(move || {
+                let refused = shared.try_lock().is_ok_and(|st| st.front.refuses.is_some());
+                if !refused {
+                    return goes_back(shared, sock, back);
+                }
+                after_inputs(&sock, 0, back.clone());
+                describe_screen(Some(buttons(&back, &[("Salvar", 380.0, 390.0)])));
+            })));
+        }
+        let (own, other) = (|| showing(&["1", "2"], Some("1")), || showing(&["1", "2"], Some("2")));
+        let (sock, seen) = fake_comp_showing("not-elsewhere", "ok", vec![Some(own())]);
         let shared = acting(&sock);
-        shared.lock().await.config.claude_bin = Some(FakeCli::mute("closed-since").bin);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("not-elsewhere").bin);
         turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
-        describes_nothing("1");
-        after_inputs(&sock, 1, showing(&["2"], Some("2")));
-        in_task(epoch, dispatch_ops(&shared, &key())).await.unwrap();
-        // it takes a while to save, and the model still thinks of what it saw before
-        later(&mut *shared.lock().await, Duration::from_millis(1500));
-        update_wm_state(&mut *shared.lock().await, showing(&["2"], Some("2")));
-        let click = |x: i32| ClientRequest::McpSteps {
-            steps: vec![json!({ "type": "click", "x": x, "y": 100 })],
-            reason: None,
-            coord_space: Some("global".into()),
-        };
-        describes_nothing("2");
-        let first = in_task(epoch, dispatch_request(click(100), &shared)).await;
-        assert_eq!((first.error.as_deref(), inputs(&seen)), (Some(LOOK_AGAIN), 1), "{first:?}");
-        let second = in_task(epoch, dispatch_request(click(100), &shared)).await;
-        assert!(second.ok && targets(&seen) == ["1", "2"], "{second:?}");
-        crate::actions::tests::describe_screen(None);
+        after_inputs(&sock, 0, other());
+        {
+            // the Dive put 1 away, and 2 was behind it
+            let mut st = shared.lock().await;
+            st.puts_away("1");
+            st.acts(Brings::Any);
+            update_wm_state(&mut st, other());
+        }
+        let mut screen = buttons(&other(), &[("Salvar", 180.0, 190.0)]);
+        screen.elements[0].id = 7;
+        describe_screen(Some(screen));
+        goes_back(Arc::clone(&shared), sock.clone(), own());
+        let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "element": 7 })], reason: None, coord_space: None };
+        let reply = in_task(epoch, dispatch_request(click, &shared)).await;
+        WHILE_READING.set(None);
+        describe_screen(None);
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(GO_FIRST), 0));
+    }
+
+    #[tokio::test]
+    async fn the_fast_way_does_the_same_click_once_it_went_there() {
+        use crate::actions::tests::describe_screen;
+        let only_2 = || showing(&["2"], Some("2"));
+        for (way, step) in [
+            ("element", json!({ "type": "click", "element": 7 })),
+            ("target", json!({ "type": "click", "target": "Salvar" })),
+            ("point", json!({ "type": "click", "x": 200, "y": 200 })),
+        ] {
+            let name = format!("fast-{way}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            after_inputs(&sock, 0, only_2());
+            {
+                let mut st = shared.lock().await;
+                st.puts_away("1");
+                st.acts(Brings::Any);
+                update_wm_state(&mut st, only_2());
+            }
+            let mut screen = buttons(&only_2(), &[("Salvar", 180.0, 190.0)]);
+            screen.elements[0].id = 7;
+            describe_screen(Some(screen));
+            let steps = [step];
+            let click = || in_task(epoch, run_steps(&shared, &steps, None, Some("global"), Actor::Voice, None));
+            assert_eq!((click().await.error.as_deref(), inputs(&seen)), (Some(GO_FIRST), 0), "{name}");
+            // it was in front already, so the screen is the same
+            let there = lume_wm::WmAction::FocusWindow { id: "2".into() };
+            assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{name}");
+            assert_eq!((click().await.error, inputs(&seen)), (None, 1), "{name}");
+            describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_outside_that_insists_does_not_end_the_request_of_the_user() {
+        let (sock, seen) = fake_comp_showing("outside-insists", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("outside-insists").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        for _ in 0..3 {
+            let act = async {
+                let refused = shared.lock().await.keeps_off("2");
+                shared.lock().await.was_told(refused.err());
+                refused
+            };
+            assert_eq!(OUTSIDE.scope(Arc::new(AtomicBool::new(false)), act).await, Err(GO_FIRST));
+        }
+        assert!(shared.lock().await.active_cancel.is_some() && inputs(&seen) == 0);
+        // and the model of the request is told for itself
+        assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(GO_FIRST));
+        // which is no reason either to end it for what a program outside does there next
+        in_task(epoch, async { shared.lock().await.was_told(Some(GO_FIRST)) }).await;
+        let act = async { shared.lock().await.keeps_off("2") };
+        assert_eq!(OUTSIDE.scope(Arc::new(AtomicBool::new(false)), act).await, Err(GO_FIRST));
+        assert!(shared.lock().await.active_cancel.is_some());
+        // the model that insists does end it
+        assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(STOPPED));
+        assert!(shared.lock().await.active_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_whole_window_that_is_not_of_the_request_is_put_away_or_closed_without_going_there() {
+        use lume_wm::WmAction as A;
+        let id = || "2".to_string();
+        for (name, action) in [
+            ("close", A::CloseWindow { id: id() }),
+            ("minimize", A::MinimizeWindow { id: id() }),
+            ("move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }),
+            ("float", A::ToggleFloat { id: id() }),
+            ("fullscreen", A::ToggleFullscreen { id: id() }),
+        ] {
+            let name = format!("beside-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action }, &shared)).await;
+            assert!(reply.ok, "{name}: {reply:?}");
+            let st = shared.lock().await;
+            assert!(st.active_cancel.is_some() && !st.may_act_on("2"), "{name}: and that is no leave to act in it");
+        }
+    }
+
+    #[test]
+    fn the_window_of_a_process_is_of_the_one_it_began_in() {
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 5 & wait"]).spawn().unwrap();
+        let me = std::process::id();
+        assert!(descends(child.id(), me) && descends(me, me) && !descends(me, child.id()) && !descends(0, 0) && !descends(1, me));
+        let _ = (child.kill(), child.wait());
     }
 
     #[tokio::test]
@@ -10610,13 +12234,448 @@ pub(crate) mod tests {
         assert!(st.active_cancel.is_none());
     }
 
-    #[test]
-    fn a_window_is_known_by_the_app_that_opened() {
-        for (app_id, name) in [("discord", "Discord"), ("com.discordapp.Discord", "discord"), ("google-chrome", "/usr/bin/google-chrome-stable"), ("lume-calc", "lume-calc"), ("org.mozilla.firefox", "firefox")] {
-            assert!(is_of_app(app_id, name), "{app_id} {name}");
+    #[tokio::test]
+    async fn an_app_that_takes_long_is_of_the_dive_after_another_act_too() {
+        for (name, bin, its) in [("slow-app", "firefox", true), ("slow-other", "lume-calc", false)] {
+            let both = |ids: &[&str], front| {
+                let mut wm = showing(ids, Some(front));
+                wm.windows[0].app_id = "notas".into();
+                wm
+            };
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(both(&["1"], "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, both(&["1"], "1"));
+            st.acts(Brings::Opened { bin: String::new(), site: None });
+            st.opens(bin, None);
+            st.acts(Brings::This("1".into()));
+            later(&mut st, Duration::from_secs(6));
+            update_wm_state(&mut st, both(&["1", "3"], "3"));
+            assert_eq!((st.may_act_on("3"), st.active_cancel.is_some()), (its, true), "{name}");
         }
-        for (app_id, name) in [("firefox", "discord"), ("lume-files", "lume-calc"), ("", "discord"), ("discord", ""), ("a", "a-b")] {
-            assert!(!is_of_app(app_id, name), "{app_id} {name}");
+    }
+
+    /// The windows of a turn, each as its id, title and program, and the one in front.
+    fn those(windows: &[(&str, &str, &str)], front: &str) -> WmState {
+        let mut wm = showing(&windows.iter().map(|(id, ..)| *id).collect::<Vec<_>>(), Some(front).filter(|id| !id.is_empty()));
+        for (w, (_, title, app)) in wm.windows.iter_mut().zip(windows) {
+            (w.title, w.app_id) = ((*title).into(), (*app).into());
+        }
+        wm
+    }
+
+    #[tokio::test]
+    async fn an_act_only_goes_to_a_window_of_the_request() {
+        const AT_ONCE: Duration = Duration::ZERO;
+        const A_MOMENT: Duration = Duration::from_millis(500);
+        const SLOWLY: Duration = Duration::from_millis(1500);
+        const LATER: Duration = Duration::from_secs(4);
+        const ONE: (&str, &str, &str) = ("1", "Rascunho", "firefox");
+        const TWO: (&str, &str, &str) = ("2", "Mapa", "firefox");
+        const NEW: (&str, &str, &str) = ("3", "", "firefox");
+        let page = || Brings::Opened { bin: "xdg-open".into(), site: Some("pedidos.example".into()) };
+        let app = || Brings::Opened { bin: "firefox".into(), site: None };
+        let file = || Brings::Opened { bin: "xdg-open".into(), site: None };
+        let to_1 = || Brings::This("1".into());
+        let shown_in_1 = ("1", "Pedidos", "firefox");
+        let shown_in_2 = ("2", "Pedidos", "firefox");
+        let on_2 = |mut wm: WmState| {
+            wm.windows[1].workspace_id = 2;
+            wm
+        };
+        // what the Dive did, what is seen and how long after, and whether an act then goes to a window
+        type Case = (&'static str, Brings, Vec<(WmState, Duration)>, &'static str, bool);
+        let cases: Vec<Case> = vec![
+            ("own", to_1(), vec![], "1", true),
+            ("other-visible", to_1(), vec![], "2", false),
+            // what was awaited came in a window that was there: the next one is of the user
+            ("page-in-1", page(), vec![(those(&[shown_in_1, TWO], "1"), AT_ONCE), (those(&[shown_in_1, TWO, NEW], "3"), LATER)], "3", false),
+            ("page-in-2", page(), vec![(those(&[ONE, shown_in_2], "2"), AT_ONCE), (those(&[ONE, shown_in_2, NEW], "3"), LATER)], "3", false),
+            ("page-of-2", page(), vec![(those(&[ONE, shown_in_2], "2"), AT_ONCE)], "2", true),
+            ("app-in-2", app(), vec![(those(&[ONE, TWO], "2"), AT_ONCE), (those(&[ONE, TWO, NEW], "3"), LATER)], "3", false),
+            ("app-new", app(), vec![(those(&[ONE, TWO, NEW], "3"), LATER)], "3", true),
+            // another id in one go, or a window that closed and one of the user later
+            ("new-id", to_1(), vec![(those(&[TWO, NEW], "3"), LATER)], "3", true),
+            ("closed-then-new", to_1(), vec![(those(&[TWO], ""), LATER), (those(&[TWO, NEW], "3"), LATER)], "3", false),
+            ("closed-then-new-soon", to_1(), vec![(those(&[TWO], ""), AT_ONCE), (those(&[TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), LATER)], "3", false),
+            // an assistant: the first window goes away once the second is there
+            ("next-page", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), A_MOMENT)], "3", true),
+            ("next-page-by-the-user", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[ONE, TWO, NEW], "3"), Duration::from_secs(1))], "3", false),
+            ("next-page-late", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), LATER)], "3", false),
+            ("next-page-closed", to_1(), vec![(those(&[ONE, TWO, NEW], "3"), A_MOMENT), (those(&[TWO, NEW], "3"), A_MOMENT), (those(&[TWO], "2"), A_MOMENT)], "2", false),
+            // a file, or a page, in a program that was there: it comes to the front, and shows its name later
+            ("file-at-once", file(), vec![(those(&[ONE, TWO], "2"), A_MOMENT), (those(&[ONE, shown_in_2], "2"), LATER)], "2", true),
+            ("file-slow", file(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, shown_in_2], "2"), Duration::from_millis(1200))], "2", true),
+            ("file-never", file(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, TWO], "2"), Duration::from_millis(1600))], "2", false),
+            ("click-slow", to_1(), vec![(those(&[ONE, TWO], "2"), A_MOMENT), (those(&[ONE, shown_in_2], "2"), Duration::from_secs(2))], "2", true),
+            ("click-too-slow", to_1(), vec![(those(&[ONE, TWO], "2"), A_MOMENT), (those(&[ONE, TWO], "2"), LATER)], "2", false),
+            ("page-slow", page(), vec![(those(&[ONE, TWO], "2"), SLOWLY), (those(&[ONE, shown_in_2], "2"), Duration::from_millis(1200))], "2", true),
+            // the window in front of a desktop, once the Dive went there
+            ("desktop", Brings::Desktop(2), vec![(on_2(those(&[ONE, TWO], "2")), A_MOMENT)], "2", true),
+            ("desktop-late", Brings::Desktop(2), vec![(on_2(those(&[ONE, TWO], "2")), Duration::from_millis(1500))], "2", false),
+        ];
+        for (name, act, seen, id, goes) in cases {
+            let own = format!("only-{name}");
+            let (sock, _seen) = fake_comp_showing(&own, "ok", vec![Some(those(&[ONE, TWO], "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&own).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, those(&[ONE, TWO], "1"));
+            st.begins_in_front();
+            st.acts(act);
+            for (shown, ago) in seen {
+                later(&mut st, ago);
+                update_wm_state(&mut st, shown);
+            }
+            assert_eq!(st.active_cancel.is_some() && st.keeps_off(id).is_ok(), goes, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dive_may_act_where_it_went_on_purpose_and_not_in_what_was_behind() {
+        let all = || vec![("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")];
+        // where the Dive goes, "-" before the ones that close and "_" before the one it puts away; where it acts; and what comes
+        // of the first try and of the second
+        const MAY: Result<(), &str> = Ok(());
+        const TOLD: Result<(), &str> = Err(GO_FIRST);
+        const OVER: Result<(), &str> = Err(STOPPED);
+        for (at, (before, id, first, second, why)) in [
+            (&[][..], "1", MAY, MAY, None),
+            // two windows: it is told to go there first, goes, and that is all
+            (&[], "2", TOLD, OVER, Some(Left::Elsewhere)),
+            (&["2"], "2", MAY, MAY, None),
+            (&["2", "3"], "3", MAY, MAY, None),
+            (&["2"], "3", TOLD, OVER, Some(Left::Elsewhere)),
+            // what was behind one that closed, or that was put away
+            (&["-1"], "2", TOLD, OVER, Some(Left::Closed)),
+            (&["_1"], "2", TOLD, OVER, Some(Left::PutAway)),
+            (&["-1", "2"], "2", MAY, MAY, None),
+            (&["2", "-1"], "2", MAY, MAY, None),
+            (&["2", "-2"], "3", TOLD, OVER, Some(Left::Closed)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("went-{at}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(those(&all(), "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, those(&all(), "1"));
+            st.begins_in_front();
+            let mut open = all();
+            for step in before {
+                if let Some(gone) = step.strip_prefix('-') {
+                    open.retain(|(id, ..)| *id != gone);
+                } else if let Some(away) = step.strip_prefix('_') {
+                    st.puts_away(away);
+                } else {
+                    st.goes_to(step);
+                }
+                st.wm_state = those(&open, id);
+            }
+            // one step may ask more than once
+            assert_eq!((st.keeps_off(id), st.keeps_off(id), st.active_cancel.is_some()), (first, first, true), "{before:?} {id}");
+            st.was_told(first.err());
+            assert_eq!((st.keeps_off(id), st.left), (second, why), "{before:?} {id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_the_model_did_not_go_to_costs_no_request() {
+        // "copia o preço da loja e cola no diário": the model acts in the other one, is told, goes there and does it
+        let all = |front: &str| those(&[("1", "Diário", "notas"), ("2", "Loja", "firefox")], front);
+        let (sock, seen) = fake_comp_showing("went-late", "ok", vec![Some(all("1"))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("went-late").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        assert_eq!(shared.lock().await.keeps_off("2"), Err(GO_FIRST));
+        for (at, id) in ["2", "1", "2"].into_iter().enumerate() {
+            let there = lume_wm::WmAction::FocusWindow { id: id.into() };
+            assert!(in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action: there }, &shared)).await.ok, "{at}");
+            after_inputs(&sock, at, all(id));
+            update_wm_state(&mut *shared.lock().await, all(id));
+            assert_eq!(in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere(id))).await, Ok("lume-comp"), "{at}");
+            assert_eq!(inputs(&seen), at + 1);
+        }
+        assert!(shared.lock().await.active_cancel.is_some() && shared.lock().await.left.is_none());
+        // no rule was broken, so it may be tried again
+        assert_eq!(crate::proof::fate_of_failure(GO_FIRST, false), Fate::Nothing);
+    }
+
+    #[tokio::test]
+    async fn a_menu_that_nobody_can_say_whose_it_is_ends_no_request() {
+        let mut nobody = showing(&["1", "2"], None);
+        nobody.windows[1].x = 800;
+        let (sock, seen) = fake_comp_showing("menu-of-nobody", "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("menu-of-nobody").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        after_inputs(&sock, 0, nobody.clone());
+        update_wm_state(&mut *shared.lock().await, nobody);
+        describes_nothing("1");
+        let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 900, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+        let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+        assert_eq!((reply.error.as_deref(), inputs(&seen), shared.lock().await.left), (Some(crate::actions::MENU_OPEN), 0, None));
+        crate::actions::tests::describe_screen(None);
+    }
+
+    #[tokio::test]
+    async fn a_window_of_the_request_that_is_dragged_is_the_same_where_it_is_let_go() {
+        for (name, goes_on) in [("same", true), ("wider", false), ("higher", false), ("titled", false), ("process", false), ("app", false), ("tiled", false), ("two", false), ("late", false), ("behind", false)] {
+            let [mut held, mut out, mut dropped] = dragged("behind");
+            let back = &mut dropped.windows[0];
+            match name {
+                "wider" => back.width += 100,
+                "higher" => back.height += 100,
+                "titled" => back.title = "Outro".into(),
+                "process" => back.pid = 1,
+                "app" => back.app_id = "krita".into(),
+                "tiled" => (back.floating, held.windows[0].floating) = (false, false),
+                "two" => {
+                    let twin = WmWindow { id: "twin".into(), focused: false, ..back.clone() };
+                    dropped.windows.push(twin);
+                }
+                _ => {}
+            }
+            let own = format!("held-{name}");
+            let (sock, _seen) = fake_comp_showing(&own, "ok", vec![Some(held.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&own).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, held);
+            st.acts(Brings::This("held".into()));
+            if name == "behind" {
+                out.focused_window = Some("behind".into());
+                out.windows[0].focused = true;
+            }
+            update_wm_state(&mut st, out);
+            later(&mut st, Duration::from_secs(if name == "late" { 11 } else { 4 }));
+            update_wm_state(&mut st, dropped);
+            assert_eq!(st.active_cancel.is_some() && st.keeps_off("dropped").is_ok(), goes_on, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_menu_over_a_window_that_is_not_of_the_request_is_clicked_all_the_same() {
+        // the one beside, the one in front, the program beside, where the click goes, and why the request ends
+        for (name, beside, menu, app, to, ends) in [
+            ("menu", "2", "1", "firefox", vec!["1"], None),
+            ("terminal", "2", "1", "foot", vec![], None),
+            ("no-menu", "2", "no-menu", "firefox", vec!["no-menu"], None),
+        ] {
+            let mut both = alone(menu, "firefox", (0, 0, 400, 600));
+            both.windows.push(window(beside, app, (400, 0, 400, 600), false));
+            let name = format!("menu-open-turn-{name}");
+            let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(both.clone())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            describes_nothing(menu);
+            let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 450, "y": 100 })], reason: None, coord_space: Some("global".into()) };
+            let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+            assert_eq!((reply.ok, targets(&seen)), (name.ends_with("turn-menu"), to.iter().map(|to| json!(to)).collect()), "{name}: {reply:?}");
+            assert_eq!(shared.lock().await.left, ends, "{name}");
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_user_reads_why_the_next_step_is_not_done_and_what_was() {
+        let all = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "1");
+        let without_1 = || those(&[("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
+        let behind = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
+        const DID: &str = " Antes disso, escrevi o texto. A última coisa que fiz foi clicar em \"Salvar\".";
+        for (name, sent, now, id, why) in [
+            ("closed", Some(Fate::Seen), without_1(), "2", CLOSED),
+            ("put-away", Some(Fate::Seen), behind(), "2", PUT_AWAY),
+            ("beside", Some(Fate::Seen), all(), "3", ELSEWHERE),
+            ("closed-first", None, without_1(), "2", CLOSED),
+            ("closed-unsure", Some(Fate::Unknown), without_1(), "2", CLOSED),
+        ] {
+            let name = format!("reads-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            turn_that_waits(&shared).await;
+            {
+                let mut st = shared.lock().await;
+                update_wm_state(&mut st, all());
+                st.begins_in_front();
+                if sent.is_some() {
+                    st.proof.add(Act::new(Kind::Type, "escrever o texto".into(), Some(Fate::Ran)));
+                    st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), sent));
+                }
+                st.acts(Brings::Any);
+                if why == PUT_AWAY {
+                    st.puts_away("1");
+                }
+                update_wm_state(&mut st, now);
+                assert_eq!(st.keeps_off(id), Err(GO_FIRST), "{name}");
+                st.was_told(Some(GO_FIRST));
+                assert_eq!(st.keeps_off(id), Err(STOPPED), "{name}");
+            }
+            // what went out is not to be asked for again
+            if sent == Some(Fate::Unknown) {
+                let (ok, said) = finished(&mut events).await;
+                assert!(!ok && said.starts_with(why) && said.ends_with(" Confira na tela e peça só o que falta, com o nome da janela."), "{name}: {said}");
+                continue;
+            }
+            let ask = if sent.is_some() { format!("{} Peça só o que falta, com o nome da janela.", DID.trim_start()) } else { "Diga o pedido de novo, com o nome da janela.".into() };
+            assert_eq!(finished(&mut events).await, (false, format!("{why} {ask}")), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_click_on_new_window_brings_one_and_a_raw_click_after_it_does_not() {
+        let button = |id: &str| {
+            let mut screen = crate::scene::Scene::empty(1, Some(&window(id, "firefox", PLACE, true)), "");
+            screen.elements = vec![crate::scene::tests::element("Nova janela", 100.0, 100.0, false)];
+            screen
+        };
+        for (name, raw, goes_on) in [("asks-click", false, true), ("asks-raw", true, false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            crate::actions::tests::describe_screen(Some(button("1")));
+            crate::scene::tests::ROLE.set(Some((23, false)));
+            let ask = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "target": "Nova janela" })], reason: None, coord_space: None };
+            let reply = in_task(epoch, dispatch_request(ask, &shared)).await;
+            assert!(reply.ok && shared.lock().await.front.asks, "{name}: {reply:?}");
+            if raw {
+                let ops = vec![DiveInputOp::PointerClick { x: Some(300.0), y: Some(300.0), button: lume_wm::DiveMouseButton::Left, count: 1 }];
+                in_task(epoch, execute_mcp_act_batch(&shared, "1", ops, None, None)).await;
+            }
+            assert_eq!(shared.lock().await.front.asks, goes_on, "{name}");
+            crate::scene::tests::ROLE.set(None);
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_act_in_the_app_that_opened_ends_the_wait_for_its_window() {
+        for (name, to, its) in [("came-by-act", "1", false), ("still-awaited", "2", true)] {
+            let all = |new: bool| {
+                let mut wm = those(&[("1", "Loja", "firefox"), ("2", "Notas", "notas"), ("3", "", "firefox")], if new { "3" } else { to });
+                if !new {
+                    wm.windows.pop();
+                }
+                wm
+            };
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(all(false))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            update_wm_state(&mut st, all(false));
+            st.acts(Brings::Opened { bin: "firefox".into(), site: None });
+            // it was in front all along, and nothing but the next act says that this is the one
+            st.acts(Brings::This(to.into()));
+            later(&mut st, Duration::from_secs(5));
+            update_wm_state(&mut st, all(true));
+            assert_eq!((st.may_act_on("3"), st.active_cancel.is_some()), (its, true), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_window_that_was_there_is_not_taken_once_the_dive_did_something() {
+        for (acted, goes_on) in [(false, true), (true, false)] {
+            let name = format!("empty-{acted}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], None))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let mut st = shared.lock().await;
+            if acted {
+                st.acts(Brings::Any);
+            }
+            update_wm_state(&mut st, showing(&["1", "2"], Some("2")));
+            assert_eq!(st.keeps_off("2").is_ok(), goes_on, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_installed_box_for_a_file_is_one() {
+        for (exe, app, is) in [
+            ("/usr/lib/xdg-desktop-portal-gtk", "x", true), ("/usr/libexec/xdg-desktop-portal", "", true), ("/usr/bin/lume-files", "org.lumeos.Files.Chooser", true),
+            ("/usr/bin/lume-files", "org.lumeos.Files", false), ("/home/ana/xdg-desktop-portal-gtk", "x", false), ("/tmp/lume-files", "org.lumeos.Files.Chooser", false), ("/usr/bin/cat", "org.lumeos.Files.Chooser", false),
+        ] {
+            assert_eq!(is_portal_program(Path::new(exe), app), is, "{exe} {app}");
+        }
+        let mut portal = start(Path::new("/usr/bin/cat"), &[]);
+        let own = WmWindow { pid: portal.id(), ..window("3", "x", PLACE, true) };
+        assert!(!is_portal(&own));
+        PORTAL.set(Some(fs::canonicalize("/usr/bin/cat").unwrap()));
+        assert!(is_portal(&own));
+        PORTAL.set(None);
+        let _ = (portal.kill(), portal.wait());
+    }
+
+    #[test]
+    fn a_page_is_known_by_the_site_that_opened() {
+        for (title, url) in [
+            ("Início - YouTube — Mozilla Firefox", "https://www.youtube.com/feed"), ("Mercado Livre Brasil", "https://mercadolivre.com.br"),
+            ("Entrada (3) - Gmail", "https://mail.google.com/mail"), ("lume-os/lume · GitHub", "https://github.com/x"),
+        ] {
+            assert!(names_site(title, &host_of(url)), "{title} {url}");
+        }
+        for (title, url) in [("Entrada (3) - Gmail", "https://github.com"), ("127.0.0.1", "http://127.0.0.1:8080/a"), ("", "https://github.com"), ("Outra página", "https://a.com")] {
+            assert!(!names_site(title, &host_of(url)), "{title} {url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_effect_of_an_act_is_looked_at_once_it_is_known_who_brought_the_window() {
+        for (name, title, brought) in [("effect-user", "Inbox", false), ("effect-link", "Pedido", true)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(names_two("Inbox", "1"))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            describes_nothing("1");
+            after_inputs(&sock, 1, names_two(title, "2"));
+            let request = ClientRequest::McpSteps { steps: vec![json!({ "type": "key_combo", "keys": ["Return"] })], reason: None, coord_space: None };
+            let began = Instant::now();
+            crate::actions::tests::WHILE_READING.set(Some(Box::new(|| describes_nothing("2"))));
+            let reply = in_task(epoch, dispatch_request(request, &shared)).await;
+            assert!(shared.lock().await.front.doubt.is_none(), "{name}: {reply:?}");
+            assert_eq!(shared.lock().await.active_cancel.is_some(), brought, "{name}: {reply:?}");
+            assert!(brought || began.elapsed() >= Front::AT_ONCE, "{name}: {:?}", began.elapsed());
+            crate::actions::tests::WHILE_READING.set(None);
+            crate::actions::tests::describe_screen(None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_for_another_window_says_that_the_text_went() {
+        for (name, typed) in [("went-text", true), ("went-none", false)] {
+            let (sock, _seen) = fake_comp_showing(name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(name).bin);
+            let mut events = shared.lock().await.events_tx.subscribe();
+            turn_that_waits(&shared).await;
+            {
+                let mut st = shared.lock().await;
+                if typed {
+                    st.proof.add(Act::new(Kind::TypeAndEnter, "enviar o texto".into(), Some(Fate::Ran)));
+                }
+                st.acts(Brings::This("1".into()));
+                later(&mut st, Duration::from_secs(4));
+                update_wm_state(&mut st, showing(&["1", "2"], Some("2")));
+            }
+            let said = if typed { format!("{SWITCHED} Antes disso, digitei o texto e apertei Enter. Para continuar, peça só o que falta, na janela certa.") } else { asks_again(SWITCHED) };
+            assert_eq!(finished(&mut events).await, (false, said), "{name}");
         }
     }
 
@@ -10636,7 +12695,7 @@ pub(crate) mod tests {
             () = listen(&shared, heard) => panic!("it still listens"),
             ended = finished(&mut events) => ended,
         };
-        assert_eq!(ended, (false, FRONT_MOVED.to_string()), "and lume-comp said nothing more");
+        assert_eq!(ended, (false, asks_to_look(FRONT_MOVED)), "and lume-comp said nothing more");
     }
 
     #[tokio::test]
@@ -10655,6 +12714,7 @@ pub(crate) mod tests {
             ("1", &["Down"], showing(&["1", "2"], Some("1"))),
         ] {
             describes_nothing(id);
+            crate::scene::tests::ROLE.set(Some((16, false)));
             shared.lock().await.looked = Some(id.into());
             after_inputs(&sock, inputs(&seen) + 1, then.clone());
             let request = ClientRequest::McpSteps { steps: vec![key(keys)], reason: None, coord_space: None };
@@ -10710,6 +12770,7 @@ pub(crate) mod tests {
         for client in [false, true] {
             let (sock, seen) = fake_comp("late-lease", "slow at first");
             let shared = acting(&sock);
+            shared.lock().await.outside_may_act = true;
             shared.lock().await.config.claude_bin = Some(FakeCli::mute("late-lease").bin);
             let (mut lines, mut write) = connect(&shared);
             if client {
@@ -10878,6 +12939,7 @@ pub(crate) mod tests {
     async fn a_window_action_from_outside_gives_the_controls_back() {
         let (sock, seen) = fake_comp("outside-window", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &focus_on("1")).await;
         assert!(answer(&mut lines).await.contains("\"ok\":true"));
@@ -10895,6 +12957,7 @@ pub(crate) mod tests {
     async fn an_app_opened_from_outside_stays_and_the_controls_do_not() {
         let (sock, seen) = fake_comp("outside-open", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         let (open, pid) = an_app(&shared, "answered").await;
         let (mut lines, mut write) = connect(&shared);
         send_line(&mut write, &open).await;
@@ -10924,6 +12987,7 @@ pub(crate) mod tests {
     async fn a_client_that_goes_away_leaves_the_controls_of_the_turn() {
         let (sock, _seen) = fake_comp("outside-turn", "ok");
         let shared = acting(&sock);
+        shared.lock().await.outside_may_act = true;
         shared.lock().await.config.claude_bin = Some(FakeCli::mute("outside-turn").bin);
         let of_the_turn = turn_that_waits(&shared).await;
         let held = || async { shared.lock().await.lease.as_ref().map(DiveLeaseClient::lease_id) };
@@ -12332,6 +14396,180 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn both_models_and_the_aim_say_when_the_limit_is_over_and_what_to_do_without_an_account() {
+        let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+        let cases = [
+            ("limit", limit, "o limite de uso do Claude acabou; volta em 28/12, à 1h."),
+            ("key", "API Error: 403 Local Claude transport only.", "o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."),
+            ("room", "API Error: Request rejected (429) · No account in the pool can serve this model right now", "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde."),
+        ];
+        for (name, said, told) in cases {
+            let refusal = json!({ "type": "result", "subtype": "success", "is_error": true, "result": said });
+            let claude = FakeCli::saying(&format!("account-{name}"), &format!("read -r line; cat <<'SAID'\n{refusal}\nSAID"));
+            for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+                let (sock, _) = fake_comp(&format!("account-{name}-{path}"), "ok");
+                let shared = acting(&sock);
+                let mut events = {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(claude.bin.clone());
+                    st.events_tx.subscribe()
+                };
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+                assert!(!ok && summary.starts_with(&format!("Não consegui: {told}")), "{path}: {summary}");
+                assert!(!summary.contains("resets") && !summary.contains("API Error"), "{path}: {summary}");
+            }
+            let config = DiveConfig { claude_bin: Some(claude.bin.clone()), ..DiveConfig::default() };
+            let aimer = VisionAimer::new(Switch::new(true));
+            let picture = CapturedFrame { width: 800, height: 600, ..CapturedFrame::default() };
+            let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
+            assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
+        }
+    }
+
+    /// A long request to a `claude` that says these lines and ends. Before that `acts` go out.
+    async fn long_request_that_ends(name: &str, acts: Vec<Value>, lines: &[Value]) -> (usize, bool, String) {
+        let said: String = lines.iter().map(|line| format!("echo '{line}'; ")).collect();
+        let mark = std::env::temp_dir().join(format!("lume-dived-long-{}-{name}", std::process::id()));
+        let _ = fs::remove_file(&mark);
+        let claude = FakeCli::saying(name, &format!("read -r l; while [ ! -e '{}' ]; do sleep 0.02; done; {said}", mark.display()));
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
+        let shared = acting(&sock);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let many = acts.len();
+        if many > 0 {
+            let request = ClientRequest::McpSteps { steps: acts, reason: None, coord_space: Some("global".into()) };
+            let reply = dispatch_request(request, &shared).await;
+            assert!(reply.ok, "{reply:?}");
+        }
+        assert_eq!(inputs(&seen), many, "what went out");
+        fs::write(&mark, "").unwrap();
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        let _ = fs::remove_file(&mark);
+        (claude.count(), ok, summary)
+    }
+
+    #[tokio::test]
+    async fn a_long_request_never_begins_again_and_says_that_a_part_may_be_done() {
+        let click = || vec![json!({ "type": "click", "x": 50, "y": 50 })];
+        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_see", "input": {} }] } });
+        let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
+        let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
+            for (used, acts) in [("click", click()), ("none", vec![])] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), acts, &[failed(said)]).await, (1, false, cut.into()), "{said}");
+            }
+        }
+        let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
+        let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
+        let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        assert_eq!(long_request_that_ends("long-room", vec![], &[tool, failed(no_room)]).await, (1, false, told.into()), "it only looked");
+        assert_eq!(long_request_that_ends("long-room-click", click(), &[failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        // words that nobody here knows, as another version of `claude` may use
+        let (asked, ok, summary) = long_request_that_ends("long-unknown-click", click(), &[failed("Zebra: the quasar left the building")]).await;
+        assert_eq!((asked, ok), (1, false));
+        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_lost_the_screen_says_that_a_part_may_be_done() {
+        let (sock, _) = fake_comp("long-lost", "ok");
+        for (sent, told) in [(false, LOST.to_string()), (true, format!("{LOST} Talvez parte do pedido já tenha sido feita. Confira na tela antes de pedir de novo."))] {
+            let shared = acting(&sock);
+            let mut st = shared.lock().await;
+            st.proof = Proof::from(st.sent());
+            (st.turn_open, st.stopped_by) = (true, Some(LOST));
+            if sent {
+                st.went_out();
+            }
+            let turn = st.turns;
+            assert_eq!(end_turn(&mut st, turn, false, "x"), Some(false));
+            assert_eq!(st.status.last_message.as_deref(), Some(told.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_error_without_words_goes_to_the_log_without_what_was_on_the_screen() {
+        for (error, line) in [
+            ("failed to spawn grim: Permission denied (os error 13)", "failed to spawn grim: Permission denied (os error 13)"),
+            ("element is odd: \"Saldo de \"Zebra\" 9\" after it", "element is odd: «…» after it"),
+            ("the user's page 'Zebra' broke", "the user«…» broke"),
+            ("cut in “Zebra", "cut in «…»"),
+            ("one\ntwo", "one two"),
+        ] {
+            let error = format!("odd: {error}");
+            assert_eq!(without_words("Click step", &error), Some(format!("lume-dived: the Fast Click step failed: odd: {line}")));
+        }
+        let long = without_words("picture", &format!("odd {}", "ç".repeat(900))).unwrap();
+        assert!(long.chars().count() < 250, "{long}");
+        for known in ["failed to spawn grim: No such file or directory (os error 2)", STOPPED, "capture blocked: the private window 'Zebra' is in the picture"] {
+            assert_eq!(without_words("picture", known), None, "{known}");
+        }
+        assert_eq!(not_done("failed to spawn grim: No such file or directory (os error 2)", None), "Não consegui: falta o programa grim, que tira a foto da tela.");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_waits_for_the_tunnel_stops_when_asked_to() {
+        crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+        let (stop, stopped) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let began = Instant::now();
+        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), stopped, 1, tx);
+        let ((), ()) = tokio::join!(request, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        crate::session::KEYPER_MISSES.with(|left| left.set(0));
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn without_the_tunnel_both_models_say_so_and_none_starts() {
+        let claude = FakeCli::new("no-tunnel");
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+            let (sock, _) = fake_comp(&format!("no-tunnel-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            let began = Instant::now();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: o Keyper não respondeu"), "{path}: {summary}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{path}: {:?}", began.elapsed());
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn without_the_key_of_keyper_both_models_refuse_at_once() {
+        let claude = FakeCli::new("no-key");
+        crate::session::KEYPER.with(|key| *key.borrow_mut() = Err(crate::keyper::NoKey::Missing));
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            let (sock, _) = fake_comp(&format!("no-key-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: falta a chave do Keyper. Para gravar a chave, rode no terminal: lume-dive-key."), "{path}: {summary}");
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
     async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
         let (sock, seen) = fake_comp("late", "ok");
         let shared = acting(&sock);
@@ -12800,7 +15038,7 @@ sys.stdin.read()
     #[tokio::test]
     async fn keys_never_go_to_a_window_that_took_the_place_of_the_one_in_front() {
         // The door turns them down, or the turn ended because the user went to that window.
-        let says_so = |end: &str| end.contains("janela da frente mudou") || end == SWITCHED;
+        let says_so = |end: &str| end.contains("janela da frente mudou") || end.starts_with(SWITCHED);
         for said in KEY_SHORTCUTS {
             let (acts, end, showed) = asks("moved", said, vec![Some(two_windows("1")), Some(two_windows("2"))]).await;
             assert!(acts.is_empty(), "{said} went to another app: {acts:?}");
@@ -13597,7 +15835,7 @@ sys.stdin.read()
         for error in [
             TERMINALS_OFF, AGENTS_OFF, UNKNOWN_PROGRAM, DIVE_OFF, STOPPED, OLD_SESSION, crate::engine::NO_ANSWER,
             SHOWN_ONLY, SETTINGS_OFF, FRONT_CHANGED, FRONT_UNREAD, DEAF, SIGN_OUT,
-            "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE,
+            "refused: no focused window to send this input to", "refused: no window has the focus", PRESSED_ALONE, ESCAPE_ALONE,
             OPEN_OPTIONS, OUT_OF_LOOKS, "missing url or app", "ops must have 1 to 6 steps",
             "lume-comp input batch rejected: refused: session locked",
             "'org.keepassxc.KeePassXC' is on the sensitive-app blocklist",
@@ -13650,6 +15888,8 @@ sys.stdin.read()
     }
 
     thread_local! {
+        /// A program that stands for the one of the box for a file.
+        pub(super) static PORTAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
         /// What the next batches of the Fast loop come back with, instead of touching anything.
         static STAGED: std::cell::RefCell<std::collections::VecDeque<Report>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
         /// What each request that the Fast loop gave up on would tell the next model.
@@ -14194,6 +16434,20 @@ sys.stdin.read()
         }
 
         #[tokio::test]
+        async fn a_refusal_for_the_account_ends_the_request_and_says_when_or_what_to_do() {
+            let refused = |said: &str| format!("{NO_ACCOUNT}{said}");
+            let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+            // while it aims: the model is asked no second time
+            let turn = run("aim-limit", &[CLICK; 3], vec![failed(&refused(limit))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h."), "{}", turn.answer);
+            assert!(!turn.answer.contains("Dec") && !turn.answer.contains("resets"), "{}", turn.answer);
+            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
+        }
+
+        #[tokio::test]
         async fn tries_have_a_limit() {
             let bad = r#"{"say":"Rolando.","ops":[{"type":"scroll"}]}"#;
             let turn = run("limit", &[bad; 9], vec![]).await;
@@ -14321,7 +16575,7 @@ sys.stdin.read()
             // what the last look adds to the end of the turn, and only where it would say that it does not know
             let (sock, _) = fake_comp("fast-late-cost", "ok");
             let shared = acting(&sock);
-            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None, there: vec![] });
+            let mut waiting = Some(Waiting { before: refresh_scene(&shared, "test").await, app: None, site: false, window: None, there: vec![], in_menu: false });
             let began = Instant::now();
             let now = refresh_scene(&shared, "test").await;
             settle(&shared, &mut waiting, &now).await;
@@ -14961,7 +17215,7 @@ sys.stdin.read()
             let calc = "lume-calc".to_string();
             let before = refresh_scene(&shared, "test").await;
             shared.lock().await.proof.add(Act::new(Kind::Open, "abrir o app".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None, there: vec![] });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: Some(calc), site: false, window: None, there: vec![], in_menu: false });
             for (app_id, settles) in [("org.telegram.desktop", false), ("org.lumeos.Calc", true)] {
                 let mut now = Scene::empty(2, None, "");
                 (now.window_id, now.app_id) = ("9".into(), app_id.into());
@@ -14974,7 +17228,7 @@ sys.stdin.read()
             let shared = acting(Path::new("/dev/null/none"));
             let was = shared.lock().await.wm_state.clone();
             let before = refresh_scene(&shared, "test").await;
-            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None, there: vec![] };
+            let opened = |app: &str, site| Waiting { before: Arc::clone(&before), app: Some(app.into()), site, window: None, there: vec![], in_menu: false };
             let titled = |app: &str| {
                 let mut now = Scene::empty(2, Some(&was.windows[0]), "");
                 (now.title, now.app_id) = ("Outra página".into(), app.into());
@@ -15002,7 +17256,7 @@ sys.stdin.read()
             let action = A::ToggleFullscreen { id: "1".into() };
             shared.lock().await.proof = Proof::default();
             shared.lock().await.proof.add(Act::new(Kind::Window, "pôr em tela cheia".into(), Some(Fate::Ran)));
-            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())), there: vec![] });
+            let mut waiting = Some(Waiting { before: Arc::clone(&before), app: None, site: false, window: Some((action, was.clone())), there: vec![], in_menu: false });
             assert!(!settle(&shared, &mut waiting, &other).await, "another title is not full screen");
             shared.lock().await.wm_state.windows[0].fullscreen = true;
             assert!(settle(&shared, &mut waiting, &before).await && shared.lock().await.proof.standing() == Fate::Seen);
@@ -15068,6 +17322,28 @@ sys.stdin.read()
             .await;
             let took = stopped.get().unwrap().elapsed();
             assert!(took < Duration::from_millis(1000), "{took:?}");
+        }
+
+        #[tokio::test]
+        async fn what_is_seen_after_the_request_ended_proves_no_act() {
+            for (ended, fate) in [(false, Fate::Seen), (true, Fate::Ran)] {
+                let (sock, _) = fake_comp(&format!("fast-ended-{ended}"), "ok");
+                let shared = acting(&sock);
+                let (epoch, turn) = {
+                    let st = shared.lock().await;
+                    let was = (st.turn_gen, st.turns);
+                    if ended {
+                        st.halt_motion();
+                    }
+                    was
+                };
+                STAGED.with(|s| s.borrow_mut().push_back(worked("clicked \"Enviar\"", "another window is active now", "B")));
+                let plan: FastVisionPlan = serde_json::from_str(r#"{"ops":[{"type":"click","x":5,"y":5}]}"#).unwrap();
+                let (scene, mut log) = (Scene::empty(1, None, ""), TurnLog::default());
+                let ran = in_task(epoch, run_plan(&shared, &plan, &scene, "envia", turn, None, &mut log)).await;
+                assert!(ran.is_ok());
+                assert_eq!(shared.lock().await.proof.standing(), fate, "ended: {ended}");
+            }
         }
 
         #[tokio::test]

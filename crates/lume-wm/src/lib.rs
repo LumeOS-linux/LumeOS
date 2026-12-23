@@ -164,6 +164,7 @@ mod tests {
             }],
             focused_output: "DP-1".into(),
             focused_window: Some("0xdeadbeef".into()),
+            popup_window: Some(Some("0xdeadbeef".into())),
         };
 
         let resp = WmResponse { ok: true, state: Some(state.clone()), ..WmResponse::default() };

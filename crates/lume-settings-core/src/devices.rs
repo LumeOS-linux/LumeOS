@@ -4,6 +4,7 @@
 //!
 //! Uses only `std` + `serde_json` + `libc` (zero extra crate dependencies).
 
+use crate::clipboard::{Copied, CopyError};
 use crate::store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -235,86 +236,22 @@ pub fn send_test_clip() -> Result<String, String> {
     }
 }
 
-pub(crate) fn pipe_to_command(program: &str, args: &[&str], data: &[u8]) -> Result<(), String> {
-    // wl-copy forks a long-lived background daemon that serves the selection and
-    // inherits stderr; pass stdin via memfd_create in app.slice with null stderr.
-    let capture_stderr = Path::new(program).file_name().and_then(|s| s.to_str()) != Some("wl-copy");
-    if !capture_stderr {
-        use std::io::Seek;
-        use std::os::unix::io::FromRawFd;
-        // SAFETY: memfd_create(2) returns a new owned fd (MFD_CLOEXEC) or -1.
-        let fd = unsafe { libc::memfd_create(c"lume-clip".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 { return Err(format!("{program}: {}", std::io::Error::last_os_error())); }
-        let mut stdin = unsafe { std::fs::File::from_raw_fd(fd) };
-        stdin.write_all(data).and_then(|()| stdin.rewind()).map_err(|e| format!("{program}: {e}"))?;
-        let scoped = std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|d| PathBuf::from(d).join("systemd/private").exists())
-            && std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("systemd-run").is_file()));
-        let status = if scoped {
-            Command::new("systemd-run")
-                .args(["--user", "--scope", "--slice=app.slice", "--collect", "--quiet", "--description=wl-copy", "--", program])
-                .args(args).stdin(Stdio::from(stdin.try_clone().map_err(|e| format!("{program}: {e}"))?))
-                .stdout(Stdio::null()).stderr(Stdio::null()).status()
-                .ok().filter(|s| s.success())
-        } else { None };
-        let status = match status {
-            Some(s) => s,
-            None => {
-                let _ = stdin.rewind();
-                Command::new(program).args(args).stdin(Stdio::from(stdin)).stdout(Stdio::null()).stderr(Stdio::null())
-                    .status().map_err(|e| format!("{program}: {e}"))?
-            }
-        };
-        return if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}")) };
-    }
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(if capture_stderr { Stdio::piped() } else { Stdio::null() })
-        .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(e) = stdin.write_all(data)
-    {
-        drop(stdin);
-        let _ = child.wait();
-        return Err(format!("{program} write: {e}"));
-    }
-    if capture_stderr {
-        let out = child.wait_with_output().map_err(|e| format!("{program}: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                format!("{program} exited with {}", out.status)
-            } else {
-                stderr
-            })
-        }
-    } else {
-        let status = child.wait().map_err(|e| format!("{program}: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{program} exited with {status}"))
-        }
-    }
-}
-
 /// Copies the relay token as a secret, or not at all ([`crate::clipboard::copy_secret`]).
-pub fn copy_token_to_clipboard() -> Result<(), String> {
+pub fn copy_token_to_clipboard() -> Result<Copied, String> {
     copy_token(&lume_token_path(), crate::clipboard::copy_secret)
 }
 
-fn copy_token(token_path: &Path, copy: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+fn copy_token(
+    token_path: &Path,
+    copy: impl FnOnce(&str) -> Result<Copied, CopyError>,
+) -> Result<Copied, String> {
     let token = std::fs::read_to_string(token_path)
         .map_err(|e| format!("cannot read {}: {e}", token_path.display()))?;
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err("lume-connect token file is empty".into());
     }
-    copy(trimmed)
+    copy(trimmed).map_err(|e| e.to_string())
 }
 
 pub fn open_syncthing_ui() -> Result<(), String> {
@@ -1241,31 +1178,13 @@ mod tests {
     }
 
     #[test]
-    fn pipe_to_command_reaps_child_when_stdin_write_fails() {
-        let pid_file = std::env::temp_dir().join(format!("lume-devices-pipe-{}.pid", std::process::id()));
-        let _ = std::fs::remove_file(&pid_file);
-        let cmd = format!("echo $$ >'{}'; exec <&-; exit 1", pid_file.display());
-        let payload = vec![b'x'; 256 * 1024];
-        let err = pipe_to_command("/bin/sh", &["-c", &cmd], &payload)
-            .expect_err("closed stdin should fail");
-        assert!(err.contains("write:"), "expected stdin write error, got: {err}");
-        let pid: u32 = std::fs::read_to_string(&pid_file)
-            .expect("child wrote pid")
-            .trim()
-            .parse()
-            .unwrap();
-        let _ = std::fs::remove_file(&pid_file);
-        assert!(!is_own_child(pid), "child {pid} must be reaped after error ({err})");
-    }
-
-    #[test]
     fn the_token_is_copied_as_a_secret_or_not_at_all() {
         use crate::clipboard::{copy_secret_with, fake::WlCopy};
         for knows_the_mark in [true, false] {
             let wl_copy = WlCopy::new(&format!("token-{knows_the_mark}"), knows_the_mark);
             let token = wl_copy.dir().join("token");
             std::fs::write(&token, "relay-token-f96\n").unwrap();
-            let got = copy_token(&token, |t| copy_secret_with(&wl_copy.program(), t));
+            let got = copy_token(&token, |t| copy_secret_with(&wl_copy.program(), None, t));
             assert_eq!(got.is_ok(), knows_the_mark, "{got:?}");
             assert!(!format!("{got:?}").contains("relay-token"), "{got:?}");
             assert_eq!(wl_copy.copied().as_deref(), knows_the_mark.then_some("relay-token-f96"));
@@ -1273,62 +1192,5 @@ mod tests {
             assert!(!calls.is_empty() && calls.iter().all(|c| c.ends_with(" --sensitive")), "{calls:?}");
             assert!(!calls.concat().contains("relay-token"), "{calls:?}");
         }
-    }
-
-    #[test]
-    fn pipe_to_command_wl_copy_does_not_wait_for_inherited_stderr_and_other_programs_keep_stderr() {
-        use std::os::unix::fs::symlink;
-
-        struct Cleanup {
-            dir: PathBuf,
-            bg_pid_file: PathBuf,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Ok(text) = std::fs::read_to_string(&self.bg_pid_file)
-                    && let Ok(pid) = text.trim().parse::<libc::pid_t>()
-                {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                }
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-
-        let dir = std::env::temp_dir().join(format!("lume-devices-wlcopy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let out_file = dir.join("copied.txt");
-        let bg_pid_file = dir.join("daemon.pid");
-        let _cleanup = Cleanup { dir: dir.clone(), bg_pid_file: bg_pid_file.clone() };
-
-        // Symlink `wl-copy` to `/bin/sh` instead of writing a freshly created
-        // executable script so parallel test forks cannot hold a write fd to
-        // the target inode and trigger Linux ETXTBSY (os error 26).
-        let fake_wl_copy = dir.join("wl-copy");
-        symlink("/bin/sh", &fake_wl_copy).unwrap();
-        // Emulate wl-copy: read stdin, spawn a background holder that inherits
-        // stderr, and exit 0 immediately.
-        let script = format!(
-            "cat > '{}'\nsleep 20 </dev/null >/dev/null &\necho $! > '{}'\nexit 0\n",
-            out_file.display(),
-            bg_pid_file.display(),
-        );
-
-        let started = Instant::now();
-        pipe_to_command(fake_wl_copy.to_str().unwrap(), &["-c", &script], b"relay-token-abc")
-            .expect("wl-copy mock should succeed immediately");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "wl-copy blocked on background holder's stderr ({:?})",
-            started.elapsed()
-        );
-        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "relay-token-abc");
-
-        // Non-wl-copy callers still capture stderr on failure.
-        let err = pipe_to_command("/bin/sh", &["-c", "echo helper-failed >&2; exit 3"], b"")
-            .expect_err("non-zero non-wl-copy command should return stderr");
-        assert_eq!(err, "helper-failed");
     }
 }
