@@ -4837,38 +4837,51 @@ mod tests {
     /// under the pointer, on the chosen one and on the buttons and keys; the
     /// chip of the mode, the badge of a sum and the action in red.
     fn reads(p: &Palette, under: Color, case: &str) {
-        use lume_ui::palette::{atop, contrast};
+        use lume_ui::palette::{Place, atop, contrast};
         let (look, c) = (Look::kit(p), &p.control);
         let sheet = atop(look.plate, under);
-        let check = |what: &str, ink: Color, ground: Color| {
+        let mut low = Vec::new();
+        let mut check = |what: String, ink: Color, ground: Color, least: f64| {
             let r = contrast(atop(ink, ground), ground);
-            assert!(r >= 4.5, "{case}, {what}: {r:.2}");
+            if r < least {
+                low.push(format!("{what}: {r:.2}"));
+            }
         };
         for (place, ground) in [("the sheet", sheet), ("a row under the pointer", atop(look.hover, sheet))] {
             for (what, ink) in
                 [("title", look.fg), ("subtitle", look.sub), ("kind", look.kind), ("section", look.section)]
             {
-                check(&format!("{what} on {place}"), ink, ground);
+                check(format!("{what} on {place}"), ink, ground, 4.5);
             }
-            check(&format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground));
+            check(format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground), 4.5);
         }
-        // A raised plate: the chosen row's, a button's, a key's, and that of a
-        // menu's lit line. lume-ui writes a shortcut on one in the whole ink
-        // over the dark glass.
-        let shortcut = if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle };
-        for (place, plate) in [("a plate's top", c.top), ("its foot", c.base), ("a button under the pointer", c.hover)]
+        // The chosen row's plate, from its top to its foot. The letter of a
+        // program without an icon is in the middle of it: its line is 14 of
+        // the row's 38, and is over the plate at its lightest where it starts.
+        for (place, plate) in [("the chosen row's top", c.top), ("its foot", c.base)] {
+            for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
+                check(format!("{what} on {place}"), ink, atop(plate, sheet), 4.5);
+            }
+        }
+        let at = (ROW_H - 14.0) / 2.0 / ROW_H;
+        let behind = atop(lume_ui::palette::mix(c.top, c.base, at), sheet);
+        check("a letter on its disc on the chosen row".into(), look.fg, atop(look.glyph_bg, behind), 4.5);
+        // The same plate is a button's, a key's and a menu's lit line. lume-ui
+        // writes a shortcut on it in the whole ink over the dark glass.
+        let shortcut = if p.dark && p.place != Place::Solid { p.fg } else { p.fg_subtle };
+        for (place, plate) in [("a button's top", c.top), ("its foot", c.base), ("a button under the pointer", c.hover)]
         {
-            let ground = atop(plate, sheet);
-            for (what, ink) in [("name", look.fg), ("chosen subtitle and kind", look.sel_sub), ("shortcut", shortcut)] {
-                check(&format!("{what} on {place}"), ink, ground);
+            for (what, ink) in [("name", p.fg), ("shortcut", shortcut)] {
+                check(format!("{what} on {place}"), ink, atop(plate, sheet), 4.5);
             }
-            check(&format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground));
         }
-        check("the chip of the mode", p.fg, atop(c.chosen, sheet));
-        check("the = of a sum", c.on_accent, p.accent);
+        check("a mode's icon on its lit line".into(), p.fg_subtle, atop(c.top, sheet), 3.0);
+        check("the chip of the mode".into(), p.fg, atop(c.chosen, sheet), 4.5);
+        check("the = of a sum".into(), c.on_accent, p.accent, 4.5);
         // A menu's red line has the plate and the ink of a button that stops.
         let red = lume_ui::shell::button::Look::new(lume_ui::shell::button::Kind::Stop, p);
-        check("Close Window", red.ink, atop(red.rest[0], sheet));
+        check("Close Window".into(), red.ink, atop(red.rest[0], sheet), 4.5);
+        assert!(low.is_empty(), "{case}: {low:#?}");
     }
 
     /// Both themes, in the accent each comes with and in the one Gabriel has.
