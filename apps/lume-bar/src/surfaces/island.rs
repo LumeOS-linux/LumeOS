@@ -4875,7 +4875,8 @@ mod tests {
         use cosmic::iced::core::renderer::{Headless, Style};
         use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
 
-        const SIZE: Size = Size::new(504.0, 60.0);
+        // As tall as the open island: a lower window takes its room at the top.
+        const SIZE: Size = Size::new(504.0, 260.0);
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
         let mut r = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
         // How much a frame of a window hides at the place of the card alone,
