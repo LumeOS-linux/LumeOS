@@ -94,11 +94,11 @@ fn width(scientific: bool, history: bool) -> f32 {
 
 /// The window's height as it opens, and its least, in the look in use.
 fn height() -> f32 {
-    if nevoa::on() { nevoa::HEIGHT } else { HEIGHT }
+    if nevoa::on() { nevoa::window_height() } else { HEIGHT }
 }
 
 fn min_height() -> f32 {
-    if nevoa::on() { nevoa::MIN_HEIGHT } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
+    if nevoa::on() { nevoa::least_height() } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
 }
 
 /// A key's diameter where the keys have `room`: in the window's own size,
@@ -724,7 +724,8 @@ impl App {
     fn figures_size(&self, room: f32) -> f32 {
         let widest = text::width(&self.expression, text::figures(), text::px(FIGURES[0]));
         let fits = |size: &&f32| widest * **size / FIGURES[0] <= room;
-        text::px(*FIGURES.iter().find(fits).unwrap_or(&FIGURES[FIGURES.len() - 1]))
+        let size = text::px(*FIGURES.iter().find(fits).unwrap_or(&FIGURES[FIGURES.len() - 1]));
+        if nevoa::on() { size.min(nevoa::FIGURES_MAX) } else { size }
     }
 
     /// The entry, in `room`, its caret in `caret`.
@@ -741,6 +742,7 @@ impl App {
             .align_right()
             .steady_caret()
             .caret_color(caret)
+            .caret_gap(if nevoa::on() { nevoa::CARET_GAP } else { 0.0 })
             .padding(0)
             .style(entry_style(self.look, fg))
             .width(Length::Fill);
