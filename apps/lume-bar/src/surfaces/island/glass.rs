@@ -213,23 +213,20 @@ impl IslandGlass {
 
     /// The secondary ink on [`Self::open_sheet`], and the faint one: as far on
     /// the way to the main one as they take to read on the sheet and on a card
-    /// on it, with black behind and with white; the faint one on a field on that
-    /// card too (what an empty one says).
+    /// on it, with black behind and with white.
     pub(crate) fn open_muted(&self) -> (Color, Color) {
         use lume_ui::palette::{atop, toward};
-        let on = |dark: bool, pick: fn(&crate::Look) -> Color, in_a_field: bool| {
+        let on = |dark: bool, pick: fn(&crate::Look) -> Color| {
             let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
             let under = [Color::BLACK, Color::WHITE].map(|behind| atop(sheet, behind));
-            let card = under.map(|sheet| atop(p.sheet.card, sheet));
-            let field = if in_a_field { card.map(|card| atop(p.control.fill, card)) } else { card };
-            toward(pick(&p), p.fg, &[under[0], under[1], card[0], card[1], field[0], field[1]], READS)
+            toward(pick(&p), p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], READS)
         };
-        let ink = |pick: fn(&crate::Look) -> Color, in_a_field: bool| match self.tone {
-            t if t <= 0.0 => on(false, pick, in_a_field),
-            t if t >= 1.0 => on(true, pick, in_a_field),
-            t => mix(on(false, pick, in_a_field), on(true, pick, in_a_field), t),
+        let ink = |pick: fn(&crate::Look) -> Color| match self.tone {
+            t if t <= 0.0 => on(false, pick),
+            t if t >= 1.0 => on(true, pick),
+            t => mix(on(false, pick), on(true, pick), t),
         };
-        (ink(|p| p.fg_subtle, false), ink(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle }, true))
+        (ink(|p| p.fg_subtle), ink(|p| if p.dark { p.control.ink_3 } else { p.fg_subtle }))
     }
 
     pub(crate) fn secondary_reads(&self) -> bool {
@@ -521,12 +518,10 @@ mod tests {
                     println!("ISLAND dark {dark} {opacity} {what} {ink:?} {least:.2}");
                     assert!(least >= READS, "dark {dark}, {opacity}: {what} {least}");
                 }
-                let (card, field) = (side(dark).sheet.card, side(dark).control.fill);
+                let card = side(dark).sheet.card;
                 for (what, ink) in [("secondary", glass.open_muted().0), ("faint", glass.open_muted().1)] {
                     let grounds = [Color::BLACK, Color::WHITE].map(|behind| atop(glass.card(0.0), behind));
                     let least = grounds.iter().flat_map(|g| [contrast(ink, *g), contrast(ink, atop(card, *g))]).fold(f64::MAX, f64::min);
-                    let in_a_field = grounds.iter().map(|g| contrast(ink, atop(field, atop(card, *g)))).fold(f64::MAX, f64::min);
-                    assert!(what != "faint" || in_a_field >= READS, "in a field, dark {dark}, {opacity}: {in_a_field}");
                     println!("ISLAND open dark {dark} {opacity} {what} {ink:?} {least:.2}");
                     assert!(least >= READS, "open, dark {dark}, {opacity}: {what} {least}");
                 }
