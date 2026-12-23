@@ -9,7 +9,6 @@ use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
 use cosmic::widget::{self, container, text};
 use lume_ui::palette::Place;
-use lume_ui::shell::button;
 use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
@@ -192,14 +191,15 @@ impl Skin {
         }
         if self.drawn {
             let c = &p.control;
-            let (fill, ink) = match (on, touch) {
-                // An accent picked in Settings goes lighter or darker until it reads.
-                (true, _) => (c.chosen, button::Look::new(button::Kind::Chosen, p).ink),
-                (_, Touch::Rest) => (Color::TRANSPARENT, p.fg),
-                (_, Touch::Over) => (c.hover, p.fg),
-                (_, Touch::Held) => (c.pressed, p.fg),
+            let fill = match (on, touch) {
+                (true, Touch::Rest) => c.row_on,
+                (true, Touch::Over) => c.row_on_hover,
+                (true, Touch::Held) => c.row_on_pressed,
+                (_, Touch::Rest) => Color::TRANSPARENT,
+                (_, Touch::Over) => c.hover,
+                (_, Touch::Held) => c.pressed,
             };
-            return (Plate::flat(fill, high / 2.0), ink);
+            return (Plate::flat(fill, high / 2.0), p.fg);
         }
         let fill = match (on, touch) {
             // Selected: a quiet grey, not the accent.
@@ -316,21 +316,23 @@ mod tests {
         }
     }
 
-    /// Before: 2.9:1 on the dark bar and 4.0:1 on the light one, with the
-    /// owner's accent.
+    /// The action in use is grey, whatever the accent, and reads.
     #[test]
-    fn drawn_the_action_in_use_reads_with_an_accent_picked_in_settings() {
+    fn drawn_the_action_in_use_is_flat_and_reads() {
         // Its colours are only in a build of its own (LUME_VISUAL).
         if !tokens::now().nevoa() {
             return;
         }
         for dark in [true, false] {
-            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
-            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
                 let skin = Skin::of(&Look::new(dark, accent, 1.0));
-                let (plate, ink) = skin.button(true, false, Touch::Rest, 28.0);
-                let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
-                assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+                for touch in [Touch::Rest, Touch::Over, Touch::Held] {
+                    let (plate, ink) = skin.button(true, false, touch, 28.0);
+                    assert_eq!((ink, plate.shadow), (skin.look.fg, Shadow::default()));
+                    let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
+                    assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+                }
+                assert_eq!(skin.button(true, false, Touch::Rest, 28.0).0.fill, skin.look.control.row_on);
             }
         }
     }

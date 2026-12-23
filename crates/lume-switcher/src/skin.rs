@@ -321,11 +321,6 @@ impl Skin {
         !self.drawn
     }
 
-    /// What a window's tile casts, under it. Today's casts nothing.
-    pub fn casts(&self) -> Option<Relief> {
-        self.drawn.then(|| card_shadows(&self.look))
-    }
-
     /// The outline of the strip's window in the middle goes around it, not
     /// inside its edge.
     pub fn outlined(&self) -> bool {
@@ -363,13 +358,19 @@ impl Skin {
     pub fn tile(&self, place: At, chosen: bool, hovered: bool, fade: f32) -> Face {
         let p = &self.look;
         if self.drawn {
-            // On the grid the outline is the ring's, that slides.
-            let line = if chosen && matches!(place, At::Icons | At::List) { (self.outline(), crate::geo::RING_W) } else { (Color::TRANSPARENT, 0.0) };
+            // On the grid and on the strip the outline is the ring's, out of
+            // the tile's edge; the others there have the line of a card.
+            let bare = matches!(place, At::Icons | At::List);
+            let line = match (bare, chosen) {
+                (true, true) => (self.outline(), crate::geo::RING_W),
+                (false, false) => (p.sheet.line, 1.0),
+                _ => (Color::TRANSPARENT, 0.0),
+            };
             let fill = match (chosen, hovered) {
-                (true, _) => p.control.chosen,
-                (_, true) => p.control.fill_2,
-                _ if matches!(place, At::Icons | At::List) => Color::TRANSPARENT,
-                _ => card_fill(p),
+                (true, true) => p.control.row_on_hover,
+                (true, false) => p.control.row_on,
+                (false, true) => p.control.fill,
+                (false, false) => Color::TRANSPARENT,
             };
             return Face::plain(fill, line.0, line.1);
         }
@@ -543,7 +544,7 @@ mod tests {
             assert_eq!((s.tile(At::List, true, false, 1.0).line_w, s.tile(At::Strip(0), true, false, 1.0).line_w), (1.5, 2.0));
             assert_eq!(s.min(Over::Min(At::List)), Color::from_rgba(0.75, 0.52, 0.12, 0.78));
             assert_eq!(s.action(true, true), (Face::plain(p.danger, p.danger, 1.0), p.fg_on_accent));
-            assert!(s.bubbles() && s.casts().is_none());
+            assert!(s.bubbles());
         }
     }
 
@@ -609,10 +610,15 @@ mod tests {
             assert_eq!(s.ring().shadow, Shadow::default());
             assert!(!s.bubbles());
             for place in [At::Grid, At::Icons, At::List, At::Strip(0), At::Strip(1)] {
-                let [chosen, over, rest] = [(true, false), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
-                assert!(chosen.fill != over.fill && over.fill != rest.fill && chosen.shadow == Shadow::default(), "{place:?}");
+                let [chosen, both, over, rest] =
+                    [(true, false), (true, true), (false, true), (false, false)].map(|(c, h)| s.tile(place, c, h, 1.0));
+                let fills = [chosen, both, over, rest].map(|f| f.fill);
+                assert!((0..4).all(|i| (0..i).all(|j| fills[i] != fills[j])), "{place:?}: {fills:?}");
+                // Flat: no shadow, and a grey, whatever the accent.
+                assert!([chosen, both, over, rest].iter().all(|f| f.shadow == Shadow::default()), "{place:?}");
+                let c = &s.look.control;
+                assert_eq!(chosen.fill, Face::plain(c.row_on, Color::TRANSPARENT, 0.0).fill);
             }
-            assert_eq!(s.casts().unwrap().fill, [Color::TRANSPARENT; 3]);
         }
     }
 }

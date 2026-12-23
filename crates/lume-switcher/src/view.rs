@@ -399,14 +399,6 @@ fn divider<'a, M: 'a>(look: &Palette, width: f32) -> Element<'a, M> {
         .into()
 }
 
-/// `content` with what its tile casts under it.
-fn cast<'a, M: 'a>(skin: &Skin, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
-    match skin.casts() {
-        Some(under) => lume_ui::relief::relief(content, under, radius).into(),
-        None => content.into(),
-    }
-}
-
 /// What does not fit in `lines` ends in an ellipsis.
 fn cut(t: lume_ui::text::Text<'_>, lines: usize) -> lume_ui::text::Text<'_> {
     t.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(lines)))
@@ -471,7 +463,7 @@ fn tahoe_cards<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
             let card = container(inner).width(geo.cell_w).height(geo.cell_h);
             let card: Element<'a, M> = match glass_tile(look, selected, hovered).filter(|_| skin.bubbles()) {
                 Some(relief) => lume_ui::relief::relief(card, relief, skin.corners.tile).into(),
-                None => cast(&skin, card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)), skin.corners.tile),
+                None => card.class(skin.tile(At::Grid, selected, hovered, 1.0).class(skin.corners.tile)).into(),
             };
 
             layers.push(pin(c.target(host, card, i)).x(at.x).y(at.y).into());
@@ -820,7 +812,7 @@ fn cover_strip<'a, M: Clone + 'a>(c: &Card<'_>, host: &impl Host<'a, M>) -> Elem
                 .height(h)
                 .class(skin.tile(At::Strip(abs_rel), is_hero, hovered, fade).class(skin.corners.strip[abs_rel]));
             let radius = skin.corners.strip[abs_rel];
-            let card = c.target(host, cast(&skin, card, radius), idx);
+            let card = c.target(host, card, idx);
             // The outline is out of the window's edge, in the gaps beside it.
             cards.push(if is_hero && skin.outlined() {
                 container(card).padding(RING_OUT).class(skin.ring().class(radius + RING_OUT)).into()
