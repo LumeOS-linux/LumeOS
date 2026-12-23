@@ -225,11 +225,18 @@ where
         + Dispatch<HyprlandGlobalShortcutsManagerV1, ()>
         + 'static,
 {
-    let conn = match Connection::connect_to_env() {
-        Ok(c) => c,
-        Err(err) => return ConnectOutcome::Failed(err.to_string()),
-    };
+    match Connection::connect_to_env() {
+        Ok(conn) => bind_on(conn),
+        Err(err) => ConnectOutcome::Failed(err.to_string()),
+    }
+}
 
+fn bind_on<S>(conn: Connection) -> ConnectOutcome<S>
+where
+    S: Dispatch<wl_registry::WlRegistry, GlobalListContents>
+        + Dispatch<HyprlandGlobalShortcutsManagerV1, ()>
+        + 'static,
+{
     let (globals, queue) = match registry_queue_init::<S>(&conn) {
         Ok(pair) => pair,
         Err(err) => return ConnectOutcome::Failed(err.to_string()),
@@ -420,20 +427,29 @@ fn run_event_loop(
             log::warn!("shortcuts: Wayland event loop ended: {err}");
             break;
         }
-        if let Err(err) = conn.flush() {
-            log::warn!("shortcuts: Wayland flush failed: {err}");
-            break;
+        let mut wanted = rustix::event::PollFlags::IN;
+        match conn.flush() {
+            Ok(()) => {}
+            Err(err) if not_yet(&err) => wanted |= rustix::event::PollFlags::OUT,
+            Err(err) => {
+                log::warn!("shortcuts: Wayland flush failed: {err}");
+                break;
+            }
         }
         let Some(guard) = queue.prepare_read() else { continue };
         loop {
-            let (wl, st) = {
+            let (wl, out, st) = {
                 let wl_fd = guard.connection_fd();
                 let mut fds = [
-                    rustix::event::PollFd::from_borrowed_fd(wl_fd, rustix::event::PollFlags::IN),
+                    rustix::event::PollFd::from_borrowed_fd(wl_fd, wanted),
                     rustix::event::PollFd::new(stop, rustix::event::PollFlags::IN),
                 ];
                 match rustix::event::poll(&mut fds, None) {
-                    Ok(_) => (!fds[0].revents().is_empty(), !fds[1].revents().is_empty()),
+                    Ok(_) => {
+                        let wl = fds[0].revents();
+                        let out = rustix::event::PollFlags::OUT;
+                        (!(wl - out).is_empty(), wl.contains(out), !fds[1].revents().is_empty())
+                    }
                     Err(rustix::io::Errno::INTR) => continue,
                     Err(err) => {
                         log::warn!("shortcuts: poll failed: {err}");
@@ -445,10 +461,15 @@ fn run_event_loop(
                 break 'outer;
             }
             if wl {
-                if let Err(err) = guard.read() {
-                    log::warn!("shortcuts: Wayland read failed: {err}");
-                    break 'outer;
+                match guard.read() {
+                    Err(err) if !not_yet(&err) => {
+                        log::warn!("shortcuts: Wayland read failed: {err}");
+                        break 'outer;
+                    }
+                    _ => break,
                 }
+            }
+            if out {
                 break;
             }
         }
@@ -459,6 +480,13 @@ fn run_event_loop(
     }
     manager.destroy();
     let _ = conn.flush();
+}
+
+/// Whether the socket only has nothing to read, or no room, yet. An event may arrive in pieces: that
+/// is no reason to give the shortcuts up, nobody registers them again.
+fn not_yet(err: &WaylandError) -> bool {
+    use std::io::ErrorKind;
+    matches!(err, WaylandError::Io(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted))
 }
 
 fn dedup_shortcuts(shortcuts: Vec<Shortcut>) -> Vec<Shortcut> {
@@ -489,6 +517,10 @@ fn is_already_taken(err: &DispatchError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
     use wayland_backend::protocol::ProtocolError;
     use wayland_client::Proxy;
 
@@ -556,5 +588,105 @@ mod tests {
             HyprlandGlobalShortcutV1::interface().name,
             "hyprland_global_shortcut_v1"
         );
+    }
+
+    fn message(object: u32, opcode: u32, args: &[u8]) -> Vec<u8> {
+        let mut m = object.to_ne_bytes().to_vec();
+        m.extend(((8 + args.len() as u32) << 16 | opcode).to_ne_bytes());
+        m.extend(args);
+        m
+    }
+
+    /// Just enough of a compositor to register shortcuts with. Tells the id of each.
+    fn compositor(mut socket: UnixStream, tell: std::sync::mpsc::Sender<u32>) {
+        let word = |b: &[u8]| u32::from_ne_bytes(b[..4].try_into().unwrap());
+        let (mut registry, mut manager) = (0, 0);
+        let mut head = [0; 8];
+        while socket.read_exact(&mut head).is_ok() {
+            let (object, size) = (word(&head), word(&head[4..]) >> 16);
+            let mut args = vec![0; size as usize - 8];
+            socket.read_exact(&mut args).unwrap();
+            match (object, word(&head[4..]) & 0xffff) {
+                // wl_display.sync: wl_callback.done, wl_display.delete_id
+                (1, 0) => {
+                    socket.write_all(&message(word(&args), 0, &[0; 4])).unwrap();
+                    socket.write_all(&message(1, 1, &args)).unwrap();
+                }
+                // wl_display.get_registry: wl_registry.global
+                (1, 1) => {
+                    registry = word(&args);
+                    let interface = b"hyprland_global_shortcuts_manager_v1";
+                    let mut args = 1u32.to_ne_bytes().to_vec();
+                    args.extend((interface.len() as u32 + 1).to_ne_bytes());
+                    args.extend(interface);
+                    args.resize(args.len() + 4 - interface.len() % 4, 0);
+                    args.extend(1u32.to_ne_bytes());
+                    socket.write_all(&message(registry, 0, &args)).unwrap();
+                }
+                (o, 0) if o == registry => manager = word(&args[args.len() - 4..]),
+                (o, 0) if o == manager => tell.send(word(&args)).unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Until the other side has read all of it.
+    fn wait_until_read(socket: &UnixStream) {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut left = 0;
+            assert_eq!(unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &mut left) }, 0);
+            if left == 0 {
+                return;
+            }
+            assert!(Instant::now() < end, "nobody reads anymore");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    #[test]
+    fn an_event_in_pieces_does_not_end_the_shortcuts() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        let served = ours.try_clone().unwrap();
+        std::thread::spawn(move || compositor(served, tell));
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let stop = rustix::event::eventfd(0, rustix::event::EventfdFlags::NONBLOCK).unwrap();
+        let ended = std::thread::spawn(move || {
+            let mut state = State { tx, closed: false };
+            let conn = Connection::from_socket(theirs).unwrap();
+            let ConnectOutcome::Connected { conn, queue, manager } = bind_on::<State>(conn) else {
+                panic!("not connected");
+            };
+            let name = "overview".to_string();
+            let handle = manager.register_shortcut(
+                name.clone(),
+                APP_ID.into(),
+                String::new(),
+                String::new(),
+                &queue.handle(),
+                name,
+            );
+            run_event_loop(conn, queue, manager, vec![handle], &mut state, &stop);
+        });
+        let shortcut = told.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Pressed and released, over and over, each cut somewhere else.
+        let mut socket = &ours;
+        for i in 0..200 {
+            let event = message(shortcut, i % 2, &[0; 12]);
+            let (start, rest) = event.split_at(1 + i as usize % (event.len() - 1));
+            socket.write_all(start).unwrap();
+            wait_until_read(&ours);
+            socket.write_all(rest).unwrap();
+            let name = "overview".to_string();
+            let expected = if i % 2 == 0 { Event::Pressed(name) } else { Event::Released(name) };
+            assert_eq!(events.blocking_recv(), Some(expected));
+        }
+
+        // And when it really is gone.
+        ours.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(events.blocking_recv(), None);
+        ended.join().unwrap();
     }
 }

@@ -3,13 +3,14 @@
 //! syntax highlighting, load and save) plus what the header and the tab
 //! strip show, recomputed by `refresh` after every change, never in `view`.
 
+use std::cell::Cell;
 use std::fs::Metadata;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cosmic_edit::Config;
 use cosmic_edit::tab::{EditorTab, Save};
@@ -44,6 +45,8 @@ pub struct Saving {
     pub next: Option<Save>,
     /// To close the tab once it is saved.
     pub close: bool,
+    /// It takes long enough to say so.
+    pub slow: bool,
 }
 
 /// What became of a text to be saved: where it is, and as what.
@@ -68,6 +71,9 @@ impl DiskStamp {
         (self.modified, self.len) == (kept.modified, kept.len)
     }
 }
+
+/// Any shorter, and a notice was not read.
+const READ_IN: Duration = Duration::from_secs(1);
 
 static NEXT_DRAFT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -105,6 +111,8 @@ pub struct Doc {
     pub saving: Option<Saving>,
     /// A copy of what the file had, of a save that was cut half way.
     pub kept: Option<PathBuf>,
+    /// Since when the notice of it is on the screen.
+    kept_since: Cell<Option<Instant>>,
     /// A cursor from the saved session, set once the tab was drawn: only then
     /// is it known what the window holds, and the frame it asks for goes on
     /// with the highlighting of what is above.
@@ -127,6 +135,7 @@ impl Doc {
             save_over: false,
             saving: None,
             kept: None,
+            kept_since: Cell::new(None),
             pending_cursor: None,
         };
         doc.refresh();
@@ -147,7 +156,7 @@ impl Doc {
             let Some(text) = copy.and_then(|copy| std::fs::read_to_string(copy).ok()) else { return Err(e) };
             doc.tab.show(&text);
             doc.tab.editor.lock().unwrap().set_changed(true);
-            doc.tab.path_opt = Some(path);
+            doc.tab.path_opt = Some(std::fs::canonicalize(&path).unwrap_or(path));
             doc.disk_changed = true;
         }
         doc.disk_stamp = stamp;
@@ -168,6 +177,21 @@ impl Doc {
         }
         self.save_over = self.disk_changed;
         self.save_over
+    }
+
+    fn set_kept(&mut self, copy: Option<PathBuf>) {
+        self.kept = copy;
+        self.kept_since.set(None);
+    }
+
+    /// Told on every drawing whether the notice of the copy is on the screen,
+    /// and not covered by another.
+    pub fn kept_shown(&self, shown: bool, now: Instant) {
+        let since = self.kept_since.get();
+        // Once read, it was.
+        if !since.is_some_and(|since| now.saturating_duration_since(since) >= READ_IN) {
+            self.kept_since.set(shown.then(|| since.unwrap_or(now)));
+        }
     }
 
     /// The text here is the one to keep: the notice goes.
@@ -203,6 +227,17 @@ impl Doc {
         self.saving = None;
         match done {
             Ok((path, stamp)) => {
+                if self.path() != Some(path.as_path()) {
+                    // The copy is still of the file it was.
+                    self.set_kept(None);
+                } else if self.kept_since.get().is_some_and(|since| since.elapsed() >= READ_IN)
+                    && let Some(copy) = self.kept.take()
+                {
+                    // Told of it, and saved all the same. An older one was not
+                    // told of yet.
+                    write::discard(&copy);
+                    self.set_kept(write::kept(&path));
+                }
                 self.tab.saved(save);
                 self.tab.path_opt = Some(path);
                 self.disk_stamp = Some(stamp);
@@ -215,11 +250,19 @@ impl Doc {
                 let now = self.path().and_then(DiskStamp::read);
                 match refusal(&e) {
                     Some(Refusal::Changed) => {
-                        self.asks_to_save();
+                        // Taken away, there is nothing to ask of; what is here
+                        // is all there is of it.
+                        if !self.asks_to_save() && now.is_none() {
+                            self.disk_stamp = None;
+                            self.tab.editor.lock().unwrap().set_changed(true);
+                        }
                     }
                     // What is here is all there is of it: not to be taken for
                     // saved, nor read again over.
-                    kept if now.is_none() && self.disk_stamp.is_some() || matches!(kept, Some(Refusal::Kept(_))) => {
+                    why if now.is_none() && self.disk_stamp.is_some() || matches!(why, Some(Refusal::Kept(_))) => {
+                        if let Some(Refusal::Kept(copy)) = why {
+                            self.set_kept(Some(copy.clone()));
+                        }
                         self.disk_stamp = now;
                         self.tab.editor.lock().unwrap().set_changed(true);
                     }
@@ -417,6 +460,30 @@ mod tests {
         assert!(doc.dirty);
         assert!(close::State::default().request_tab(std::slice::from_ref(&doc), 0));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_copy_of_a_cut_save_goes_when_the_file_is_saved_and_not_elsewhere() {
+        cosmic_edit::init();
+        let config = Config::default();
+        let (dir, path) = temp_file("cut-save", "half\n");
+        // As a killed editor leaves them.
+        let copies = dirs::state_dir().unwrap().join("lume-edit/kept");
+        std::fs::create_dir_all(&copies).unwrap();
+        let copy = copies.join(next_draft_id());
+        std::fs::write(&copy, "half\nand the rest\n").unwrap();
+        std::fs::write(copy.with_extension("path"), path.to_str().unwrap()).unwrap();
+
+        let mut doc = Doc::open(&config, path.clone()).unwrap();
+        assert_eq!(doc.kept.as_ref(), Some(&copy));
+        doc.save_as(dir.join("other.txt")).unwrap();
+        assert_eq!((doc.kept.as_ref(), copy.exists()), (None, true));
+
+        let mut doc = Doc::open(&config, path).unwrap();
+        doc.kept_shown(true, Instant::now() - READ_IN);
+        doc.save().unwrap();
+        assert_eq!((doc.kept.as_ref(), copy.exists(), copy.with_extension("path").exists()), (None, false, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
