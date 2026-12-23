@@ -15,7 +15,6 @@ use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding};
 use cosmic::widget::{self, container};
 use lume_ui::HeaderTab;
 use lume_ui::palette::Palette;
-use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
 use lume_ui::shell::menu::{self, Line, menu};
 use lume_ui::shell::{dialog, focus, side, tabs, window};
@@ -87,11 +86,12 @@ fn flat<'a, M: Clone + 'static>(
     p: &Palette,
 ) -> focus::Named<'a, M> {
     let (set, p) = (tokens::now(), *p);
-    let chosen = button::Look::new(Means::Chosen, &p);
-    let over = if on { chosen.ink } else { p.fg };
+    let over = if on { p.mark() } else { p.fg };
+    let c = p.control;
+    let (hover, pressed) = if on { (c.row_on_hover, c.row_on_pressed) } else { (c.fill, c.pressed) };
     let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
-        s.background = if on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
+        s.background = veil.map(Background::Color);
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
         s.icon_color = Some(over);
@@ -102,10 +102,10 @@ fn flat<'a, M: Clone + 'static>(
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| style(None)),
-            disabled: Box::new(move |_| style(None)),
-            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
-            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+            active: Box::new(move |_, _| style(on.then_some(c.row_on))),
+            disabled: Box::new(move |_| style(on.then_some(c.row_on))),
+            hovered: Box::new(move |_, _| style(Some(hover))),
+            pressed: Box::new(move |_, _| style(Some(pressed))),
         })
         .on_press(press);
     focus::named(button, name, set.control.radius_small, &p)
@@ -272,7 +272,14 @@ impl App {
             flat(percent.into(), "Reset Zoom", (middle, t.height), false, Message::ZoomReset, p).no_tip().inside().into(),
             flat(sign(lume_ui::icons::add()), "Zoom In", side, false, Message::ZoomIn, p).no_tip().inside().into(),
         ]);
-        relief(row, button::raised(set, p, [p.control.top, p.control.base]), t.radius).into()
+        let (plate, radius) = (p.control.top, t.radius);
+        container(row)
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(plate)),
+                border: Border { radius: radius.into(), ..Default::default() },
+                ..Default::default()
+            })))
+            .into()
     }
 
 }
