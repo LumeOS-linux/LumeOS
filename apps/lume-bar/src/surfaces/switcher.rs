@@ -1694,6 +1694,16 @@ impl Switcher {
     pub(super) fn refreshed(&self) -> Msg {
         Msg::Refresh(self.epoch, 0)
     }
+
+    /// Alt+Tab, and its delay gone by.
+    pub(super) fn pressed(&self) -> [Msg; 2] {
+        [Msg::Cycle(SwitcherSlot::AltTab, 1), Msg::Show(self.epoch.wrapping_add(1))]
+    }
+
+    /// Alt up.
+    pub(super) fn let_go() -> Msg {
+        Msg::Commit(SwitcherSlot::AltTab)
+    }
 }
 
 #[cfg(test)]
