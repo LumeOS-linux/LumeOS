@@ -836,6 +836,8 @@ fn radio_circle<'a>(selected: bool, name: &'a str, on_press: Msg, look: &Look) -
 }
 
 fn pct_label<'a>(value: String, width: f32, look: &Look) -> Element<'a, Msg> {
+    // As wide as the letters make it, in the new look.
+    let width = if nevoa() { crate::widgets::scaled_px(width).max(width) } else { width };
     widget::container(text::<Msg>(value, 11.0, look.fg_subtle, Weight::Normal).align_x(Horizontal::Right))
         .width(Length::Fixed(width))
         .align_right(Length::Fixed(width))

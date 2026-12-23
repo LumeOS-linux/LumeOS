@@ -879,7 +879,7 @@ impl Page {
                 row = row.push(symbolic_icon("status/symbolic/changes-prevent-symbolic.svg", 12, look.fg_subtle));
             }
             let signal = label(format!("{}%", net.signal), widgets::FONT_SUB, look.fg_subtle);
-            row = row.push(widget::container(signal).align_right(SIGNAL_W));
+            row = row.push(widget::container(signal).align_right(widgets::scaled_px(SIGNAL_W).max(SIGNAL_W)));
             let press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
             lines.push(widgets::line_button(widgets::line(row, t.row_min_h), widgets::line_corners(i, n), press, look));
         }
