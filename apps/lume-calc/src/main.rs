@@ -120,7 +120,7 @@ fn main() -> cosmic::iced::Result {
     let settings = settings
         .size(Size::new(width(prefs.advanced, false), height()))
         .size_limits(iced::Limits::NONE.min_width(width(false, false)).min_height(min_height()));
-    lume_ui::sidebar::init(<App as Application>::APP_ID);
+    lume_ui::sidebar::init(APP_ID);
     cosmic::app::run::<App>(settings, (prefs, expression))
 }
 
