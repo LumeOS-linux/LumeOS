@@ -185,6 +185,12 @@ pub fn material_confirmed() -> bool {
     has
 }
 
+/// What was asked lately is not enough: settings.json is another, and with it
+/// what lume-comp answers. One that a client follows tells it by itself.
+pub(crate) fn ask_anew() {
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
 fn to_ask(known: u8, lately: bool, followed: bool) -> bool {
     known == UNKNOWN || (!lately && !(known == HAS && followed))
 }

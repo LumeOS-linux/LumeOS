@@ -31,6 +31,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use cosmic::iced::futures::{SinkExt, StreamExt, channel::mpsc};
 use cosmic::iced::{Color, Subscription};
@@ -190,6 +191,7 @@ pub fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::f
             }
             // A new set makes another palette, even with the same colours.
             crate::tokens::refresh(&tuning);
+            crate::tone::ask_anew();
             // The app's sidebar follows it too, without a watch of its own.
             let sidebar_changed = crate::sidebar::is_outdated();
             let now = current();
@@ -206,6 +208,10 @@ pub fn stream_watching(mode: PathBuf, settings: PathBuf) -> impl cosmic::iced::f
     })
 }
 
+/// lume-comp reads settings.json by itself, maybe after this program: what it
+/// says of its glass is asked once more when it has had the time to.
+const LUME_COMP_READS: Duration = Duration::from_secs(1);
+
 /// Made by a link, symbolic or not: nobody is writing it.
 fn is_link(file: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -213,10 +219,11 @@ fn is_link(file: &Path) -> bool {
 }
 
 /// Blocks on inotify over the mode folder and the settings folder; sends a
-/// tick when one of the two files changes. Returns as soon as the stream drops
-/// (`wake` closes) or the receiver is gone.
+/// tick when one of the two files changes, and one more [`LUME_COMP_READS`]
+/// after the last of them. Returns as soon as the stream drops (`wake` closes)
+/// or the receiver is gone.
 fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: UnixStream) -> std::io::Result<()> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::inotify;
     let settings_dir = settings.parent().map(PathBuf::from).unwrap_or_default();
     let wanted: [(PathBuf, OsString); 3] = [
@@ -240,6 +247,7 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
         wds.push((wd, dir.join(name)));
     }
     let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    let mut again: Option<Instant> = None;
     loop {
         if tx.is_closed() {
             return Ok(());
@@ -249,7 +257,10 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
                 PollFd::new(&fd, PollFlags::IN),
                 PollFd::new(&wake, PollFlags::IN),
             ];
-            match poll(&mut fds, None) {
+            let left = again.map(|at| at.saturating_duration_since(Instant::now()));
+            // A second at most: it fits.
+            let left = left.map(|left| Timespec { tv_sec: left.as_secs() as _, tv_nsec: left.subsec_nanos() as _ });
+            match poll(&mut fds, left.as_ref()) {
                 Ok(_) => (fds[0].revents(), fds[1].revents()),
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(e) => return Err(e.into()),
@@ -260,6 +271,12 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
         }
         if ino_revents.intersects(PollFlags::ERR | PollFlags::NVAL) {
             return Ok(());
+        }
+        if again.is_some_and(|at| at <= Instant::now()) {
+            again = None;
+            if tx.unbounded_send(()).is_err() {
+                return Ok(());
+            }
         }
         if !ino_revents.contains(PollFlags::IN) {
             continue;
@@ -287,8 +304,11 @@ fn watch(mode: &Path, settings: &Path, tx: &mpsc::UnboundedSender<()>, wake: Uni
                 Err(e) => return Err(e.into()),
             }
         }
-        if hit && tx.unbounded_send(()).is_err() {
-            return Ok(());
+        if hit {
+            again = Some(Instant::now() + LUME_COMP_READS);
+            if tx.unbounded_send(()).is_err() {
+                return Ok(());
+            }
         }
     }
 }
