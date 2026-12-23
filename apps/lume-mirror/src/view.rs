@@ -12,6 +12,7 @@ use cosmic::{Apply, Element};
 use lume_ui::lights::{self, Light};
 use lume_ui::palette::{Palette, PopupGlass};
 use lume_ui::relief::{Lens, Relief, relief};
+use lume_ui::sidebar;
 
 use crate::nevoa;
 use crate::phone::There;
@@ -134,7 +135,7 @@ fn named(phone: &There, all: &[There]) -> String {
     if name == model { short(name, 28) } else { format!("{} · {}", short(name, 18), short(model, 12)) }
 }
 
-fn short(s: &str, most: usize) -> String {
+pub fn short(s: &str, most: usize) -> String {
     if s.chars().count() <= most { s.to_string() } else { s.chars().take(most - 1).chain(['…']).collect() }
 }
 
@@ -143,7 +144,7 @@ fn keep(name: &str) -> String {
     name.replace(' ', "\u{a0}")
 }
 
-fn faded(c: Color, alpha: f32) -> Color {
+pub fn faded(c: Color, alpha: f32) -> Color {
     Color { a: c.a * alpha, ..c }
 }
 
@@ -258,13 +259,13 @@ pub fn notice<'a, M: Clone + 'static>(
     .into()
 }
 
-/// The glass the notices are on, `opacity` opaque and `share` of itself: the
-/// compositor blurs what is behind, this only tints it.
-pub fn plate<'a, M: 'a>(look: &Palette, opacity: f32, share: f32) -> Element<'a, M> {
+/// The glass the notices are on, `share` of itself: the compositor blurs what
+/// is behind, this only tints it.
+pub fn plate<'a, M: 'a>(look: &Palette, focused: bool, share: f32) -> Element<'a, M> {
     if nevoa::on() {
-        return nevoa::plate(look, share);
+        return nevoa::plate(look, focused, share);
     }
-    let opacity = opacity * share;
+    let opacity = sidebar::alpha(focused) * share;
     let color = faded(Color { a: 1.0, ..glass_of(look).card }, opacity);
     let edge = if look.dark { Color::from_rgba(1.0, 1.0, 1.0, 0.16) } else { Color::from_rgba(1.0, 1.0, 1.0, 0.55) };
     fill(Some(color), Border { radius: RADIUS.into(), width: 0.625, color: faded(edge, opacity.min(1.0)) })
@@ -278,7 +279,7 @@ pub fn border<'a, M: 'a>() -> Element<'a, M> {
     container(fill(None, ring)).padding(-PAST).into()
 }
 
-fn fill<'a, M: 'a>(color: Option<Color>, border: Border) -> Element<'a, M> {
+pub fn fill<'a, M: 'a>(color: Option<Color>, border: Border) -> Element<'a, M> {
     container(widget::Space::new().width(Length::Fill).height(Length::Fill))
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: color.map(Background::Color),
