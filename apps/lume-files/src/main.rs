@@ -4928,20 +4928,12 @@ impl App {
         );
         let search_w = self.search_w();
         let search: Element<'_, Message> = if let Some(query) = tab.search_query() {
-            look::field_on_glass(
-                widget::text_input::search_input("Search", query)
-                    .id(self.search_id.clone())
-                    .on_input(Message::SearchInput)
-                    .on_submit(|_| Message::SearchSubmit)
-                    .on_clear(Message::SearchInput(String::new())),
-            )
-            .width(search_w)
-            .into()
+            look::open_field(query, self.search_id.clone(), search_w).into()
         } else {
             let label = widget::row::with_capacity(2)
-                .push(named("magnifyingglass", 13.0))
+                .push(named("magnifyingglass", look::FIELD_GLYPH))
                 .push(lume_ui::text::body("Search"))
-                .spacing(7)
+                .spacing(look::FIELD_GAP)
                 .align_y(Alignment::Center);
             look::closed_field(label, search_w, Message::SearchToggle)
         };

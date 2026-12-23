@@ -1185,7 +1185,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Marquee<'_, M> {
                 && rect.intersects(&clip)
             {
                 let mut accent: Color = theme.cosmic().accent_color().into();
-                let mut fill = Color { a: if theme.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                let mut fill = crate::view::drop_fill(theme);
                 accent.a = 0.9;
                 let mut border = Border { color: accent, width: 1.5, radius: drop.radius.into() };
                 if crate::look::nevoa() {

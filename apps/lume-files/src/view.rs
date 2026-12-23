@@ -1558,7 +1558,7 @@ pub fn drop_target<'a>(
                     return if beside { look::place_under_drop() } else { look::object(false, true, false) };
                 }
                 let mut accent: Color = t.cosmic().accent_color().into();
-                let fill = Color { a: if t.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent };
+                let fill = drop_fill(t);
                 accent.a = 0.9;
                 cosmic::iced::widget::container::Style {
                     background: Some(Background::Color(fill)),
@@ -1572,6 +1572,12 @@ pub fn drop_target<'a>(
         widget::container(content).into()
     };
     crate::drop_spot::DropSpot::new(content, to, key).into()
+}
+
+/// The accent under what a drag would drop into.
+pub fn drop_fill(theme: &cosmic::Theme) -> Color {
+    let accent: Color = theme.cosmic().accent_color().into();
+    Color { a: if theme.cosmic().is_dark { 0.34 } else { 0.26 }, ..accent }
 }
 
 /// Where a drop onto the pane of `tab` goes: its folder, or the Trash.

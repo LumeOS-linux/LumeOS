@@ -537,6 +537,31 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
         .into()
 }
 
+/// The same field open, typed in: as tall, and what it says in its place.
+pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'a, Message> {
+    use lume_ui::symbol::{sym, symbol};
+    let p = on_glass();
+    let ink = p.subtle_on(p.control.fill);
+    let magnifier = symbol(sym::MAGNIFYINGGLASS, FIELD_GLYPH, cosmic::iced::font::Weight::Normal)
+        .class(cosmic::style::Text::Color(ink));
+    // No taller than the line that is typed: the input grows with its icons.
+    let clear = symbol(sym::XMARK_CIRCLE_FILL, FIELD_GLYPH, cosmic::iced::font::Weight::Normal);
+    let clear = glyph_button_in(p, clear, CLEAR, false, Some(Message::SearchInput(String::new())));
+    let input = widget::text_input("Search", query)
+        .id(id)
+        .on_input(Message::SearchInput)
+        .on_submit(|_| Message::SearchSubmit)
+        .leading_icon(magnifier.into());
+    let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
+    field_on_glass(input).width(width)
+}
+
+/// The glyphs in the bar's field, what clears it, and what is between the
+/// first and the words (the input's own).
+pub const FIELD_GLYPH: f32 = 13.0;
+pub const FIELD_GAP: f32 = 8.0;
+const CLEAR: f32 = 18.0;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +599,27 @@ mod tests {
             } else {
                 assert!(hover < 0.01 && pressed < 0.02, "{hover} {pressed}");
             }
+        }
+    }
+
+    /// Opened, the bar's field stays as it was: it neither grows nor moves.
+    #[test]
+    fn the_bar_s_field_opens_in_its_place() {
+        use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+        use cosmic::iced::core::renderer::Headless;
+        if !nevoa() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia renderer");
+        let size = |mut element: Element<'_, Message>| {
+            let mut tree = Tree::new(&element);
+            let limits = Limits::new(cosmic::iced::Size::ZERO, cosmic::iced::Size::new(600.0, 600.0));
+            element.as_widget_mut().layout(&mut tree, &renderer, &limits).size()
+        };
+        let closed = size(closed_field(lume_ui::text::body("Search"), 176.0, Message::SearchToggle));
+        for query in ["", "harbor"] {
+            assert_eq!(size(open_field(query, widget::Id::unique(), 176.0).into()), closed, "{query:?}");
         }
     }
 
