@@ -30,6 +30,12 @@ const AFTER_CLOSE: Duration = Duration::from_millis(40);
 /// before the machine suspends.
 const AFTER_FADE: Duration = Duration::from_millis(240);
 
+/// Whether the menus of the bar and of the tray are drawn in the new look. The one place that they ask, and it goes
+/// with the old one.
+pub(super) fn nevoa() -> bool {
+    lume_ui::tokens::now().nevoa()
+}
+
 static INFO_CIRCLE_SVG: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
     svg::Handle::from_memory(
         &br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><line x1="8" y1="7.2" x2="8" y2="11.2"/><circle cx="8" cy="4.9" r="0.7" fill="currentColor" stroke="none"/></svg>"##[..],

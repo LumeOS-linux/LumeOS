@@ -21,8 +21,10 @@ use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::tray;
 use crate::icon_cache;
 use lume_ui::palette::over;
+use lume_ui::shell::button::{Kind, button};
 
 use super::kit;
+use super::system_menu::nevoa;
 use super::traymenu;
 use super::{Cx, Event, Request, Screen, Shared, Surface, SurfaceMsg, run};
 use crate::topbar::{Ctx, color_rgba8};
@@ -31,6 +33,8 @@ use crate::{Look, Message, trayglyphs};
 const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
 const ICON_SIZE: f32 = 44.0;
+/// The card's width in the new look.
+const NEVOA_W: f32 = 260.0;
 const BUTTON_H: f32 = 28.0;
 /// Design system control corner (`SysTray.qml` `buttonRadius: Theme.radiusCtl`).
 const BUTTON_RADIUS: f32 = lume_ui::tokens::RADIUS_CTL;
@@ -142,6 +146,11 @@ impl Surface for TrayQuit {
     const NAMESPACE: &'static str = "lume_tray_quit";
     const WIDTH: f32 = 240.0;
     const SERVICES: &'static [&'static str] = &["tray"];
+
+    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
+        // The menu that takes the card's place is measured for its own width.
+        if nevoa() && self.fallback.is_none() { NEVOA_W } else { Self::WIDTH }
+    }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
         self.screen = Some(screen.clone());
@@ -267,10 +276,15 @@ impl Surface for TrayQuit {
         .clip(true);
 
         let can_quit = self.target.is_some() && !self.quitting;
-        let buttons = widget::row::with_children(vec![
-            cancel_button(look),
-            quit_button(look, can_quit),
-        ])
+        let buttons = if nevoa() {
+            vec![
+                button("Cancel", *look).strong().width(Length::Fill).on_press(Msg::Cancel).view(),
+                button("Quit", *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(can_quit.then_some(Msg::Confirm)).view(),
+            ]
+        } else {
+            vec![cancel_button(look), quit_button(look, can_quit)]
+        };
+        let buttons = widget::row::with_children(buttons)
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
 
