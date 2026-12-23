@@ -637,7 +637,7 @@ impl NotificationCenter {
         cards.push(lead_card);
         for n in members.iter().skip(1).take(older_limit) {
             // Closed, only its foot is seen: no piece of its buttons there.
-            let closed = kit::nevoa() && !want && spring.is_settled_collapsed() && !self.expanded_ids.contains(&n.id);
+            let closed = kit::nevoa() && !want && spring.looks_closed() && !self.expanded_ids.contains(&n.id);
             cards.push(if closed { pill::blank(n, look) } else { self.card(n, 1, None, want, card_w, look, t) });
         }
 
