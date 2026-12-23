@@ -324,6 +324,15 @@ impl Ops {
             .count()
     }
 
+    /// Is `path` on its way to the trash, or being deleted for good?
+    pub fn is_deleting(&self, path: &Path) -> bool {
+        self.pending.values().any(|op| match &op.operation {
+            Operation::Delete { paths } => paths.iter().any(|p| p == path),
+            Operation::PermanentlyDelete { paths } => paths.iter().any(|p| p == path),
+            _ => false,
+        })
+    }
+
     pub fn has_close_blocking_operations(&self) -> bool {
         self.close_blocking_count() > 0
     }
