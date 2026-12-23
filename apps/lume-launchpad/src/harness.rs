@@ -609,6 +609,33 @@ fn tab_stays_out_of_what_a_card_covers() {
     }
 }
 
+/// The arrows go along the menu once Tab is in it, and never along the grid
+/// behind a card.
+#[test]
+fn the_keyboard_is_the_menus_while_it_is_open() {
+    use keyboard::key::Named;
+    let arrows = [Named::ArrowDown, Named::ArrowRight, Named::End, Named::PageDown];
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.settle();
+    let _ = b.app.update(Message::OpenAppContextMenu { app_id: "test.app3".into(), in_folder: None });
+    let (chosen, page) = (b.app.selected, b.app.pager.page());
+    b.deaf = true;
+    for arrow in arrows {
+        b.key(keyboard::Key::Named(arrow));
+    }
+    assert_eq!((b.app.selected, b.app.pager.page()), (chosen, page), "behind the menu");
+    if !nevoa::is_on() {
+        return;
+    }
+    let run = |sent: &[Message]| sent.iter().find_map(|m| if let Message::RunContextAction(of) = m { Some(format!("{of:?}")) } else { None });
+    let of: Vec<String> = b.app.context_menu.as_ref().expect("a menu").entries.iter().map(|e| format!("{:?}", e.action)).collect();
+    b.tab();
+    assert_eq!(run(&b.key(enter())), Some(of[0].clone()));
+    b.key(keyboard::Key::Named(Named::ArrowDown));
+    assert_eq!(run(&b.key(enter())), Some(of[1].clone()));
+    assert_eq!((b.app.selected, b.app.pager.page()), (chosen, page), "with the focus in the menu");
+}
+
 /// The log's reason is that of the way out taken, and only the first one's.
 #[test]
 fn each_way_out_says_which_it_was() {

@@ -2473,6 +2473,12 @@ impl Launchpad {
             return self.begin_hide(Reason::Escape);
         }
 
+        // What is over the grid, or over the open folder, keeps the rest: the
+        // arrows and the letters are its own, and nothing behind it moves.
+        if self.context_menu.is_some() || self.info_app_id.is_some() || self.show_hidden_sheet {
+            return Task::none();
+        }
+
         // Alt + 1..9 jumps directly to page 1..9.
         if mods.alt()
             && !mods.control()
