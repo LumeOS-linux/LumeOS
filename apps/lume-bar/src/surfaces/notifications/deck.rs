@@ -9,7 +9,7 @@
 //!   from inset stacked blades (`0.942` / `0.884` / `0.84`) up to `1.0` around
 //!   the visual card's bottom-center while lifting smoothly out of recessed
 //!   ambient-occlusion shadow.
-//! - The group header (`App   ^ Mostrar menos  ×`) emerges softly from behind
+//! - The group header (`App   ^ Show less  ×`) emerges softly from behind
 //!   the lead card's top edge on expand and tucks cleanly behind it on collapse.
 //! - Mid-flight clicks preserve each spring's exact position and velocity for
 //!   zero-stutter interruption.
@@ -472,7 +472,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             }
         }
 
-        // 2. Group header ("Mostrar menos" & clear-group ×)
+        // 2. Group header ("Show less" & clear-group ×)
         if self.p_header > 0.25 {
             let hdr_cursor = if occluded { mouse::Cursor::Unavailable } else { cursor };
             let hdr_over = hdr_cursor.is_over(hdr_layout.bounds());

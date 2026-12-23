@@ -8,7 +8,7 @@
 //!   avatar with a 15×15 mini app badge bottom-right.
 //! - **Zone 2 (center, 100% remaining width)**: 13px Bold title + subtle `· AppName`
 //!   + 11px timestamp top-right, 12px Regular body (2 lines collapsed, full when
-//!   expanded), plus optional subtle stack count hint (`+N notificações`). Action
+//!   expanded), plus optional subtle stack count hint (`+N notifications`). Action
 //!   buttons NEVER sit beside the body text.
 //! - **Zone 3 (right optional)**: 42×42 rounded (`r=8`) media thumbnail
 //!   (screenshot preview) or color swatch.
@@ -122,7 +122,7 @@ pub struct Opts {
     pub hover_veil: bool,
     /// Colour format just copied on this card ("HEX", "RGB", or "HSL").
     pub color_copied: Option<&'static str>,
-    /// Optional animated `"+N notificações"` stack hint `(total_count, factor 0..=1)`.
+    /// Optional animated `"+N notifications"` stack hint `(total_count, factor 0..=1)`.
     /// When `None`, falls back to `(count, 1.0)` whenever `count > 1`.
     pub stack_hint: Option<(usize, f32)>,
 }
@@ -199,7 +199,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
 
     // ===== ZONE 2: Center text column (100% remaining card width) =====
     let title_str = if let Some((hex, _)) = &color {
-        format!("{hex} copiado")
+        format!("{hex} copied")
     } else {
         apps::title(n)
     };
@@ -282,7 +282,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let b = if expanded {
             b
         } else {
-            // Stacked cards also show "+N notificações" underneath, so cap body at 1 line.
+            // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
             let max_lines = if hint_factor > 0.5 { 1 } else { 2 };
             b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines)))
         };
@@ -292,9 +292,9 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     if show_hint {
         let extra = hint_count - 1;
         let hint = if extra == 1 {
-            "+1 notificação".to_string()
+            "+1 notification".to_string()
         } else {
-            format!("+{extra} notificações")
+            format!("+{extra} notifications")
         };
         let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
@@ -342,19 +342,19 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let hsl = color_hsl(r, g, b);
         let btns = vec![
             footer_pill_button(
-                if o.color_copied == Some("HEX") { "Copiado ✓" } else { "HEX" }.to_string(),
+                if o.color_copied == Some("HEX") { "Copied ✓" } else { "HEX" }.to_string(),
                 look,
                 if o.color_copied == Some("HEX") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HEX", hex)),
             ),
             footer_pill_button(
-                if o.color_copied == Some("RGB") { "Copiado ✓" } else { "RGB" }.to_string(),
+                if o.color_copied == Some("RGB") { "Copied ✓" } else { "RGB" }.to_string(),
                 look,
                 if o.color_copied == Some("RGB") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("RGB", rgb)),
             ),
             footer_pill_button(
-                if o.color_copied == Some("HSL") { "Copiado ✓" } else { "HSL" }.to_string(),
+                if o.color_copied == Some("HSL") { "Copied ✓" } else { "HSL" }.to_string(),
                 look,
                 if o.color_copied == Some("HSL") { ActionTone::Success } else { ActionTone::Neutral },
                 m.copy.as_deref().map(|f| f("HSL", hsl)),

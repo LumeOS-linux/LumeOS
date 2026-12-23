@@ -402,7 +402,7 @@ impl Surface for NotificationCenter {
             Color::from_rgba(1.0, 1.0, 1.0, 0.92)
         };
         let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
-        // On the popups' material «Foco» and «×» are little glasses of their own
+        // On the popups' material «Focus» and «×» are little glasses of their own
         // (the approved preview): the card under them is the plate, a veil the hover.
         let glass = look.glass;
         let (ctrl_bg, ctrl_hover, ctrl_fg) = match glass {
@@ -413,7 +413,7 @@ impl Surface for NotificationCenter {
         let focus_bg = if state.dnd { focus_active_bg } else { ctrl_bg };
         let focus_hov = if state.dnd { Color::from_rgb8(0x6D, 0x6B, 0xF0) } else { ctrl_hover };
         let focus_fg = if state.dnd { Color::WHITE } else { ctrl_fg };
-        let focus_label = if state.dnd { "Foco ativo" } else { "Foco" };
+        let focus_label = if state.dnd { "Focus on" } else { "Focus" };
         let focus_btn = widget::button::custom(
             container(
                 widget::row::with_children(vec![
@@ -495,7 +495,7 @@ impl Surface for NotificationCenter {
             sections.push(
                 container(lume_ui::frame::framed(
                     container(
-                        ui_text::body("Nenhuma notificação pendente")
+                        ui_text::body("No notifications")
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     )
                     .width(Length::Fill)
@@ -598,7 +598,7 @@ impl NotificationCenter {
 
         let hdr = self.group_header(&g, members.len(), shared, t);
 
-        // Smoothly fade and release the "+N notificações" footnote height over
+        // Smoothly fade and release the "+N notifications" footnote height over
         // the opening ~100 ms so title + body glide into center without snapping.
         let hint_factor = (1.0 - spring.lead.pos * 2.2).clamp(0.0, 1.0);
         let lead_count = if want { 1 } else { members.len() };
@@ -693,7 +693,7 @@ impl NotificationCenter {
         };
         let ctrl_fg = if look.dark { Color::from_rgb8(0xEC, 0xEF, 0xF5) } else { Color::from_rgb8(0x2B, 0x30, 0x38) };
         // On the popups' material, little glasses of their own like the
-        // header's «Foco» and «×»: the card under them is the plate.
+        // header's «Focus» and «×»: the card under them is the plate.
         let (ctrl_bg, ctrl_hover, ctrl_fg) = match look.glass {
             Some(g) => (Color::TRANSPARENT, g.hover, g.fg),
             None => (ctrl_bg, ctrl_hover, ctrl_fg),
@@ -703,7 +703,7 @@ impl NotificationCenter {
             container(
                 widget::row::with_children(vec![
                     pill::glyph("chevron_up", 11.0, ctrl_fg),
-                    ui_text::emphasized("Mostrar menos", TextStyle::Subheadline)
+                    ui_text::emphasized("Show less", TextStyle::Subheadline)
                         .wrapping(cosmic::iced::widget::text::Wrapping::None)
                         .class(cosmic::style::Text::Color(ctrl_fg))
                         .into(),
