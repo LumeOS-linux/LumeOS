@@ -666,9 +666,9 @@ mod tests {
     #[test]
     fn what_is_written_for_the_glass_reads_on_the_page() {
         let set = set("nevoa");
-        for (dark, alpha) in [(true, 0.5), (true, 0.7), (false, 0.5), (false, 0.7)] {
+        for (dark, alpha) in [(true, 0.5), (true, 0.7), (true, 1.0), (false, 0.5), (false, 0.7), (false, 1.0)] {
             let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, true);
-            let gray = set.popup_glass.gray.get(dark) / 255.0;
+            let gray = set.window.side_gray.get(dark) / 255.0;
             let (made, page) = (p.on_window(Color { r: gray, g: gray, b: gray, a: alpha }), p.window.page);
             let (fill, lit) = (made.control.fill, made.control.fill_2);
             // The search is on the first, a button under the pointer on the other.

@@ -377,8 +377,11 @@ pub struct AvatarColors {
 /// A window's page and the buttons of its bar (`shell::window`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowColors {
-    /// Opaque: the page, and the bar.
+    /// Opaque: the page, and the bar over it.
     pub page: Color,
+    /// A sidebar where nothing shows through it, from the top of the window to
+    /// its foot: never the page's.
+    pub side: Color,
     /// A button's disc when pressed; the one that closes under the pointer
     /// and pressed, and its × then.
     pub pressed: Color,
@@ -578,6 +581,7 @@ impl Palette {
             },
             window: WindowColors {
                 page: paint(values.window.page),
+                side: paint(values.window.side),
                 pressed: paint(values.window.pressed),
                 close_hover: paint(values.window.close_hover),
                 close_pressed: paint(values.window.close_pressed),
@@ -1442,10 +1446,11 @@ impl Palette {
     /// can be, and a plate under them is weakened where even the whole ink would
     /// not. Under some 64 % in the dark theme, and 54 % in the light one, the
     /// whole ink is under [`READS`] too: there it is what is written with.
-    /// Itself where nothing shows through, and in `hoje`.
+    /// A sidebar that is solid is of a tone of its own, and its inks too.
+    /// Itself on what is solid and of the sheet's, and in `hoje`.
     #[must_use]
     pub(crate) fn on_window(mut self, tint: Color) -> Palette {
-        if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
+        if !self.nevoa || self.place == Place::Window || (tint.a >= 1.0 && tint == self.sheet.solid) {
             return self;
         }
         self.place = Place::Window;

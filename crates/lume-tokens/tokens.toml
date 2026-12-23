@@ -792,6 +792,9 @@ focus_gap = 1.0
 # The page's corner beside a sidebar. In `nevoa` it is straight, and
 # `shell::window` draws it so.
 page_radius = 16.0
+# The gray, 0 to 255, of a sidebar with glass behind, before its opacity: not
+# `[popup_glass]`'s, which is the menus'.
+side_gray = { dark = 34.0, light = 246.0 }
 
 # A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
 # In `hoje` the tabs are `header_tabs`'.
@@ -1014,6 +1017,7 @@ success_soft = { dark = "button", light = "button" }
 # the one that closes under the pointer and pressed, and its × then.
 [palette.window]
 page = { dark = "panel", light = "panel" }
+side = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
 pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
@@ -1283,6 +1287,7 @@ focus_w = 2.0
 [nevoa.window]
 bar_h = 40.0
 page_radius = 0.0
+side_gray = { dark = 42.0, light = 235.0 }
 
 [nevoa.tab]
 height = 26.0
@@ -1398,6 +1403,7 @@ on_own = { dark = "#1B1C20", light = "#FFFFFF" }
 
 [nevoa.palette.window]
 page = { dark = "#1B1C20", light = "#FFFFFF" }
+side = { dark = "#232428", light = "#F1F1F1" }
 pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
 close_hover = { dark = "#B3261E", light = "#B3261E" }
 close_pressed = { dark = "#861D17", light = "#861D17" }
