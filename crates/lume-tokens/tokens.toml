@@ -859,6 +859,8 @@ opacity = 1.0
 # `dock_transparency`.
 [dock]
 opacity = 0.335
+# The blur's step until Settings says (`dock_blur_strength`).
+blur = 2.0
 # Its plate's corner, and that of an app's name over it.
 radius = 20.0
 tip_radius = 9.0
@@ -868,6 +870,8 @@ tip_radius = 9.0
 opacity = 0.26
 # Open.
 open_opacity = 0.26
+# The blur's step until Settings says (`island_blur_strength`).
+blur = 1.0
 
 # ---------------------------------------------------------------------------
 # The raw colours more than one token takes. Programs never see these names;
@@ -1137,24 +1141,36 @@ ink-light = "#1A1B1E"
 ink-2-light = "#4C4E54"
 ink-bar-light = "#1A1B1E"
 
+# What is behind is blurred and no more: the card's veil over it at its
+# opacity, with none of its colour kept and no floor nor ceiling to its light.
+# The inks are what reads on all of it (`Palette::worst_sheet`).
 [nevoa.popup_glass]
-opacity = 0.86
-gray = { dark = 31.0, light = 244.0 }
-saturation = 1.15
+opacity = 0.92
+gray = { dark = 31.0, light = 255.0 }
+floor = 0.0
+ceiling = 1.0
+saturation = 1.0
+chroma = 0.0
+bright = 0.0
+most = 1.0
+blur = 10.0
+grain = 0.01
 radius = 24.0
 
 [nevoa.shell]
-opacity = 0.86
+opacity = 0.92
 
 [nevoa.dock]
-opacity = 0.86
+opacity = 0.92
+blur = 10.0
 
 [nevoa.text]
 mono_family = "Adwaita Mono"
 
 [nevoa.island]
-opacity = 0.74
-open_opacity = 0.86
+opacity = 0.92
+open_opacity = 0.92
+blur = 10.0
 
 [nevoa.control]
 icon_large = 17.0
