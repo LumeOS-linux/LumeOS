@@ -463,7 +463,8 @@ fn review<'a>(s: &'a WizardSession, p: Look) -> Vec<Element<'a, Msg>> {
         said("Ready to Apply", Style::Subheadline, true, p.accent_text()),
         said("Zero-Gap Display Arrangement", Style::Title2, true, p.fg),
         said("Aligned with zero gaps, zero overlaps, and saved to your EDID profile.", Style::Body, false, p.fg_subtle),
-        summary.padding([12.0, 16.0]).width(Length::Fill).view(),
+        // A little more air than the column's: the card is a part of its own.
+        container(summary.padding([12.0, 16.0]).width(Length::Fill).view()).padding(Padding { top: 4.0, ..Padding::ZERO }).into(),
     ];
     if s.failed {
         col.push(said(NOT_APPLIED, Style::Callout, false, p.danger));
