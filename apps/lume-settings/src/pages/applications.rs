@@ -25,9 +25,9 @@ use lume_settings_core::apps::{self, DesktopEntry};
 /// Uniform row height inside the Installed card: 1 px divider (blank above row 0) + 44 px button.
 const APP_ROW_H: f32 = 45.0;
 
-/// The same in the look there is: in the new one a row of any card, its rule on it.
+/// The same in the look there is: in the new one a row of two lines, its rule on it.
 fn app_row_h() -> f32 {
-    if widgets::nevoa() { lume_ui::tokens::now().group.row_min_h } else { APP_ROW_H }
+    if widgets::nevoa() { widgets::two_lines_h() } else { APP_ROW_H }
 }
 
 pub struct Page {
@@ -348,10 +348,10 @@ impl Page {
 
     fn new_list<'a>(&'a self, search: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
         let chevron = || glyph::<Msg>("chevron_right", 11.0, look.fg_subtle);
-        let row_h = app_row_h();
+        let (row_h, least) = (app_row_h(), lume_ui::tokens::now().group.row_min_h);
         let sub = "Choose which apps open links, files and media";
         let link = widgets::row("Default Apps", Some(sub.into()), chevron(), look);
-        let link = widgets::line_button(widgets::line_least(link, row_h), widgets::line_corners(0, 1), Some(Msg::GotoDefaults), look);
+        let link = widgets::line_button(widgets::line_least(link, least), widgets::line_corners(0, 1), Some(Msg::GotoDefaults), look);
 
         let count = self.filtered.len();
         let title = if count == 0 { "Installed".to_string() } else { format!("Installed · {count}") };
@@ -407,7 +407,7 @@ impl Page {
         };
         page(vec![
             back,
-            widgets::card_lines(vec![widgets::line_least(head, 76.0)], look),
+            widgets::card_lines(vec![widgets::line_least(head, t.group.row_min_h)], look),
             widget::container(group("Opens these file types", types, look)).padding([0, 0, 8, 0]).into(),
         ])
     }

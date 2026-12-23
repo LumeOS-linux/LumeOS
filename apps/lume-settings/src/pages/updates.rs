@@ -657,7 +657,7 @@ impl Page {
 
     /// What the state's card has, line by line, in the new look.
     fn status_lines<'a>(&'a self, header: Element<'a, Msg>, total: usize, look: &Look) -> Element<'a, Msg> {
-        let mut lines = vec![line_least(header, 72.0)];
+        let mut lines = vec![line_least(header, lume_ui::tokens::now().group.row_min_h)];
         if self.cache_loaded && !self.can_apply {
             lines.push(note_line(Some((sym::INFO_CIRCLE, look.fg_subtle)), READ_ONLY, look));
         } else if self.can_apply && total > 0 && !self.applying() {
@@ -967,9 +967,9 @@ fn note_line<'a>(icon: Option<(lume_ui::symbol::Symbol, Color)>, note: &'static 
 /// A card that says what happened, in the new look: its sign, its words and
 /// its button on a line, and the log under it.
 fn told<'a>(parts: Vec<Element<'a, Msg>>, log: Option<&'a str>, look: &Look) -> Element<'a, Msg> {
-    let gap = lume_ui::tokens::now().group.row_gap;
-    let head = widget::row::with_children(parts).spacing(gap).align_y(Alignment::Center).width(Length::Fill);
-    let mut lines = vec![line_least(head, 56.0)];
+    let t = &lume_ui::tokens::now().group;
+    let head = widget::row::with_children(parts).spacing(t.row_gap).align_y(Alignment::Center).width(Length::Fill);
+    let mut lines = vec![line_least(head, t.row_min_h)];
     lines.extend(log.map(|log| line_least(log_container(log, look), 0.0)));
     widgets::card_lines(lines, look)
 }
