@@ -36,8 +36,6 @@ const COVER_RADIUS: f32 = 9.0; // Theme.radiusRow
 const SCRUBBER_H: f32 = 14.0;
 const TRACK_IDLE_H: f32 = 4.0;
 const TRACK_HOT_H: f32 = 7.0;
-/// The track at rest in the new look.
-const NEVOA_TRACK_H: f32 = 5.0;
 
 // Inline Material 24x24 paths for glyphs not bundled in assets/icons.
 const SWAP_HORIZ_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6.99 11L3 15l3.99 4v-3H14v-2H6.99v-3zM21 9l-3.99-4v3H10v2h7.01v3L21 9z"/></svg>"#;
@@ -412,7 +410,7 @@ impl Surface for Media {
             frac,
             enabled: can_seek,
             animated: shared.animations,
-            rest_h: if nevoa() { NEVOA_TRACK_H } else { TRACK_IDLE_H },
+            rest_h: if nevoa() { lume_ui::tokens::now().level.height } else { TRACK_IDLE_H },
             track_color: if nevoa() { look.control.fill_2 } else { look.card.track },
             fill_color: look.fg,
             on_drag: Msg::SeekDrag,

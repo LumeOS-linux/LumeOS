@@ -39,6 +39,7 @@ use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 use crate::Look;
 
 /// Minimalist LumeOS feedback pill geometry: sleek, compact, centered under the Dynamic Island.
+/// The widest it gets, with the texts at their own size: see [`widest`].
 const MAX_W: f32 = 286.0;
 const MIN_W: f32 = 148.0;
 const CARD_H: f32 = 36.0;
@@ -53,8 +54,14 @@ const PILL_RADIUS: f32 = 18.0;
 const PAD_RIGHT: f32 = 13.0;
 const ICON: f32 = 20.0;
 const SPACING: f32 = 8.0;
-/// The widest a line of text gets.
-const TEXT_W: f32 = MAX_W - PAD_LEFT - PAD_RIGHT - ICON - SPACING;
+/// What of its width is no text.
+const NO_TEXT_W: f32 = PAD_LEFT + PAD_RIGHT + ICON + SPACING;
+
+/// The widest the card gets with the texts at `scale` (larger, it grows with
+/// them, so that what fits still does), on a screen `screen` wide.
+fn widest(scale: f32, screen: f32) -> f32 {
+    (MAX_W * scale.max(1.0)).round().min(screen - 2.0 * BLEED).max(MIN_W)
+}
 /// A thumbnail's side, px: 32 at up to 3x.
 const THUMB: u32 = 96;
 /// How long what went wrong stays, ms: only the toast says why.
@@ -178,7 +185,7 @@ impl Content {
                         card.line = match e.reason.as_str() {
                             "unreachable" => "Phone out of reach",
                             "no-adb" => "Wireless debugging off",
-                            "scrcpy" => "Couldn't start mirroring",
+                            "scrcpy" => "Couldn't start",
                             _ => "Couldn't connect",
                         }
                         .into();
@@ -575,7 +582,7 @@ impl Overlay for ClipToast {
     /// never overlaps `lume_bar` or triggers Hyprland blur flicker.
     fn geometry(&self, screen: &Screen) -> Geometry {
         let top = if screen.bar { crate::BAR_H as i32 } else { 0 };
-        let w = MAX_W + 2.0 * BLEED;
+        let w = widest(lume_ui::text::scale(), screen.width) + 2.0 * BLEED;
         let h = TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW;
         if !self.shown_on(&screen.name) {
             return Geometry { anchor: Anchor::TOP | Anchor::LEFT, margin: (top, 0, 0, 0), size: (1, 1) };
@@ -675,8 +682,9 @@ impl Overlay for ClipToast {
             .scale(motion.scale_at(now))
             .offset(Vector::new(0.0, motion.drop_at(now)));
         let body = container(card)
-            .padding(Padding { top: TOP_GAP, ..Padding::ZERO })
-            .width(MAX_W + 2.0 * BLEED)
+            .padding(Padding { top: TOP_GAP, left: BLEED, right: BLEED, bottom: 0.0 })
+            // The layer is as wide as `geometry` says.
+            .width(Length::Fill)
             .height(TOP_GAP + CARD_H + TRAVEL + BLEED_BELOW)
             .align_x(Alignment::Center);
         lume_ui::pace::paced(body, busy, |_| Msg::Step)
@@ -748,6 +756,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
         }
     };
 
+    let text_w = widest(lume_ui::text::scale(), f32::INFINITY) - NO_TEXT_W;
     // Minimalist single-line toast: crisp heading + concise status/detail.
     let mut parts: Vec<Element<'a, Msg>> = vec![
         text(card.heading)
@@ -763,7 +772,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
     if !secondary.is_empty() {
         parts.push(
             container(line(secondary, 11.5, if card.failed { look.danger } else { subtle }))
-                .max_width((TEXT_W - 64.0).max(60.0))
+                .max_width((text_w - 64.0).max(60.0))
                 .into(),
         );
     }
@@ -772,7 +781,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
     }
     let lines = widget::row::with_children(parts).spacing(6).align_y(Alignment::Center);
 
-    let row = widget::row::with_children(vec![icon, container(lines).max_width(TEXT_W).into()])
+    let row = widget::row::with_children(vec![icon, container(lines).max_width(text_w).into()])
         .spacing(SPACING)
         .align_y(Alignment::Center);
     // As wide as its text, never under MIN_W.
@@ -856,12 +865,23 @@ mod tests {
         assert_eq!(Content::Noise(1).card().secondary(), "Buds 3 Pro");
     }
 
+    /// Text of 13 and less, the width it had; of 15, as much wider; never past the screen.
+    #[test]
+    fn it_grows_with_the_text_and_not_past_the_screen() {
+        assert_eq!(widest(1.0, 1920.0), MAX_W);
+        assert_eq!(widest(0.9, 1920.0), MAX_W);
+        assert_eq!(widest(15.0 / 13.0, 1920.0), 330.0);
+        assert_eq!(widest(3.0, 600.0), 600.0 - 2.0 * BLEED);
+        // What is no text keeps its size: there is more than the same room.
+        assert!((widest(15.0 / 13.0, 1920.0) - NO_TEXT_W) / (MAX_W - NO_TEXT_W) > 15.0 / 13.0);
+    }
+
     #[test]
     fn a_mirror_that_failed_says_why_in_red() {
         for (reason, says) in [
             ("unreachable", "Phone out of reach"),
             ("no-adb", "Wireless debugging off"),
-            ("scrcpy", "Couldn't start mirroring"),
+            ("scrcpy", "Couldn't start"),
             ("", "Couldn't connect"),
         ] {
             let card = Content::File(Event { reason: reason.into(), ..clip("", "mirror", "failed") }).card();
