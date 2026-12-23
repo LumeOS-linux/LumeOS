@@ -353,7 +353,7 @@ mod tests {
             // Without what large letters may add to the bar.
             let across = keys_across(n, KEY) + 2.0 * PAD;
             let k = keys(Size::new(across, tall(HEIGHT)), 0.0, n);
-            assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
+            assert!((k.height - 67.4).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
             assert_eq!(keys(Size::new(across + HISTORY_W, tall(HEIGHT)), HISTORY_W, n), k);
         }
         // The shortest: whole keys still, their labels smaller.
