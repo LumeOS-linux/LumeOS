@@ -32,27 +32,30 @@ pub(crate) fn tall<'a, M: 'a>(nevoa: bool, height: f32, content: impl Into<Eleme
 
 /// A row that is only looked at. Where it does not fit, `word` is what gets
 /// narrower: it is measured last, in what the others leave.
+///
+/// It passes on no click and no pointer: a button in it is seen and does not
+/// answer. What is pressed goes beside it.
 #[allow(missing_debug_implementations)]
-pub(crate) struct Line<'a, M> {
+pub struct Line<'a, M> {
     parts: Vec<Element<'a, M>>,
     word: Option<usize>,
     gap: f32,
 }
 
 impl<'a, M: 'a> Line<'a, M> {
-    pub(crate) fn new(gap: f32) -> Self {
+    pub fn new(gap: f32) -> Self {
         Line { parts: Vec::with_capacity(4), word: None, gap }
     }
 
     #[must_use]
-    pub(crate) fn push(mut self, part: impl Into<Element<'a, M>>) -> Self {
+    pub fn push(mut self, part: impl Into<Element<'a, M>>) -> Self {
         self.parts.push(part.into());
         self
     }
 
     /// Its words.
     #[must_use]
-    pub(crate) fn word(mut self, word: impl Into<Element<'a, M>>) -> Self {
+    pub fn word(mut self, word: impl Into<Element<'a, M>>) -> Self {
         self.word = Some(self.parts.len());
         self.push(word)
     }
