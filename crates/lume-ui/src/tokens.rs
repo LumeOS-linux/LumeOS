@@ -31,7 +31,7 @@ pub use lume_tokens::values::{
     HEADER_COMPACT_H, HEADER_H, HEADER_ICON, RADIUS_CTL, RADIUS_DIALOG, RADIUS_GROUP,
     RADIUS_POPOVER, RADIUS_SELECTION, ROUND_ICON, TAB_ADD_GAP, TAB_CHIP_LIFT_DARK, TAB_CHIP_TINT,
     TAB_GLASS_SHADOW, TAB_H, TAB_INSET, TAB_TEXT, TAB_TRACK_TONES, TAB_W, avatar, bar, card,
-    checkbox, control, dialog, dim, dock, edge_fade, field, glance, group, header, island, key,
+    checkbox, control, dialog, dim, dock, edge_fade, field, glance, group, header, hint, island, key,
     label, level, list, menu, neutral_slider, row, scrollbar, segmented, select, sheet, shell, side,
     slider, stepper, switch, tab, tip, toast, wall, well, window,
 };
