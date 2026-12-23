@@ -113,8 +113,6 @@ impl<'a, M: Clone + 'static> Tabs<'a, M> {
         if !set.nevoa() {
             return crate::header_tabs_inner(self.items, self.edges, self.max_width, self.over_glass.then_some(p.dark), self.wrap);
         }
-        // A strip of their own is on the page.
-        let p = if self.shared { p } else { crate::sidebar::on_glass(&p) };
         let closable = self.items.len() > 1;
         let items = self.items.into_iter().enumerate().map(|(i, item)| {
             let tab = one(set, &p, item, closable, self.shared, self.focused);

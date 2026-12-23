@@ -3,6 +3,10 @@
 //! it. The values are `[window]` and the palette's `window`; in the set
 //! `hoje` the bar is [`crate::header_bar_framed`], with the lights.
 //!
+//! In `nevoa` a sidebar is of one tone from the top of the window to its foot,
+//! under the beginning of the bar, and the rest of the bar is of the page. The
+//! bar knows how wide it is from [`sidebar::declare`].
+//!
 //! ```ignore
 //! window::bar(self.lights, palette, Message::Frame).title("Calculator").end(history).view()
 //! // Message::Frame(e): window::Event::Lights goes to `self.lights.update`,
@@ -21,6 +25,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Vector};
 use cosmic::widget;
 
+use crate::frame::{on_grid, physical_px};
 use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
 use crate::shell::{button, focus, stop};
@@ -195,10 +200,13 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             let menu = lights::window_menu_button(p.dark, menu);
             return crate::header_bar_framed(lights, controls(self.start), center, controls(self.end), menu, drag, zoom);
         }
-        let tone = sidebar::sheet(&p, self.state.active);
-        let p = sidebar::over_glass(&p, tone);
-        let ink = if self.state.active { p.fg } else { p.fg_subtle };
-        let mut items = vec![disc_button(MENU, "Window Menu", ink, Veils::of(&p, None), &p, menu)];
+        let active = self.state.active;
+        let ink_of = |p: &Palette| if active { p.fg } else { p.fg_subtle };
+        let ink = ink_of(&p);
+        // The window's menu is over the sidebar, where there is one.
+        let (side, glass) = (sidebar::beside(), sidebar::sheet(&p, active));
+        let over = if side > 0.0 { sidebar::over_glass(&p, glass) } else { p };
+        let mut items = vec![disc_button(MENU, "Window Menu", ink_of(&over), Veils::of(&over, None), &over, menu)];
         items.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
             (Some(tabs), _) => tabs,
@@ -225,13 +233,14 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let row = widget::row::with_children(items).spacing(t.gap).height(Length::Fill).align_y(Alignment::Center);
         let bar = widget::container(row).padding([0.0, t.pad_x]).width(Length::Fill).height(t.bar_h).class(
             cosmic::style::Container::Custom(Box::new(move |_| widget::container::Style {
-                background: Some(Background::Color(tone)),
                 text_color: Some(ink),
                 icon_color: Some(ink),
                 ..Default::default()
             })),
         );
-        unified::strip(bar, drag, zoom)
+        let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
+        let plates = move |of: Rectangle, scale: f32| bar_plates(of, scale, side, glass, page, line);
+        unified::strip(Element::new(Plated { content: bar.into(), plates: Box::new(plates) }), drag, zoom)
     }
 }
 
@@ -276,13 +285,12 @@ impl Veils {
 
 /// A control of the app's own in the bar, as the window's buttons are:
 /// `glyph` is a symbolic icon, and `name` what it does, for who hears the
-/// screen and in the tip under the pointer.
+/// screen and in the tip under the pointer. It is on the page.
 pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl Into<Cow<'a, str>>, open: bool, palette: Palette, on_press: M) -> Element<'a, M> {
     let set = tokens::now();
     if !set.nevoa() {
         return crate::header_button(glyph, open, on_press);
     }
-    let palette = sidebar::on_glass(&palette);
     let icon = widget::icon::icon(glyph).size(set.window.glyph.round() as u16);
     let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, Veils::of(&palette, None)) };
     let name = name.into();
@@ -339,34 +347,165 @@ pub fn reach<'a, M: 'a>(content: impl Into<Element<'a, M>>, size: f32) -> Elemen
 }
 
 /// The page under the bar: solid, with a line where they meet. `beside`: right
-/// of a sidebar that is on the window's tone, its corner there rounded.
+/// of a sidebar, with the line between the two. It is straight: the sidebar is
+/// of one tone from the top of the window to its foot, and the rest of another.
 pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Palette) -> Element<'a, M> {
-    let set = tokens::now();
-    if !set.nevoa() {
+    if !tokens::now().nevoa() {
         return content.into();
     }
-    // Laid on the page: on its own it would show what is behind the window.
+    // Laid on the page: on its own the line would show what is behind the window.
     let (page, line) = (p.window.page, atop(p.control.line, p.window.page));
-    let radius = if beside { set.window.page_radius } else { 0.0 };
-    let filled = |color: Color, radius: f32| {
-        cosmic::style::Container::Custom(Box::new(move |_: &cosmic::Theme| widget::container::Style {
-            background: Some(Background::Color(color)),
-            border: Border { radius: [radius, 0.0, 0.0, 0.0].into(), ..Default::default() },
-            ..Default::default()
-        }))
-    };
-    let inside = widget::container(content).width(Length::Fill).height(Length::Fill).clip(true).class(filled(page, (radius - 1.0).max(0.0)));
-    // The line is the plate under the page, seen above it and at its left.
-    let paged = widget::container(inside)
-        .padding(Padding { top: 1.0, left: if beside { 1.0 } else { 0.0 }, ..Padding::ZERO })
+    let content = widget::container(content)
+        .padding(Padding { top: LINE, left: if beside { LINE } else { 0.0 }, ..Padding::ZERO })
         .width(Length::Fill)
         .height(Length::Fill)
-        .class(filled(line, radius));
-    if !beside {
-        return paged.into();
+        .clip(true)
+        .into();
+    Element::new(Plated { content, plates: Box::new(move |of, scale| page_plates(of, scale, beside, page, line)) })
+}
+
+/// How thick the lines between the plates are.
+const LINE: f32 = 1.0;
+
+type Plate = (Rectangle, Color);
+
+/// What is seen of `of` between two of its edges, on whole pixels at `scale`:
+/// what ends at one and what begins there share it, and nothing shows between.
+fn between(x: [f32; 2], y: [f32; 2], scale: f32) -> Rectangle {
+    let [left, right, top, foot] = [x[0], x[1], y[0], y[1]].map(|v| on_grid(v, scale));
+    Rectangle { x: left, y: top, width: right - left, height: foot - top }
+}
+
+/// [`LINE`], as many whole pixels wherever it is.
+fn thick(scale: f32) -> f32 {
+    on_grid(LINE, scale).max(physical_px(scale))
+}
+
+fn page_plates(of: Rectangle, scale: f32, beside: bool, page: Color, line: Color) -> Vec<Plate> {
+    let whole = between([of.x, of.x + of.width], [of.y, of.y + of.height], scale);
+    let mut plates = vec![(whole, page), (Rectangle { height: thick(scale), ..whole }, line)];
+    if beside {
+        plates.push((Rectangle { width: thick(scale), ..whole }, line));
     }
-    // What the bar and the sidebar are on goes on round its corner.
-    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(sidebar::sheet_declared(p), 0.0)).into()
+    plates
+}
+
+/// The bar's: the sidebar's `glass` over it, `side` wide, and the page's.
+/// Neither is over the other: the glass is seen through.
+fn bar_plates(of: Rectangle, scale: f32, side: f32, glass: Color, page: Color, line: Color) -> Vec<Plate> {
+    let (y, right) = ([of.y, of.y + of.height], of.x + of.width);
+    let ends = of.x + side.clamp(0.0, of.width);
+    let paged = between([ends, right], y, scale);
+    if side <= 0.0 {
+        return vec![(paged, page)];
+    }
+    vec![(paged, page), (Rectangle { width: thick(scale), ..paged }, line), (between([of.x, ends], y, scale), glass)]
+}
+
+/// `content` on plates.
+struct Plated<'a, M> {
+    content: Element<'a, M>,
+    /// Those of a place, in a scale, in the order they are drawn.
+    plates: Box<dyn Fn(Rectangle, f32) -> Vec<Plate> + 'a>,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Plated<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let node = self.content.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(node.size(), vec![node])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn Operation) {
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget_mut().operate(&mut tree.children[0], at, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &cosmic::iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget_mut().update(&mut tree.children[0], event, at, cursor, renderer, clipboard, shell, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> mouse::Interaction {
+        let Some(at) = layout.children().next() else { return mouse::Interaction::default() };
+        self.content.as_widget().mouse_interaction(&tree.children[0], at, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        let Some(at) = layout.children().next() else { return };
+        for (bounds, color) in (self.plates)(layout.bounds(), style.scale_factor as f32) {
+            renderer.fill_quad(renderer::Quad { bounds, snap: true, ..Default::default() }, Background::Color(color));
+        }
+        self.content.as_widget().draw(&tree.children[0], renderer, theme, style, at, cursor, viewport);
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &cosmic::Renderer,
+        rectangles: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        let Some(at) = layout.children().next() else { return };
+        self.content.as_widget().drag_destinations(&tree.children[0], at, renderer, rectangles);
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
+        let at = layout.children().next()?;
+        self.content.as_widget_mut().overlay(&mut tree.children[0], at, renderer, viewport, translation)
+    }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        let parts = [&self.content];
+        let of = parts.iter().zip(layout.children()).zip(&tree.children);
+        cosmic::iced_accessibility::A11yTree::join(of.map(|((part, at), tree)| part.as_widget().a11y_nodes(at, tree, cursor)))
+    }
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it.
@@ -485,6 +624,64 @@ mod tests {
         for visual in ["hoje", "nevoa"] {
             let t = set(visual).window;
             assert!(t.disc <= t.button && t.button <= t.bar_h && t.glyph <= t.disc, "{visual}");
+        }
+    }
+
+    /// In the scales in use: nothing between the bar and what is under it, nor
+    /// between the sidebar and the page, wherever an opening one is.
+    #[test]
+    fn the_bar_and_the_page_meet_on_a_whole_pixel() {
+        let [glass, page, line] = [Color::BLACK, Color::WHITE, Color::TRANSPARENT];
+        for (scale, thick) in [(1.0, 1), (16.0 / 15.0, 1), (1.25, 1), (4.0 / 3.0, 1), (1.5, 2), (2.0, 2)] {
+            for side in [0.0, 0.3, 71.37, 180.0, 215.6, 232.0, 248.0] {
+                let what = format!("at {scale}, {side}");
+                let whole = |v: f32| {
+                    let px = v * scale;
+                    assert!((px - px.round()).abs() < 1e-2, "{what}: an edge at {px}");
+                    px.round() as i32
+                };
+                let px = |r: &Rectangle| [whole(r.x), whole(r.x + r.width), whole(r.y), whole(r.y + r.height)];
+                let high = 40.0;
+                let bar = bar_plates(Rectangle { x: 0.0, y: 0.0, width: 900.0, height: high }, scale, side, glass, page, line);
+                let under = Rectangle { x: side, y: high, width: 900.0 - side, height: 560.0 };
+                let under = page_plates(under, scale, side > 0.0, page, line);
+                let (paged, below) = (px(&bar[0].0), px(&under[0].0));
+                assert_eq!((bar[0].1, under[0].1), (page, page));
+                assert_eq!([paged[0], paged[1], paged[3]], [below[0], below[1], below[2]], "{what}: the page goes on");
+                assert_eq!(px(&under[1].0), [below[0], below[1], below[2], below[2] + thick], "{what}: the line under the bar");
+                if side <= 0.0 {
+                    assert_eq!((bar.len(), under.len(), paged[0]), (1, 2, 0), "{what}: all of it the page's");
+                    continue;
+                }
+                assert_eq!(bar[2].1, glass);
+                assert_eq!(px(&bar[2].0), [0, paged[0], 0, paged[3]], "{what}: the glass ends where the page begins");
+                let beside = [px(&bar[1].0), px(&under[2].0)].map(|r| [r[0], r[1]]);
+                assert_eq!(beside, [[paged[0], paged[0] + thick]; 2], "{what}: one line from the top to the foot");
+            }
+        }
+    }
+
+    /// An app writes on its bar with [`sidebar::on_glass`], over the sidebar or
+    /// not.
+    #[test]
+    fn what_is_written_for_the_glass_reads_on_the_page() {
+        let set = set("nevoa");
+        for (dark, alpha) in [(true, 0.5), (true, 0.7), (false, 0.5), (false, 0.7)] {
+            let p = Palette::of(&set, dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, true);
+            let gray = set.popup_glass.gray.get(dark) / 255.0;
+            let (made, page) = (p.on_window(Color { r: gray, g: gray, b: gray, a: alpha }), p.window.page);
+            let (fill, lit) = (made.control.fill, made.control.fill_2);
+            // The search is on the first, a button under the pointer on the other.
+            for (what, ink, on) in [("fg", made.fg, vec![Color::TRANSPARENT, fill, lit]), ("fg_subtle", made.fg_subtle, vec![Color::TRANSPARENT])] {
+                for veil in on {
+                    let c = contrast(ink, over(page, veil, veil.a));
+                    assert!(c >= crate::palette::READS, "dark {dark} at {alpha}, {what}: {c:.2}");
+                }
+            }
+            for (what, sign) in [("mark", made.mark()), ("ink_3", made.control.ink_3)] {
+                let c = contrast(sign, page);
+                assert!(c >= crate::palette::SEEN, "dark {dark} at {alpha}, {what}: {c:.2}");
+            }
         }
     }
 

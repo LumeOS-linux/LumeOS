@@ -282,6 +282,8 @@ impl Sidebar {
             .clip(true)
             .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(ground)),
+                // On whole pixels, as the bar over it ends.
+                snap: true,
                 ..Default::default()
             })))
             .into()
