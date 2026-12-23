@@ -1,0 +1,7 @@
+# Only for `s4_snapshot`: the values already tried on his computer.
+[tokens]
+palette.window.page.light = "white"
+palette.sheet.solid.light = "white"
+group.row_pad = [12.0, 18.0]
+group.row_min_h = 48.0
+group.title_gap = 8.0

@@ -2032,3 +2032,195 @@ fn sheets_snapshot() {
     }
     lume_ui::text::set_scale(was);
 }
+
+/// The eight pages of S4 off screen, with made-up apps, disks and updates, for
+/// who looks: raw RGBA in `/tmp/lume-settings-s4/<page>-<scene>-<look>-<w>x<h>.rgba`.
+#[test]
+#[ignore = "writes images for a person to look at"]
+fn s4_snapshot() {
+    use lume_settings_core::storage::{MountInfo, RemovableDevice, StorageState};
+    use lume_settings_core::sysinfo::SysInfo;
+    use lume_settings_core::updates::{ApplyResult, UpdateCategory, UpdateItem, UpdateReport};
+    use pages::{about, applications, datetime, defaults, notifications, storage, updates};
+
+    let out = "/tmp/lume-settings-s4";
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).unwrap();
+    // The values tried on his computer: the page's look is judged with them.
+    let home = sandbox();
+    let tuning = lume_ui::tuning::path();
+    assert!(tuning.starts_with(&home), "{} is not the sandbox's", tuning.display());
+    std::fs::create_dir_all(tuning.parent().unwrap()).unwrap();
+    std::fs::write(&tuning, include_str!("s4-tuning.toml")).unwrap();
+    lume_ui::tokens::refresh(&tuning);
+    let group = lume_ui::tokens::now().group;
+    assert_eq!((group.row_min_h, group.title_gap), (48.0, 8.0), "the values tried were not taken");
+    let mut fonts = cosmic::iced::advanced::graphics::text::font_system().write().unwrap();
+    let family = fonts.raw().db().faces().any(|f| f.families.iter().any(|(n, _)| n == "Adwaita Sans"));
+    drop(fonts);
+    println!("S4: Adwaita Sans is here: {family}");
+
+    let apps = || {
+        [("org.example.Notes", "Notes"), ("org.example.Mail", "Mail"), ("org.example.Calendar", "Calendar"), ("org.example.Photos", "Photos"), ("org.example.Music", "Music"), ("org.example.Terminal", "Terminal")]
+            .map(|(id, name)| DesktopEntry {
+                id: id.into(),
+                name: name.into(),
+                generic_name: "Utility".into(),
+                icon: "application-x-executable".into(),
+                exec: name.to_lowercase(),
+                comment: format!("{name}, made up for a picture"),
+                categories: vec!["Utility".into()],
+                mime_types: vec!["text/plain".into(), "text/markdown".into()],
+                ..Default::default()
+            })
+            .to_vec()
+    };
+    let mount = |target: &str, source: &str, pct: f64| {
+        let size = 512_u64 << 30;
+        let used = (size as f64 * pct) as u64;
+        MountInfo { source: source.into(), fstype: "btrfs".into(), target: target.into(), size, used, avail: size - used, pct }
+    };
+    let item = |name: &str, category| UpdateItem { name: name.into(), current_version: "1.0.0-1".into(), new_version: "1.1.0-1".into(), category, summary: "Made up for a picture".into() };
+    let report = || UpdateReport {
+        checked_at: "2026-12-23T12:00:00Z".into(),
+        backend: "pacman".into(),
+        lumeos: vec![item("lumeos-desktop", UpdateCategory::LumeOS)],
+        system: vec![item("example-library", UpdateCategory::System), item("example-tools", UpdateCategory::System)],
+        flatpak: vec![item("org.example.Notes", UpdateCategory::Flatpak)],
+        snapper_available: true,
+        ..Default::default()
+    };
+
+    // (page, scene, letter)
+    let scenes = [
+        (Section::General, "normal", 12.5),
+        (Section::General, "foco", 12.5),
+        (Section::About, "normal", 12.5),
+        (Section::About, "letra18", 18.0),
+        (Section::Storage, "normal", 12.5),
+        (Section::Storage, "cheio", 12.5),
+        (Section::Storage, "vazio", 12.5),
+        (Section::DateTime, "normal", 12.5),
+        (Section::Applications, "normal", 12.5),
+        (Section::Applications, "app", 12.5),
+        (Section::Applications, "foco", 12.5),
+        (Section::Applications, "vazio", 12.5),
+        (Section::Applications, "letra18", 18.0),
+        (Section::Defaults, "normal", 12.5),
+        (Section::Updates, "normal", 12.5),
+        (Section::Updates, "andando", 12.5),
+        (Section::Updates, "erro", 12.5),
+        (Section::Notifications, "normal", 12.5),
+        (Section::Notifications, "vazio", 12.5),
+    ];
+    let was = lume_ui::text::scale();
+    let scale = 1.5;
+    for dark in [false, true] {
+        for (section, scene, letter) in scenes {
+            lume_ui::text::set_scale(letter / 13.0);
+            let mut b = Bench::with_look(section, dark);
+            b.app.ctx.look = Look::new(dark, crate::look::parse_hex("#006ECE").unwrap());
+            b.size = Size::new(900.0, 600.0);
+            b.scale = scale;
+            b.app.lights.active = true;
+            let _ = b.app.ctx.store.set("muted_apps", if scene == "vazio" { serde_json::json!([]) } else { serde_json::json!(["mail"]) });
+            let say = |b: &mut Bench, msg: PageMsg| drop(b.app.update(Message::Page(msg)));
+            match section {
+                Section::About => {
+                    let info = SysInfo {
+                        os_name: "LumeOS".into(),
+                        kernel: "7.3.8-example".into(),
+                        wm_version: "lume-comp 0.1".into(),
+                        uptime: "3 hours, 12 minutes".into(),
+                        cpu_model: "Example Processor 8-Core".into(),
+                        cpu_cores: 8,
+                        cpu_threads: 16,
+                        gpu: "Example Graphics".into(),
+                        memory_total: "32.0 GiB".into(),
+                        gpu_name: "Example Graphics".into(),
+                        gpu_cu: 16,
+                        gpu_mhz: 2800,
+                        vram_mib: 8192.0,
+                        gtt_mib: 16384.0,
+                    };
+                    say(&mut b, PageMsg::About(about::Msg::Read(Box::new(info))));
+                }
+                Section::Storage => {
+                    let stick = |name: &str, model: &str, at: &str| RemovableDevice { name: name.into(), device: format!("/dev/{name}"), size: "64G".into(), model: model.into(), mountpoint: at.into() };
+                    let state = match scene {
+                        "vazio" => StorageState::default(),
+                        "cheio" => StorageState { mounts: vec![mount("/", "/dev/example1", 0.94), mount("/home", "/dev/example2", 0.61)], removable: Vec::new() },
+                        _ => StorageState {
+                            mounts: vec![mount("/", "/dev/example1", 0.42), mount("/home", "/dev/example2", 0.61)],
+                            removable: vec![stick("sdx1", "Example Stick", "/run/media/example"), stick("sdy1", "Example Card", "")],
+                        },
+                    };
+                    say(&mut b, PageMsg::Storage(storage::Msg::Read(state)));
+                }
+                Section::DateTime => say(&mut b, PageMsg::DateTime(datetime::Msg::Read { timezone: "America/Sao_Paulo".into(), ntp_enabled: true })),
+                Section::Applications => {
+                    say(&mut b, PageMsg::Applications(applications::Msg::Read(if scene == "vazio" { Vec::new() } else { apps() })));
+                    if scene == "app" {
+                        say(&mut b, PageMsg::Applications(applications::Msg::Open("org.example.Notes".into())));
+                        let map = [("text/plain", "org.example.Notes"), ("text/markdown", "org.example.Mail")].map(|(m, d)| (m.to_string(), d.to_string()));
+                        say(&mut b, PageMsg::Applications(applications::Msg::Defaults(map.into())));
+                    }
+                }
+                Section::Defaults => {
+                    let types = lume_settings_core::apps::MIME_TYPES.iter();
+                    let ids: Vec<String> = apps().into_iter().map(|a| a.id).collect();
+                    let names: Vec<String> = apps().into_iter().map(|a| a.name).collect();
+                    let choices = types.enumerate().map(|(i, &(mime, ..))| (mime, defaults::Choice { ids: ids.clone(), names: names.clone(), current: Some(i % ids.len()) })).collect();
+                    let icons = lume_settings_core::apps::MIME_TYPES.iter().map(|&(mime, ..)| (mime, vec![None; ids.len()])).collect();
+                    say(&mut b, PageMsg::Defaults(defaults::Msg::Read(choices, icons)));
+                }
+                Section::Updates => {
+                    // Its tasks are dropped and its subscription never starts: no update runs.
+                    say(&mut b, PageMsg::Updates(updates::Msg::CheckDone(Box::new(report()), true)));
+                    if scene != "normal" {
+                        say(&mut b, PageMsg::Updates(updates::Msg::UpdateAll));
+                        for line in [":: Synchronizing package databases...", "downloading example-library-1.1.0-1...", "(1/3) upgrading example-library"] {
+                            say(&mut b, PageMsg::Updates(updates::Msg::ApplyLine(line.into())));
+                        }
+                    }
+                    if scene == "erro" {
+                        let log = ":: Synchronizing package databases...\nerror: failed to commit transaction (made up for a picture)\n";
+                        let res = ApplyResult {
+                            success: false,
+                            exit_code: Some(1),
+                            log: log.into(),
+                            snapshot_pre: None,
+                            snapshot_post: None,
+                            snapshot_pre_failed: false,
+                            snapshot_post_failed: false,
+                            report: None,
+                        };
+                        say(&mut b, PageMsg::Updates(updates::Msg::ApplyDone(Box::new(res))));
+                    }
+                    // An error opens the log by itself.
+                    if scene == "andando" {
+                        say(&mut b, PageMsg::Updates(updates::Msg::ToggleLog));
+                    }
+                }
+                Section::Notifications => {
+                    let app = |key: &str, name: &str| notifications::AppInfo { key: key.into(), name: name.into(), icon: String::new() };
+                    let apps = if scene == "vazio" { Vec::new() } else { vec![app("calendar", "Calendar"), app("mail", "Mail"), app("notes", "Notes")] };
+                    say(&mut b, PageMsg::Notifications(notifications::Msg::Mirror(notifications::Mirror { dnd: false, apps }, Vec::new())));
+                }
+                _ => {}
+            }
+            let _ = b.draw();
+            if scene == "foco" {
+                // The sidebar's search, then the page's first: About, and «Default Apps».
+                b.focus_next();
+                b.focus_next();
+            }
+            let _ = b.draw();
+            let (w, h) = ((b.size.width * scale) as u32, (b.size.height * scale) as u32);
+            let px = b.renderer.screenshot(Size::new(w, h), scale, Color::TRANSPARENT);
+            let look = if dark { "escuro" } else { "claro" };
+            std::fs::write(format!("{out}/{}-{scene}-{look}-{w}x{h}.rgba", section.info().id), px).unwrap();
+        }
+    }
+    lume_ui::text::set_scale(was);
+}
