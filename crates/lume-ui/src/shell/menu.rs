@@ -175,7 +175,7 @@ pub struct Menu<'a, M> {
 /// A row's plate and ink when the pointer or the keyboard is on it.
 fn lit(p: &Palette, closes: bool) -> ([Color; 2], Color) {
     let c = &p.control;
-    if closes { ([c.danger_soft; 2], p.on_soft(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
+    if closes { ([c.danger_soft; 2], p.on_still(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {

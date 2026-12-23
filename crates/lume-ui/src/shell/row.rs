@@ -136,7 +136,7 @@ impl<'a, M: Clone + 'static> Row<'a, M> {
         );
         if let Some(detail) = self.detail {
             let subtle = if enabled {
-                p.fg_subtle
+                p.subtle_on(p.card.row_pressed)
             } else {
                 palette::over(p.card.bg, p.fg_subtle, t::DISABLED)
             };

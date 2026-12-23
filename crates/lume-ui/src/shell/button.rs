@@ -415,17 +415,18 @@ mod tests {
         }
     }
 
-    /// The sheet of `p` over the glass it reads worst on: the least light, or
-    /// the least dark, that lume-comp leaves under one.
+    /// The sheet of `p`, as clear as the drawing has it, over what it reads
+    /// worst on: white under a dark one, black under a light one. (The floor
+    /// and the ceiling of `[popup_glass]` are of the sheet and what is under
+    /// it together, and at that opacity neither is reached.)
     fn glass(set: &Set, p: &Palette) -> Color {
-        let y = if p.dark { set.popup_glass.ceiling } else { set.popup_glass.floor };
-        let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
-        over(Color::from_rgb(v, v, v), p.card.bg, p.card.bg.a)
+        assert_eq!(p.card.bg.a, set.popup_glass.opacity);
+        over(if p.dark { Color::WHITE } else { Color::BLACK }, p.card.bg, p.card.bg.a)
     }
 
-    /// Over glass, with the sheet as clear as the drawing has it: the light one
-    /// over a gray of the least lightness lume-comp keeps under it, the dark
-    /// one over the most.
+    /// Every ink the widgets write with on glass, on what it is written on: at
+    /// 4.5:1, a mark at 3:1. One that did already is as it was drawn, and one
+    /// that did not is changed no more than it takes.
     #[test]
     fn in_nevoa_every_label_reads_on_a_sheet_and_on_a_card() {
         use crate::palette::Place;
@@ -445,9 +446,39 @@ mod tests {
                         assert!(c >= 4.5, "{kind:?} dark {dark} {:?}: {c:.2}", p.place);
                     }
                 }
-                for ink in [p.fg, p.fg_subtle, p.control.ink_3] {
+                for ink in [p.fg, p.fg_subtle, p.control.ink_3, p.accent_text()] {
                     let c = contrast(ink, ground);
                     assert!(c >= 4.5, "text dark {dark} {:?}: {c:.2}", p.place);
+                }
+                let c = &p.control;
+                let least = |ink: Color, plate: Color, pointed: bool| {
+                    let rest = over(ground, plate, plate.a);
+                    let veiled = contrast(ink, over(rest, c.fill, c.fill.a));
+                    contrast(ink, rest).min(if pointed { veiled } else { f64::INFINITY })
+                };
+                for (what, drawn, now, plate, pointed, want) in [
+                    ("Stop", p.danger, p.on_soft(p.danger, c.danger_soft), c.danger_soft, true, 4.5),
+                    ("Good", p.success, p.on_soft(p.success, c.success_soft), c.success_soft, true, 4.5),
+                    ("Chosen", p.accent, p.on_soft(p.accent, c.chosen), c.chosen, true, 4.5),
+                    ("a Stop label", p.danger, p.on_still(p.danger, c.danger_soft), c.danger_soft, false, 4.5),
+                    ("a Good label", p.success, p.on_still(p.success, c.success_soft), c.success_soft, false, 4.5),
+                    ("a Warn label", p.warn, p.on_still(p.warn, c.fill), c.fill, false, 4.5),
+                    ("an Accent label", p.accent, p.on_still(p.accent, c.chosen), c.chosen, false, 4.5),
+                    ("a field's hint", p.fg_subtle, p.subtle_on(c.fill), c.fill, false, 4.5),
+                    ("a segment", p.fg_subtle, p.subtle_on(c.fill_2), c.fill_2, false, 4.5),
+                    ("a row's detail", p.fg_subtle, p.subtle_on(p.card.row_pressed), p.card.row_pressed, false, 4.5),
+                    ("Stop's icon", p.danger, p.on_soft_icon(p.danger, c.danger_soft), c.danger_soft, true, 3.0),
+                    ("Good's icon", p.success, p.on_soft_icon(p.success, c.success_soft), c.success_soft, true, 3.0),
+                    ("Chosen's icon", p.accent, p.on_soft_icon(p.accent, c.chosen), c.chosen, true, 3.0),
+                ] {
+                    let (was, is) = (least(drawn, plate, pointed), least(now, plate, pointed));
+                    if now != drawn {
+                        println!("dark {dark} {:?}, {what}: {was:.2} {} -> {is:.2} {}", p.place, hex(drawn), hex(now));
+                    }
+                    assert!(is >= want, "dark {dark} {:?}, {what}: {is:.2}", p.place);
+                    // What takes the whole ink on such a place does by the drawing.
+                    assert!(was < want || now == drawn || now == p.fg, "dark {dark} {:?}, {what}: it read, {was:.2}", p.place);
+                    assert!(now == p.fg || now == drawn || is <= want + 0.15, "dark {dark} {:?}, {what}: {is:.2}", p.place);
                 }
             }
         }
