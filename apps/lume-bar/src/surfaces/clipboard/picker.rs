@@ -206,6 +206,26 @@ mod tests {
         }
     }
 
+    /// The new look's come from the shell: its veils, its line, its corners.
+    #[test]
+    fn the_new_skin_is_the_shells() {
+        if !nevoa() {
+            return;
+        }
+        let t = &tokens::now().control;
+        for dark in [true, false] {
+            let look = Look::new(dark, Color::from_rgb8(0x0A, 0x84, 0xFF), 1.0);
+            let (s, c) = (Skin::of(&look), &look.control);
+            assert_eq!([s.selection, s.hover, s.mat], [c.fill_2, c.fill, c.fill]);
+            assert_eq!([s.line, s.mat_edge, s.tile_edge], [c.line; 3]);
+            assert_eq!(s.selection_edge, Color::TRANSPARENT);
+            // The chosen one shows over the one under the pointer.
+            assert!(s.selection.a > s.hover.a);
+            assert_eq!([s.row, s.tile_radius, s.picture, s.cell, s.tab], [t.radius; 5]);
+            assert_eq!(s.button, t.radius_small);
+        }
+    }
+
     #[test]
     fn qt_lines() {
         assert_eq!([11.0, 12.0, 13.0, 19.0].map(line_px), [14.0, 15.0, 16.0, 23.0]);
