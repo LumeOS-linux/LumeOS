@@ -638,6 +638,9 @@ impl<App: Application> ApplicationExt for App {
         let is_condensed = core.is_condensed();
         let sharp_corners = core.window.sharp_corners;
         let maximized = core.window.is_maximized;
+        let frame_width = core.window.frame_width();
+        // As far in from the window's corner as the frame, maximized too.
+        let corner_inset = if core.window.frame { 1.0 } else { 0.0 };
         let content_container = core.window.content_container;
         let show_context = core.window.show_context;
         let nav_bar_active = core.nav_bar_active();
@@ -857,8 +860,8 @@ impl<App: Application> ApplicationExt for App {
                                     )),
                                     border: iced::Border {
                                         radius: [
-                                            (window_corner_radius[0] - 1.0).max(0.0),
-                                            (window_corner_radius[1] - 1.0).max(0.0),
+                                            (window_corner_radius[0] - corner_inset).max(0.0),
+                                            (window_corner_radius[1] - corner_inset).max(0.0),
                                             cosmic.radius_0()[2],
                                             cosmic.radius_0()[3],
                                         ]
@@ -877,7 +880,7 @@ impl<App: Application> ApplicationExt for App {
             // The content element contains every element beneath the header.
             .push(content)
             .apply(container)
-            .padding(if maximized { 0 } else { 1 })
+            .padding(frame_width)
             .class(crate::theme::Container::custom(move |theme| {
                 container::Style {
                     background: if content_container {
@@ -889,7 +892,7 @@ impl<App: Application> ApplicationExt for App {
                     },
                     border: iced::Border {
                         color: theme.cosmic().bg_divider().into(),
-                        width: if maximized { 0.0 } else { 1.0 },
+                        width: f32::from(frame_width),
                         radius: window_corner_radius.into(),
                     },
                     ..Default::default()
