@@ -239,7 +239,11 @@ pub fn phone_view<'a>(
         let wifi_h = if wifi_detail(device).is_empty() { 32.0 } else { 40.0 };
         let data_h = if data_detail(device).is_empty() { 32.0 } else { 40.0 };
         let above = if nevoa { 24.0 + 2.0 + 15.0 + 8.0 + 13.0 + 24.0 } else { 20.0 + 4.0 + 20.0 + 12.0 + 1.0 + 8.0 + 18.0 + 2.0 };
-        let top_y = PAD + above + wifi_h + data_h + 32.0;
+        // Of the lines the state takes, `above` has the first.
+        let room = <super::Devices as crate::surfaces::Surface>::WIDTH - 2.0 * PAD;
+        let state_w = lume_ui::text::width(&status_line(device, now_ms), Style::Callout.font(), Style::Callout.size());
+        let more = ((state_w / room).ceil() - 1.0).max(0.0) * Style::Callout.line_height();
+        let top_y = PAD + above + more + wifi_h + data_h + 32.0;
         let (tip_bg, tip_edge) = if nevoa { (look.sheet.solid, look.sheet.line) } else { (Color { a: 1.0, ..look.card.bg }, look.card.edge) };
         let tip_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 };
         let (tip_shadow, tip_line) = if nevoa { (Shadow::default(), 1.0) } else { (tip_shadow, 0.5) };
