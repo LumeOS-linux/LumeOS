@@ -6,14 +6,12 @@
 
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, LineHeight};
-use cosmic::iced::gradient::Linear;
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{pin, stack};
-use cosmic::iced::{Alignment, Background, Border, Color, Gradient, Length, Padding, Radians, mouse};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, mouse};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_ui::palette::{Place, atop};
-use lume_ui::relief::relief;
-use lume_ui::shell::{button as control, sheet};
+use lume_ui::shell::sheet;
 use lume_ui::tokens;
 
 use super::{
@@ -58,66 +56,68 @@ fn sub_on_plate(look: &Look) -> Color {
     if look.dark && look.place != Place::Solid { look.fg } else { look.fg_subtle }
 }
 
-/// A plate's colours: from top to base at rest, under the pointer, pressed,
-/// and its ink.
+/// A plate's colours: at rest, under the pointer, pressed, and its ink.
 #[derive(Clone, Copy)]
 pub(in crate::surfaces) struct Plate {
-    rest: [Color; 2],
+    rest: Color,
     hover: Color,
     pressed: Color,
     pub(in crate::surfaces) ink: Color,
 }
 
 impl Plate {
-    pub(in crate::surfaces) fn raised(look: &Look) -> Plate {
+    pub(in crate::surfaces) fn button(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: [c.top, c.base], hover: c.hover, pressed: c.pressed, ink: look.fg }
+        Plate { rest: c.top, hover: c.hover, pressed: c.pressed, ink: look.fg }
+    }
+
+    /// The row in use.
+    fn chosen(look: &Look) -> Plate {
+        let c = &look.control;
+        Plate { rest: c.row_on, hover: c.row_on_hover, pressed: c.row_on_pressed, ink: look.fg }
+    }
+
+    /// A row not in use, a veil under the pointer alone.
+    fn row(look: &Look) -> Plate {
+        Plate { rest: Color::TRANSPARENT, hover: look.card.row_hover, pressed: look.card.row_pressed, ink: look.fg }
     }
 
     fn accent(look: &Look) -> Plate {
         let c = &look.control;
-        Plate { rest: [c.accent_top, look.accent], hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent }
+        Plate { rest: look.accent, hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent }
     }
 
     /// Over `ground`, for what hangs out of its card: nothing under it shows.
     pub(in crate::surfaces) fn over(self, ground: Color) -> Plate {
-        Plate { rest: self.rest.map(|c| atop(c, ground)), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
+        Plate { rest: atop(self.rest, ground), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
     }
 
     /// All in one colour: a small tile that is on.
     fn flat(look: &Look, color: Color, ink: Color) -> Plate {
-        Plate { rest: [color; 2], hover: atop(look.control.fill, color), pressed: color, ink }
-    }
-
-    fn background(&self) -> Background {
-        let [top, base] = self.rest;
-        if top == base {
-            return top.into();
-        }
-        Gradient::Linear(Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, top).add_stop(1.0, base)).into()
+        Plate { rest: color, hover: atop(look.control.fill, color), pressed: color, ink }
     }
 
     fn class(self, radius: f32, accent: Color) -> cosmic::style::Button {
-        let style = move |bg: Background, focused: bool| {
+        let style = move |bg: Color, focused: bool| {
             let mut s = widget::button::Style::new();
-            s.background = Some(bg);
+            s.background = Some(bg.into());
             s.border_radius = radius.into();
             s.text_color = Some(self.ink);
             s.icon_color = Some(self.ink);
             if focused { ringed(s, accent) } else { s }
         };
         cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(self.background(), focused)),
-            disabled: Box::new(move |_| style(self.background(), false)),
-            hovered: Box::new(move |focused, _| style(self.hover.into(), focused)),
-            pressed: Box::new(move |focused, _| style(self.pressed.into(), focused)),
+            active: Box::new(move |focused, _| style(self.rest, focused)),
+            disabled: Box::new(move |_| style(self.rest, false)),
+            hovered: Box::new(move |focused, _| style(self.hover, focused)),
+            pressed: Box::new(move |focused, _| style(self.pressed, focused)),
         }
     }
 
     /// The same where nothing is pressed.
     fn style(self, radius: f32) -> cosmic::style::Container<'static> {
         cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(self.background()),
+            background: Some(self.rest.into()),
             border: Border { radius: radius.into(), ..Default::default() },
             ..Default::default()
         }))
@@ -131,14 +131,9 @@ fn ringed(s: widget::button::Style, accent: Color) -> widget::button::Style {
     widget::button::Style { border_width: c.focus_gap, border_color: Color::TRANSPARENT, outline_width: c.focus_w, outline_color: accent, ..s }
 }
 
-/// `content`, which draws its own plate, on a raised control's shadows.
-pub(in crate::surfaces) fn lifted<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
-    relief(content, control::raised(tokens::now(), look, [Color::TRANSPARENT; 2]), radius).into()
-}
-
 /// A button of `content` on `plate`.
 pub(in crate::surfaces) fn pressable<'a, M: Clone + 'static>(look: &Look, content: impl Into<Element<'a, M>>, plate: Plate, radius: f32, msg: M) -> Element<'a, M> {
-    lifted(look, widget::button::custom(content).padding(0).class(plate.class(radius, look.accent)).on_press(msg), radius)
+    widget::button::custom(content).padding(0).class(plate.class(radius, look.accent)).on_press(msg).into()
 }
 
 /// A button with no plate until the pointer is on it.
@@ -152,7 +147,7 @@ pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
 ) -> widget::Button<'a, M> {
     let (hover, pressed) = match rest {
         Some(fill) => (atop(look.control.fill, fill), fill),
-        None => (look.control.fill_2, look.control.fill),
+        None => (look.control.hover, look.control.pressed),
     };
     let accent = look.accent;
     let style = move |bg: Option<Color>, focused: bool| {
@@ -212,7 +207,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
             let (fill, ink) = lit(slot.id, look);
             Plate::flat(look, fill, ink)
         } else {
-            Plate::raised(look)
+            Plate::button(look)
         };
         return (square(tile_icon(slot.id, shared, LONE_SYMBOL, plate.ink), TILE_COL_W, TILE_H).into(), plate);
     }
@@ -229,7 +224,7 @@ fn face<'a>(shared: &Shared<'a>, slot: TileSlot) -> (Element<'a, Msg>, Plate) {
         .height(TILE_H)
         .align_y(Alignment::Center)
         .padding(Padding { top: 0.0, right: TEXT_PAD_R, bottom: 0.0, left: DISC_INSET });
-    (face.into(), Plate::raised(look))
+    (face.into(), Plate::button(look))
 }
 
 pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> {
@@ -254,8 +249,7 @@ pub(super) fn tile<'a>(shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> 
     let rest = veiled(look, rest, None, look.fg, [0.0, radius, radius, 0.0], Msg::OpenWifi).width(Length::Fill);
     let row = widget::row::with_children(vec![widget::Space::new().width(DISC_INSET).into(), disc.into(), rest.into()])
         .align_y(Alignment::Center);
-    let tile = container(row).width(slot_width(slot.span)).height(TILE_H).class(Plate::raised(look).style(radius));
-    lifted(look, tile, radius)
+    container(row).width(slot_width(slot.span)).height(TILE_H).class(Plate::button(look).style(radius)).into()
 }
 
 /// A tile while the controls are edited: its grip at the right, its badge
@@ -266,8 +260,8 @@ pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bo
     let w = slot_width(slot.span);
     let (face, plate) = face(shared, slot);
     let plate = match (held, hot) {
-        (true, _) => Plate { rest: [plate.pressed; 2], ..plate },
-        (_, true) => Plate { rest: [plate.hover; 2], ..plate },
+        (true, _) => Plate { rest: plate.pressed, ..plate },
+        (_, true) => Plate { rest: plate.hover, ..plate },
         _ => plate,
     };
     let lone_on = slot.span == 1 && tile_toggled(slot.id, shared);
@@ -289,7 +283,7 @@ pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bo
     let (outer_w, outer_h) = (w + 2.0 * BADGE_BLEED, TILE_H + 2.0 * BADGE_BLEED);
     let at = BADGE_BLEED - BADGE_OFFSET;
     stack![
-        container(lifted(look, tile, radius)).width(outer_w).height(outer_h).padding(BADGE_BLEED),
+        container(tile).width(outer_w).height(outer_h).padding(BADGE_BLEED),
         pin(remove_badge(look, badge_hot)).x(at).y(at).overflow(true),
     ]
     .width(outer_w)
@@ -299,8 +293,8 @@ pub(super) fn edited_tile<'a>(shared: &Shared<'a>, slot: TileSlot, badge_hot: bo
 
 /// The "−" that takes a control away.
 pub(super) fn remove_badge<'a>(look: &Look, hot: bool) -> Element<'a, Msg> {
-    let plate = Plate::raised(look);
-    let plate = if hot { Plate { rest: [plate.hover; 2], ..plate } } else { plate };
+    let plate = Plate::button(look);
+    let plate = if hot { Plate { rest: plate.hover, ..plate } } else { plate };
     let radius = BADGE_SIZE / 2.0;
     let ink = plate.ink;
     let dash = container(widget::Space::new()).width(8.0).height(1.6).class(cosmic::style::Container::Custom(Box::new(move |_| {
@@ -309,19 +303,19 @@ pub(super) fn remove_badge<'a>(look: &Look, hot: bool) -> Element<'a, Msg> {
     // It hangs out of the tile: on a sheet's own colour, not on what is under it.
     let ground = if look.place == Place::Solid { look.sheet.solid } else { look.card.bg };
     let plate = plate.over(ground);
-    // And with a sheet's line: white on a white tile, its shadow alone loses it.
-    let line = atop(look.sheet.line, plate.rest[1]);
+    // And with a sheet's line, to stand out of the tile.
+    let line = atop(look.sheet.line, plate.rest);
     let class = cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(plate.background()),
+        background: Some(plate.rest.into()),
         border: Border { radius: radius.into(), width: 1.0, color: line },
         ..Default::default()
     }));
-    lifted(look, square(dash, BADGE_SIZE, BADGE_SIZE).class(class), radius)
+    square(dash, BADGE_SIZE, BADGE_SIZE).class(class).into()
 }
 
 /// "Edit Controls", and "Done" while they are edited.
 pub(super) fn edit_controls<'a>(look: &Look, editing: bool) -> Element<'a, Msg> {
-    let (label, plate) = if editing { ("Done", Plate::accent(look)) } else { ("Edit Controls", Plate::raised(look)) };
+    let (label, plate) = if editing { ("Done", Plate::accent(look)) } else { ("Edit Controls", Plate::button(look)) };
     let label = text(label).size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(plate.ink));
     let label = container(label).height(24).padding([0, 13]).align_y(Alignment::Center);
     pressable(look, label, plate, control_radius(), Msg::EditControls)
@@ -342,7 +336,7 @@ pub(super) fn add_chip<'a>(shared: &Shared<'a>, key: &'static str) -> Element<'a
     ])
     .spacing(6)
     .align_y(Alignment::Center);
-    pressable(look, container(row).height(32).padding([0, 13]).align_y(Alignment::Center), Plate::raised(look), control_radius(), Msg::ShowControl(key))
+    pressable(look, container(row).height(32).padding([0, 13]).align_y(Alignment::Center), Plate::button(look), control_radius(), Msg::ShowControl(key))
 }
 
 /// Display's and Sound's card.
@@ -396,10 +390,10 @@ pub(super) fn media<'a>(look: &Look, title: &'a str, artist: &'a str, playing: b
 
 /// Back, in the outputs' view.
 pub(super) fn back<'a>(look: &Look) -> Element<'a, Msg> {
-    pressable(look, square(kit::icon("chevron_left", 14.0, look.fg), 35.0, 35.0), Plate::raised(look), 17.5, Msg::Back)
+    pressable(look, square(kit::icon("chevron_left", 14.0, look.fg), 35.0, 35.0), Plate::button(look), 17.5, Msg::Back)
 }
 
-/// An output: raised, and marked, the one in use; the others under the pointer.
+/// An output; the one in use on its plate, and marked.
 pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, current: bool, msg: Msg) -> Element<'a, Msg> {
     let label = text(name)
         .size(lume_ui::text::px(15.0))
@@ -410,20 +404,12 @@ pub(super) fn output<'a>(look: &Look, symbol: &'static str, name: String, curren
         .class(cosmic::style::Text::Color(look.fg));
     let mut row = widget::row::with_capacity(3).spacing(10).align_y(Alignment::Center).push(kit::icon(symbol, 21.0, look.fg)).push(label);
     if current {
-        row = row.push(kit::icon("checkmark_alt", 18.0, kit::check_ink(look, false)));
+        row = row.push(kit::icon("checkmark_alt", 18.0, kit::check_ink(look, true)));
     }
     let radius = tokens::now().sheet.card_radius;
     let row = container(row).width(Length::Fill).height(55).align_y(Alignment::Center).padding([0, 15]);
-    if current {
-        let button = widget::button::custom(row).padding(0).width(Length::Fill).class(Plate::raised(look).class(radius, look.accent)).on_press(msg);
-        return lifted(look, button, radius);
-    }
-    let bare = Plate { rest: [Color::TRANSPARENT; 2], hover: Color::TRANSPARENT, pressed: Color::TRANSPARENT, ink: look.fg };
-    let button = widget::button::custom(row).padding(0).width(Length::Fill).class(bare.class(radius, look.accent)).on_press(msg);
-    crate::hover::veil(button, look.control.top, radius)
-        .pressed(look.control.pressed)
-        .relief(control::raised(tokens::now(), look, [look.control.top, look.control.base]))
-        .into()
+    let plate = if current { Plate::chosen(look) } else { Plate::row(look) };
+    widget::button::custom(row).padding(0).width(Length::Fill).class(plate.class(radius, look.accent)).on_press(msg).into()
 }
 
 #[cfg(test)]

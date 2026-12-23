@@ -522,7 +522,7 @@ fn row_button<'a>(look: &Look, content: impl Into<Element<'a, Msg>>, on_press: M
     .on_press(on_press);
     // On a plate the accent shows the hover and the press; a grey veil would cover it.
     let row: Element<'a, Msg> =
-        if plated { button.into() } else { kit::row_veil(look, button, kit::highlight_radius(look)).into() };
+        if plated { kit::held_veil(look, button, kit::highlight_radius(look)) } else { kit::row_veil(look, button, kit::highlight_radius(look)).into() };
     container(row).padding(Padding { top: 0.0, bottom: 0.0, left: tm::CARD_PAD, right: tm::CARD_PAD }).into()
 }
 
