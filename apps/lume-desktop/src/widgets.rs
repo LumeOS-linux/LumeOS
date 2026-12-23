@@ -401,12 +401,16 @@ pub fn lifted<'a, M: Clone + 'static>(kind: Kind, span: Span, d: &Data, lift: Op
 
 /// The outline of where a widget of `span` dragged lands, [`glass::OUTLINE_PAD`]
 /// larger than its card on every side.
-pub fn outline<'a, M: Clone + 'static>(span: Span, material: bool) -> Element<'a, M> {
+pub fn outline<'a, M: Clone + 'static>(span: Span, material: bool, palette: &Palette) -> Element<'a, M> {
     let size = span.size();
     let look = if material { &glass::M } else { &glass::A };
     let handle = OUTLINES.with_borrow_mut(|m| {
         m.entry((size.width as u32, size.height as u32, material))
-            .or_insert_with(|| svg::Handle::from_memory(glass::outline(f64::from(size.width), f64::from(size.height), look).into_bytes()))
+            .or_insert_with(|| {
+                let (w, h) = (f64::from(size.width), f64::from(size.height));
+                let drawn = if crate::nevoa::on() { sheets::outline(w, h, palette) } else { glass::outline(w, h, look) };
+                svg::Handle::from_memory(drawn.into_bytes())
+            })
             .clone()
     });
     let pad = glass::OUTLINE_PAD as f32;

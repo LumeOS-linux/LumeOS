@@ -162,6 +162,22 @@ pub fn card(w: f64, h: f64, look: &Look) -> String {
     glass::document(ww, hh, &defs, &format!("<g mask=\"url(#o)\">{cast}{line}</g><path d=\"{path}\" {}/>", look.fill.fill()))
 }
 
+/// The outline of where a dragged widget lands: light, between two thin dark
+/// lines, so that it is seen on any wallpaper; as large as today's.
+pub fn outline(w: f64, h: f64, palette: &Palette) -> String {
+    use glass::{OUTLINE_A, OUTLINE_PAD as PAD, OUTLINE_W};
+    let (ww, hh) = (w + 2.0 * PAD, h + 2.0 * PAD);
+    let path = squircle(w, h, glass::M.radius, glass::M.smooth, OUTLINE_W / 2.0);
+    let dark = Paint::new(Color { a: OUTLINE_A as f32, ..palette.bar.get(true).veil });
+    let line = |c: Paint, wide: f64| format!("<path d=\"{path}\" fill=\"none\" {} stroke-width=\"{}\"/>", c.stroke(), n2(wide));
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{ww}\" height=\"{hh}\" viewBox=\"0 0 {ww} {hh}\">\
+         <g transform=\"translate({PAD} {PAD})\">{}{}</g></svg>",
+        line(dark, 2.0 * OUTLINE_W),
+        line(Paint::new(palette.picture.ink), OUTLINE_W),
+    )
+}
+
 /// How a line of text is placed on its `x`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
@@ -610,6 +626,27 @@ mod tests {
                 let ratio = lume_ui::palette::contrast(seen(c), seen(look.fill));
                 assert!(ratio >= lume_ui::palette::SEEN, "{c:?} on {:?}: {ratio:.2}", look.fill);
             }
+        }
+    }
+
+    /// One of its lines is seen on white, on black and on any gray.
+    #[test]
+    fn the_outline_is_seen_on_any_wallpaper() {
+        if !crate::nevoa::on() {
+            return;
+        }
+        let palette = Palette::new(false, Color::BLACK, 1.0);
+        let tree = usvg::Tree::from_str(&outline(170.0, 170.0, &palette), &usvg::Options::default()).expect("the outline");
+        for ground in (0..=255).step_by(5) {
+            let mut on = resvg::tiny_skia::Pixmap::new(174, 174).unwrap();
+            on.fill(resvg::tiny_skia::Color::from_rgba8(ground, ground, ground, 255));
+            resvg::render(&tree, Default::default(), &mut on.as_mut());
+            let seen = (0..8).map(|x| {
+                let p = on.pixel(x, 87).unwrap();
+                lume_ui::palette::contrast(Color::from_rgb8(p.red(), p.green(), p.blue()), Color::from_rgb8(ground, ground, ground))
+            });
+            let best = seen.fold(0.0, f64::max);
+            assert!(best >= lume_ui::palette::SEEN, "on {ground}: {best:.2}");
         }
     }
 

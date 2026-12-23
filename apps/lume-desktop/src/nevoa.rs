@@ -14,7 +14,8 @@ use lume_ui::symbol::{self, sym};
 use lume_ui::text::{self, Style};
 use lume_ui::tokens;
 
-use crate::{BADGE, BADGE_DASH, Row};
+use crate::layout::CELL;
+use crate::{BADGE, BADGE_DASH, ICON_PLATE, ICON_TOP, Row, files};
 
 /// How wide a menu is, and the one that opens out of it.
 pub const MENU_W: f32 = 262.0;
@@ -47,6 +48,16 @@ pub fn rows<'a, M: Clone + 'static>(rows: &'a [Row], lit: impl Fn(usize) -> bool
         }
     });
     menu::menu(lines.collect(), palette).marks_left()
+}
+
+/// Between a file's picture and its name.
+pub const NAME_GAP: f32 = 2.0;
+
+/// How many lines of a file's name, each `line` tall, are whole in what its
+/// cell has under the picture: two, or one with the letters larger.
+pub fn name_lines(line: f32) -> usize {
+    let room = CELL.height - ICON_TOP - f32::from(files::ICON) - 2.0 * ICON_PLATE - NAME_GAP;
+    if 2.0 * line <= room + 0.5 { 2 } else { 1 }
 }
 
 /// Where the shade of a name is drawn around it: close, and a little further.
@@ -142,4 +153,14 @@ pub fn notice<'a, M: Clone + 'static>(said: &'a str, undo: Option<(&'a str, M)>,
     let row = widget::row::with_capacity(2).spacing(set.dialog.button_gap).align_y(Alignment::Center).push(said).push_maybe(undo);
     let pad = Padding { left: 18.0, right: 14.0, ..Padding::ZERO };
     sheet::sheet(palette, |_| container(row).padding(pad).width(size.width).center_y(size.height)).menu().view()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_has_as_many_lines_as_are_whole() {
+        assert_eq!([15.0, 15.2, 16.2, 18.5, 23.0].map(name_lines), [2, 2, 1, 1, 1]);
+    }
 }

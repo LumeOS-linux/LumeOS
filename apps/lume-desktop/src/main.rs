@@ -3154,8 +3154,8 @@ impl Desktop {
     fn outline_view(&self, o: &Outline) -> Element<'_, Message> {
         let pad = glass::OUTLINE_PAD as f32;
         let at = Point::new(o.at.x - o.area.x - pad, o.at.y - o.area.y - pad);
-        let material = self.on_card();
-        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(widgets::outline(o.span, material)).position(at)]
+        let outline = widgets::outline(o.span, self.on_card(), &self.palette);
+        stack![widget::Space::new().width(o.area.width).height(o.area.height), pin(outline).position(at)]
             .width(o.area.width)
             .height(o.area.height)
             .into()
@@ -3882,12 +3882,13 @@ impl Desktop {
     /// The same in `nevoa`: as wide, as tall and in the same place.
     fn icon_nevoa<'a>(&'a self, e: &'a Entry, picture: Element<'a, Message>, selected: bool) -> Element<'a, Message> {
         let (p, set) = (self.palette, lume_ui::tokens::now());
+        let lines = nevoa::name_lines(lume_ui::text::Style::Callout.line_height());
         let label = |c: Color| -> Element<'a, Message> {
             lume_ui::text::callout(e.label.as_str())
                 .width(CELL.width - 10.0)
                 .align_x(atext::Alignment::Center)
                 .wrapping(atext::Wrapping::WordOrGlyph)
-                .ellipsize(atext::Ellipsize::Middle(atext::EllipsizeHeightLimit::Lines(2)))
+                .ellipsize(atext::Ellipsize::Middle(atext::EllipsizeHeightLimit::Lines(lines)))
                 .class(cosmic::style::Text::Color(c))
                 .into()
         };
@@ -3898,7 +3899,7 @@ impl Desktop {
             nevoa::over_wallpaper(label, &p)
         };
         widget::column::with_children(vec![picture, name])
-            .spacing(2.0)
+            .spacing(nevoa::NAME_GAP)
             .align_x(Alignment::Center)
             .width(CELL.width)
             .height(CELL.height)
