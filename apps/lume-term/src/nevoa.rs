@@ -275,7 +275,7 @@ impl App {
 
     /// How round the page's corner beside the sessions is, inside its line.
     fn corner(&self) -> f32 {
-        if self.side() { tokens::now().window.page_radius - 1.0 } else { 0.0 }
+        if self.side() { (tokens::now().window.page_radius - 1.0).max(0.0) } else { 0.0 }
     }
 
     /// The corner of the terminal in `pane`, or of its header: only the one in
@@ -396,12 +396,18 @@ impl App {
             .direction(lume_ui::thin_scrollbar())
             .class(cosmic::style::iced::Scrollable::Minimal)
             .height(Length::Fill);
+        let sheet = sidebar::sheet(p, focused);
         let new = button("New Session", over).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
         container(widget::column::with_children(vec![head.into(), stop::stop(list, p), new.view()]).spacing(set.side.between))
             .width(SIDE_W)
             .height(Length::Fill)
             .padding(Padding { top: 2.0, right: 8.0, bottom: 8.0, left: 8.0 })
-            .class(filled(sidebar::sheet(p, focused), 0.0))
+            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+                background: Some(Background::Color(sheet)),
+                // On whole pixels, as the bar over it ends.
+                snap: true,
+                ..Default::default()
+            })))
             .into()
     }
 

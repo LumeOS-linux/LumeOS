@@ -887,6 +887,8 @@ impl App {
             .height(Length::Fill)
             .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
                 background: Some(Background::Color(bg)),
+                // On whole pixels, as the bar over it ends.
+                snap: widgets::nevoa(),
                 ..Default::default()
             })))
             .into()
