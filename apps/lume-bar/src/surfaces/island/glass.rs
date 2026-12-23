@@ -288,12 +288,26 @@ impl IslandGlass {
     /// The accent written with on it (a label, an icon, the equalizer): the
     /// popups' rule for their glass (`lume_ui::palette::accent_text`), on its
     /// tone; at rest only that side is worked out.
+    ///
+    /// In the new look, which keeps the theme's tone over anything, it goes as
+    /// far on the way to the main ink as a mark takes to be seen on this glass,
+    /// however clear, and on a card on it. While the tone turns, half way, not
+    /// even the main ink reads.
     pub(crate) fn accent_text(&self, accent: Color) -> Color {
-        use lume_ui::palette::accent_text;
+        use lume_ui::palette::{SEEN, accent_text, atop, toward};
+        let on = |dark: bool| {
+            let ink = accent_text(accent, dark);
+            if !crate::surfaces::kit::nevoa() {
+                return ink;
+            }
+            let (p, sheet) = (side(dark), Self { tone: f32::from(u8::from(dark)), ..*self }.card(0.0));
+            let under = [Color::BLACK, Color::WHITE].map(|behind| atop(sheet, behind));
+            toward(ink, p.fg, &[under[0], under[1], atop(p.sheet.card, under[0]), atop(p.sheet.card, under[1])], SEEN)
+        };
         match self.tone {
-            t if t <= 0.0 => accent_text(accent, false),
-            t if t >= 1.0 => accent_text(accent, true),
-            t => mix(accent_text(accent, false), accent_text(accent, true), t),
+            t if t <= 0.0 => on(false),
+            t if t >= 1.0 => on(true),
+            t => mix(on(false), on(true), t),
         }
     }
 

@@ -1280,12 +1280,15 @@ impl Topbar {
                     .into(),
             ];
             if !act.badge.is_empty() {
-                let badge_bg = Color { a: if dark { 0.18 } else { 0.12 }, ..accent };
+                let (badge_bg, badge_ink) = match new_look {
+                    true => (pill_look.control.fill_2, fg),
+                    false => (Color { a: if dark { 0.18 } else { 0.12 }, ..accent }, if dark { Color::WHITE } else { ink }),
+                };
                 parts.push(
                     container(
                         ui_text::emphasized(surfaces::island::truncate_chars(&act.badge, 8), TextStyle::Footnote)
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .class(cosmic::style::Text::Color(if dark { Color::WHITE } else { ink })),
+                            .class(cosmic::style::Text::Color(badge_ink)),
                     )
                     .padding([1, 6])
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {

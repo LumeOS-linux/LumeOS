@@ -660,6 +660,8 @@ row_pad = [7.0, 15.0]
 row_gap = 12.0
 # Between a row's title and what is under it.
 detail_gap = 1.0
+# Over and under a row's control at least; its words have `row_pad`.
+control_pad = 7.0
 
 # A key of the keyboard, and one in a line of hints (`shell::key`).
 [key]
@@ -859,6 +861,8 @@ opacity = 1.0
 # `dock_transparency`.
 [dock]
 opacity = 0.335
+# The blur's step until Settings says (`dock_blur_strength`).
+blur = 2.0
 # Its plate's corner, and that of an app's name over it.
 radius = 20.0
 tip_radius = 9.0
@@ -868,6 +872,8 @@ tip_radius = 9.0
 opacity = 0.26
 # Open.
 open_opacity = 0.26
+# The blur's step until Settings says (`island_blur_strength`).
+blur = 1.0
 
 # ---------------------------------------------------------------------------
 # The raw colours more than one token takes. Programs never see these names;
@@ -959,6 +965,13 @@ hover = { dark = "button_hover", light = "button_hover" }
 pressed = { dark = "button_pressed", light = "button_pressed" }
 fill = { dark = { color = "white", alpha = 0.06 }, light = { color = "black", alpha = 0.055 } }
 fill_2 = { dark = { color = "white", alpha = 0.11 }, light = { color = "black", alpha = 0.10 } }
+# A row that is the chosen one: at rest, under the pointer and pressed.
+row_on = { dark = "button", light = "button" }
+row_on_hover = { dark = "button_hover", light = "button_hover" }
+row_on_pressed = { dark = "button_pressed", light = "button_pressed" }
+# The options side by side: their track, and the thumb on the chosen one.
+track = { dark = { color = "white", alpha = 0.11 }, light = { color = "black", alpha = 0.10 } }
+thumb = { dark = "button", light = "white" }
 # The faintest ink that is still read.
 ink_3 = { dark = "fg_subtle", light = "fg_subtle" }
 shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
@@ -1038,6 +1051,9 @@ capture = { dark = "#4A5260", light = "#4A5260" }
 plate = { dark = { color = "#0F1117", alpha = 0.86 }, light = { color = "#0F1117", alpha = 0.86 } }
 button = { dark = { color = "#0F1117", alpha = 0.78 }, light = { color = "#0F1117", alpha = 0.78 } }
 ink = { dark = "white", light = "white" }
+# Under what is chosen on the wallpaper, and the line round it.
+chosen = { dark = { color = "black", alpha = 0.25 }, light = { color = "black", alpha = 0.25 } }
+chosen_line = { dark = { color = "white", alpha = 0.25 }, light = { color = "white", alpha = 0.25 } }
 
 # The wallpaper of a login without one, top to bottom.
 [palette.wall]
@@ -1154,17 +1170,19 @@ grain = 0.01
 radius = 24.0
 
 [nevoa.shell]
-opacity = 0.86
+opacity = 0.92
 
 [nevoa.dock]
-opacity = 0.86
+opacity = 0.92
+blur = 10.0
 
 [nevoa.text]
 mono_family = "Adwaita Mono"
 
 [nevoa.island]
-opacity = 0.74
-open_opacity = 0.86
+opacity = 0.92
+open_opacity = 0.92
+blur = 10.0
 
 [nevoa.control]
 icon_large = 17.0
@@ -1186,6 +1204,24 @@ radius_large = 12.0
 gap = 6.0
 disabled = 0.5
 
+[nevoa.group]
+title_gap = 8.0
+row_min_h = 48.0
+row_pad = [12.0, 18.0]
+detail_gap = 2.0
+control_pad = 8.0
+
+[nevoa.list]
+row_min_h = 52.0
+row_pad = [10.0, 16.0]
+
+[nevoa.card]
+pad = 16.0
+
+[nevoa.dialog]
+pad = 24.0
+actions_gap = 20.0
+
 # A round knob, small and in a ring while off, larger and filled when on.
 [nevoa.switch]
 size = { w = 38.0, h = 22.0 }
@@ -1205,6 +1241,7 @@ tahoe_knob = { w = 16.0, h = 16.0 }
 tahoe_height = 24.0
 tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
+tahoe_knob_edge = 0.22
 
 [nevoa.scrollbar]
 # 0.7 as drawn; on the light page that is 2.96, and a scroller is seen at 3.
@@ -1237,7 +1274,7 @@ small_text = 11.0
 [nevoa.field]
 height = 30.0
 radius = 12.0
-pad_x = 10.0
+pad_x = 12.0
 text = 13.0
 edge_w = 1.0
 focus_w = 2.0
@@ -1253,8 +1290,8 @@ close = 11.0
 
 [nevoa.sheet]
 radius = 24.0
-shadow_y = 18.0
-shadow_blur = 44.0
+shadow_y = 8.0
+shadow_blur = 24.0
 contact_y = 1.0
 contact_blur = 2.0
 card_radius = 16.0
@@ -1274,9 +1311,10 @@ ws_idle = 0.84
 
 [nevoa.menu]
 highlight_radius = 12.0
-# White on a sheet nearly white is not seen.
-lit = { dark = 0.0, light = 0.10 }
-lit_pressed = { dark = 0.0, light = 0.15 }
+row_h = 30.0
+sep_gap = 6.0
+lit = { dark = 0.13, light = 0.10 }
+lit_pressed = { dark = 0.19, light = 0.15 }
 
 [nevoa.hint]
 grid_ink = 0.30
@@ -1298,26 +1336,31 @@ warn = { dark = "#FFB65C", light = "#884A00" }
 rule = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 divider = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 separator = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
-row_veil = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+row_veil = { dark = { color = "white", alpha = 0.08 }, light = { color = "#14161E", alpha = 0.06 } }
 glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
-row_veil_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+row_veil_pressed = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
 
 [nevoa.palette.control]
-top = { dark = { color = "white", alpha = 0.15 }, light = "white" }
-base = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
-hover = { dark = { color = "white", alpha = 0.19 }, light = "white" }
-pressed = { dark = { color = "white", alpha = 0.10 }, light = "#F3F3F5" }
-fill = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
+top = { dark = { color = "white", alpha = 0.08 }, light = { color = "#14161E", alpha = 0.06 } }
+base = { dark = { color = "white", alpha = 0.08 }, light = { color = "#14161E", alpha = 0.06 } }
+hover = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.10 } }
+pressed = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
+fill = { dark = { color = "white", alpha = 0.08 }, light = { color = "#14161E", alpha = 0.06 } }
 fill_2 = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+row_on = { dark = { color = "white", alpha = 0.15 }, light = { color = "#14161E", alpha = 0.12 } }
+row_on_hover = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
+row_on_pressed = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
+track = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.10 } }
+thumb = { dark = { color = "white", alpha = 0.18 }, light = "white" }
 ink_3 = { dark = "#C0C3C9", light = "#62656C" }
-shadow = { dark = { color = "black", alpha = 0.28 }, light = { color = "#14161E", alpha = 0.15 } }
-contact = { dark = { color = "black", alpha = 0.16 }, light = { color = "#14161E", alpha = 0.08 } }
-accent_top = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
+shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
+accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
 accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
-own_top = { dark = "#B8BDFF", light = "#5159C8" }
+own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 own_hover = { dark = "#B8BDFF", light = "#5159C8" }
-knob_base = { dark = "#ECEDF0", light = "#ECEDF0" }
+knob_base = { dark = "white", light = "white" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 off_line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 on_accent = { dark = "#14163A", light = "white" }
@@ -1333,12 +1376,12 @@ success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "
 [nevoa.palette.sheet]
 solid = { dark = "#1B1C20", light = "#FFFFFF" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
-shadow = { dark = { color = "black", alpha = 0.46 }, light = { color = "#14161E", alpha = 0.20 } }
-contact = { dark = { color = "black", alpha = 0.40 }, light = { color = "#14161E", alpha = 0.10 } }
+shadow = { dark = { color = "black", alpha = 0.38 }, light = { color = "#14161E", alpha = 0.13 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 card = { dark = { color = "white", alpha = 0.075 }, light = { color = "white", alpha = 0.52 } }
 card_solid = { dark = { color = "white", alpha = 0.055 }, light = "white" }
-card_shadow = { dark = { color = "black", alpha = 0.14 }, light = { color = "#14161E", alpha = 0.055 } }
-card_contact = { dark = { color = "black", alpha = 0.20 }, light = { color = "#14161E", alpha = 0.07 } }
+card_shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
+card_contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "#14161E", alpha = 0.0 } }
 
 [nevoa.palette.bar]
 hover = { dark = { color = "#F5F7FC", alpha = 0.12 }, light = { color = "#12151C", alpha = 0.12 } }
@@ -1360,5 +1403,5 @@ on_close = { dark = "white", light = "white" }
 
 [nevoa.palette.card]
 divider = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
-row_hover = { dark = { color = "white", alpha = 0.07 }, light = { color = "#14161E", alpha = 0.06 } }
-row_pressed = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.11 } }
+row_hover = { dark = { color = "white", alpha = 0.08 }, light = { color = "#14161E", alpha = 0.06 } }
+row_pressed = { dark = { color = "white", alpha = 0.19 }, light = { color = "#14161E", alpha = 0.15 } }
