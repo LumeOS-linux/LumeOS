@@ -326,8 +326,8 @@ fn column_cell<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column, w: f32, 
         Column::DetailedType => text_cell(item.mime.essence_str().to_string()),
         Column::OriginalLocation => text_cell(tab::item_original_location(item)),
         Column::Location => location_cell(item, &tab.location, w_text),
-        // When it changed is not known there: the date is of its deletion.
-        Column::Modified if place_of(tab) == Place::Trash => text_cell(String::new()),
+        // Not known of what is in the trash: its date is of its deletion.
+        Column::Modified if item.metadata.modified().is_none() => text_cell(String::new()),
         Column::Modified | Column::TrashedOn => {
             let rel = tab.modified.get(i).map(String::as_str).unwrap_or("");
             let full = tab.modified_full.get(i).map(String::as_str).unwrap_or("");
@@ -449,7 +449,7 @@ fn cell_text<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column) -> Option<
         Column::Permissions => Cow::Owned(tab::item_permissions(item)),
         Column::DetailedType => Cow::Borrowed(item.mime.essence_str()),
         Column::OriginalLocation => Cow::Owned(tab::item_original_location(item)),
-        Column::Modified if place_of(tab) == Place::Trash => Cow::Borrowed(""),
+        Column::Modified if item.metadata.modified().is_none() => Cow::Borrowed(""),
         Column::Modified | Column::TrashedOn => Cow::Borrowed(tab.modified.get(i).map_or("", String::as_str)),
         Column::Created => Cow::Owned(extra().map(|d| d.created.clone()).unwrap_or_default()),
         Column::Accessed | Column::Recency => Cow::Owned(extra().map(|d| d.accessed.clone()).unwrap_or_default()),
@@ -2195,13 +2195,12 @@ mod tests {
 
     #[test]
     fn the_trash_does_not_say_a_deletion_is_a_change() {
-        for (location, modified) in [(Location::Trash, ""), (Location::Path("/d".into()), "Last week")] {
-            let mut tab = drag_tab(View::List);
-            tab.location = location;
-            tab.modified[0] = "Last week".into();
-            assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::Modified).as_deref(), Some(modified));
-            assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::TrashedOn).as_deref(), Some("Last week"));
-        }
+        // Of one in the trash, as any with no date of its own; also in a search.
+        let mut tab = drag_tab(View::List);
+        tab.modified[0] = "Last week".into();
+        tab.items[0].metadata = cosmic_files::item::ItemMetadata::SimpleDir { entries: 0 };
+        assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::Modified).as_deref(), Some(""));
+        assert_eq!(cell_text(&tab, &tab.items[0], 0, Column::TrashedOn).as_deref(), Some("Last week"));
     }
 
     #[test]

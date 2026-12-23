@@ -250,7 +250,7 @@ fn info(item: &Item) -> String {
     if !item.metadata.is_dir() {
         parts.push(crate::units::size(crate::tab::item_size_key(item)));
     }
-    if let Some(modified) = crate::tab::item_modified(item) {
+    if let Some(modified) = item.metadata.modified() {
         parts.push(format!("Modified {}", crate::dates::full(modified)));
     }
     parts.join(" · ")
