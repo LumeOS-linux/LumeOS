@@ -1961,14 +1961,15 @@ fn word_in_the_bar(b: &mut Bench, of: &'static str) -> Option<Rectangle> {
 
 /// In the new look back and forward are in the window's corner, by its menu,
 /// on every page and at any width; the title begins with the page. The rest
-/// of the bar drags the window, but not an arrow that leads nowhere.
+/// of the bar is the window's, pressed twice to maximize it, but not an arrow
+/// that leads nowhere.
 #[test]
 fn back_and_forward_are_in_the_corner() {
     if !widgets::nevoa() {
         return;
     }
     let y = lume_ui::shell::window::height() / 2.0;
-    let press = |b: &mut Bench, x: f32| {
+    let press_twice = |b: &mut Bench, x: f32| {
         let at = Point::new(x, y);
         b.cursor = mouse::Cursor::Available(at);
         let _ = b.send(Event::Mouse(mouse::Event::CursorMoved { position: at }));
@@ -1976,8 +1977,8 @@ fn back_and_forward_are_in_the_corner() {
         let id = b.app.win.expect("window id");
         let mut messages = Vec::new();
         let mut ui = UserInterface::build(b.app.view_window(id), b.size, std::mem::take(&mut b.cache), &mut b.renderer);
-        let event = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
-        let _ = ui.update(&[event], b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
+        let twice = [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased, mouse::Event::ButtonPressed].map(|e| Event::Mouse(e(mouse::Button::Left)));
+        let _ = ui.update(&twice, b.cursor, &mut b.renderer, &mut clipboard::Null, &mut messages);
         b.cache = ui.into_cache();
         messages
     };
@@ -1992,18 +1993,18 @@ fn back_and_forward_are_in_the_corner() {
                 let _ = b.draw();
                 let case = format!("{section:?} {width} {lit}");
                 for (x, forward) in [(54.5, false), (83.5, false), (86.5, true), (115.5, true)] {
-                    let said = press(&mut b, x);
+                    let said = press_twice(&mut b, x);
                     match (lit, forward) {
-                        (true, false) => assert!(matches!(said[..], [Message::Back]), "{case} {x}: {said:?}"),
-                        (true, true) => assert!(matches!(said[..], [Message::Forward]), "{case} {x}: {said:?}"),
+                        (true, false) => assert!(matches!(said[..], [Message::Back, Message::Back]), "{case} {x}: {said:?}"),
+                        (true, true) => assert!(matches!(said[..], [Message::Forward, Message::Forward]), "{case} {x}: {said:?}"),
                         _ => assert!(said.is_empty(), "{case} {x}: {said:?}"),
                     }
                 }
                 let title = word_in_the_bar(&mut b, first).expect("the title");
                 assert!((title.x - 274.0).abs() < 0.6, "{case}: {title:?}");
             }
-            let between = press(&mut b, 200.0);
-            assert!(matches!(between[..], [Message::Drag]), "{section:?} {width}: {between:?}");
+            let between = press_twice(&mut b, 200.0);
+            assert!(matches!(between[..], [Message::Lights(lume_ui::lights::Event::Press(lume_ui::lights::Light::Zoom))]), "{section:?} {width}: {between:?}");
         }
     }
 }
