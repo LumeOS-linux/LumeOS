@@ -490,13 +490,19 @@ impl Surface for Overview {
             let linked = (at > 0 && ov::edge_linked(&desk, col.index, at - 1)) || ov::edge_linked(&desk, col.index, at);
             (linked && !ov::column_shown(&input, col)).then_some(col.index)
         });
+        let state = |col: &ov::Column| {
+            if ov::column_linked(&desk, col.index) && ov::column_shown(&input, col) {
+                Column::Shown
+            } else if preview_col == Some(col.index) {
+                Column::Coming
+            } else {
+                Column::Apart
+            }
+        };
         for col in &grid.cols {
-            let current = ov::column_linked(&desk, col.index) && ov::column_shown(&input, col);
-            let preview = preview_col == Some(col.index);
-            let state = if current { Column::Shown } else if preview { Column::Coming } else { Column::Apart };
             let pad = ov::GAP;
             layers.push(
-                pin(plate(col.rect.w + 2.0 * pad, col.rect.h + 2.0 * pad, skin.column_radius(), skin.column(state)))
+                pin(plate(col.rect.w + 2.0 * pad, col.rect.h + 2.0 * pad, skin.column_radius(), skin.column(state(col))))
                     .x(col.rect.x - pad)
                     .y(col.rect.y - pad)
                     .into(),
@@ -548,8 +554,9 @@ impl Surface for Overview {
             let fill = skin.fill(plot, lit);
             let r = cell.rect;
             let empty = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
+            let column = grid.cols.iter().find(|c| cell.kind == Kind::Home && c.ids.contains(&cell.id)).map_or(Column::Apart, state);
             let inside: Element<'a, Msg> = if empty {
-                skin.say(if cell.kind == Kind::Home { "free" } else { "empty" }, false, if lit { look.fg_subtle } else { faint }).into()
+                skin.say(if cell.kind == Kind::Home { "free" } else { "empty" }, false, skin.empty(lit, column)).into()
             } else if cell.kind == Kind::Add {
                 glyph_el("add_2", 18.0, if lit { look.fg } else { faint })
             } else {

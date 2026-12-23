@@ -84,6 +84,17 @@ impl Skin {
         if self.drawn { p.control.ink_3 } else { at(p.fg_subtle.a * 0.7, p.fg_subtle) }
     }
 
+    /// What an empty box says. On the brighter card of a column in use the
+    /// fainter inks do not read (3.4:1 and 3.6:1 in the dark).
+    pub fn empty(&self, lit: bool, column: Column) -> Color {
+        let p = &self.look;
+        match (lit, column) {
+            (_, Column::Shown | Column::Coming) if self.drawn => p.fg,
+            (true, _) => p.fg_subtle,
+            _ => self.faint(),
+        }
+    }
+
     fn line(&self) -> Color {
         if self.drawn { self.look.control.line } else { self.veil(0.14) }
     }
@@ -214,7 +225,7 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lume_ui::palette::contrast;
+    use lume_ui::palette::{atop, contrast};
 
     fn skins() -> Vec<(bool, Skin, Skin)> {
         [true, false]
@@ -245,8 +256,9 @@ mod tests {
         if !tokens::now().nevoa() {
             return;
         }
-        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
-            for dark in [true, false] {
+        for dark in [true, false] {
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
                 let base = Look::new(dark, accent, 1.0);
                 for look in [base, base.with_popup_material(Some(0.86)).popup_look(if dark { 1.0 } else { 0.0 })] {
                     let skin = Skin::of(&look);
@@ -254,6 +266,33 @@ mod tests {
                         let (face, ink) = skin.badge(what);
                         let c = contrast(ink, Color { a: 1.0, ..face.fill });
                         assert!(c >= 4.5, "{what:?}, {accent:?}, dark {dark}: {c}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// At the drawing's 86 %, over a wallpaper of white under the dark sheet
+    /// and of black under the light one.
+    #[test]
+    fn drawn_an_empty_box_reads_in_a_column_in_use() {
+        // Its colours are only in a build of its own (LUME_VISUAL).
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for dark in [true, false] {
+            // The factory's, and the owner's.
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+                let look = Look::new(dark, accent, 1.0).with_popup_material(Some(0.86)).popup_look(if dark { 1.0 } else { 0.0 });
+                let skin = Skin::of(&look);
+                let under = if dark { Color::WHITE } else { Color::BLACK };
+                for column in [Column::Shown, Column::Coming] {
+                    for lit in [false, true] {
+                        let plates = [look.card.bg, skin.column(column).fill, skin.fill(Plot::Free, lit)];
+                        let ground = plates.into_iter().fold(under, |base, plate| atop(plate, base));
+                        let c = contrast(skin.empty(lit, column), ground);
+                        assert!(c >= 4.5, "{column:?}, lit {lit}, dark {dark}: {c}");
                     }
                 }
             }
