@@ -823,6 +823,16 @@ impl Tokens {
         palette::toward(self.ink, self.fg, &under, palette::SEEN)
     }
 
+    /// The palette of a button on a card of the island's own glass, and not of
+    /// a whole sheet.
+    fn on_clear_card(&self) -> Look {
+        let mut p = self.p.on_card();
+        if p.place == palette::Place::Card {
+            p.card.bg = self.shell_bg;
+        }
+        p
+    }
+
     /// Under the check of the output in use: its row, at rest and under the
     /// pointer, in the box of the outputs.
     fn output_plates(&self) -> [Color; 2] {
@@ -1039,7 +1049,9 @@ impl Face {
             true => Size::Small,
             false => Size::Normal,
         };
-        let mut b = button(self.label, t.p.on_card()).kind(kind).size(size).on_press(on_press);
+        // The symbol of what is on is seen on the island as clear as it is.
+        let p = if kind == Kind::Chosen { t.on_clear_card() } else { t.p.on_card() };
+        let mut b = button(self.label, p).kind(kind).size(size).on_press(on_press);
         if let Some(mark) = mark {
             b = b.icon(widget::icon::Handle::new(true, widget::icon::Data::Svg(mark)));
         }
@@ -4357,6 +4369,7 @@ mod tests {
     /// island, whatever the accent, and a word beside it is read.
     #[test]
     fn in_nevoa_the_island_s_accent_is_seen_as_clear_as_it_is() {
+        use lume_ui::shell::button::{Kind, Look as Plate};
         if !kit::nevoa() {
             return;
         }
@@ -4379,6 +4392,10 @@ mod tests {
                     reads(t.mark_on(&[t.accent_soft]), palette::atop(t.accent_soft, card), 3.0, "an activity's");
                     for plate in t.output_plates() {
                         reads(t.mark_on(&t.output_plates()), palette::atop(plate, card), 3.0, "an output's check");
+                    }
+                    let on = Plate::new(Kind::Chosen, &t.on_clear_card());
+                    for plate in [on.rest, on.hover, on.pressed].concat() {
+                        reads(on.icon, palette::atop(plate, card), 3.0, "the symbol of what is on");
                     }
                     // Words are in the main ink, the most there is: on a plate of
                     // the dark glass over white, a little under 4.6.
