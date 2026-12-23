@@ -435,8 +435,17 @@ mod tests {
         assert_eq!(light.card(0.0), Color::from_rgba(LIGHT_INK, LIGHT_INK, LIGHT_INK, 0.26));
         let card = dark.card(0.0);
         assert!((card.r - DARK_INK).abs() < 1e-6 && (card.a - 0.26).abs() < 1e-6);
-        assert_eq!(dark.fg(), Color::WHITE);
-        assert!((dark.fg_muted().a - 0.70).abs() < 1e-6 && (light.fg_muted().a - 0.74).abs() < 1e-6);
+        if crate::surfaces::kit::nevoa() {
+            // The palette's, whole, each of its side.
+            for (glass, dark) in [(light, false), (dark, true)] {
+                let p = side(dark);
+                assert_eq!((glass.fg(), glass.fg_muted()), (p.fg, p.fg_subtle), "dark {dark}");
+                assert_eq!((p.fg.a, p.fg_subtle.a), (1.0, 1.0));
+            }
+        } else {
+            assert_eq!(dark.fg(), Color::WHITE);
+            assert!((dark.fg_muted().a - 0.70).abs() < 1e-6 && (light.fg_muted().a - 0.74).abs() < 1e-6);
+        }
         assert!(!light.dark() && dark.dark());
         let half = IslandGlass { opacity: 0.26, tone: 0.5 };
         assert!((half.fg().r - (light.fg().r + dark.fg().r) / 2.0).abs() < 1e-6);
