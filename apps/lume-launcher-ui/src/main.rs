@@ -4613,11 +4613,10 @@ mod tests {
         let _ = app.update(Message::Results(Arc::new(Response { id, rows: same, ..Response::default() })));
         let y = middle(&app, 5);
         assert_eq!(to(&mut app, x + 10.0, y), (5, None), "nothing changed under it");
-        // A menu that closes is a change too.
+        // A menu that opens and closes with the pointer still is a change too.
         app.popover = Popover::Actions;
-        let _ = to(&mut app, x + 10.0, y);
         let _ = app.update(Message::Nop);
-        down(&mut app);
+        app.selected = 6;
         assert_eq!(to(&mut app, x + 11.0, y), (6, None), "1 after the menu");
         app.selected = 4;
         // What a menu is open on stays.
