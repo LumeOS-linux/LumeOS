@@ -421,11 +421,9 @@ impl ChooserState {
             for (idx, choice) in self.choices.iter().enumerate() {
                 if choice.options.is_empty() {
                     let checked = choice.selected.eq_ignore_ascii_case("true");
-                    choice_row = choice_row.push(
-                        widget::checkbox(checked)
-                            .label(choice.label.as_str())
-                            .on_toggle(move |on| Message::Chooser(Event::ToggleChoiceBool(idx, on))),
-                    );
+                    choice_row = choice_row.push(look::tick(checked, choice.label.as_str(), move |on| {
+                        Message::Chooser(Event::ToggleChoiceBool(idx, on))
+                    }));
                 } else {
                     let current_opt_label = choice
                         .options
@@ -866,8 +864,8 @@ fn secondary_pill<'a>(
     dark: bool,
     with_chevron: bool,
 ) -> Element<'a, Message> {
-    if look::nevoa() && !with_chevron {
-        return look::new_button(label, Act::Plain, msg);
+    if look::nevoa() {
+        return if with_chevron { look::chooser_button(label, msg) } else { look::new_button(label, Act::Plain, msg) };
     }
     let base = if dark {
         Color::from_rgba(1.0, 1.0, 1.0, 0.11)

@@ -607,6 +607,9 @@ fn symbol<'a>(s: Symbol, active: bool) -> Element<'a, Message> {
 }
 
 fn usage_bar<'a>(ratio: f32) -> Element<'a, Message> {
+    if look::nevoa() {
+        return look::progress(ratio);
+    }
     let filled = (ratio.clamp(0.0, 1.0) * 1000.0).round() as u16;
     let empty = 1000u16.saturating_sub(filled);
     let mut bar = widget::row::with_capacity(2).height(3.0).width(Length::Fill);
@@ -634,9 +637,6 @@ fn usage_bar<'a>(ratio: f32) -> Element<'a, Message> {
         .class(cosmic::style::Container::Custom(Box::new(|t: &cosmic::Theme| {
             let mut track: Color = t.cosmic().on_bg_color().into();
             track.a = 0.12;
-            if look::nevoa() {
-                track = look::palette().control.fill_2;
-            }
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(track)),
                 border: Border { radius: 1.5.into(), ..Default::default() },

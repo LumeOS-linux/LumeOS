@@ -1069,7 +1069,7 @@ impl Ops {
         let (progress, errors) = self.visible_rows();
         let (progress, errors) = if progress + errors == 0 { (1, 0) } else { (progress, errors) };
         let rows = progress + errors;
-        PANEL_CHROME_H + progress as f32 * PROGRESS_ROW_H + errors as f32 * ERROR_ROW_H + (rows - 1) as f32 * ROW_GAP
+        PANEL_CHROME_H + progress as f32 * (PROGRESS_ROW_H + look::progress_h() - 4.0) + errors as f32 * ERROR_ROW_H + (rows - 1) as f32 * ROW_GAP
     }
 
     /// The footer just gained its first row or lost its last: start its
@@ -1145,7 +1145,7 @@ impl Ops {
                         .on_press(Message::Op(Event::Cancel(id))),
                 );
             }
-            let bar = cosmic::iced::widget::progress_bar(0.0..=1.0, op.progress).girth(4.0);
+            let bar = look::progress(op.progress);
             rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
         }
         for (id, err) in &self.errors {
@@ -1221,7 +1221,7 @@ impl Ops {
         if rows.is_empty() {
             // Leaving: the finished operation's line, full.
             let ghost = self.reveal.ghost.as_deref().filter(|_| self.reveal.tween.is_some())?;
-            let bar = cosmic::iced::widget::progress_bar(0.0..=1.0, 1.0).girth(4.0);
+            let bar = look::progress(1.0);
             let top = widget::container(lume_ui::text::subheadline(ghost)).height(22.0).center_y(22.0);
             rows.push(widget::column::with_capacity(2).push(top).push(bar).spacing(4).into());
         }
@@ -1343,11 +1343,7 @@ impl Ops {
                     } else {
                         "Apply to all".to_string()
                     };
-                    ask = ask.part(
-                        widget::checkbox(apply)
-                            .label(label)
-                            .on_toggle(|v| Message::Op(Event::ReplaceApplyToAll(v))),
-                    );
+                    ask = ask.part(look::tick(apply, label, |v| Message::Op(Event::ReplaceApplyToAll(v))));
                 }
                 ask.leading(look::button("Cancel", Act::Plain, answer(ReplaceResult::Cancel)))
                     .action("Skip", Act::Plain, answer(ReplaceResult::Skip(apply)))
@@ -1516,11 +1512,7 @@ fn network_auth_card<'a>(uri: &'a str, auth: &'a MounterAuth, input_id: &widget:
         ask = ask.part(look::field(input));
     }
     if let Some(remember) = auth.remember_opt {
-        ask = ask.part(
-            widget::checkbox(remember)
-                .label("Remember password")
-                .on_toggle(|on| Message::Op(Event::AuthRemember(on))),
-        );
+        ask = ask.part(look::tick(remember, "Remember password", |on| Message::Op(Event::AuthRemember(on))));
     }
     if auth.anonymous_opt.is_some() {
         ask = ask.leading(look::aside("Connect Anonymously", Message::Op(Event::AuthAnonymous)));

@@ -141,6 +141,41 @@ fn quiet(text: widget::Text<'_, cosmic::Theme, cosmic::Renderer>) -> Element<'_,
     text.class(cosmic::style::Text::Custom(dim)).into()
 }
 
+/// A box to tick, with what it is of beside it.
+pub fn tick<'a>(checked: bool, label: impl Into<Cow<'a, str>>, message: impl Fn(bool) -> Message + 'static) -> Element<'a, Message> {
+    let label = label.into();
+    if nevoa() {
+        let mut tick = lume_ui::shell::checkbox::checkbox(checked, palette()).on_toggle(message(!checked));
+        if !label.is_empty() {
+            tick = tick.label(label);
+        }
+        return tick.view();
+    }
+    widget::checkbox(checked).label(label).on_toggle(message).into()
+}
+
+/// How far along something is, 0 to 1.
+pub fn progress<'a>(value: f32) -> Element<'a, Message> {
+    use lume_ui::shell::level;
+    if nevoa() {
+        return level::level(value, level::Kind::Accent, palette());
+    }
+    cosmic::iced::widget::progress_bar(0.0..=1.0, value).girth(4.0).into()
+}
+
+/// How tall a [`progress`] is.
+pub fn progress_h() -> f32 {
+    if nevoa() { lume_ui::tokens::now().level.height } else { 4.0 }
+}
+
+/// A button that opens a list to choose from, with the mark of one.
+pub fn chooser_button<'a>(label: String, message: Option<Message>) -> Element<'a, Message> {
+    const MARK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path fill="none" stroke="#2e3436" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg>"##;
+    let mut mark = widget::icon::from_svg_bytes(MARK);
+    mark.symbolic = true;
+    shell_button(label, palette()).trailing(mark).on_press_maybe(message).view()
+}
+
 /// A plate inside a dialog, with what it is about.
 pub fn plate<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     use cosmic::iced::{Background, Border};
