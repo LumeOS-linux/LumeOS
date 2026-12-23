@@ -2151,9 +2151,11 @@ impl Application for Launcher {
                         _ => None,
                     };
                     if let Some(mode) = mode {
-                        // The field has typed the digit too, if that is what the
-                        // last change did and nothing was written since.
-                        if let Some((before, after)) = self.typed.take()
+                        // The field has typed the digit too, if it took the key,
+                        // that is what the last change did and nothing was
+                        // written since.
+                        if status == event::Status::Captured
+                            && let Some((before, after)) = self.typed.take()
                             && after == self.query
                             && is_typed(&before, &after, c)
                         {
@@ -4748,6 +4750,13 @@ mod tests {
             assert_eq!((app.mode, app.query.as_str()), (mode, "gar3"));
         }
         assert!(!should_forward_captured_key(&keyboard::Key::Character("3".into()), keyboard::Modifiers::empty()));
+
+        // Its own, with the field out of focus by then: it stays.
+        let mut app = launcher_of(Mode::Files, Vec::new());
+        write(&mut app, "gar");
+        write(&mut app, "gar3");
+        let _ = app.update(Message::Key(keyboard::Key::Character("3".into()), alt, event::Status::Ignored));
+        assert_eq!((app.mode, app.query.as_str()), (Mode::Running, "gar3"));
 
         // Not taken by the field: nothing was typed.
         let mut app = launcher_of(Mode::Apps, Vec::new());
