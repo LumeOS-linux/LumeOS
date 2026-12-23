@@ -62,6 +62,7 @@ pub struct TilePaint {
     pub icon_shadow: Option<Color>,
     /// The ring of a merge target.
     pub ring: Color,
+    pub ring_edge: Color,
 }
 
 /// What the tile has to do with a folder that is open.
@@ -401,7 +402,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Tile<'_> {
                             border: Border {
                                 radius: (corner + RING_OUTSET * 0.5).into(),
                                 width: 2.0,
-                                color: Color::WHITE.scale_alpha(0.85 * merge),
+                                color: self.paint.ring_edge.scale_alpha(merge),
                             },
                             ..Default::default()
                         },

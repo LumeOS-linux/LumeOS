@@ -4,17 +4,22 @@
 //! comes from. Every value is a token's or a component's.
 
 use cosmic::Element;
-use cosmic::iced::{Alignment, Color, Shadow};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::widget::{column, row};
+use cosmic::iced::{Alignment, Color, Length, Shadow};
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::launchpad::LaunchpadSortMode;
-use lume_ui::palette::Palette;
-use lume_ui::shell::{button, field, segmented};
-use lume_ui::text::Style;
+use lume_ui::palette::{FrameColors, Palette, Place, atop};
+use lume_ui::shell::{button, dialog, field, menu, segmented, sheet};
+use lume_ui::text::{self, Style};
 use lume_ui::tokens;
+
+use crate::folder::CardGlass;
 
 use crate::pager::{ChevronPaint, DotsPaint};
 use crate::stage::{Plate, VeilPaint};
-use crate::{ICON_CLOSE, ICON_SEARCH, Look, Message, SEARCH_INPUT_ID, SortLabelExt, tinted};
+use crate::{ContextMenu, ICON_CLOSE, ICON_SEARCH, Look, MENU_W, Message, SEARCH_INPUT_ID, SortLabelExt, tinted};
 
 /// The one place that asks.
 pub fn is_on() -> bool {
@@ -42,15 +47,15 @@ pub fn look(base: Look, p: &Palette) -> Look {
         tile_selected_edge: if p.dark { c.chosen_line } else { Color::TRANSPARENT },
         tile_fallback_bg: c.fill_2,
         icon_shadow: c.shadow,
-        folder_tile_bg: p.plate,
+        folder_tile_bg: if base.is_glass() { p.sheet.card } else { p.sheet.card_solid },
         folder_tile_edge: Color::TRANSPARENT,
-        folder_modal_bg: p.card.bg,
-        folder_modal_edge: p.card.edge,
-        menu_bg: p.card.bg,
-        menu_edge: p.card.edge,
+        folder_modal_bg: ground(p),
+        folder_modal_edge: p.sheet.line,
+        menu_bg: ground(p),
+        menu_edge: p.sheet.line,
         menu_plate: c.hover,
         menu_divider: p.separator,
-        modal_shadow: p.card.shadow,
+        modal_shadow: p.sheet.shadow,
         danger: p.danger,
         ..base
     }
@@ -58,7 +63,8 @@ pub fn look(base: Look, p: &Palette) -> Look {
 
 /// The veil is a sheet as the others, the same from top to bottom.
 pub fn veil(p: &Palette, is_glass: bool) -> VeilPaint {
-    let sheet = if is_glass { p.card.bg } else { Color { a: 1.0, ..p.card.bg } };
+    let gray = tokens::now().popup_glass.gray.get(p.dark) / 255.0;
+    let sheet = if is_glass { Color::from_rgba(gray, gray, gray, p.card.bg.a) } else { p.sheet.solid };
     VeilPaint { top: sheet, middle: sheet, bottom: sheet }
 }
 
@@ -69,14 +75,13 @@ pub fn label_line() -> f32 {
 }
 
 pub fn tile_radius() -> f32 {
-    tokens::now().card.radius
+    tokens::now().sheet.card_radius
 }
 
-/// A closed folder's plate casts what a control does.
-pub fn folder_plate(look: Look, plate: Plate) -> Plate {
-    let t = &tokens::now().control;
-    let shadow = Shadow { color: look.icon_shadow, offset: [0.0, t.shadow_y].into(), blur_radius: t.shadow_blur };
-    Plate { shadow, ..plate }
+/// A closed folder casts what a card does.
+pub fn folder_plate(plate: Plate) -> Plate {
+    let t = &tokens::now().sheet;
+    Plate { shadow: cast(t.card_shadow_y, t.card_shadow_blur, plate.shadow.color), ..plate }
 }
 
 pub fn dots(p: &Palette) -> DotsPaint {
@@ -87,7 +92,6 @@ pub fn dots(p: &Palette) -> DotsPaint {
 pub fn chevron(p: &Palette) -> ChevronPaint {
     let set = tokens::now();
     let (look, m) = (button::Look::new(button::Kind::Neutral, p), button::Size::Large.measures(set));
-    let shadow = |y: f32, blur: f32, color: Color| Shadow { color, offset: [0.0, y].into(), blur_radius: blur };
     let t = &set.control;
     ChevronPaint {
         side: m.height,
@@ -97,7 +101,7 @@ pub fn chevron(p: &Palette) -> ChevronPaint {
         hover: look.hover,
         pressed: look.pressed,
         ink: look.ink,
-        shadows: [shadow(t.shadow_y, t.shadow_blur, p.control.shadow), shadow(t.contact_y, t.contact_blur, p.control.contact)],
+        shadows: [cast(t.shadow_y, t.shadow_blur, p.control.shadow), cast(t.contact_y, t.contact_blur, p.control.contact)],
         faint: None,
     }
 }
@@ -133,4 +137,91 @@ pub fn top_bar<'a>(
         }
     }
     bar
+}
+
+/// What a card is made of on `p`: glass behind it, or solid.
+fn ground(p: &Palette) -> Color {
+    if p.place == Place::Solid { p.sheet.solid } else { p.card.bg }
+}
+
+fn cast(y: f32, blur: f32, color: Color) -> Shadow {
+    Shadow { color, offset: [0.0, y].into(), blur_radius: blur }
+}
+
+/// The look of the open folder on `p`, and its frame: the line and the two
+/// shadows of every sheet.
+pub fn cards(base: Look, p: &Palette) -> (Look, CardGlass) {
+    let (t, bg) = (&tokens::now().sheet, ground(p));
+    let frame = FrameColors { outer: atop(p.sheet.line, bg), inner: bg };
+    let contact = [cast(t.shadow_y, t.shadow_blur, p.sheet.shadow), cast(t.contact_y, t.contact_blur, p.sheet.contact)];
+    (look(base, p), CardGlass { frame, contact })
+}
+
+/// The menu of an app or of a folder.
+pub fn menu<'a>(of: &'a ContextMenu, p: Palette) -> menu::Menu<'a, Message> {
+    let mut lines = Vec::with_capacity(of.entries.len() + 2);
+    for entry in &of.entries {
+        if entry.separator_before {
+            lines.push(menu::separator());
+        }
+        let item = menu::item(entry.label.as_str(), Message::RunContextAction(entry.action.clone()));
+        lines.push(if entry.danger { item.closes() } else { item }.into());
+    }
+    menu::menu(lines, p).width(MENU_W).tall()
+}
+
+/// A folder's name while it is being typed.
+pub fn name_field<'a>(input: impl Into<Element<'a, Message>>, width: f32, p: Palette) -> Element<'a, Message> {
+    container(field::well(input, field::WellState::Focused, p)).width(width).into()
+}
+
+/// `content` in the middle of the screen, dimmed; a press outside sends `close`.
+fn over_all<'a>(content: Element<'a, Message>, width: f32, close: Message, p: Palette) -> Element<'a, Message> {
+    let card = sheet::sheet(p, |_| content).padding(tokens::now().dialog.pad).width(width);
+    dialog::scrim(mouse_area(card.view()).on_press(Message::Nop), Some(close), p)
+}
+
+/// What App Info says of an app.
+pub struct Info<'a> {
+    pub icon: Element<'a, Message>,
+    pub name: &'a str,
+    pub sub: &'a str,
+    pub lines: [(&'static str, String); 4],
+    /// Its `.desktop`, when it has one.
+    pub file: Option<String>,
+}
+
+pub fn app_info<'a>(info: Info<'a>, p: Palette) -> Element<'a, Message> {
+    let color = |c: Color| cosmic::style::Text::Color(c);
+    let mut names = column![text::emphasized(info.name, Style::Title2).class(color(p.fg))].spacing(4);
+    if !info.sub.is_empty() {
+        names = names.push(text::callout(info.sub).class(color(p.fg_subtle)));
+    }
+    let mut all = column![row![info.icon, names].spacing(16).align_y(Alignment::Center)].spacing(14);
+    for (name, value) in info.lines {
+        let value = text::callout(value).class(color(p.fg)).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+        all = all.push(row![text::callout(name).class(color(p.fg_subtle)).width(104.0), value].spacing(10));
+    }
+    let mut foot = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(file) = info.file {
+        foot = foot
+            .push(button::button("Copy .desktop Path", p).on_press(Message::CopyText(file.clone())).view())
+            .push(button::button("Show File", p).on_press(Message::RevealDesktopFile(file)).view());
+    }
+    let done = button::button("Done", p).kind(button::Kind::Primary).strong().on_press(Message::CloseAppInfo).view();
+    all = all.push(foot.push(widget::Space::new().width(Length::Fill)).push(done));
+    over_all(all.into(), 460.0, Message::CloseAppInfo, p)
+}
+
+/// The apps that are hidden: the icon, the name and the id of each.
+pub fn hidden<'a>(apps: Vec<(Element<'a, Message>, &'a str, String)>, p: Palette) -> Element<'a, Message> {
+    let ink = cosmic::style::Text::Color(p.fg);
+    let rows = apps.into_iter().map(|(icon, name, id)| {
+        let name = text::body(name).class(ink).wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+        let restore = button::button("Restore", p).size(button::Size::Small).on_press(Message::UnhideApp(id)).view();
+        row![icon, name.width(Length::Fill), restore].spacing(10).align_y(Alignment::Center).into()
+    });
+    let title = text::emphasized("Hidden Applications", Style::Title3).class(ink);
+    let all = column![title, cosmic::iced::widget::Column::with_children(rows).spacing(8)].spacing(14);
+    over_all(all.into(), 380.0, Message::ToggleHiddenSheet, p)
 }

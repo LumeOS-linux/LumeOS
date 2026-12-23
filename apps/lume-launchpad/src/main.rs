@@ -97,7 +97,9 @@ const NAMESPACE: &str = "lume_launchpad";
 const PART: &str = "lume_launchpad/part";
 /// The context menu's width and corners.
 const MENU_W: f32 = 216.0;
-const MENU_RADIUS: f32 = 14.0;
+fn menu_radius() -> f32 {
+    if nevoa::is_on() { lume_ui::tokens::now().menu.card_radius } else { 14.0 }
+}
 const PINCH_DISMISS_THRESHOLD: f32 = 0.18;
 
 static SEARCH_INPUT_ID: std::sync::LazyLock<widget::Id> =
@@ -272,7 +274,8 @@ impl Look {
             selected: self.tile_selected,
             selected_edge: self.tile_selected_edge,
             icon_shadow: picture.then_some(self.icon_shadow),
-            ring: Color { a: 0.42, ..self.accent },
+            ring: if nevoa::is_on() { self.tile_selected } else { Color { a: 0.42, ..self.accent } },
+            ring_edge: if nevoa::is_on() { self.accent } else { Color::from_rgba(1.0, 1.0, 1.0, 0.85) },
         }
     }
 
@@ -1651,8 +1654,8 @@ impl Launchpad {
             .open_folder
             .as_ref()
             .filter(|f| f.motion.is_at_rest())
-            .map(|_| (self.folder_card(), folder::CARD_RADIUS));
-        let menu = self.context_menu.as_ref().map(|menu| (self.context_menu_rect(menu), MENU_RADIUS));
+            .map(|_| (self.folder_card(), folder::card_radius()));
+        let menu = self.context_menu.as_ref().map(|menu| (self.context_menu_rect(menu), menu_radius()));
         let scale = self.monitor.scale;
         folder.into_iter().chain(menu).map(|(card, radius)| PartCard::of(card, radius, scale)).collect()
     }
@@ -1705,6 +1708,10 @@ impl Launchpad {
     /// The look of the cards of the popups' material, and their glass, at
     /// the part's tone; None while they are not of it.
     fn part_look(&self, look: Look) -> Option<(Look, folder::CardGlass)> {
+        if nevoa::is_on() {
+            // Solid ones are framed as those of glass.
+            return Some(nevoa::cards(look, &self.card_palette()));
+        }
         if !self.part {
             return None;
         }
@@ -1713,9 +1720,16 @@ impl Launchpad {
         Some((look.on_material(&p), folder::CardGlass { frame: p.card.frame, contact: g.contact }))
     }
 
+    /// The palette of the folder's card and of the menu: over glass where
+    /// lume-comp gives it, else solid.
+    fn card_palette(&self) -> lume_ui::palette::Palette {
+        let part = self.part.then(|| lume_ui::tone::look_for(PART, &self.palette)).flatten();
+        part.filter(|p| p.glass.is_some()).unwrap_or(self.palette)
+    }
+
     /// Where the context menu's card is.
     fn context_menu_rect(&self, menu: &ContextMenu) -> Rectangle {
-        let total_h = context_menu_height(menu);
+        let total_h = if nevoa::is_on() { nevoa::menu(menu, self.palette).height() } else { context_menu_height(menu) };
         let x = menu.position.x.clamp(12.0, (self.monitor.width - MENU_W - 12.0).max(12.0));
         let y = menu.position.y.clamp(12.0, (self.monitor.height - total_h - 12.0).max(12.0));
         let card = Rectangle::new(Point::new(x, y), Size::new(MENU_W, total_h));
@@ -2906,6 +2920,7 @@ impl Launchpad {
             &self.by_id,
             &self.icons,
             look,
+            self.card_palette(),
             glass,
             holes,
         )
@@ -2919,9 +2934,17 @@ impl Launchpad {
         look: Look,
         part: Option<(Look, folder::CardGlass)>,
     ) -> Element<'a, Message> {
+        let Rectangle { x, y, width: menu_w, height: total_h } = self.context_menu_rect(menu);
+        let dismiss_backdrop = mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+            // Not `None`: the tiles under it do not see the pointer.
+            .interaction(mouse::Interaction::Idle)
+            .on_press(Message::CloseContextMenu);
+        if nevoa::is_on() {
+            let card = mouse_area(nevoa::menu(menu, self.card_palette()).view()).on_press(Message::Nop);
+            return stack![dismiss_backdrop, pin(card).x(x).y(y)].width(Length::Fill).height(Length::Fill).into();
+        }
         let glass = part.map(|(_, glass)| glass);
         let look = part.map_or(look, |(look, _)| look);
-        let Rectangle { x, y, width: menu_w, height: total_h } = self.context_menu_rect(menu);
         let now = Instant::now();
 
         let mut rows_col = column![].spacing(0.0);
@@ -2985,7 +3008,7 @@ impl Launchpad {
             Some(glass) => lume_ui::frame::framed(
                 container(body).width(menu_w).height(total_h),
                 bg,
-                MENU_RADIUS,
+                menu_radius(),
                 glass.frame,
                 glass.contact[0],
             )
@@ -2996,22 +3019,13 @@ impl Launchpad {
                 .height(total_h)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(bg.into()),
-                    border: Border { radius: MENU_RADIUS.into(), width: 1.0, color: edge },
+                    border: Border { radius: menu_radius().into(), width: 1.0, color: edge },
                     shadow: Shadow { color: sh, offset: Vector::new(0.0, 14.0), blur_radius: 30.0 },
                     ..Default::default()
                 })))
                 .into(),
         };
         let card = mouse_area(card).on_press(Message::Nop);
-
-        let dismiss_backdrop = mouse_area(
-            container(widget::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        // Not `None`: the tiles under it do not see the pointer.
-        .interaction(mouse::Interaction::Idle)
-        .on_press(Message::CloseContextMenu);
 
         stack![dismiss_backdrop, pin(card).x(x).y(y)]
             .width(Length::Fill)
@@ -3032,6 +3046,17 @@ impl Launchpad {
             .filter(|s| !s.is_empty())
             .unwrap_or("—");
 
+        if nevoa::is_on() {
+            let lines = [
+                ("Desktop ID", app_id.to_string()),
+                ("Category", cat.to_string()),
+                ("WM Class", wm.to_string()),
+                ("Desktop File", desktop.to_string()),
+            ];
+            let file = app.map(|a| a.desktop_file.clone()).filter(|file| !file.is_empty());
+            let icon = self.app_icon_view(app, app_id, 64.0, look);
+            return nevoa::app_info(nevoa::Info { icon, name, sub, lines, file }, self.palette);
+        }
         let icon_shadow = look.icon_shadow;
         let icon = container(self.app_icon_view(app, app_id, 64.0, look)).class(cosmic::style::Container::Custom(
             Box::new(move |_| container::Style {
@@ -3174,6 +3199,13 @@ impl Launchpad {
     }
 
     fn hidden_sheet_view<'a>(&'a self, look: Look) -> Element<'a, Message> {
+        if nevoa::is_on() {
+            let apps = self.store.hidden.iter().map(|id| {
+                let app = self.by_id.get(id);
+                (folder::mini_app_icon(app, id, 28.0, &self.icons, look), app.map_or(id.as_str(), |a| a.name.as_str()), id.clone())
+            });
+            return nevoa::hidden(apps.collect(), self.palette);
+        }
         let mut items_col = column![].spacing(6.0);
         for id in &self.store.hidden {
             let name = self.by_id.get(id).map(|a| a.name.as_str()).unwrap_or(id.as_str());
@@ -3392,7 +3424,7 @@ mod tests {
 
         app.open_folder = Some(folder(FolderMotion::open(false)));
         let scale = app.monitor.scale;
-        let card = PartCard::of(app.folder_card(), folder::CARD_RADIUS, scale);
+        let card = PartCard::of(app.folder_card(), folder::card_radius(), scale);
         let part = stage::material_region(&[card], scale);
         assert!(!part.is_empty());
         assert_eq!(app.material_region(), part);
@@ -3411,7 +3443,7 @@ mod tests {
         app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: vec![entry] });
         let menu = app.context_menu_rect(app.context_menu.as_ref().unwrap());
         let _ = app.sync_material();
-        let both = stage::material_region(&[card, PartCard::of(menu, MENU_RADIUS, scale)], scale);
+        let both = stage::material_region(&[card, PartCard::of(menu, menu_radius(), scale)], scale);
         assert_eq!(app.material, both);
         for hover in [Some(0), None, Some(0)] {
             let _ = app.update(Message::ContextHover(hover));

@@ -240,11 +240,13 @@ fn closed_plate(look: Look) -> Plate {
         edge: look.folder_tile_edge,
         shadow: Shadow { color: look.icon_shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 },
     };
-    if nevoa::is_on() { nevoa::folder_plate(look, today) } else { today }
+    if nevoa::is_on() { nevoa::folder_plate(today) } else { today }
 }
 
 /// The open card's corners.
-pub const CARD_RADIUS: f32 = 30.0;
+pub fn card_radius() -> f32 {
+    if nevoa::is_on() { lume_ui::tokens::now().sheet.radius } else { 30.0 }
+}
 
 /// The open card of the popups' material: its frame, and its two contact
 /// shadows (`PopupGlass::contact`).
@@ -268,11 +270,13 @@ pub fn open_folder_modal<'a>(
     by_id: &'a HashMap<String, AppRow>,
     icons: &'a IconCache,
     look: Look,
+    palette: lume_ui::palette::Palette,
     glass: Option<CardGlass>,
     holes: Vec<crate::stage::PartCard>,
 ) -> Element<'a, Message> {
     let modal_w = bounds.width;
     let modal_h = bounds.height;
+    let new = nevoa::is_on();
 
     // ── Title bar (inline rename on click in Custom mode) ───────────────────
     let title_el: Element<'a, Message> = if folder.editing_name && !folder.read_only {
@@ -284,7 +288,7 @@ pub fn open_folder_modal<'a>(
             .width(Length::Fixed((modal_w - 96.0).max(200.0)));
         let pill_bg = look.search_bg;
         let pill_edge = look.accent;
-        container(input)
+        if new { nevoa::name_field(input, modal_w - 96.0, palette) } else { container(input)
             .padding([6.0, 14.0])
             .align_x(Alignment::Center)
             .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -292,7 +296,7 @@ pub fn open_folder_modal<'a>(
                 border: Border { radius: 12.0.into(), width: 1.5, color: pill_edge },
                 ..Default::default()
             })))
-            .into()
+            .into() }
     } else {
         let heading = lume_ui::text::styled(folder.name.as_str(), lume_ui::text::Style::Title1, true)
             .class(cosmic::style::Text::Color(look.fg))
@@ -338,7 +342,7 @@ pub fn open_folder_modal<'a>(
                     .align_x(Horizontal::Center)
                     .wrapping(Wrapping::WordOrGlyph)
                     .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
-                    .width(Length::Fixed((cell_w - 10.0).max(40.0)));
+                    .width(Length::Fixed((cell_w - if new { 14.0 } else { 10.0 }).max(40.0)));
                 let in_folder = (!folder.read_only).then(|| folder.folder_id.clone());
                 let tile = Tile::new(
                     icon,
@@ -366,23 +370,26 @@ pub fn open_folder_modal<'a>(
     // ── Mini page dots when folder holds > 12 apps ──────────────────────────
     let pages = folder.page_count();
     let dots: Element<'a, Message> = if pages > 1 {
-        let mut dot_row = row![].spacing(6.0).align_y(Alignment::Center);
+        let (dot, long, apart) = if new { (6.0, 22.0, 10.0) } else { (7.0, 18.0, 6.0) };
+        let mut dot_row = row![].spacing(if new { apart - 6.0 } else { apart }).align_y(Alignment::Center);
         for p in 0..pages {
             let active = p == folder.page;
             let fill = if active {
                 look.fg
+            } else if new {
+                palette.control.ink_3
             } else {
                 Color { a: 0.30, ..look.fg }
             };
-            let w = if active { 18.0 } else { 7.0 };
-            let dot = mouse_area(
+            let w = if active { long } else { dot };
+            let spot = mouse_area(
                 container(
                     container(widget::Space::new())
                         .width(w)
-                        .height(7.0)
+                        .height(dot)
                         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                             background: Some(fill.into()),
-                            border: Border { radius: 3.5.into(), ..Default::default() },
+                            border: Border { radius: (dot / 2.0).into(), ..Default::default() },
                             ..Default::default()
                         }))),
                 )
@@ -390,7 +397,7 @@ pub fn open_folder_modal<'a>(
             )
             .interaction(mouse::Interaction::Pointer)
             .on_press(Message::FolderSetPage(p));
-            dot_row = dot_row.push(dot);
+            dot_row = dot_row.push(spot);
         }
         container(dot_row)
             .width(Length::Fill)
@@ -405,18 +412,22 @@ pub fn open_folder_modal<'a>(
     // The title and the dots keep their size and fade in with the card; the
     // glass itself and the veil are the stage's.
     let piece = |content: Element<'a, Message>| StagePiece::new(content, Rc::clone(&folder.motion));
+    let title = container(piece(title_el)).width(Length::Fill).align_x(Alignment::Center);
+    let title = if new {
+        // The apps begin 70 under the card's edge, whatever the name's box takes.
+        container(title.height(58.0).align_y(Alignment::Center)).padding(Padding { top: 8.0, bottom: 4.0, ..Padding::ZERO })
+    } else {
+        title.padding(Padding { top: 20.0, right: 20.0, bottom: 8.0, left: 20.0 })
+    };
     let content = container(
         column![
-            container(piece(title_el))
-                .width(Length::Fill)
-                .padding(Padding { top: 20.0, right: 20.0, bottom: 8.0, left: 20.0 })
-                .align_x(Alignment::Center),
+            title,
             container(rows_col)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding([0.0, pad_x])
                 .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
+                .align_y(if new { Alignment::Start } else { Alignment::Center }),
             piece(dots),
             widget::Space::new().height(10.0),
         ]
@@ -426,7 +437,9 @@ pub fn open_folder_modal<'a>(
     .height(modal_h);
 
     let paint = StagePaint {
-        veil: if look.dark {
+        veil: if new {
+            palette.sheet.scrim
+        } else if look.dark {
             Color::from_rgba(0.0, 0.0, 0.0, 0.36)
         } else {
             Color::from_rgba(0.04, 0.06, 0.10, 0.22)
@@ -440,7 +453,7 @@ pub fn open_folder_modal<'a>(
                 None => Shadow { color: look.modal_shadow, offset: Vector::new(0.0, 22.0), blur_radius: 48.0 },
             },
         },
-        card_radius: CARD_RADIUS,
+        card_radius: card_radius(),
         glass: glass.map(|g| (g.frame, g.contact[1])),
     };
     FolderStage::new(content, Rc::clone(&folder.motion), bounds, paint).holes(holes).into()
