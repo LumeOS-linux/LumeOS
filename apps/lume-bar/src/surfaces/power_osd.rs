@@ -143,7 +143,8 @@ impl PlateOf {
             PlateOf::Rest | PlateOf::Chosen => look.rest,
         };
         let plate = button::raised(set, p, ends);
-        if self == PlateOf::Off { Relief { shadows: Default::default(), ..plate } } else { plate }
+        // Off, it has the button's hairline where there is no glass under it.
+        if self == PlateOf::Off { Relief { fill: plate.fill, ..button::around_off(set, p) } } else { plate }
     }
 }
 
@@ -601,6 +602,12 @@ mod tests {
         let off = relief(PlateOf::Off);
         assert!((off.fill[0].a - neutral.rest[0].a * set.control.disabled).abs() < 1e-6);
         assert_eq!(off.shadows, <[cosmic::iced::Shadow; 2]>::default());
+        // and has an off button's line, which the new look draws where there is no glass
+        let solid = Look { glass: None, ..p };
+        let bare = PlateOf::Off.relief(set, &solid);
+        assert_eq!(bare.wire, button::around_off(set, &solid).wire);
+        assert_eq!(bare.wire.a > 0.0, set.nevoa());
+        assert_eq!(bare.fill, off.fill);
         assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
     }
 
