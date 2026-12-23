@@ -458,6 +458,8 @@ mod tests {
         let (w, needs) = (card_w(), beside("Task Manager…", "Ctrl+Shift+Esc"));
         if kit::nevoa() {
             assert!(w >= needs, "{w} for {needs}");
+            // At the size as built a longer name does not widen it unseen.
+            assert!(w == 276.0 || lume_ui::text::scale() > 1.0, "{w}");
         } else {
             assert_eq!(w, CARD_W);
         }

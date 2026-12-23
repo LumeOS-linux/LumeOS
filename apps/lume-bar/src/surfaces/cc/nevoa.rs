@@ -445,7 +445,8 @@ mod tests {
             // Two lines hold it where its widest word fits on one, and it is under two of them.
             let width = |s: &str| kit::text_width(s, lume_ui::text::px(11.0), cosmic::font::bold());
             assert!(id.title().split(' ').all(|word| width(word) <= room), "{:?} in {room}", id.title());
-            assert!(width(id.title()) <= 1.9 * room, "{:?} in {room}", id.title());
+            // At the size as built, on one.
+            assert!(width(id.title()) <= if large { 1.9 * room } else { room }, "{:?} in {room}", id.title());
         }
     }
 
