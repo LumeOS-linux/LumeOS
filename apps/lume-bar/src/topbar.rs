@@ -564,6 +564,8 @@ pub struct Ctx<'a> {
     pub look: Look,
     /// The ink of a sign on the bar that is off.
     pub off: Color,
+    /// The accent, as a sign on the bar is seen in it.
+    pub mark: Color,
     /// How faint a text on the bar can be (`kit::no_fainter`); 0 but over the
     /// wallpaper, in the new look.
     pub least: f32,
@@ -952,7 +954,8 @@ impl Topbar {
     pub fn rebuild_glyphs(&mut self, s: &Ctx<'_>) {
         let level = if s.sv.audio.muted { 0.0 } else { s.sv.audio.volume.clamp(0.0, 1.0) };
         self.speaker = glyphs::speaker(level, s.look.fg);
-        self.battery = glyphs::battery(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, pill_knockout(&s.look));
+        let low = surfaces::kit::nevoa().then_some(s.look.danger);
+        self.battery = glyphs::battery_in(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, low);
         self.cc = glyphs::control_center(14.0, s.look.fg);
     }
 
@@ -1653,11 +1656,12 @@ impl Topbar {
                 // (`Edge::Soft`), which lume-comp draws on the island too, so
                 // that the island and its orbs have the same edge.
                 // The new look has no light along an edge: the line alone.
-                Some(_) if new_look => lume_ui::frame::framed(
+                Some(g) if new_look => lume_ui::frame::framed(
                     laid,
                     bg,
                     orb_h / 2.0,
-                    lume_ui::palette::FrameColors { outer: orb_edge, inner: Color::TRANSPARENT },
+                    // Laid on the orb by the frame: not the edge, that is so already.
+                    lume_ui::palette::FrameColors::line(if is_dragged { orb_edge } else { g.line() }),
                     pill_shadow,
                 )
                 .into(),
@@ -3792,6 +3796,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The island's pill is a sheet of its own, in the theme's ink: the plates
+    /// and the inks of what is right on the bar (`Ctx::look`) are not its.
+    #[test]
+    fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
+        let code = include_str!("topbar.rs");
+        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        assert!(pill.contains("let pill_look = s.base_look;"));
+        for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
+            assert!(!pill.contains(of_the_bar), "{of_the_bar}");
+        }
+    }
 
     /// One build of the pill: what plays, whether anything else is to show,
     /// and what the bar then shows (the order of `dynamic_island`: a

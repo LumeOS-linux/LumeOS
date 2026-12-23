@@ -199,7 +199,7 @@ impl Topbar {
                             .into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
                         None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
-                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
+                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), letter_ink(&look, act)))
                             .center(APP_ICON)
                             .into(),
                     };
@@ -292,7 +292,7 @@ impl Topbar {
                         Some(Some(AppIcon::Raster(h))) => image(h.clone()).width(APP_ICON).height(APP_ICON).opacity(icon_opacity(act)).into(),
                         // Still being drawn (Topbar::sync_icons): its place, no letter flashing by.
                         None => widget::Space::new().width(APP_ICON).height(APP_ICON).into(),
-                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), look.fg_subtle))
+                        Some(None) => container(label(c.class.chars().next().unwrap_or('?').to_uppercase().to_string(), letter_ink(&look, act)))
                             .center(APP_ICON)
                             .into(),
                     };
@@ -365,6 +365,12 @@ fn active_ink(look: &Look) -> Color {
         (false, true) => Color::WHITE,
         (false, false) => Color::from_rgb8(0x14, 0x17, 0x1F),
     }
+}
+
+/// The letter of an app with no icon, `act` of the way to being on the desk in
+/// use: its plate is measured for the ink alone, so there it is in it.
+fn letter_ink(look: &Look, act: f32) -> Color {
+    if kit::nevoa() { mix(look.fg_subtle, look.fg, act.clamp(0.0, 1.0)) } else { look.fg_subtle }
 }
 
 /// A desk's icons, `act` of the way to being the one in use: in the new look
@@ -504,6 +510,15 @@ mod tests {
 
     fn client(address: &str, class: &str, focus: i32) -> Client {
         Client { address: address.into(), class: class.into(), focus_history_id: focus, mapped: true, ..Default::default() }
+    }
+
+    /// On the desk in use the letter is in the ink its plate is measured for,
+    /// and at rest, and in today's look, as faint as it was.
+    #[test]
+    fn the_letter_of_an_app_reads_on_the_desk_in_use() {
+        let look = Look::new(true, Color::BLACK, 1.0);
+        assert_eq!(letter_ink(&look, 0.0), look.fg_subtle);
+        assert_eq!(letter_ink(&look, 1.0), if kit::nevoa() { look.fg } else { look.fg_subtle });
     }
 
     #[test]

@@ -92,7 +92,7 @@ fn look(set: &Set, p: &Palette, state: State) -> Appearance {
         border_width,
         border_color,
         label_color: shown(p.fg),
-        placeholder_color: written(p.fg_subtle),
+        placeholder_color: written(p.subtle_on(c.fill)),
         selected_text_color: c.on_accent,
         icon_color: Some(written(p.fg)),
         text_color: Some(written(p.fg)),

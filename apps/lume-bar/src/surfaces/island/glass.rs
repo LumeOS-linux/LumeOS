@@ -245,9 +245,14 @@ impl IslandGlass {
     /// itself it would show black or coloured on the glass.
     pub(crate) fn rim(&self) -> Color {
         if crate::surfaces::kit::nevoa() {
-            return lume_ui::palette::atop(self.of(|p| p.sheet.line), self.card(0.0));
+            return lume_ui::palette::atop(self.line(), self.card(0.0));
         }
         Color::from_rgba(1.0, 1.0, 1.0, 0.34 + (0.22 - 0.34) * self.tone)
+    }
+
+    /// The new look's line by itself, for a frame that lays it on its panel.
+    pub(crate) fn line(&self) -> Color {
+        self.of(|p| p.sheet.line)
     }
 
     /// What is written on it: the main text, the secondary (74 % on the light
@@ -480,6 +485,29 @@ mod tests {
         let (lit, _) = edge_of(rect(100.3, 4.1, 220.45, 32.2), 15.37, false, 1.6);
         for v in [lit.x, lit.y, lit.x + lit.width, lit.y + lit.height] {
             assert!(((v * 1.6) - (v * 1.6).round()).abs() < 1e-3, "{v}");
+        }
+    }
+
+    /// In the set `nevoa` the pill, the open island and the dormant handle
+    /// have the line of every sheet, laid over their card, and not the white
+    /// rim of today's; and no light is drawn on it ([`draw_edge`]).
+    #[test]
+    fn in_nevoa_the_edge_is_the_sheets_line() {
+        if !crate::surfaces::kit::nevoa() {
+            return;
+        }
+        for (tone, dark) in [(0.0, false), (1.0, true)] {
+            let line = side(dark).sheet.line;
+            let glass = IslandGlass { opacity: 0.74, tone };
+            let card = glass.card(0.0);
+            let rim = glass.rim();
+            assert_eq!(rim, lume_ui::palette::atop(line, card), "dark {dark}");
+            assert!(dark || rim.r < card.r, "on the light glass it is darker than the card");
+            let handle = Handle::of(Some(glass), dark);
+            assert_eq!(handle.edge, lume_ui::palette::atop(line, handle.fill), "the handle, dark {dark}");
+            let mut r = Recorder::default();
+            draw_edge(&mut r, rect(300.0, 4.0, 220.0, 32.0), 15.0, false, tone, 1.6, false, 1.0);
+            assert_eq!((r.images, r.opacities.len()), (0, 0));
         }
     }
 

@@ -288,6 +288,7 @@ macro_rules! ctx {
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             off: $bar.off_ink(),
+            mark: $bar.mark_ink(),
             least: $bar.backing().map_or(0.0, |b| b.text),
             base_look: $bar.look,
             config: $bar.config,
@@ -335,8 +336,8 @@ struct Bar {
     wallpaper_top: Option<WallTop>,
     /// What the bar writes on, as last worked out ([`Bar::backing`]).
     backing: std::cell::Cell<Option<(backing::Ask, u64, backing::Backing)>>,
-    /// Tracks the last `fg` built into the topbar's SVG glyphs so we rebuild on ink flip.
-    last_bar_fg: Color,
+    /// Tracks the last ink and red built into the topbar's SVG glyphs so we rebuild when one turns.
+    last_bar_inks: (Color, Color),
     /// True once the bar's own layer surface has seen its first `RedrawRequested`.
     first_frame_seen: bool,
     /// True once deferred startup work (non-first-frame services, overlays,
@@ -512,6 +513,10 @@ impl Bar {
             l.fg_subtle = bar.ink_2;
             if let Some(b) = self.backing() {
                 l.fg_subtle = surfaces::kit::no_fainter(bar.ink_2, b.text);
+                // A pill with a plate of its own (what plays, a recording) is
+                // on the bar's: the theme's could be as light as the ink.
+                (l.pill, l.hover) = (b.ws_on, b.hover);
+                l.danger = b.mark(l.danger);
                 let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
                 (bar.on, bar.hover, bar.ws_on) = (b.on, b.hover, b.ws_on);
             }
@@ -531,6 +536,18 @@ impl Bar {
         }
     }
 
+    /// The accent of a sign on the bar.
+    fn mark_ink(&self) -> Color {
+        let accent = self.effective_bar_look().accent;
+        self.backing().map_or(accent, |b| b.mark(accent))
+    }
+
+    /// What the drawn glyphs are in: the ink, and the red of a low battery.
+    fn glyph_inks(&self) -> (Color, Color) {
+        let look = self.effective_bar_look();
+        (look.fg, look.danger)
+    }
+
     /// The theme turned, or lume-comp went or came back, while the island's
     /// lenses' tones were asked: asked again (`LensAsk::again`).
     fn ask_lens_tones_again(&mut self) -> Task<Message> {
@@ -539,9 +556,9 @@ impl Bar {
 
     /// Rebuilds the topbar's speaker/battery/CC SVG glyphs whenever the effective foreground ink changes.
     fn sync_bar_glyphs(&mut self) -> bool {
-        let fg = self.effective_bar_look().fg;
-        if fg != self.last_bar_fg {
-            self.last_bar_fg = fg;
+        let inks = self.glyph_inks();
+        if inks != self.last_bar_inks {
+            self.last_bar_inks = inks;
             let c = ctx!(self);
             self.topbar.rebuild_glyphs(&c);
             true
@@ -1109,7 +1126,7 @@ impl Application for Bar {
             wallpaper_key,
             wallpaper_top,
             backing: Default::default(),
-            last_bar_fg: look.fg,
+            last_bar_inks: (look.fg, look.danger),
             first_frame_seen: false,
             boot_ready: false,
             animations: read_animations(),
@@ -1252,7 +1269,7 @@ impl Application for Bar {
                 // The overlays watching it (the OSDs).
                 let overlays = self.surfaces(surfaces::Event::Services(changed));
                 if glyphs {
-                    self.last_bar_fg = self.effective_bar_look().fg;
+                    self.last_bar_inks = self.glyph_inks();
                     self.topbar.rebuild_glyphs(&ctx!(self));
                     return Task::batch([place, self.surfaces.remeasure(), overlays]);
                 }
@@ -1510,7 +1527,7 @@ impl Application for Bar {
             },
             Message::ThemeChanged => {
                 self.look = read_look();
-                self.last_bar_fg = self.effective_bar_look().fg;
+                self.last_bar_inks = self.glyph_inks();
                 self.topbar.rebuild_glyphs(&ctx!(self));
                 // The overlays that keep what the look says of the popups'
                 // material (the Dock's part, the preview's glass) follow it.
@@ -1527,7 +1544,7 @@ impl Application for Bar {
                 self.look = look;
                 let overlays = self.surfaces(surfaces::Event::Look);
                 if changed {
-                    self.last_bar_fg = self.effective_bar_look().fg;
+                    self.last_bar_inks = self.glyph_inks();
                     self.topbar.rebuild_glyphs(&ctx!(self));
                     return Task::batch([self.sample_wallpaper(), self.sync_scrim_surface(), remeasure, overlays, again]);
                 }
