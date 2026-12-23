@@ -960,9 +960,76 @@ pub fn decode_fitted(path: &Path, width: u32, height: u32) -> Option<Thumbnail> 
     fit(path)
 }
 
+/// What of a wallpaper is under the bar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopBand {
+    /// How light it is (0 to 1).
+    pub luminance: f64,
+    /// Its colours, sampled.
+    pub seen: Vec<[u8; 3]>,
+}
+
+/// Reads the file, and decodes it: not on the interface's thread.
+pub fn top_band(path: &Path) -> Option<TopBand> {
+    let img = image::open(path).ok()?;
+    let rgb = img.to_rgb8();
+    let (w, h) = rgb.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // Sample the top 4% band (where the 32px topbar sits) focusing on the left 35% and
+    // right 35% where topbar text & icons actually live (center is covered by the Island).
+    // Uses true WCAG 2.1 linearized relative luminance so saturated blues/oranges (like
+    // macOS Sequoia Light) correctly get crisp white ink + dark scrim, flipping to dark
+    // ink only on genuinely pale/white top edges.
+    let srgb_to_linear = |c: u8| -> f64 {
+        let s = c as f64 / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    let band_h = ((h as f32 * 0.04).round() as u32).clamp(1, h);
+    let step_x = (w / 48).max(1);
+    let step_y = (band_h / 6).max(1);
+    let left_end = (w as f32 * 0.35) as u32;
+    let right_start = (w as f32 * 0.65) as u32;
+    let mut sum = 0.0_f64;
+    let mut seen = Vec::new();
+    let mut y = 0;
+    while y < band_h {
+        let mut x = 0;
+        while x < w {
+            if x <= left_end || x >= right_start {
+                let p = rgb.get_pixel(x, y);
+                let lum = 0.2126 * srgb_to_linear(p[0])
+                    + 0.7152 * srgb_to_linear(p[1])
+                    + 0.0722 * srgb_to_linear(p[2]);
+                sum += lum;
+                seen.push(p.0);
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    Some(TopBand { luminance: sum / seen.len() as f64, seen })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The top band alone, and of it what is not under the island: the middle
+    /// and the rest of the picture say nothing.
+    #[test]
+    fn the_top_band_is_what_is_under_the_bars_text() {
+        let file = std::env::temp_dir().join(format!("lume-top-band-{}.png", std::process::id()));
+        image::RgbImage::from_fn(200, 100, |x, y| if y < 4 && !(71..130).contains(&x) { image::Rgb([20, 40, 60]) } else { image::Rgb([255; 3]) })
+            .save(&file)
+            .unwrap();
+        let band = top_band(&file).expect("it opens");
+        let _ = std::fs::remove_file(&file);
+        assert!(!band.seen.is_empty() && band.seen.iter().all(|c| *c == [20, 40, 60]), "{band:?}");
+        assert!(band.luminance > 0.01 && band.luminance < 0.05, "{band:?}");
+        assert_eq!(top_band(Path::new("/nowhere/at/all.png")), None);
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lume-wallpapers-{tag}-{}", std::process::id()));

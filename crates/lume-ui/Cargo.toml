@@ -6,10 +6,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-libcosmic.workspace = true
+# Asked for here, for every program of ours to shape its text the same way:
+# else it is as whatever else is built in the same command asks.
+libcosmic = { workspace = true, features = ["advanced-shaping"] }
 lume-tokens = { path = "../lume-tokens", features = ["live"] }
 log = "0.4"
 rustix = { version = "1", features = ["fs", "event"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # tuning.toml (`tuning`): the motions tried out live.
 toml = "0.8"

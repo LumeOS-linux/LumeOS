@@ -373,9 +373,19 @@ fn ringed<'a, M: 'a>(look: &Look, button: Element<'a, M>) -> Element<'a, M> {
 
 /// An alert's Cancel, ringed in the accent when it is the one Enter presses (`default`).
 pub(super) fn cancel_button<'a, M: Clone + 'static>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
+    neutral_button(look, "Cancel", Some(on_press), default)
+}
+
+/// An alert's button that loses nothing; inactive without `on_press`.
+pub(super) fn neutral_button<'a, M: Clone + 'static>(
+    look: &Look,
+    label: &'static str,
+    on_press: Option<M>,
+    default: bool,
+) -> Element<'a, M> {
     if kit::nevoa() {
-        let cancel = button("Cancel", *look).strong().width(Length::Fill).on_press(on_press).view();
-        return if default { ringed(look, cancel) } else { cancel };
+        let button = button(label, *look).strong().width(Length::Fill).on_press_maybe(on_press).view();
+        return if default { ringed(look, button) } else { button };
     }
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
@@ -398,7 +408,7 @@ pub(super) fn cancel_button<'a, M: Clone + 'static>(look: &Look, on_press: M, de
     };
     widget::button::custom(
         container(
-            text("Cancel")
+            text(label)
                 .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
@@ -417,7 +427,7 @@ pub(super) fn cancel_button<'a, M: Clone + 'static>(look: &Look, on_press: M, de
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press(on_press)
+    .on_press_maybe(on_press)
     .into()
 }
 

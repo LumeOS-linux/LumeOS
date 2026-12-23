@@ -38,11 +38,6 @@ const CARD_RIGHT_MARGIN: f32 = 12.0;
 /// pixel boundary at 1.0, 1.25, 1.5 and 2.0 scale, matching the in-window
 /// subpixel phase of the menu card.
 const SURF_TOP: i32 = 8;
-/// Transparent margin around the menu card inside its own `xdg_popup` surface
-/// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
-/// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
-/// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
-const SHADOW_PAD_R: f32 = CARD_RIGHT_MARGIN;
 
 fn menu_w() -> f32 {
     if nevoa::on() { nevoa::MENU_W } else { HOJE_W }
@@ -54,7 +49,18 @@ fn card_top() -> f32 {
 }
 
 fn shadow_pad_l() -> f32 {
-    if nevoa::on() { nevoa::MENU_PAD_L } else { 38.0 }
+    if nevoa::on() { nevoa::MENU_PAD_X } else { 38.0 }
+}
+
+/// At the card's right: up to the window's edge, and in the set `nevoa` as much
+/// as at its left, so that the shadow goes on over what is beside the window.
+fn shadow_pad_r() -> f32 {
+    if nevoa::on() { nevoa::MENU_PAD_X } else { CARD_RIGHT_MARGIN }
+}
+
+/// How far past the window's edge the popup's surface goes.
+fn past_window() -> i32 {
+    (shadow_pad_r() - CARD_RIGHT_MARGIN) as i32
 }
 
 fn shadow_pad_b() -> f32 {
@@ -65,14 +71,26 @@ fn max_pad_t() -> f32 {
     (card_top() + 1.0) - SURF_TOP as f32
 }
 
+/// Transparent margin around the menu card inside its own `xdg_popup` surface
+/// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
+/// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
+/// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
 fn surf_w() -> u32 {
-    (shadow_pad_l() + menu_w() + SHADOW_PAD_R) as u32
+    (shadow_pad_l() + menu_w() + shadow_pad_r()) as u32
 }
 
-/// `libcosmic`'s `ApplicationExt::view_main` wraps the window content in a
-/// 1 px border container when unmaximized and 0 px when maximized.
-pub(crate) fn window_frame_inset(maximized: bool) -> f32 {
-    if maximized { 0.0 } else { 1.0 }
+/// What is along the main window's edge, for the popup to be placed by.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Edge {
+    maximized: bool,
+    /// How far in the content starts: `libcosmic`'s frame, where it has one.
+    inset: f32,
+}
+
+impl Edge {
+    fn of(window: &cosmic::core::Window) -> Self {
+        Self { maximized: window.is_maximized, inset: f32::from(window.frame_width()) }
+    }
 }
 
 /// Logical thickness of the compositor's focus border on unmaximized windows
@@ -81,7 +99,7 @@ pub(crate) fn window_frame_inset(maximized: bool) -> f32 {
 /// at the focus border so the popup never darkens the focus ring.
 const FOCUS_BORDER_INSET: i32 = 2;
 
-pub(crate) fn focus_border_inset(maximized: bool) -> i32 {
+fn focus_border_inset(maximized: bool) -> i32 {
     if maximized { 0 } else { FOCUS_BORDER_INSET }
 }
 
@@ -97,15 +115,18 @@ pub(crate) struct PopupPlacement {
     pub pad_t: f32,
 }
 
-pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement {
-    let inset = window_frame_inset(maximized);
-    let right_clip = focus_border_inset(maximized);
+pub(crate) fn popup_placement(win_size: Size, edge: Edge) -> PopupPlacement {
+    let inset = edge.inset;
+    let right_clip = focus_border_inset(edge.maximized);
     // Keep `surf_right` (and therefore `surf_left = surf_right - surf_w()`)
     // even so `surf_left * scale` lands on an exact physical pixel at 1.5x,
     // stopping before the compositor's focus border on unmaximized windows so
     // the card's shadow never overlaps the focus ring.
-    let surf_right = ((win_size.width.floor() as i32 - right_clip) & !1).max(surf_w() as i32);
-    let surf_left = surf_right - surf_w() as i32;
+    // Where the shadow goes past the window it goes over the ring too, and the
+    // surface is counted from the same edge.
+    let in_window = surf_w() as i32 - past_window();
+    let surf_left = ((win_size.width.floor() as i32 - right_clip) & !1).max(in_window) - in_window;
+    let surf_right = surf_left + surf_w() as i32;
     let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - menu_w()).max(surf_left as f32);
     let pad_l = (card_left - surf_left as f32).clamp(0.0, surf_w() as f32 - menu_w());
     let pad_r = (surf_w() as f32 - pad_l - menu_w()).max(0.0);
@@ -140,7 +161,7 @@ pub(crate) fn popup_surface_size(shape: Shape) -> (u32, u32) {
 pub(crate) fn popup_positioner(
     win_size: Size,
     shape: Shape,
-    maximized: bool,
+    edge: Edge,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner {
     use cosmic::cctk::sctk::reexports::protocols::xdg::shell::client::xdg_positioner::{Anchor, Gravity};
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPositioner;
@@ -148,23 +169,26 @@ pub(crate) fn popup_positioner(
     let (w, h) = popup_surface_size(shape);
     let wf = w as f32;
     let hf = h as f32;
-    let place = popup_placement(win_size, maximized);
+    let place = popup_placement(win_size, edge);
+    // The anchor stays in the window, maximized too: the compositor looks for
+    // the popup's screen at it. The rest of the way is the offset's.
+    let anchor_x = (place.surf_right - past_window()).min(win_size.width.floor() as i32 - 1).max(0);
     // SlideY (2) | FlipY (8) = 10: preserve horizontal alignment in tiled
     // windows while still preventing the menu from going off-screen vertically.
     SctkPositioner {
         size: Some((w, h)),
         size_limits: iced::Limits::NONE.min_width(wf).max_width(wf).min_height(hf).max_height(hf),
-        anchor_rect: Rectangle { x: place.surf_right, y: place.surf_top, width: 1, height: 1 },
+        anchor_rect: Rectangle { x: anchor_x, y: place.surf_top, width: 1, height: 1 },
         anchor: Anchor::TopLeft,
         gravity: Gravity::BottomLeft,
-        offset: (0, 0),
+        offset: (place.surf_right - anchor_x, 0),
         constraint_adjustment: 10,
         reactive: true,
     }
 }
 
-pub(crate) fn popup_card_zone(win_size: Size, shape: Shape, maximized: bool) -> Rectangle {
-    let place = popup_placement(win_size, maximized);
+pub(crate) fn popup_card_zone(win_size: Size, shape: Shape, edge: Edge) -> Rectangle {
+    let place = popup_placement(win_size, edge);
     Rectangle::new(Point::new(place.pad_l, place.pad_t), Size::new(menu_w(), card_height(shape).ceil()))
 }
 
@@ -180,12 +204,12 @@ pub(crate) fn popup_settings(
     popup_id: window::Id,
     win_size: Size,
     shape: Shape,
-    maximized: bool,
+    edge: Edge,
 ) -> cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings {
     use cosmic::iced::platform_specific::runtime::wayland::popup::SctkPopupSettings;
 
-    let positioner = popup_positioner(win_size, shape, maximized);
-    let card_zone = popup_card_zone(win_size, shape, maximized);
+    let positioner = popup_positioner(win_size, shape, edge);
+    let card_zone = popup_card_zone(win_size, shape, edge);
     SctkPopupSettings {
         parent,
         id: popup_id,
@@ -203,9 +227,9 @@ pub(crate) fn reposition_popup_task(
     popup_id: window::Id,
     win_size: Size,
     shape: Shape,
-    maximized: bool,
+    edge: Edge,
 ) -> Task<Message> {
-    let positioner = popup_positioner(win_size, shape, maximized);
+    let positioner = popup_positioner(win_size, shape, edge);
     cosmic::iced::platform_specific::shell::commands::popup::reposition(popup_id, positioner)
 }
 
@@ -726,7 +750,26 @@ fn step_menu_frame(
     None
 }
 
+/// What becomes of the menu's popup when the window it is on changes size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuMove {
+    Follow(window::Id),
+    Drop(window::Id),
+}
+
+/// Open, the popup follows the window. Parked, it is let go: moved, it would
+/// be drawn again, and the compositor sends an invisible surface one frame a
+/// second. The draw waits for it, and the whole window with it. The next
+/// pointer over `⋯` makes another ([`App::menu_prewarm`]).
+fn menu_popup_after_resize(menu: bool, menu_popup: &mut Option<window::Id>) -> Option<MenuMove> {
+    if menu { (*menu_popup).map(MenuMove::Follow) } else { menu_popup.take().map(MenuMove::Drop) }
+}
+
 impl App {
+    fn edge(&self) -> Edge {
+        Edge::of(&self.core.window)
+    }
+
     pub(crate) fn menu_shape(&self) -> Shape {
         let tabs = self.pane_model.active().map_or(0, |tabs| tabs.iter().count());
         Shape { panes: self.pane_model.panes.panes.len() > 1, tabs: nevoa::on() && tabs > 1 }
@@ -746,14 +789,14 @@ impl App {
             return Task::none();
         };
         let shape = self.menu_shape();
-        let maximized = self.core.window.is_maximized;
-        let mut settings = popup_settings(parent, popup_id, self.win_size, shape, maximized);
+        let edge = self.edge();
+        let mut settings = popup_settings(parent, popup_id, self.win_size, shape, edge);
         if parked {
             settings.input_zone = Some(Vec::new());
         }
         let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
         if motion::is_supported() {
-            let place = popup_placement(self.win_size, maximized);
+            let place = popup_placement(self.win_size, edge);
             let look = if parked {
                 menu_parked_look(shape, place)
             } else {
@@ -788,7 +831,7 @@ impl App {
                 cosmic::iced::runtime::window::changed(Some(id));
                 if motion::is_supported() {
                     let shape = self.menu_shape();
-                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let place = popup_placement(self.win_size, self.edge());
                     let look = menu_surface_look(self.menu_anim, shape, place);
                     return motion::surface_motion(id, Motion::to(look).with_frame()).discard();
                 }
@@ -799,9 +842,17 @@ impl App {
         Task::none()
     }
 
-    pub(crate) fn reposition_menu_popup(&self, popup_id: window::Id) -> Task<Message> {
-        let shape = self.menu_shape();
-        reposition_popup_task(popup_id, self.win_size, shape, self.core.window.is_maximized)
+    pub(crate) fn menu_popup_resized(&mut self) -> Task<Message> {
+        match menu_popup_after_resize(self.menu, &mut self.menu_popup) {
+            Some(MenuMove::Follow(id)) => {
+                reposition_popup_task(id, self.win_size, self.menu_shape(), self.edge())
+            }
+            Some(MenuMove::Drop(id)) => {
+                self.menu_popup_ready = false;
+                cosmic::iced::platform_specific::shell::commands::popup::destroy_popup(id)
+            }
+            None => Task::none(),
+        }
     }
 
     pub(crate) fn sync_menu_popup_layout(&mut self) -> Task<Message> {
@@ -819,9 +870,9 @@ impl App {
             }
             if self.menu_popup_maximized != self.core.window.is_maximized {
                 self.menu_popup_maximized = self.core.window.is_maximized;
-                let reposition = reposition_popup_task(old_id, self.win_size, shape, self.menu_popup_maximized);
+                let reposition = self.menu_popup_resized();
                 if self.menu_active() {
-                    let card_zone = popup_card_zone(self.win_size, shape, self.menu_popup_maximized);
+                    let card_zone = popup_card_zone(self.win_size, shape, self.edge());
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         old_id,
                         Some(vec![card_zone]),
@@ -903,7 +954,7 @@ impl App {
             }
         };
 
-        let place = popup_placement(self.win_size, self.core.window.is_maximized);
+        let place = popup_placement(self.win_size, self.edge());
         let positioned = widget::container(card)
             .padding(Padding { top: place.pad_t, right: place.pad_r, bottom: 0.0, left: place.pad_l })
             .width(Length::Fill)
@@ -930,7 +981,7 @@ impl App {
                     Task::batch([destroy, self.focus_terminal()])
                 }
                 MenuCloseEnd::Park(popup_id) => {
-                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let place = popup_placement(self.win_size, self.edge());
                     let look = menu_parked_look(self.menu_shape(), place);
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         popup_id,
@@ -942,7 +993,7 @@ impl App {
             };
         }
         if can_park && let Some(popup_id) = self.menu_popup {
-            let place = popup_placement(self.win_size, self.core.window.is_maximized);
+            let place = popup_placement(self.win_size, self.edge());
             let look = menu_surface_look(self.menu_anim, self.menu_shape(), place);
             return motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
         }
@@ -959,13 +1010,13 @@ impl App {
             self.menu_popup_maximized = maximized;
             if let Some(existing) = self.menu_popup {
                 if self.menu_popup_shape == shape {
-                    let card_zone = popup_card_zone(self.win_size, shape, maximized);
+                    let card_zone = popup_card_zone(self.win_size, shape, self.edge());
                     let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                         existing,
                         Some(vec![card_zone]),
                     );
                     if motion::is_supported() {
-                        let place = popup_placement(self.win_size, maximized);
+                        let place = popup_placement(self.win_size, self.edge());
                         let look = menu_surface_look(self.menu_anim, shape, place);
                         let show = motion::surface_motion(existing, Motion::to(look).with_frame()).discard();
                         return Task::batch([zone, show]);
@@ -993,7 +1044,7 @@ impl App {
                     Some(Vec::new()),
                 );
                 if motion::is_supported() {
-                    let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                    let place = popup_placement(self.win_size, self.edge());
                     let look = menu_surface_look(self.menu_anim, self.menu_shape(), place);
                     let step = motion::surface_motion(popup_id, Motion::to(look).with_frame()).discard();
                     return Task::batch([clear_zone, step]);
@@ -1014,7 +1065,7 @@ impl App {
         self.menu_anim = None;
         if motion::is_supported() {
             if let Some(popup_id) = self.menu_popup {
-                let place = popup_placement(self.win_size, self.core.window.is_maximized);
+                let place = popup_placement(self.win_size, self.edge());
                 let look = menu_parked_look(self.menu_shape(), place);
                 let zone = cosmic::iced::platform_specific::shell::commands::popup::set_input_zone(
                     popup_id,
@@ -1525,15 +1576,30 @@ mod tests {
         assert_eq!(seen, vec![7]);
     }
 
+    const FRAMED: Edge = Edge { maximized: false, inset: 1.0 };
+    const EDGES: [Edge; 3] = [FRAMED, Edge { maximized: false, inset: 0.0 }, Edge { maximized: true, inset: 0.0 }];
+
+    /// The menu is as far in as `libcosmic` puts the window's content.
+    #[test]
+    fn the_menu_goes_by_the_frame_the_window_has() {
+        let mut window = cosmic::Core::default().window;
+        for (frame, maximized, inset) in [(true, false, 1.0), (false, false, 0.0), (true, true, 0.0), (false, true, 0.0)] {
+            (window.frame, window.is_maximized) = (frame, maximized);
+            assert_eq!(Edge::of(&window).inset, inset, "frame {frame}, maximized {maximized}");
+        }
+        lume_ui::shell::window::own_frame(&mut window);
+        assert_eq!(window.frame, !nevoa::on());
+    }
+
     #[test]
     fn popup_geometry_matches_in_window_position_and_leaves_more_button_clickable() {
         let parent = window::Id::unique();
         let popup = window::Id::unique();
         for win_size in [Size::new(1024.0, 768.0), Size::new(1280.0, 762.0), Size::new(1023.0, 762.0), Size::new(420.0, 220.0)] {
-            for maximized in [false, true] {
-                let inset = window_frame_inset(maximized);
+            for edge in EDGES {
+                let Edge { maximized, inset } = edge;
                 for shape in [ONE, SPLIT] {
-                    let settings = popup_settings(parent, popup, win_size, shape, maximized);
+                    let settings = popup_settings(parent, popup, win_size, shape, edge);
                     assert!(!settings.grab, "grab must stay false so the 110 ms close dissolve runs");
                     let (w, h) = settings.positioner.size.expect("explicit popup size");
                     assert_eq!(w % 4, 0, "surface width {w} must be a multiple of 4 for fractional scales");
@@ -1546,9 +1612,15 @@ mod tests {
                     let surf_top = settings.positioner.anchor_rect.y + settings.positioner.offset.1;
                     let border_clip = focus_border_inset(maximized);
                     assert!(
-                        surf_right <= win_size.width as i32 - border_clip,
+                        surf_right <= win_size.width as i32 - border_clip + past_window(),
                         "win={win_size:?} max={maximized}: surf_right {surf_right} must stop before the {border_clip}px focus border"
                     );
+                    let anchor = settings.positioner.anchor_rect;
+                    assert!(anchor.x + anchor.width <= win_size.width as i32, "the anchor {anchor:?} must stay in the window");
+                    if nevoa::on() {
+                        let room = w as f32 - settings.input_zone.as_ref().unwrap()[0].x - menu_w();
+                        assert!((room - shadow_pad_l()).abs() <= 3.0, "the shadow has {room} px at the right, {} at the left", shadow_pad_l());
+                    }
                     assert_eq!(surf_left % 2, 0, "surface left {surf_left} must stay even for exact 1.5x alignment");
                     assert_eq!(surf_top % 4, 0, "surface top {surf_top} must be a multiple of 4");
                     assert!(surf_top >= 0, "popup top {surf_top} must stay inside the window");
@@ -1557,7 +1629,7 @@ mod tests {
                     assert_eq!(zone.len(), 1);
                     let z = zone[0];
                     // Card position in main-window coordinates must match the in-window menu
-                    // (including libcosmic's 1 px view_main border inset when unmaximized).
+                    // (including libcosmic's frame, where the window has one).
                     let card_left = surf_left as f32 + z.x;
                     let card_y = surf_top as f32 + z.y;
                     let expected_left = win_size.width - inset - CARD_RIGHT_MARGIN - menu_w();
@@ -1682,7 +1754,7 @@ mod tests {
         assert!((s5 - 0.97).abs() < 1e-6);
 
         // Rest pose (anim = None): opacity 1.0, scale 1.0, offset 0 around card center.
-        let place = popup_placement(Size::new(1024.0, 762.0), false);
+        let place = popup_placement(Size::new(1024.0, 762.0), FRAMED);
         let rest = menu_surface_look(None, ONE, place);
         assert_eq!(rest.opacity, Some(1.0));
         assert_eq!(rest.offset, Some(Vector::ZERO));
@@ -1706,6 +1778,18 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_takes_the_open_menu_along_and_lets_the_parked_one_go() {
+        let id = window::Id::unique();
+        let mut popup = Some(id);
+        assert_eq!(menu_popup_after_resize(true, &mut popup), Some(MenuMove::Follow(id)));
+        assert_eq!(popup, Some(id));
+        // Gone at the first size of a drag, and none left for the next ones.
+        assert_eq!(menu_popup_after_resize(false, &mut popup), Some(MenuMove::Drop(id)));
+        assert_eq!(popup, None, "the next pointer over the button makes another");
+        assert_eq!(menu_popup_after_resize(false, &mut popup), None);
+    }
+
+    #[test]
     fn resizing_the_main_window_repositions_the_popup_instead_of_recreating_it() {
         use cosmic::iced::futures::StreamExt;
         use cosmic::iced::runtime::platform_specific::{self, wayland};
@@ -1716,7 +1800,7 @@ mod tests {
             (Size::new(1280.0, 762.0), true, 1280),
             (Size::new(1024.0, 762.0), false, 1022),
         ] {
-            let task = reposition_popup_task(popup_id, size, ONE, maximized);
+            let task = reposition_popup_task(popup_id, size, ONE, Edge { maximized, ..FRAMED });
             let actions: Vec<_> = cosmic::iced::futures::executor::block_on(async {
                 task::into_stream(task).expect("reposition task stream").collect().await
             });
@@ -1729,7 +1813,8 @@ mod tests {
                     assert_eq!(*id, popup_id);
                     let surf_right = positioner.anchor_rect.x + positioner.offset.0;
                     assert_eq!(
-                        surf_right, expected_right,
+                        surf_right,
+                        expected_right + past_window(),
                         "size={size:?} max={maximized}: repositioned popup right edge"
                     );
                 }
@@ -1784,7 +1869,7 @@ mod tests {
         let line = lume_ui::text::Style::Subheadline.line_height();
         assert_eq!((menu_w(), surf_w(), card_top()), (250.0, 300, 50.0));
         assert_eq!((card_height(ONE), card_height(SPLIT)), (259.0 + line, 313.0 + line));
-        let place = popup_placement(Size::new(1024.0, 762.0), false);
+        let place = popup_placement(Size::new(1024.0, 762.0), FRAMED);
         assert_eq!((place.surf_right, place.surf_top, place.pad_l, place.pad_r, place.pad_t), (1022, 8, 39.0, 11.0, 43.0));
     }
 

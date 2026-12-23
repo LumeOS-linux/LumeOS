@@ -3254,6 +3254,140 @@ mod tests {
         assert!(!on(over(), None).beside());
     }
 
+    /// No arrangement of screens takes the page down, in either look: one
+    /// under the other, side by side, tiny, over each other, or a single one.
+    #[test]
+    fn any_arrangement_of_screens_is_drawn() {
+        use cosmic::iced::core::renderer::Headless;
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+        let theme = cosmic::Theme::dark();
+        let look = Look::new(true, Color::WHITE);
+
+        // The same numbers in every run.
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut upto = move |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as i32
+        };
+        let (mut edges, mut narrow) = (0, 0);
+        for round in 0..600 {
+            let kind = round % 5;
+            let count = if kind == 4 { 1 } else { 2 + upto(5) };
+            let mut monitors: Vec<hypr::Monitor> = Vec::new();
+            for i in 0..count {
+                let (w, h) = if kind == 2 || upto(4) == 0 { (1 + upto(200), 1 + upto(200)) } else { (640 + upto(7000), 360 + upto(7000)) };
+                let scale = [0.0, 0.5, 1.0, 16.0 / 15.0, 1.5, 3.0][upto(6) as usize];
+                let (x, y) = monitors.last().map_or((0, 0), |last| {
+                    let (lw, lh) = last.logical_size();
+                    match kind {
+                        1 => (last.x + lw as i32, upto(400) - 200),
+                        3 => (upto(3000) - 1500, upto(3000) - 1500),
+                        _ => (last.x + upto(41) - 20, last.y + lh as i32),
+                    }
+                });
+                monitors.push(hypr_mon(&format!("DP-{i}"), x, y, w, h, scale));
+            }
+            for preset in [EdgePreset::NonOverlap, EdgePreset::CenterDock] {
+                let _ = preset.bounds(&monitors);
+            }
+            let bounds = Rectangle::new(Point::new(20.0, 30.0), Size::new([0.0, 40.0, 300.0, 620.0, 1400.0][upto(5) as usize], TOPOLOGY_CANVAS_H));
+            let stages = [None, Some(Stage::of(&look, None, art::Pass::Under)), Some(Stage::of(&look, None, art::Pass::Over))];
+            for new in stages {
+                let c = DockTopologyCanvas {
+                    active_outputs: monitors.iter().map(|m| m.name.clone()).collect(),
+                    monitors: monitors.clone(),
+                    dock_cfg: DockConfig {
+                        split_edge: true,
+                        auto_sidebar_below: false,
+                        primary_position: DockPosition::Bottom,
+                        edge_handle_a: upto(101) as f32,
+                        edge_handle_b: upto(101) as f32,
+                        edge_dock_inside: upto(2) == 0,
+                        ..Default::default()
+                    },
+                    hover_pct: (upto(2) == 0).then(|| upto(101) as f32),
+                    dark: true,
+                    accent: look.accent,
+                    fg: look.fg,
+                    fg_subtle: look.fg_subtle,
+                    card_bg: look.card_bg,
+                    card_edge: look.card_edge,
+                    content_bg: look.content_bg,
+                    new,
+                };
+                let mut at = Point::new(bounds.x + upto(1400) as f32, bounds.y + upto(280) as f32);
+                if let Some(seam) = c.active_seam(bounds.size()) {
+                    edges += 1;
+                    narrow += usize::from(seam.width < 14.0);
+                    // On a handle: it is taken and moved.
+                    at = Point::new(bounds.x + c.handle_positions(&seam).0, bounds.y + seam.y);
+                }
+                let mut state = Topology::default();
+                let pointer = mouse::Cursor::Available(at);
+                for event in [
+                    mouse::Event::ButtonPressed(mouse::Button::Left),
+                    mouse::Event::CursorMoved { position: at },
+                    mouse::Event::ButtonReleased(mouse::Button::Left),
+                ] {
+                    let _ = canvas::Program::update(&c, &mut state, &Event::Mouse(event), bounds, pointer);
+                    let _ = canvas::Program::mouse_interaction(&c, &state, bounds, pointer);
+                    let _ = canvas::Program::draw(&c, &state, &renderer, &theme, bounds, pointer);
+                }
+            }
+
+            // The arrangement's table, as paths and as the image it is at rest.
+            let rects = DockTopologyCanvas {
+                monitors: monitors.clone(),
+                dock_cfg: DockConfig::default(),
+                active_outputs: Vec::new(),
+                hover_pct: None,
+                dark: true,
+                accent: look.accent,
+                fg: look.fg,
+                fg_subtle: look.fg_subtle,
+                card_bg: look.card_bg,
+                card_edge: look.card_edge,
+                content_bg: look.content_bg,
+                new: None,
+            }
+            .monitor_rects(bounds.size())
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect::<Vec<_>>();
+            let table = Table {
+                screens: rects
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, rect)| TableScreen {
+                        rect,
+                        label: "Built-in Display".into(),
+                        sub: "1920 × 1200 · 1.5×".into(),
+                        num: i + 1,
+                        main: i == 0,
+                        state: [art::ScreenState::On, art::ScreenState::Mirror, art::ScreenState::Off][upto(3) as usize],
+                        selected: upto(2) == 0,
+                    })
+                    .collect(),
+                pal: art::Palette::of(&look),
+                wall: None,
+                held_bar: None,
+                moving: false,
+                pass: art::Pass::Over,
+            };
+            let _ = canvas::Program::draw(&table, &Default::default(), &renderer, &theme, bounds, mouse::Cursor::Unavailable);
+            // A few: each is every pixel of it.
+            if round % 10 < 5 && round < 100 {
+                let raster = art::Raster::<Table>::default();
+                let _ = raster.draw(&renderer, bounds.size(), table.clone(), |frame, pass| table.paint(frame, bounds.size(), pass));
+            }
+        }
+        // It went where an edge is thinner than its handles, and where it is not.
+        assert!(narrow > 50 && edges - narrow > 50, "{narrow} thin edges of {edges}");
+    }
+
     #[test]
     fn non_overlapping_corners_preset_computes_exact_overlap() {
         // HDMI-A-1: 3840x2160 @ 1.6 = 2400x1350 at (0, 0)

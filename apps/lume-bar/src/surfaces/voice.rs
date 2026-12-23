@@ -299,7 +299,7 @@ impl Surface for Voice {
         let head_icon: Element<'a, Msg> = if is_error {
             inline_svg(ERROR_SVG, 22.0, look.danger)
         } else {
-            kit::icon("mic_fill", 22.0 * F7_SCALE, look.accent)
+            kit::icon("mic_fill", 22.0 * F7_SCALE, kit::accent_ink(look, Color::TRANSPARENT))
         };
         let mut head_items: Vec<Element<'a, Msg>> = vec![
             head_icon,

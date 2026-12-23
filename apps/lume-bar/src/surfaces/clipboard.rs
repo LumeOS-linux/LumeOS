@@ -783,7 +783,7 @@ impl Clipboard {
         container(
             widget::row::with_children(vec![
                 // Framework7 glyphs draw at 0.9 of their size (Theme.macIconScale).
-                container(kit::icon("doc_on_clipboard", 18.0, look.accent)).center(20).into(),
+                container(kit::icon("doc_on_clipboard", 18.0, kit::accent_ink(look, Color::TRANSPARENT))).center(20).into(),
                 input.into(),
             ])
                 .spacing(10)
@@ -840,7 +840,11 @@ impl Clipboard {
                 .content_fit(ContentFit::Cover)
                 .border_radius([skin.tile_radius; 4])
                 .into(),
-            None => container(kit::icon(info.icon, 15.0, look.accent)).center(26).into(),
+            // As seen on the chosen row too, so that it is one colour as the choice goes by.
+            None => {
+                let plate = lume_ui::palette::atop(skin.tile, skin.selection);
+                container(kit::icon(info.icon, 15.0, kit::accent_ink(look, plate))).center(26).into()
+            }
         };
         let tile = container(tile_inner).width(26).height(26).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style {

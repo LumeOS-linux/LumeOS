@@ -777,7 +777,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
         );
     }
     if card.ok {
-        parts.push(kit::icon("checkmark_alt", 11.0, look.accent));
+        parts.push(kit::icon("checkmark_alt", 11.0, kit::check_ink(look, false)));
     }
     let lines = widget::row::with_children(parts).spacing(6).align_y(Alignment::Center);
 

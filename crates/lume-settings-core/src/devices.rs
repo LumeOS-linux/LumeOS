@@ -35,6 +35,9 @@ pub struct PeerDevice {
     pub radios: bool,
 }
 
+/// lumed's own, when `LUME_DIRECT_BIND` says nothing.
+pub const DIRECT_PORT: u16 = 4780;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LumeConnectState {
     pub daemon_running: bool,
@@ -44,6 +47,8 @@ pub struct LumeConnectState {
     pub preferred_transport: String, // "tailscale" | "relay" | "bt"
     pub devices: Vec<PeerDevice>,
     pub pairing_pin: String,
+    /// Where lumed listens for a device that comes straight to it.
+    pub direct_port: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +458,7 @@ fn read_lume_connect(store: &Store) -> LumeConnectState {
     let socket_path = lume_socket_path();
     let socket_exists = socket_path.exists();
     let relay_url = read_env_var(&lume_env_path(), &["LUME_RELAY_URL", "RELAY_URL"]).unwrap_or_default();
+    let direct_port = read_env_var(&lume_env_path(), &["LUME_DIRECT_BIND"]).and_then(|at| port_of(&at)).unwrap_or(DIRECT_PORT);
     let token_path = lume_token_path();
     let token_str = std::fs::read_to_string(&token_path).ok().unwrap_or_default();
     let token_present = !token_str.trim().is_empty();
@@ -510,6 +516,7 @@ fn read_lume_connect(store: &Store) -> LumeConnectState {
         preferred_transport,
         devices,
         pairing_pin,
+        direct_port,
     }
 }
 
@@ -596,6 +603,11 @@ fn infer_device_kind(role: &str, id: &str, name: &str) -> &'static str {
         "desktop" => "desktop",
         _ => "phone",
     }
+}
+
+/// The port of an address to listen on, `0.0.0.0:4780` or `[::]:4780`.
+fn port_of(bind: &str) -> Option<u16> {
+    bind.rsplit_once(':')?.1.parse().ok().filter(|p| *p != 0)
 }
 
 /// Derives a short display-only pairing verification code without exposing the token.
@@ -1053,6 +1065,13 @@ fn spawn_xdg_open(target: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_port_is_the_last_part_of_where_it_listens() {
+        assert_eq!(port_of("0.0.0.0:4780"), Some(4780));
+        assert_eq!(port_of("[::]:5000"), Some(5000));
+        assert_eq!((port_of("0.0.0.0"), port_of("0.0.0.0:0"), port_of("host:port")), (None, None, None));
+    }
 
     #[test]
     fn parses_syncthing_xml_apikey_and_gui_address() {

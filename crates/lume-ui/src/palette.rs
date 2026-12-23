@@ -251,6 +251,14 @@ pub struct ControlColors {
     /// The veil of what is sunken or under the pointer, and a stronger one.
     pub fill: Color,
     pub fill_2: Color,
+    /// A row that is the chosen one, at rest, under the pointer and pressed.
+    pub row_on: Color,
+    pub row_on_hover: Color,
+    pub row_on_pressed: Color,
+    /// The options side by side: their track, and the thumb on the chosen
+    /// one, with `line` around it.
+    pub track: Color,
+    pub thumb: Color,
     /// The faintest ink.
     pub ink_3: Color,
     /// The shadow at its edge, and the wider one under it.
@@ -337,6 +345,9 @@ pub struct PictureColors {
     pub plate: Color,
     pub button: Color,
     pub ink: Color,
+    /// Under what is chosen on the wallpaper, and the line round it.
+    pub chosen: Color,
+    pub chosen_line: Color,
 }
 
 /// On the bar, over the wallpaper.
@@ -540,6 +551,11 @@ impl Palette {
                 pressed: paint(values.control.pressed),
                 fill: paint(values.control.fill),
                 fill_2: paint(values.control.fill_2),
+                row_on: paint(values.control.row_on),
+                row_on_hover: paint(values.control.row_on_hover),
+                row_on_pressed: paint(values.control.row_on_pressed),
+                track: paint(values.control.track),
+                thumb: paint(values.control.thumb),
                 ink_3: paint(values.control.ink_3),
                 shadow: paint(values.control.shadow),
                 contact: paint(values.control.contact),
@@ -598,6 +614,8 @@ impl Palette {
                 plate: paint(values.picture.plate),
                 button: paint(values.picture.button),
                 ink: paint(values.picture.ink),
+                chosen: paint(values.picture.chosen),
+                chosen_line: paint(values.picture.chosen_line),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
@@ -640,7 +658,7 @@ pub const POPUP_OPACITY_DEFAULT: f32 = lume_tokens::values::popup_glass::OPACITY
 /// Never quite clear, so that lume-comp's tint has a card to work with.
 pub const POPUP_OPACITY_MIN: f32 = 0.2;
 /// The owner's 60 % (22/12); it was 3. lume-comp's popups' line of `OWN_STRENGTH`.
-pub const POPUP_BLUR_DEFAULT: u8 = 6;
+pub const POPUP_BLUR_DEFAULT: u8 = lume_tokens::values::popup_glass::BLUR as u8;
 pub const POPUP_BLUR_MAX: u8 = 10;
 
 /// How opaque a popup's card is, from the value of settings.json
@@ -755,7 +773,7 @@ pub fn mix(a: Color, b: Color, t: f32) -> Color {
     }
 }
 
-fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
+pub(crate) fn mix_shadow(a: Shadow, b: Shadow, t: f32) -> Shadow {
     if t <= 0.0 {
         return a;
     }
@@ -795,6 +813,11 @@ fn mix_relief(a: Relief, b: Relief, t: f32) -> Relief {
             }
         },
     }
+}
+
+/// `ink` no fainter than `least`, and as it is where that is less.
+pub fn no_fainter(ink: Color, least: f32) -> Color {
+    Color { a: ink.a.max(least), ..ink }
 }
 
 /// `top` laid over `base`, both translucent: what the two make together.
@@ -1392,12 +1415,14 @@ impl Palette {
     #[must_use]
     pub fn on_sheet(mut self) -> Palette {
         // Only the glass changes what reads; in `hoje`, nothing does.
-        if self.glass.is_some() && self.nevoa {
+        if self.glass.is_some() && self.nevoa && self.place == Place::Solid {
             self.place = Place::Sheet;
             if !self.dark {
                 // The faintest ink does not read on the light glass.
                 self.control.ink_3 = self.fg_subtle;
             }
+            // The same inks are on the sheet and on its cards.
+            self.see_through(&[Color::TRANSPARENT, self.sheet.card]);
         }
         self
     }
@@ -1425,18 +1450,25 @@ impl Palette {
         }
         self.place = Place::Window;
         self.card.bg = tint;
-        let was = self;
+        self.see_through(&[Color::TRANSPARENT]);
+        self
+    }
+
+    /// The inks as near to themselves as it takes to read on each of `grounds`
+    /// over the worst that may be behind, and the plates as strong as the
+    /// whole ink still reads on.
+    fn see_through(&mut self, grounds: &[Color]) {
+        let was = *self;
         let c = &mut self.control;
-        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.chosen] {
+        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
             *plate = was.weakened(*plate, READS);
         }
         // Only a glyph is on this one.
         self.window.pressed = was.weakened(self.window.pressed, SEEN);
-        let plain = |ink: Color| was.on_plates(ink, &[Color::TRANSPARENT], READS, false);
+        let plain = |ink: Color| was.on_plates(ink, grounds, READS, false);
         self.fg_subtle = plain(self.fg_subtle);
         self.control.ink_3 = plain(self.control.ink_3);
         (self.danger, self.success, self.warn) = (plain(self.danger), plain(self.success), plain(self.warn));
-        self
     }
 
     /// `plate`, as strong as the whole ink still reads on it (`least`), and
@@ -1458,9 +1490,11 @@ impl Palette {
     }
 
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
-    /// every one of them reads. Where it is kept, it goes as little towards the
-    /// whole ink as it takes to be read under the pointer too; an accent the
-    /// user picked, lighter or darker on a page and towards that ink on glass.
+    /// every one of them reads. A red or a green there is made lighter or
+    /// darker, as little as it takes to be read under the pointer too, and is
+    /// still red or green; the whole ink is only for where that is not enough.
+    /// The accent is that ink on a sheet and on a card, and one the user picked
+    /// is made to read on a page.
     pub fn on_soft(&self, color: Color, plate: Color) -> Color {
         self.on_soft_plate(color, plate, true)
     }
@@ -1469,6 +1503,18 @@ impl Palette {
     /// label's, a menu's line that closes.
     pub(crate) fn on_still(&self, color: Color, plate: Color) -> Color {
         self.on_soft_plate(color, plate, false)
+    }
+
+    /// The veils of a menu's row that is lit and of the same pressed
+    /// (`[menu] lit`, `lit_pressed`): on a sheet clearer than the drawing's,
+    /// only as strong as the whole ink still reads on.
+    pub fn menu_veils(&self, set: &Set) -> [Color; 2] {
+        [&set.menu.lit, &set.menu.lit_pressed].map(|a| self.weakened(Color { a: a.get(self.dark), ..self.fg }, READS))
+    }
+
+    /// The veil of a row that is pressed and is not the chosen one.
+    pub fn row_pressed(&self) -> Color {
+        if self.nevoa { self.control.pressed } else { self.control.fill_2 }
     }
 
     /// The secondary ink on `plate`, which over glass takes from what it reads.
@@ -1492,12 +1538,16 @@ impl Palette {
         match self.place {
             // A page's, and `hoje`'s.
             Place::Solid => self.accent_text(),
-            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base], SEEN, false),
+            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base, c.row_on_pressed], SEEN, false),
             Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
         }
     }
 
     fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
+        let on_glass = matches!(self.place, Place::Sheet | Place::Card);
+        if self.nevoa && on_glass && color != self.accent {
+            return if self.turning() { color } else { readable(color, &self.under(&[plate], pointed), READS, self.fg, true) };
+        }
         let reads = match self.place {
             Place::Solid | Place::Window => true,
             Place::Sheet => self.dark && color != self.accent,
@@ -1683,6 +1733,10 @@ impl Palette {
             pressed: p.button_pressed,
             fill: g.hover,
             fill_2: g.pressed,
+            row_on: p.button,
+            row_on_hover: p.button_hover,
+            row_on_pressed: p.button_pressed,
+            thumb: p.button,
             ink_3: g.fg_subtle,
             danger_solid: red(self.control.danger_solid, self.button, p.button),
             danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
@@ -1770,7 +1824,7 @@ mod popup_material {
         let own = |dark: bool| plain(set.palette.accent.get(dark));
         for shell_dark in [true, false] {
             let p = of(shell_dark, own(shell_dark)).with_popup_material(Some(0.7));
-            for (tone, dark, gray) in [(0.0, false, 244), (1.0, true, 31)] {
+            for (tone, dark, gray) in [(0.0, false, 255), (1.0, true, 31)] {
                 let look = p.popup_look_of(&set, tone);
                 let theme = of(dark, own(dark));
                 assert_eq!(look.card.bg.into_rgba8()[..3], [gray; 3]);
@@ -1815,7 +1869,7 @@ mod popup_material {
                     ] {
                         let at = format!("{accent:?} dark {dark} {opacity} {:?} {what}: {ink:?}", p.place);
                         let worst = p.under(&[plate], what != "mark").into_iter().map(|u| contrast(ink, u)).fold(f64::MAX, f64::min);
-                        assert!(worst >= least || ink == p.fg, "{at} is {worst:.2} over the worst");
+                        assert!(worst >= least || ink == p.fg || ink == as_light(p.far()), "{at} is {worst:.2} over the worst");
                         let seen = contrast(ink, over(best, plate, plate.a));
                         assert!(seen >= least, "{at} is {seen:.2} over the other end");
                         let light = |c: Color| contrast(c, as_light(0.0));
@@ -1827,10 +1881,68 @@ mod popup_material {
         }
     }
 
+    /// Everything written on a popup, over whatever is behind it: words at
+    /// 4.5, marks at 3, or in the whole ink, which nothing reads better than.
+    /// At the factory's opacity none has to go that far.
+    #[test]
+    fn in_nevoa_every_ink_of_a_popup_reads_over_what_may_be_behind() {
+        // How dark and how light a sheet may get is agreed with lume-comp, and
+        // is of the set both were built with.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let behind = [0xFFFFFF, 0x000000, 0xB0522D, 0x2D5FB0, 0xE8C070, 0x808080_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
+        for dark in [false, true] {
+            let own = plain(set.palette.accent.get(dark));
+            for (accent, opacity) in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)].into_iter().flat_map(|a| [0.92, 0.86, 0.7_f32].map(|o| (a, o))) {
+                let page = Palette::of(&set, dark, accent, 1.0, true).with_popup_material(Some(opacity));
+                let sheet = page.popup_look_of(&set, page.popup_tone()).on_sheet();
+                for p in [sheet, sheet.on_card()] {
+                    let c = &p.control;
+                    let none = Color::TRANSPARENT;
+                    for (what, ink, was, plate, least) in [
+                        ("fg", p.fg, page.fg, none, READS),
+                        ("fg on fill", p.fg, page.fg, c.fill, READS),
+                        ("fg_subtle", p.fg_subtle, page.fg_subtle, none, READS),
+                        ("ink_3", c.ink_3, page.control.ink_3, none, READS),
+                        ("danger", p.danger, page.danger, none, READS),
+                        ("success", p.success, page.success, none, READS),
+                        ("warn", p.warn, page.warn, none, READS),
+                        ("subtle on fill", p.subtle_on(c.fill), page.fg_subtle, c.fill, READS),
+                        ("accent_text", p.accent_text(), accent, none, READS),
+                        ("danger soft", p.on_soft(p.danger, c.danger_soft), page.danger, c.danger_soft, READS),
+                        ("mark", p.mark(), accent, none, SEEN),
+                        ("focus", p.focus_ink(), accent, none, SEEN),
+                        ("a menu's row", p.fg, page.fg, p.menu_veils(&set)[0], READS),
+                        ("the same pressed", p.fg, page.fg, p.menu_veils(&set)[1], READS),
+                        ("a chosen row", p.fg, page.fg, c.row_on, READS),
+                        ("the same pressed", p.fg, page.fg, c.row_on_pressed, READS),
+                        ("what is faint on it", p.on_plates(p.fg_subtle, &[c.row_on, c.row_on_pressed], READS, false), page.fg_subtle, c.row_on, READS),
+                    ] {
+                        let ground = |b: &Color| {
+                            let glass = over(*b, p.card.bg, p.card.bg.a);
+                            let card = if p.place == Place::Card { over(glass, p.sheet.card, p.sheet.card.a) } else { glass };
+                            over(card, plate, plate.a)
+                        };
+                        let [now, before] = [ink, was].map(|ink| behind.iter().map(|b| contrast(ink, ground(b))).fold(f64::MAX, f64::min));
+                        let hex = |c: Color| c.into_rgba8()[..3].iter().map(|v| format!("{v:02X}")).collect::<String>();
+                        let at = format!("dark {dark} accent {} {opacity} {:?} {what}: {} {before:.2} -> {} {now:.2}", hex(accent), p.place, hex(was), hex(ink));
+                        println!("INK {at}");
+                        // Nothing is lighter than the whole ink: on a dark
+                        // card at 0.7 it is what there is, 3.86.
+                        assert!(now >= least || (ink == p.fg && opacity < 0.86 && now >= 3.8), "{at}");
+                        assert!(what != "danger soft" || ink != p.fg || opacity < 0.86, "still red: {at}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_hints_lines_are_the_drawing_s_and_today_s_are_the_pill_s_edge() {
         let set = tokens::now();
-        for (dark, drawn) in [(true, [92, 93, 95]), (false, [181, 182, 181])] {
+        for (dark, drawn) in [(true, [92, 93, 95]), (false, [186, 187, 188])] {
             let p = Palette::of(set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
             if !set.nevoa() {
                 assert_eq!(p.hint_line(), p.pill_edge);

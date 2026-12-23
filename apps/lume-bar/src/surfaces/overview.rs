@@ -34,7 +34,7 @@ use lume_shell_core::hypr::{self, Client};
 use lume_shell_core::overview::{self as ov, Cell, Desk, Grid, Input, Key as CellKey, Kind, Rect};
 use lume_shell_core::icons;
 
-use super::{Cx, Placement, Screen, Shared, Surface, run};
+use super::{Cx, Placement, Screen, Shared, Surface, kit, run};
 use crate::symbols;
 
 mod skin;
@@ -518,7 +518,7 @@ impl Surface for Overview {
         for label in &grid.labels {
             let el: Element<'a, Msg> = if label.special {
                 let here = specials_on.get(&focused_monitor).is_some_and(|s| s == ov::SPECIAL);
-                column![skin.say("special", false, if here { look.fg } else { look.fg_subtle })]
+                column![skin.say(skin.word("special", "Special"), false, if here { look.fg } else { look.fg_subtle })]
                     .align_x(Alignment::Center)
                     .into()
             } else {
@@ -530,7 +530,7 @@ impl Surface for Overview {
                 let mut col = column![].spacing(2).align_x(Alignment::Center);
                 if !glyph.is_empty() {
                     let size = if small { 16.0 } else { 18.0 };
-                    col = col.push(glyph_el(&glyph, size, if here { look.accent } else { look.fg_subtle }));
+                    col = col.push(glyph_el(&glyph, size, if here { kit::accent_ink(look, Color::TRANSPARENT) } else { look.fg_subtle }));
                 }
                 if !name.is_empty() {
                     col = col.push(skin.say(name, false, if here { look.fg } else { look.fg_subtle }));
@@ -560,7 +560,7 @@ impl Surface for Overview {
             let empty = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
             let column = column_of(cell);
             let inside: Element<'a, Msg> = if empty {
-                skin.say(if cell.kind == Kind::Home { "free" } else { "empty" }, false, skin.empty(lit, column)).into()
+                skin.say(if cell.kind == Kind::Home { skin.word("free", "Free") } else { skin.word("empty", "Empty") }, false, skin.empty(lit, column)).into()
             } else if cell.kind == Kind::Add {
                 glyph_el("add_2", 18.0, if lit { look.fg } else { faint })
             } else {
@@ -654,6 +654,8 @@ impl Surface for Overview {
             let (face, ink) = skin.badge(what);
             let ink = if what == Badge::Faint { skin.empty(false, column_of(cell)) } else { ink };
             let label = match &cell.key {
+                CellKey::Special(name) if name == ov::SPECIAL => skin.word("special", "Special").to_string(),
+                // A name the user gave.
                 CellKey::Special(name) => name.trim_start_matches("special:").to_string(),
                 _ => cell.id.to_string(),
             };

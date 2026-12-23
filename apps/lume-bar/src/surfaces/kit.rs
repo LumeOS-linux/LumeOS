@@ -38,10 +38,7 @@ pub(crate) fn nevoa() -> bool {
     tokens::now().nevoa()
 }
 
-/// `ink` no fainter than `least`, and as it is where that is less.
-pub(crate) fn no_fainter(ink: Color, least: f32) -> Color {
-    Color { a: ink.a.max(least), ..ink }
-}
+pub(crate) use lume_ui::palette::no_fainter;
 
 /// A shadow straight under what casts it.
 fn under(y: f32, blur: f32, color: Color) -> Shadow {
@@ -798,6 +795,12 @@ pub fn check_ink(look: &Look, on: bool) -> Color {
     if on { look.on_card().mark() } else { look.mark() }
 }
 
+/// A symbol in the accent, straight on the sheet or on `plate`: as near the
+/// accent as it is seen there.
+pub fn accent_ink(look: &Look, plate: Color) -> Color {
+    if nevoa() { look.on_soft_icon(look.accent, plate) } else { look.accent }
+}
+
 /// What a [`disc_row`]'s symbol is drawn in.
 pub fn disc_ink(look: &Look, on: bool) -> Color {
     if on { look.control.on_accent } else { look.fg }
@@ -813,6 +816,7 @@ pub fn disc_row<'a, M: Clone + 'static>(look: &Look, mark: impl Into<Element<'a,
         plain: false,
         detail: None,
         detail_mark: None,
+        whole: false,
         trailing: None,
         on: false,
         lit: false,
@@ -830,6 +834,7 @@ pub struct DiscRow<'a, M> {
     plain: bool,
     detail: Option<(String, Color)>,
     detail_mark: Option<Element<'a, M>>,
+    whole: bool,
     trailing: Option<Element<'a, M>>,
     on: bool,
     lit: bool,
@@ -849,6 +854,12 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
     /// The same, when it says what went wrong.
     pub fn wrong(mut self, s: impl Into<String>) -> Self {
         self.detail = Some((s.into(), self.look.danger));
+        self
+    }
+
+    /// That line whole, on as many as it takes: the row grows with it.
+    pub fn whole(mut self) -> Self {
+        self.whole = true;
         self
     }
 
@@ -909,7 +920,12 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         let mut lines: Vec<Element<'a, M>> = vec![line(self.name, if self.plain { TextStyle::Body } else { TextStyle::Row }, look.fg).into()];
         if let Some((s, color)) = self.detail {
             let mut under: Vec<Element<'a, M>> = self.detail_mark.into_iter().collect();
-            under.push(line(s, TextStyle::Subheadline, row_ink(look, color, self.on)).into());
+            let ink = row_ink(look, color, self.on);
+            under.push(if self.whole {
+                lume_ui::text::styled(s, TextStyle::Subheadline, false).class(cosmic::style::Text::Color(ink)).into()
+            } else {
+                line(s, TextStyle::Subheadline, ink).into()
+            });
             lines.push(widget::row::with_children(under).spacing(5).align_y(Alignment::Center).into());
         }
         let mark = container(self.mark).center(self.disc);
@@ -919,7 +935,8 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         ];
         items.extend(self.trailing);
         let content = widget::row::with_children(items).spacing(10).align_y(Alignment::Center);
-        let content = container(content).padding([0.0, ROW_PAD]).height(self.height).align_y(Alignment::Center);
+        let content = container(content).align_y(Alignment::Center);
+        let content = if self.whole { content.padding([6.0, ROW_PAD]) } else { content.padding([0.0, ROW_PAD]).height(self.height) };
         let radius = row_radius();
         let presses = self.on_press.is_some();
         let button = widget::button::custom(content)
@@ -1438,6 +1455,35 @@ mod tests {
                             let c = contrast(ink, ground);
                             assert!(c >= 4.48, "dark {dark}, on {on}, {ink:?}: {c:.2}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A symbol in the accent (the transcription's microphone, the category of
+    /// emoji in use, a copy's kind) at 3:1 over the worst wallpaper, on what it
+    /// lies on. Today's are the accent.
+    #[test]
+    fn a_symbol_in_the_accent_is_seen_on_its_plate() {
+        use lume_ui::palette::{atop, contrast};
+        for dark in [false, true] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), lume_ui::theme::accent(None, dark)] {
+                for opacity in [0.92, lume_ui::palette::POPUP_OPACITY_DEFAULT] {
+                    let base = Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(opacity));
+                    let look = base.popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
+                    let sheet = atop(look.card.bg, if dark { Color::WHITE } else { Color::BLACK });
+                    // A copy's tile is on the chosen row or on none, in one colour.
+                    let tile = atop(look.sheet.card, look.control.fill_2);
+                    let grounds = [(Color::TRANSPARENT, Color::TRANSPARENT), (look.control.fill_2, look.control.fill_2), (tile, tile), (tile, look.sheet.card)];
+                    for (of, plate) in grounds {
+                        let ink = accent_ink(&look, of);
+                        if !nevoa() {
+                            assert_eq!(ink, look.accent);
+                            continue;
+                        }
+                        let c = contrast(ink, atop(plate, sheet));
+                        assert!(c >= 2.98, "dark {dark}, {accent:?} at {opacity} on {plate:?}: {c:.2}");
                     }
                 }
             }

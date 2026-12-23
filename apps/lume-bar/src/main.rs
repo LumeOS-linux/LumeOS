@@ -12,7 +12,6 @@
 //! reached over its IPC. `lume-bar msg <toggle|open|close> <surface>` asks
 //! the running bar for one.
 
-mod backing;
 mod glyphs;
 mod halo;
 mod hover;
@@ -50,16 +49,14 @@ use cosmic::widget::{self, container, svg, text};
 use cosmic::{Application, Element};
 use lume_shell_core::monitors::lume_wm;
 use lume_shell_core::media;
+use lume_ui::backing::{self, BAR_H, FONT_PX, SCRIM_H};
 
 type WlOutput = cosmic::cctk::wayland_client::protocol::wl_output::WlOutput;
 
 const NAMESPACE: &str = "lume_bar";
 const SCRIM_NAMESPACE: &str = "lume_top_scrim";
-const BAR_H: f32 = 38.0;
-const SCRIM_H: f32 = 88.0;
 const PILL_H: f32 = 28.0;
 const APP_ICON: f32 = 18.0;
-const FONT_PX: f32 = 12.5;
 /// The QML shell's fallback order for the bar screen (Config.barScreens).
 const BAR_SCREENS: [&str; 2] = ["HDMI-A-1", "eDP-1"];
 /// Safety-net delay before placing the bar if preferred output / monitor list
@@ -995,46 +992,9 @@ fn cached_wallpaper_top(is_dark_theme: bool) -> (Option<WallpaperKey>, Option<Wa
 }
 
 fn read_wallpaper_top(path: &Path) -> Option<WallTop> {
-    let img = image::open(path).ok()?;
-    let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    // Sample the top 4% band (where the 32px topbar sits) focusing on the left 35% and
-    // right 35% where topbar text & icons actually live (center is covered by the Island).
-    // Uses true WCAG 2.1 linearized relative luminance so saturated blues/oranges (like
-    // macOS Sequoia Light) correctly get crisp white ink + dark scrim, flipping to dark
-    // ink only on genuinely pale/white top edges.
-    let srgb_to_linear = |c: u8| -> f64 {
-        let s = c as f64 / 255.0;
-        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-    };
-    let band_h = ((h as f32 * 0.04).round() as u32).clamp(1, h);
-    let step_x = (w / 48).max(1);
-    let step_y = (band_h / 6).max(1);
-    let left_end = (w as f32 * 0.35) as u32;
-    let right_start = (w as f32 * 0.65) as u32;
-    let mut sum = 0.0_f64;
-    let mut seen = Vec::new();
-    let mut y = 0;
-    while y < band_h {
-        let mut x = 0;
-        while x < w {
-            if x <= left_end || x >= right_start {
-                let p = rgb.get_pixel(x, y);
-                let lum = 0.2126 * srgb_to_linear(p[0])
-                    + 0.7152 * srgb_to_linear(p[1])
-                    + 0.0722 * srgb_to_linear(p[2]);
-                sum += lum;
-                seen.push(p.0);
-            }
-            x += step_x;
-        }
-        y += step_y;
-    }
-    let hard = backing::Hard::of(&seen, &Look::new(false, Color::BLACK, 1.0).bar)?;
-    Some(WallTop { luminance: sum / seen.len() as f64, hard })
+    let band = lume_settings_core::wallpapers::top_band(path)?;
+    let hard = backing::Hard::of(&band.seen, &Look::new(false, Color::BLACK, 1.0).bar)?;
+    Some(WallTop { luminance: band.luminance, hard })
 }
 
 fn sample_wallpaper_file_with(
@@ -1386,6 +1346,16 @@ impl Application for Bar {
                 }
             }
             Message::Topbar(m) => {
+                // The pointer off a pill, or off the bar: its rest is over.
+                match &m {
+                    topbar::Msg::HoverExit(seg) => {
+                        if let Some(name) = seg.popup() {
+                            self.surfaces.rest_over(Some(name));
+                        }
+                    }
+                    topbar::Msg::PointerLeft => self.surfaces.rest_over(None),
+                    _ => {}
+                }
                 let task = self.topbar.update(m, &ctx!(self));
                 // What it leaves to main is done in this same update: sent
                 // back as a message, a click waited for every window's view
@@ -1440,7 +1410,10 @@ impl Application for Bar {
             Message::HoverSwitch(seg) => {
                 if let Some(name) = seg.popup().filter(|name| self.surfaces.hover_switch(name)) {
                     let open = surfaces::Request::Open(name, Some(seg.id()));
-                    return self.surfaces(surfaces::Event::Request(open));
+                    let open = self.surfaces(surfaces::Event::Request(open));
+                    // After its own request, which answers the rest before.
+                    self.surfaces.hovered(name);
+                    return open;
                 }
                 window::changed(None);
                 return Task::none();
@@ -1466,6 +1439,8 @@ impl Application for Bar {
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
             Message::Surfaces(surfaces::Event::Ipc(verb, name)) if verb == "press" && Seg::opening(&name).is_some() => {
                 let seg = Seg::opening(&name).expect("checked by the guard");
+                // A shortcut is not the click that came with the rest.
+                self.surfaces.rest_over(None);
                 return self.update(Message::Press(seg));
             }
             Message::Surfaces(event) => {
@@ -1510,9 +1485,12 @@ impl Application for Bar {
                     return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
                 }
                 "edge_top_right_down" => {
+                    // A gesture is not the click that came with the rest.
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("cc", None)));
                 }
                 "edge_top_left_down" => {
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("notifications", None)));
                 }
                 "swipe_3_up" => {

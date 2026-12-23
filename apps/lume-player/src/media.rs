@@ -3,7 +3,8 @@
 //! scaletempo for speed changes, automatic rotation, the malformed-gap probe)
 //! and what the pipeline carries: audio and subtitle tracks, duration.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use cosmic::app::Task;
 use cosmic_player::iced_video_player::gst::prelude::*;
@@ -33,7 +34,44 @@ pub struct Media {
     /// get there, longer after a seek, and says the old state until then.
     paused: bool,
     failed: bool,
+    /// The last position known, in seconds: what it said, or was sent to.
+    at: Cell<f64>,
+    sent: Option<Sent>,
 }
+
+/// Where it was sent last. Until there is another frame it is on its way.
+struct Sent {
+    to: f64,
+    /// How many frames there had been.
+    frames: u64,
+    /// While paused: what is on screen since is what it brought.
+    paused: bool,
+    until: Until,
+}
+
+/// Past the last frame there is none to come: it is not waited for forever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Until {
+    at: Instant,
+    /// It is, or goes back from, a step forward: that may be past the end.
+    forward: bool,
+}
+
+impl Until {
+    fn new(now: Instant, forward: bool) -> Self {
+        Until { at: now + WAIT, forward }
+    }
+
+    /// For a step back from what is waited for until `self`. One seek ends the
+    /// other, so that with the key held none may arrive for long: the wait
+    /// starts over with each, or it would go on from the frame of long ago.
+    fn back(self, now: Instant) -> Self {
+        if self.forward { self } else { Until::new(now, false) }
+    }
+}
+
+/// How long the frame of a seek or a step is waited for.
+const WAIT: Duration = Duration::from_secs(2);
 
 impl Media {
     /// Opens `url` (blocks up to 5 s while the pipeline prerolls, as
@@ -51,6 +89,8 @@ impl Media {
             current_text: None,
             paused: false,
             failed: false,
+            at: Cell::new(0.0),
+            sent: None,
         };
         media.read_tracks();
         media.set_volume(volume);
@@ -100,8 +140,23 @@ impl Media {
         self.video.duration().as_secs_f64()
     }
 
+    /// The pipeline does not know until a seek or a step has settled, and
+    /// `Video::position` is 0 then: it is where it was sent.
     pub fn position(&self) -> f64 {
-        self.video.position().as_secs_f64()
+        match self.asked() {
+            Some(at) => self.at.set(at),
+            None => log::debug!("the pipeline does not say where it is: {:.3} s", self.at.get()),
+        }
+        self.at.get()
+    }
+
+    fn asked(&self) -> Option<f64> {
+        self.video.pipeline().query_position::<gst::ClockTime>().map(|at| Duration::from(at).as_secs_f64())
+    }
+
+    fn send(&mut self, to: f64, until: Until) {
+        self.at.set(to);
+        self.sent = Some(Sent { to, frames: self.video.frames(), paused: self.paused, until });
     }
 
     /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
@@ -112,8 +167,9 @@ impl Media {
             return;
         }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
-        if let Err(err) = self.video.seek(to, exact) {
-            log::warn!("seek to {secs:.2}s failed: {err}");
+        match self.video.seek(to, exact) {
+            Ok(()) => self.send(to.as_secs_f64(), Until::new(Instant::now(), false)),
+            Err(err) => log::warn!("seek to {secs:.2}s failed: {err}"),
         }
     }
 
@@ -140,6 +196,9 @@ impl Media {
             return;
         }
         self.paused = paused;
+        if !paused {
+            self.sent = None;
+        }
         self.video.set_paused(paused);
     }
 
@@ -172,21 +231,59 @@ impl Media {
 
     /// One frame forward (paused), as mpv's `.`.
     pub fn step_forward(&mut self) {
-        if self.has_video() {
-            self.set_paused(true);
+        if !self.has_video() {
+            return;
+        }
+        self.set_paused(true);
+        if !self.video.eos() {
+            let to = step_to(self.seen().0, self.frame(), self.duration());
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
+            self.send(to, Until::new(Instant::now(), true));
         }
     }
 
-    /// One frame back (paused), as mpv's `,`: an exact seek a frame earlier.
+    /// One frame back (paused), as mpv's `,`: an exact seek.
     pub fn step_back(&mut self) {
-        if self.has_video() {
-            self.set_paused(true);
-            let fps = self.video.framerate();
-            let frame = if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 };
-            let to = (self.position() - frame - 0.001).max(0.0);
-            self.seek(to, true);
+        if !self.has_video() {
+            return;
         }
+        self.set_paused(true);
+        let (middle, start) = self.seen();
+        let until = self.on_its_way().and(self.sent.as_ref()).map(|sent| sent.until.back(Instant::now()));
+        let sent = self.sent.as_ref().filter(|sent| sent.paused).map(|sent| sent.to);
+        self.seek(step_from(middle, self.frame(), start, sent), true);
+        if let (Some(until), Some(sent)) = (until, &mut self.sent) {
+            sent.until = until;
+        }
+    }
+
+    /// Where it was sent, while what is on screen is not yet that.
+    fn on_its_way(&self) -> Option<f64> {
+        let sent = self.sent.as_ref()?;
+        let waits = !self.video.eos()
+            && Instant::now() < sent.until.at
+            && (sent.frames == self.video.frames() || self.asked().is_none());
+        waits.then_some(sent.to)
+    }
+
+    /// The middle of the frame on screen and when it starts, or only the first
+    /// of the one on its way there. From the middle of a frame to that of
+    /// another, rounding does not count.
+    fn seen(&self) -> (f64, Option<f64>) {
+        if let Some(to) = self.on_its_way() {
+            return (to, None);
+        }
+        let Some((start, end)) = self.video.shown() else {
+            return (self.position(), None);
+        };
+        let start = start.as_secs_f64();
+        (middle_of(start, end.as_secs_f64(), self.frame()), Some(start))
+    }
+
+    /// How long a frame is shown.
+    fn frame(&self) -> f64 {
+        let fps = self.video.framerate();
+        if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 }
     }
 
     /// playbin's flags: video and audio always, text only with a subtitle on.
@@ -210,10 +307,43 @@ impl Media {
     }
 }
 
+/// The middle of a frame. It is counted from its end: a seek into it leaves only
+/// the rest, that starts later (`Video::shown`).
+fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
+    if end > start { end - frame / 2.0 } else { start + frame / 2.0 }
+}
+
+/// The middle of the frame after the one with its middle at `middle`. Some
+/// films do not say how long they are: `duration` is 0 then.
+fn step_to(middle: f64, frame: f64, duration: f64) -> f64 {
+    let to = middle + frame;
+    if duration > 0.0 { to.min(duration) } else { to }
+}
+
+/// Where to look for the frame before the one with its middle at `middle`,
+/// which is what came of the seek to `sent`. One that is there for longer than
+/// is usual starts earlier than that: from its start it is half a frame, but
+/// from where that seek cut it, a whole one, and it may take a few of these to
+/// get out of it.
+///
+/// Such a frame may also say that it ends when one usually does. What is
+/// sought to after that brings the next one, again: it goes on from there.
+fn step_from(middle: f64, frame: f64, start: Option<f64>, sent: Option<f64>) -> f64 {
+    let to = middle - frame;
+    let Some(start) = start else { return to.max(0.0) };
+    if let Some(sent) = sent.filter(|sent| start - sent > frame / 4.0) {
+        return (sent - frame).max(0.0);
+    }
+    // One sought to right at its start is whole all the same.
+    let is_long = middle + frame / 2.0 - start > 1.25 * frame;
+    let is_cut = is_long && sent.is_some_and(|sent| (sent - start).abs() < 1e-6);
+    to.min(start - if is_cut { frame } else { frame / 2.0 }).max(0.0)
+}
+
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
-/// is not it.
+/// is not it, nor is anything known of one with no `duration`.
 fn at_end(secs: f64, duration: f64) -> bool {
-    secs > 0.0 && secs >= duration - 0.001
+    duration > 0.0 && secs > 0.0 && secs >= duration - 0.001
 }
 
 impl Drop for Media {
@@ -240,15 +370,125 @@ fn language_name(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::at_end;
+    use std::time::{Duration, Instant};
+
+    use super::{Until, WAIT, at_end, middle_of, step_from, step_to};
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
         assert!(at_end(525.0, 525.0) && at_end(530.0, 525.0));
         // The frame before, as `step_back` asks for it.
         for fps in [24.0, 30.0, 120.0, 240.0] {
-            assert!(!at_end(525.0 - 1.0 / fps - 0.001, 525.0), "{fps}");
+            assert!(!at_end(525.0 - 0.5 / fps, 525.0), "{fps}");
         }
         assert!(!at_end(520.0, 525.0) && !at_end(0.0, 0.1) && !at_end(0.0, 0.0));
+    }
+
+    #[test]
+    fn stepping_back_goes_through_every_frame() {
+        for fps in [10.0, 24000.0 / 1001.0, 30.0, 60.0, 240.0] {
+            let frame = 1.0 / fps;
+            for rounded in [false, true] {
+                // Matroska's milliseconds.
+                let time = |n: i32| {
+                    let at = f64::from(n) * frame;
+                    if rounded { (at * 1000.0).round() / 1000.0 } else { at }
+                };
+                // As it is while playing, and cut by the seek there after that.
+                let (mut start, mut cut) = (time(1000), None);
+                for n in (0..1000).rev() {
+                    let to = step_from(middle_of(start, time(n + 2), frame), frame, Some(start), cut);
+                    assert!(time(n) < to && to < time(n + 1), "{fps} {rounded} {n}: {to}");
+                    (start, cut) = (to, Some(to));
+                }
+                assert_eq!(step_from(middle_of(start, time(1), frame), frame, Some(start), cut), 0.0);
+            }
+        }
+        // It is not known for how long: the start is all there is.
+        assert!((step_from(middle_of(2.0, 2.0, 0.1), 0.1, Some(2.0), None) - 1.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stepping_back_leaves_a_frame_that_is_there_for_long() {
+        let frame = 1.0 / 30.0;
+        // Twice as long, two of them in a row, and ten times.
+        let long = [1, 1, 2, 1, 2, 2, 1, 10, 1, 1];
+        let starts: Vec<f64> =
+            long.iter().scan(0, |at, n| Some(f64::from(std::mem::replace(at, *at + n)) * frame)).collect();
+        let end = |n: usize| starts[n] + f64::from(long[n]) * frame;
+        let mut at = long.len() - 1;
+        let (mut start, mut cut) = (starts[at], None);
+        let mut taken = vec![0; long.len()];
+        while at > 0 {
+            taken[at] += 1;
+            assert!(taken[at] <= long[at], "{at}: {taken:?}");
+            let to = step_from(middle_of(start, end(at), frame), frame, Some(start), cut);
+            let there = starts.iter().rposition(|start| *start <= to).unwrap();
+            assert!(at - there <= 1, "{at} to {there}");
+            (start, cut) = (to, Some(to));
+            at = there;
+        }
+        assert_eq!((taken[9], taken[8], taken[6], taken[1]), (1, 1, 1, 1), "{taken:?}");
+        // Come to while playing, the long one is whole, and left at once.
+        assert!(step_from(middle_of(starts[7], end(7), frame), frame, Some(starts[7]), None) < starts[7]);
+    }
+
+    #[test]
+    fn a_frame_sought_to_at_its_very_start_is_one_step_too() {
+        for fps in [24000.0 / 1001.0, 30.0, 60.0, 120.0, 240.0] {
+            let frame = 1.0 / fps;
+            // Matroska's milliseconds.
+            let time = |n: i32| (f64::from(n) * frame * 1000.0).round() / 1000.0;
+            for n in 1..1000 {
+                let start = time(n);
+                let to = step_from(middle_of(start, time(n + 1), frame), frame, Some(start), Some(start));
+                assert!(time(n - 1) <= to && to < start, "{fps} {n}: {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_held_waits_on_but_not_past_the_end() {
+        let start = Instant::now();
+        let mut back = Until::new(start, false);
+        let mut past = Until::new(start, true);
+        for n in 1..=120 {
+            let now = start + Duration::from_millis(33) * n;
+            back = back.back(now);
+            past = past.back(now);
+            assert_eq!(back, Until::new(now, false));
+        }
+        assert_eq!(past.at, start + WAIT);
+    }
+
+    #[test]
+    fn stepping_back_crosses_what_no_frame_covers() {
+        let frame = 1.0 / 30.0;
+        // Matroska's: each says that it ends a thirtieth later, but there are
+        // none at 120 nor from 151 to 159.
+        let there = |n: i32| (100..=170).contains(&n) && n != 120 && !(151..=159).contains(&n);
+        let time = |n: i32| (f64::from(n) * frame * 1000.0).round() / 1000.0;
+        let (mut at, mut start, mut sent) = (165, time(165), None);
+        let (mut seen, mut pressed) = (vec![at], 0);
+        while at > 110 {
+            pressed += 1;
+            assert!(pressed <= 55, "{seen:?}");
+            let to = step_from(middle_of(start, time(at) + frame, frame), frame, Some(start), sent);
+            // The one that is there then, or the next.
+            at = (100..=170).find(|n| there(*n) && to < time(*n) + frame - 1e-3).unwrap();
+            start = to.max(time(at));
+            sent = Some(to);
+            if seen.last() != Some(&at) {
+                seen.push(at);
+            }
+        }
+        assert_eq!(seen, (110..=165).rev().filter(|n| there(*n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_step_in_a_film_of_unknown_length_does_not_lead_to_its_start() {
+        assert_eq!(step_to(5.0, 0.1, 0.0), 5.1);
+        assert_eq!(step_to(5.0, 0.1, 5.05), 5.05);
+        assert!(!at_end(5.1, 0.0));
     }
 }

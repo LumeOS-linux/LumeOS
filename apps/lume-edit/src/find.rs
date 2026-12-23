@@ -26,6 +26,7 @@ use lume_ui::text::{self, Style};
 use regex::Regex;
 
 use crate::chrome::{self, Slide};
+use crate::nevoa;
 use crate::view::{ACCENT_LINE, Look};
 
 #[derive(Clone, Debug)]
@@ -88,6 +89,13 @@ const BUTTONS_W: f32 = 172.0;
 
 impl Mode {
     fn height(self) -> f32 {
+        if lume_ui::tokens::now().nevoa() {
+            return match self {
+                Mode::Closed => 0.0,
+                Mode::Find | Mode::GoToLine => nevoa::find_height(1),
+                Mode::Replace => nevoa::find_height(2),
+            };
+        }
         match self {
             Mode::Closed => 0.0,
             Mode::Find | Mode::GoToLine => ROW_H + UNDER,
@@ -124,9 +132,11 @@ impl Find {
             shown: Mode::Closed,
             slide: Slide::at(0.0),
             in_replace: false,
-            search_id: widget::Id::unique(),
-            replace_id: widget::Id::unique(),
-            goto_id: widget::Id::unique(),
+            // Named, as each may stand where another was: a unique one would be
+            // taken over by it, and the keyboard asked for in vain.
+            search_id: widget::Id::new("find"),
+            replace_id: widget::Id::new("replace"),
+            goto_id: widget::Id::new("line"),
             query: String::new(),
             replace: String::new(),
             goto_value: String::new(),
@@ -142,7 +152,8 @@ impl Find {
         self.mode != Mode::Closed
     }
 
-    fn is_find_open(&self) -> bool {
+    /// Whether what is open is the search, and not where to go to a line.
+    pub fn is_find_open(&self) -> bool {
         matches!(self.mode, Mode::Find | Mode::Replace)
     }
 
@@ -325,16 +336,22 @@ impl Find {
             Message::ToggleReplace,
             look,
         ));
-        let steps = glass::group(
-            vec![
-                chrome::icon_button(sym::CHEVRON_LEFT, false, found.then_some(Message::Previous), &cap),
-                chrome::icon_button(sym::CHEVRON_RIGHT, false, found.then_some(Message::Next), &cap),
-            ],
-            cap,
-        );
+        let (back, on) = (found.then_some(Message::Previous), found.then_some(Message::Next));
+        let steps: Element<'_, Message> = match &look.nevoa {
+            Some(p) => nevoa::steps(back, on, p),
+            None => glass::group(
+                vec![
+                    chrome::icon_button(sym::CHEVRON_LEFT, false, back, &cap),
+                    chrome::icon_button(sym::CHEVRON_RIGHT, false, on, &cap),
+                ],
+                cap,
+            )
+            .into(),
+        };
         let mut column = widget::column::with_capacity(2).push(Self::row(
             field,
-            vec![steps.into(), chrome::text_button("Done", Some(Message::Close), &cap)],
+            vec![steps, wide_button("Done", Some(Message::Close), look)],
+            true,
             look,
         ));
 
@@ -344,16 +361,18 @@ impl Find {
                 .on_input(Message::ReplaceChanged)
                 .on_submit(|_| Message::Replace)
                 .on_tab(Message::OtherField);
-            let both = glass::group(
-                vec![
-                    chrome::text_item("Replace", found.then_some(Message::Replace), &cap),
-                    chrome::text_item("All", found.then_some(Message::ReplaceAll), &cap),
-                ],
-                cap,
-            );
+            let (one, all) = (found.then_some(Message::Replace), found.then_some(Message::ReplaceAll));
+            let both = match look.nevoa {
+                Some(_) => vec![wide_button("Replace", one, look), wide_button("All", all, look)],
+                None => {
+                    let items = vec![chrome::text_item("Replace", one, &cap), chrome::text_item("All", all, &cap)];
+                    vec![glass::group(items, cap).into()]
+                }
+            };
             column = column.push(Self::row(
                 vec![mark(sym::PENCIL, look), input.into()],
-                vec![both.into()],
+                both,
+                false,
                 look,
             ));
         }
@@ -361,7 +380,6 @@ impl Find {
     }
 
     fn view_goto(&self, look: &Look) -> widget::Column<'_, Message, cosmic::Theme> {
-        let cap = chrome::capsule_look(look);
         let valid = parse_line_col(&self.goto_value).is_some();
         let input = self
             .input("Line, or line:column", &self.goto_value, Field::Line, look)
@@ -370,9 +388,10 @@ impl Find {
         widget::column::with_capacity(1).push(Self::row(
             vec![mark(sym::DOC_TEXT, look), input.into()],
             vec![
-                chrome::text_button("Go", valid.then_some(Message::GoToSubmit), &cap),
-                chrome::text_button("Done", Some(Message::Close), &cap),
+                wide_button("Go", valid.then_some(Message::GoToSubmit), look),
+                wide_button("Done", Some(Message::Close), look),
             ],
+            true,
             look,
         ))
     }
@@ -406,15 +425,19 @@ impl Find {
     fn row<'a>(
         field: Vec<Element<'a, Message>>,
         buttons: Vec<Element<'a, Message>>,
+        first: bool,
         look: &Look,
     ) -> Element<'a, Message> {
+        if let Some(p) = &look.nevoa {
+            return nevoa::find_row(field, buttons, first, p);
+        }
         let field = widget::row::with_children(field).spacing(6).height(Length::Fill).align_y(Alignment::Center);
         let field = widget::container(field)
             .padding([0.0, 5.0, 0.0, 10.0])
             .width(Length::Fill)
             .height(FIELD_H);
         let field = chrome::sunken(field, look, FIELD_H / 2.0);
-        let field = chrome::ringed(field, FIELD_H / 2.0);
+        let field = chrome::ringed(field, FIELD_H / 2.0, 2.0, Color { a: 0.65, ..ACCENT_LINE });
         let buttons = widget::row::with_children(buttons)
             .spacing(chrome::GAP)
             .width(BUTTONS_W)
@@ -586,6 +609,14 @@ pub fn match_colors(dark: bool) -> (cosmic_text::Color, cosmic_text::Color) {
     }
 }
 
+/// A text button that shares its row's room with the others.
+fn wide_button<'a>(label: &'a str, press: Option<Message>, look: &Look) -> Element<'a, Message> {
+    match &look.nevoa {
+        Some(p) => nevoa::wide_button(label, press, p),
+        None => chrome::text_button(label, press, &chrome::capsule_look(look)),
+    }
+}
+
 fn mark<'a>(icon: Symbol, look: &Look) -> Element<'a, Message> {
     symbol(icon, 13.0, Weight::Medium).class(cosmic::style::Text::Color(look.subtle)).into()
 }
@@ -596,6 +627,10 @@ fn letters<'a>(label: &'static str) -> Element<'a, Message> {
 
 /// An option at a field's right end: in the accent while it is on.
 fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press: Message, look: &Look) -> Element<'a, Message> {
+    if let Some(p) = &look.nevoa {
+        return nevoa::option(content, tip, on, press, p);
+    }
+    let tip = text::body(tip);
     let look = *look;
     let style = move |plate: f32| {
         let mut s = widget::button::Style::new();
@@ -616,11 +651,16 @@ fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press:
             pressed: Box::new(move |_, _| style(0.12)),
         })
         .on_press(press);
-    widget::tooltip(button, text::body(tip), widget::tooltip::Position::Bottom).into()
+    widget::tooltip(button, tip, widget::tooltip::Position::Bottom).into()
 }
 
 /// A text input with nothing of its own but the text.
-fn bare(look: Look) -> cosmic::theme::TextInput {
+pub(crate) fn bare(look: Look) -> cosmic::theme::TextInput {
+    // What is selected is written over the accent, or shows through a tint.
+    let (selected, over) = match look.nevoa {
+        Some(p) => (p.accent, p.control.on_accent),
+        None => (Color { a: 0.30, ..ACCENT_LINE }, look.fg),
+    };
     let style = move |_: &cosmic::Theme| widget::text_input::Appearance {
         background: Color::TRANSPARENT.into(),
         border_radius: 0.0.into(),
@@ -629,10 +669,10 @@ fn bare(look: Look) -> cosmic::theme::TextInput {
         border_color: Color::TRANSPARENT,
         label_color: look.subtle,
         placeholder_color: look.faint,
-        selected_text_color: look.fg,
+        selected_text_color: over,
         icon_color: None,
         text_color: Some(look.fg),
-        selected_fill: Color { a: 0.30, ..ACCENT_LINE },
+        selected_fill: selected,
     };
     cosmic::theme::TextInput::Custom {
         active: Box::new(style),

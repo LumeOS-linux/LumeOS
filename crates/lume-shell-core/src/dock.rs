@@ -324,7 +324,7 @@ pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::dock::OPACITY;
 pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// The glass behind the plate unless Settings says otherwise (sigma 6.8 in
 /// lume-comp), and the range Settings offers.
-pub const BLUR_STRENGTH_DEFAULT: u8 = 2;
+pub const BLUR_STRENGTH_DEFAULT: u8 = lume_tokens::values::dock::BLUR as u8;
 pub const BLUR_STRENGTH_MAX: u8 = 10;
 
 impl Default for DockConfig {
@@ -1299,19 +1299,20 @@ mod tests {
         let d = DockConfig::default();
         assert_eq!((d.transparency, d.blur_strength), (TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT));
         // The new look's plate is as opaque as its sheets, by its tokens.
-        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.335 } else { 0.86 };
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 2));
+        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.335 } else { 0.92 };
+        let blur = if lume_tokens::values::VISUAL == "hoje" { 2 } else { 10 };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, blur));
         let both = |json: &str| {
             let c = config_of(json);
             (c.transparency, c.blur_strength)
         };
-        assert_eq!(both("{}"), (opacity, 2));
+        assert_eq!(both("{}"), (opacity, blur));
         assert_eq!(both(r#"{"dock_transparency":0.5,"dock_blur_strength":4}"#), (0.5, 4));
         assert_eq!(both(r#"{"dock_transparency":0.05,"dock_blur_strength":0}"#), (TRANSPARENCY_MIN, 1));
         assert_eq!(both(r#"{"dock_transparency":3,"dock_blur_strength":99}"#), (1.0, BLUR_STRENGTH_MAX));
         assert_eq!(both(r#"{"dock_transparency":-1,"dock_blur_strength":-7}"#), (TRANSPARENCY_MIN, 1));
-        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (opacity, 2));
-        assert_eq!(both("{ not json"), (opacity, 2));
+        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (opacity, blur));
+        assert_eq!(both("{ not json"), (opacity, blur));
     }
     use super::*;
 
