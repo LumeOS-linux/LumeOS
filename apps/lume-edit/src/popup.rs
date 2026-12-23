@@ -207,7 +207,8 @@ fn positioner(card: Size, at: Point, gravity: Gravity) -> SctkPositioner {
     // Within the parent, as an anchor has to be. In the set `nevoa` the
     // margin is wider than what is over the menu: the rest goes in `offset`.
     let (x, y) = ((at.x + dx).round() as i32, (at.y - margin).round() as i32);
-    let out = if lume_ui::tokens::now().nevoa() { (x.min(0), y.min(0)) } else { (0, 0) };
+    let nevoa = lume_ui::tokens::now().nevoa();
+    let out = if nevoa { (x.min(0), y.min(0)) } else { (0, 0) };
     let (x, y) = (x.max(0), y.max(0));
     let (w, h) = (surface.width.ceil(), surface.height.ceil());
     SctkPositioner {
@@ -217,8 +218,10 @@ fn positioner(card: Size, at: Point, gravity: Gravity) -> SctkPositioner {
         anchor: Anchor::TopLeft,
         gravity,
         offset: out,
-        // Slide and flip at the screen's edges only.
-        constraint_adjustment: 15,
+        // At the screen's edges only: 15 slides and flips, 3 slides. Flipped,
+        // the margin comes twice between the pointer and the card, too much
+        // where it is the wide one of `nevoa`.
+        constraint_adjustment: if nevoa { 3 } else { 15 },
         reactive: true,
     }
 }
@@ -575,6 +578,7 @@ mod tests {
         // The card's top-left corner at the pointer: the surface a margin up and left.
         let m = margin() as i32;
         assert_eq!((p.anchor_rect.x, p.anchor_rect.y, p.offset), (100 - m, 200 - m, (0, 0)));
+        assert_eq!(p.constraint_adjustment, if lume_ui::tokens::now().nevoa() { 3 } else { 15 });
         // Under the ⋯: the card's top-right corner at the point.
         let p = positioner(card, Point::new(500.0, 50.0), Gravity::BottomLeft);
         assert_eq!((p.anchor_rect.x, p.anchor_rect.y + p.offset.1), (500 + m, 50 - m));
