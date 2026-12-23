@@ -148,6 +148,17 @@ fn sidebar_order() -> impl Iterator<Item = Section> {
 }
 
 impl Info {
+    /// Its glyph among the program's own (`icons::glyph_handle`), for the
+    /// sections without an SF Symbol.
+    pub fn glyph(&self) -> &'static str {
+        match self.section {
+            Bluetooth => "bluetooth",
+            Decorations => "window",
+            Shortcuts => "keyboard_shortcuts",
+            _ => "",
+        }
+    }
+
     /// Search by label or keyword, case-insensitive substring.
     pub fn matches(&self, query: &str) -> bool {
         let q = query.trim().to_lowercase();

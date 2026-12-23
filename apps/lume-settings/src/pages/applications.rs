@@ -127,13 +127,13 @@ impl Page {
     }
 
     fn sync_scroll(&mut self, scroll: &PageScroll) {
-        let (offset, vh) = scroll.get();
+        let (_, vh) = scroll.get();
         if vh <= 0.0 {
             self.list_state.reset();
             return;
         }
         let count = self.filtered.len();
-        let visible_y = (offset - self.list_top.get()).max(0.0);
+        let visible_y = scroll.past(self.list_top.get());
         let range = virtual_list::compute_range(count, APP_ROW_H, 0.0, 0.0, self.list_state.slack(), visible_y, vh);
         let pool_len = virtual_list::compute_pool_len(self.list_state.pool_len(), range.len(), self.list_state.slack());
         self.list_state.apply(virtual_list::Update { range, pool_len });
