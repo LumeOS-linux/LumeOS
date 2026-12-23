@@ -424,6 +424,14 @@ pub enum Event {
     Look,
 }
 
+/// Whether news of a service may change the height of card `name`, which is
+/// then measured again. The bar already does it for `power` and `audio`;
+/// `sys` only moves figures, and every second or two; the island measures
+/// itself.
+fn resizes(name: &str, service: &str) -> bool {
+    name != "island" && !matches!(service, "power" | "audio" | "sys")
+}
+
 /// What the bar hands the host on each event.
 pub struct Env {
     /// The bar's output: cards opened under a pill go there.
@@ -1553,12 +1561,15 @@ impl Registry {
                     .filter(|s| s.services().contains(&changed))
                     .map(|s| s.name())
                     .collect();
+                // An open card may have grown or shrunk with it.
+                let mut tasks = vec![task];
+                tasks.extend(names.iter().filter(|n| resizes(n, changed)).map(|n| self.measure_soon(n)));
                 names.extend(affected_overlays);
                 if bar_reads_service(changed) {
                     names.push(BAR_TARGET);
                 }
                 self.reach = if names.is_empty() { Reach::Nothing } else { Reach::Only(names) };
-                task
+                Task::batch(tasks)
             }
             Event::Msg(msg) => {
                 let (name, task, fx) = self.dispatch(msg, shared);
@@ -3863,6 +3874,16 @@ mod edge_tests {
 #[cfg(test)]
 mod look_tests {
     use super::*;
+
+    #[test]
+    fn a_card_is_measured_again_when_its_rows_may_change() {
+        for (name, service) in [("sound", "buds"), ("sound", "bt"), ("wifi", "net"), ("bluetooth", "bt"), ("notifications", "notifications")] {
+            assert!(resizes(name, service), "{name}, {service}");
+        }
+        for (name, service) in [("sound", "audio"), ("battery", "power"), ("procs", "sys"), ("island", "media")] {
+            assert!(!resizes(name, service), "{name}, {service}");
+        }
+    }
 
     /// Where a card is, the room for its shadow and its corners: today's as
     /// they were, the new look's as the approved screens have them.
