@@ -6026,6 +6026,7 @@ dependencies = [
  "log",
  "lume-tokens",
  "rustix 1.1.6",
+ "serde",
  "serde_json",
  "tokio",
  "toml 0.8.23",
