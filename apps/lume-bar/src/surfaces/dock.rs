@@ -3391,9 +3391,12 @@ impl Dock {
                 .opacity(opacity)
                 .into(),
             Some(None) => {
-                let ink = look.fg_subtle;
-                let bg = look.glyph_bg;
-                let edge = look.card.edge;
+                let (bg, ink, edge) = if nevoa::on() {
+                    let (bg, ink) = nevoa::no_icon(look);
+                    (bg, ink, Color::TRANSPARENT)
+                } else {
+                    (look.glyph_bg, look.fg_subtle, look.card.edge)
+                };
                 container(
                     svg(symbols::get("desktop_windows"))
                         .width(size * 0.56)
@@ -4431,11 +4434,11 @@ mod tests {
         let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
         assert_eq!(dock.plate_h(), 63.0, "the plate");
         near(dock.plate_radius(), 20.0, "its corners");
-        near(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
+        assert_eq!(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
         up.peek = Some(("app0".into(), 600.0));
         let (_, widths, thumb_h, card) = dock.peek(&up).expect("it runs");
         assert_eq!((widths, thumb_h), (vec![240.0; 3], 150.0));
-        near(bottom(card), 78.0, "the windows' card");
+        assert_eq!(bottom(card), 78.0, "the windows' card");
         assert_eq!((card.width, card.height, tile_h(150.0)), (806.0, 270.0, 204.0));
         // The card is drawn as it is counted, and its pictures where the pointer looks for them.
         let new = <cosmic::Renderer as cosmic::iced::core::renderer::Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
@@ -4473,6 +4476,24 @@ mod tests {
         // Two pixels around the bubble are the glass's.
         near(bottom(dock.name_rect(&up, 0)) + 2.0, 85.0, "the name");
         assert_eq!((dot_room(), shape().dot_off, shape().dot_focused), (13.0, 4.0, 12.0));
+    }
+
+    /// An app with no icon is read whatever is behind the Dock: its plate
+    /// lets nothing through, and its sign is at least 3 to 1 on it.
+    #[test]
+    fn an_app_with_no_icon_is_read_on_any_glass() {
+        if !nevoa::on() {
+            return;
+        }
+        for dark in [false, true] {
+            for glass in [None, Some(0.55)] {
+                let look = Look::new_with_blur(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0, true).with_popup_material(glass);
+                let (plate, ink) = nevoa::no_icon(&look);
+                assert_eq!((plate.a, ink.a), (1.0, 1.0), "{dark} {glass:?}");
+                let contrast = lume_ui::palette::contrast(ink, plate);
+                assert!(contrast >= 3.0, "{dark} {glass:?}: {contrast}");
+            }
+        }
     }
 
     /// The glass is the plate's rounded region as it is drawn, and the plate

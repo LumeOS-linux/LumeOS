@@ -6,7 +6,7 @@
 use cosmic::iced::{Alignment, Padding};
 use cosmic::iced::advanced::text::EllipsizeHeightLimit;
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
-use lume_ui::palette::Place;
+use lume_ui::palette::{Place, atop};
 use lume_ui::shell::button::{self, button};
 use lume_ui::shell::label::{self, label};
 use lume_ui::shell::sheet::{card, sheet};
@@ -26,11 +26,18 @@ pub(super) const SHAPE: Shape = Shape {
     dot_focused: 12.0,
     separator_inset: 0.18,
     tip_air: 16.5,
-    menu_air: 9.5,
-    peek_air: 9.5,
+    menu_air: 7.0,
+    peek_air: 7.0,
     head_gap: 10.0,
     foot_gap: 0.0,
 };
+
+/// The plate of an app with no icon and the sign on it, both opaque: the
+/// Dock's glass takes the colour of anything, and an app's icon does not.
+pub(super) fn no_icon(look: &Look) -> (Color, Color) {
+    let plate = atop(look.control.fill_2, look.sheet.solid);
+    (plate, atop(look.fg_subtle, plate))
+}
 
 /// The room beside the windows' card, which its shadow takes.
 pub(super) fn card_room() -> f32 {
