@@ -179,7 +179,7 @@ const COLUMN: f64 = 142.0;
 
 /// A line of text in a style, its box `top` down.
 fn line(x: f64, top: f64, style: Style, weight: u16, c: Paint, s: &str, at: At) -> String {
-    sized(x, top + f64::from(style.line_height()) / 2.0, f64::from(style.size()), weight, c, s, at)
+    sized(x, top + high(style) / 2.0, size_of(style), weight, c, s, at)
 }
 
 /// The same with its middle at `cy`.
@@ -200,8 +200,14 @@ fn sized(x: f64, cy: f64, size: f64, weight: u16, c: Paint, s: &str, at: At) -> 
     )
 }
 
+/// The styles' own sizes, whatever the letters' size in Settings is: a widget
+/// is as large as it was put, and its words with it.
+fn size_of(style: Style) -> f64 {
+    f64::from(style.token(tokens::now()).size)
+}
+
 fn high(style: Style) -> f64 {
-    f64::from(style.line_height())
+    f64::from(style.token(tokens::now()).line)
 }
 
 /// A thin bar `v` hundredths full.
@@ -252,7 +258,7 @@ pub fn parts(what: What, w: f64, h: f64, look: &Look, d: &Shown, lang: Lang) -> 
             let row = 38.0;
             let mid = PAD + row / 2.0;
             let beside = |cy: f64, style: Style, weight: u16, c: Paint, words: &str, back: &str| {
-                let size = f64::from(style.size());
+                let size = size_of(style);
                 format!(
                     "<text x=\"{}\" y=\"{}\" font-family=\"{f}\"><tspan font-size=\"{}\" font-weight=\"{}\" {back}>{}</tspan>\
                      <tspan dx=\"9\" dy=\"{}\" font-size=\"{}\" font-weight=\"{weight}\" {}>{}</tspan></text>",
@@ -387,7 +393,7 @@ fn batteries_small(s: &mut String, look: &Look, d: &Shown, all: &[Cell], t: &gla
     *s += &bar(PAD, top + head + 7.0, iw, main.pct, colour(main.pct), look.track);
     for (i, b) in rest.iter().enumerate() {
         let mid = top + head + 7.0 + BAR_H + 6.0 + (i as f64 + 0.5) * row;
-        let size = f64::from(Style::Callout.size());
+        let size = size_of(Style::Callout);
         *s += &device(b.device, PAD + 7.5, mid, 15.0, look.ink_2);
         // As long as it may be before the number.
         let name = cut(&t.label(b, all), iw - 23.0 - 40.0, size);
@@ -433,12 +439,12 @@ fn dial(look: &Look, d: &Shown, cx: f64, cy: f64, across: f64, day: Option<&str>
             if hour { 1.0 } else { 0.55 }
         );
     }
-    let size = f64::from(Style::Headline.size());
+    let size = size_of(Style::Headline);
     for (n, x, y) in [("12", 0.0, -42.0), ("3", 42.0, 0.0), ("6", 0.0, 42.0), ("9", -42.0, 0.0)] {
         s += &sized(cx + x * u, cy + y * u, size, 600, look.ink, n, At::Middle);
     }
     if let Some(day) = day {
-        s += &sized(cx, cy - 23.0 * u, f64::from(Style::Footnote.size()), 600, look.ink_2, day, At::Middle);
+        s += &sized(cx, cy - 23.0 * u, size_of(Style::Footnote), 600, look.ink_2, day, At::Middle);
     }
     let hand = |a: f64, r: f64, w: f64, c: Paint| {
         let (x, y) = p(a, r);
@@ -456,7 +462,7 @@ fn days(look: &Look, initials: [&str; 7], d: &Shown, (x, y, w, h): (f64, f64, f6
     let row = h / (weeks.len() + 1) as f64;
     let col = w / 7.0;
     let style = if big { Style::Body } else { Style::Subheadline };
-    let size = f64::from(style.size());
+    let size = size_of(style);
     // The plate: its inset in the column, its height and its corners.
     let (inset, tall, corner) = if big { (8.0, 22.0, 9.0) } else { (1.0, 18.0, 6.0) };
     let tall = f64::min(tall, row);
