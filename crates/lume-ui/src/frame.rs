@@ -818,7 +818,7 @@ mod tests {
             let px = 1.0 / scale;
             for tone in [0.0, 0.4, 1.0] {
                 let mut framed: cosmic::iced::Element<'_, (), (), Recorder> =
-                    Framed::new(cosmic::iced::Element::new(Filler), bg, 36.0, colors, Shadow::default()).lit(tone).into();
+                    Framed::new(cosmic::iced::Element::new(Filler), bg, 36.0, colors, Shadow::default()).lit(Some(tone)).into();
                 let mut r = Recorder::default();
                 let mut tree = Tree::new(&framed);
                 let node = framed.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(Size::ZERO, size));
