@@ -954,7 +954,8 @@ impl Topbar {
     pub fn rebuild_glyphs(&mut self, s: &Ctx<'_>) {
         let level = if s.sv.audio.muted { 0.0 } else { s.sv.audio.volume.clamp(0.0, 1.0) };
         self.speaker = glyphs::speaker(level, s.look.fg);
-        self.battery = glyphs::battery(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, pill_knockout(&s.look));
+        let low = surfaces::kit::nevoa().then_some(s.look.danger);
+        self.battery = glyphs::battery_in(s.sv.power.level, s.sv.power.charging, s.sv.power.plugged, s.look.fg, low);
         self.cc = glyphs::control_center(14.0, s.look.fg);
     }
 
