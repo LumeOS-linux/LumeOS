@@ -4185,6 +4185,18 @@ impl Dock {
         }
     }
 
+    /// Without an app there is no plate.
+    pub(super) fn app_for_test(&mut self, key: &str) {
+        self.apps.push(App {
+            key: key.into(),
+            class: key.into(),
+            name: key.into(),
+            entry: None,
+            windows: Vec::new(),
+            pinned: true,
+        });
+    }
+
     pub(super) fn gone_for_test(&mut self) {
         self.up = None;
     }
@@ -4806,7 +4818,11 @@ mod tests {
                 pinned: true,
             };
             let mut dock = Dock { monitors: vec!["DP-1".into()], apps: (0..8).map(app).collect(), ..Default::default() };
+            // The position is the main display's: there has to be one.
+            dock.hypr_monitors =
+                vec![hypr::Monitor { name: "DP-1".into(), width: 2560, height: 1440, scale: 1.0, ..Default::default() }];
             dock.cfg.primary_position = position;
+            assert_eq!(dock.position("DP-1"), position);
             let mut up = Up::new("DP-1".into(), Glide::still(1.0));
             let rest = dock.glass_region(&up);
             assert!(!rest.is_empty());

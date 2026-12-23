@@ -3354,6 +3354,7 @@ mod popover_tests {
         let (a, b) = (window::Id::unique(), window::Id::unique());
         let mut reg = Registry::default();
         reg.overlays.dock.overlay = dock::Dock::up_for_test(&["DP-1", "DP-2"]);
+        reg.overlays.dock.overlay.app_for_test("app0");
         reg.overlays.dock.windows =
             vec![overlay::OWin::dummy_for_test(a, "DP-1", false), overlay::OWin::dummy_for_test(b, "DP-2", false)];
         let (sv, media) = (Services::default(), core_media::State::default());
