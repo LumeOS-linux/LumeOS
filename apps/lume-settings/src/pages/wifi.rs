@@ -40,7 +40,8 @@ const MODAL_IN_MS: f32 = 220.0;
 const MODAL_OUT_MS: f32 = 150.0;
 const COLLAPSED_NETS: usize = 5;
 /// The new look's: the line of the switch, the network in use's own and its
-/// facts', and what a signal's number has.
+/// facts', which are read as a list and stay close, and what a signal's number
+/// has.
 const TOP_H: f32 = 34.0;
 const ACTIVE_H: f32 = 50.0;
 const FACT_H: f32 = 36.0;
@@ -854,7 +855,7 @@ impl Page {
             mono_value_row("DNS", &self.active.dns, look),
             value_row("Security", wifi::display_security(&self.active.security), look),
         ];
-        let mut lines = vec![widgets::line(header, ACTIVE_H).into()];
+        let mut lines = vec![widgets::line_least(header, ACTIVE_H)];
         lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
         widgets::card_lines(lines, look)
     }
@@ -881,7 +882,7 @@ impl Page {
             let signal = label(format!("{}%", net.signal), widgets::FONT_SUB, look.fg_subtle);
             row = row.push(widget::container(signal).align_right(widgets::scaled_px(SIGNAL_W).max(SIGNAL_W)));
             let press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
-            lines.push(widgets::line_button(widgets::line(row, t.row_min_h), widgets::line_corners(i, n), press, look));
+            lines.push(widgets::line_button(widgets::line_least(row, t.row_min_h), widgets::line_corners(i, n), press, look));
         }
         if more {
             let (icon, says) = if self.show_all {
@@ -895,7 +896,7 @@ impl Page {
             ])
             .spacing(6)
             .align_y(Alignment::Center);
-            let row = widgets::line(widget::container(row).center_x(Length::Fill), t.row_min_h);
+            let row = widgets::line_least(widget::container(row).center_x(Length::Fill), t.row_min_h);
             lines.push(widgets::line_button(row, widgets::line_corners(n - 1, n), Some(Msg::ToggleShowAll), look));
         }
         widgets::card_lines(lines, look)

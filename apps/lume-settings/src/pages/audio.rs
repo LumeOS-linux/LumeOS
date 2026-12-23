@@ -33,7 +33,7 @@ const SLIDER_GAP: f32 = 9.0;
 const SPEAKER: f32 = 13.0;
 /// What lights under the pointer around a speaker and around a microphone.
 const MUTE_PLATE: f32 = 22.0;
-const MIC_PLATE: f32 = 26.0;
+const MIC_PLATE: f32 = 24.0;
 /// As wide as the caption under "Notification sounds" gets.
 const CAPTION_W: f32 = 560.0;
 

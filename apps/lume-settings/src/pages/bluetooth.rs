@@ -787,7 +787,7 @@ impl Page {
             text::<Msg>("Bluetooth", 13.0, look.fg, Weight::Semibold).into(),
             text::<Msg>(status, 11.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
         ])
-        .spacing(1);
+        .spacing(if new { lume_ui::tokens::now().group.detail_gap } else { 1.0 });
 
         let hero_row: Element<'a, Msg> = widget::row::with_children(vec![
             tile.into(),
@@ -798,8 +798,6 @@ impl Page {
         .align_y(Alignment::Center)
         .into();
 
-        // A little taller than the rows under it.
-        let hero_row = if new { widget::container(hero_row).center_y(38.0).into() } else { hero_row };
         let mut rows = vec![hero_row];
         if powered {
             let name_input = widget::text_input("", self.name_input.as_str())
@@ -917,6 +915,11 @@ impl Page {
             text_col = text_col.push(text::<Msg>(status_text, crate::widgets::FONT_SUB, status_color, crate::widgets::WEIGHT_BODY).wrapping(Wrapping::None));
         }
 
+        // In the new look it is the words that make the row, with the group's
+        // padding over and under them: not what comes under the pointer.
+        let words_pad = if new { lume_ui::tokens::now().group.row_pad[0] } else { 0.0 };
+        let text_col = widget::container(text_col).padding([words_pad, 0.0]);
+
         let mut row_items: Vec<Element<'a, Msg>> = vec![
             disc.into(),
             widget::container(text_col).width(Length::Fill).clip(true).into(),
@@ -974,20 +977,22 @@ impl Page {
         // Theme.rowHoverBg; 50 px with a status line, 42 without; the icon
         // and the actions 12 px in from the sides.
         let hover_bg = crate::widgets::row_hover_color(look);
-        let min_h = match status_empty {
-            _ if new => lume_ui::tokens::now().group.row_min_h,
-            true => 42.0,
-            false => 50.0,
+        let height = match status_empty {
+            _ if new => Length::Shrink,
+            true => Length::Fixed(42.0),
+            false => Length::Fixed(50.0),
         };
         let (gap, pad) = if new { (lume_ui::tokens::now().group.row_gap, lume_ui::tokens::now().group.row_pad[1]) } else { (10.0, 12.0) };
-        let inner = widget::container(
-            widget::row::with_children(row_items)
-                .spacing(gap)
-                .align_y(Alignment::Center),
-        )
+        let mut row = widget::row::with_children(row_items).spacing(gap).align_y(Alignment::Center);
+        if new {
+            // As tall as the rows of one line at least.
+            let strut = widget::Space::new().width(Length::Shrink).height(lume_ui::tokens::now().group.row_min_h);
+            row = widget::row::with_children(vec![strut.into(), row.width(Length::Fill).into()]).align_y(Alignment::Center);
+        }
+        let inner = widget::container(row)
         .width(Length::Fill)
         .padding([0.0, pad])
-        .height(min_h)
+        .height(height)
         .align_y(Alignment::Center)
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
