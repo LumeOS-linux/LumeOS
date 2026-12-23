@@ -11,6 +11,7 @@ use cosmic::iced::{Alignment, Background, Event, Length, Subscription, event, wi
 use cosmic::{Element, theme, widget};
 
 use crate::doc::Doc;
+use crate::view::Look;
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -137,10 +138,18 @@ impl State {
     pub fn view<'a, M: Clone + 'static>(
         &self,
         docs: &'a [Doc],
+        look: &Look,
         map: impl Fn(Msg) -> M + Copy + 'static,
     ) -> Option<Element<'a, M>> {
         let doc = docs.get(self.prompt?)?;
-        Some(single_dialog(doc.title.as_str(), map))
+        let body = format!(
+            "\"{}\" contains unsaved changes. Changes which are not saved will be permanently lost.",
+            doc.title
+        );
+        Some(match &look.nevoa {
+            Some(p) => crate::nevoa::close_dialog(body, [Msg::Cancel, Msg::Discard, Msg::Save].map(map), p),
+            None => single_dialog(body, map),
+        })
     }
 }
 
@@ -153,9 +162,8 @@ pub fn escape_subscription() -> Subscription<Msg> {
     })
 }
 
-fn single_dialog<'a, M: Clone + 'static>(name: &str, map: impl Fn(Msg) -> M + Copy + 'static) -> Element<'a, M> {
+fn single_dialog<'a, M: Clone + 'static>(body: String, map: impl Fn(Msg) -> M + Copy + 'static) -> Element<'a, M> {
     let space = theme::spacing();
-    let body = format!("\"{name}\" contains unsaved changes. Changes which are not saved will be permanently lost.");
     let content = widget::column::with_children(vec![
         widget::text::title4("Save Changes?").into(),
         widget::text::body(body).class(cosmic::style::Text::Custom(lume_ui::dim)).into(),
