@@ -409,13 +409,23 @@ fn bt_cmd_from_settings() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// What the card says; the helper's own words go to the log.
-const SWAP_FAILED: &str = "The swap failed";
+const NO_HELPER: &str = "bt helper not configured";
+const NO_ANSWER: &str = "bt helper gave no answer";
+
+/// What the card says of a swap that failed, and under it why, where that is known for certain.
+/// The helper's own words are only for the log.
+fn swap_failed(error: &str) -> String {
+    match error {
+        NO_HELPER => "The swap failed\nMoving the buds isn’t set up on this PC.".into(),
+        NO_ANSWER => "The swap failed\nThere was no answer. Try again.".into(),
+        _ => "The swap failed".into(),
+    }
+}
 
 async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
     let cmd_vec = bt_cmd_from_settings();
     let Some((prog, base)) = cmd_vec.split_first() else {
-        return serde_json::json!({ "ok": false, "error": "bt helper not configured" });
+        return serde_json::json!({ "ok": false, "error": NO_HELPER });
     };
     let mut cmd = Command::new(prog);
     cmd.args(base)
@@ -429,7 +439,7 @@ async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
     };
     let last = out.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
     serde_json::from_str::<Value>(last)
-        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "bt helper gave no answer" }))
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": NO_ANSWER }))
 }
 
 fn apply_data(state: &mut State, data: &Value, pending_noise: Option<i32>) {
@@ -978,8 +988,9 @@ async fn run_service(
                 bring_task = None;
                 state.bringing = false;
                 if res["ok"].as_bool() != Some(true) {
-                    log::warn!("buds: the swap failed: {}", res["error"].as_str().unwrap_or("no reason given"));
-                    state.bring_error = SWAP_FAILED.into();
+                    let error = res["error"].as_str().unwrap_or_default();
+                    log::warn!("buds: the swap failed: {error:?}");
+                    state.bring_error = swap_failed(error);
                     publish_state(&state);
                     start_locate(&mut state, &mut locate_task, false);
                 } else {
@@ -993,6 +1004,15 @@ async fn run_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_swap_says_why_only_where_it_is_known() {
+        assert_eq!(swap_failed(NO_ANSWER), "The swap failed\nThere was no answer. Try again.");
+        assert!(swap_failed(NO_HELPER).ends_with("set up on this PC."));
+        for raw in ["", "org.bluez.Error.Failed br-connection-page-timeout"] {
+            assert_eq!(swap_failed(raw), "The swap failed", "{raw:?}: the helper's words are not shown");
+        }
+    }
 
     fn pid_alive(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
