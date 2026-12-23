@@ -1260,8 +1260,14 @@ mod tests {
                         let grown: f32 = open.iter().map(|o| rest.icon * magnify * o).sum();
                         let slack = (GAP - GAP_MIN) * (n - 1) as f32 + (PAD_X - PAD_MIN) * 2.0;
                         if grown <= slack {
+                            // Where an icon rests is rounded to the screen's pixels in the layout and
+                            // to whole logical ones in the glass: `at(mid)` is up to 1 px off the
+                            // glass's centre (1289 and 1290 with [10, 2, 2] at 1.5 in the new look,
+                            // 0.67 at most in the old one), where the glass is that much short of
+                            // all of it: 0.0018 px of an icon 38 at 0.7.
+                            let short = 0.5 * (1.0 - (std::f32::consts::PI / (REACH * (rest.icon + GAP))).cos());
                             assert!(
-                                (full.slots[mid].size - rest.icon * (1.0 + magnify)).abs() < 1e-3,
+                                (full.slots[mid].size - rest.icon * (1.0 + magnify)).abs() < 1e-3 + rest.icon * magnify * short,
                                 "{groups:?} {room} {icon} {magnify}: the peak is {} for {}",
                                 full.slots[mid].size,
                                 rest.icon * (1.0 + magnify)
