@@ -585,6 +585,14 @@ impl Morph {
         self.wait();
     }
 
+    /// The pill it goes back to is `w` wide now: what is in it changed (another
+    /// song) since it was measured, and the bar's is as wide as what it shows.
+    pub(super) fn back_to_width(&mut self, w: f32) {
+        if matches!(self.stage, Stage::Closing(_)) && (self.w.s.target - w).abs() > 1.0 {
+            self.w.head(w);
+        }
+    }
+
     /// Open or on its way there, not back.
     pub(super) fn is_open(&self) -> bool {
         self.stage == Stage::Open
