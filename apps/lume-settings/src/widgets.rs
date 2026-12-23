@@ -151,6 +151,12 @@ pub fn scaled_px(px: f32) -> f32 {
     px * lume_ui::text::scale()
 }
 
+/// The size of what is in a fixed-width letter, an address: in the new look it
+/// follows the size the user picked, as the words beside it.
+pub fn code_px(px: f32) -> f32 {
+    if nevoa() { scaled_px(px) } else { px }
+}
+
 /// Text at `px` (logical pixels at the 13 px baseline, scaled by
 /// `lume_ui::text::scale()`), in `color`, with `weight`.
 pub fn text<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color, weight: Weight) -> widget::Text<'a, cosmic::Theme> {

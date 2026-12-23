@@ -895,7 +895,7 @@ impl Page {
             value_row("Security", wifi::display_security(&self.active.security), look),
         ];
         let mut lines = vec![widgets::line_least(header, ACTIVE_H)];
-        lines.extend(facts.into_iter().map(|fact| widgets::line(fact, FACT_H).into()));
+        lines.extend(facts.into_iter().map(|fact| widgets::line_least(fact, FACT_H)));
         widgets::card_lines(lines, look)
     }
 
@@ -1569,12 +1569,13 @@ fn signal_icon_path(signal: u8) -> &'static str {
 }
 
 fn mono_value_row<'a>(title: &'a str, value: &'a str, look: &Look) -> Element<'a, Msg> {
+    let size = widgets::code_px(12.0);
     widget::row::with_children(vec![
         text::<Msg>(title, 12.0, look.fg_subtle, Weight::Normal).wrapping(Wrapping::None).into(),
         widget::container(
             widget::text(value)
-                .size(12.0)
-                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(12.0).into()))
+                .size(size)
+                .line_height(cosmic::iced::widget::text::LineHeight::Absolute(line_px(size).into()))
                 .font(Font::MONOSPACE)
                 .class(cosmic::style::Text::Color(look.fg))
                 .align_x(cosmic::iced::alignment::Horizontal::Right),

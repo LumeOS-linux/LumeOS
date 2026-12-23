@@ -234,7 +234,7 @@ impl Page {
             let endpoint = |host: &str, port: i64| -> Element<'a, Msg> {
                 let t = if host.is_empty() { "—".to_string() } else { format!("{host}:{port}") };
                 widget::text(t)
-                    .size(12.0)
+                    .size(crate::widgets::code_px(12.0))
                     .font(Font::MONOSPACE)
                     .class(cosmic::style::Text::Color(look.fg_subtle))
                     .wrapping(Wrapping::None)
