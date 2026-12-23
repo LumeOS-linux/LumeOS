@@ -58,6 +58,7 @@ pub mod popup_glass;
 pub mod shortcuts;
 pub mod shot;
 pub mod switcher;
+pub mod unsaved;
 pub mod system;
 pub mod tailscale;
 pub mod tied;

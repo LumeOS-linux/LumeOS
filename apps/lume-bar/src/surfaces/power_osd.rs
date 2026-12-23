@@ -21,6 +21,7 @@ use lume_ui::text::Style as TextStyle;
 use lume_ui::{anim, palette, tokens};
 
 use super::kit;
+use super::logout::{Way, leave};
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -494,7 +495,15 @@ impl PowerOsd {
         self.picker.snap(index);
         cx.close();
         let action = OPTIONS[index].action;
-        after_exit(cx.shared.animations, power::act(action))
+        // These two ask first when something is unsaved (surfaces/logout.rs).
+        match action {
+            PowerAction::Reboot => leave(Way::Restart, cx),
+            PowerAction::PowerOff => leave(Way::ShutDown, cx),
+            PowerAction::Suspend | PowerAction::Hibernate => {
+                return after_exit(cx.shared.animations, power::act(action));
+            }
+        }
+        Task::none()
     }
 }
 
