@@ -309,7 +309,14 @@ pub(super) fn remove_badge<'a>(look: &Look, hot: bool) -> Element<'a, Msg> {
     // It hangs out of the tile: on a sheet's own colour, not on what is under it.
     let ground = if look.place == Place::Solid { look.sheet.solid } else { look.card.bg };
     let plate = plate.over(ground);
-    lifted(look, square(dash, BADGE_SIZE, BADGE_SIZE).class(plate.style(radius)), radius)
+    // And with a sheet's line: white on a white tile, its shadow alone loses it.
+    let line = atop(look.sheet.line, plate.rest[1]);
+    let class = cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: Some(plate.background()),
+        border: Border { radius: radius.into(), width: 1.0, color: line },
+        ..Default::default()
+    }));
+    lifted(look, square(dash, BADGE_SIZE, BADGE_SIZE).class(class), radius)
 }
 
 /// "Edit Controls", and "Done" while they are edited.
