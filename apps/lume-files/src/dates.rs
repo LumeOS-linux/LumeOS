@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Relative and full modification dates in local time, Nautilus-style, in
-//! the language of the time locale (LC_ALL, then LC_TIME, then LANG):
-//! Portuguese for `pt*`, English otherwise. A date is the locale's, not
-//! interface text, so it does not follow the English-only UI rule.
+//! the language of the interface (LC_ALL, then LC_MESSAGES, then LANG):
+//! Portuguese for `pt*`, English otherwise. `LC_TIME` says how a date is
+//! written, not which language its words are in: a session in English with
+//! Brazilian formats reads "Yesterday", not "Ontem".
 //!
 //! Dates are formatted once per scan relative to the scan instant (no periodic
 //! timers); the list's Modified column displays [`relative`] and its hover
@@ -19,17 +20,20 @@ enum Lang {
     Pt,
 }
 
-/// The time locale's language, read once.
+/// The interface's language, read once.
 fn lang() -> Lang {
     static LANG: OnceLock<Lang> = OnceLock::new();
-    *LANG.get_or_init(|| {
-        let locale = ["LC_ALL", "LC_TIME", "LANG"]
-            .iter()
-            .filter_map(|k| std::env::var(k).ok())
-            .find(|v| !v.is_empty())
-            .unwrap_or_default();
-        if locale.starts_with("pt") { Lang::Pt } else { Lang::En }
-    })
+    *LANG.get_or_init(|| lang_of(|key| std::env::var(key).ok()))
+}
+
+/// The language of the messages' locale: the first of these set and not empty.
+fn lang_of(var: impl Fn(&str) -> Option<String>) -> Lang {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(var)
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    if locale.starts_with("pt") { Lang::Pt } else { Lang::En }
 }
 
 const MONTHS_EN: [&str; 12] = [
@@ -99,7 +103,7 @@ fn relative_in(lang: Lang, modified: NaiveDateTime, now: NaiveDateTime) -> Strin
     let words = icu_relative(pt, n, unit);
     let mut words = capitalize(&words);
     if days.abs() < 2 {
-        words = if pt { format!("{words}, {}", hm(modified)) } else { format!("{words} at {}", hm(modified)) };
+        words = format!("{words}, {}", hm(modified));
     }
     words
 }
@@ -173,14 +177,28 @@ mod tests {
         relative_in(Lang::Pt, modified, now)
     }
 
+    fn lang_with(vars: &[(&str, &str)]) -> Lang {
+        lang_of(|key| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+    }
+
+    #[test]
+    fn the_words_follow_the_interface_not_the_time_format() {
+        assert_eq!(lang_with(&[("LANG", "en_GB.UTF-8"), ("LC_TIME", "pt_BR.UTF-8")]), Lang::En);
+        assert_eq!(lang_with(&[("LANG", "pt_BR.UTF-8"), ("LC_TIME", "en_GB.UTF-8")]), Lang::Pt);
+        assert_eq!(lang_with(&[("LANG", "en_GB.UTF-8"), ("LC_MESSAGES", "pt_BR.UTF-8")]), Lang::Pt);
+        assert_eq!(lang_with(&[("LANG", "pt_BR.UTF-8"), ("LC_ALL", "C.UTF-8")]), Lang::En);
+        assert_eq!(lang_with(&[("LANG", "pt_BR.UTF-8"), ("LC_ALL", "")]), Lang::Pt);
+        assert_eq!(lang_with(&[]), Lang::En);
+    }
+
     #[test]
     fn today_yesterday_and_days() {
         let now = dt(2026, 12, 11, 10, 23, 0);
-        assert_eq!(relative_naive(dt(2026, 12, 11, 1, 22, 0), now), "Today at 01:22");
+        assert_eq!(relative_naive(dt(2026, 12, 11, 1, 22, 0), now), "Today, 01:22");
         assert_eq!(pt(dt(2026, 12, 11, 1, 22, 0), now), "Hoje, 01:22");
         // 10 minutes earlier, across midnight: yesterday.
         assert_eq!(pt(dt(2026, 12, 10, 23, 55, 0), dt(2026, 12, 11, 0, 5, 0)), "Ontem, 23:55");
-        assert_eq!(relative_naive(dt(2026, 12, 10, 18, 23, 0), now), "Yesterday at 18:23");
+        assert_eq!(relative_naive(dt(2026, 12, 10, 18, 23, 0), now), "Yesterday, 18:23");
         assert_eq!(pt(dt(2026, 12, 9, 23, 59, 0), now), "Há 2 dias");
         assert_eq!(relative_naive(dt(2026, 12, 5, 0, 0, 0), now), "6 days ago");
         assert_eq!(pt(dt(2026, 12, 12, 9, 0, 0), now), "Amanhã, 09:00");
