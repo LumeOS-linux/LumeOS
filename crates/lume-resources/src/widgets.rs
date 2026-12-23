@@ -41,6 +41,10 @@ const ROW_RADIUS: f32 = 9.0;
 /// Corner radius of process rows and controls (`Services.Theme.radiusCtl = 7`).
 const CTL_RADIUS: f32 = 7.0;
 
+/// Heights of what is round at its ends: a reading, a chip.
+const PILL_HEIGHT: f32 = 34.0;
+const CHIP_HEIGHT: f32 = 22.0;
+
 /// Qt's text as the QML draws it: Medium unless said otherwise
 /// (`common/Theme.qml` font.weight), on a line of the face's own height.
 fn face(weight: Weight) -> Font {
@@ -652,20 +656,20 @@ fn pill_grid<'a>(pills: Vec<(&'static str, String, String)>, colors: Colors) -> 
                 let pill = container(content)
                     .padding(Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 12.0 })
                     .width(Length::Fill)
-                    .height(34)
+                    .height(PILL_HEIGHT)
                     .align_y(Vertical::Center);
-                items.push(container(relief(pill, colors.card_relief(colors.card), 17.0)).width(Length::FillPortion(1)).into());
+                items.push(container(relief(pill, colors.card_relief(colors.card), PILL_HEIGHT / 2.0)).width(Length::FillPortion(1)).into());
                 continue;
             }
             items.push(
                 container(content)
                     .padding(Padding { top: 0.0, right: 14.0, bottom: 0.0, left: 12.0 })
                     .width(Length::FillPortion(1))
-                    .height(34)
+                    .height(PILL_HEIGHT)
                     .align_y(Vertical::Center)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: Some(colors.card.into()),
-                        border: Border { radius: 17.0.into(), width: 1.0, color: edge },
+                        border: Border { radius: (PILL_HEIGHT / 2.0).into(), width: 1.0, color: edge },
                         shadow: soft_shadow(colors),
                         ..Default::default()
                     })))
@@ -674,7 +678,7 @@ fn pill_grid<'a>(pills: Vec<(&'static str, String, String)>, colors: Colors) -> 
         }
         // Keep incomplete last rows aligned to the column grid.
         while items.len() < cols {
-            items.push(widget::Space::new().width(Length::FillPortion(1)).height(34).into());
+            items.push(widget::Space::new().width(Length::FillPortion(1)).height(PILL_HEIGHT).into());
         }
         rows.push(widget::row::with_children(items).spacing(6).width(Length::Fill).into());
     }
@@ -1077,14 +1081,14 @@ pub fn chip<'a>(
     .spacing(4)
     .align_y(Alignment::Center);
 
-    let chip = container(content).padding([0, 8]).height(22).align_y(Vertical::Center);
+    let chip = container(content).padding([0, 8]).height(CHIP_HEIGHT).align_y(Vertical::Center);
     if colors.nevoa {
-        return relief(chip, colors.card_relief(tint), 11.0).into();
+        return relief(chip, colors.card_relief(tint), CHIP_HEIGHT / 2.0).into();
     }
     chip
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(tint.into()),
-            border: Border { radius: 11.0.into(), width: 1.0, color: edge },
+            border: Border { radius: (CHIP_HEIGHT / 2.0).into(), width: 1.0, color: edge },
             ..Default::default()
         })))
         .into()
