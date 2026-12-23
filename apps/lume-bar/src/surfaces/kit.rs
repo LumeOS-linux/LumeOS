@@ -1117,7 +1117,8 @@ fn new_segmented<M: Clone + 'static>(look: &Look, items: Vec<(Option<&'static st
     let t = &tokens::now().segmented;
     let inner_h = t.height - 2.0 * t.inset;
     let buttons = items.into_iter().map(|(symbol, label, active, msg)| {
-        let ink = if active { look.fg } else { look.fg_subtle };
+        // In the hollow of the track; under the pointer it is the ink itself.
+        let ink = if active { look.fg } else { look.subtle_on(look.control.fill_2) };
         let mut parts: Vec<Element<'static, M>> = symbol.map(|n| icon(n, 13.0, ink)).into_iter().collect();
         parts.push(
             lume_ui::text::styled(label, TextStyle::Control, active)
