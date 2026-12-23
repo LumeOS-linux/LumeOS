@@ -401,6 +401,10 @@ async fn last_used(
         property(conn, network.device.as_str(), DEVICE, "AvailableConnections").await.unwrap_or_default();
     let mut best: Option<(u64, OwnedObjectPath, Settings)> = None;
     for profile in usable {
+        // Another attempt's.
+        if property::<u32>(conn, profile.as_str(), PROFILE, "Flags").await.unwrap_or(0) & VOLATILE != 0 {
+            continue;
+        }
         let Ok(settings) = call::<_, Settings>(conn, profile.as_str(), PROFILE, "GetSettings", &(), "").await else {
             continue;
         };
@@ -408,10 +412,6 @@ async fn last_used(
             continue;
         }
         let key_mgmt: Option<String> = setting(&settings, SECURITY, "key-mgmt");
-        // Another attempt's.
-        if property::<u32>(conn, profile.as_str(), PROFILE, "Flags").await.unwrap_or(0) & VOLATILE != 0 {
-            continue;
-        }
         let used = setting(&settings, "connection", "timestamp").unwrap_or(0u64);
         if will_do(key_mgmt.as_deref()) && best.as_ref().is_none_or(|(old, ..)| used > *old) {
             best = Some((used, profile, settings));
