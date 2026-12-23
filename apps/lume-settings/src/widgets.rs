@@ -19,6 +19,7 @@ use cosmic::widget;
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
 use lume_ui::shell::dialog::{Dialog, dialog, scrim};
+use lume_ui::shell::focus;
 use lume_ui::text::Style;
 use lume_ui::tokens;
 
@@ -1422,6 +1423,136 @@ pub fn list_row_full<'a, M: 'a>(content: Element<'a, M>, height: f32, first: boo
         return body;
     }
     top_divider(body, 0.0, 0.0, look.row_divider)
+}
+
+/// The card of rows that light from edge to edge: each comes with its own
+/// height and padding ([`line`]) or button ([`line_button`]); the rules are
+/// the card's.
+pub fn card_lines<'a, M: 'a>(rows: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M> {
+    let inset = tokens::now().group.row_pad[1];
+    let mut col = widget::column::with_capacity(rows.len()).width(Length::Fill);
+    for (i, row) in rows.into_iter().enumerate() {
+        // Over the row, as `card` counts it: it adds no height.
+        col = col.push(if i == 0 { row } else { top_divider(row, inset, inset, look.row_divider) });
+    }
+    card_flush(col, look)
+}
+
+/// The corners of what lights in row `i` of `n`: the card's, where it meets them.
+pub fn line_corners(i: usize, n: usize) -> cosmic::iced::border::Radius {
+    let r = tokens::now().group.radius;
+    let (top, foot) = (if i == 0 { r } else { 0.0 }, if i + 1 == n { r } else { 0.0 });
+    [top, top, foot, foot].into()
+}
+
+/// A row of [`card_lines`], `height` tall.
+pub fn line<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> widget::Container<'a, M, cosmic::Theme> {
+    widget::container(content).padding([0.0, tokens::now().group.row_pad[1]]).center_y(height).width(Length::Fill)
+}
+
+/// A row of [`card_lines`] as tall as what is in it, and `height` at least.
+pub fn line_least<'a, M: 'a>(content: impl Into<Element<'a, M>>, height: f32) -> Element<'a, M> {
+    let pad = tokens::now().group.row_pad;
+    let strut = widget::Space::new().width(Length::Shrink).height((height - 2.0 * pad[0]).max(0.0));
+    let row = widget::row::with_children(vec![strut.into(), widget::container(content).width(Length::Fill).into()]);
+    widget::container(row.align_y(Alignment::Center)).padding(pad).width(Length::Fill).into()
+}
+
+/// `t` on one line, with `…` where it does not fit.
+pub fn one_line<'a>(t: widget::Text<'a, cosmic::Theme>) -> widget::Text<'a, cosmic::Theme> {
+    use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
+    t.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+}
+
+/// A row as [`row`]'s, with what it is of (an icon, a tile) before its words.
+/// Each of these is of one line: a list's rows are all as tall.
+pub fn lead_row<'a, M: 'a>(
+    lead: impl Into<Element<'a, M>>,
+    title: impl Into<Cow<'a, str>> + 'a,
+    subtitle: Option<Cow<'a, str>>,
+    end: impl Into<Element<'a, M>>,
+    look: &Look,
+) -> Element<'a, M> {
+    let form = Form::now();
+    let mut words = widget::column::with_capacity(2)
+        .spacing(form.lines_gap)
+        .push(one_line(text::<M>(title, FONT_ROW, look.fg, WEIGHT_ROW)));
+    if let Some(sub) = subtitle.filter(|s| !s.is_empty()) {
+        words = words.push(one_line(text::<M>(sub, FONT_SUB, look.fg_subtle, WEIGHT_BODY)));
+    }
+    widget::row::with_children(vec![lead.into(), widget::container(words).width(Length::Fill).clip(true).into(), end.into()])
+        .spacing(form.row_gap)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// What a card says instead of its rows.
+pub fn empty_line<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, look: &Look) -> Element<'a, M> {
+    let words = styled::<M>(s, lume_ui::text::Style::Callout, false, look.fg_subtle);
+    line_least(widget::container(words).center_x(Length::Fill), tokens::now().group.row_min_h)
+}
+
+/// The veil of a button with no plate of its own.
+fn veil_class(radius: cosmic::iced::border::Radius, look: &Look) -> cosmic::style::Button {
+    let c = look.palette.control;
+    let style = move |veil: Option<Color>| {
+        let mut s = widget::button::Style::new();
+        s.background = veil.map(Background::Color);
+        s.border_radius = radius;
+        s
+    };
+    cosmic::style::Button::Custom {
+        active: Box::new(move |_, _| style(None)),
+        disabled: Box::new(move |_| style(None)),
+        hovered: Box::new(move |_, _| style(Some(c.fill))),
+        pressed: Box::new(move |_, _| style(Some(c.fill_2))),
+    }
+}
+
+/// A row of [`card_lines`] pressed as a whole.
+pub fn line_button<'a, M: Clone + 'static>(
+    row: impl Into<Element<'a, M>>,
+    corners: cosmic::iced::border::Radius,
+    on_press: Option<M>,
+    look: &Look,
+) -> Element<'a, M> {
+    let button = widget::button::custom(row).padding(0).width(Length::Fill).class(veil_class(corners, look)).on_press_maybe(on_press);
+    focus::ring(button, corners, &look.palette).inside().into()
+}
+
+/// Words pressed as they are, with no plate until the pointer is on them.
+pub fn plain_button<'a, M: Clone + 'static>(content: impl Into<Element<'a, M>>, on_press: M, look: &Look) -> Element<'a, M> {
+    let radius = tokens::now().control.radius_small;
+    let button = widget::button::custom(content).padding(0).class(veil_class(radius.into(), look)).on_press(on_press);
+    focus::ring(button, radius, &look.palette).into()
+}
+
+/// A button that is only its icon until the pointer is on it, `size` wide;
+/// `name` is what it does, in the tip and for a screen reader.
+pub fn ghost_button<'a, M: Clone + 'static>(
+    icon: impl Into<Element<'a, M>>,
+    size: f32,
+    name: &'static str,
+    on_press: Option<M>,
+    look: &Look,
+) -> Element<'a, M> {
+    let radius = tokens::now().control.radius_small;
+    let button =
+        widget::button::custom(widget::container(icon).center(size)).padding(0).class(veil_class(radius.into(), look)).on_press_maybe(on_press);
+    focus::named(button, name, radius, &look.palette).into()
+}
+
+/// The mark of the one in use, of several: a ring, thick in the accent when it
+/// is this one. As big as a box to tick, and its line the same. `name` is of
+/// what it chooses, which is written beside it.
+pub fn radio<'a, M: Clone + 'static>(on: bool, name: impl Into<Cow<'a, str>>, on_press: M, look: &Look) -> Element<'a, M> {
+    const ON_W: f32 = 5.5;
+    let t = &tokens::now().checkbox;
+    let radius = t.size / 2.0;
+    let (width, color) = if on { (ON_W, chosen_ink(look)) } else { (t.line_w, look.palette.control.ink_3) };
+    let mark = plain(widget::Space::new(), Color::TRANSPARENT, Border { radius: radius.into(), width, color }).width(t.size).height(t.size);
+    let button = widget::button::custom(mark).padding(0).class(veil_class(radius.into(), look)).on_press(on_press);
+    focus::named(button, name, radius, &look.palette).no_tip().into()
 }
 
 /// TextButton with `settingsStyle`: 24 px (19 `compact`), a demibold 11 px
