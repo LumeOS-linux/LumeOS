@@ -766,14 +766,19 @@ impl Page {
         let new = crate::widgets::nevoa();
 
         // Theme visual cards (Light / Dark) + Accent color (matches docs/settings-lume.html).
+        let pictures = mini::Row::default();
         let theme_cards = widget::row::with_children(vec![
-            theme_card("Light", false, !look.dark, &self.walls, look),
-            theme_card("Dark", true, look.dark, &self.walls, look),
+            theme_card("Light", false, !look.dark, &self.walls, &pictures, look),
+            theme_card("Dark", true, look.dark, &self.walls, &pictures, look),
         ])
         .spacing(if new { 16 } else { 12 })
         .width(Length::Fill);
         // The room of the ring around the chosen one, and the drawing's.
-        let theme_block = widget::container(theme_cards).padding(if new { [7, 2] } else { [6, 0] });
+        let theme_block = if new {
+            widget::container(pictures.over(theme_cards)).padding([7, 2])
+        } else {
+            widget::container(theme_cards).padding([6, 0])
+        };
 
         let swatches: Vec<Element<'a, Msg>> = SWATCHES
             .iter()
@@ -1149,11 +1154,12 @@ fn theme_card<'a>(
     dark_opt: bool,
     active: bool,
     walls: &[(String, Option<widget::image::Handle>); 2],
+    pictures: &mini::Row,
     look: &Look,
 ) -> Element<'a, Msg> {
     if crate::widgets::nevoa() {
         let wall = walls[usize::from(dark_opt)].1.clone();
-        let shown = mini::desktop(wall, Look::new(dark_opt, look.accent), mini::Shows::Window, THEME_SCREEN, Length::Fill, THEME_H);
+        let shown = pictures.desktop(wall, Look::new(dark_opt, look.accent), mini::Shows::Window, THEME_SCREEN, Length::Fill, THEME_H);
         let (ink, weight) = if active { (look.fg, Weight::Semibold) } else { (look.fg_subtle, Weight::Medium) };
         let col = widget::column::with_children(vec![
             crate::widgets::chosen(shown, active, lume_ui::tokens::now().control.radius, look),

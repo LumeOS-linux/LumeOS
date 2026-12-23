@@ -3,7 +3,9 @@
 //! with the new look's colours, whole ones: nothing is caught from the screen
 //! and nothing is seen through.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
@@ -56,7 +58,44 @@ pub fn desktop<'a, M: 'a>(
     height: f32,
 ) -> Element<'a, M> {
     let (width, radius) = (width.into(), tokens::now().control.radius);
-    let wall: Element<'a, M> = match wall {
+    let wall = paper(wall, look, width, height, radius);
+    Element::new(Desktop { wall, scene: Scene { look, shows, screen, radius }, row: None })
+}
+
+/// Pictures side by side, whose desktops are drawn together: each alone takes
+/// a layer over its wallpaper, and the renderer does not merge two.
+#[derive(Clone, Default)]
+pub struct Row(Rc<RefCell<Vec<(Rectangle, Scene)>>>);
+
+impl Row {
+    /// [`desktop`], its wallpaper alone: the rest is drawn by [`Row::over`].
+    pub fn desktop<'a, M: 'a>(
+        &self,
+        wall: Option<Handle>,
+        look: Look,
+        shows: Shows,
+        screen: f32,
+        width: impl Into<Length>,
+        height: f32,
+    ) -> Element<'a, M> {
+        let (width, radius) = (width.into(), tokens::now().control.radius);
+        let wall = paper(wall, look, width, height, radius);
+        Element::new(Desktop { wall, scene: Scene { look, shows, screen, radius }, row: Some(self.clone()) })
+    }
+
+    /// `content`, which has the row's pictures, and over it what is on them.
+    pub fn over<'a, M: 'a>(self, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+        // The stack's own layer is not cut at the pictures' foot: `Over` opens
+        // one that is, and the stack's stays empty and is not drawn.
+        cosmic::iced::widget::Stack::with_children(vec![content.into(), Element::new(Over(self))])
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+/// The wallpaper, or a plain plate when there is none.
+fn paper<'a, M: 'a>(wall: Option<Handle>, look: Look, width: Length, height: f32, radius: f32) -> Element<'a, M> {
+    match wall {
         Some(handle) => widget::image(handle)
             .width(width)
             .height(height)
@@ -71,12 +110,18 @@ pub fn desktop<'a, M: 'a>(
         .width(width)
         .height(height)
         .into(),
-    };
-    Element::new(Desktop { wall, look, shows, screen, radius })
+    }
 }
 
 struct Desktop<'a, M> {
     wall: Element<'a, M>,
+    scene: Scene,
+    row: Option<Row>,
+}
+
+/// What is over a wallpaper.
+#[derive(Clone, Copy)]
+struct Scene {
     look: Look,
     shows: Shows,
     screen: f32,
@@ -126,7 +171,18 @@ impl Pen<'_> {
 
 const BAR_H: f32 = 38.0;
 
-impl<M> Desktop<'_, M> {
+impl Scene {
+    fn draw(&self, renderer: &mut cosmic::Renderer, at: Rectangle) {
+        let k = at.width / self.screen;
+        let mut pen = Pen { renderer, at, k };
+        match self.shows {
+            Shows::Window => self.window(&mut pen, self.screen),
+            Shows::Dock => self.dock(&mut pen, self.screen, at.height / k),
+            Shows::Bar => {}
+        }
+        self.bar(&mut pen, self.screen);
+    }
+
     fn bar(&self, pen: &mut Pen<'_>, screen: f32) {
         let ink = Color::WHITE;
         let radius = self.radius / pen.k;
@@ -270,19 +326,45 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Desktop<'_, M> {
         if let Some(wall) = layout.children().next() {
             self.wall.as_widget().draw(&tree.children[0], renderer, theme, style, wall, cursor, viewport);
         }
-        // Over the wallpaper, so in a layer after it: as wide as what is seen,
-        // for the pictures of one row to share a single one. Nothing drawn
-        // reaches the sides of the picture; its foot is where the layer ends.
-        let over = Rectangle { x: viewport.x, width: viewport.width, ..seen };
-        renderer.with_layer(over, |renderer| {
-            let k = at.width / self.screen;
-            let mut pen = Pen { renderer, at, k };
-            match self.shows {
-                Shows::Window => self.window(&mut pen, self.screen),
-                Shows::Dock => self.dock(&mut pen, self.screen, at.height / k),
-                Shows::Bar => {}
+        match &self.row {
+            Some(row) => row.0.borrow_mut().push((at, self.scene)),
+            // Over the wallpaper, so in a layer after it.
+            None => renderer.with_layer(seen, |renderer| self.scene.draw(renderer, at)),
+        }
+    }
+}
+
+/// Draws what is over the wallpapers of a [`Row`], in one layer.
+struct Over(Row);
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Over {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        _style: &renderer::Style,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let scenes = self.0.0.take();
+        // Their foot is one, and what goes on under it ends there; at the
+        // sides nothing reaches the end of a picture.
+        let all = scenes.iter().map(|(at, _)| *at).reduce(|a, b| a.union(&b));
+        let Some(seen) = all.and_then(|all| all.intersection(viewport)) else { return };
+        renderer.with_layer(seen, |renderer| {
+            for (at, scene) in scenes {
+                scene.draw(renderer, at);
             }
-            self.bar(&mut pen, self.screen);
         });
     }
 }
