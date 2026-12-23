@@ -132,9 +132,11 @@ impl Find {
             shown: Mode::Closed,
             slide: Slide::at(0.0),
             in_replace: false,
-            search_id: widget::Id::unique(),
-            replace_id: widget::Id::unique(),
-            goto_id: widget::Id::unique(),
+            // Named, as each may stand where another was: a unique one would be
+            // taken over by it, and the keyboard asked for in vain.
+            search_id: widget::Id::new("find"),
+            replace_id: widget::Id::new("replace"),
+            goto_id: widget::Id::new("line"),
             query: String::new(),
             replace: String::new(),
             goto_value: String::new(),

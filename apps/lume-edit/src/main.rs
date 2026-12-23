@@ -386,13 +386,18 @@ impl App {
     }
 
     fn after_switch(&mut self) -> Task<Message> {
+        Task::batch([self.shown(), widget::text_input::focus(self.text_box_id.clone())])
+    }
+
+    /// As [`Self::after_switch`], the keyboard left where it is.
+    fn shown(&mut self) -> Task<Message> {
         self.context_open = false;
         self.recent.close();
         self.doc().tab.editor.lock().unwrap().set_redraw(true);
         self.find.on_buffer_changed(&self.docs[self.active].tab, &self.config);
         let path = self.doc().path().map(PathBuf::from);
         let sidebar = self.sidebar.follow(path.as_deref());
-        Task::batch([self.update_title(), sidebar, widget::text_input::focus(self.text_box_id.clone())])
+        Task::batch([self.update_title(), sidebar])
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -679,7 +684,11 @@ impl App {
                     // A save later on is not to quit.
                     self.leaving = false;
                     let switch = match self.docs.iter().position(|doc| doc.dirty) {
-                        Some(index) if !self.doc().dirty => self.activate(index),
+                        // Not the text's keyboard: that is Cancel's, below.
+                        Some(index) if !self.doc().dirty => {
+                            self.active = index;
+                            Task::batch([self.shown(), self.save_session()])
+                        }
                         _ => Task::none(),
                     };
                     Task::batch([switch, widget::button::focus(self.stay_id.clone())])
@@ -944,7 +953,8 @@ impl Application for App {
             unsaved: Vec::new(),
             leaving: false,
             unkept: None,
-            stay_id: widget::Id::unique(),
+            // Named: a unique one is taken over by whatever notice stood there.
+            stay_id: widget::Id::new("stay"),
             waited: false,
             moving: false,
             auto_scroll: None,
@@ -1882,9 +1892,17 @@ mod tests {
         let tokio = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _in = tokio.enter();
         // The one with something to lose in front, and behind another.
-        for texts in [&["typed\n"][..], &["", "typed\n"]] {
+        // And over the notice of a save that failed, which stood in its place.
+        for (texts, before) in [(&["typed\n"][..], false), (&["", "typed\n"][..], false), (&["typed\n"][..], true)] {
             let mut app = app_with_typed(texts);
             app.session.broken = Some(ErrorKind::StorageFull);
+            if before {
+                let id = app.docs[0].draft_id.clone();
+                let save = app.docs[0].begin_save(Some("/proc/nothing".into())).unwrap();
+                let _ = app.saved(&id, &save, Err(Arc::new(ErrorKind::StorageFull.into())));
+                assert!(matches!(app.banner(), Banner::Unsaved(_)));
+                cache = UserInterface::build(app.view(), size, cache, &mut renderer).into_cache();
+            }
             let asked = app.update(Message::Quit);
             assert!(matches!(app.banner(), Banner::Unkept(_, false)));
             let mut messages = Vec::new();
@@ -1897,17 +1915,21 @@ mod tests {
                     }
                 }
             }
-            let enter = Key::Named(key::Named::Enter);
-            let press = Event::Keyboard(Keys::KeyPressed {
-                key: enter.clone(),
-                modified_key: enter,
-                physical_key: key::Physical::Code(key::Code::Enter),
-                location: Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            let _ = ui.update(&[press], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
+            let press = |key: Key, code, text: Option<&str>| {
+                Event::Keyboard(Keys::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: key::Physical::Code(code),
+                    location: Location::Standard,
+                    modifiers: Modifiers::empty(),
+                    text: text.map(Into::into),
+                    repeat: false,
+                })
+            };
+            // A letter first: it is not the text's any more.
+            let letter = press(Key::Character("x".into()), key::Code::KeyX, Some("x"));
+            let enter = press(Key::Named(key::Named::Enter), key::Code::Enter, None);
+            let _ = ui.update(&[letter, enter], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
             cache = ui.into_cache();
             assert!(matches!(messages[..], [Message::Stay]), "{} tabs: {messages:?}", texts.len());
             let _ = app.update(Message::Stay);
