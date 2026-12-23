@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use cosmic::iced::advanced::text::LineHeight;
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::canvas::Canvas;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point};
@@ -10,6 +11,7 @@ use cosmic::widget::{self, Space, container};
 use cosmic::{Element, iced};
 use lume_shell_core::proctable::System;
 use lume_ui::relief::relief;
+use lume_ui::text::Text;
 
 use crate::chart::{Cores, Graph, Kept, Line, Series};
 use crate::fmt;
@@ -22,6 +24,8 @@ pub const HEIGHT: f32 = 150.0;
 const PAD: f32 = 10.0;
 const RADIUS: f32 = 14.0;
 const NUMBERS_W: f32 = 205.0;
+const HEADING_H: f32 = 14.0;
+const FACT_H: f32 = 15.0;
 
 /// The last two minutes, whatever tab is open.
 #[derive(Debug, Default)]
@@ -234,15 +238,21 @@ fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: Length, look: &Loo
     container(relief(plate, look.card(), radius)).width(width).height(Length::Fill).into()
 }
 
+/// A line of `height`, with its letters at its middle whatever their size: a
+/// dot beside them is at theirs.
+fn within(text: Text<'_>, height: f32) -> Text<'_> {
+    text.line_height(LineHeight::Absolute(height.into()))
+}
+
 /// A card's title and, at its right, what it says of its graph.
 fn heading<'a, M: 'a>(title: &'a str, notes: Vec<Element<'a, M>>, look: &Look) -> Element<'a, M> {
-    let mut items = vec![label(title, 11.0, Weight::Semibold, look.fg).into(), Space::new().width(Length::Fill).into()];
+    let mut items = vec![within(label(title, 11.0, Weight::Semibold, look.fg), HEADING_H).into(), Space::new().width(Length::Fill).into()];
     items.extend(notes);
-    widget::row::with_children(items).spacing(10).height(14).align_y(Alignment::Center).into()
+    widget::row::with_children(items).spacing(10).height(HEADING_H).align_y(Alignment::Center).into()
 }
 
 fn note<'a, M: 'a>(text: impl Into<Cow<'a, str>> + 'a, color: Option<(Color, bool)>, look: &Look) -> Element<'a, M> {
-    let text = text::number(text, 11.0, Weight::Normal, look.sub);
+    let text = within(text::number(text, 11.0, Weight::Normal, look.sub), HEADING_H);
     match color {
         Some((color, round)) => {
             widget::row::with_children(vec![dot(color, round), text.into()]).spacing(5).align_y(Alignment::Center).into()
@@ -260,10 +270,10 @@ pub fn facts<'a, M: 'a>(list: Vec<Fact<'a>>, spread: bool, look: &Look) -> Eleme
     for (i, (name, value, color)) in list.into_iter().enumerate() {
         let mut row: Vec<Element<'a, M>> = Vec::new();
         row.extend(color.map(swatch));
-        row.push(label(name, 12.0, Weight::Normal, look.sub).into());
+        row.push(within(label(name, 12.0, Weight::Normal, look.sub), FACT_H).into());
         row.push(Space::new().width(Length::Fill).into());
-        row.push(text::number(value, 12.0, Weight::Medium, look.fg).into());
-        items.push(widget::row::with_children(row).spacing(6).height(15).align_y(Alignment::Center).into());
+        row.push(within(text::number(value, 12.0, Weight::Medium, look.fg), FACT_H).into());
+        items.push(widget::row::with_children(row).spacing(6).height(FACT_H).align_y(Alignment::Center).into());
         if i + 1 < many {
             items.push(Space::new().height(if spread { Length::Fill } else { Length::Fixed(6.0) }).into());
         }
