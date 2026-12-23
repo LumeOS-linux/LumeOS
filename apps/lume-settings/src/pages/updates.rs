@@ -19,8 +19,9 @@ use lume_ui::text::{self, Style};
 
 use super::Ctx;
 use crate::look::Look;
+use crate::widgets::{self, line_least, nevoa};
 use crate::widgets::{
-    self, RADIUS_CTL, RADIUS_GROUP, WEIGHT_ROW, WEIGHT_TITLE, accent_button, card, card_raw, fill, group,
+    RADIUS_CTL, RADIUS_GROUP, WEIGHT_ROW, WEIGHT_TITLE, accent_button, card, card_raw, fill, group,
     group_flush, page, row, small_button, switch_row,
 };
 
@@ -38,6 +39,12 @@ fn take_pending_check() -> bool {
 
 const COLLAPSE_THRESHOLD: usize = 6;
 const LOG_PREVIEW_MAX_CHARS: usize = 12_000;
+
+const READ_ONLY: &str =
+    "Read-only mode — system installation of /usr/lib/lumeos/lume-update-helper is required to install updates from Settings.";
+const MAY_DIFFER: &str = "Package versions are synchronized when installing and may differ from the preview list.";
+const SNAPPER: &str =
+    "Btrfs Snapper protection active (config: root) — upgrades abort automatically if the pre-snapshot fails.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ApplyJobKind {
@@ -427,6 +434,23 @@ impl Page {
         } else {
             (sym::ARROW_DOWN_CIRCLE, look.palette.glyph_bg, look.fg_subtle)
         };
+        let (badge_bg, badge_fg) = if nevoa() {
+            let (p, c) = (&look.palette, &look.palette.control);
+            if busy {
+                (c.fill, p.on_soft_icon(p.accent, c.fill))
+            } else if incomplete_zero {
+                (c.danger_soft, p.on_soft_icon(p.danger, c.danger_soft))
+            } else if total > 0 {
+                (c.chosen, p.on_soft_icon(p.accent, c.chosen))
+            } else if self.report.is_up_to_date() {
+                (c.success_soft, p.on_soft_icon(p.success, c.success_soft))
+            } else {
+                (c.fill, p.fg_subtle)
+            }
+        } else {
+            (badge_bg, badge_fg)
+        };
+        let badge_radius = if nevoa() { RADIUS_CTL } else { 12.0 };
 
         let badge = widget::container(
             symbol(badge_sym, 21.0, WEIGHT_TITLE).class(cosmic::style::Text::Color(badge_fg)),
@@ -438,7 +462,7 @@ impl Page {
         .class(cosmic::style::Container::Custom(Box::new(move |_| {
             cosmic::iced::widget::container::Style {
                 background: Some(Background::Color(badge_bg)),
-                border: Border { radius: 12.0.into(), ..Default::default() },
+                border: Border { radius: badge_radius.into(), ..Default::default() },
                 ..Default::default()
             }
         })));
@@ -519,15 +543,17 @@ impl Page {
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
+        if nevoa() {
+            return self.status_lines(header.into(), total, look);
+        }
+
         let mut col = widget::column::with_capacity(5).spacing(10).push(header);
 
         if self.cache_loaded && !self.can_apply {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
             let info_icon = symbol(sym::INFO_CIRCLE, 13.0, WEIGHT_ROW)
                 .class(cosmic::style::Text::Color(look.fg_subtle));
-            let note = text::subheadline(
-                "Read-only mode — system installation of /usr/lib/lumeos/lume-update-helper is required to install updates from Settings.",
-            )
+            let note = text::subheadline(READ_ONLY)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(
                 widget::row::with_children(vec![info_icon.into(), note.into()])
@@ -536,9 +562,7 @@ impl Page {
             );
         } else if self.can_apply && total > 0 && !applying {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
-            let note = text::subheadline(
-                "Package versions are synchronized when installing and may differ from the preview list.",
-            )
+            let note = text::subheadline(MAY_DIFFER)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(note);
         }
@@ -547,9 +571,7 @@ impl Page {
             col = col.push(fill(look.row_divider, Length::Fill, 1));
             let shield = symbol(sym::LOCK_SHIELD, 13.0, WEIGHT_ROW)
                 .class(cosmic::style::Text::Color(look.palette.success));
-            let note = text::subheadline(
-                "Btrfs Snapper protection active (config: root) — upgrades abort automatically if the pre-snapshot fails.",
-            )
+            let note = text::subheadline(SNAPPER)
             .class(cosmic::style::Text::Color(look.fg_subtle));
             col = col.push(
                 widget::row::with_children(vec![shield.into(), note.into()])
@@ -599,6 +621,20 @@ impl Page {
     /// The question is over the page, not in its card.
     pub fn modal_open(&self) -> bool {
         widgets::nevoa() && self.confirm_reboot
+    }
+
+    /// What the state's card has, line by line, in the new look.
+    fn status_lines<'a>(&'a self, header: Element<'a, Msg>, total: usize, look: &Look) -> Element<'a, Msg> {
+        let mut lines = vec![line_least(header, 72.0)];
+        if self.cache_loaded && !self.can_apply {
+            lines.push(note_line(Some((sym::INFO_CIRCLE, look.fg_subtle)), READ_ONLY, look));
+        } else if self.can_apply && total > 0 && !self.applying() {
+            lines.push(note_line(None, MAY_DIFFER, look));
+        }
+        if self.report.snapper_available {
+            lines.push(note_line(Some((sym::LOCK_SHIELD, look.palette.success)), SNAPPER, look));
+        }
+        widgets::card_lines(lines, look)
     }
 
     fn reboot_banner<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
@@ -683,6 +719,9 @@ impl Page {
         ])
         .spacing(2)
         .width(Length::Fill);
+        if nevoa() {
+            return told(vec![icon.into(), copy.into()], None, look);
+        }
         let content = widget::row::with_children(vec![icon.into(), copy.into()])
             .spacing(10)
             .align_y(Alignment::Start);
@@ -708,7 +747,7 @@ impl Page {
                 (!self.log_preview.is_empty()).then_some(Msg::ToggleLog),
                 look,
             );
-            let head = widget::row::with_children(vec![
+            let parts: Vec<Element<'a, Msg>> = vec![
                 icon.into(),
                 widget::column::with_children(vec![
                     text::headline("Applying updates…")
@@ -720,10 +759,14 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
                 toggle_btn,
-            ])
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+            ];
+            if nevoa() {
+                return told(parts, self.shown_log(), look);
+            }
+            let head = widget::row::with_children(parts)
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .width(Length::Fill);
 
             let mut col = widget::column::with_capacity(3).spacing(10).push(head);
             if self.log_expanded && !self.log_preview.is_empty() {
@@ -769,7 +812,7 @@ impl Page {
             look,
         );
 
-        let head = widget::row::with_children(vec![
+        let parts: Vec<Element<'a, Msg>> = vec![
             symbol(status_sym, 15.0, WEIGHT_TITLE)
                 .class(cosmic::style::Text::Color(status_color))
                 .into(),
@@ -781,10 +824,14 @@ impl Page {
             .width(Length::Fill)
             .into(),
             toggle_btn,
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        ];
+        if nevoa() {
+            return told(parts, self.shown_log(), look);
+        }
+        let head = widget::row::with_children(parts)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
 
         let mut col = widget::column::with_capacity(3).spacing(10).push(head);
 
@@ -799,6 +846,11 @@ impl Page {
                 .width(Length::Fill),
             look,
         )
+    }
+
+    /// The log, while it is open and has something.
+    fn shown_log(&self) -> Option<&str> {
+        (self.log_expanded && !self.log_preview.is_empty()).then_some(self.log_preview.as_str())
     }
 
     fn category_section<'a>(
@@ -862,6 +914,27 @@ impl Page {
     }
 }
 
+/// A line of small print under the state, with what it is of before it.
+fn note_line<'a>(icon: Option<(lume_ui::symbol::Symbol, Color)>, note: &'static str, look: &Look) -> Element<'a, Msg> {
+    let t = &lume_ui::tokens::now().group;
+    let words = text::subheadline(note).class(cosmic::style::Text::Color(look.fg_subtle)).width(Length::Fill);
+    let mut row = widget::row::with_capacity(2).spacing(t.row_gap).align_y(Alignment::Center);
+    if let Some((sign, ink)) = icon {
+        row = row.push(symbol(sign, Style::Body.size(), WEIGHT_ROW).class(cosmic::style::Text::Color(ink)));
+    }
+    line_least(row.push(words), t.row_min_h)
+}
+
+/// A card that says what happened, in the new look: its sign, its words and
+/// its button on a line, and the log under it.
+fn told<'a>(parts: Vec<Element<'a, Msg>>, log: Option<&'a str>, look: &Look) -> Element<'a, Msg> {
+    let gap = lume_ui::tokens::now().group.row_gap;
+    let head = widget::row::with_children(parts).spacing(gap).align_y(Alignment::Center).width(Length::Fill);
+    let mut lines = vec![line_least(head, 56.0)];
+    lines.extend(log.map(|log| line_least(log_container(log, look), 0.0)));
+    widgets::card_lines(lines, look)
+}
+
 fn log_container<'a>(text_slice: &'a str, look: &Look) -> Element<'a, Msg> {
     let log_bg = look.search_bg;
     widget::container(
@@ -889,6 +962,11 @@ fn update_item_row<'a>(item: &'a UpdateItem, look: &Look) -> Element<'a, Msg> {
             .wrapping(Wrapping::None)
             .into()
     };
+
+    if nevoa() {
+        let summary = (!item.summary.is_empty()).then(|| item.summary.as_str().into());
+        return row(item.name.as_str(), summary, version_el, look);
+    }
 
     let mut left = widget::column::with_capacity(2)
         .spacing(2)
