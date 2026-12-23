@@ -6,6 +6,7 @@
 //! pieces on top of each other) comes in through [`view::Host`].
 
 pub mod geo;
+pub mod skin;
 pub mod view;
 
 pub use geo::{CoverGeo, Entrance, IconsGeo, SpotlightGeo, TahoeGeo, card_size, entrance, entrance_at};

@@ -37,6 +37,8 @@ pub const ICON_CAPTION_H: f32 = 58.0;
 // SpotlightList geometry.
 pub const SPOT_ROW_H: f32 = 52.0;
 pub const SPOT_MAX_ROWS: usize = 8;
+/// «Showing 3–10 of 12», under a list that does not show them all.
+const SPOT_MORE_H: f32 = 14.0;
 /// The list's least height.
 const SPOT_MIN_BODY: f32 = 348.0;
 
@@ -154,8 +156,10 @@ impl SpotlightGeo {
         // ceiling is under its floor panics.
         let max_body = ((screen_h - BAR_H) * 0.74).max(SPOT_MIN_BODY);
         let body_h = (visible_rows as f32 * SPOT_ROW_H + 24.0).clamp(SPOT_MIN_BODY, max_body);
+        let more = if count > SPOT_MAX_ROWS { SPOT_MORE_H } else { 0.0 };
         let preview_w = (preview_col_w - 36.0).max(240.0);
         let preview_h = (preview_w * 9.0 / 16.0).round().min(body_h - 128.0).max(140.0);
+        let body_h = body_h + more;
         let card_h = HEADER_H + 1.0 + body_h + 1.0 + HINT_H + 4.0;
         Self { card_w, card_h, list_w, preview_col_w, body_h, preview_w, preview_h }
     }
@@ -347,6 +351,10 @@ mod tests {
                 assert!(g.preview_h >= 140.0 && g.preview_h <= g.body_h - 128.0 + 0.01);
             }
         }
+        // Past eight, the line that says which ones are shown has its room.
+        let (eight, twelve) = (SpotlightGeo::new(8, 1920.0, 1080.0), SpotlightGeo::new(12, 1920.0, 1080.0));
+        assert_eq!(twelve.body_h, eight.body_h + SPOT_MORE_H);
+        assert_eq!(twelve.preview_h, eight.preview_h);
         // Where there was room, nothing moved.
         let tall = SpotlightGeo::new(8, 1920.0, 1080.0);
         assert_eq!(tall.body_h, 8.0 * SPOT_ROW_H + 24.0);

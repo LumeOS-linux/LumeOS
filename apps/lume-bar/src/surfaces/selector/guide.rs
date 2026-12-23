@@ -6,12 +6,12 @@ use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Operation, Tree, Widget, tree};
 use cosmic::iced::border::Radius;
-use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::widget::row;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point, Rectangle, Size, mouse};
-use cosmic::widget::{container, text};
+use cosmic::widget::container;
 use lume_shell_core::shot::Action;
 
+use super::skin::{Say, Skin};
 use super::{Msg, kit};
 use crate::Look;
 
@@ -55,6 +55,8 @@ pub(super) fn guide_pos(pointer: Point, width: f32, sw: f32, sh: f32) -> Point {
 /// `width_t` (`0.0` collapsed .. `1.0` expanded, decel-eased) drives width;
 /// `text_opacity` (`0.0..=1.0`, linear) drives label fade.
 pub(super) fn view<'a>(action: Action, pointer: Point, width_t: f32, text_opacity: f32, look: &Look) -> Element<'a, Msg> {
+    let skin = Skin::of(look);
+    let (fill, ink, radius) = skin.guide(GUIDE_H);
     let (icon_name, f7) = match action {
         // `fill: 1` (SelectorWindow.qml `gRow`): always the filled glyph.
         Action::Copy => ("content_copy_filled", false),
@@ -62,18 +64,14 @@ pub(super) fn view<'a>(action: Action, pointer: Point, width_t: f32, text_opacit
         Action::Ocr => ("document_scanner_filled", false),
     };
     let icon_sz = if f7 { (16.0 * F7_SCALE).round() } else { 16.0 };
-    let icon_el: Element<'a, Msg> = container(kit::icon(icon_name, icon_sz, look.fg_on_accent))
+    let icon_el: Element<'a, Msg> = container(kit::icon(icon_name, icon_sz, ink))
         .width(16)
         .height(16)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into();
 
-    let text_color = Color { a: look.fg_on_accent.a * text_opacity.clamp(0.0, 1.0), ..look.fg_on_accent };
-    let label_el = text(label(action))
-        .size(lume_ui::text::px(13.0))
-        .wrapping(Wrapping::None)
-        .class(cosmic::style::Text::Color(text_color));
+    let label_el = skin.say(label(action), Say::Label, Color { a: ink.a * text_opacity.clamp(0.0, 1.0), ..ink });
 
     let content: Element<'a, Msg> = row![icon_el, label_el].spacing(6).align_y(Alignment::Center).into();
 
@@ -81,7 +79,8 @@ pub(super) fn view<'a>(action: Action, pointer: Point, width_t: f32, text_opacit
         content,
         pointer,
         width_t: width_t.clamp(0.0, 1.0),
-        accent: look.accent,
+        fill,
+        radius,
     })
 }
 
@@ -89,7 +88,8 @@ struct CursorGuide<'a> {
     content: Element<'a, Msg>,
     pointer: Point,
     width_t: f32,
-    accent: Color,
+    fill: Color,
+    radius: Radius,
 }
 
 #[derive(Default)]
@@ -178,13 +178,13 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for CursorGuide<'_> {
             renderer::Quad {
                 bounds: pill,
                 border: Border {
-                    radius: Radius { top_left: 6.0, top_right: 15.0, bottom_right: 15.0, bottom_left: 15.0 },
+                    radius: self.radius,
                     width: 0.0,
                     color: Color::TRANSPARENT,
                 },
                 ..renderer::Quad::default()
             },
-            Background::Color(self.accent),
+            Background::Color(self.fill),
         );
 
         if let Some(child_layout) = layout.children().next() {

@@ -28,15 +28,18 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::runtime::image as image_cache;
 use cosmic::iced::widget::{column, image, pin, stack, svg};
 use cosmic::iced::{Alignment, Border, Color, ContentFit, Event, Length, Subscription, event, window};
-use cosmic::widget::{self, container, mouse_area, text};
+use cosmic::widget::{self, container, mouse_area};
 use lume_shell_core::capture::{Capturer, Frame};
 use lume_shell_core::hypr::{self, Client};
 use lume_shell_core::overview::{self as ov, Cell, Desk, Grid, Input, Key as CellKey, Kind, Rect};
 use lume_shell_core::icons;
 
 use super::{Cx, Placement, Screen, Shared, Surface, run};
-use crate::Look;
 use crate::symbols;
+
+mod skin;
+
+use skin::{Badge, Column, Face, Plot, Skin};
 
 /// The card's padding around the grid (Overview.qml `padding`).
 const PAD: f32 = 16.0;
@@ -470,12 +473,8 @@ impl Surface for Overview {
         let desk = self.desk();
         let input = self.input(st, &desk);
 
-        let overlay = |a: f32| -> Color {
-            if look.dark { Color::from_rgba(1.0, 1.0, 1.0, a) } else { Color::from_rgba(0.0, 0.0, 0.0, a * 0.75) }
-        };
-        let outline = overlay(0.14);
-        let outline_strong = overlay(0.32);
-        let faint = Color { a: look.fg_subtle.a * 0.7, ..look.fg_subtle };
+        let skin = Skin::of(look);
+        let faint = skin.faint();
 
         let mut layers: Vec<Element<'a, Msg>> = Vec::new();
 
@@ -491,14 +490,23 @@ impl Surface for Overview {
             let linked = (at > 0 && ov::edge_linked(&desk, col.index, at - 1)) || ov::edge_linked(&desk, col.index, at);
             (linked && !ov::column_shown(&input, col)).then_some(col.index)
         });
+        let state = |col: &ov::Column| {
+            if ov::column_linked(&desk, col.index) && ov::column_shown(&input, col) {
+                Column::Shown
+            } else if preview_col == Some(col.index) {
+                Column::Coming
+            } else {
+                Column::Apart
+            }
+        };
+        // The column a box with no workspace yet is on.
+        let column_of = |cell: &Cell| {
+            grid.cols.iter().find(|c| cell.kind == Kind::Home && c.ids.contains(&cell.id)).map_or(Column::Apart, state)
+        };
         for col in &grid.cols {
-            let current = ov::column_linked(&desk, col.index) && ov::column_shown(&input, col);
-            let preview = preview_col == Some(col.index);
-            let bg = if current { overlay(0.085) } else if preview { overlay(0.06) } else { overlay(0.03) };
-            let edge = if current { outline_strong } else { outline };
             let pad = ov::GAP;
             layers.push(
-                pin(plate(col.rect.w + 2.0 * pad, col.rect.h + 2.0 * pad, ov::BOX_ROUND + pad, bg, current || preview, 1.0, edge))
+                pin(plate(col.rect.w + 2.0 * pad, col.rect.h + 2.0 * pad, skin.column_radius(), skin.column(state(col))))
                     .x(col.rect.x - pad)
                     .y(col.rect.y - pad)
                     .into(),
@@ -510,7 +518,7 @@ impl Surface for Overview {
         for label in &grid.labels {
             let el: Element<'a, Msg> = if label.special {
                 let here = specials_on.get(&focused_monitor).is_some_and(|s| s == ov::SPECIAL);
-                column![text("special").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle }))]
+                column![skin.say("special", false, if here { look.fg } else { look.fg_subtle })]
                     .align_x(Alignment::Center)
                     .into()
             } else {
@@ -525,9 +533,9 @@ impl Surface for Overview {
                     col = col.push(glyph_el(&glyph, size, if here { look.accent } else { look.fg_subtle }));
                 }
                 if !name.is_empty() {
-                    col = col.push(text(name).size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(if here { look.fg } else { look.fg_subtle })));
+                    col = col.push(skin.say(name, false, if here { look.fg } else { look.fg_subtle }));
                 }
-                col = col.push(text(format!("{}×{}", w.round(), h.round())).size(lume_ui::text::px(10.0)).class(cosmic::style::Text::Color(faint)));
+                col = col.push(skin.say(format!("{}×{}", w.round(), h.round()), true, faint));
                 col.into()
             };
             let r = label.rect;
@@ -540,33 +548,31 @@ impl Surface for Overview {
         for (i, cell) in grid.cells.iter().enumerate() {
             let id = ov::cell_id(cell);
             let lit = hovered_cell == Some(i) || self.picked.as_ref() == Some(&id);
-            let fill = if lit {
-                look.button_hover
-            } else if cell.kind == Kind::Add {
-                Color::TRANSPARENT
+            let plot = if cell.kind == Kind::Add {
+                Plot::Add
             } else if occupied(&cell.key) {
-                overlay(0.045)
+                Plot::Busy
             } else {
-                look.button
+                Plot::Free
             };
+            let fill = skin.fill(plot, lit);
             let r = cell.rect;
             let empty = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
+            let column = column_of(cell);
             let inside: Element<'a, Msg> = if empty {
-                text(if cell.kind == Kind::Home { "free" } else { "empty" })
-                    .size(lume_ui::text::px(12.0))
-                    .class(cosmic::style::Text::Color(if lit { look.fg_subtle } else { faint }))
-                    .into()
+                skin.say(if cell.kind == Kind::Home { "free" } else { "empty" }, false, skin.empty(lit, column)).into()
             } else if cell.kind == Kind::Add {
                 glyph_el("add_2", 18.0, if lit { look.fg } else { faint })
             } else {
                 widget::Space::new().into()
             };
+            let radius = skin.box_radius(r.w, r.h);
             let body = container(inside)
                 .center_x(r.w)
                 .center_y(r.h)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(fill.into()),
-                    border: Border { radius: ov::box_radius(r.w, r.h).into(), ..Default::default() },
+                    border: Border { radius: radius.into(), ..Default::default() },
                     ..Default::default()
                 })));
             layers.push(pin(body).x(r.x).y(r.y).into());
@@ -589,7 +595,7 @@ impl Surface for Overview {
             st.clients.iter().filter(|c| c.mapped).filter_map(|c| cell_of(&grid, c).map(|cell| (c, cell))).collect();
         wins.sort_by_key(|(c, _)| c.floating);
         for (c, cell) in wins {
-            if let Some(el) = self.window_el(st, c, cell, look, outline_strong) {
+            if let Some(el) = self.window_el(st, c, cell, &skin) {
                 layers.push(el);
             }
         }
@@ -603,13 +609,10 @@ impl Surface for Overview {
             let hovered = hovered_cell == Some(i);
             let picked = self.picked.as_ref().is_some_and(|id| *id == ov::cell_id(cell));
             let r = cell.rect;
-            let radius = ov::box_radius(r.w, r.h);
-            let wash = if hovered { overlay(0.05) } else { Color::TRANSPARENT };
-            let edge = if focused || on_screen { look.accent } else if hovered { look.fg_subtle } else { outline };
-            layers.push(pin(plate(r.w, r.h, radius, wash, true, if focused { 2.0 } else { 1.0 }, edge)).x(r.x).y(r.y).into());
+            let radius = skin.box_radius(r.w, r.h);
+            layers.push(pin(plate(r.w, r.h, radius, skin.edge(focused, on_screen, hovered))).x(r.x).y(r.y).into());
             if picked || selected == Some(i) && self.picked.is_some() {
-                let halo = Color { a: 0.85, ..look.fg };
-                layers.push(pin(plate(r.w + 8.0, r.h + 8.0, radius + 4.0, Color::TRANSPARENT, true, 2.0, halo)).x(r.x - 4.0).y(r.y - 4.0).into());
+                layers.push(pin(plate(r.w + 8.0, r.h + 8.0, radius + 4.0, skin.halo())).x(r.x - 4.0).y(r.y - 4.0).into());
             }
         }
 
@@ -617,10 +620,8 @@ impl Surface for Overview {
         for link in &grid.links {
             let Some(col) = grid.cols.get(link.col) else { continue };
             let linked = ov::edge_linked(&desk, link.col, link.edge);
-            let bg = if linked { overlay(0.16) } else { Color::TRANSPARENT };
-            let hover = if linked { overlay(0.24) } else { overlay(0.09) };
-            let press = overlay(0.17);
-            let glyph = glyph_el(if linked { "link" } else { "link_off" }, 18.0, if linked { look.accent } else { faint });
+            let ([bg, hover, press], ink) = skin.link(linked);
+            let glyph = glyph_el(if linked { "link" } else { "link_off" }, 18.0, ink);
             let button = widget::button::custom(container(glyph).center_x(26.0).center_y(26.0))
                 .padding(0)
                 .on_press(Msg::Link(link.col, link.edge))
@@ -641,29 +642,27 @@ impl Surface for Overview {
             let focused = ov::focused_box(st, cell);
             let on_screen = ov::shown_box(st, cell);
             let dim = cell.kind == Kind::Home || (cell.kind == Kind::Special && !cell.exists);
-            let ink = if focused { look.fg_on_accent } else if on_screen { look.accent } else if dim { faint } else { look.fg };
-            let bg = if focused {
-                look.accent
+            let what = if focused {
+                Badge::Focused
+            } else if on_screen && !dim {
+                Badge::OnScreen
             } else if dim {
-                Color::TRANSPARENT
+                Badge::Faint
             } else {
-                Color { a: 0.85, ..look.card.bg }
+                Badge::Other
             };
+            let (face, ink) = skin.badge(what);
+            let ink = if what == Badge::Faint { skin.empty(false, column_of(cell)) } else { ink };
             let label = match &cell.key {
                 CellKey::Special(name) => name.trim_start_matches("special:").to_string(),
                 _ => cell.id.to_string(),
             };
-            let accent = look.accent;
-            let badge = container(text(label).size(lume_ui::text::px(10.0)).class(cosmic::style::Text::Color(ink)))
-                .padding([0, 4])
+            let badge = container(skin.say(label, true, ink))
+                .padding([0, skin.badge_pad()])
                 .height(16.0)
                 .width(Length::Shrink)
                 .center_y(16.0)
-                .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                    background: Some(bg.into()),
-                    border: Border { radius: 8.0.into(), width: if on_screen { 1.0 } else { 0.0 }, color: accent },
-                    ..Default::default()
-                })));
+                .class(face_class(face, 8.0));
             layers.push(pin(container(badge).width(Length::Shrink)).x(cell.rect.x + ov::GAP).y(cell.rect.y + ov::GAP).into());
         }
 
@@ -692,7 +691,7 @@ impl Overview {
     /// One window in its box (OverviewWindow.qml): placed as on its
     /// monitor's work area at the box's scale, cut to the box (its corner
     /// curve where it reaches one), its capture or its icon, and an outline.
-    fn window_el<'a>(&'a self, st: &hypr::State, c: &Client, cell: &Cell, look: &Look, stroke: Color) -> Option<Element<'a, Msg>> {
+    fn window_el<'a>(&'a self, st: &hypr::State, c: &Client, cell: &Cell, skin: &Skin) -> Option<Element<'a, Msg>> {
         let box_mon = st.monitors.iter().find(|m| m.name == cell.monitor)?;
         // The monitor its geometry is laid out on: the one under its centre,
         // else its box's.
@@ -717,8 +716,8 @@ impl Overview {
         let win = Rect { x, y, w, h };
         let vis = intersect(win, r)?;
 
-        let box_r = ov::box_radius(r.w, r.h);
-        let own_r = WIN_RADIUS.min(w / 2.0).min(h / 2.0);
+        let box_r = skin.box_radius(r.w, r.h);
+        let own_r = skin.window_radius().min(w / 2.0).min(h / 2.0);
         let near = |a: f32, b: f32| (a - b).abs() < 1.0;
         let corner = |own: bool, at_box: bool| {
             if at_box { box_r.max(if own { own_r } else { 0.0 }) } else if own { own_r } else { 0.0 }
@@ -735,7 +734,7 @@ impl Overview {
 
         let hovered = self.hover_win.as_deref() == Some(c.address.as_str());
         let icon = self.icon(&c.class);
-        let backing = look.button_hover;
+        let backing = skin.backing();
         let picture: Element<'a, Msg> = match self.thumbs.get(&c.address).and_then(|t| self.cut(&c.address, &t.frame, win, vis)) {
             Some(handle) => {
                 let small: Element<'a, Msg> = if vis.w > 70.0 && vis.h > 50.0 {
@@ -759,10 +758,10 @@ impl Overview {
                 })))
                 .into(),
         };
-        let edge = if hovered { look.accent } else { stroke };
+        let edge = skin.window(hovered);
         let outline = container(widget::Space::new().width(vis.w).height(vis.h)).class(cosmic::style::Container::Custom(Box::new(
             move |_| container::Style {
-                border: Border { radius, width: if hovered { 2.0 } else { 1.0 }, color: edge },
+                border: Border { radius, width: edge.line_w, color: edge.line },
                 ..Default::default()
             },
         )));
@@ -818,15 +817,17 @@ fn avail(screen: &Screen) -> (f32, f32) {
     (screen.width - 2.0 * (MARGIN + PAD) - AIR, screen.height - 2.0 * (MARGIN + PAD) - bar - AIR)
 }
 
-/// A rounded plate: a fill and, when `bordered`, an edge.
-fn plate<'a>(w: f32, h: f32, radius: f32, bg: Color, bordered: bool, width: f32, edge: Color) -> Element<'a, Msg> {
-    container(widget::Space::new().width(w).height(h))
-        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: (bg.a > 0.0).then(|| bg.into()),
-            border: Border { radius: radius.into(), width: if bordered { width } else { 0.0 }, color: edge },
-            ..Default::default()
-        })))
-        .into()
+/// A rounded plate.
+fn plate<'a>(w: f32, h: f32, radius: f32, face: Face) -> Element<'a, Msg> {
+    container(widget::Space::new().width(w).height(h)).class(face_class(face, radius)).into()
+}
+
+fn face_class<'a>(face: Face, radius: f32) -> cosmic::style::Container<'a> {
+    cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        background: (face.fill.a > 0.0).then(|| face.fill.into()),
+        border: Border { radius: radius.into(), width: face.line_w, color: face.line },
+        ..Default::default()
+    }))
 }
 
 fn round_button(bg: Color) -> cosmic::widget::button::Style {
