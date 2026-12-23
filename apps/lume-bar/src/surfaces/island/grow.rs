@@ -30,7 +30,9 @@ pub(crate) struct PillCoat {
 }
 
 /// The dormant handle's fill (`idle_pill.rs`): opaque.
-const HANDLE_BG: Color = Color { r: 0.020, g: 0.024, b: 0.035, a: 1.0 };
+fn handle_bg(coat: Color) -> Color {
+    if crate::surfaces::kit::nevoa() { Color { a: 1.0, ..coat } } else { super::glass::Handle::TODAY.fill }
+}
 
 pub(crate) struct PillGrow<'a, M> {
     pub id: Id,
@@ -194,7 +196,7 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for PillGrow<'_, M> {
         // Glass, it grows out of the opaque handle and goes back into it: the
         // handle's fill while it is one, the card's once grown, so that
         // neither takes the other's place at once.
-        let bg = if self.lens { super::glass::mix(HANDLE_BG, coat.bg, p) } else { coat.bg };
+        let bg = if self.lens { super::glass::mix(handle_bg(coat.bg), coat.bg, p) } else { coat.bg };
         // The handle has no shadow; the pill's comes with it.
         let shadow = Shadow {
             color: Color { a: coat.shadow.color.a * p, ..coat.shadow.color },
