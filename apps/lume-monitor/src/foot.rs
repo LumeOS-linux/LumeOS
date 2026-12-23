@@ -243,6 +243,16 @@ fn numbers<'a, M: 'a>(list: Vec<Fact<'a>>, look: &Look) -> Element<'a, M> {
     card(facts(list, true, look), Length::Fixed(NUMBERS_W), look)
 }
 
+/// Whether the machine was read at all: it always runs a process.
+fn is_read(s: &System) -> bool {
+    s.processes > 0
+}
+
+/// `words` once the machine was read; before, nothing is known.
+fn known(s: &System, words: impl Into<String>) -> String {
+    if is_read(s) { words.into() } else { fmt::NONE.into() }
+}
+
 /// The parts of the memory in one bar, and what each one is.
 fn parts<'a, M: 'a>(s: &System, look: &Look) -> Element<'a, M> {
     let m = &s.memory;
@@ -289,7 +299,7 @@ fn parts<'a, M: 'a>(s: &System, look: &Look) -> Element<'a, M> {
             border: Border { radius: (BAR / 2.0).into(), ..Default::default() },
             ..Default::default()
         })));
-    let part = |(name, v, color): (&'static str, u64, Color)| -> Fact<'a> { (name, fmt::bytes(v), Some(color)) };
+    let part = |(name, v, color): (&'static str, u64, Color)| -> Fact<'a> { (name, known(s, fmt::bytes(v)), Some(color)) };
     let left = vec![part(list[0]), part(list[2]), part(list[4])];
     let right = vec![part(list[1]), part(list[3]), part(("Available", m.available, look.empty))];
     let legend = widget::row::with_children(vec![facts(left, false, look), facts(right, false, look)]).spacing(20);
@@ -373,8 +383,8 @@ impl<'a, M: 'a> Foot<'a, M> {
                         ("User", share(s.user), Some(look.first)),
                         ("System", share(s.kernel), Some(look.second)),
                         ("Idle", share(s.user.zip(s.kernel).map(|(u, k)| (100.0 - u - k).max(0.0))), None),
-                        ("Threads", fmt::count(s.threads.into()), None),
-                        ("Processes", fmt::count(s.processes.into()), None),
+                        ("Threads", known(s, fmt::count(s.threads.into())), None),
+                        ("Processes", known(s, fmt::count(s.processes.into())), None),
                         ("Temperature", degrees(s.cpu_temperature), None),
                     ],
                     look,
@@ -394,12 +404,12 @@ impl<'a, M: 'a> Foot<'a, M> {
                     parts(s, look),
                     numbers(
                         vec![
-                            ("Physical Memory", fmt::bytes(m.total), None),
-                            ("Memory Used", fmt::bytes(m.used), None),
-                            ("Available", fmt::bytes(m.available), None),
-                            ("Cached Files", fmt::bytes(m.cache), None),
-                            ("Swap Used", fmt::bytes(m.swap_used), None),
-                            ("Swap Size", fmt::bytes(m.swap_total), None),
+                            ("Physical Memory", known(s, fmt::bytes(m.total)), None),
+                            ("Memory Used", known(s, fmt::bytes(m.used)), None),
+                            ("Available", known(s, fmt::bytes(m.available)), None),
+                            ("Cached Files", known(s, fmt::bytes(m.cache)), None),
+                            ("Swap Used", known(s, fmt::bytes(m.swap_used)), None),
+                            ("Swap Size", known(s, fmt::bytes(m.swap_total)), None),
                         ],
                         look,
                     ),
@@ -415,7 +425,7 @@ impl<'a, M: 'a> Foot<'a, M> {
                             ("Battery", b.map_or_else(none, |b| format!("{} %", b.percent)), None),
                             (
                                 "Power Source",
-                                b.map_or("Adapter", |b| if b.on_power { "Adapter" } else { "Battery" }).into(),
+                                known(s, b.map_or("Adapter", |b| if b.on_power { "Adapter" } else { "Battery" })),
                                 None,
                             ),
                             ("Status", b.map_or_else(none, |b| sentence(&b.status)), None),
@@ -435,10 +445,10 @@ impl<'a, M: 'a> Foot<'a, M> {
                         vec![
                             ("Read/s", fmt::or_none(s.disk_rate, |r| fmt::bytes(r.0 as u64)), None),
                             ("Written/s", fmt::or_none(s.disk_rate, |r| fmt::bytes(r.1 as u64)), None),
-                            ("Data Read", fmt::bytes(s.disk.read), None),
-                            ("Data Written", fmt::bytes(s.disk.written), None),
-                            ("Reads", fmt::count(s.disk.reads), None),
-                            ("Writes", fmt::count(s.disk.writes), None),
+                            ("Data Read", known(s, fmt::bytes(s.disk.read)), None),
+                            ("Data Written", known(s, fmt::bytes(s.disk.written)), None),
+                            ("Reads", known(s, fmt::count(s.disk.reads)), None),
+                            ("Writes", known(s, fmt::count(s.disk.writes)), None),
                         ],
                         look,
                     ),
@@ -452,10 +462,10 @@ impl<'a, M: 'a> Foot<'a, M> {
                         vec![
                             ("Received/s", fmt::or_none(s.network_rate, |r| fmt::bytes(r.0 as u64)), None),
                             ("Sent/s", fmt::or_none(s.network_rate, |r| fmt::bytes(r.1 as u64)), None),
-                            ("Data Received", fmt::bytes(s.network.received), None),
-                            ("Data Sent", fmt::bytes(s.network.sent), None),
-                            ("Packets In", fmt::count(s.network.packets_in), None),
-                            ("Packets Out", fmt::count(s.network.packets_out), None),
+                            ("Data Received", known(s, fmt::bytes(s.network.received)), None),
+                            ("Data Sent", known(s, fmt::bytes(s.network.sent)), None),
+                            ("Packets In", known(s, fmt::count(s.network.packets_in)), None),
+                            ("Packets Out", known(s, fmt::count(s.network.packets_out)), None),
                         ],
                         look,
                     ),
@@ -529,6 +539,14 @@ mod tests {
     #[test]
     fn the_scale_of_bytes_is_a_round_number_over_the_highest() {
         assert_eq!([0.0, 65536.0, 65537.0, 5e6].map(ceiling), [65536.0, 65536.0, 131072.0, 8388608.0]);
+    }
+
+    #[test]
+    fn nothing_is_told_of_a_machine_not_read_yet() {
+        let mut s = System::default();
+        assert_eq!(known(&s, fmt::count(0)), fmt::NONE);
+        s.processes = 1;
+        assert_eq!(known(&s, fmt::count(0)), "0");
     }
 
     #[test]
