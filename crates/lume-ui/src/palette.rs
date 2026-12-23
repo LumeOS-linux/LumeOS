@@ -124,6 +124,8 @@ pub struct Palette {
     pub popup_opacity: Option<f32>,
     /// What is pressed, dragged and typed in.
     pub control: ControlColors,
+    /// A window's page and the buttons of its bar.
+    pub window: WindowColors,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -239,6 +241,19 @@ pub struct ControlColors {
     pub chosen_line: Color,
     pub danger_soft: Color,
     pub success_soft: Color,
+}
+
+/// A window's page and the buttons of its bar (`shell::window`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowColors {
+    /// Opaque: the page, and the bar.
+    pub page: Color,
+    /// A button's disc when pressed; the one that closes under the pointer
+    /// and pressed, and its × then.
+    pub pressed: Color,
+    pub close_hover: Color,
+    pub close_pressed: Color,
+    pub on_close: Color,
 }
 
 /// The cards' colours: the CC panel's.
@@ -407,6 +422,13 @@ impl Palette {
                 on_danger_solid: paint(values.control.on_danger_solid),
                 danger_soft: paint(values.control.danger_soft),
                 success_soft: paint(values.control.success_soft),
+            },
+            window: WindowColors {
+                page: paint(values.window.page),
+                pressed: paint(values.window.pressed),
+                close_hover: paint(values.window.close_hover),
+                close_pressed: paint(values.window.close_pressed),
+                on_close: paint(values.window.on_close),
             },
             glass: None,
             tokens: 0,

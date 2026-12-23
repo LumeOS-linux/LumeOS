@@ -15,3 +15,4 @@ pub mod select;
 pub mod slider;
 pub mod stepper;
 pub mod switch;
+pub mod window;
