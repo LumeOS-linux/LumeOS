@@ -99,13 +99,19 @@ const DARK: [(&str, &str); 33] = [
     ("#b74aff", KEEP),
 ];
 
-/// Parts whose colour means something else than elsewhere in the drawing.
-const PARTS: [(&str, &str); 5] = [
-    ("itemview-toggled", "solid-chosen"),
-    ("itemview-pressed", "solid-chosen"),
-    ("scrollbarslider", "ink-3"),
-    ("tooltip-normal", "page"),
-    ("mdi-close-pressed", "close-pressed"),
+/// Parts where a colour (any, when none is said) means something else than
+/// elsewhere in the drawing.
+const PARTS: [(&str, &str, &str); 9] = [
+    ("itemview-toggled", "", "solid-chosen"),
+    ("itemview-pressed", "", "solid-chosen"),
+    ("scrollbarslider", "", "ink-3"),
+    ("tooltip-normal", "", "page"),
+    ("mdi-close-pressed", "", "close-pressed"),
+    // What is typed in, and the panel of the tabs, on the dark drawing.
+    ("lineedit", "#2e2e32", "solid-fill"),
+    ("combo", "#2e2e32", "solid-fill"),
+    ("tabframe", "#2e2e32", "card"),
+    ("tabframe", "#ffffff", "card"),
 ];
 
 /// A drawing in the look's colours. A colour that no table knows is an error:
@@ -173,7 +179,7 @@ fn colours(look: &Look, tag: &str, part: Option<&str>, table: &Table, out: &mut 
         let known = table.iter().find(|(c, _)| *c == old).map(|(_, name)| *name);
         // Black on the dark theme is only ever a shadow or a rim.
         let known = known.or((look.dark && (old == "#000006" || old == "#090000")).then_some(KEEP));
-        let special = part.and_then(|p| PARTS.iter().find(|(name, _)| p.starts_with(name))).map(|(_, name)| *name);
+        let special = part.and_then(|p| PARTS.iter().find(|(name, of, _)| p.starts_with(name) && (of.is_empty() || *of == old))).map(|(.., name)| *name);
         let name = special.or(known).ok_or(format!("{old} ({}): no colour of the look stands for it", part.unwrap_or("?")))?;
         out.push_str(&rest[..at]);
         match look.color(name) {

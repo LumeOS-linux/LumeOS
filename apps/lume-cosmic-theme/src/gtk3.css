@@ -17,8 +17,8 @@
 @define-color theme_unfocused_base_color @lume_page;
 @define-color theme_unfocused_selected_bg_color @lume_accent;
 @define-color theme_unfocused_selected_fg_color @lume_on_accent;
-@define-color borders @lume_line;
-@define-color unfocused_borders @lume_line;
+@define-color borders @lume_solid_line;
+@define-color unfocused_borders @lume_solid_line;
 @define-color error_color @lume_danger;
 @define-color success_color @lume_success;
 @define-color warning_color @lume_warn;
@@ -72,7 +72,7 @@ row:selected button.flat:not(:active):not(:checked):not(:hover):not(disabled) {
 list, list:backdrop {
   color: @lume_ink;
   background-color: @lume_page;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
 }
 row.activatable:hover, row.activatable:hover:backdrop {
   background-color: @lume_fill;
@@ -95,7 +95,7 @@ button.image-button {
 button, button:backdrop,
 infobar.info button, infobar.question button, infobar.warning button, infobar.error button {
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: transparent;
   background-image: linear-gradient(to bottom, @lume_solid_top, @lume_solid_base);
   text-shadow: none;
@@ -105,7 +105,7 @@ infobar.info button, infobar.question button, infobar.warning button, infobar.er
 button:hover, button:backdrop:hover,
 infobar.info button:hover, infobar.question button:hover, infobar.warning button:hover, infobar.error button:hover {
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-image: image(@lume_solid_hover);
   text-shadow: none;
   -gtk-icon-shadow: none;
@@ -113,7 +113,7 @@ infobar.info button:hover, infobar.question button:hover, infobar.warning button
 }
 button:active, button:backdrop:active {
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-image: image(@lume_solid_pressed);
   box-shadow: none;
 }
@@ -127,7 +127,7 @@ headerbar stackswitcher button:checked, headerbar stackswitcher button:checked:b
 }
 button:disabled, button:backdrop:disabled, button:backdrop.flat:disabled {
   color: alpha(@lume_ink, $(control.disabled));
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-image: image(@lume_solid_pressed);
   text-shadow: none;
   -gtk-icon-shadow: none;
@@ -195,11 +195,12 @@ button.destructive-action:active, button.destructive-action:checked {
 button.suggested-action:disabled, button.suggested-action:backdrop:disabled,
 button.destructive-action:disabled, button.destructive-action:backdrop:disabled {
   color: alpha(@lume_ink, $(control.disabled));
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-image: image(@lume_solid_pressed);
   box-shadow: none;
 }
-button:link, button:visited, *:link, *:visited {
+button:link, button:visited, button:link > label, button:visited > label, *:link, *:visited,
+button:link > label:hover, *:link:hover {
   color: @lume_accent;
 }
 
@@ -209,7 +210,7 @@ spinbutton:backdrop:not(.vertical), entry:backdrop {
   min-height: $(field.height - 2)px;
   border-radius: $(field.radius)px;
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_solid_fill;
   box-shadow: none;
 }
@@ -220,7 +221,7 @@ spinbutton:focus:not(.vertical), entry:focus {
 spinbutton:disabled:not(.vertical), entry:disabled,
 spinbutton:backdrop:disabled:not(.vertical), entry:backdrop:disabled {
   color: alpha(@lume_ink, $(control.disabled));
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_page;
 }
 entry image, entry image:backdrop {
@@ -228,7 +229,7 @@ entry image, entry image:backdrop {
 }
 spinbutton:not(.vertical) button, spinbutton:not(.vertical) button:backdrop {
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-image: none;
   box-shadow: none;
 }
@@ -239,6 +240,10 @@ spinbutton:not(.vertical) button, spinbutton:not(.vertical) button:backdrop {
 .linked:not(.vertical) > entry:not(:last-child), .linked:not(.vertical) > button:not(:last-child) {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
+}
+.linked:not(.vertical) > button:only-child, .linked:not(.vertical) > combobox:only-child > box > button.combo,
+combobox > box.linked > button.combo:only-child {
+  border-radius: $(control.radius)px;
 }
 .linked.vertical > entry:not(:first-child), .linked.vertical > button:not(:first-child) {
   border-top-left-radius: 0;
@@ -254,7 +259,7 @@ spinbutton:not(.vertical) button, spinbutton:not(.vertical) button:backdrop {
 .titlebar:backdrop:not(headerbar), headerbar:backdrop {
   min-height: $(window.bar-h)px;
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background: image(@lume_page);
   box-shadow: none;
 }
@@ -281,7 +286,7 @@ toolbar, toolbar:backdrop, .inline-toolbar, .inline-toolbar:backdrop, searchbar 
 searchbar > revealer > box:backdrop, .location-bar, .location-bar:backdrop, actionbar > revealer > box,
 actionbar > revealer > box:backdrop, statusbar, menubar, .menubar, menubar:backdrop, .menubar:backdrop {
   color: @lume_ink;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_page;
   background-image: none;
   box-shadow: none;
@@ -289,15 +294,18 @@ actionbar > revealer > box:backdrop, statusbar, menubar, .menubar, menubar:backd
 .sidebar, .sidebar:backdrop, stacksidebar.sidebar list, placessidebar list,
 stacksidebar.sidebar:dir(ltr) list, stacksidebar.sidebar:dir(rtl) list,
 .sidebar:not(separator):dir(ltr), .sidebar:not(separator):dir(rtl) {
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_page;
 }
-separator, paned > separator, paned > separator:backdrop {
-  background-color: @lume_line;
-  background-image: image(@lume_line);
+separator {
+  background: @lume_solid_line;
+}
+paned > separator, paned > separator:backdrop {
+  background-color: @lume_solid_line;
+  background-image: image(@lume_solid_line);
 }
 frame > border, .frame, frame > border:backdrop, .frame:backdrop {
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
 }
 
 /* The switch, the boxes and the sliders. */
@@ -312,24 +320,22 @@ switch:checked, switch:backdrop:checked {
   background-color: @lume_accent;
 }
 switch:disabled, switch:backdrop:disabled {
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_page;
 }
 switch slider, switch slider:hover, switch:backdrop slider, switch:disabled slider {
   margin: $(switch.h - switch.knob / 2 - 1)px $(switch.w - switch.h - switch.knob / 2)px $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px;
-  min-width: $(switch.knob)px;
-  min-height: $(switch.knob)px;
-  border-color: transparent;
+  min-width: $(switch.knob - 2)px;
+  min-height: $(switch.knob - 2)px;
+  border: 1px solid @lume_ink_3;
+  border-radius: 9999px;
   background-image: image(@lume_ink_3);
   box-shadow: none;
 }
-switch:checked > slider, switch:checked:backdrop > slider {
+switch:checked > slider, switch:checked:backdrop > slider, switch:checked > slider:hover {
   margin: $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px $(switch.h - switch.knob / 2 - 1)px $(switch.w - switch.h - switch.knob / 2)px;
-  border-color: transparent;
+  border-color: @lume_on_accent;
   background-image: image(@lume_on_accent);
-}
-row:selected switch, row:selected switch:backdrop, row:selected switch > slider {
-  border-color: transparent;
 }
 check, radio, check:hover, radio:hover, check:backdrop, radio:backdrop {
   color: @lume_ink;
@@ -345,33 +351,50 @@ check:checked:backdrop, radio:checked:backdrop, check:indeterminate:backdrop, ra
   background-image: linear-gradient(to bottom, @lume_accent_top, @lume_accent);
   box-shadow: none;
 }
-check:disabled, radio:disabled, check:backdrop:disabled, radio:backdrop:disabled {
-  border-color: @lume_line;
+check:disabled, radio:disabled, check:backdrop:disabled, radio:backdrop:disabled,
+check:checked:disabled, radio:checked:disabled, check:indeterminate:disabled, radio:indeterminate:disabled,
+check:checked:backdrop:disabled, radio:checked:backdrop:disabled {
+  color: alpha(@lume_ink, $(control.disabled));
+  border-color: @lume_solid_line;
   background-image: image(@lume_page);
 }
 progressbar trough, scale trough, scale fill,
 progressbar trough:backdrop, scale trough:backdrop, scale fill:backdrop,
-levelbar trough, levelbar trough:backdrop {
-  border-color: transparent;
-  border-radius: $(slider.track)px;
+levelbar trough, levelbar trough:backdrop, levelbar block.empty, levelbar block.empty:backdrop {
+  border-style: none;
+  border-radius: 9999px;
   background-color: @lume_solid_fill_2;
+  box-shadow: none;
 }
-progressbar progress, progressbar progress:backdrop {
-  border-color: @lume_accent;
-  border-radius: $(slider.track)px;
+progressbar progress, progressbar progress:backdrop,
+levelbar block.filled, levelbar block.filled:backdrop, levelbar block.high, levelbar block.low, levelbar block.full {
+  border-style: none;
+  border-radius: 9999px;
   background-color: @lume_accent;
 }
+scale trough, scale highlight, scale fill {
+  min-width: $(slider.track)px;
+  min-height: $(slider.track)px;
+}
+scale highlight, scale highlight:backdrop, scale fill, scale fill:backdrop {
+  margin: 0;
+  border-style: none;
+  border-radius: 9999px;
+}
 scale highlight, scale highlight:backdrop {
-  border-color: @lume_ink;
-  border-radius: $(slider.track)px;
   background-color: @lume_ink;
+}
+scale highlight:disabled {
+  background-color: alpha(@lume_ink, $(control.disabled));
 }
 scale slider, scale slider:hover, scale slider:active, scale slider:backdrop {
   min-width: $(slider.knob)px;
   min-height: $(slider.knob)px;
-  border-color: @lume_line;
+  margin: $(slider.track - slider.knob / 2)px;
+  border-style: none;
+  border-radius: 9999px;
   background-image: linear-gradient(to bottom, @lume_knob_top, @lume_knob_base);
-  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px @lume_shadow;
+  box-shadow: 0 0 0 1px @lume_line, 0 $(control.shadow-y)px $(control.shadow-blur)px @lume_shadow;
 }
 scrollbar, scrollbar:backdrop {
   border-color: transparent;
@@ -427,7 +450,7 @@ popover.background, popover.background:backdrop {
   box-shadow: 0 $(sheet.contact-y)px 6px @lume_sheet_contact;
 }
 notebook > header, notebook > header:backdrop {
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   background-color: @lume_page;
 }
 notebook > stack:not(:only-child), notebook > stack:not(:only-child):backdrop {
@@ -462,7 +485,7 @@ tooltip, tooltip.background, tooltip.csd decoration {
 treeview.view header button, treeview.view header button:backdrop,
 treeview.view header button:hover, treeview.view header button:active {
   color: @lume_ink_2;
-  border-color: @lume_line;
+  border-color: @lume_solid_line;
   border-radius: 0;
   background-color: @lume_page;
   background-image: none;
