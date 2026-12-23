@@ -139,15 +139,16 @@ for kv in "$HOME"/.config/Kvantum/KvLibadwaita/*.kvconfig; do
     echo "lume-accent-sync: $kv -> $accent"
 done
 
-# Restart background Nautilus daemon if running so GTK4 CSS reloads cleanly.
+# GTK reads its CSS once, when a program starts, and Nautilus stays running
+# after its last window: with none open it is ended, so the next one starts in
+# the new colour. A window is never closed for a colour. Nautilus itself says
+# if it has one, whatever the compositor; no answer counts as a window.
 if (( gtk4_changed )) && pgrep -x nautilus >/dev/null; then
-    had_window=0
-    clients=$(hyprctl clients -j 2>/dev/null || true)
-    if [[ "$clients" =~ \"class\":\ *\"org\.gnome\.Nautilus\" ]]; then had_window=1; fi
-    nautilus -q 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x nautilus >/dev/null || break; sleep 0.2; done
-    if (( had_window )); then
-        setsid -f gapplication launch org.gnome.Nautilus >/dev/null 2>&1 || true
+    objects=$(timeout 3 busctl --user --list tree org.gnome.Nautilus 2>/dev/null || true)
+    if [[ "$objects" != */org/gnome/Nautilus* || "$objects" == */org/gnome/Nautilus/window/* ]]; then
+        echo "lume-accent-sync: Nautilus is in use: it takes the new accent the next time it starts"
+    else
+        nautilus -q 2>/dev/null || true
+        echo "lume-accent-sync: Nautilus had no window: ended, to start in the new accent"
     fi
-    echo "lume-accent-sync: restarted nautilus (reopened: $had_window)"
 fi
