@@ -3420,6 +3420,8 @@ fn told(line: &str, read: bool, prompt: &str) -> String {
             (false, true) => "digitei o texto".into(),
             (false, false) => format!("digitei o texto{UNREAD}"),
         }
+    } else if line.ends_with(crate::named::FOLDER_IS_THERE) {
+        "criei a pasta".into()
     } else if let Some(key) = line.strip_prefix("pressed ") {
         let keys: Vec<String> = key.split('+').map(|k| k.trim().to_string()).collect();
         key_words(&keys).map_or("apertei uma tecla".into(), |k| format!("apertei {k}"))
@@ -3605,6 +3607,9 @@ enum Effect {
 /// Whether the screen answered to `steps`. Only what `run_steps` observed counts, never what the
 /// model said it would do.
 fn effect_of(steps: &[Step], report: &Report, before: &Scene, expect: Option<&str>, prompt: &str) -> Effect {
+    if report.made_a_folder() {
+        return Effect::Seen(String::new());
+    }
     let presses = steps.iter().enumerate().any(|(i, step)| match step {
         // The click before typing only gives the field the keyboard, which typing checks.
         Step::Click { at, .. } => {
@@ -3711,6 +3716,17 @@ impl TurnLog {
             self.doubt = false;
         }
         settled
+    }
+
+    /// The folder is on the disk, so its name was typed. Enter names one only right after the keys that begin it:
+    /// when those are of an earlier batch, they are the last press that was in doubt.
+    fn named_a_folder(&mut self, began_here: bool) {
+        if let Some(name) = self.done.iter_mut().rev().nth(1) {
+            *name = name.replace(UNREAD, "");
+        }
+        if !began_here {
+            self.showed();
+        }
     }
 
     fn cross_off(&mut self, ran: &[Once]) {
@@ -4122,6 +4138,10 @@ async fn run_plan(
             astray |= nowhere;
             log.done.push(if nowhere { format!("mandei o texto, mas {NOWHERE}") } else { told(line, read, prompt) });
             log.done_raw.push(line.clone());
+        }
+        if report.made_a_folder() {
+            let began_here = steps.iter().any(|step| matches!(step, Step::Keys { keys } if keys.len() > 1));
+            log.named_a_folder(began_here);
         }
         let owed: Vec<Option<Once>> = step_keys[count..].to_vec();
         // Where each click ended up says more than how it was asked for.
@@ -14391,6 +14411,45 @@ sys.stdin.read()
                         assert!(turn.answer.contains("fiz: cliquei em um item da tela") && turn.answer.contains("clicar num ponto da tela"), "{told}");
                         assert!(!turn.answer.contains("Pronto") && !turn.shown.iter().any(|shown| shown.contains("Pronto")), "{told}");
                     }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_folder_that_is_on_the_disk_was_made_and_the_user_hears_that() {
+            let keys = "pressed ctrl+shift+n";
+            let there = format!("pressed Return. {}", crate::named::FOLDER_IS_THERE);
+            let not = "pressed Return. Dive could not confirm that the folder was made";
+            let report = |lines: &[&str]| {
+                let steps = lines.iter().map(|line| Report { saw: vec![Default::default()], ..worked(line, "unknown: this app does not describe its screen", "Documentos") });
+                steps.reduce(|mut all, one| {
+                    all.done.extend(one.done);
+                    all.fates.extend(one.fates);
+                    all.saw.extend(one.saw);
+                    all
+                }).unwrap()
+            };
+            // Any keys held together: the lines above stand for what they did, and Files is not in front here.
+            let n = r#"{"type":"key","keys":["shift","Tab"]}"#;
+            let name = r#"{"type":"type_text","text":"Viagem"}"#;
+            let enter = r#"{"type":"key","keys":["Return"]}"#;
+            let plan = |steps: &[&str]| format!(r#"{{"ops":[{}]}}"#, steps.join(","));
+            let (whole, first, second, third) = (plan(&[n, name, enter]), plan(&[n]), plan(&[name]), plan(&[enter]));
+            let click = plan(&[r#"{"type":"click","x":5,"y":5}"#]);
+            let typed = "typed the text";
+            for (test, answers, staged, ok) in [
+                ("folder-one", vec![&whole], vec![report(&[keys, typed, &there])], true),
+                ("folder-steps", vec![&first, &second, &third], vec![report(&[keys]), report(&[typed]), report(&[&there])], true),
+                ("folder-not", vec![&whole], vec![report(&[keys, typed, not])], false),
+                // Of a press before it the folder says nothing.
+                ("folder-click", vec![&click, &whole], vec![report(&["clicked \"(5, 5)\""]), report(&[keys, typed, &there])], false),
+            ] {
+                let mut answers: Vec<&str> = answers.into_iter().map(String::as_str).collect();
+                answers.push(GIVES_UP);
+                let turn = run(test, &answers, staged).await;
+                assert_eq!(turn.ok, ok, "{test}: {}", turn.answer);
+                if ok {
+                    assert!(turn.answer.contains("riei a pasta") && !turn.answer.contains("confer") && !turn.answer.contains("confirmar"), "{test}: {}", turn.answer);
                 }
             }
         }

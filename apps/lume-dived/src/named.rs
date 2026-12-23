@@ -402,6 +402,9 @@ fn strip_end<'a>(text: &'a str, end: &str) -> &'a str {
     }
 }
 
+/// What a step says when the folder it named is on the disk: the Dive looked, and no screen has to show it.
+pub(crate) const FOLDER_IS_THERE: &str = "the folder is there now";
+
 /// The folder that Files is making, before and after the Enter that names it.
 pub(crate) struct NewFolder {
     name: String,
@@ -434,7 +437,7 @@ impl NewFolder {
         let until = Instant::now() + Duration::from_secs(1);
         while let Some(inside) = &self.inside {
             if inside.join(&self.name).is_dir() {
-                return "the folder is there now";
+                return FOLDER_IS_THERE;
             }
             if Instant::now() >= until || shared.lock().await.halt.load(Ordering::Acquire) != task {
                 break;

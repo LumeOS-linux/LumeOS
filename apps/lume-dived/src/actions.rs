@@ -361,6 +361,13 @@ pub struct Report {
     pub scene: Option<Arc<Scene>>,
 }
 
+impl Report {
+    /// Whether the last step gave a new folder its name, and the folder is there.
+    pub(crate) fn made_a_folder(&self) -> bool {
+        self.ok() && self.done.last().is_some_and(|line| line.ends_with(crate::named::FOLDER_IS_THERE))
+    }
+}
+
 /// What a step was aimed at and how far it got.
 #[derive(Debug, Clone, Default)]
 pub struct Saw {
@@ -2911,6 +2918,9 @@ async fn steps_now(
     let mut changed = after.change_since(&before);
     if expect == Expect::Page && report.ok() && after.content() == before.content() {
         changed = "NOTHING happened after Enter, so the search or form was probably not sent".into();
+    }
+    if report.made_a_folder() && proof::fate_of_change(&changed) != Fate::Seen {
+        changed = "appeared: the new folder, on the disk".into();
     }
     // Only the last press can be told by what the screen shows now.
     let presses = |step: &Step| matches!(step, Step::Click { .. } | Step::Keys { .. } | Step::Type { submit: true, .. });
@@ -5762,6 +5772,7 @@ pub(crate) mod tests {
                 };
                 let named = async { tokio::time::timeout(Duration::from_secs(20), names_it).await.unwrap() };
                 let (report, ()) = tokio::join!(run(&shared, &make), named);
+                assert!(report.made_a_folder() && report.fates[2] == Fate::Seen && report.changed.as_deref().is_some_and(|c| c.starts_with("appeared: ")));
                 assert_eq!((report.error, sent()), (None, before + 3));
                 assert!(downloads.join("Viagem").is_dir() && report.done.last().unwrap().contains("the folder is there now"), "{:?}", report.done);
                 // the name is taken: no Enter
