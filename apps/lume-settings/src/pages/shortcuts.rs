@@ -859,7 +859,7 @@ impl Page {
                     }
                     Ok(key) if apps_use(&key.keys) => {
                         live.question = Some(Question::Everywhere { id, keys: key.keys.clone() });
-                        keyboard_on_cancel()
+                        Task::none()
                     }
                     Ok(key) => self.give(id, Keys::To(key.keys.clone()), "Shortcut changed."),
                     Err(refused) => self.refusal(refused, None).map_or_else(Task::none, |why| self.set_status(why, true)),
@@ -876,7 +876,7 @@ impl Page {
             Msg::ResetAll => {
                 live.question = Some(Question::ResetAll);
                 self.stop_recording();
-                keyboard_on_cancel()
+                Task::none()
             }
             Msg::CloseNewModal => {
                 live.question = None;
@@ -1743,11 +1743,6 @@ fn shown_row<'a>(entry: &Entry, name: Element<'a, Msg>, look: &Look) -> Element<
     .width(Length::Fill)
     .padding([8, 2])
     .into()
-}
-
-/// A question of the page's comes up with the keyboard on its Cancel.
-fn keyboard_on_cancel() -> Task<Msg> {
-    cosmic::iced::advanced::widget::operate(crate::sheet_focus::on_cancel::<()>()).discard()
 }
 
 /// Whether the apps use such keys (`Ctrl+C`, `Alt+Left`): a shortcut of the
