@@ -2080,7 +2080,7 @@ impl App {
             }
             Message::PathPoint(i) => {
                 if let Some(edit) = &mut self.path_edit {
-                    edit.selected = Some(i);
+                    edit.pointed = Some(i);
                 }
             }
             Message::PathPick(i) => {
