@@ -111,6 +111,23 @@ pub async fn connect(ssid: &str, password: &str) -> Result<(), String> {
     connect_on(&conn, ssid, password, &PATIENCE).await
 }
 
+/// Whether `ssid` takes a password and none is saved for it: there is nothing to try before asking.
+/// `nmcli` tries all the same, and leaves a profile without a password behind.
+pub async fn needs_password(ssid: &str) -> bool {
+    match timeout(ANSWER, zbus::Connection::system()).await {
+        Ok(Ok(conn)) => needs_password_on(&conn, ssid).await,
+        _ => false,
+    }
+}
+
+async fn needs_password_on(conn: &zbus::Connection, ssid: &str) -> bool {
+    let Ok(devices) = wifi_devices(conn).await else { return false };
+    match find(conn, &devices, ssid).await {
+        Some(network) if network.security.takes_a_password() => saved_profile(conn, &network).await.is_none(),
+        _ => false,
+    }
+}
+
 /// Left halfway, by the deadline or by the program, it leaves a volatile profile at most.
 async fn connect_on(conn: &zbus::Connection, ssid: &str, password: &str, patience: &Patience) -> Result<(), String> {
     timeout(patience.whole, attempt(conn, ssid, password, patience))
@@ -704,10 +721,7 @@ mod tests {
         attempt_for(world, password, Duration::from_secs(60)).await
     }
 
-    /// The program is gone after `whole`.
-    async fn attempt_for(world: World, password: &str, whole: Duration) -> (Result<(), String>, World) {
-        let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Trace));
-        let world: Shared = Arc::new(Mutex::new(world));
+    async fn talk_to(world: &Shared) -> (zbus::Connection, zbus::Connection) {
         let (a, b) = tokio::net::UnixStream::pair().unwrap();
         let w = || world.clone();
         let server = zbus::connection::Builder::unix_stream(a)
@@ -724,7 +738,14 @@ mod tests {
             .and_then(|s| s.serve_at(UP, Active(w())))
             .unwrap();
         let client = zbus::connection::Builder::unix_stream(b).p2p();
-        let (_server, client) = tokio::try_join!(server.build(), client.build()).unwrap();
+        tokio::try_join!(server.build(), client.build()).unwrap()
+    }
+
+    /// The program is gone after `whole`.
+    async fn attempt_for(world: World, password: &str, whole: Duration) -> (Result<(), String>, World) {
+        let _ = log::set_logger(&LOG).map(|()| log::set_max_level(log::LevelFilter::Trace));
+        let world: Shared = Arc::new(Mutex::new(world));
+        let (_server, client) = talk_to(&world).await;
         let patience = Patience { scan: Duration::from_secs(2), connect: Duration::from_secs(1), whole };
         let ended = connect_on(&client, "Home", password, &patience).await;
         if let Err(e) = &ended {
@@ -822,6 +843,22 @@ mod tests {
     async fn a_network_manager_that_does_not_answer_ends_the_attempt() {
         let (ended, _) = attempt(World { security: WPA2, mute: true, ..World::default() }, GOOD).await;
         assert_eq!(ended, Err("GetDevices: NetworkManager does not answer".into()));
+    }
+
+    #[tokio::test]
+    async fn only_a_new_network_with_a_password_is_asked_about_first() {
+        let new = World { security: WPA2, ..World::default() };
+        let known = World { security: WPA2, saved: Some(saved("wpa-psk")), ..World::default() };
+        // `nmcli` has something to do in these.
+        let open = World::default();
+        let enterprise = World { security: (1, 0, 0x200), ..World::default() };
+        for (world, asked) in [(new, true), (known, false), (open, false), (enterprise, false)] {
+            let world: Shared = Arc::new(Mutex::new(world));
+            let (_server, client) = talk_to(&world).await;
+            assert_eq!(needs_password_on(&client, "Home").await, asked);
+            assert!(!needs_password_on(&client, "Elsewhere").await);
+            assert!(world.lock().unwrap().calls.is_empty());
+        }
     }
 
     #[tokio::test]
