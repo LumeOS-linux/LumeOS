@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{Anchor, KeyboardInteractivity};
 use cosmic::iced::widget::{column, row, text::Wrapping, text_input};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Shadow, Size, Subscription, Vector};
@@ -416,12 +417,16 @@ fn banner_card<'a>(
     let title_chars = (28.0 * width_scale).round().max(18.0) as usize;
     let body_chars = (56.0 * width_scale).round().max(34.0) as usize;
 
+    // It ends before the ✕: under it, a long line was cut by the button.
+    let cut = if coat.anew { Ellipsize::End(EllipsizeHeightLimit::Lines(1)) } else { Ellipsize::None };
     let heading_row = row![
         ui_text::emphasized(truncate_chars(&title, title_chars), TextStyle::Callout)
             .wrapping(Wrapping::None)
+            .ellipsize(cut)
             .class(cosmic::style::Text::Color(look.fg)),
         ui_text::footnote(format!("· {}", truncate_chars(app_label, 14)))
             .wrapping(Wrapping::None)
+            .ellipsize(cut)
             .class(cosmic::style::Text::Color(look.fg_subtle)),
     ]
     .spacing(5)
@@ -431,6 +436,8 @@ fn banner_card<'a>(
         heading_row,
         ui_text::subheadline(truncate_chars(&body_line, body_chars))
             .wrapping(Wrapping::None)
+            .ellipsize(cut)
+            .width(Length::Fill)
             .class(cosmic::style::Text::Color(look.fg_subtle)),
     ]
     .spacing(2)
