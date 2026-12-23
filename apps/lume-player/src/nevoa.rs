@@ -18,7 +18,7 @@ use lume_ui::text::{self, Style};
 use lume_ui::{sidebar, tokens};
 
 use crate::queue::Repeat;
-use crate::view::{SPEEDS, clock, trim};
+use crate::view::{SPEEDS, black, clock, fill, trim};
 use crate::{App, Menu, Message, VOLUME_MAX, preview};
 
 /// Whether this is the look in use.
@@ -237,7 +237,7 @@ fn seek<'a>(app: &App, p: Palette) -> Element<'a, Message> {
 fn video<'a>(app: &'a App, player: Element<'a, Message>) -> Element<'a, Message> {
     let p = app.look;
     let set = tokens::now();
-    let picture = filled(player, Color::BLACK, p.fg);
+    let picture = widget::container(player).width(Length::Fill).height(Length::Fill).class(fill(black));
     // A double click on the picture is full screen.
     let mut layers: Vec<Element<'a, Message>> = vec![widget::mouse_area(picture).on_press(Message::VideoClick).into()];
     if let Some(says) = &app.error {
@@ -667,8 +667,8 @@ mod tests {
     #[test]
     fn the_volume_s_glyph_follows_it() {
         for (volume, glyph) in [(0.0, glyph::MUTED), (0.2, glyph::LOW), (0.5, glyph::MEDIUM), (1.0, glyph::HIGH), (2.0, glyph::HIGH)] {
-            assert!(std::ptr::eq(volume_glyph(volume, false), glyph), "{volume}");
-            assert!(std::ptr::eq(volume_glyph(volume, true), glyph::MUTED));
+            assert!(volume_glyph(volume, false) == glyph, "{volume}");
+            assert!(volume_glyph(volume, true) == glyph::MUTED);
         }
     }
 

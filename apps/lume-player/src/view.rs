@@ -48,7 +48,8 @@ pub fn fill(color: impl Fn(&Theme) -> Color + 'static) -> cosmic::style::Contain
     }))
 }
 
-fn black(_: &Theme) -> Color {
+/// Around a picture that does not fill its place.
+pub fn black(_: &Theme) -> Color {
     Color::BLACK
 }
 
