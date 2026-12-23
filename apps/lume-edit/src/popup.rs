@@ -55,6 +55,12 @@ pub struct Popup {
 /// Room around the card for its contact shadows (`PopupGlass::contact`,
 /// 7 px at most below it).
 const MARGIN: f32 = 10.0;
+/// [`MARGIN`], or in the set `nevoa` the room its sheets' shadow takes.
+fn margin() -> f32 {
+    let set = lume_ui::tokens::now();
+    if set.nevoa() { set.sheet.shadow_y + set.sheet.shadow_blur } else { MARGIN }
+}
+
 /// A menu's corners on the material, and its rows' (a card of 18, a margin
 /// of 6: the bar's menus).
 const RADIUS: f32 = 18.0;
@@ -94,7 +100,7 @@ fn main_rows(app: &App) -> Vec<Row> {
         Row::Sep,
         item("New Tab", "Ctrl+T", Message::NewTab),
         item("Open…", "Ctrl+O", Message::OpenDialog),
-        item("Save As…", "Shift+Ctrl+S", Message::SaveAsDialog),
+        item("Save As…", "Ctrl+Shift+S", Message::SaveAsDialog),
         Row::Sep,
         Row::Check { label: "Wrap Text", on: app.config.word_wrap, toggle: Toggle::WordWrap },
         Row::Check { label: "Show Line Numbers", on: numbers, toggle: Toggle::LineNumbers },
@@ -111,7 +117,7 @@ fn context_rows(has_selection: bool) -> Vec<Row> {
     };
     vec![
         item("Undo", "Ctrl+Z", Edit::Undo, true),
-        item("Redo", "Shift+Ctrl+Z", Edit::Redo, true),
+        item("Redo", "Ctrl+Shift+Z", Edit::Redo, true),
         Row::Sep,
         item("Cut", "Ctrl+X", Edit::Cut, has_selection),
         item("Copy", "Ctrl+C", Edit::Copy, has_selection),
@@ -142,7 +148,8 @@ fn width(kind: Kind) -> f32 {
 
 /// The popup's surface: the card and the room for its shadows.
 fn surface_size(card: Size) -> Size {
-    Size::new(card.width + 2.0 * MARGIN, card.height + 2.0 * MARGIN)
+    let margin = margin();
+    Size::new(card.width + 2.0 * margin, card.height + 2.0 * margin)
 }
 
 /// The popups' material as the theme tells it: the card at Popup
@@ -191,13 +198,18 @@ pub fn context_opens(material: bool, at: Option<Point>) -> ContextOpens {
 /// corner is put at, the corner (`gravity`: the side the popup grows to).
 fn positioner(card: Size, at: Point, gravity: Gravity) -> SctkPositioner {
     let surface = surface_size(card);
+    let margin = margin();
     // The card's corner at `at`: the surface's, a margin out.
     let dx = match gravity {
-        Gravity::BottomLeft | Gravity::TopLeft | Gravity::Left => MARGIN,
-        _ => -MARGIN,
+        Gravity::BottomLeft | Gravity::TopLeft | Gravity::Left => margin,
+        _ => -margin,
     };
-    let x = (at.x + dx).round().max(0.0) as i32;
-    let y = (at.y - MARGIN).round().max(0.0) as i32;
+    // Within the parent, as an anchor has to be. In the set `nevoa` the
+    // margin is wider than what is over the menu: the rest goes in `offset`.
+    let (x, y) = ((at.x + dx).round() as i32, (at.y - margin).round() as i32);
+    let nevoa = lume_ui::tokens::now().nevoa();
+    let out = if nevoa { (x.min(0), y.min(0)) } else { (0, 0) };
+    let (x, y) = (x.max(0), y.max(0));
     let (w, h) = (surface.width.ceil(), surface.height.ceil());
     SctkPositioner {
         size: Some((w as u32, h as u32)),
@@ -205,9 +217,11 @@ fn positioner(card: Size, at: Point, gravity: Gravity) -> SctkPositioner {
         anchor_rect: Rectangle { x, y, width: 1, height: 1 },
         anchor: Anchor::TopLeft,
         gravity,
-        offset: (0, 0),
-        // Slide and flip at the screen's edges only.
-        constraint_adjustment: 15,
+        offset: out,
+        // At the screen's edges only: 15 slides and flips, 3 slides. Flipped,
+        // the margin comes twice between the pointer and the card, too much
+        // where it is the wide one of `nevoa`.
+        constraint_adjustment: if nevoa { 3 } else { 15 },
         reactive: true,
     }
 }
@@ -218,8 +232,13 @@ impl App {
     pub(crate) fn popup_open(&mut self, kind: Kind, at: Point) -> cosmic::app::Task<Message> {
         let close = self.popup_close();
         let Some(parent) = self.core.main_window_id() else { return close };
-        let card = card_size(&rows(self, kind), width(kind));
+        let nevoa = self.look().nevoa.is_some();
+        let card = if nevoa { self.nevoa_card(kind) } else { card_size(&rows(self, kind), width(kind)) };
         let (at, gravity) = match kind {
+            Kind::Main if nevoa => {
+                let right = (self.window_width - crate::nevoa::POPOVER_X).max(card.width);
+                (Point::new(right, crate::nevoa::menu_y()), Gravity::BottomLeft)
+            }
             // Under the ⋯ (the last control before the `⌄`), its right edge
             // where the menu drawn in the window has it.
             Kind::Main => {
@@ -237,7 +256,8 @@ impl App {
             parent_size: None,
             grab: true,
             close_with_children: true,
-            input_zone: None,
+            // Beside the card is not the menu: a press there closes it.
+            input_zone: nevoa.then(|| vec![Rectangle::new(Point::new(margin(), margin()), card)]),
         });
         cosmic::app::Task::batch([close, open])
     }
@@ -270,9 +290,25 @@ impl App {
         self.popup.as_ref().is_some_and(|p| kind(&p.kind))
     }
 
+    /// The menu `kind` as the set `nevoa` has it, on the material as it is.
+    fn nevoa_popup(&self, kind: Kind) -> lume_ui::shell::menu::Menu<'_, Message> {
+        let palette = self.palette.popup_look(self.palette.popup_tone());
+        match kind {
+            Kind::Main => self.nevoa_menu(palette),
+            Kind::Context { has_selection } => crate::nevoa::context_menu(has_selection, palette),
+        }
+    }
+
+    fn nevoa_card(&self, kind: Kind) -> Size {
+        Size::new(crate::nevoa::menu_width(kind), self.nevoa_popup(kind).height())
+    }
+
     /// The popup's content: its card of the material as it is now, the rows
     /// on it. Nothing while the material is off (the popup closes with it).
     pub(crate) fn popup_view(&self, popup: &Popup) -> Element<'_, Message> {
+        if self.look().nevoa.is_some() {
+            return widget::container(self.nevoa_popup(popup.kind).view()).padding(margin()).into();
+        }
         let Some(g) = self.material else {
             return widget::Space::new().into();
         };
@@ -538,12 +574,14 @@ mod tests {
         let card = card_size(&rows, CONTEXT_W);
         assert_eq!(card.height, 2.0 * PAD + 6.0 * ROW_H + 2.0 * SEP_H);
         let p = positioner(card, Point::new(100.0, 200.0), Gravity::BottomRight);
-        assert_eq!(p.size, Some(((CONTEXT_W + 2.0 * MARGIN) as u32, (card.height + 2.0 * MARGIN) as u32)));
+        assert_eq!(p.size, Some(((CONTEXT_W + 2.0 * margin()) as u32, (card.height + 2.0 * margin()) as u32)));
         // The card's top-left corner at the pointer: the surface a margin up and left.
-        assert_eq!((p.anchor_rect.x, p.anchor_rect.y), (90, 190));
+        let m = margin() as i32;
+        assert_eq!((p.anchor_rect.x, p.anchor_rect.y, p.offset), (100 - m, 200 - m, (0, 0)));
+        assert_eq!(p.constraint_adjustment, if lume_ui::tokens::now().nevoa() { 3 } else { 15 });
         // Under the ⋯: the card's top-right corner at the point.
         let p = positioner(card, Point::new(500.0, 50.0), Gravity::BottomLeft);
-        assert_eq!((p.anchor_rect.x, p.anchor_rect.y), (510, 40));
+        assert_eq!((p.anchor_rect.x, p.anchor_rect.y + p.offset.1), (500 + m, 50 - m));
     }
 
     #[test]

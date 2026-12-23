@@ -2064,6 +2064,11 @@ pub fn update<'a, Message: Clone + 'static>(
                     _ if modifiers.command() => key.to_latin(*physical_key),
                     _ => None,
                 };
+                // lume: Shift+Delete took the selection, and Delete is not to follow it
+                // with a letter of the text as it was, which undid the cut.
+                let cut = clip_key == Some('x')
+                    && !is_secure
+                    && state.cursor.selection(value).is_some();
                 {
                     match clip_key {
                         Some('c') => {
@@ -2167,7 +2172,10 @@ pub fn update<'a, Message: Clone + 'static>(
 
                     state.is_pasting = None;
 
-                    if !state.keyboard_modifiers.command() && !modifiers.control() {
+                    // lume: a shortcut's letter is no text, whoever it was for. AltGr is
+                    // none of these: it is a level of the layout.
+                    let shortcut = modifiers.control() || modifiers.alt() || modifiers.logo();
+                    if !state.keyboard_modifiers.command() && !shortcut {
                         let mut editor = Editor::new(unsecured_value, &mut state.cursor);
 
                         editor.insert(c);
@@ -2232,7 +2240,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         };
                         update_cache(state, &value);
                     }
-                    keyboard::Key::Named(keyboard::key::Named::Delete) => {
+                    keyboard::Key::Named(keyboard::key::Named::Delete) if !cut => {
                         if platform::is_jump_modifier_pressed(modifiers)
                             && state.cursor.selection(value).is_none()
                         {
