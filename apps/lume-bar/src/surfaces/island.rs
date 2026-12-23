@@ -2492,7 +2492,7 @@ impl Island {
 
             let mut right_acts: Vec<Element<'a, Msg>> = Vec::new();
             if !act.badge.is_empty() && t.drawn_anew {
-                right_acts.push(label(truncate_chars(&act.badge, 12), LabelKind::Accent, t.p.on_card()).view());
+                right_acts.push(label(truncate_chars(&act.badge, 12), LabelKind::Neutral, t.p.on_card()).view());
             } else if !act.badge.is_empty() {
                 right_acts.push(
                     container(
