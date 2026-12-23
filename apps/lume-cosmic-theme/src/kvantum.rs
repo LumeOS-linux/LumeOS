@@ -193,10 +193,20 @@ fn colours(look: &Look, tag: &str, part: Option<&str>, table: &Table, out: &mut 
     Ok(())
 }
 
-/// Kvantum's settings: every line of a colour is the look's.
+/// What is typed in or picked from: Kvantum rounds these by itself, from the
+/// same drawing, up to half of `frame.expansion`. Not the buttons: theirs it
+/// makes a pill or leaves as drawn, and those of two lines come out squarer.
+const ROUND: [&str; 3] = ["LineEdit", "ComboBox", "IndicatorSpinBox"];
+
+/// Kvantum's settings: every line of a colour is the look's, and the corners
+/// of the fields.
 fn conf(set: &Set, look: &Look, text: &str) -> Result<String, String> {
     let mut out = format!("; {MARK}\n");
     for line in text.lines() {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')).filter(|n| ROUND.contains(n)) {
+            out += &format!("[{name}]\nframe.expansion={}\n", set.control.radius * 2.0);
+            continue;
+        }
         let Some((key, _)) = line.split_once('=').filter(|(key, _)| key.ends_with(".color")) else {
             out += line;
             out.push('\n');
@@ -244,6 +254,19 @@ mod tests {
                 // The colours of the old look, unless a token is the same.
                 let ours = look.colors().iter().any(|(_, c)| c.hex().eq_ignore_ascii_case(color));
                 assert!(ours || !drawn.contains(color), "dark {dark}: {color} was left");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fields_corners_are_the_tokens() {
+        let set = lume_tokens::now();
+        for dark in [false, true] {
+            let text = settings(set, &Look::new(set, dark, lume_tokens::accent(None, dark))).unwrap();
+            for name in ROUND {
+                let section = text.split("\n[").find(|s| s.starts_with(&format!("{name}]"))).unwrap();
+                let said: Vec<&str> = section.lines().filter_map(|l| l.strip_prefix("frame.expansion=")).collect();
+                assert_eq!(said, [format!("{}", set.control.radius * 2.0)], "{name}");
             }
         }
     }
