@@ -244,7 +244,7 @@ fn seg(output: &str, spec: SegSpec<'_>, look: &Look) -> Element<'static, Msg> {
         (true, "screenshot_monitor") => "screenshot_monitor_filled",
         (_, name) => name,
     };
-    let icon_el: Element<'static, Msg> = container(kit::icon(icon_name, icon_sz, fg))
+    let icon_el: Element<'static, Msg> = container(kit::icon(icon_name, icon_sz, skin.sign(spec.on, spec.primary, fg)))
         .width(18)
         .height(18)
         .align_x(Alignment::Center)

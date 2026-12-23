@@ -8,6 +8,7 @@ use cosmic::iced::border::Radius;
 use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
 use cosmic::widget::{self, container, text};
+use lume_ui::shell::button;
 use lume_ui::palette::Place;
 use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
@@ -190,16 +191,16 @@ impl Skin {
             return self.take(touch, if self.drawn { tokens::now().control.radius } else { tokens::RADIUS_CTL });
         }
         if self.drawn {
-            let c = &p.control;
+            let (c, chosen) = (&p.control, self.chosen());
             let fill = match (on, touch) {
-                (true, Touch::Rest) => c.row_on,
-                (true, Touch::Over) => c.row_on_hover,
-                (true, Touch::Held) => c.row_on_pressed,
+                (true, Touch::Rest) => chosen.rest[0],
+                (true, Touch::Over) => chosen.hover[0],
+                (true, Touch::Held) => chosen.pressed[0],
                 (_, Touch::Rest) => Color::TRANSPARENT,
                 (_, Touch::Over) => c.hover,
                 (_, Touch::Held) => c.pressed,
             };
-            return (Plate::flat(fill, high / 2.0), p.fg);
+            return (Plate::flat(fill, high / 2.0), if on { chosen.ink } else { p.fg });
         }
         let fill = match (on, touch) {
             // Selected: a quiet grey, not the accent.
@@ -208,6 +209,17 @@ impl Skin {
             _ => Color::TRANSPARENT,
         };
         (Plate::flat(fill, tokens::RADIUS_CTL), p.fg)
+    }
+
+    /// The shell's button of the one in use.
+    fn chosen(&self) -> button::Look {
+        button::Look::new(button::Kind::Chosen, &self.look)
+    }
+
+    /// The sign on a button whose word is in `ink`: of the action in use, the
+    /// accent.
+    pub fn sign(&self, on: bool, primary: bool, ink: Color) -> Color {
+        if self.drawn && on && !primary { self.chosen().icon } else { ink }
     }
 
     fn take(&self, touch: Touch, radius: f32) -> (Plate, Color) {
@@ -303,6 +315,7 @@ mod tests {
             assert_eq!((chosen.fill, chosen.radius, ink), (skin.veil(0.17), tokens::RADIUS_CTL, p.fg));
             assert_eq!(skin.button(false, false, Touch::Rest, 28.0).0.fill, Color::TRANSPARENT);
             assert_eq!(skin.button(true, true, Touch::Rest, 28.0).0.fill, p.accent);
+            assert_eq!(skin.sign(true, false, p.fg), p.fg);
             assert_eq!(skin.solid(), if p.dark { TODAY_DARK } else { Color::WHITE });
             assert_eq!(skin.guide(30.0).2.top_left, 6.0);
         }
@@ -331,6 +344,8 @@ mod tests {
                     assert_eq!((ink, plate.shadow), (skin.look.fg, Shadow::default()));
                     let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
                     assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+                    let c = contrast(skin.sign(true, false, ink), palette::atop(plate.fill, skin.solid()));
+                    assert!(c >= 3.0, "the sign, {accent:?}, dark {dark}: {c}");
                 }
                 assert_eq!(skin.button(true, false, Touch::Rest, 28.0).0.fill, skin.look.control.row_on);
             }
