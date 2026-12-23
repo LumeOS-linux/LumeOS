@@ -1078,5 +1078,10 @@
     "char": "􀃨",
     "since": "2019",
     "source": "sf-symbols-1"
+  },
+  "clipboard": {
+    "codepoint": "U+1007F9",
+    "char": "􀟹",
+    "source": "contact-sheet"
   }
 }

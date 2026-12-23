@@ -202,6 +202,9 @@ pub(crate) fn sheet_declared(palette: &Palette) -> Color {
 /// are now. What `shell::side`, `shell::window` and `shell::tabs` draw takes it
 /// by itself; an app's own words there, and a `shell::field`, are given it.
 /// `palette` itself where they are solid, and in `hoje`.
+///
+/// For what is written there and nothing else: its `card.bg` is the glass's, and
+/// a menu, a sheet or a page made with it would show what is under them.
 pub fn on_glass(palette: &Palette) -> Palette {
     over_glass(palette, sheet_declared(palette))
 }

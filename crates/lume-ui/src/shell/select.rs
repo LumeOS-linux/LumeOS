@@ -122,7 +122,7 @@ pub fn with_icon<'a, M: Clone + 'static>(
     if !look.raised {
         under = Relief { shadows: Default::default(), ..under };
     }
-    Lift::new(button, under, m.radius).into()
+    crate::shell::focus::ring(Lift::new(button, under, m.radius), m.radius, &p).into()
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use cosmic::iced::{Alignment, Background, Border, Length};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
+use crate::shell::fit::tall;
 use crate::shell::sheet;
 use crate::text::{self, Style};
 use crate::tokens;
@@ -149,10 +150,9 @@ impl<'a, M: Clone + 'static> Notice<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let (t, p) = (&tokens::now().dialog, self.palette);
         let said = text::text(self.text, Style::Body).class(cosmic::style::Text::Color(p.fg)).width(Length::Fill);
-        let row = widget::row::with_capacity(3 + self.actions.len()).spacing(t.button_gap).align_y(Alignment::Center);
-        // At least as tall as the token says: an unseen strut beside it.
-        let strut = widget::Space::new().width(0).height(t.notice_min_h - 2.0 * t.notice_pad[0]);
-        let row = row.push_maybe(self.icon).push(said).extend(self.actions).push(strut);
+        let row = widget::row::with_capacity(2 + self.actions.len()).spacing(t.button_gap).align_y(Alignment::Center);
+        let row = row.push_maybe(self.icon).push(said).extend(self.actions);
+        let row = tall(tokens::now().nevoa(), t.notice_min_h - 2.0 * t.notice_pad[0], row);
         let (plate, line, ink) = if self.danger { (p.sheet.solid, t.notice_line_w, p.fg) } else { (p.control.fill, 0.0, p.fg) };
         let red = p.danger;
         container(row)
