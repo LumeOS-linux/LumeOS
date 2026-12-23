@@ -80,6 +80,12 @@ pub struct State {
     heard: u64,
     /// Why that one was not written.
     pub failed: Option<io::ErrorKind>,
+    /// Where the tests keep it.
+    #[cfg(test)]
+    pub elsewhere: Option<PathBuf>,
+    /// Why nothing can be written there.
+    #[cfg(test)]
+    pub broken: Option<io::ErrorKind>,
 }
 
 impl State {
@@ -136,30 +142,46 @@ impl State {
         self.taken = unsaved(docs);
         self.writing += 1;
         let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+        let dir = self.dir();
         cosmic::task::future(async move {
-            let done = tokio::task::spawn_blocking(move || write_blocking(snapshot, seq)).await;
+            let done = tokio::task::spawn_blocking(move || write_blocking(dir, snapshot, seq)).await;
             let done = done.unwrap_or_else(|e| Err(io::Error::other(e)));
             crate::Message::Session(Msg::Written(seq, done.map_err(|e| e.kind())))
         })
     }
 
     /// Flushes drafts and session at once, with the app staying a while.
-    pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) {
-        let snapshot = Snapshot::capture(docs, active, zoom);
-        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = write_blocking(snapshot, seq);
+    pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) -> Result<(), io::ErrorKind> {
+        #[cfg(test)]
+        if let Some(why) = self.broken {
+            return Err(why);
+        }
+        write_newest(self.dir(), Snapshot::capture(docs, active, zoom)).map_err(|e| e.kind())
     }
 
-    /// Synchronously flushes drafts and session right before exiting.
-    pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) {
+    /// Synchronously flushes drafts and session right before exiting. On an
+    /// error the app may stay, and goes on keeping drafts.
+    pub fn save_sync(&mut self, docs: &[Doc], active: usize, zoom: i8) -> Result<(), io::ErrorKind> {
         if self.quitting {
-            return;
+            return Ok(());
         }
+        self.save_now(docs, active, zoom)?;
         self.quitting = true;
         self.debounce_gen = self.debounce_gen.wrapping_add(1);
-        let snapshot = Snapshot::capture(docs, active, zoom);
-        let seq = LATEST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = write_blocking(snapshot, seq);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn quitting(&self) -> bool {
+        self.quitting
+    }
+
+    fn dir(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if self.elsewhere.is_some() {
+            return self.elsewhere.clone();
+        }
+        state_dir()
     }
 }
 
@@ -455,16 +477,28 @@ fn restore_cursor(doc: &mut Doc, pos: CursorPos) {
     doc.pending_cursor = Some(target);
 }
 
-fn write_blocking(snapshot: Snapshot, seq: u64) -> io::Result<Outcome> {
-    let Some(dir) = state_dir() else {
-        log::warn!("no XDG state directory available; session not saved");
-        return Err(io::ErrorKind::NotFound.into());
-    };
+fn write_blocking(dir: Option<PathBuf>, snapshot: Snapshot, seq: u64) -> io::Result<Outcome> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if seq < LATEST_SEQ.load(Ordering::Acquire) {
         return Ok(Outcome::Skipped);
     }
-    write_to_dir(&dir, snapshot).map(|()| Outcome::Written)
+    write_at(dir, snapshot).map(|()| Outcome::Written)
+}
+
+/// Numbered with the lock in hand, so there is no newer one to skip it for:
+/// what comes back is of the disk.
+fn write_newest(dir: Option<PathBuf>, snapshot: Snapshot) -> io::Result<()> {
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    LATEST_SEQ.fetch_add(1, Ordering::AcqRel);
+    write_at(dir, snapshot)
+}
+
+fn write_at(dir: Option<PathBuf>, snapshot: Snapshot) -> io::Result<()> {
+    let Some(dir) = dir else {
+        log::warn!("no XDG state directory available; session not saved");
+        return Err(io::ErrorKind::NotFound.into());
+    };
+    write_to_dir(&dir, snapshot)
 }
 
 /// All that can be written is; the first error is told.
@@ -667,7 +701,7 @@ mod tests {
         let mut hear = |state: &mut State, seq, done| drop(state.update(Msg::Written(seq, done), &[], 0, 0));
         // The newer one failed. The older finds that it is not the newest.
         let newest = LATEST_SEQ.fetch_add(2, Ordering::AcqRel) + 2;
-        let skipped = write_blocking(Snapshot::capture(&[], 0, 0), newest - 1).unwrap();
+        let skipped = write_blocking(state_dir(), Snapshot::capture(&[], 0, 0), newest - 1).unwrap();
         assert_eq!(skipped, Outcome::Skipped);
         hear(&mut state, newest, Err(io::ErrorKind::StorageFull));
         hear(&mut state, newest - 1, Ok(skipped));
