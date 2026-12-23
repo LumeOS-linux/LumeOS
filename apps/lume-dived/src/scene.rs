@@ -1151,6 +1151,28 @@ impl SceneClient {
         (!text.contains('\u{fffc}')).then_some(text)
     }
 
+    /// Whether a field is the editor of a cell. One that nobody can tell of may be.
+    pub async fn in_a_table(&self, element: &Element) -> bool {
+        #[cfg(test)]
+        if let Some(table) = tests::TABLE.get() {
+            return table;
+        }
+        /// Cells, tables, and the tree of a file manager.
+        const TABLES: &[u32] = &[55, 56, 65, 66];
+        let find = async {
+            let conn = self.connection().await.ok()?;
+            let mut at = element.obj.clone();
+            for _ in 0..4 {
+                at = parent(&conn, &at).await?;
+                if TABLES.contains(&read_role(&conn, &at).await?) {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
+        tokio::time::timeout(Duration::from_millis(200), find).await.ok().flatten().unwrap_or(true)
+    }
+
     /// What the page in the window of `scene` is about.
     pub async fn about(&self, scene: &Scene) -> About {
         #[cfg(test)]
@@ -2004,6 +2026,8 @@ pub(crate) mod tests {
     }
 
     thread_local! {
+        /// Whether the field of a test is in a table.
+        pub(crate) static TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
         /// What the page of a test is about.
         pub(crate) static ABOUT: std::cell::RefCell<Option<About>> = const { std::cell::RefCell::new(None) };
         /// What the window of a test says besides its controls. Nothing, unless this is set.

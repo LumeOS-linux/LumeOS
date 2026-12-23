@@ -739,25 +739,66 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
     }
 }
 
-/// A draft that was there goes with the text, and the user reads so.
+/// A text that was there and is not of this request does not go to anybody. The hint of a field is none, and is gone with the
+/// first letter; what the request asks to go on with, or wrote itself, goes.
 #[tokio::test]
-async fn a_draft_that_went_with_the_text_is_told() {
-    let typing = Typing::into_an(SLOW, "send-draft");
-    let sent = Arc::clone(&typing.seen);
-    FIELD.set(Some(Box::new(move || Some(if enters(&sent) > 0 { String::new() } else { format!("oi, tudo bem? {}", typed(&sent).concat()) }))));
-    let claude = FakeCli::saying("send-draft", &format!("while read -r l; do {}done", line_of(json!({ "ops": [{ "type": "type_text", "text": "até já", "submit": true }], "done": true }))));
-    let mut events = {
-        let mut st = typing.shared.lock().await;
-        st.config.claude_bin = Some(claude.bin.clone());
-        st.events_tx.subscribe()
-    };
-    picture_taken(&typing.shared).await;
-    assert!(start_prompt_turn(&typing.shared, "manda até já".into(), None, None).await.ok);
-    let (_, said) = finished(&mut events).await;
-    FIELD.set(None);
-    describe_screen(None);
-    assert_eq!((typed(&typing.seen).len(), typing.enters()), (1, 1), "{said}");
-    assert!(said.contains("nviei o texto junto com o que já estava escrito"), "{said}");
+async fn a_draft_that_nobody_asked_for_is_not_sent() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Old { Draft, Hint, Late }
+    const LINES: u64 = 1 << 17;
+    const KEPT: &str = "crescentei o texto ao que já estava escrito e não enviei. Confira antes de mandar.";
+    let write = |text: &str, submit: bool| json!({ "type": "type_text", "text": text, "submit": submit });
+    let sends = |prompt, old, kind, lines| (prompt, old, kind, lines, vec![write("até já", true)]);
+    let enter = json!({ "type": "key", "key": "Return" });
+    for (name, (prompt, old, kind, lines, steps), sent, told) in [
+        ("draft-kept", sends("manda até já", "oi, tudo bem?", Old::Draft, LINES), 0, KEPT),
+        ("draft-emoji", sends("manda até já", "👍", Old::Draft, LINES), 0, KEPT),
+        ("draft-said", sends("manda: já terminei, até já", "oi, tudo bem?", Old::Draft, LINES), 0, KEPT),
+        // one line of a program that says nothing of its lines: what is there is neither erased nor sent
+        ("draft-qt", sends("manda até já", "oi, tudo bem?", Old::Draft, 0), 0, KEPT),
+        ("draft-key", ("manda até já", "oi, tudo bem?", Old::Draft, LINES, vec![write("até já", false), enter]), 0, KEPT),
+        ("draft-asked", sends("completa a mensagem com até já e manda", "oi, tudo bem?", Old::Draft, LINES), 1, "junto com o que já estava escrito"),
+        ("draft-own", ("manda oi e até já", "", Old::Draft, LINES, vec![write("oi", false), write("até já", true)]), 1, "nviei o texto"),
+        ("draft-hint", sends("manda até já", "Digite uma mensagem", Old::Hint, LINES), 1, "nviei o texto"),
+        ("draft-empty", sends("manda até já", "", Old::Draft, LINES), 1, "nviei o texto"),
+        ("draft-whom", sends("responde o comentário com até já", "@ana ", Old::Draft, LINES), 1, "nviei o texto"),
+        ("draft-search", sends("procura até já", "receita de bolo ", Old::Draft, LINES), 1, "crescentei o texto"),
+        // what could not be read before is sent as ever, and told
+        ("draft-late", sends("manda até já", "oi, tudo bem?", Old::Late, LINES), 1, "junto com o que já estava escrito"),
+    ] {
+        let typing = Typing::into_an(SLOW, name);
+        let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
+        let mut field = Element { id: 8, role: "entry", states: 1 << 7 | 1 << 12 | lines, ..element("Mensagem", 80.0, 200.0, false) };
+        field.rect.h = 24.0;
+        scene.elements = vec![field];
+        describe_screen(Some(scene));
+        let seen = Arc::clone(&typing.seen);
+        FIELD.set(Some(Box::new(move || {
+            let new = typed(&seen).concat();
+            if enters(&seen) > 0 {
+                return Some(String::new());
+            }
+            match kind {
+                Old::Late if new.is_empty() => None,
+                Old::Hint if !new.is_empty() => Some(new),
+                _ => Some(format!("{old}{new}")),
+            }
+        })));
+        let claude = FakeCli::saying(name, &format!("while read -r l; do {}done", line_of(json!({ "ops": steps, "done": true }))));
+        let mut events = {
+            let mut st = typing.shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        picture_taken(&typing.shared).await;
+        assert!(start_prompt_turn(&typing.shared, prompt.into(), None, None).await.ok);
+        let (_, said) = finished(&mut events).await;
+        FIELD.set(None);
+        describe_screen(None);
+        let erased = batches(&typing.seen).iter().any(|batch| batch["ops"].to_string().contains(r#"["ctrl","a"]"#));
+        assert_eq!((typing.enters(), erased), (sent, false), "{name}: {said}");
+        assert!(said.contains(told), "{name}: {said}");
+    }
 }
 
 /// C2: an Enter that is a step of its own does not go after a text that the page took either.
@@ -789,8 +830,8 @@ async fn a_text_that_was_added_is_not_told_as_the_only_one() {
     ] {
         let typing = Typing::into_an(SLOW, name);
         let mut scene = Scene::empty(1, Some(&in_front_is("1").windows[0]), "");
-        let role = if name == "fill-sheet" { "cell" } else { "entry" };
-        let mut field = Element { id: 8, role, states: 1 << 7 | 1 << 12 | lines, page, ..element("Apelido", 80.0, 200.0, false) };
+        crate::scene::tests::TABLE.set(Some(name == "fill-sheet"));
+        let mut field = Element { id: 8, role: "entry", states: 1 << 7 | 1 << 12 | lines, page, ..element("Apelido", 80.0, 200.0, false) };
         field.rect.h = high;
         scene.elements = vec![field];
         describe_screen(Some(scene));
@@ -813,6 +854,7 @@ async fn a_text_that_was_added_is_not_told_as_the_only_one() {
         describe_screen(None);
         let added = said.to_lowercase().contains("acrescentei o texto ao que já estava escrito");
         assert_eq!((typed(&typing.seen).len(), selects(&typing.seen), added), (1, replaced, !replaced), "{name}: {said}");
+        assert_eq!(said.to_lowercase().contains("troquei o que estava escrito"), replaced, "{name}: {said}");
     }
 }
 
