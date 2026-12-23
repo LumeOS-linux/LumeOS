@@ -677,8 +677,8 @@ fn footer_pill_button<M: Clone + 'static>(
     if kit::nevoa() {
         use lume_ui::shell::button::Kind;
         let kind = match tone {
-            ActionTone::Neutral => Kind::Neutral,
-            ActionTone::Primary => Kind::Chosen,
+            // The first is no louder than the rest: a card has no plain blue.
+            ActionTone::Neutral | ActionTone::Primary => Kind::Neutral,
             // Soft, as drawn: the trash gives it back.
             ActionTone::Danger => Kind::Stop,
             ActionTone::Success => Kind::Good,
