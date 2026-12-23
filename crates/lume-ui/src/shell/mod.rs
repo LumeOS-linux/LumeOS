@@ -14,6 +14,7 @@ pub mod field;
 mod fit;
 pub mod focus;
 pub mod group;
+mod hand;
 pub mod key;
 pub mod label;
 pub mod level;
