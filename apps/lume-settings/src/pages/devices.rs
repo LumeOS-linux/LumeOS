@@ -416,7 +416,10 @@ impl Page {
                         .unwrap_or_else(|e| Err(e.to_string()));
                     match res {
                         Ok(()) => Msg::ActionDone { ok: true, message: "lumed restarted".into(), refresh: true },
-                        Err(e) => Msg::ActionDone { ok: false, message: format!("Restart failed: {e}"), refresh: true },
+                        Err(e) => {
+                            log::warn!("restart of lumed: {e}");
+                            Msg::ActionDone { ok: false, message: not_restarted(&e), refresh: true }
+                        }
                     }
                 });
             }
@@ -856,7 +859,7 @@ impl Page {
         let total_count = self.connect.devices.len();
         let dot_color = if self.connect.daemon_running { look.palette.success } else { look.palette.danger };
         let hub_status = if !self.loaded {
-            "Checking lumed daemon…".to_string()
+            widgets::said(CHECKING_TODAY, CHECKING).to_string()
         } else if self.connect.daemon_running {
             let sock = if self.connect.socket_exists { "Socket ready" } else { "Socket missing" };
             format!("Running · {sock} · {online_count} of {total_count} online")
@@ -1283,7 +1286,7 @@ impl Page {
         self.token_note = (which == "parear-copiado").then(|| "Copied: it leaves the clipboard in 1 minute".into());
         self.token_failed = false;
         self.status = (which == "parear-falhou")
-            .then(|| StatusBanner { text: "Restart failed: Failed to restart lumed.service: Unit lumed.service not found.".into(), is_error: true, generation: 0 });
+            .then(|| StatusBanner { text: not_restarted("Job for lumed.service failed."), is_error: true, generation: 0 });
     }
 
     fn relay_hint(&self) -> String {
@@ -1492,7 +1495,7 @@ impl Page {
             Pairing::Unknown => {
                 let room = widget::motion(self.pairing_steps(false, look)).opacity(0.0);
                 let words = self.modal_born.is_none_or(|t| t.elapsed() >= CHECKING_AFTER);
-                let words = widgets::sheet_says(if words { "Checking lumed daemon…" } else { "" }, look);
+                let words = widgets::sheet_says(if words { CHECKING } else { "" }, look);
                 body.push(Stack::with_children(vec![room.into(), words]))
             }
             Pairing::Stopped => {
@@ -2103,6 +2106,18 @@ fn padded<'a>(content: impl Into<Element<'a, Msg>>, pad: f32) -> Element<'a, Msg
     widget::container(content).padding([pad, 0.0]).width(Length::Fill).into()
 }
 
+const CHECKING: &str = "Checking Lume Connect…";
+const CHECKING_TODAY: &str = "Checking lumed daemon…";
+
+/// Why Lume Connect is not back, in the new look in words of the user's; the
+/// whole of what systemd said goes to the log.
+fn not_restarted(why: &str) -> String {
+    if !nevoa() {
+        return format!("Restart failed: {why}");
+    }
+    if why.contains("lumed.service not found") { "Lume Connect is not installed on this computer." } else { "Lume Connect didn't start. Try again." }.into()
+}
+
 /// The first row of a part, a little taller than the others, and as tall as its
 /// words in a large letter.
 fn tall<'a>(content: impl Into<Element<'a, Msg>>) -> Element<'a, Msg> {
@@ -2409,6 +2424,18 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for QrMatrixProgram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_restart_is_said_in_one_line() {
+        let long = "Job for lumed.service failed because the control process exited with error code.\nSee \"systemctl --user status lumed.service\".";
+        let (failed, missing) = (not_restarted(long), not_restarted("Failed to restart lumed.service: Unit lumed.service not found."));
+        if nevoa() {
+            assert_eq!(failed, "Lume Connect didn't start. Try again.");
+            assert_eq!(missing, "Lume Connect is not installed on this computer.");
+        } else {
+            assert_eq!(failed, format!("Restart failed: {long}"));
+        }
+    }
 
     #[test]
     fn a_phone_is_paired_with_the_token_and_an_address_and_never_with_a_made_up_code() {
