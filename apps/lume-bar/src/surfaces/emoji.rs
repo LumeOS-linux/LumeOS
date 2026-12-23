@@ -25,7 +25,7 @@ use lume_ui::virtual_list;
 use serde::{Deserialize, Serialize};
 
 use self::data::{CATEGORIES, EMOJIS};
-use super::clipboard::picker::{Slide, font, kind_fg, label, line_px, search_style};
+use super::clipboard::picker::{Skin, Slide, font, kind_fg, label, line_px, nevoa, search_style};
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::Look;
@@ -338,6 +338,28 @@ impl Emoji {
     // ===== view =====
 
     fn header<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let field = if nevoa() { self.field(look) } else { self.todays_field(look) };
+        container(field)
+            .padding(Padding { left: 12.0, right: 12.0, top: HEADER_H - FIELD_H, bottom: 0.0 })
+            .height(HEADER_H)
+            .into()
+    }
+
+    /// The shell's own field.
+    fn field<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let input = widget::text_input::text_input("Search", &self.query)
+            .id(self.search_id.clone())
+            .on_input(Msg::Query)
+            .on_submit(|_| Msg::Activate(None))
+            .on_tab(Msg::Move(1))
+            .leading_icon(
+                container(kit::icon("search", 14.0, look.fg_subtle)).padding(Padding { right: 7.0, ..Padding::ZERO }).into(),
+            )
+            .width(Length::Fill);
+        lume_ui::shell::field::field(input, false, *look).into()
+    }
+
+    fn todays_field<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let search_px = lume_ui::text::px(13.0);
         let input = widget::text_input::inline_input("Search", &self.query)
             .id(self.search_id.clone())
@@ -368,7 +390,7 @@ impl Emoji {
         .align_y(Alignment::Center);
         // On the popups' material: a sunken capsule, the lens's light its
         // edge (approved 21/12, `#bordas`).
-        let field: Element<'a, Msg> = match look.glass {
+        match look.glass {
             Some(g) => lume_ui::relief::relief(field, g.well, FIELD_H / 2.0).into(),
             None => field
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
@@ -377,11 +399,7 @@ impl Emoji {
                     ..Default::default()
                 })))
                 .into(),
-        };
-        container(field)
-            .padding(Padding { left: 12.0, right: 12.0, top: HEADER_H - FIELD_H, bottom: 0.0 })
-            .height(HEADER_H)
-            .into()
+        }
     }
 
     fn section<'a>(&'a self, look: &Look, cache: &FilterCache) -> Element<'a, Msg> {
@@ -396,7 +414,7 @@ impl Emoji {
         let row = widget::row::with_children(vec![
             label(title, 11.0, look.fg_subtle).font(font(Weight::Semibold)).into(),
             widget::Space::new().width(12).into(),
-            container(label(name, 11.0, kind_fg(look)).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))))
+            container(label(name, 11.0, if nevoa() { look.fg_subtle } else { kind_fg(look) }).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))))
             .width(Length::Fill)
             .align_x(Alignment::End)
             .into(),
@@ -424,9 +442,7 @@ impl Emoji {
                 .height(GRID_H)
                 .into();
         }
-        let dark = look.dark;
-        let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
-        let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
+        let skin = Skin::of(look);
         let emoji_font = cached_emoji_font();
         let rows_total = len.div_ceil(COLUMNS);
         // Fixed-slot ring pool: scrolling by k rows rebuilds only the k entering
@@ -435,7 +451,7 @@ impl Emoji {
             let cells: Vec<Element<'a, Msg>> = (r * COLUMNS..((r + 1) * COLUMNS).min(len))
                 .filter_map(|i| {
                     let cell = self.cell_at_index(cache, i)?;
-                    let veil = (i != self.selected && self.hovered == Some(i)).then_some(hov);
+                    let veil = (i != self.selected && self.hovered == Some(i)).then_some(skin.hover);
                     let glyph: Element<'a, Msg> = match emoji_font {
                         Some(family) => text(cell.e).size(GLYPH).font(Font::with_name(family)).into(),
                         None => kit::icon("mood", 18.0, look.fg_subtle),
@@ -443,7 +459,7 @@ impl Emoji {
                     let plate = container(glyph).center(CELL - 4.0).class(cosmic::style::Container::Custom(Box::new(move |_| {
                         container::Style {
                             background: veil.map(Background::Color),
-                            border: Border { radius: 8.0.into(), ..Default::default() },
+                            border: Border { radius: skin.cell.into(), ..Default::default() },
                             ..Default::default()
                         }
                     })));
@@ -463,8 +479,8 @@ impl Emoji {
         let (x, y) = self.slide.at();
         let plate = container(widget::Space::new().width(CELL - 4.0).height(CELL - 4.0)).class(
             cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(sel)),
-                border: Border { radius: 8.0.into(), ..Default::default() },
+                background: Some(Background::Color(skin.selection)),
+                border: Border { radius: skin.cell.into(), ..Default::default() },
                 ..Default::default()
             })),
         );
@@ -481,18 +497,16 @@ impl Emoji {
     }
 
     fn tabs<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
-        let dark = look.dark;
-        let sel = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.14) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.075) };
-        let hov = if dark { Color::from_rgba(1.0, 1.0, 1.0, 0.07) } else { Color::from_rgba(0.0, 0.0, 0.0, 0.035) };
+        let skin = Skin::of(look);
         let slots: Vec<Element<'a, Msg>> = (-1..CATEGORIES.len() as i32)
             .map(|c| {
                 // Searching sweeps every category: no tab is current.
                 let current = !self.searching() && self.cat == c;
                 let (icon, size) = if c < 0 { ("clock", 15.0) } else { (CATEGORY_ICONS[c as usize], 17.0) };
                 let veil = if current {
-                    Some(sel)
+                    Some(skin.selection)
                 } else if self.hover_tab == Some(c) {
-                    Some(hov)
+                    Some(skin.hover)
                 } else {
                     None
                 };
@@ -502,7 +516,7 @@ impl Emoji {
                     .center(28)
                     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                         background: veil.map(Background::Color),
-                        border: Border { radius: 14.0.into(), ..Default::default() },
+                        border: Border { radius: skin.tab.into(), ..Default::default() },
                         ..Default::default()
                     })));
                 mouse_area(container(disc).width(Length::Fill).height(30).center_x(Length::Fill).center_y(30))
@@ -512,10 +526,9 @@ impl Emoji {
                     .into()
             })
             .collect();
-        let divider = look.card.divider;
         let rule = container(container(widget::Space::new().width(Length::Fill).height(1)).class(
             cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(Background::Color(divider)),
+                background: Some(Background::Color(skin.line)),
                 ..Default::default()
             })),
         ))

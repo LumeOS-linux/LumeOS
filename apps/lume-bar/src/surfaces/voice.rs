@@ -30,7 +30,10 @@ use cosmic::widget::text_editor::{self, Binding};
 use cosmic::widget::{self, container, svg, text};
 use lume_shell_core::voice::{self, Phase, RecNext, RecOutcome, RecTask, TranscribeTask};
 use lume_ui::palette;
+use lume_ui::shell::button::{Kind, Size, button};
+use lume_ui::text::Style;
 
+use super::clipboard::picker::{Skin, nevoa, symbol};
 use super::kit;
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::{F7_SCALE, Look};
@@ -302,7 +305,7 @@ impl Surface for Voice {
             head_icon,
             widget::Space::new().width(13).into(),
             text(if is_error { "Transcription failed" } else { "Transcription" })
-                .size(lume_ui::text::px(16.0))
+                .size(if nevoa() { Style::Title3.size() } else { lume_ui::text::px(16.0) })
                 .font(cosmic::font::semibold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .into(),
@@ -347,7 +350,7 @@ impl Surface for Voice {
         } else {
             let fg = look.fg;
             let subtle = look.fg_subtle;
-            let selection = Color { a: 0.35, ..look.accent };
+            let selection = if nevoa() { look.control.chosen_line } else { Color { a: 0.35, ..look.accent } };
             text_editor::text_editor(&self.editor)
                 .id(self.editor_id.clone())
                 .context_menu(false)
@@ -461,7 +464,7 @@ enum ButtonIcon {
     Inline(&'static [u8]),
 }
 
-/// Small dialog button matching `components/TextButton.qml`: 24 px tall,
+/// The shell's small button; today, `components/TextButton.qml`: 24 px tall,
 /// radius 7, optional trailing 12 px icon, neutral or accent-filled.
 fn action_button<'a>(
     look: &Look,
@@ -471,6 +474,18 @@ fn action_button<'a>(
     min_width: f32,
     on_press: Msg,
 ) -> Element<'a, Msg> {
+    if nevoa() {
+        let mut b = button(label, *look).size(Size::Small).on_press(on_press);
+        if filled {
+            b = b.kind(Kind::Primary).strong();
+        }
+        return match icon {
+            Some(ButtonIcon::F7(name)) => b.icon(symbol(name)),
+            Some(ButtonIcon::Inline(bytes)) => b.icon(widget::icon::from_svg_bytes(bytes).symbolic(true)),
+            None => b,
+        }
+        .view();
+    }
     let fg = if filled { Color::WHITE } else { look.fg };
     let mut parts: Vec<Element<'a, Msg>> = vec![
         text(label)
@@ -555,7 +570,7 @@ fn action_button<'a>(
 }
 
 fn full_divider<'a>(look: &Look) -> Element<'a, Msg> {
-    let color = look.card.divider;
+    let color = Skin::of(look).line;
     container(widget::Space::new())
         .width(Length::Fill)
         .height(1)

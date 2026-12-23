@@ -33,6 +33,7 @@ use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
 use super::bluetooth::{SPINNER_SPOKES, SPINNER_TICK, spinner_svg};
+use super::clipboard::picker::nevoa;
 use super::volume_osd::focused;
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 use crate::Look;
@@ -660,8 +661,8 @@ impl Overlay for ClipToast {
         let now = Instant::now();
         let busy = motion.running_at(now);
         // On the popups' material (F70) the toast is of its glass, at its
-        // tone; off it, the island's obsidian.
-        let look = if shared.look.glass.is_some() { shared.look } else { kit::obsidian_popup_look(&shared.look, 1.0) };
+        // tone; off it, the island's obsidian, or in the new look a sheet.
+        let look = if nevoa() || shared.look.glass.is_some() { shared.look } else { kit::obsidian_popup_look(&shared.look, 1.0) };
         let card = pill(&look, content.card(), self.thumb.as_ref().map(|(_, h)| h), self.spin);
         let card = widget::motion(card)
             .opacity(motion.opacity_at(now))
@@ -707,25 +708,30 @@ fn line<'a>(s: String, size: f32, color: Color) -> widget::Text<'a, cosmic::Them
 
 fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) -> Element<'a, Msg> {
     let subtle = look.fg_subtle;
+    let on_accent = if nevoa() { look.control.on_accent } else { look.fg_on_accent };
     let icon: Element<'a, Msg> = match thumb {
         Some(handle) => {
-            let edge = palette::over(look.card.bg, look.accent, if look.dark { 0.40 } else { 0.30 });
-            let picture = widget::image(handle.clone()).width(ICON).height(ICON).border_radius([6.0; 4]);
+            let (edge, radius) = if nevoa() {
+                (look.control.line, lume_ui::tokens::now().control.radius_tiny)
+            } else {
+                (palette::over(look.card.bg, look.accent, if look.dark { 0.40 } else { 0.30 }), 6.0)
+            };
+            let picture = widget::image(handle.clone()).width(ICON).height(ICON).border_radius([radius; 4]);
             let frame = container(widget::Space::new()).width(ICON).height(ICON).class(cosmic::style::Container::Custom(
                 Box::new(move |_| container::Style {
-                    border: Border { radius: 6.0.into(), width: 1.0, color: edge },
+                    border: Border { radius: radius.into(), width: 1.0, color: edge },
                     ..Default::default()
                 }),
             ));
             cosmic::iced::widget::stack(vec![picture.into(), frame.into()]).into()
         }
-        None if look.glass.is_some() => {
+        None if look.glass.is_some() && !nevoa() => {
             let glyph = container(kit::icon(card.glyph, 11.0, look.fg_on_accent)).center_x(20).center_y(20);
             container(kit::disc(look, 10.0, Some(look.accent), glyph)).center_x(ICON).center_y(ICON).into()
         }
         None => {
             let accent = look.accent;
-            let disc = container(kit::icon(card.glyph, 11.0, look.fg_on_accent)).center_x(20).center_y(20).class(
+            let disc = container(kit::icon(card.glyph, 11.0, on_accent)).center_x(20).center_y(20).class(
                 cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(accent.into()),
                     border: Border { radius: 10.0.into(), ..Default::default() },
@@ -775,7 +781,7 @@ fn pill<'a>(look: &Look, card: Card, thumb: Option<&image::Handle>, spin: u8) ->
         strip(),
     ])
     .height(CARD_H);
-    if look.glass.is_some() {
+    if nevoa() || look.glass.is_some() {
         return kit::card_frame(Length::Shrink, PILL_RADIUS, look, body.into());
     }
     let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
