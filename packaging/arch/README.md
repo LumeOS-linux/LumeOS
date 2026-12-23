@@ -93,7 +93,7 @@ sudo pacman -Syu lumeos-desktop
 
 `lumeos-desktop` never touches `/etc/greetd/config.toml` nor the display manager in use. Pick **LumeOS (lume-comp)** in it (`sddm`, `gdm`, `lightdm`, `greetd`).
 
-LumeOS's own login screen (`greetd` + `lume-greeter`) is not set up by this package: it needs PAM services, rescue units and a `lume-comp` of its own, which are installed, checked and undone by `scripts/greeter/install-greeter.sh`. Do not point `greetd` at it by hand.
+LumeOS's own login screen (`greetd` + `lume-greeter`) is not set up by this package: it needs PAM services, rescue units and a `lume-comp` of its own, which `scripts/greeter/install-greeter.sh` installs, checks and undoes, run from the directory that `scripts/greeter/make-package.sh` makes (`./install.sh --with-greeter` does both). Do not point `greetd` at it by hand.
 
 After logging in, run `lume-doctor` to check GPU/Vulkan, portals, fonts, and systemd user units.
 

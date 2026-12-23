@@ -18,7 +18,7 @@ set -euo pipefail
 $(cat "$T/arguments")
 echo "\$DISPLAY_INFO" > "$T/got"
 [[ ! -e "$T/refuse" ]] || exit 1
-printf '#!/bin/sh\ntouch $T/installed\n' > "\$OUT/install-greeter.sh"; chmod +x "\$OUT/install-greeter.sh"
+printf '#!/bin/sh\ntouch $T/installed; [ ! -e $T/broken ]\n' > "\$OUT/install-greeter.sh"; chmod +x "\$OUT/install-greeter.sh"
 SH
 printf '#!/bin/sh\n[ -e %s/no-lib ] || echo "	libdisplay-info.so.3 => %s/libdisplay-info.so.3 (0x0)"\n' "$T" "$T" > "$T/tools/ldd"
 printf '#!/bin/sh\nexec "$@"\n' > "$T/tools/sudo"
@@ -46,4 +46,7 @@ touch "$T/no-lib"; run ''; rm "$T/no-lib"
 t "without the library the step is skipped" 'grep -q "warn: .*libdisplay-info" "$T/out" && grep -q "went on" "$T/out" && [[ ! -e $T/got ]]'
 touch "$T/refuse"; run ''; rm "$T/refuse"
 t "a package that is refused skips the step" 'grep -q "warn: " "$T/out" && grep -q "went on" "$T/out" && [[ ! -e $T/installed ]]'
+touch "$T/broken"; run ''; rm "$T/broken"
+t "a login screen that does not install does not end the install" 'grep -q "warn: .*not installed" "$T/out" && grep -q "went on" "$T/out" && [[ -e $T/installed ]]'
+t "nothing is left behind" '[[ -z "$(find "$T" -mindepth 1 -maxdepth 1 -name "tmp.*")" ]]'
 exit "$FAILED"
