@@ -350,6 +350,8 @@ struct Entry {
     origin: Option<i32>,
     /// Number of grouped windows represented by this entry (`>= 1`).
     group_count: usize,
+    /// The window's own width, before any scale.
+    width: f32,
 }
 
 impl Entry {
@@ -594,6 +596,7 @@ fn build_entries(
                 monitor_name: monitor_name(c.monitor, ws_id),
                 origin,
                 group_count: 1,
+                width: c.size[0] as f32,
             };
             if !key.is_empty() {
                 by_class.insert(key, out.len());
@@ -615,6 +618,7 @@ fn build_entries(
                     monitor_name: monitor_name(c.monitor, ws_id),
                     origin,
                     group_count: 1,
+                    width: c.size[0] as f32,
                 }
             })
             .collect()
@@ -1335,6 +1339,16 @@ impl Switcher {
 
 // ── The card (lume-switcher) ───────────────────────────────────────────────
 
+/// The corner of a capture drawn `drawn` wide: its box's (`boxed`), or that of
+/// the window it shows, `full` wide, at the same scale. A capture narrower or
+/// shorter than its box had square corners.
+fn window_corner(boxed: f32, drawn: f32, full: f32) -> f32 {
+    if full <= 0.0 {
+        return boxed;
+    }
+    boxed.max(lume_ui::tokens::now().sheet.radius * (drawn / full).min(1.0))
+}
+
 /// What the bar gives the card: the captures and icons it holds, iced's
 /// `stack`, the ring where its glide has got to, and its messages.
 struct BarHost<'a, 'l> {
@@ -1376,7 +1390,8 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
         let fit = (w / t.width).min(h / t.height);
         let (iw, ih) = ((t.width * fit).round().max(1.0), (t.height * fit).round().max(1.0));
         let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
-        let r = (radius - ix.max(iy)).max(0.0);
+        let boxed = (radius - ix.max(iy)).max(0.0);
+        let r = if super::kit::nevoa() { window_corner(boxed, iw, e.width) } else { boxed };
         stack([
             base.into(),
             pin(image(t.handle.clone())
@@ -1775,6 +1790,15 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_capture_keeps_its_windows_corner() {
+        let whole = lume_ui::tokens::now().sheet.radius;
+        assert_eq!(window_corner(0.0, 250.0, 1000.0), whole / 4.0, "square before");
+        assert_eq!(window_corner(12.0, 250.0, 10_000.0), 12.0, "never less than its box's");
+        assert_eq!(window_corner(0.0, 250.0, 100.0), whole, "nor more than the window's");
+        assert_eq!(window_corner(3.0, 250.0, 0.0), 3.0, "no size told");
+    }
+
+    #[test]
     fn captures_go_outward_and_failures_last() {
         let entry = |a: &str| Entry {
             address: a.into(),
@@ -1784,6 +1808,7 @@ pub(super) mod tests {
             monitor_name: String::new(),
             origin: None,
             group_count: 1,
+            width: 0.0,
         };
         let mut s = Switcher { entries: ["a", "b", "c", "d"].map(entry).into(), selected: 2, ..Default::default() };
         assert_eq!(s.next_grab().as_deref(), Some("c"));
@@ -1825,6 +1850,7 @@ pub(super) mod tests {
             monitor_name: String::new(),
             origin: None,
             group_count: 1,
+            width: 0.0,
         };
         let mut s = Switcher {
             entries: ["a", "b"].map(entry).into(),
