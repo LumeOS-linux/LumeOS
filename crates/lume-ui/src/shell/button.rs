@@ -5,14 +5,16 @@
 use std::borrow::Cow;
 
 use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::gradient::Linear;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{Alignment, Background, Color, Gradient, Length, Pixels, Radians, Shadow};
+use cosmic::iced::{Background, Color, Gradient, Length, Pixels, Radians, Shadow};
 use cosmic::widget::{self, icon};
 use lume_tokens::Set;
 
 use crate::palette::{Palette, Place, shadow};
 use crate::relief::Relief;
+use crate::shell::fit::Line;
 use crate::shell::focus;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
@@ -311,7 +313,8 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let square = self.label.is_none();
         // One with an icon alone is square until it is told how wide it is.
         let wide = if self.width == Length::Shrink { Length::Fixed(m.height) } else { self.width };
-        let mut content = widget::row::with_capacity(4).spacing(t.gap).align_y(Alignment::Center);
+        // A label with no room ends in an ellipsis, and what is after it stays.
+        let mut content = Line::new(t.gap);
         let glyph = text::px(match self.size {
             Size::Inset => t.icon_inset,
             Size::Large if square => t.icon_large,
@@ -322,12 +325,11 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         }
         if let Some(label) = self.label {
             let strong = self.strong || self.size == Size::Large;
-            content = content.push(
-                text::styled(label, Style::Control, strong)
-                    .size(Pixels(text::px(m.text)))
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(ink)),
-            );
+            let label = text::styled(label, Style::Control, strong)
+                .size(Pixels(text::px(m.text)))
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(ink));
+            content = if p.nevoa { content.word(label.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))) } else { content.push(label) };
         }
         if let Some(icon) = self.trailing {
             content = content.push(widget::icon::icon(icon).size(glyph));

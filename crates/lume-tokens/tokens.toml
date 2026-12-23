@@ -170,6 +170,9 @@ margin = 3.0
 padding = 8.0
 # `fast_wheel`: the scroller never shorter than this.
 min_scroller = 16.0
+# How much of the third ink (`palette.control.ink_3`) the scroller has, at rest
+# and held; 0.0, and it is of the theme's own colours.
+ink = 0.0
 
 # Boxed lists, action rows, flat buttons, popovers (libadwaita).
 [list]
@@ -1157,6 +1160,9 @@ tahoe_knob = { w = 16.0, h = 16.0 }
 tahoe_height = 24.0
 tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
+
+[nevoa.scrollbar]
+ink = 0.7
 
 [nevoa.stepper]
 height = 30.0
