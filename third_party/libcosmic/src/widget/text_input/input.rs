@@ -2050,6 +2050,16 @@ pub fn update<'a, Message: Clone + 'static>(
                 focus.updated_at = Instant::now();
                 LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
 
+                // lume: Shift+Delete is of a selection only: it cuts it, or takes it
+                // away where it is hidden. Before the cut, which leaves none.
+                let selected = state.cursor.selection(value).is_some();
+                let deletes = !modifiers.shift()
+                    || if selected {
+                        is_secure
+                    } else {
+                        platform::is_jump_modifier_pressed(modifiers)
+                    };
+
                 // Ctrl/Command+A/C/V/X, plus the traditional alternate clipboard
                 let clip_key = match key.as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Insert) if modifiers.shift() => {
@@ -2059,16 +2069,11 @@ pub fn update<'a, Message: Clone + 'static>(
                         Some('c')
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) if modifiers.shift() => {
-                        Some('x')
+                        selected.then_some('x')
                     }
                     _ if modifiers.command() => key.to_latin(*physical_key),
                     _ => None,
                 };
-                // lume: Shift+Delete took the selection, and Delete is not to follow it
-                // with a letter of the text as it was, which undid the cut.
-                let cut = clip_key == Some('x')
-                    && !is_secure
-                    && state.cursor.selection(value).is_some();
                 {
                     match clip_key {
                         Some('c') => {
@@ -2240,7 +2245,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         };
                         update_cache(state, &value);
                     }
-                    keyboard::Key::Named(keyboard::key::Named::Delete) if !cut => {
+                    keyboard::Key::Named(keyboard::key::Named::Delete) if deletes => {
                         if platform::is_jump_modifier_pressed(modifiers)
                             && state.cursor.selection(value).is_none()
                         {

@@ -203,12 +203,21 @@ fn shift_delete_cuts_the_selection_as_ctrl_x_does() {
             assert_eq!(field.named(Named::Insert, Code::Insert, Modifiers::SHIFT).value, "one two", "Shift+Delete: {old_keys}");
         }
     }
-    // With nothing selected it is Delete, and a password goes but is not copied.
+    // With nothing selected it does nothing, and a password's selection goes
+    // but is not copied.
     let delete = |password, before: Named, code, held| {
         let mut field = Field::new("one two", password);
         field.named(before, code, held).named(Named::Delete, Code::Delete, Modifiers::SHIFT);
         (field.value.clone(), field.copied.0.clone())
     };
-    assert_eq!(delete(false, Named::Home, Code::Home, NONE), ("ne two".into(), None));
+    for password in [false, true] {
+        for (key, code) in [(Named::Home, Code::Home), (Named::ArrowLeft, Code::ArrowLeft), (Named::End, Code::End)] {
+            assert_eq!(delete(password, key, code, NONE), ("one two".into(), None), "{key:?}, password: {password}");
+        }
+    }
     assert_eq!(delete(true, Named::Home, Code::Home, Modifiers::SHIFT), (String::new(), None));
+    // Delete alone still takes the next letter, and Ctrl the next word, with Shift or not.
+    let after = |held| Field::new("one two", false).named(Named::Home, Code::Home, NONE).named(Named::Delete, Code::Delete, held).value.clone();
+    assert_eq!(after(NONE), "ne two");
+    assert!(after(CTRL).len() < "ne two".len() && after(CTRL) == after(CTRL | Modifiers::SHIFT), "{}", after(CTRL));
 }
