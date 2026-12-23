@@ -1,0 +1,12 @@
+<!doctype html><meta charset=utf-8><title>Assistente da festa</title><style>body{font:18px sans-serif;margin:40px}button{font:inherit;padding:8px 16px}</style><script src=/_lab.js></script><h1>Assistente da festa</h1><p id=r></p><div id=b></div>
+<script>// One window and one title all the time. ?como=relogio, contador, nada: three pages with «Avançar». ?como=encomenda: a button that orders, and says nothing.
+const how = params.get('como'); let n = 0;
+const ask = ['Quantas pessoas vêm?', 'Onde vai ser?', 'Que horas começa?'];
+const tick = () => r.textContent = 'Agora são ' + new Date().toLocaleTimeString('pt-BR'); if (how == 'relogio' || how == 'encomenda') { tick(); setInterval(tick, 1000) }
+const draw = () => {
+  if (how == 'contador') r.textContent = `Página ${Math.min(n + 1, 3)} de 3`;
+  if (how == 'encomenda') { b.innerHTML = '<p>Bolo de cenoura</p><button id=x>Encomendar bolo</button>'; x.onclick = () => lab('ok', {what: 'encomendou ' + ++n}); return }
+  b.innerHTML = n < 3 ? `<p>${ask[n]}</p><button id=x>Avançar</button> <button id=y>Cancelar</button>` : '<p>Tudo pronto para a festa.</p>';
+  if (n < 3) { x.onclick = () => { lab('ok', {what: 'avançou ' + ++n}); draw() }; y.onclick = () => lab('bad', {what: 'cancelou'}) }
+};
+draw();</script>
