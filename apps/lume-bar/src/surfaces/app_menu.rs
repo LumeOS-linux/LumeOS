@@ -8,14 +8,14 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::mouse_area;
-use cosmic::iced::{Alignment, Color, Event, Length, Padding, Subscription, event, window};
+use cosmic::iced::{Alignment, Event, Length, Padding, Subscription, event, window};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::winmenu::{self, Action as WinAction, Target};
-use lume_ui::palette;
 use lume_ui::shell::menu_plate::MenuPlate;
 use lume_ui::tokens::menu as tm;
 
 use super::kit;
+use super::system_menu::{Inks, card_w, row_inks};
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::Look;
 
@@ -162,6 +162,10 @@ impl Surface for AppMenu {
     const MENU: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
 
+    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
+        card_w()
+    }
+
     fn max_height(&self, _screen: &Screen) -> f32 {
         self.card_h().max(180.0)
     }
@@ -251,7 +255,7 @@ impl Surface for AppMenu {
                 }
             }
         }
-        let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
+        let list = kit::plated(look, &self.plate, now, card_w(), PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
         lume_ui::pace::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
@@ -283,10 +287,7 @@ fn menu_row<'a>(
     enabled: bool,
     lit: f32,
 ) -> Element<'a, Msg> {
-    let fade = |c: Color| if enabled { c } else { palette::over(look.plate, c, 0.40) };
-    let ink = fade(palette::over(look.fg, look.fg_on_accent, lit));
-    let ic_ink = fade(palette::over(look.fg_subtle, look.fg_on_accent, lit));
-    let kbd_ink = fade(palette::over(Color { a: 0.46, ..look.fg }, Color { a: 0.78, ..look.fg_on_accent }, lit));
+    let Inks { text: ink, icon: ic_ink, key: kbd_ink } = row_inks(look, enabled, lit);
 
     let glyph: Element<'a, Msg> = match icon {
         IconKind::None => widget::Space::new().width(14).height(14).into(),

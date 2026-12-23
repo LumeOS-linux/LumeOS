@@ -24,7 +24,6 @@ use lume_ui::palette::over;
 use lume_ui::shell::button::{Kind, button};
 
 use super::kit;
-use super::system_menu::nevoa;
 use super::traymenu;
 use super::{Cx, Event, Request, Screen, Shared, Surface, SurfaceMsg, run};
 use crate::topbar::{Ctx, color_rgba8};
@@ -148,8 +147,12 @@ impl Surface for TrayQuit {
     const SERVICES: &'static [&'static str] = &["tray"];
 
     fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
-        // The menu that takes the card's place is measured for its own width.
-        if nevoa() && self.fallback.is_none() { NEVOA_W } else { Self::WIDTH }
+        match &self.fallback {
+            // The menu takes the card's place.
+            Some(_) => traymenu::card_w(),
+            None if kit::nevoa() => NEVOA_W,
+            None => Self::WIDTH,
+        }
     }
 
     fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
@@ -276,7 +279,7 @@ impl Surface for TrayQuit {
         .clip(true);
 
         let can_quit = self.target.is_some() && !self.quitting;
-        let buttons = if nevoa() {
+        let buttons = if kit::nevoa() {
             vec![
                 button("Cancel", *look).strong().width(Length::Fill).on_press(Msg::Cancel).view(),
                 button("Quit", *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(can_quit.then_some(Msg::Confirm)).view(),
