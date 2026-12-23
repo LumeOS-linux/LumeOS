@@ -148,3 +148,41 @@ fn icons_that_are_not_installed_are_not_named() {
     assert_eq!(now, ["\"lume-tahoe-dark\"", "\"lume-tahoe-light\""]);
     assert!(!home.run(), "it does not settle");
 }
+
+/// Every file that is written is read again by every COSMIC app that is open,
+/// and is time until the change is seen: only those that change are.
+#[test]
+fn only_what_changes_is_written() {
+    use std::os::unix::fs::MetadataExt;
+    let home = Home::new("few");
+    home.settings(r#"{"ui_font":"Adwaita Sans","accent":"#006ECE"}"#);
+    assert!(home.run());
+    // A file put in place of another is another inode.
+    let picture = || {
+        let mut found = std::collections::BTreeMap::new();
+        for folder in std::fs::read_dir(home.0.join(".config/cosmic")).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().contains("CosmicTheme.") && !f.file_name().to_string_lossy().contains("Mode")) {
+            for key in std::fs::read_dir(folder.path().join("v2")).unwrap().flatten() {
+                assert!(!key.file_name().to_string_lossy().starts_with('.'), "left behind: {}", key.path().display());
+                found.insert(key.path(), (key.metadata().unwrap().ino(), std::fs::read(key.path()).unwrap()));
+            }
+        }
+        found
+    };
+    let before = picture();
+    assert!(before.len() > 100, "{} files", before.len());
+
+    home.settings(r#"{"ui_font":"Inter","accent":"#006ECE"}"#);
+    assert!(home.run());
+    let after = picture();
+    let touched: Vec<_> = after.iter().filter(|(k, (ino, _))| before[*k].0 != *ino).map(|(k, _)| k).collect();
+    assert_eq!(touched.len(), 4, "{touched:?}");
+    assert!(touched.iter().all(|k| k.ends_with("font")));
+
+    // The accent: more of them, and none that says the same as before.
+    home.settings(r#"{"ui_font":"Inter","accent":"#8A2BE2"}"#);
+    assert!(home.run());
+    let last = picture();
+    let touched: Vec<_> = last.iter().filter(|(k, (ino, _))| after[*k].0 != *ino).collect();
+    assert!(!touched.is_empty() && touched.iter().all(|(k, (_, text))| after[*k].1 != *text));
+    assert!(!home.run(), "it does not settle");
+}
