@@ -2557,8 +2557,9 @@ impl Registry {
     }
 
     /// The open layers of `name`, resized and put back in their place when
-    /// its card no longer fits in them ([`Surface::GROWS`]). A smaller card
-    /// leaves them as they are.
+    /// its card no longer fits in them ([`Surface::GROWS`]), even if only by its
+    /// height: three windows make a narrower but taller card than four. One
+    /// that fits leaves them as they are.
     fn grow(&mut self, name: &'static str, shared: &Shared) -> Task<Message> {
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let host = slot.host();
