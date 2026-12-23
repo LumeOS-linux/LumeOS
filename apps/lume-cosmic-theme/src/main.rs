@@ -429,9 +429,10 @@ fn finished(theme: Theme, inp: &Inputs, dark: bool) -> Theme {
 }
 
 /// Whose values the themes on disk are, for the stamp: a build with others
-/// writes them again. Empty in `hoje`, whose stamp stays the one there is.
+/// writes them again. The number goes up when the same tokens are used in
+/// another way (2: a link's colour). Empty in `hoje`, whose stamp stays the one there is.
 fn look_stamp() -> String {
-    if lume_tokens::now().nevoa() { format!(" {}", lume_tokens::values::STAMP) } else { String::new() }
+    if lume_tokens::now().nevoa() { format!(" {} 2", lume_tokens::values::STAMP) } else { String::new() }
 }
 
 /// The files of the four folders of the theme, by their path from `cosmic`.

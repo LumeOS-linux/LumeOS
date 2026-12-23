@@ -267,6 +267,8 @@ ok "undo: what was under somebody's file is kept, and it is said where"
 # What a killed run left beside a file goes, and a file of one's own does not.
 again; look; touch -d '1 hour ago' "$gtk4.lume-abc123" "$gtk4.backup"; run
 [[ ! -e "$gtk4.lume-abc123" && -e "$gtk4.backup" ]] || fail "what a killed run left"; ok "what a killed run left is swept, and nothing else"
+desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$state.backup" "$state.lume-abc123"; touch -d '1 hour ago' "$state.backup" "$state.lume-abc123"; run
+[[ -d "$state" && -d "$state.backup" && ! -e "$state.lume-abc123" ]] || fail "a copy of one's own beside look-before"; ok "a copy of one's own beside look-before stays"
 
 # A link of the user's stays one, both ways.
 desktop; look; settings '{"accent":"#006ECE"}'; mkdir -p "$home/dots"

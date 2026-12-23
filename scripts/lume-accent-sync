@@ -36,6 +36,14 @@ may_write() {
     return 1
 }
 
+# What a run that was killed left beside $1. Not one of now, which another may
+# be writing.
+sweep() {
+    local to
+    to=$(readlink -m -- "$1")
+    [[ ! -d "$(dirname "$to")" ]] || find "$(dirname "$to")" -maxdepth 1 -type f -name "$(basename "$to").lume-??????" -mmin +1 -delete 2>/dev/null || true
+}
+
 # Replaces $1 by what the rest of the line prints, whole or not at all: with
 # the disk full, or a source that stops halfway, it stays as it was. A link
 # stays one: what it points to is written, if it can be.
@@ -44,6 +52,7 @@ put() {
     to=$(readlink -m -- "$1")
     shift
     mkdir -p "$(dirname "$to")" 2>/dev/null || true
+    sweep "$to"
     if ! tmp=$(mktemp "$to.lume-XXXXXX" 2>/dev/null); then
         echo "lume-accent-sync: $to cannot be written: left alone" >&2
         return 1
@@ -57,14 +66,6 @@ put() {
     rm -f "$tmp"
     echo "lume-accent-sync: $to could not be written whole: left as it was" >&2
     return 1
-}
-
-# What a run that was killed left beside $1. Not one of now, which another may
-# be writing.
-sweep() {
-    local to
-    to=$(readlink -m -- "$1")
-    [[ ! -d "$(dirname "$to")" ]] || find "$(dirname "$to")" -maxdepth 1 -type f -name "$(basename "$to").lume-??????" -mmin +1 -delete 2>/dev/null || true
 }
 
 write_if_changed() {
@@ -176,8 +177,8 @@ keep_before() {
         done
         return 0
     fi
-    find "$(dirname "$BEFORE")" -maxdepth 1 -type d -name "$(basename "$BEFORE").??????" -mmin +1 -exec rm -rf {} + 2>/dev/null || true
-    mkdir -p "$(dirname "$BEFORE")" && tmp=$(mktemp -d "$BEFORE.XXXXXX") || return 1
+    find "$(dirname "$BEFORE")" -maxdepth 1 -type d -name "$(basename "$BEFORE").lume-??????" -mmin +1 -exec rm -rf {} + 2>/dev/null || true
+    mkdir -p "$(dirname "$BEFORE")" && tmp=$(mktemp -d "$BEFORE.lume-XXXXXX") || return 1
     # Each step by hand, as in put.
     if (
         mkdir "$tmp/files" && : > "$tmp/absent" && : > "$tmp/names" || exit 1
