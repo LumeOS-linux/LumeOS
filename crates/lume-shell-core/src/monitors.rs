@@ -430,6 +430,11 @@ pub fn label(name: &str, make: &str, model: &str, description: &str) -> String {
     let brand = make.split(' ').next().unwrap_or("");
     let hex_model = model.starts_with("0x") || model.starts_with("0X");
     if !brand.is_empty() && !model.is_empty() && !hex_model {
+        // Many a model says its maker already: "LG HDR 4K", and "DELL U2723QE" in a spelling of its own.
+        let (first, rest) = model.split_once(' ').unwrap_or((model, ""));
+        if first.eq_ignore_ascii_case(brand) {
+            return format!("{brand} {rest}").trim_end().to_string();
+        }
         return format!("{brand} {model}");
     }
     if !description.is_empty() {
@@ -1842,6 +1847,9 @@ mod tests {
         assert_eq!(label("DP-2", "Generic", "0x1234", "Generic 0x1234"), "Generic 0x1234");
         assert_eq!(label("DP-2", "Generic", "0XABCD", "Generic 0XABCD"), "Generic 0XABCD");
         assert_eq!(label("DP-3", "", "", ""), "DP-3");
+        assert_eq!(label("HDMI-A-1", "LG Electronics", "LG HDR 4K", "LG Electronics LG HDR 4K"), "LG HDR 4K");
+        assert_eq!(label("DP-2", "Dell Inc.", "DELL U2723QE", "Dell Inc. DELL U2723QE"), "Dell U2723QE");
+        assert_eq!(label("DP-2", "LG Electronics", "LGX 27", ""), "LG LGX 27");
     }
 
     #[test]
