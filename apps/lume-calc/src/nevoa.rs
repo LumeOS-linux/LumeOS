@@ -27,9 +27,10 @@ pub fn on() -> bool {
 const GAP: f32 = 8.0;
 /// The line between the bar and the page.
 const RULE: f32 = 1.0;
-/// The window as it opens, as wide as ever; the shortest one.
-pub const HEIGHT: f32 = 529.0;
-pub const MIN_HEIGHT: f32 = 396.0;
+/// What is under the bar in the window as it opens, and in the shortest one:
+/// the keys are as large whatever the bar is.
+const BODY_H: f32 = 489.0;
+const LEAST_BODY_H: f32 = 356.0;
 const KEY_MIN: f32 = 25.0;
 const KEY_MAX: f32 = 90.0;
 /// A key is at most this much wider than it is tall.
@@ -49,6 +50,16 @@ const LEAST_ERROR: f32 = 0.8;
 /// An exponent: how large, of its number, and how far up.
 const EXPONENT: f32 = 0.62;
 const EXPONENT_UP: f32 = 0.41;
+
+/// The window's height as it opens.
+pub fn window_height() -> f32 {
+    window::height() + BODY_H
+}
+
+/// The shortest window's.
+pub fn least_height() -> f32 {
+    window::height() + LEAST_BODY_H
+}
 
 /// The narrowest window whose bar has the modes whole beside its buttons: of
 /// use with large letters, where they take more than the keys do.
@@ -357,24 +368,21 @@ mod tests {
 
     #[test]
     fn the_keys_fill_the_window() {
-        let bar = set().window.bar_h;
-        // The bar of the set built in, which may not be this one's.
-        let tall = |h: f32| h - bar + window::height();
         for n in [BASIC_COLS, SCIENTIFIC_COLS] {
             // Without what large letters may add to the bar.
             let across = keys_across(n, KEY) + 2.0 * PAD;
-            let k = keys(Size::new(across, tall(HEIGHT)), 0.0, n);
+            let k = keys(Size::new(across, window_height()), 0.0, n);
             assert!((k.height - 66.6).abs() < 0.01 && k.width > 65.0 && k.width < 67.0, "{k:?}");
-            assert_eq!(keys(Size::new(across + HISTORY_W, tall(HEIGHT)), HISTORY_W, n), k);
+            assert_eq!(keys(Size::new(across + HISTORY_W, window_height()), HISTORY_W, n), k);
         }
         // The shortest: whole keys still, their labels smaller.
-        let k = keys(Size::new(320.0, tall(MIN_HEIGHT)), 0.0, BASIC_COLS);
+        let k = keys(Size::new(320.0, least_height()), 0.0, BASIC_COLS);
         assert!(k.height >= 40.0 - 0.01 && share(k) < 1.0, "{k:?}");
         // Maximized: no larger than the largest.
-        let k = keys(Size::new(2560.0, tall(1400.0)), 0.0, SCIENTIFIC_COLS);
+        let k = keys(Size::new(2560.0, 1400.0), 0.0, SCIENTIFIC_COLS);
         assert_eq!(k, Size::new(KEY_MAX * WIDEST, KEY_MAX));
         // The scientific in a narrow one: all of them in it.
-        let k = keys(Size::new(440.0, tall(HEIGHT)), 0.0, SCIENTIFIC_COLS);
+        let k = keys(Size::new(440.0, window_height()), 0.0, SCIENTIFIC_COLS);
         assert!(8.0 * k.width + 7.0 * GAP <= 410.0 + 0.01);
     }
 

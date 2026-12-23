@@ -94,11 +94,11 @@ fn width(scientific: bool, history: bool) -> f32 {
 
 /// The window's height as it opens, and its least, in the look in use.
 fn height() -> f32 {
-    if nevoa::on() { nevoa::HEIGHT } else { HEIGHT }
+    if nevoa::on() { nevoa::window_height() } else { HEIGHT }
 }
 
 fn min_height() -> f32 {
-    if nevoa::on() { nevoa::MIN_HEIGHT } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
+    if nevoa::on() { nevoa::least_height() } else { HEIGHT - ROWS as f32 * (KEY - KEY_LOW) }
 }
 
 /// A key's diameter where the keys have `room`: in the window's own size,
