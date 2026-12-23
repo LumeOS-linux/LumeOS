@@ -11,7 +11,7 @@ reset() { rm -rf "$T"/{lib,etc,state,run,bin,keep}; mkdir -p "$T"/{lib,etc,state
     printf '#!/bin/sh\necho "agreety $*" > %s/text\n' "$T" > "$T/bin/agreety"; chmod +x "$T/bin/agreety"; rm -f "$T/text" "$T/env"; }
 comp() { printf '#!/bin/bash\nenv > %s/env\ncp -r "$XDG_CONFIG_HOME" %s/run/seen\n%s\n' "$T" "$T" "$1" > "$T/lib/lume-comp"; chmod +x "$T/lib/lume-comp"; }
 run() { env -i PATH="$T/bin:/usr/bin" XDG_RUNTIME_DIR="$T/run" LUME_GREETER_LIB="$T/lib" LUME_GREETER_ETC="$T/etc" LUME_GREETER_STATE="$T/state" \
-    LUME_GREETER_KEEP="$T/keep" LUME_GREETER_READY_SECS=1 timeout 15 bash "$S" > "$T/out" 2>&1; RC=$?; }
+    LUME_GREETER_DRM="$T/drm" LUME_GREETER_KEEP="$T/keep" LUME_GREETER_READY_SECS=1 timeout 15 bash "$S" > "$T/out" 2>&1; RC=$?; }
 
 reset; comp 'echo login > "$LUME_GREETER_READY"; exit 0'; date +%s > "$T/state/fails"; run
 t "a login ends 0 and forgets the failures" '[[ $RC == 0 && ! -e $T/state/fails && ! -e $T/text ]]'
@@ -28,6 +28,12 @@ reset; comp 'trap "" TERM; sleep 30'; run
 t "a login screen that never shows up is stopped, and is a failure" '[[ $RC == 1 && $(wc -l < $T/state/fails) == 1 ]]'
 reset; comp 'exit 0'; run
 t "leaving with 0 but no login is a failure too" '[[ $RC == 1 && -s $T/state/fails ]]'
+screens() { rm -rf "$T/drm"; for s in "$@"; do mkdir -p "$T/drm/card0-$s"; echo "${s#*-}" > "$T/drm/card0-$s/status"; done; }
+reset; comp 'exit 1'; screens A-disconnected B-disconnected; run; run; run; run
+t "with no screen connected it keeps trying, and gives up on nothing" '[[ $RC == 1 && ! -e $T/state/fails && ! -e $T/text && ! -e $T/state/rescue ]]'
+for other in connected unknown; do reset; comp 'exit 1'; screens A-disconnected B-$other; run
+    t "with one $other it is a failure" '[[ $RC == 1 && $(wc -l < $T/state/fails) == 1 ]]'; done
+rm -rf "$T/drm"
 reset; run; run; run
 t "no lume-comp at all ends in the text login" '[[ -s $T/text ]]'
 reset; chmod 555 "$T/state"; comp 'exit 1'; run
