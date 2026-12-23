@@ -506,10 +506,18 @@ impl App {
 }
 
 /// The tab that is dragged, on a surface of its own: solid, there is no glass
-/// under it.
+/// under it, and flat, for the surface ends where it does and would cut the
+/// shadow.
 pub fn ghost(name: String, p: Palette) -> Element<'static, ()> {
+    let (t, p) = (&tokens::now().sheet, p.on_sheet());
     let name = container(one_line(name, Style::Subheadline, true)).max_width(TAB_W).center_y(GHOST_H).padding([0.0, 14.0]);
-    sheet::sheet(p, |_| name).corners(tokens::now().sheet.card_radius).view()
+    name.class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+        text_color: Some(p.fg),
+        background: Some(Background::Color(p.sheet.solid)),
+        border: Border { radius: t.card_radius.into(), width: t.line_w, color: p.control.line },
+        ..Default::default()
+    })))
+    .into()
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,6 +1090,39 @@ mod tests {
     fn accents() -> impl Iterator<Item = (bool, Color)> {
         let picked = [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0x95, 0x00)];
         [true, false].into_iter().flat_map(move |dark| [lume_ui::theme::accent(None, dark), picked[0], picked[1]].map(|accent| (dark, accent)))
+    }
+
+    /// The surface of the tab that is dragged is as large as the tab, so there
+    /// is nothing of it out of it: a shadow would end in a rectangle.
+    #[test]
+    fn the_tab_that_is_dragged_casts_nothing() {
+        use cosmic::iced::advanced::renderer::{Headless, Style as Ink};
+        use cosmic::iced::mouse;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+        if !on() {
+            return;
+        }
+        let (at_x, room) = (40_usize, (240_usize, 120_usize));
+        for (dark, accent) in accents() {
+            let p = Palette::new(dark, accent, 1.0);
+            let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+            let mut renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+            let held: Element<'_, ()> = container(ghost("Garden".into(), p)).padding(at_x as f32).into();
+            let mut ui = UserInterface::build(held, Size::new(room.0 as f32, room.1 as f32), Cache::default(), &mut renderer);
+            let ink = Ink { icon_color: p.fg, text_color: p.fg, scale_factor: 1.0 };
+            ui.draw(&mut renderer, &cosmic::theme::Theme::dark(), &ink, mouse::Cursor::Unavailable);
+            let ground = Color::from_rgb8(0x00, 0xFF, 0x00);
+            let rgba = renderer.screenshot(Size::new(room.0 as u32, room.1 as u32), 1.0, ground);
+            let at = |x: usize, y: usize| <[u8; 3]>::try_from(&rgba[(y * room.0 + x) * 4..][..3]).unwrap();
+            let tall = at_x..at_x + GHOST_H as usize;
+            for (x, y) in (0..room.0).flat_map(|x| (0..room.1).map(move |y| (x, y))) {
+                if x < at_x || !tall.contains(&y) {
+                    assert_eq!(at(x, y), [0, 0xFF, 0], "dark {dark}, {x}, {y}");
+                }
+            }
+            assert_eq!(at(at_x, at_x), [0, 0xFF, 0], "its corner is round");
+            assert_ne!(at(at_x + 20, at_x + 4), [0, 0xFF, 0], "and it is there");
+        }
     }
 
     /// What is on is seen on the header of a pane, in use or not, and tells
