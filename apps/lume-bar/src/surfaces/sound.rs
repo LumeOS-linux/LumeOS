@@ -154,6 +154,12 @@ impl Surface for Sound {
     const WIDTH: f32 = 290.0;
     const SERVICES: &'static [&'static str] = &["audio", "bt", "buds"];
 
+    /// With the Buds and a few apps the card passes the default's height, and
+    /// its last rows were cut.
+    fn max_height(&self, screen: &Screen) -> f32 {
+        (screen.height - 100.0).clamp(Self::MAX_HEIGHT, 960.0)
+    }
+
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {
             let n = tokio::task::spawn_blocking(notif_audio::read_notification).await.unwrap_or_default();
@@ -621,6 +627,15 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn the_card_has_room_for_the_buds_and_two_apps() {
+        // The approved panel's height, with both.
+        for (height, room) in [(1440.0, 796.0), (1125.0, 796.0), (720.0, Sound::MAX_HEIGHT)] {
+            let screen = Screen { height, ..Default::default() };
+            assert!(Sound::default().max_height(&screen) >= room, "{height}");
+        }
     }
 
     #[test]
