@@ -12,10 +12,18 @@
 //!   lume-cosmic-theme           apply (skips when nothing changed)
 //!   lume-cosmic-theme --force   apply even when nothing changed
 //!   lume-cosmic-theme --print   show the inputs, write nothing
+//!   lume-cosmic-theme --accent  the accent, for lume-accent-sync
+//!   lume-cosmic-theme --files   GTK's and Qt's files in this look: a name and
+//!                               a path in HOME by line (none in `hoje`)
+//!   lume-cosmic-theme --file N  the text of one of them; nothing is written
 
 use cosmic_config::{Config, ConfigSet, CosmicConfigEntry};
 use cosmic_theme::palette::{Srgb, Srgba};
 use cosmic_theme::{CornerRadii, Density, FontConfig, FontWeight, Theme, ThemeBuilder, ThemeMode};
+
+mod files;
+mod kvantum;
+mod look;
 
 /// Values taken from lumeos's services/Theme.qml (design system 2026-11-27).
 mod lume {
@@ -212,6 +220,98 @@ fn radii() -> CornerRadii {
     CornerRadii { radius_0: [0.0; 4], radius_xs: [xs; 4], radius_s: [s; 4], radius_m: [m; 4], radius_l: [l; 4], radius_xl: [xl; 4] }
 }
 
+/// The same radii, of the tokens. libcosmic has one for menus, their items and
+/// what is typed in (`s`, and the window's own corner, 4 more): the control's.
+fn token_radii(set: &lume_tokens::Set) -> CornerRadii {
+    let c = &set.control;
+    CornerRadii {
+        radius_0: [0.0; 4],
+        radius_xs: [lume::RADII[0]; 4],
+        radius_s: [c.radius; 4],
+        radius_m: [set.card.plate_radius; 4],
+        radius_l: [set.radius_dialog; 4],
+        radius_xl: [c.radius; 4],
+    }
+}
+
+fn srgba(c: lume_tokens::Color) -> Srgba {
+    Srgba::new(c.r, c.g, c.b, c.a)
+}
+
+/// The theme in the tokens' colours. `build` works out what is written, the
+/// buttons and the veils from the grounds by rules of its own: those that the
+/// look draws are put in their place.
+fn dressed(mut theme: Theme, look: &look::Look) -> Theme {
+    use cosmic_theme::Component;
+    let c = |name: &str| srgba(look.color(name).expect("a colour of the look"));
+    let (ink, line, accent) = (c("ink"), c("solid-line"), c("accent"));
+    let off = |c: Srgba| Srgba::new(c.red, c.green, c.blue, c.alpha * 0.5);
+    let raised = |b: &mut Component| {
+        b.base = c("solid-base");
+        b.hover = c("solid-hover");
+        b.pressed = c("solid-pressed");
+        b.selected = c("solid-chosen");
+        b.selected_text = ink;
+        b.on = ink;
+        b.on_disabled = off(ink);
+        b.disabled = c("solid-pressed");
+        b.divider = line;
+        b.border = line;
+        b.disabled_border = line;
+        b.focus = accent;
+    };
+    let veiled = |b: &mut Component| {
+        b.hover = c("fill");
+        b.pressed = c("fill-2");
+        b.selected = c("chosen");
+        b.on = ink;
+        b.on_disabled = off(ink);
+        b.divider = line;
+        b.focus = accent;
+    };
+    let solid = |b: &mut Component, [base, hover, pressed, on]: [&str; 4]| {
+        b.base = c(base);
+        b.border = c(base);
+        b.hover = c(hover);
+        b.selected = c(hover);
+        b.pressed = c(pressed);
+        b.on = c(on);
+        b.on_disabled = off(c(on));
+        b.disabled = off(c(base));
+        b.focus = accent;
+    };
+    raised(&mut theme.button);
+    for b in [&mut theme.icon_button, &mut theme.text_button, &mut theme.list_button, &mut theme.link_button] {
+        veiled(b);
+    }
+    theme.link_button.on = accent;
+    theme.text_button.on = ink;
+    for b in [&mut theme.accent, &mut theme.accent_button] {
+        solid(b, ["accent", "accent-hover", "accent-pressed", "on-accent"]);
+    }
+    // What this colour writes is `danger`; what it fills, the solid red.
+    solid(&mut theme.destructive_button, ["danger-solid", "danger-hover", "danger-pressed", "on-danger"]);
+    for (ground, base) in [(&mut theme.background, "page"), (&mut theme.primary, "card"), (&mut theme.secondary, "solid-fill")] {
+        ground.base = c(base);
+        ground.on = ink;
+        ground.divider = line;
+        ground.component.on = ink;
+        ground.component.on_disabled = off(ink);
+        ground.component.divider = line;
+        ground.component.border = line;
+        ground.component.selected = c("solid-chosen");
+        ground.component.focus = accent;
+    }
+    // The menus' and the lists' items lie on these.
+    theme.background.component.base = c("page");
+    theme.background.component.hover = c("solid-fill");
+    theme.background.component.pressed = c("solid-fill-2");
+    theme.primary.component.base = c("card");
+    theme.primary.component.hover = c("solid-fill");
+    theme.primary.component.pressed = c("solid-fill-2");
+    theme
+}
+
 fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
     let (base, bg, primary, secondary, success, danger, icons) = if dark {
         (ThemeBuilder::dark(), lume::DARK_BG, lume::DARK_PRIMARY, lume::DARK_SECONDARY, lume::DARK_SUCCESS, lume::DARK_DANGER, lume::ICONS_DARK)
@@ -219,19 +319,27 @@ fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
         (ThemeBuilder::light(), lume::LIGHT_BG, lume::LIGHT_PRIMARY, lume::LIGHT_SECONDARY, lume::LIGHT_SUCCESS, lume::LIGHT_DANGER, lume::ICONS_LIGHT)
     };
     let accent = inp.accent(dark);
+    let set = lume_tokens::now();
+    let nevoa = set.nevoa().then(|| look::Look::new(set, dark, accent));
+    let of = |name: &str, today: Srgba| nevoa.as_ref().and_then(|l| l.color(name)).map_or(today, srgba);
+    let bg = of("page", rgba(bg));
+    let primary = of("card", rgba(primary));
+    let secondary = of("solid-fill", rgba(secondary));
+    let success = of("success", hex(success).unwrap().into()).color;
+    let danger = of("danger", hex(danger).unwrap().into()).color;
     let mut b = base
         .accent(Srgb::new(accent.r, accent.g, accent.b))
-        .bg_color(rgba(bg))
-        .primary_container_bg(rgba(primary))
-        .success(hex(success).unwrap())
-        .destructive(hex(danger).unwrap())
-        .corner_radii(radii())
+        .bg_color(bg)
+        .primary_container_bg(primary)
+        .success(success)
+        .destructive(danger)
+        .corner_radii(if nevoa.is_some() { token_radii(set) } else { radii() })
         // GNOME's interface weight: Regular (was Medium, heavier than GNOME).
         .font(font(&inp.ui_font, FontWeight::Normal))
         .mono_font(font(lume::MONO_FONT, FontWeight::Normal))
         .icon_theme(icons_name);
     let _ = icons;
-    b.secondary_container_bg = Some(rgba(secondary));
+    b.secondary_container_bg = Some(secondary);
     // libcosmic clears EVERY surface of an app (popups and menus too) with the
     // opaque bg_color while it thinks the main window is maximized, which
     // squares off the rounded menus. This only keeps that clear transparent:
@@ -276,6 +384,18 @@ fn gnome_text(theme: Theme, dark: bool) -> Theme {
     serde_json::from_value(value).unwrap_or(theme)
 }
 
+/// What `build` leaves for last: the tokens', or GNOME's text until then.
+fn finished(theme: Theme, inp: &Inputs, dark: bool) -> Theme {
+    let set = lume_tokens::now();
+    if set.nevoa() { dressed(theme, &look::Look::new(set, dark, inp.accent(dark))) } else { gnome_text(theme, dark) }
+}
+
+/// Whose values the themes on disk are, for the stamp: a build with others
+/// writes them again. Empty in `hoje`, whose stamp stays the one there is.
+fn look_stamp() -> String {
+    if lume_tokens::now().nevoa() { format!(" {}", lume_tokens::values::STAMP) } else { String::new() }
+}
+
 fn set_bool_if_changed(cfg: &Config, key: &str, val: bool) -> Result<(), cosmic_config::Error> {
     use cosmic_config::ConfigGet;
     if cfg.get::<bool>(key).ok() == Some(val) {
@@ -314,7 +434,7 @@ fn apply_themes(inp: &Inputs, icon_themes: &[String; 2]) -> Result<(), String> {
         let bcfg = bcfg.map_err(|e| err("builder config", e))?;
         let tcfg = tcfg.map_err(|e| err("theme config", e))?;
         b.write_entry(&bcfg).map_err(|e| err("write builder", e))?;
-        gnome_text(b.build(), dark).write_entry(&tcfg).map_err(|e| err("write theme", e))?;
+        finished(b.build(), inp, dark).write_entry(&tcfg).map_err(|e| err("write theme", e))?;
     }
 
     let tk = Config::new("com.system76.CosmicTk", 1).map_err(|e| err("toolkit config", e))?;
@@ -344,13 +464,33 @@ fn main() {
         println!("{}", inp.accent(inp.dark).hex());
         return;
     }
+    if arg == "--files" {
+        for (name, path) in files::list(lume_tokens::now()) {
+            println!("{name} {path}");
+        }
+        return;
+    }
+    if arg == "--file" {
+        match files::text(lume_tokens::now(), inp.accents, &std::env::args().nth(2).unwrap_or_default()) {
+            Ok(text) => {
+                use std::io::Write;
+                // A pipe that closes halfway is an error too: who reads it
+                // must not take half a file for a whole one.
+                if std::io::stdout().write_all(text.as_bytes()).is_ok() {
+                    return;
+                }
+            }
+            Err(e) => eprintln!("lume-cosmic-theme: {e}"),
+        }
+        std::process::exit(1);
+    }
     // Keep `inp.dark` OUT of the theme-builder stamp so toggling Light <-> Dark
     // never rewrites all ~145 Dark/Light RON files (avoiding an uncoalesced
     // libcosmic inotify + wgpu redraw storm across every open app).
     let stamp_path = format!("{}/.cache/lumeos/cosmic-theme.stamp", home());
     let (dark_icons, dark_mtime) = icon_overlay("dark");
     let (light_icons, light_mtime) = icon_overlay("light");
-    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font);
+    let theme_stamp = format!("v7 {} {} {} {dark_mtime} {light_mtime}{}", inp.accent(true).hex(), inp.accent(false).hex(), inp.ui_font, look_stamp());
     let need_themes = arg == "--force" || std::fs::read_to_string(&stamp_path).ok().as_deref() != Some(theme_stamp.as_str());
 
     if need_themes {
@@ -375,6 +515,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lume_tokens::Color;
+
+    fn inputs(accent: Option<&str>) -> Inputs {
+        Inputs { accents: [true, false].map(|dark| lume_tokens::accent(accent, dark)), dark: true, ui_font: lume::UI_FONT.into() }
+    }
+
+    fn near(a: Srgba, b: Color) -> bool {
+        [(a.red, b.r), (a.green, b.g), (a.blue, b.b), (a.alpha, b.a)].iter().all(|(a, b)| (a - b).abs() < 1.0 / 255.0)
+    }
 
     #[test]
     fn without_a_choice_the_accent_is_the_token_s() {
@@ -383,5 +532,46 @@ mod tests {
             assert_eq!(accents(&none), token);
         }
         assert_eq!(accents(&serde_json::json!({"accent": "#006ECE"})).map(|c| c.hex()), ["#006ECE", "#006ECE"]);
+    }
+
+    /// The COSMIC theme that is written has the tokens' colours, and reads.
+    #[test]
+    fn the_theme_is_the_tokens() {
+        let set = lume_tokens::now();
+        for accent in [None, Some("#FFD60A"), Some("#006ECE")] {
+            let inp = inputs(accent);
+            for dark in [true, false] {
+                let theme = finished(builder(&inp, dark, "x").build(), &inp, dark);
+                if !set.nevoa() {
+                    // Today's: untouched by all this.
+                    let bg = if dark { lume::DARK_BG } else { lume::LIGHT_BG };
+                    assert_eq!(theme.background.base, rgba(bg));
+                    assert_eq!(theme.corner_radii, radii());
+                    continue;
+                }
+                let look = look::Look::new(set, dark, inp.accent(dark));
+                let c = |n: &str| look.color(n).unwrap();
+                for (what, got, want) in [
+                    ("window", theme.background.base, "page"),
+                    ("card", theme.primary.base, "card"),
+                    ("text", theme.background.on, "ink"),
+                    ("text on a card", theme.primary.on, "ink"),
+                    ("a menu's item", theme.background.component.on, "ink"),
+                    ("button", theme.button.base, "solid-base"),
+                    ("button's label", theme.button.on, "ink"),
+                    ("accent", theme.accent_button.base, "accent"),
+                    ("on the accent", theme.accent_button.on, "on-accent"),
+                    ("danger", theme.destructive_button.base, "danger-solid"),
+                    ("on danger", theme.destructive_button.on, "on-danger"),
+                ] {
+                    assert!(near(got, c(want)), "{what}, dark {dark}, {accent:?}: {got:?} is not {want} {:?}", c(want));
+                }
+                assert_eq!(theme.corner_radii.radius_xl, [set.control.radius; 4]);
+                // Written by COSMIC's configuration and read again whole.
+                let text = serde_json::to_string(&theme).unwrap();
+                assert!(serde_json::from_str::<Theme>(&text).is_ok());
+                assert!(!theme.frosted_windows, "no glass is asked for");
+            }
+        }
     }
 }

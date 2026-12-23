@@ -1,0 +1,406 @@
+/* The look of LumeOS on GTK 4 and libadwaita. Not a style sheet yet: a
+   measure in $( ) is a token's, and so is every colour, by the names above
+   (src/look.rs). None is written here by hand. Everything is solid: a blur is
+   the compositor's to draw, and it draws none behind these windows' parts. */
+:root {
+  --accent-bg-color: var(--lume-accent);
+  --accent-fg-color: var(--lume-on-accent);
+  --destructive-bg-color: var(--lume-danger-solid);
+  --destructive-fg-color: var(--lume-on-danger);
+  --destructive-color: var(--lume-danger);
+  --error-bg-color: var(--lume-danger-solid);
+  --error-fg-color: var(--lume-on-danger);
+  --error-color: var(--lume-danger);
+  --success-color: var(--lume-success);
+  --window-bg-color: var(--lume-page);
+  --window-fg-color: var(--lume-ink);
+  --view-bg-color: var(--lume-page);
+  --view-fg-color: var(--lume-ink);
+  --headerbar-bg-color: var(--lume-page);
+  --headerbar-backdrop-color: var(--lume-page);
+  --headerbar-fg-color: var(--lume-ink);
+  --sidebar-bg-color: var(--lume-page);
+  --sidebar-backdrop-color: var(--lume-page);
+  --sidebar-fg-color: var(--lume-ink);
+  --secondary-sidebar-bg-color: var(--lume-page);
+  --secondary-sidebar-backdrop-color: var(--lume-page);
+  --secondary-sidebar-fg-color: var(--lume-ink);
+  --card-bg-color: var(--lume-card);
+  --card-fg-color: var(--lume-ink);
+  --popover-bg-color: var(--lume-page);
+  --popover-fg-color: var(--lume-ink);
+  --dialog-bg-color: var(--lume-page);
+  --dialog-fg-color: var(--lume-ink);
+  --border-color: var(--lume-line);
+  --sidebar-border-color: var(--lume-line);
+  --secondary-sidebar-border-color: var(--lume-line);
+  --card-shade-color: var(--lume-line);
+  --hairline: $(field.edge-w)px;
+}
+
+.dimmed,
+.dim-label,
+headerbar .subtitle,
+windowtitle .subtitle {
+  color: var(--lume-ink-2);
+  opacity: 1;
+}
+
+/* Buttons. A raised one is a plate; those the toolkit draws flat stay flat. */
+button {
+  border-radius: $(control.radius)px;
+}
+button.text-button:not(.flat):not(.link):not(.osd):not(.suggested-action):not(.destructive-action):not(.opaque),
+dropdown:not(.flat) > button,
+combobox:not(.flat) > box > button.combo,
+spinbutton.vertical > button {
+  min-height: $(control.height - 8)px;
+  padding: 4px $(control.pad-x)px;
+  color: var(--lume-ink);
+  background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
+  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow),
+              0 $(control.contact-y)px $(control.contact-blur)px var(--lume-contact);
+}
+button.text-button:not(.flat):not(.link):not(.osd):not(.suggested-action):not(.destructive-action):not(.opaque):hover,
+dropdown:not(.flat) > button:hover,
+combobox:not(.flat) > box > button.combo:hover {
+  background: var(--lume-hover);
+}
+button.text-button:not(.flat):not(.link):not(.osd):not(.suggested-action):not(.destructive-action):not(.opaque):active,
+dropdown:not(.flat) > button:active,
+combobox:not(.flat) > box > button.combo:active {
+  background: var(--lume-pressed);
+  box-shadow: none;
+}
+button.text-button:not(.flat):not(.link):not(.osd):not(.suggested-action):not(.destructive-action):not(.opaque):checked {
+  color: var(--lume-ink);
+  background: var(--lume-chosen);
+  box-shadow: inset 0 0 0 1px var(--lume-chosen-line);
+}
+button.text-button:disabled {
+  box-shadow: none;
+}
+stackswitcher > button.text-button,
+splitbutton > button,
+splitbutton > menubutton > button {
+  box-shadow: none;
+}
+
+button.suggested-action:not(.flat),
+menubutton.suggested-action:not(.flat) > button {
+  color: var(--lume-on-accent);
+  background: linear-gradient(to bottom, var(--lume-accent-top), var(--lume-accent));
+}
+button.suggested-action:not(.flat):hover,
+menubutton.suggested-action:not(.flat) > button:hover {
+  background: var(--lume-accent-hover);
+}
+button.suggested-action:not(.flat):active,
+menubutton.suggested-action:not(.flat) > button:active {
+  background: var(--lume-accent-pressed);
+}
+
+button.destructive-action:not(.flat),
+menubutton.destructive-action:not(.flat) > button {
+  color: var(--lume-on-danger);
+  background: var(--lume-danger-solid);
+}
+button.destructive-action:not(.flat):hover,
+menubutton.destructive-action:not(.flat) > button:hover {
+  background: var(--lume-danger-hover);
+}
+button.destructive-action:not(.flat):active,
+menubutton.destructive-action:not(.flat) > button:active {
+  background: var(--lume-danger-pressed);
+}
+
+button:focus:focus-visible,
+dialog.alert .response-area > button:focus:focus-visible {
+  outline: $(control.focus-w)px solid var(--lume-accent);
+  outline-offset: $(control.focus-gap)px;
+}
+
+/* A window's bar and its buttons: a disc under the pointer, red on the one
+   that closes. */
+headerbar:not(.default-decoration) {
+  min-height: $(window.bar-h)px;
+}
+windowcontrols > button > image {
+  min-width: $(window.disc - 8)px;
+  min-height: $(window.disc - 8)px;
+  background-color: transparent;
+}
+windowcontrols > button:hover > image {
+  background-color: var(--lume-fill-2);
+}
+windowcontrols > button:active > image {
+  background-color: var(--lume-window-pressed);
+}
+windowcontrols > button.close:hover > image {
+  color: var(--lume-on-close);
+  background-color: var(--lume-close-hover);
+}
+windowcontrols > button.close:active > image {
+  color: var(--lume-on-close);
+  background-color: var(--lume-close-pressed);
+}
+
+/* What is typed in. */
+entry,
+spinbutton,
+headerbar:not(.default-decoration) entry,
+headerbar:not(.default-decoration) spinbutton {
+  min-height: $(field.height)px;
+  padding-left: $(field.pad-x)px;
+  padding-right: $(field.pad-x)px;
+}
+entry,
+spinbutton,
+.nautilus-pathbar {
+  border-radius: $(field.radius)px;
+}
+entry:not(.flat):not(:drop(active)),
+spinbutton:not(.flat):not(:drop(active)),
+.nautilus-pathbar {
+  color: var(--lume-ink);
+  background-color: var(--lume-fill);
+  box-shadow: inset 0 0 0 $(field.edge-w)px var(--lume-line);
+}
+entry:focus-within,
+spinbutton:focus-within {
+  outline: $(field.focus-w)px solid var(--lume-accent);
+  outline-offset: $(-1 * field.focus-w)px;
+}
+row.spin spinbutton,
+row.entry entry {
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+text > selection {
+  color: var(--lume-on-accent);
+  background-color: var(--lume-accent);
+}
+
+/* The switch: a small round knob in a ring while off, a larger one on the
+   accent when on. */
+switch {
+  min-width: $(switch.w)px;
+  min-height: $(switch.h)px;
+  padding: 0;
+  color: var(--lume-ink);
+  background: var(--lume-fill-2);
+  box-shadow: inset 0 0 0 $(switch.edge-w)px var(--lume-ink-3);
+}
+switch > slider,
+switch:hover > slider,
+switch:active > slider {
+  min-width: $(switch.knob-off)px;
+  min-height: $(switch.knob-off)px;
+  margin: $(switch.h - switch.knob-off / 2)px;
+  background: var(--lume-ink-3);
+  box-shadow: none;
+}
+switch:checked,
+switch:checked:hover,
+switch:checked:active {
+  background: linear-gradient(to bottom, var(--lume-accent-top), var(--lume-accent));
+  box-shadow: none;
+}
+switch:checked > slider,
+switch:checked:hover > slider,
+switch:checked:active > slider {
+  min-width: $(switch.knob)px;
+  min-height: $(switch.knob)px;
+  margin: $(switch.h - switch.knob / 2)px;
+  background: var(--lume-on-accent);
+}
+
+check,
+radio,
+check:not(:checked):not(:indeterminate),
+radio:not(:checked):not(:indeterminate),
+check:not(:checked):not(:indeterminate):hover,
+radio:not(:checked):not(:indeterminate):hover {
+  background-color: var(--lume-fill);
+  box-shadow: inset 0 0 0 $(switch.edge-w)px var(--lume-ink-3);
+}
+check:checked,
+check:indeterminate,
+radio:checked,
+radio:indeterminate {
+  color: var(--lume-on-accent);
+  background: linear-gradient(to bottom, var(--lume-accent-top), var(--lume-accent));
+  box-shadow: none;
+}
+
+/* The slider is filled in the ink, not in the accent; progress, in the accent. */
+scale > trough {
+  min-height: $(slider.track)px;
+  min-width: $(slider.track)px;
+  background-color: var(--lume-fill-2);
+}
+scale > trough > highlight {
+  min-height: $(slider.track)px;
+  min-width: $(slider.track)px;
+  background-color: var(--lume-ink);
+}
+scale > trough > slider {
+  min-width: $(slider.knob)px;
+  min-height: $(slider.knob)px;
+  background: linear-gradient(to bottom, var(--lume-knob-top), var(--lume-knob-base));
+  box-shadow: 0 0 0 1px var(--lume-line),
+              0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow);
+}
+progressbar > trough,
+levelbar > trough > block.empty {
+  background-color: var(--lume-fill-2);
+}
+progressbar > trough > progress {
+  background-color: var(--lume-accent);
+}
+
+/* Lists, cards and what is chosen in them. */
+.card,
+list.boxed-list,
+list.content {
+  border-radius: $(card.radius)px;
+}
+list.boxed-list > row:first-child,
+list.content > row:first-child {
+  border-top-left-radius: $(card.radius)px;
+  border-top-right-radius: $(card.radius)px;
+}
+list.boxed-list > row:last-child,
+list.content > row:last-child {
+  border-bottom-left-radius: $(card.radius)px;
+  border-bottom-right-radius: $(card.radius)px;
+}
+row:selected {
+  color: var(--lume-ink);
+  background-color: var(--lume-chosen);
+}
+.navigation-sidebar > row,
+.navigation-sidebar > child,
+.navigation-sidebar > flowboxchild {
+  border-radius: $(selection.radius)px;
+}
+.navigation-sidebar > row:selected,
+.navigation-sidebar > row:selected:hover,
+.navigation-sidebar > child:selected,
+.navigation-sidebar > flowboxchild:selected {
+  color: var(--lume-ink);
+  background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
+  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow),
+              0 $(control.contact-y)px $(control.contact-blur)px var(--lume-contact);
+}
+.navigation-sidebar > row:selected:backdrop,
+.navigation-sidebar > child:selected:backdrop,
+.navigation-sidebar > flowboxchild:selected:backdrop {
+  background: var(--lume-fill);
+  box-shadow: none;
+}
+placessidebar .navigation-sidebar > row > revealer > box > image:first-child {
+  color: var(--lume-ink-2);
+}
+window.nautilus-window .sidebar-pane,
+window.nautilus-window .sidebar-pane:backdrop {
+  background-color: var(--lume-page);
+}
+
+/* Segmented controls and tabs. */
+toggle-group {
+  padding: $(segmented.inset)px;
+  border-radius: $(segmented.radius)px;
+  background: var(--lume-fill-2);
+  box-shadow: none;
+}
+toggle-group.flat {
+  background: none;
+}
+toggle-group > toggle {
+  min-height: $(segmented.height - segmented.inset - segmented.inset - 4)px;
+  border-radius: $(segmented.thumb-radius)px;
+  color: var(--lume-ink-2);
+}
+toggle-group > toggle:checked {
+  color: var(--lume-ink);
+  background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
+  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow),
+              0 $(control.contact-y)px $(control.contact-blur)px var(--lume-contact);
+}
+tabbar tab,
+tabbar tabbox > tabboxchild,
+window.window tabbar tab,
+window.window tabbar tabbox > tabboxchild {
+  border-radius: $(tab.radius)px;
+}
+tabbar tab {
+  min-height: $(tab.height - 4)px;
+}
+tabbar tab:selected,
+window.window tabbar tab:selected {
+  color: var(--lume-ink);
+  background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
+  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow);
+}
+
+/* Menus, popovers and dialogs. */
+popover:not(.touch-selection):not(.magnifier) > contents {
+  border-radius: $(menu.radius)px;
+  color: var(--lume-ink);
+  background-color: var(--lume-page);
+  box-shadow: 0 0 0 1px var(--lume-solid-line), 0 2px 14px 3px var(--lume-contact);
+  backdrop-filter: none;
+}
+popover:not(.touch-selection):not(.magnifier) > arrow {
+  background-color: var(--lume-page);
+  border-color: var(--lume-solid-line);
+}
+popover.menu > contents > stack > box,
+popover.menu > contents > scrolledwindow > viewport > stack > box {
+  padding: $(menu.pad)px;
+}
+popover.menu modelbutton,
+popover.menu list > row {
+  min-height: $(menu.row-h)px;
+}
+popover.menu modelbutton,
+popover.menu list > row,
+popover.menu listview > row {
+  border-radius: $(menu.row-radius)px;
+}
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+popover.menu listview > row:hover {
+  background: linear-gradient(to bottom, var(--lume-top), var(--lume-base));
+  box-shadow: 0 $(control.shadow-y)px $(control.shadow-blur)px var(--lume-shadow);
+}
+popover.menu modelbutton:active,
+popover.menu listview > row:active {
+  background: var(--lume-pressed);
+  box-shadow: none;
+}
+floating-sheet > sheet,
+dialog.alert.floating sheet > widget > widget > windowhandle {
+  border-radius: $(dialog.radius)px;
+}
+floating-sheet > sheet {
+  outline: 1px solid var(--lume-line);
+  outline-offset: -1px;
+}
+dialog.alert .response-area > button {
+  min-height: $(control.height - 10)px;
+  border-radius: $(control.radius)px;
+}
+toast {
+  color: var(--lume-ink);
+  background: var(--lume-page);
+  box-shadow: 0 0 0 1px var(--lume-solid-line), 0 2px 14px 3px var(--lume-contact);
+}
+
+/* A window asks for no glass: what it draws is solid. */
+window.nautilus-window,
+window.background.csd.transparent {
+  backdrop-filter: none;
+}

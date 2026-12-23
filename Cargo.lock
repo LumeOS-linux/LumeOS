@@ -5616,7 +5616,9 @@ dependencies = [
  "base64 0.22.1",
  "cosmic-config",
  "cosmic-theme",
+ "libcosmic",
  "lume-tokens",
+ "lume-ui",
  "serde_json",
 ]
 
