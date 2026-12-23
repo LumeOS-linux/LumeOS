@@ -6634,7 +6634,9 @@ pub(crate) mod tests {
                     asks_for(&shared, "fecha a aba sem salvar").await;
                     assert_eq!(close().await.err(), None);
                     let sent = desk.lock().unwrap().sent.len();
-                    assert!(close().await.unwrap_err().contains("closes something"));
+                    let (done, cards) = tokio::join!(close(), user(&mut hud, vec![(false, nothing())]));
+                    assert_eq!(done.err().as_deref(), Some(confirm::SAID_NO));
+                    assert!(cards[0].line().ends_with("O que não foi salvo se perde."), "{}", cards[0].line());
                     assert_eq!(desk.lock().unwrap().sent.len(), sent);
                     asks_for(&shared, "fecha tudo sem salvar").await;
                     assert_eq!((close().await.err(), close().await.err()), (None, None));
