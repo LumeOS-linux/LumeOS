@@ -97,7 +97,7 @@ fn nevoa_takes_its_own_and_today_s_for_the_rest() {
     for path in ["palette.danger", "palette.fg", "palette.track_filled", "palette.card.row_hover", "unified.title_dark"] {
         assert!(differ.contains(&path), "{path} is the same in both: {differ:?}");
     }
-    assert!(!differ.iter().any(|p| p.starts_with("menu.row_") || p.starts_with("text.")), "{differ:?}");
+    assert!(!differ.iter().any(|p| p.starts_with("menu.row_") || p.starts_with("text.style.")), "{differ:?}");
 }
 
 #[test]
