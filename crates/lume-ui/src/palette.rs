@@ -1532,14 +1532,15 @@ impl Palette {
     }
 
     /// The check of what is chosen, in a menu or in a list: the accent, at
-    /// [`SEEN`] at rest and on what is under the pointer, in one colour.
+    /// [`SEEN`] at rest, on what is under the pointer and on the plate of the
+    /// row that is the chosen one, in one colour.
     pub fn mark(&self) -> Color {
         let c = &self.control;
         match self.place {
             // A page's, and `hoje`'s.
             Place::Solid => self.accent_text(),
-            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base, c.row_on_pressed], SEEN, false),
-            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
+            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base, c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
+            Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.row_on, c.row_on_hover, c.row_on_pressed], SEEN, false),
         }
     }
 
@@ -1914,6 +1915,9 @@ mod popup_material {
                         ("danger soft", p.on_soft(p.danger, c.danger_soft), page.danger, c.danger_soft, READS),
                         ("mark", p.mark(), accent, none, SEEN),
                         ("focus", p.focus_ink(), accent, none, SEEN),
+                        ("mark on the chosen", p.mark(), accent, c.row_on, SEEN),
+                        ("mark on it pointed", p.mark(), accent, c.row_on_hover, SEEN),
+                        ("mark on it pressed", p.mark(), accent, c.row_on_pressed, SEEN),
                         ("a menu's row", p.fg, page.fg, p.menu_veils(&set)[0], READS),
                         ("the same pressed", p.fg, page.fg, p.menu_veils(&set)[1], READS),
                         ("a chosen row", p.fg, page.fg, c.row_on, READS),
@@ -1933,6 +1937,25 @@ mod popup_material {
                         // card at 0.7 it is what there is, 3.86.
                         assert!(now >= least || (ink == p.fg && opacity < 0.86 && now >= 3.8), "{at}");
                         assert!(what != "danger soft" || ink != p.fg || opacity < 0.86, "still red: {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same on a page and on a card of it, with nothing seen through.
+    #[test]
+    fn in_nevoa_the_mark_is_seen_on_the_chosen_row_of_a_page() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [false, true] {
+            for accent in [plain(set.palette.accent.get(dark)), Color::from_rgb8(0x00, 0x6E, 0xCE)] {
+                let p = Palette::of(&set, dark, accent, 1.0, false);
+                let (c, page) = (&p.control, p.sheet.solid);
+                for ground in [page, over(page, p.sheet.card_solid, p.sheet.card_solid.a)] {
+                    for (what, plate) in [("chosen", c.row_on), ("pointed", c.row_on_hover), ("pressed", c.row_on_pressed)] {
+                        let seen = contrast(p.mark(), over(ground, plate, plate.a));
+                        println!("MARK dark {dark} {accent:?} {what}: {seen:.2}");
+                        assert!(seen >= SEEN, "dark {dark} {accent:?} {what}: {seen:.2}");
                     }
                 }
             }
