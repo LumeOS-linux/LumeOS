@@ -6,13 +6,17 @@
 # Pulls in `lume-comp` (built separately against host SONAMEs such as
 # libdisplay-info.so) along with the complete LumeOS shell, native apps,
 # XDG portals, MIME defaults, systemd user units & presets, Polkit update
-# action, tmpfiles.d greeter cache rules, default wallpaper, fonts, theming
-# stack, and greetd greeter template.
+# action, tmpfiles.d greeter cache rules, default wallpaper, fonts and theming
+# stack.
+#
+# The login screen is not set up from here: it needs its PAM services, its
+# rescue units and a lume-comp of its own, which only
+# scripts/greeter/install-greeter.sh installs.
 
 pkgname=lumeos-desktop
 pkgver=0.1.0.r0.g0000000
 pkgrel=1
-pkgdesc="Standalone native Rust Wayland desktop environment (lume-comp + LumeOS shell, apps, portals & greetd greeter)"
+pkgdesc="Standalone native Rust Wayland desktop environment (lume-comp + LumeOS shell, apps & portals)"
 arch=('x86_64')
 _repo="${LUMEOS_REPO:-LumeOS-linux/LumeOS}"
 url="https://github.com/${_repo}"
@@ -240,7 +244,6 @@ package() {
     "${sharedir}/xdg-desktop-portal/portals" \
     "${sharedir}/wayland-sessions" \
     "${scriptsdir}" \
-    "${sharedir}/lumeos/greeter" \
     "${pkgdir}/etc/xdg/xdg-desktop-portal" \
     "${unitdir}" \
     "${presetdir}" \
@@ -272,7 +275,6 @@ package() {
   for b in "${_core_bin_scripts[@]}"; do
     install -Dm755 "scripts/${b}" "${bindir}/${b}"
   done
-  install -Dm755 scripts/greeter/lume-greeter-session "${bindir}/lume-greeter-session"
 
   for b in "${_optional_bin_scripts[@]}"; do
     if [[ -f "scripts/${b}" ]]; then
@@ -362,10 +364,8 @@ d /var/cache/lume-greeter/state 0750 greeter greeter -
 EOF
   chmod 644 "${tmpfilesdir}/lume-greeter.conf"
 
-  # 10. Bundled default wallpaper & packaged greetd config template
-  #     Note: /etc/greetd/config.toml is owned by greetd and never overwritten here.
+  # 10. Bundled default wallpaper
   install -Dm644 assets/wallpapers/lume-default.jpg "${sharedir}/lumeos/wallpaper.jpg"
-  _install_rewritten scripts/greeter/config.toml "${sharedir}/lumeos/greeter/greetd.config.toml" 644
 
   # 11. System Kvantum theme & static reference theme configs (omit install-themes.sh & C++ sources)
   if [[ -d themes/Kvantum/KvLibadwaita ]]; then
