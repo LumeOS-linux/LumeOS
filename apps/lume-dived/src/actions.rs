@@ -27,7 +27,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::brake::{Action, Brake, Touch};
 use crate::capture::{CapturedFrame, Sight, picture_of_now};
-use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, input_target, shifted, remap_point, refresh_windows, task_gen};
+use crate::daemon::{CHECK_BEFORE_ENTER, DIVE_OFF, NO_FRONT, hands_off, STOPPED, FRONT_CHANGED, LOOK_AGAIN, NotSent, PICTURE_OLD, Pinned, RESIZED, SharedState, Went, as_task, dispatch, input_target, shifted, remap_point, refresh_windows, task_gen};
 use crate::confirm::{self, Setting, Subject};
 use crate::glide::{self, Pace, Reach};
 use crate::proof::{self, Fate};
@@ -2150,6 +2150,21 @@ pub const UNKNOWN_TARGET: &str = "a click where the window does not say what is 
 /// away by a button, or closed, when the program may still ask.
 pub(crate) const THROWN: &str = "what was not saved was thrown away";
 pub(crate) const CLOSED: &str = "what was not saved was closed";
+/// The same once a model pressed Ctrl+W because the user asked to close that.
+const TAB_CLOSED: &str = "Ctrl+W went out as it was asked for";
+
+/// Whether these keys of a model only close what the user asked to close: Ctrl+W, once in a request, in the window that
+/// was in front when they asked, by the rule for closing a window. What may lose a text, or may be a terminal, is asked
+/// about.
+async fn closes_as_asked(shared: &Arc<Mutex<SharedState>>, client: &SceneClient, front: &WmWindow, scene: &Scene, keys: &[String]) -> bool {
+    let asked_for = {
+        let st = shared.lock().await;
+        let here = st.asked_in.as_deref() == Some(front.id.as_str());
+        here && risk::is_window_asked_for(&st.asked, &front.app_id, &front.title, here) && !st.turn_guard.told.iter().any(|told| told == TAB_CLOSED)
+    };
+    let quiet = has_letter(keys, "w") && !risk::is_unsaved(&front.title) && hands_off(front).is_none();
+    asked_for && quiet && matches!(may_be_terminal(client, scene, scene.focused_field()).await, Ok(false))
+}
 
 /// The click by the picture, in a window that has a tree. It always asks, and one yes is for one click. What the model
 /// calls the target can only make the question graver.
@@ -2391,6 +2406,9 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
     if let Some(keys) = closing {
         if ops.len() > 1 {
             return Err(ONE_AT_A_TIME.into());
+        }
+        if closes_as_asked(shared, &client, front, &scene, keys).await {
+            return Ok(Found { asks: None, told: vec![TAB_CLOSED.into()] });
         }
         let at = Setting { keys: Some(keys), ..Setting::new(Kind::Close, front, &scene) };
         return Ok(Found { asks: Some(confirm::subject(&client, at).await?), ..Found::default() });
@@ -5942,6 +5960,64 @@ pub(crate) mod tests {
                     let (done, asked) = tokio::join!(as_task(&shared, dispatch_ops(&shared, &close)), user(&mut hud, vec![(false, nothing())]));
                     assert_eq!((done, asked[0].line().as_str()), (Err(confirm::SAID_NO.into()), "Aperto ctrl+w e fecho «Cadastro»?"));
                     assert!(desk.lock().unwrap().sent.is_empty());
+                });
+            }
+
+            #[test]
+            fn a_model_closes_the_tab_as_it_was_asked_for() {
+                let hidden = Widget { about: &[("tag", "textarea"), ("class", "xterm-helper-textarea")], ..widget("", ENTRY, "") };
+                let desk = Desk { unlisted: Some(1), ..Desk::new(None, vec![widget("Próximo", BUTTON, ""), hidden]) };
+                on("asked::a_model_closes_the_tab_as_it_was_asked_for", desk, async |shared, desk| {
+                    let mut hud = hud(&shared).await;
+                    let mut press = async |keys: &[&str]| {
+                        later(&shared).await;
+                        let before = desk.lock().unwrap().sent.len();
+                        let steps = [json!({ "type": "key_combo", "keys": keys })];
+                        let mut step = Box::pin(run_at(&shared, &steps));
+                        let came = tokio::select! {
+                            _ = &mut step => false,
+                            question = hud.recv() => {
+                                question.unwrap().1.send(false).unwrap();
+                                step.await;
+                                true
+                            }
+                        };
+                        (desk.lock().unwrap().sent.len() > before, came)
+                    };
+                    const GOES: (bool, bool) = (true, false);
+                    const ASKS: (bool, bool) = (false, true);
+                    const W: &[&str] = &["ctrl", "w"];
+                    // without any one of these it is asked about as ever
+                    for (asked, title, there, focus, keys, what) in [
+                        ("fecha a aba", "ata.md - Editor", true, None, W, GOES),
+                        ("fecha o editor", "ata.md - Editor", true, None, W, GOES),
+                        ("fecha a aba da ata", "ata.md - Editor", true, None, W, GOES),
+                        ("vê o que tem aqui", "ata.md - Editor", true, None, W, ASKS),
+                        ("fecha a aba das contas", "ata.md - Editor", true, None, W, ASKS),
+                        ("não fecha a aba", "ata.md - Editor", true, None, W, ASKS),
+                        ("fecha a aba", "ata.md - Editor", false, None, W, ASKS),
+                        ("fecha a aba", "*ata.md - Editor", true, None, W, ASKS),
+                        ("fecha a aba", "ata.md - Editor", true, Some(1), W, ASKS),
+                        ("fecha a aba", "ata.md - Editor", true, None, &["ctrl", "q"], ASKS),
+                        ("fecha a aba", "ata.md - Editor", true, None, &["alt", "F4"], ASKS),
+                    ] {
+                        {
+                            let mut desk = desk.lock().unwrap();
+                            (desk.title, desk.focus) = (title, focus);
+                        }
+                        asks_for(&shared, asked).await;
+                        if !there {
+                            shared.lock().await.asked_in = Some("2".into());
+                        }
+                        assert_eq!(press(keys).await, what, "{asked} | {title} | {there} {focus:?} {keys:?}");
+                    }
+                    // once in a request
+                    {
+                        let mut desk = desk.lock().unwrap();
+                        (desk.title, desk.focus) = ("ata.md - Editor", None);
+                    }
+                    asks_for(&shared, "fecha a aba").await;
+                    assert_eq!((press(W).await, press(W).await), (GOES, ASKS));
                 });
             }
 
