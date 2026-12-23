@@ -512,6 +512,9 @@ impl Bar {
             l.fg_subtle = bar.ink_2;
             if let Some(b) = self.backing() {
                 l.fg_subtle = surfaces::kit::no_fainter(bar.ink_2, b.text);
+                // A pill with a plate of its own (what plays, a recording) is
+                // on the bar's: the theme's could be as light as the ink.
+                (l.pill, l.hover) = (b.ws_on, b.hover);
                 let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
                 (bar.on, bar.hover, bar.ws_on) = (b.on, b.hover, b.ws_on);
             }

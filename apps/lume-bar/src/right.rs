@@ -651,7 +651,8 @@ impl Topbar {
             text("Transcribing…")
                 .size(lume_ui::text::px(crate::FONT_PX))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle)),
+                // Its plate is measured for the ink alone.
+                .class(cosmic::style::Text::Color(if kit::nevoa() { look.fg } else { look.fg_subtle })),
         ]
         .spacing(7)
         .align_y(Alignment::Center);
