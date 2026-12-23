@@ -17,6 +17,8 @@ GTK (GTK3 / GTK4 / libadwaita) and Qt (Kvantum / qt6ct) styling for LumeOS, shar
 
 Theme switching (`toggle-theme`) and accent synchronization (`lume-accent-sync`) live in `../scripts/`, and their user systemd units live in `../systemd/`.
 
+The files here are today's look. The one of the `nevoa` tokens is not written by hand: `lume-cosmic-theme --files` lists what it generates (templates in `../apps/lume-cosmic-theme/src/`, the drawing of `Kvantum/KvLibadwaita` recoloured), and `lume-accent-sync` writes it over these. `gtk-4.0/gtk.css` imports `accent.css` last for that.
+
 ## Install
 
 ```sh
