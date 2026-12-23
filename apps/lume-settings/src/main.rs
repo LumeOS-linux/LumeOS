@@ -174,7 +174,6 @@ enum Message {
     CloseRequested(window::Id),
     Key(Key, Modifiers),
     Page(PageMsg),
-    /// What had the keyboard when a sheet opened.
     Instance(Request),
     StoreChanged,
     /// The shell's look changed (light/dark, accent): lume_ui::theme.
@@ -217,7 +216,6 @@ struct App {
     /// Mirrors `pages::shortcuts::Page`'s active key-recording target so Escape
     /// cancels recording instead of dismissing a modal or closing Settings.
     shortcut_recording: Option<String>,
-    /// See `sheet_focus`.
     ctx: Ctx,
     pages: Pages,
     section: Section,
