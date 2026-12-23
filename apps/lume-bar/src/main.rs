@@ -510,7 +510,7 @@ impl Bar {
             l.fg_subtle = bar.ink_2;
             if let Some(b) = self.backing() {
                 let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
-                (bar.on, bar.hover) = (b.on, b.hover);
+                (bar.on, bar.hover, bar.ws_on) = (b.on, b.hover, b.ws_on);
             }
             l
         } else {

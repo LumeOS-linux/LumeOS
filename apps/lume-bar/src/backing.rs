@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the bar writes on in the `Transparent` style of the new look: the
-//! wallpaper, a flat veil over it, and the plate of an open item. Whatever the
-//! wallpaper, what the bar writes reads at [`READS`].
+//! wallpaper, a flat veil over it, and the plate of an item. Whatever the
+//! wallpaper, the bar's ink reads at [`READS`]. What is fainter by design (its
+//! second ink, a desk at rest) is not held to it.
 //!
 //! No blur and nothing measured on screen: the picture is read from its file,
 //! once, and the veil is as strong as its worst part under the text needs.
@@ -148,9 +149,11 @@ pub struct Backing {
     /// In light ink.
     pub light: bool,
     pub veil: Veil,
-    /// The plate of an item with its card open, and of one under the pointer.
+    /// The plate of an item with its card open, of one under the pointer, and
+    /// of the desk in use.
     pub on: Color,
     pub hover: Color,
+    pub ws_on: Color,
 }
 
 impl Ask {
@@ -177,7 +180,7 @@ impl Ask {
             let reads = contrast(c.ink, mix(under, Color { a: 1.0, ..p }, p.a)) >= READS;
             if reads { p } else { Color { a: p.a, ..c.veil } }
         };
-        Backing { light, veil, on: plate(c.on), hover: plate(c.hover) }
+        Backing { light, veil, on: plate(c.on), hover: plate(c.hover), ws_on: plate(c.ws_on) }
     }
 }
 
@@ -200,7 +203,9 @@ mod tests {
         for s in seen {
             let under = veiled(color(*s), c, b.veil.under_text());
             let on = |p: Color| mix(under, Color { a: 1.0, ..p }, p.a);
-            for (state, ground) in [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover))] {
+            for (state, ground) in
+                [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover)), ("the desk in use", on(b.ws_on))]
+            {
                 let r = contrast(c.ink, ground);
                 assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
             }
@@ -265,7 +270,8 @@ mod tests {
         for (v, light) in [(20, true), (240, false)] {
             let b = ask(Some(Hard::flat([v; 3]))).answer(&bar(), !light);
             assert_eq!((b.light, b.veil), (light, Veil::drawn(tokens::now().bar.veil_opacity)));
-            assert_eq!((b.on, b.hover), (bar().get(light).on, bar().get(light).hover));
+            let own = bar().get(light);
+            assert_eq!((b.on, b.hover, b.ws_on), (own.on, own.hover, own.ws_on));
             assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, Veil::drawn(0.0));
         }
     }
