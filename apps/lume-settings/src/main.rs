@@ -54,6 +54,8 @@ const APP_ID: &str = "org.lumeos.Settings";
 /// matches docs/settings-lume.html), subtle 1px vertical divider, 28 px search.
 const SIDEBAR_INSET: f32 = 0.0;
 const SIDEBAR_W: f32 = 248.0;
+/// Back and forward in the new look's bar, as in Files.
+const NAV_BTN: f32 = 30.0;
 /// Around the page, in the new look.
 const PAGE_PAD: f32 = 26.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
@@ -927,6 +929,7 @@ impl App {
     fn framed(&self) -> Element<'_, Message> {
         use lume_ui::lights::{self, Light};
         use lume_ui::shell::window::{self as frame, Event as Bar};
+        use iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         use lume_ui::symbol::{sym, symbol};
         let p = self.ctx.look.palette;
         // What is written on the bar; the bar and the page make their own.
@@ -934,7 +937,7 @@ impl App {
         let t = lume_ui::tokens::now();
         let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
             let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
-            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(t.control.height);
+            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(NAV_BTN);
             if !on {
                 return glyph.into();
             }
@@ -951,6 +954,7 @@ impl App {
         let name = |section: Section, color: Color, strong: bool| {
             lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
                 .wrapping(iced::widget::text::Wrapping::None)
+                .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
                 .class(cosmic::style::Text::Color(color))
         };
         let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);

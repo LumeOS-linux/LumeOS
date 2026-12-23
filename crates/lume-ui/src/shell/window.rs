@@ -160,6 +160,9 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         let (t, p, on) = (&set.window, self.palette, self.on);
         if let Some((arrows, title_x)) = self.nav {
             let arrows = if set.nevoa() {
+                // A press on one that leads nowhere is not one on the bar:
+                // two of them would maximize the window.
+                let arrows = cosmic::iced::widget::opaque(arrows);
                 // As wide as the wider of the two: the arrows, and what is
                 // left up to the title.
                 let up_to = title_at(title_x, 0.0) - title_at(0.0, 0.0);
