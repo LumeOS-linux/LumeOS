@@ -1028,7 +1028,8 @@ impl Page {
             )
             .into(),
         ])
-        .spacing(2);
+        .spacing(if new { 1 } else { 2 });
+        let preview_radius = if new { lume_ui::tokens::now().control.radius } else { RADIUS_TOOLBAR };
         let text_size_row = widget::row::with_children(vec![
             widget::container(text_size_left).width(Length::Fill).into(),
             widget::container(slider(TEXT_SIZE_MIN..=TEXT_SIZE_MAX, text_px, TEXT_SIZE_STEP, Msg::TextSize, None, look))
@@ -1045,6 +1046,7 @@ impl Page {
             Color::from_rgba(0.059, 0.090, 0.165, 0.035)
         };
         let preview_edge = look.card_edge;
+        let (preview_bg, preview_line) = if new { (look.palette.control.fill, 0.0) } else { (preview_bg, 1.0) };
         let preview_strip = widget::container(
             widget::column::with_children(vec![
                 lume_ui::text::headline("Headline — Quick brown fox")
@@ -1064,7 +1066,7 @@ impl Page {
         .width(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
             background: Some(Background::Color(preview_bg)),
-            border: Border { radius: RADIUS_TOOLBAR.into(), width: 1.0, color: preview_edge },
+            border: Border { radius: preview_radius.into(), width: preview_line, color: preview_edge },
             ..Default::default()
         })));
 
@@ -1110,14 +1112,11 @@ impl Page {
             ("gtk_animations", "GTK apps", "In-app animations of GTK / GNOME programs"),
         ];
         // Its own card: 14 px margins, rows 12 apart (the divider in the gap).
-        let animations = crate::widgets::card_spaced(
-            anim.into_iter()
-                .map(|(key, title, sub)| switch_row(title, Some(sub.into()), store.bool(key, true), move |on| Msg::Animations(key, on), look))
-                .collect(),
-            14.0,
-            12.0,
-            look,
-        );
+        let rows = anim
+            .into_iter()
+            .map(|(key, title, sub)| switch_row(title, Some(sub.into()), store.bool(key, true), move |on| Msg::Animations(key, on), look))
+            .collect();
+        let animations = if new { card(rows, look) } else { crate::widgets::card_spaced(rows, 14.0, 12.0, look) };
 
         page(vec![
             crate::widgets::group_flush("Theme", color, look),

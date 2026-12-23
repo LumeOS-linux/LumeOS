@@ -692,6 +692,9 @@ impl Page {
         let pinned = ctx.store.strings(mt::PINNED_APPS_KEY);
         let candidates = mt::pin_candidates(&pinned, &self.state.open_classes);
         let n = candidates.len();
+        // The new look's are rows as any other, the words over them the first.
+        let new = crate::widgets::nevoa();
+        let mut pin_rows: Vec<Element<'a, Msg>> = Vec::with_capacity(n + 1);
         let mut pin_col = widget::column::with_capacity(n * 2 + 1).push(
             widget::container(text::<Msg>(
                 "These apps open floating and stay visible on every workspace of their monitor. Super+Y pins or unpins the focused window.",
@@ -701,6 +704,17 @@ impl Page {
             ))
             .padding([0, 0, 4, 0]),
         );
+        if new {
+            pin_rows.push(
+                text::<Msg>(
+                    "These apps open floating and stay visible on every workspace of their monitor. Super+Y pins or unpins the focused window.",
+                    crate::widgets::FONT_SUB,
+                    look.fg_subtle,
+                    Weight::Normal,
+                )
+                .into(),
+            );
+        }
         for (i, cls) in candidates.into_iter().enumerate() {
             let is_pinned = pinned.iter().any(|p| p == &cls);
             let cls_for_switch = cls.clone();
@@ -715,6 +729,10 @@ impl Page {
             ])
             .spacing(12)
             .align_y(Alignment::Center);
+            if new {
+                pin_rows.push(widget::mouse_area(item).on_press(Msg::SetPinned(cls_for_row, !is_pinned)).into());
+                continue;
+            }
             let bottom = if i + 1 < n { 8 } else { 0 };
             pin_col = pin_col.push(
                 widget::mouse_area(widget::container(item).padding([8, 0, bottom, 0]).width(Length::Fill))
@@ -724,7 +742,7 @@ impl Page {
                 pin_col = pin_col.push(fill(look.row_divider, Length::Fill, 1));
             }
         }
-        let pin_card = crate::widgets::card_pad(pin_col.width(Length::Fill), 14.0, look);
+        let pin_card = if new { card(pin_rows, look) } else { crate::widgets::card_pad(pin_col.width(Length::Fill), 14.0, look) };
 
         // ---- SCRATCHPAD
         let dim_stepper = stepper(

@@ -226,6 +226,8 @@ fn unpremultiply(rgba: &mut [u8]) {
 pub struct Palette {
     pub dark: bool,
     pub accent: Color,
+    /// The accent as an ink on the card: a dark one is lost on a dark card.
+    pub accent_ink: Color,
     pub fg: Color,
     pub fg_subtle: Color,
     pub card: Color,
@@ -241,6 +243,7 @@ impl Palette {
         Self {
             dark: look.dark,
             accent: look.accent,
+            accent_ink: look.palette.on_soft(look.accent, look.card_bg),
             fg: look.fg,
             fg_subtle: look.fg_subtle,
             card: look.card_bg,
@@ -628,7 +631,7 @@ fn name_plates(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, s
     }
     frame.fill(&rr(x, y, w, h, h / 2.0), pal.card);
     let mid = y + h / 2.0;
-    label(frame, &num, Point::new(x + 7.0, mid), 11.0, pal.accent, Weight::Semibold, Horizontal::Left);
+    label(frame, &num, Point::new(x + 7.0, mid), 11.0, pal.accent_ink, Weight::Semibold, Horizontal::Left);
     label(frame, s.label, Point::new(x + 12.0 + num_w, mid), 11.0, pal.fg, Weight::Semibold, Horizontal::Left);
     let Some(sub) = s.sub else { return };
     let w = text_w(sub, 10.0, Weight::Normal) + 15.0;
