@@ -44,8 +44,28 @@ struct Sent {
     to: f64,
     /// How many frames there had been.
     frames: u64,
-    /// Past the last frame there is none to come: it is not waited for forever.
-    until: Instant,
+    until: Until,
+}
+
+/// Past the last frame there is none to come: it is not waited for forever.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Until {
+    at: Instant,
+    /// It is, or goes back from, a step forward: that may be past the end.
+    forward: bool,
+}
+
+impl Until {
+    fn new(now: Instant, forward: bool) -> Self {
+        Until { at: now + WAIT, forward }
+    }
+
+    /// For a step back from what is waited for until `self`. One seek ends the
+    /// other, so that with the key held none may arrive for long: the wait
+    /// starts over with each, or it would go on from the frame of long ago.
+    fn back(self, now: Instant) -> Self {
+        if self.forward { self } else { Until::new(now, false) }
+    }
 }
 
 /// How long the frame of a seek or a step is waited for.
@@ -132,7 +152,7 @@ impl Media {
         self.video.pipeline().query_position::<gst::ClockTime>().map(|at| Duration::from(at).as_secs_f64())
     }
 
-    fn send(&mut self, to: f64, until: Instant) {
+    fn send(&mut self, to: f64, until: Until) {
         self.at.set(to);
         self.sent = Some(Sent { to, frames: self.video.frames(), until });
     }
@@ -146,7 +166,7 @@ impl Media {
         }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
         match self.video.seek(to, exact) {
-            Ok(()) => self.send(to.as_secs_f64(), Instant::now() + WAIT),
+            Ok(()) => self.send(to.as_secs_f64(), Until::new(Instant::now(), false)),
             Err(err) => log::warn!("seek to {secs:.2}s failed: {err}"),
         }
     }
@@ -216,7 +236,7 @@ impl Media {
         if !self.video.eos() {
             let to = self.seen().0 + self.frame();
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
-            self.send(to.min(self.duration()), Instant::now() + WAIT);
+            self.send(to.min(self.duration()), Until::new(Instant::now(), true));
         }
     }
 
@@ -227,8 +247,7 @@ impl Media {
         }
         self.set_paused(true);
         let (middle, start) = self.seen();
-        // From a place that is still waited for, that wait goes on.
-        let until = self.on_its_way().and(self.sent.as_ref()).map(|sent| sent.until);
+        let until = self.on_its_way().and(self.sent.as_ref()).map(|sent| sent.until.back(Instant::now()));
         let cut = self.sent.as_ref().map(|sent| sent.to);
         self.seek(step_from(middle, self.frame(), start, cut), true);
         if let (Some(until), Some(sent)) = (until, &mut self.sent) {
@@ -240,7 +259,7 @@ impl Media {
     fn on_its_way(&self) -> Option<f64> {
         let sent = self.sent.as_ref()?;
         let waits = !self.video.eos()
-            && Instant::now() < sent.until
+            && Instant::now() < sent.until.at
             && (sent.frames == self.video.frames() || self.asked().is_none());
         waits.then_some(sent.to)
     }
@@ -299,7 +318,9 @@ fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
 fn step_from(middle: f64, frame: f64, start: Option<f64>, cut: Option<f64>) -> f64 {
     let to = middle - frame;
     let Some(start) = start else { return to.max(0.0) };
-    let is_cut = cut.is_some_and(|cut| (cut - start).abs() < 1e-6);
+    // One sought to right at its start is whole all the same.
+    let is_long = middle + frame / 2.0 - start > 1.25 * frame;
+    let is_cut = is_long && cut.is_some_and(|cut| (cut - start).abs() < 1e-6);
     to.min(start - if is_cut { frame } else { frame / 2.0 }).max(0.0)
 }
 
@@ -333,7 +354,9 @@ fn language_name(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_end, middle_of, step_from};
+    use std::time::{Duration, Instant};
+
+    use super::{Until, WAIT, at_end, middle_of, step_from};
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
@@ -392,5 +415,33 @@ mod tests {
         assert_eq!((taken[9], taken[8], taken[6], taken[1]), (1, 1, 1, 1), "{taken:?}");
         // Come to while playing, the long one is whole, and left at once.
         assert!(step_from(middle_of(starts[7], end(7), frame), frame, Some(starts[7]), None) < starts[7]);
+    }
+
+    #[test]
+    fn a_frame_sought_to_at_its_very_start_is_one_step_too() {
+        for fps in [24000.0 / 1001.0, 30.0, 60.0, 120.0, 240.0] {
+            let frame = 1.0 / fps;
+            // Matroska's milliseconds.
+            let time = |n: i32| (f64::from(n) * frame * 1000.0).round() / 1000.0;
+            for n in 1..1000 {
+                let start = time(n);
+                let to = step_from(middle_of(start, time(n + 1), frame), frame, Some(start), Some(start));
+                assert!(time(n - 1) <= to && to < start, "{fps} {n}: {to}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_held_waits_on_but_not_past_the_end() {
+        let start = Instant::now();
+        let mut back = Until::new(start, false);
+        let mut past = Until::new(start, true);
+        for n in 1..=120 {
+            let now = start + Duration::from_millis(33) * n;
+            back = back.back(now);
+            past = past.back(now);
+            assert_eq!(back, Until::new(now, false));
+        }
+        assert_eq!(past.at, start + WAIT);
     }
 }
