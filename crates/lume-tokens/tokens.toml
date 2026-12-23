@@ -316,6 +316,11 @@ pad_x_small = 9.0
 pad_x_tiny = 9.0
 pad_x_large = 12.0
 text = 12.5
+# How far what is filled with the accent goes from the ink on it under the
+# pointer and pressed: to black under a light ink, to white under a dark one. At
+# 0 its two shades are `[palette.control]`'s.
+accent_lit = 0.0
+accent_held = 0.0
 text_small = 11.5
 text_tiny = 11.5
 text_large = 12.5
@@ -1201,6 +1206,8 @@ open_opacity = 0.92
 blur = 10.0
 
 [nevoa.control]
+accent_lit = 0.08
+accent_held = 0.18
 icon_large = 17.0
 height = 30.0
 height_small = 26.0
@@ -1377,7 +1384,7 @@ accent_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 accent_hover = { dark = { over = "accent", with = "white", amount = 0.155 }, light = { over = "accent", with = "white", amount = 0.085 } }
 accent_pressed = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
 own_top = { dark = { accent = 1.0 }, light = { accent = 1.0 } }
-own_hover = { dark = "#B8BDFF", light = "#5159C8" }
+own_hover = { dark = { over = "accent", with = "white", amount = 0.08 }, light = "#5159C8" }
 knob_base = { dark = "white", light = "white" }
 line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
 off_line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
