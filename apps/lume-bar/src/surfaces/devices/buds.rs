@@ -94,14 +94,19 @@ pub fn buds_view<'a>(
             "Not connected".into()
         };
         let color = if show_err { look.danger } else { look.fg_subtle };
+        // Why it failed is under it, in the ink of what only explains.
+        let (line, why) = match line.split_once('\n') {
+            Some((line, why)) => (line.to_string(), Some(why.to_string())),
+            None => (line, None),
+        };
         if nevoa {
-            col.push(look::state(line, color));
+            col.push(look::state_and_why(line, color, why.map(|why| (why, look.fg_subtle))));
         } else {
+            let said = |s: String, color: Color| {
+                text(s).size(lume_ui::text::px(12.0)).wrapping(Wrapping::Word).class(cosmic::style::Text::Color(color))
+            };
             let said = container(
-                text(line)
-                    .size(lume_ui::text::px(12.0))
-                    .wrapping(Wrapping::Word)
-                    .class(cosmic::style::Text::Color(color)),
+                widget::column::with_capacity(2).push(said(line, color)).push_maybe(why.map(|why| said(why, look.fg_subtle))),
             )
             .padding(Padding { top: 4.0, right: PAD, bottom: 0.0, left: PAD })
             .width(Length::Fill);
