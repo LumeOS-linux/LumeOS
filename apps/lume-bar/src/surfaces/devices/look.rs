@@ -24,6 +24,16 @@ pub fn head<'a>(look: &Look, name: &str, said: &str) -> Element<'a, Msg> {
     kit::head(look, name, Some(said.class(cosmic::style::Text::Color(look.fg_subtle)).into()))
 }
 
+/// The same inside another panel, the Sound's: a part of it, with less than its title.
+pub fn subhead<'a>(look: &Look, name: &str, said: &str) -> Element<'a, Msg> {
+    let line = |s: &str, of: Style, strong: bool, ink: Color| {
+        style::styled(s.to_string(), of, strong).wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink))
+    };
+    let name = container(line(name, Style::Headline, true, look.fg)).width(Length::Fill).clip(true);
+    let row = widget::row::with_children(vec![name.into(), line(said, Style::Callout, false, look.fg_subtle).into()]);
+    container(row.spacing(8).align_y(cosmic::iced::Alignment::Center)).padding([0.0, PAD]).into()
+}
+
 /// The line under it: how it is, in as many lines as that takes.
 pub fn state<'a>(said: String, ink: Color) -> Element<'a, Msg> {
     state_and_why(said, ink, None)
