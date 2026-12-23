@@ -4508,7 +4508,7 @@ mod tests {
             let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
             for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
                 let look = Look::new_with_blur(dark, accent, 1.0, true).with_popup_material(Some(0.86));
-                let far = if dark { Color::WHITE } else { Color::BLACK };
+                let (far, near) = if dark { (Color::WHITE, Color::BLACK) } else { (Color::BLACK, Color::WHITE) };
                 for alpha in [0.86, 0.5] {
                     let plate = over(far, look.card.bg, alpha);
                     for ink in [look.fg_subtle, look.accent] {
@@ -4516,6 +4516,8 @@ mod tests {
                         let dot = nevoa::dot(ink, &look, alpha);
                         let seen = contrast(dot, plate);
                         assert!(dot.a == 1.0 && (seen >= 3.0 || dot == look.fg && seen > 2.95), "{at}: {dot:?} is {seen}");
+                        let best = contrast(dot, over(near, look.card.bg, alpha));
+                        assert!(best >= 3.0, "{at}: {dot:?} is {best} where it is seen best");
                         if contrast(ink, plate) >= 3.0 {
                             assert_eq!(dot, ink, "{at}: seen already");
                         }
