@@ -3944,6 +3944,14 @@ mod edge_tests {
 mod look_tests {
     use super::*;
 
+    /// The bar's cards, the menus and the island all name our apps by this.
+    #[test]
+    fn the_viewer_and_the_player_go_by_their_names() {
+        for (id, name) in [("org.lumeos.Viewer", "Viewer"), ("org.lumeos.Player", "Player"), ("org.lumeos.Files", "Files")] {
+            assert_eq!(island::pretty_app_name(id), name);
+        }
+    }
+
     #[test]
     fn a_card_is_measured_again_when_its_rows_may_change() {
         for (name, service) in [("sound", "buds"), ("sound", "bt"), ("wifi", "net"), ("bluetooth", "bt"), ("notifications", "notifications")] {
