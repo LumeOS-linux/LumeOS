@@ -17,7 +17,7 @@ use cosmic::iced::{
 use cosmic::widget::{self, container, mouse_area, svg};
 use lume_shell_core::shot::{Action, Rect};
 
-use super::skin::{Plate, Say, Skin, Touch};
+use super::skin::{Say, Skin, Touch};
 use super::{Msg, kit};
 use crate::Look;
 use crate::topbar::AppIcon;
@@ -440,13 +440,12 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
 
     let pin = ToolbarPin {
         output: p.output.to_string(),
-        children: [slot_el, actions],
+        children: [slot_el, actions, skin.bar(TOOLBAR_H)],
         has_slot,
         y: p.y,
         enter_offset: p.enter_offset,
         slot_t: p.slot_t.clamp(0.0, 1.0),
         interactive: p.interactive,
-        plate: skin.bar(),
     };
 
     widget::motion(Element::new(pin)).opacity(p.opacity.clamp(0.0, 1.0)).into()
@@ -460,13 +459,12 @@ pub(super) fn view(p: ToolbarParams<'_>) -> Element<'static, Msg> {
 /// clicks/wheels/hovers on the card so they never reach `SelectorSurface`.
 struct ToolbarPin<'a> {
     output: String,
-    children: [Element<'a, Msg>; 2], // [0] = left slot, [1] = actions row
+    children: [Element<'a, Msg>; 3], // [0] = left slot, [1] = actions row, [2] = the card under both
     has_slot: bool,
     y: f32,
     enter_offset: f32,
     slot_t: f32,
     interactive: bool,
-    plate: Plate,
 }
 
 #[derive(Default)]
@@ -527,11 +525,15 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ToolbarPin<'_> {
             card_y + (TOOLBAR_H - act_size.height) / 2.0,
         ));
 
+        let card_limits = layout::Limits::new(Size::new(card_w, TOOLBAR_H), Size::new(card_w, TOOLBAR_H));
+        let card_node =
+            self.children[2].as_widget_mut().layout(&mut tree.children[2], renderer, &card_limits).move_to(Point::new(card_x, card_y));
+
         let state = tree.state.downcast_mut::<ToolbarPinState>();
         state.card_rect = Rectangle::new(Point::new(card_x, card_y), Size::new(card_w, TOOLBAR_H));
         state.slot_clip = Rectangle::new(Point::new(card_x + 4.0, card_y), Size::new(shown_slot_w, TOOLBAR_H));
 
-        layout::Node::with_children(full, vec![slot_node, act_node])
+        layout::Node::with_children(full, vec![slot_node, act_node, card_node])
     }
 
     fn operate(
@@ -696,12 +698,6 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ToolbarPin<'_> {
     ) {
         let origin = layout.bounds().position();
         let state = tree.state.downcast_ref::<ToolbarPinState>();
-        let card_rect = Rectangle {
-            x: origin.x + state.card_rect.x,
-            y: origin.y + state.card_rect.y,
-            width: state.card_rect.width,
-            height: state.card_rect.height,
-        };
         let slot_clip = Rectangle {
             x: origin.x + state.slot_clip.x,
             y: origin.y + state.slot_clip.y,
@@ -709,20 +705,12 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for ToolbarPin<'_> {
             height: state.slot_clip.height,
         };
 
-        // Opaque popover plate (`ShotSurface.qml`).
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: card_rect,
-                border: self.plate.border(),
-                shadow: self.plate.shadow,
-                ..renderer::Quad::default()
-            },
-            Background::Color(self.plate.fill),
-        );
-
         let mut child_layouts = layout.children();
         let slot_layout = child_layouts.next().expect("slot layout");
         let act_layout = child_layouts.next().expect("actions layout");
+        let card_layout = child_layouts.next().expect("card layout");
+
+        self.children[2].as_widget().draw(&tree.children[2], renderer, theme, style, card_layout, cursor, viewport);
 
         if slot_clip.width > 0.5 {
             renderer.with_layer(slot_clip, |renderer| {

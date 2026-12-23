@@ -3,10 +3,12 @@
 //! `hoje`. Everything here is solid: the screen under it is a frozen picture,
 //! that lume-comp blurs nothing of.
 
+use cosmic::Element;
 use cosmic::iced::border::Radius;
 use cosmic::iced::core::text::Wrapping;
-use cosmic::iced::{Background, Border, Color, Shadow, Vector};
-use cosmic::widget::{container, text};
+use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
+use cosmic::widget::{self, container, text};
+use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
 
@@ -95,7 +97,9 @@ const TODAY_DARK: Color = Color::from_rgb(0x2e as f32 / 255.0, 0x2e as f32 / 255
 
 impl Skin {
     pub fn of(look: &Look) -> Skin {
-        Skin { look: *look, drawn: kit::nevoa() }
+        let drawn = kit::nevoa();
+        // Nothing here is on glass.
+        Skin { look: if drawn { Look { glass: None, ..*look } } else { *look }, drawn }
     }
 
     fn solid(&self) -> Color {
@@ -138,28 +142,30 @@ impl Skin {
         t.wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink))
     }
 
-    fn surface(&self, radius: f32) -> Plate {
+    /// Today's plate of the toolbar and of the chips.
+    fn plate(&self, radius: f32) -> Plate {
         let p = &self.look;
         let fill = self.solid();
-        let shadow = |y, blur_radius, color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
-        let (line, shadow) = if self.drawn {
-            let t = &tokens::now().sheet;
-            (palette::atop(p.sheet.line, fill), shadow(t.shadow_y, t.shadow_blur, p.sheet.shadow))
-        } else {
-            let ink = if p.dark { p.fg_on_accent } else { Color::BLACK };
-            (palette::over(fill, ink, 0.16), shadow(2.0, 10.0, at(p.card.shadow.a * 0.4, p.card.shadow)))
-        };
-        Plate { fill, line, line_w: 1.0, radius, shadow }
+        let ink = if p.dark { p.fg_on_accent } else { Color::BLACK };
+        let shadow = Shadow { color: at(p.card.shadow.a * 0.4, p.card.shadow), offset: Vector::new(0.0, 2.0), blur_radius: 10.0 };
+        Plate { fill, line: palette::over(fill, ink, 0.16), line_w: 1.0, radius, shadow }
     }
 
-    /// The toolbar's card.
-    pub fn bar(&self) -> Plate {
-        self.surface(if self.drawn { tokens::now().menu.card_radius } else { tokens::RADIUS_GROUP })
+    /// The toolbar's card, under what is on it: as wide as it is given.
+    pub fn bar<'a, M: 'a>(&self, high: f32) -> Element<'a, M> {
+        let room = widget::Space::new().width(Length::Fill).height(high);
+        if self.drawn {
+            return sheet(self.look, |_| room).width(Length::Fill).menu().view();
+        }
+        container(room).class(self.plate(tokens::RADIUS_GROUP).class()).into()
     }
 
     /// The names and the sizes that float beside a selection.
-    pub fn chip(&self) -> Plate {
-        self.surface(if self.drawn { tokens::now().control.radius } else { tokens::RADIUS_CTL })
+    pub fn chip<'a, M: 'a>(&self, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+        if self.drawn {
+            return sheet(self.look, |_| content).corners(tokens::now().control.radius).view();
+        }
+        container(content).class(self.plate(tokens::RADIUS_CTL).class()).into()
     }
 
     /// The pointer's place, under the loupe, `high`.
@@ -292,7 +298,7 @@ mod tests {
             assert_eq!((chosen.fill, chosen.radius, ink), (skin.veil(0.17), tokens::RADIUS_CTL, p.fg));
             assert_eq!(skin.button(false, false, Touch::Rest, 28.0).0.fill, Color::TRANSPARENT);
             assert_eq!(skin.button(true, true, Touch::Rest, 28.0).0.fill, p.accent);
-            assert_eq!(skin.bar().fill, if p.dark { TODAY_DARK } else { Color::WHITE });
+            assert_eq!(skin.solid(), if p.dark { TODAY_DARK } else { Color::WHITE });
             assert_eq!(skin.guide(30.0).2.top_left, 6.0);
         }
     }
@@ -300,8 +306,8 @@ mod tests {
     #[test]
     fn what_is_under_it_never_shows_through() {
         for skin in skins(true).into_iter().chain(skins(false)) {
-            assert_eq!((skin.bar().fill.a, skin.chip().fill.a), (1.0, 1.0));
-            assert!(contrast(skin.look.fg, skin.bar().fill) >= 4.5);
+            assert_eq!(skin.solid().a, 1.0);
+            assert!(contrast(skin.look.fg, skin.solid()) >= 4.5);
         }
     }
 

@@ -1792,13 +1792,7 @@ fn target_chip<'a>(icon: Element<'a, Msg>, title: &str, size_label: &str, look: 
     .max_width(340.0);
     let size_el = skin.say(size_label.to_string(), Say::Quiet, look.fg_subtle);
     let content = row![icon, title_el, size_el].spacing(8).align_y(Alignment::Center);
-    container(content)
-        .height(CHIP_H)
-        .max_width(480.0)
-        .padding([0, 12])
-        .align_y(Alignment::Center)
-        .class(skin.chip().class())
-        .into()
+    skin.chip(container(content).height(CHIP_H).max_width(480.0).padding([0, 12]).align_y(Alignment::Center))
 }
 
 fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool, look: &Look) -> Element<'a, Msg> {
@@ -1828,12 +1822,12 @@ fn size_chip<'a>(size_text: &str, scale_text: &str, adjusting: bool, armed: bool
         items.push(btn.into());
     }
     let pad_r = if adjusting { 3.0 } else { 12.0 };
-    container(row(items).spacing(8).align_y(Alignment::Center))
-        .height(CHIP_H)
-        .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: 12.0 })
-        .align_y(Alignment::Center)
-        .class(skin.chip().class())
-        .into()
+    skin.chip(
+        container(row(items).spacing(8).align_y(Alignment::Center))
+            .height(CHIP_H)
+            .padding(Padding { top: 0.0, right: pad_r, bottom: 0.0, left: 12.0 })
+            .align_y(Alignment::Center),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
