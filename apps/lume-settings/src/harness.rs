@@ -1603,7 +1603,7 @@ fn a_secret_is_only_drawn_under_the_private_title() {
     };
     // The network asks for its password, and one is typed.
     let typed = |b: &mut Bench| {
-        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ok: false }));
+        tell(b, w(wifi::Msg::ConnectDone { generation: 0, ssid: "Home".into(), used_password: false, ended: Err(None) }));
         tell(b, w(wifi::Msg::PasswordInput("hunter2-f98".into())));
         std::thread::sleep(Duration::from_millis(260));
     };
@@ -1989,7 +1989,11 @@ fn sheets_snapshot() {
         (Section::Shortcuts, "conflito"),
         (Section::Wifi, "senha"),
         (Section::Wifi, "senha-erro"),
+        (Section::Wifi, "senha-permissao"),
+        (Section::Wifi, "senha-falha"),
         (Section::Wifi, "senha-longa"),
+        (Section::Wifi, "linha-permissao"),
+        (Section::Wifi, "linha-falha"),
         (Section::Wifi, "rede"),
         (Section::Wifi, "rede-aberta"),
         (Section::Bluetooth, "esquecer"),
@@ -2025,12 +2029,64 @@ fn sheets_snapshot() {
                 };
                 let _ = b.app.update(Message::Page(open));
             }
-            assert!(b.app.pages.has_modal(section), "{which}");
+            assert_eq!(b.app.pages.has_modal(section), !which.starts_with("linha"), "{which}");
             let px = b.screenshot();
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
         }
     }
     lume_ui::text::set_scale(was);
+}
+
+/// A network that fails with no sheet open says why in its own row, whole, in
+/// either look: the next one is under the words.
+#[test]
+fn a_network_that_fails_says_so_in_its_row() {
+    use cosmic::iced::core::widget::{Id, Operation, operation::Outcome};
+    use lume_settings_core::wifi_connect::Why;
+    struct Texts(Vec<(String, Rectangle)>);
+    impl Operation<Vec<(String, Rectangle)>> for Texts {
+        fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<Vec<(String, Rectangle)>>)) {
+            on(self);
+        }
+        fn text(&mut self, _: Option<&Id>, bounds: Rectangle, text: &str) {
+            self.0.push((text.to_string(), bounds));
+        }
+        fn finish(&self) -> Outcome<Vec<(String, Rectangle)>> {
+            Outcome::Some(self.0.clone())
+        }
+    }
+    let words = [Why::NotAllowed, Why::Other].map(|why| why.words());
+    let read = |which: &str, width: f32| {
+        let mut b = Bench::new(Section::Wifi);
+        b.size.width = width;
+        b.app.pages.stage(Section::Wifi, which);
+        let _ = b.draw();
+        let with = b.operate(Texts(Vec::new())).expect("the page has words");
+        // The same networks, and nothing went wrong.
+        b.app.pages.stage(Section::Wifi, "");
+        let _ = b.draw();
+        (with, b.operate(Texts(Vec::new())).expect("the page has words"))
+    };
+    let on = |texts: &[(String, Rectangle)], says: &str| texts.iter().find(|(text, _)| text == says).map(|(_, bounds)| *bounds);
+    for (which, says, other) in [("linha-permissao", words[0], words[1]), ("linha-falha", words[1], words[0])] {
+        let mut grew = false;
+        // Narrower and narrower, till the words take more than a line.
+        for width in [1100.0, 900.0, 700.0, 600.0, 500.0, 420.0, 360.0] {
+            let (with, without) = read(which, width);
+            assert!(on(&with, other).is_none() && words.iter().all(|w| on(&without, w).is_none()), "{which} {width}");
+            let (name, said) = (on(&with, "CoffeeShopGuestWithoutASingleSpc").expect("its name"), on(&with, says).expect("the words"));
+            let (next, was) = (on(&with, "Library").expect("the next one"), on(&without, "Library").expect("the next one"));
+            assert!(said.y >= name.y + name.height && said.x == name.x, "{which} {width}: {said:?} under {name:?}");
+            assert!(said.width > 0.0 && next.y >= said.y + said.height, "{which} {width}: {next:?} under {said:?}");
+            assert!(next.y >= was.y, "{which} {width}: {next:?}, and {was:?} without the words");
+            if said.height > 1.5 * name.height {
+                assert!(next.y > was.y, "{which} {width}: the list is no taller");
+                grew = true;
+                break;
+            }
+        }
+        assert!(grew, "{which}: the words are never of two lines");
+    }
 }
 
 /// Where the words `of` are in the bar of the new look, from the window's left.
