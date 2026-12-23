@@ -63,12 +63,13 @@ pub struct Item<'a, M> {
     checked: bool,
     sub: bool,
     closes: bool,
+    danger: bool,
     enabled: bool,
     lit: bool,
 }
 
 pub fn item<'a, M>(label: impl Into<Cow<'a, str>>, message: M) -> Item<'a, M> {
-    Item { label: label.into(), detail: None, message, icon: None, key: None, checked: false, sub: false, closes: false, enabled: true, lit: false }
+    Item { label: label.into(), detail: None, message, icon: None, key: None, checked: false, sub: false, closes: false, danger: false, enabled: true, lit: false }
 }
 
 pub fn separator<'a, M>() -> Line<'a, M> {
@@ -132,6 +133,15 @@ impl<'a, M> Item<'a, M> {
         self
     }
 
+    /// What it does cannot be undone: it is red before the pointer is on it,
+    /// too. Only for what deletes for good. Move to Trash is a plain line,
+    /// and what closes or quits is [`Item::closes`].
+    #[must_use]
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
     #[must_use]
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -175,7 +185,7 @@ pub struct Menu<'a, M> {
 /// A row's plate and ink when the pointer or the keyboard is on it.
 fn lit(p: &Palette, closes: bool) -> ([Color; 2], Color) {
     let c = &p.control;
-    if closes { ([c.danger_soft; 2], p.on_soft(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
+    if closes { ([c.danger_soft; 2], p.on_still(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -350,10 +360,11 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
     };
     let on = on || item.lit;
     let shown = |c: Color| if item.enabled { c } else { Color { a: c.a * t.disabled, ..c } };
-    let ink = shown(p.fg);
+    let red = item.danger.then(|| p.on_soft(p.danger, p.control.danger_soft));
+    let ink = shown(red.unwrap_or(p.fg));
     let mut row_of = widget::row::with_capacity(6).spacing(t.icon_gap).align_y(Alignment::Center);
     if icons {
-        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.accent_text())).into());
+        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.mark())).into());
         let icon = item.icon.or(mark).unwrap_or_else(|| widget::Space::new().into());
         row_of = row_of.push(container(icon).center_x(t.icon_col));
     }
@@ -368,7 +379,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         None => row_of.push(name),
     };
     if item.checked && !left {
-        row_of = row_of.push(row::check_of(t.check, shown(p.accent_text())));
+        row_of = row_of.push(row::check_of(t.check, shown(p.mark())));
     }
     if let Some(key) = item.key {
         row_of = row_of.push(widget::Space::new().width(t.key_gap - t.icon_gap));
@@ -378,7 +389,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         row_of = row_of.push(faint(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight())));
     }
     let message = item.enabled.then_some(item.message);
-    pressed_row(row_of.into(), message, p, height, on, told, item.closes, ink)
+    pressed_row(row_of.into(), message, p, height, on, told, item.closes || item.danger, ink)
 }
 
 /// What is pressed of a menu, `content` on its plate.
@@ -390,7 +401,11 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
     // What is fainter than the name: all in red where it closes, all in the
     // whole ink over the dark glass, where nothing else reads.
     let over_faint = if closes || (p.dark && p.place != Place::Solid) { over } else { p.fg_subtle };
-    let icon = if message.is_some() { p.fg_subtle } else { Color { a: p.fg_subtle.a * t.disabled, ..p.fg_subtle } };
+    let icon = match &message {
+        _ if ink != p.fg && message.is_some() => ink,
+        Some(_) => p.fg_subtle,
+        None => Color { a: p.fg_subtle.a * t.disabled, ..p.fg_subtle },
+    };
     let style = move |plate: Option<[Color; 2]>, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = plate.map(button::plate);
