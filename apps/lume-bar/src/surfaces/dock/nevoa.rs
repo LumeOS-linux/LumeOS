@@ -8,6 +8,7 @@ use cosmic::iced::advanced::text::EllipsizeHeightLimit;
 use cosmic::iced::widget::text::{Ellipsize, Wrapping};
 use lume_ui::palette::{Place, SEEN, atop};
 use lume_ui::shell::button::{self, button};
+use lume_ui::shell::fit::Line;
 use lume_ui::shell::label::{self, label};
 use lume_ui::shell::sheet::{card, sheet};
 use lume_ui::text::{self as ui_text, Style};
@@ -94,6 +95,8 @@ pub(super) fn card_room() -> f32 {
 
 /// Around the tile of the window in use, outside it.
 const RING: f32 = 2.0;
+/// Between what is in the card's head.
+const HEAD_GAP: f32 = 8.0;
 /// A round button over a picture.
 const ACTION: f32 = 22.0;
 /// The tile's foot to what is written in it.
@@ -151,27 +154,31 @@ impl Dock {
             });
             // Each tile has its ring's room around it, which the gaps give.
             let row = widget::row::with_children(tiles.collect::<Vec<_>>()).spacing(TILE_GAP - 2.0 * RING);
-            let count = match app.windows.len() {
-                1 => "1 window".to_string(),
-                n => format!("{n} windows"),
-            };
-            let head = widget::row::with_children(vec![
-                self.icon(app, MENU_ICON, 1.0, &p, self.scale),
-                one_line(&app.name, Style::Headline, false, p.fg).into(),
-                label(count, label::Kind::Neutral, p).view(),
-                widget::Space::new().width(Length::Fill).into(),
-                button("+ New", p).size(button::Size::Small).on_press(Msg::New(app.key.clone())).view(),
-            ])
-            .spacing(8.0)
-            .align_y(Alignment::Center);
-            let head = container(head).padding([0.0, 2.0 + RING]).height(PEEK_HEAD).align_y(Alignment::Center);
-            widget::column::with_children(vec![head.into(), row.into()]).spacing(SHAPE.head_gap - RING)
+            widget::column::with_children(vec![self.head(app, &p), row.into()]).spacing(SHAPE.head_gap - RING)
         })
         .menu()
         // At the sides and the foot the tiles' rings are in the margin; over the head there are none.
         .padding(Padding { top: PEEK_PAD, ..Padding::new(PEEK_PAD - RING) })
         .width(width)
         .view()
+    }
+
+    /// The card's head. Where it does not fit the name gives way, and "+ New"
+    /// stays whole; one window is seen to be one, and is not counted (F94).
+    pub(super) fn head<'a>(&'a self, app: &'a App, p: &Look) -> Element<'a, Msg> {
+        let mut said = Line::new(HEAD_GAP)
+            .push(self.icon(app, MENU_ICON, 1.0, p, self.scale))
+            .word(one_line(&app.name, Style::Headline, false, p.fg));
+        if app.windows.len() > 1 {
+            said = said.push(label(format!("{} windows", app.windows.len()), label::Kind::Neutral, *p).view());
+        }
+        let row = widget::row::with_children(vec![
+            container(said).width(Length::Fill).into(),
+            button("+ New", *p).size(button::Size::Small).on_press(Msg::New(app.key.clone())).view(),
+        ])
+        .spacing(HEAD_GAP)
+        .align_y(Alignment::Center);
+        container(row).padding([0.0, 2.0 + RING]).height(PEEK_HEAD).align_y(Alignment::Center).into()
     }
 
     /// A window: its picture, its title, where it is and what a press does.
