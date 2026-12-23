@@ -185,12 +185,12 @@ pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, id: None, on_press: None, palette }
 }
 
 /// One with an icon alone, square unless [`Button::width`] says.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, trailing: None, key: None, lit: false, focused: false, id: None, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -206,6 +206,7 @@ pub struct Button<'a, M> {
     key: Option<Cow<'a, str>>,
     lit: bool,
     focused: bool,
+    id: Option<widget::Id>,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -261,6 +262,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
     #[must_use]
     pub fn focused(mut self, focused: bool) -> Self {
         self.focused = focused;
+        self
+    }
+
+    /// To give it the keyboard, with `widget::button::focus`.
+    #[must_use]
+    pub fn id(mut self, id: widget::Id) -> Self {
+        self.id = Some(id);
         self
     }
 
@@ -350,6 +358,7 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                 pressed: Box::new(move |focused, _| style(look.pressed, focused)),
             })
             .on_press_maybe(self.on_press);
+        let button = if let Some(id) = self.id { button.id(id) } else { button };
         let around = match (on, look.raised) {
             (true, true) => lifted(set, &p),
             (true, false) => Relief { shadows: Default::default(), ..lifted(set, &p) },
