@@ -14,7 +14,7 @@ use crate::palette::{Palette, Place};
 use crate::relief::Relief;
 use crate::shell::faint::faint;
 use crate::shell::lift::Lift;
-use crate::shell::{button, row, sheet};
+use crate::shell::{button, row, sheet, stop};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -276,7 +276,8 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
                 let lit = on == Some(i);
                 let message = on_pointer.as_ref().filter(|_| line.takes()).map(|message| message(i));
-                let row = one(line, p, Row { icons, left, tall, lit, told });
+                let begins = lit || matches!(&line, Line::Item(i) if i.lit);
+                let row = stop::chosen(one(line, p, Row { icons, left, tall, lit, told }), begins);
                 match message {
                     // On a move, not on coming in: that is told of a row that
                     // comes under a pointer that is still, too. Lit it has
@@ -289,7 +290,7 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
                     None => row,
                 }
             });
-            let rows: Element<'a, M> = widget::column::with_children(rows.collect::<Vec<Element<'a, M>>>()).into();
+            let rows = stop::stop(widget::column::with_children(rows.collect::<Vec<Element<'a, M>>>()), &p);
             let rows = match most {
                 Some(most) => {
                     let rows = widget::scrollable(rows);

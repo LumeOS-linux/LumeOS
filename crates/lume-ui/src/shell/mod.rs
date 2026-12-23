@@ -26,6 +26,7 @@ pub mod sheet;
 pub mod side;
 pub mod slider;
 pub mod stepper;
+pub mod stop;
 pub mod switch;
 pub mod tabs;
 mod tip;

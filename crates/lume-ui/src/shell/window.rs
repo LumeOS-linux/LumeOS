@@ -23,7 +23,7 @@ use cosmic::widget;
 
 use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
-use crate::shell::focus;
+use crate::shell::{focus, stop};
 use crate::text::{self, Style};
 use crate::{tokens, unified};
 
@@ -250,7 +250,8 @@ fn disc_button<'a, M: Clone + 'static>(glyph: &'static [u8], name: &'static str,
     // Its colour is the button's, which changes under the pointer.
     let mut icon = widget::icon::from_svg_bytes(glyph);
     icon.symbolic = true;
-    disc(widget::icon::icon(icon).size(size.round() as u16).into(), name.into(), ink, None, veils, p, on_press)
+    // The keyboard has the compositor's own for what they do.
+    stop::out(disc(widget::icon::icon(icon).size(size.round() as u16).into(), name.into(), ink, None, veils, p, on_press), p)
 }
 
 fn disc<'a, M: Clone + 'static>(

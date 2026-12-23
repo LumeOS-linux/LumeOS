@@ -13,14 +13,16 @@ use crate::palette::Palette;
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
 use crate::shell::focus;
+use crate::shell::stop;
 use crate::shell::lift::Lift;
 use crate::text::{self, Style};
 use crate::tokens;
 
-/// The places one under the other.
+/// The places one under the other, one stop of Tab. A sidebar with more than
+/// one of these is in a [`stop::stop`] of its own, which has them all.
 pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -> Element<'a, M> {
     let items = items.into_iter().map(|i| i.view(palette)).collect::<Vec<Element<'a, M>>>();
-    widget::column::with_children(items).spacing(tokens::now().side.between).into()
+    stop::stop(widget::column::with_children(items).spacing(tokens::now().side.between), &palette)
 }
 
 /// What the places under it are.
@@ -140,6 +142,6 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let under = lifted(set, &p);
         let place = Lift::new(button, if raised { under } else { Relief { shadows: Default::default(), ..under } }, t.radius);
         // A place is as wide as the sidebar, which ends where it does.
-        focus::ring(place, t.radius, &p).inside().into()
+        stop::chosen(focus::ring(place, t.radius, &p).inside(), self.chosen)
     }
 }
