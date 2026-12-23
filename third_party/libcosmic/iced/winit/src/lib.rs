@@ -794,6 +794,8 @@ async fn run_instance<P>(
 
     let mut compositor = None;
     let mut events = Vec::new();
+    // lume: where the pointer was at each of the `events`, see `stamp`.
+    let mut cursors = Vec::new();
     let mut messages = Vec::new();
     let mut actions = 0;
 
@@ -931,6 +933,11 @@ async fn run_instance<P>(
     }
 
     'next_event: loop {
+        // What the last event queued, before another moves the pointer.
+        stamp(&mut cursors, &events, |id| {
+            window_manager.get(id).map(|window| window.state.cursor())
+        });
+
         // Empty the queue if possible
         let event = if let Ok(event) = event_receiver.try_recv() {
             Some(event)
@@ -1622,15 +1629,24 @@ async fn run_instance<P>(
                         wake!(id, window);
                     }
                     let mut window_events = vec![];
+                    let mut window_cursors = vec![];
+                    let mut kept = vec![];
+                    let mut stamps = cursors.drain(..);
 
                     events.retain(|(window_id, event)| {
+                        let cursor = stamps.next().unwrap_or_default();
+
                         if *window_id == Some(id) {
                             window_events.push(event.clone());
+                            window_cursors.push(cursor);
                             false
                         } else {
+                            kept.push(cursor);
                             true
                         }
                     });
+                    drop(stamps);
+                    cursors = kept;
                     #[cfg(wayland_platform)]
                     if window.autosize.ask() {
                         window_events.push(core::Event::PlatformSpecific(
@@ -1651,8 +1667,9 @@ async fn run_instance<P>(
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
                         .expect("Get user interface")
-                        .update(
+                        .update_at(
                             &window_events,
+                            window_cursors,
                             window.state.cursor(),
                             &mut window.renderer,
                             &mut clipboard,
@@ -1751,6 +1768,8 @@ async fn run_instance<P>(
 
                     interact_span.finish();
                 }
+
+                cursors.clear();
 
                 for (id, event) in events.drain(..) {
                     if id.is_none()
@@ -2261,6 +2280,20 @@ where
     runtime.block_on(create_compositor);
 
     compositor_receiver.await.expect("Wait for compositor")
+}
+
+/// lume: gives each of the `events` that has none yet the pointer's place on the
+/// surface it is for, now. Called once for each event of the system's, which
+/// moves the pointer before it queues anything: this is where it was then, and
+/// by the time the program is free to look it may be far.
+fn stamp<Event>(
+    cursors: &mut Vec<core::mouse::Cursor>,
+    events: &[(Option<window::Id>, Event)],
+    pointer: impl Fn(window::Id) -> Option<core::mouse::Cursor>,
+) {
+    for (id, _) in events.iter().skip(cursors.len()) {
+        cursors.push(id.and_then(&pointer).unwrap_or_default());
+    }
 }
 
 /// Builds a window's [`UserInterface`] for the [`Program`].
@@ -3107,3 +3140,35 @@ fn system_information(
 }
 
 pub use platform_specific::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mouse::Cursor;
+    use core::{Point, mouse};
+
+    /// A window and a layer surface are told of by the same queue.
+    #[test]
+    fn each_event_keeps_where_the_pointer_was() {
+        let (one, other) = (window::Id::unique(), window::Id::unique());
+        let at = |x: f32| Cursor::Available(Point::new(x, 5.0));
+        let event = core::Event::Mouse(mouse::Event::CursorEntered);
+        let (mut events, mut cursors) = (vec![], vec![]);
+
+        events.push((Some(one), event.clone()));
+        stamp(&mut cursors, &events, |id| (id == one).then(|| at(1.0)));
+        // Nothing is asked twice: the pointer is elsewhere by now.
+        stamp(&mut cursors, &events, |_| Some(at(9.0)));
+        events.push((Some(other), event.clone()));
+        events.push((Some(one), event.clone()));
+        stamp(&mut cursors, &events, |id| {
+            Some(if id == one { at(2.0) } else { at(3.0) })
+        });
+        events.push((None, event.clone()));
+        events.push((Some(other), event));
+        stamp(&mut cursors, &events, |_| None);
+
+        let nowhere = Cursor::Unavailable;
+        assert_eq!(cursors, [at(1.0), at(3.0), at(2.0), nowhere, nowhere]);
+    }
+}
