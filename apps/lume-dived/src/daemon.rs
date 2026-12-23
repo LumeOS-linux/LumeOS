@@ -11999,6 +11999,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_click_refused_in_one_window_is_not_looked_for_in_another() {
+        use crate::actions::tests::{WHILE_READING, describe_screen};
+        /// Once the click was refused the window of the request is in front again, with a button of the same name.
+        fn goes_back(shared: Arc<Mutex<SharedState>>, sock: std::path::PathBuf, back: WmState) {
+            WHILE_READING.set(Some(Box::new(move || {
+                let refused = shared.try_lock().is_ok_and(|st| st.front.refuses.is_some());
+                if !refused {
+                    return goes_back(shared, sock, back);
+                }
+                after_inputs(&sock, 0, back.clone());
+                describe_screen(Some(buttons(&back, &[("Salvar", 380.0, 390.0)])));
+            })));
+        }
+        let (own, other) = (|| showing(&["1", "2"], Some("1")), || showing(&["1", "2"], Some("2")));
+        let (sock, seen) = fake_comp_showing("not-elsewhere", "ok", vec![Some(own())]);
+        let shared = acting(&sock);
+        shared.lock().await.config.claude_bin = Some(FakeCli::mute("not-elsewhere").bin);
+        turn_that_waits(&shared).await;
+        let epoch = shared.lock().await.turn_gen;
+        after_inputs(&sock, 0, other());
+        {
+            // the Dive put 1 away, and 2 was behind it
+            let mut st = shared.lock().await;
+            st.puts_away("1");
+            st.acts(Brings::Any);
+            update_wm_state(&mut st, other());
+        }
+        let mut screen = buttons(&other(), &[("Salvar", 180.0, 190.0)]);
+        screen.elements[0].id = 7;
+        describe_screen(Some(screen));
+        goes_back(Arc::clone(&shared), sock.clone(), own());
+        let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "element": 7 })], reason: None, coord_space: None };
+        let reply = in_task(epoch, dispatch_request(click, &shared)).await;
+        WHILE_READING.set(None);
+        describe_screen(None);
+        assert_eq!((reply.error.as_deref(), inputs(&seen)), (Some(GO_FIRST), 0));
+    }
+
+    #[tokio::test]
     async fn the_fast_way_does_the_same_click_once_it_went_there() {
         use crate::actions::tests::describe_screen;
         let only_2 = || showing(&["2"], Some("2"));
@@ -12052,6 +12091,38 @@ pub(crate) mod tests {
         assert!(shared.lock().await.active_cancel.is_some() && inputs(&seen) == 0);
         // and the model of the request is told for itself
         assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(GO_FIRST));
+        // which is no reason either to end it for what a program outside does there next
+        in_task(epoch, async { shared.lock().await.was_told(Some(GO_FIRST)) }).await;
+        let act = async { shared.lock().await.keeps_off("2") };
+        assert_eq!(OUTSIDE.scope(Arc::new(AtomicBool::new(false)), act).await, Err(GO_FIRST));
+        assert!(shared.lock().await.active_cancel.is_some());
+        // the model that insists does end it
+        assert_eq!(in_task(epoch, async { shared.lock().await.keeps_off("2") }).await, Err(STOPPED));
+        assert!(shared.lock().await.active_cancel.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_whole_window_that_is_not_of_the_request_is_put_away_or_closed_without_going_there() {
+        use lume_wm::WmAction as A;
+        let id = || "2".to_string();
+        for (name, action) in [
+            ("close", A::CloseWindow { id: id() }),
+            ("minimize", A::MinimizeWindow { id: id() }),
+            ("move", A::MoveWindowToWorkspace { id: id(), workspace: 2 }),
+            ("float", A::ToggleFloat { id: id() }),
+            ("fullscreen", A::ToggleFullscreen { id: id() }),
+        ] {
+            let name = format!("beside-{name}");
+            let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(showing(&["1", "2"], Some("1")))]);
+            let shared = acting(&sock);
+            shared.lock().await.config.claude_bin = Some(FakeCli::mute(&name).bin);
+            turn_that_waits(&shared).await;
+            let epoch = shared.lock().await.turn_gen;
+            let reply = in_task(epoch, dispatch_request(ClientRequest::McpWindowAction { action }, &shared)).await;
+            assert!(reply.ok, "{name}: {reply:?}");
+            let st = shared.lock().await;
+            assert!(st.active_cancel.is_some() && !st.may_act_on("2"), "{name}: and that is no leave to act in it");
+        }
     }
 
     #[test]
@@ -12346,10 +12417,11 @@ pub(crate) mod tests {
         let behind = || those(&[("1", "Rascunho", "notas"), ("2", "Diário", "firefox"), ("3", "Mapa", "firefox")], "2");
         const DID: &str = " Antes disso, escrevi o texto. A última coisa que fiz foi clicar em \"Salvar\".";
         for (name, sent, now, id, why) in [
-            ("closed", true, without_1(), "2", CLOSED),
-            ("put-away", true, behind(), "2", PUT_AWAY),
-            ("beside", true, all(), "3", ELSEWHERE),
-            ("closed-first", false, without_1(), "2", CLOSED),
+            ("closed", Some(Fate::Seen), without_1(), "2", CLOSED),
+            ("put-away", Some(Fate::Seen), behind(), "2", PUT_AWAY),
+            ("beside", Some(Fate::Seen), all(), "3", ELSEWHERE),
+            ("closed-first", None, without_1(), "2", CLOSED),
+            ("closed-unsure", Some(Fate::Unknown), without_1(), "2", CLOSED),
         ] {
             let name = format!("reads-{name}");
             let (sock, _seen) = fake_comp_showing(&name, "ok", vec![Some(all())]);
@@ -12361,9 +12433,9 @@ pub(crate) mod tests {
                 let mut st = shared.lock().await;
                 update_wm_state(&mut st, all());
                 st.begins_in_front();
-                if sent {
+                if sent.is_some() {
                     st.proof.add(Act::new(Kind::Type, "escrever o texto".into(), Some(Fate::Ran)));
-                    st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), Some(Fate::Seen)));
+                    st.proof.add(Act::new(Kind::Click, "clicar em \"Salvar\"".into(), sent));
                 }
                 st.acts(Brings::Any);
                 if why == PUT_AWAY {
@@ -12375,7 +12447,12 @@ pub(crate) mod tests {
                 assert_eq!(st.keeps_off(id), Err(STOPPED), "{name}");
             }
             // what went out is not to be asked for again
-            let ask = if sent { format!("{} Peça só o que falta, com o nome da janela.", DID.trim_start()) } else { "Diga o pedido de novo, com o nome da janela.".into() };
+            if sent == Some(Fate::Unknown) {
+                let (ok, said) = finished(&mut events).await;
+                assert!(!ok && said.starts_with(why) && said.ends_with(" Confira na tela e peça só o que falta, com o nome da janela."), "{name}: {said}");
+                continue;
+            }
+            let ask = if sent.is_some() { format!("{} Peça só o que falta, com o nome da janela.", DID.trim_start()) } else { "Diga o pedido de novo, com o nome da janela.".into() };
             assert_eq!(finished(&mut events).await, (false, format!("{why} {ask}")), "{name}");
         }
     }
