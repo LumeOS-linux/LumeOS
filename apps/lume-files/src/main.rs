@@ -714,8 +714,8 @@ pub enum Message {
     PathInput(String),
     PathComplete,
     PathPick(usize),
-    /// The pointer moved on a suggestion: it is the one picked, as with ↑/↓.
-    PathPoint(usize),
+    /// The suggestion under the pointer, if any: lit, and Enter does not go there.
+    PathPoint(Option<usize>),
     PathSubmit,
     PathListed(u64, PathBuf, Vec<String>),
     Mount(MounterKey, MounterItem),
@@ -2085,9 +2085,9 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
-            Message::PathPoint(i) => {
+            Message::PathPoint(line) => {
                 if let Some(edit) = &mut self.path_edit {
-                    edit.pointed = Some(i);
+                    edit.pointed = line;
                 }
             }
             Message::PathPick(i) => {

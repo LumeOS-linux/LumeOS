@@ -275,7 +275,10 @@ impl PathEdit {
             };
             // Over the folder, in the window: nothing shows through it.
             let lines = self.suggestions.iter().enumerate().map(line).collect();
-            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.lit()).on_pointer(Message::PathPoint).view());
+            let list = menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.lit());
+            let list = list.on_pointer(|line| Message::PathPoint(Some(line))).view();
+            // The pointer goes away: nothing is lit for it.
+            return Some(widget::mouse_area(list).on_exit(Message::PathPoint(None)).into());
         }
         let rows = self
             .suggestions

@@ -122,10 +122,18 @@ impl Sim {
 
     /// `read` looks at the widgets once they have the event.
     fn event_read(&mut self, event: Event, read: Option<&mut Reader>) {
+        self.event_at(event, Point::new(500.0, 400.0), read);
+    }
+
+    fn point(&mut self, at: Point) {
+        self.event_at(Event::Mouse(mouse::Event::CursorMoved { position: at }), at, None);
+    }
+
+    fn event_at(&mut self, event: Event, at: Point, read: Option<&mut Reader>) {
         let mut messages = Vec::new();
         let mut ui =
             UserInterface::build(Application::view(&self.app), SIZE, std::mem::take(&mut self.cache), &mut self.renderer);
-        let cursor = mouse::Cursor::Available(Point::new(500.0, 400.0));
+        let cursor = mouse::Cursor::Available(at);
         let _ = ui.update(&[event], cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
         if let Some(read) = read {
             ui.operate(&self.renderer, read);
@@ -449,4 +457,34 @@ fn a_grouped_grid_asks_for_the_thumbnails_in_sight() {
     sim.app.tab_mut().scroll_y = view::rows(sim.app.tab(), &eff, w).height() - 700.0;
     let _ = thumbs::request_visible(sim.app.tab_mut(), &eff, w, 700.0, 1.0);
     assert!(asked(&sim, 25) && asked(&sim, 22) && !asked(&sim, 11));
+}
+
+/// A suggestion of Go to Folder is lit while the pointer is on it, no longer:
+/// Enter goes where the text says.
+#[test]
+fn a_suggestion_the_pointer_left_is_not_lit() {
+    if !look::nevoa() {
+        return;
+    }
+    let mut sim = sim(View::List);
+    let cwd = std::path::Path::new("/srv");
+    let mut edit = pathbar::PathEdit::new(String::new());
+    let (request, dir) = edit.input("/srv/a".into(), cwd).expect("the folder is asked for");
+    edit.listed(request, dir, vec!["alpha".into(), "area".into()], cwd);
+    sim.app.path_edit = Some(edit);
+    let pointed = |sim: &Sim| sim.app.path_edit.as_ref().expect("the field").pointed;
+    let mut seen = Vec::new();
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        if seen.last() != Some(&pointed(&sim)) {
+            seen.push(pointed(&sim));
+        }
+    }
+    assert_eq!(seen, [None, Some(0), Some(1), None]);
+    // What the arrows picked stays picked, wherever the pointer goes.
+    sim.app.path_edit.as_mut().expect("the field").step(true);
+    for y in (0..400).step_by(4) {
+        sim.point(Point::new(500.0, y as f32));
+        assert_eq!(sim.app.path_edit.as_ref().expect("the field").selected, Some(0), "at {y}");
+    }
 }
