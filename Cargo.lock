@@ -5812,6 +5812,7 @@ dependencies = [
  "libc",
  "libcosmic",
  "log",
+ "lume-tokens",
  "lume-ui",
  "serde_json",
  "tokio",

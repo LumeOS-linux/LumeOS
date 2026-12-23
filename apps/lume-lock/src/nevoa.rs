@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use cosmic::iced::alignment::{Horizontal, Vertical};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Pixels};
@@ -42,13 +43,31 @@ pub fn on() -> bool {
     tokens::now().nevoa()
 }
 
-/// The theme and the accent of whoever locked it, without asking the
-/// compositor for anything: this runs before the session is locked.
-pub fn look() -> Palette {
-    let settings = lume_ui::theme::settings();
-    let dark = lume_ui::theme::is_dark();
-    let accent = lume_ui::theme::accent(settings.as_ref().and_then(|v| v.get("accent")?.as_str()), dark);
-    Palette::new(dark, accent, 1.0)
+/// Before [`read_look`] says otherwise.
+pub fn first_look() -> Palette {
+    // So that `strings` on the program says which tokens it was built with.
+    std::hint::black_box(lume_tokens::values::STAMP);
+    Palette::new(true, lume_ui::theme::accent(None, true), 1.0)
+}
+
+/// The theme and the accent of whoever this is, `None` when they cannot be
+/// read.
+///
+/// On a thread that nobody waits for: a file that never ends may hold it, and
+/// must hold up neither the lock nor the answer to a password. So not
+/// `lume_ui::theme::subscription` either, which reads on the program's own
+/// threads and asks the compositor for the popups' glass, of which there is
+/// none here.
+pub async fn read_look() -> Option<Palette> {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let read = move || {
+        let settings = lume_ui::theme::settings();
+        let dark = lume_ui::theme::is_dark();
+        let accent = lume_ui::theme::accent(settings.as_ref().and_then(|v| v.get("accent")?.as_str()), dark);
+        let _ = tell.send(Palette::new(dark, accent, 1.0));
+    };
+    std::thread::Builder::new().name("look".into()).spawn(read).ok()?;
+    told.await.ok()
 }
 
 /// How light the wallpaper is where the clock is written, from 0 to 1.
@@ -123,7 +142,7 @@ pub fn column<'a, M: Clone + 'static>(s: Screen<'a>, field: Field<'a, M>, around
     let sheet = sheet(s.look, move |p| {
         widget::column::with_capacity(6)
             .push(face(s.picture, s.initials, p))
-            .push(line(s.name, Style::Title2, true, p.fg))
+            .push(name(s.name, p))
             .push_maybe(people)
             .push(password(field, s.said, p))
             .push(said(s.said, p))
@@ -161,6 +180,14 @@ pub fn other_screen<'a, M: 'static>(s: Screen<'a>) -> Element<'a, M> {
 
 fn ink(s: &Screen<'_>) -> Color {
     s.look.bar.get(s.wall_dark).ink
+}
+
+/// On one line, however long.
+fn name<'a, M: 'a>(name: &'a str, p: Palette) -> Element<'a, M> {
+    let name = line(name, Style::Title2, true, p.fg)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+    container(name).max_width(BOX).into()
 }
 
 /// The wallpaper and its veil.
