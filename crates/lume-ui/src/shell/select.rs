@@ -63,13 +63,25 @@ pub fn select<'a, M: Clone + 'static>(
     width: impl Into<Length>,
     p: Palette,
 ) -> Element<'a, M> {
+    with_icon(None, current, open, on_press, width, p)
+}
+
+/// The same with something before what it says: the app's icon.
+pub fn with_icon<'a, M: Clone + 'static>(
+    icon: Option<Element<'a, M>>,
+    current: impl Into<Cow<'a, str>>,
+    open: bool,
+    on_press: Option<M>,
+    width: impl Into<Length>,
+    p: Palette,
+) -> Element<'a, M> {
     let set = tokens::now();
     let current: Cow<'a, str> = current.into();
     let (t, m) = (&set.select, Size::Normal.measures(set));
     let look = Look::new(set, &p, on_press.is_some(), open);
     let width = width.into();
     let (ink, faint) = (look.ink, look.arrows);
-    let content = widget::row::with_children(vec![
+    let said = vec![
         text::text(current, Style::Control)
             .size(Pixels(text::px(m.text)))
             .wrapping(Wrapping::None)
@@ -82,9 +94,8 @@ pub fn select<'a, M: Clone + 'static>(
             .height(t.arrows)
             .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(faint) })))
             .into(),
-    ])
-    .spacing(t.gap)
-    .align_y(Alignment::Center);
+    ];
+    let content = widget::row::with_children(icon.into_iter().chain(said).collect::<Vec<Element<'a, M>>>()).spacing(t.gap).align_y(Alignment::Center);
     let content = widget::container(content).center_y(m.height).padding(Padding { left: t.pad_l, right: t.pad_r, ..Padding::ZERO });
     let style = move |fill: [Color; 2], focused: bool| {
         let mut s = widget::button::Style::new();

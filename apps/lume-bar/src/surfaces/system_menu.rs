@@ -10,7 +10,6 @@ use cosmic::iced::keyboard::{self, Key, key::Named};
 use cosmic::iced::widget::mouse_area;
 use cosmic::iced::{Alignment, Color, Event, Length, Padding, Subscription, event, window};
 use cosmic::widget::{self, container, svg, text};
-use lume_shell_core::hypr;
 use lume_shell_core::power::{self, PowerAction};
 use lume_shell_core::shell;
 use lume_ui::palette;
@@ -198,6 +197,11 @@ impl SystemMenu {
             cx.open_other("procs");
             return Task::none();
         }
+        // Asked first: nothing saves the windows' work (surfaces/logout.rs).
+        if matches!(action, SysAction::LogOut) {
+            cx.open_other("logout");
+            return Task::none();
+        }
         cx.close();
         let animations = cx.shared.animations;
         run(async move {
@@ -209,12 +213,9 @@ impl SystemMenu {
             match action {
                 SysAction::About => shell::open_settings("about"),
                 SysAction::Settings => shell::open_settings(""),
-                SysAction::TaskManager => {}
+                SysAction::TaskManager | SysAction::LogOut => {}
                 SysAction::Power(act) => power::act(act).await,
                 SysAction::LockScreen => lume_shell_core::detached::launch("sh", ["-c", LOCK_CMD]),
-                SysAction::LogOut => {
-                    hypr::dispatch("hl.dsp.exit()").await;
-                }
             }
         })
     }

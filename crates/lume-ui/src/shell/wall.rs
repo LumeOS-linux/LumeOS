@@ -6,7 +6,7 @@ use std::borrow::Cow;
 
 use cosmic::Element;
 use cosmic::iced::gradient::Linear;
-use cosmic::iced::{Background, Color, Gradient, Length, Padding, Radians};
+use cosmic::iced::{Background, Color, Gradient, Length, Radians};
 use cosmic::widget::{self, container};
 
 use crate::palette::Palette;
@@ -63,6 +63,8 @@ fn shaded<'a, M: 'a>(words: Cow<'a, str>, style: Style, y: f32, dark: bool, pale
     }
     // A text has no shadow of its own: the same one, under it.
     let shade = Color { a: tokens::now().wall.shade, ..c.veil };
-    let under = container(written(words.clone(), shade)).padding(Padding { top: y, ..Padding::ZERO });
-    cosmic::iced::widget::Stack::with_children(vec![under.into(), written(words, c.ink).into()]).into()
+    let under = cosmic::iced::widget::pin(written(words.clone(), shade)).y(y);
+    // The first one, unseen, is what takes room: the shade takes none.
+    let room = written(words.clone(), Color::TRANSPARENT);
+    cosmic::iced::widget::Stack::with_children(vec![room.into(), under.into(), written(words, c.ink).into()]).into()
 }

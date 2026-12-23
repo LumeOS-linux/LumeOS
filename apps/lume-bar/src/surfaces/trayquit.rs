@@ -13,9 +13,9 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::core::widget::Id as WidgetId;
-use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{
-    Background, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
+    Background, Border, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
 };
 use cosmic::widget::{self, container, image, svg, text};
 use lume_shell_core::tray;
@@ -35,6 +35,14 @@ const ICON_SIZE: f32 = 44.0;
 /// The card's width in the new look.
 const NEVOA_W: f32 = 260.0;
 const BUTTON_H: f32 = 28.0;
+/// The bold 13 px title's line, and the box it is centred in. At iced's 1.2
+/// and in 18 px the leg of «g» in «Log Out?» was cut (seen on the VM): the
+/// box leaves room under the line for g, p, q, y and ç.
+pub(super) const TITLE_LINE: LineHeight = LineHeight::Relative(1.3);
+pub(super) const TITLE_H: f32 = 22.0;
+/// The body's two lines at 11 px and 1.3, with the same room under the last.
+const BODY_LINE: LineHeight = LineHeight::Relative(1.3);
+const BODY_H: f32 = 34.0;
 /// Design system control corner (`SysTray.qml` `buttonRadius: Theme.radiusCtl`).
 const BUTTON_RADIUS: f32 = lume_ui::tokens::RADIUS_CTL;
 const BUTTON_GAP: f32 = 10.0;
@@ -256,32 +264,34 @@ impl Surface for TrayQuit {
             text(format!("Quit {name}?"))
                 .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
+                .line_height(TITLE_LINE)
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg)),
         )
         .width(Length::Fill)
-        .height(18)
+        .height(TITLE_H)
         .center_x(Length::Fill)
-        .center_y(18)
+        .center_y(TITLE_H)
         .clip(true);
 
         let body = container(
             text(format!("{name} will stop running in the background."))
                 .size(lume_ui::text::px(11.0))
+                .line_height(BODY_LINE)
                 .wrapping(Wrapping::Word)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
         .width(Length::Fill)
-        .height(30)
+        .height(BODY_H)
         .center_x(Length::Fill)
         .clip(true);
 
         let can_quit = self.target.is_some() && !self.quitting;
         let buttons = widget::row::with_children(vec![
-            cancel_button(look),
-            quit_button(look, can_quit),
+            cancel_button(look, Msg::Cancel, false),
+            destructive_button(look, "Quit", can_quit.then_some(Msg::Confirm)),
         ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
@@ -347,9 +357,20 @@ pub fn open_for(s: &Ctx<'_>, index: usize) -> Task<Message> {
     open_task(target, anchor_id(index))
 }
 
-fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
+/// The new look's button that Enter presses: its ring is on its edge, and takes no room.
+fn ringed<'a, M: 'a>(look: &Look, button: Element<'a, M>) -> Element<'a, M> {
+    let t = &lume_ui::tokens::now().control;
+    let border = Border { radius: t.radius.into(), width: t.focus_w, color: look.accent };
+    let ring = container(widget::Space::new().width(Length::Fill).height(t.height))
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style { border, ..Default::default() })));
+    cosmic::iced::widget::stack![button, ring].into()
+}
+
+/// An alert's Cancel, ringed in the accent when it is the one Enter presses (`default`).
+pub(super) fn cancel_button<'a, M: Clone + 'static>(look: &Look, on_press: M, default: bool) -> Element<'a, M> {
     if kit::nevoa() {
-        return button("Cancel", *look).strong().width(Length::Fill).on_press(Msg::Cancel).view();
+        let cancel = button("Cancel", *look).strong().width(Length::Fill).on_press(on_press).view();
+        return if default { ringed(look, cancel) } else { cancel };
     }
     let (ink, a_rest, a_hover, a_press) =
         if look.dark { (Color::WHITE, 0.11, 0.16, 0.22) } else { (Color::BLACK, 0.06, 0.09, 0.14) };
@@ -357,10 +378,15 @@ fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
     let bg_hover = over(look.card.bg, ink, a_hover);
     let bg_press = over(look.card.bg, ink, a_press);
     let fg = over(bg_rest, look.fg, 0.85);
+    let ring = look.accent;
     let style = move |bg: Color| {
         let mut s = widget::button::Style::new();
         s.background = Some(Background::Color(bg));
         s.border_radius = BUTTON_RADIUS.into();
+        if default {
+            s.border_width = 2.0;
+            s.border_color = ring;
+        }
         s.text_color = Some(fg);
         s.icon_color = Some(fg);
         s
@@ -386,13 +412,18 @@ fn cancel_button<'a>(look: &Look) -> Element<'a, Msg> {
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press(Msg::Cancel)
+    .on_press(on_press)
     .into()
 }
 
-fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
+/// An alert's button that does what cannot be undone (Quit, Log Out); inactive without `on_press`.
+pub(super) fn destructive_button<'a, M: Clone + 'static>(
+    look: &Look,
+    label: &'static str,
+    on_press: Option<M>,
+) -> Element<'a, M> {
     if kit::nevoa() {
-        return button("Quit", *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(enabled.then_some(Msg::Confirm)).view();
+        return button(label, *look).kind(Kind::Danger).strong().width(Length::Fill).on_press_maybe(on_press).view();
     }
     let bg_rest = DESTRUCTIVE;
     let bg_hover = scale_rgb(DESTRUCTIVE, 1.06);
@@ -409,7 +440,7 @@ fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
     };
     widget::button::custom(
         container(
-            text("Quit")
+            text(label)
                 .size(lume_ui::text::px(12.0))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(fg)),
@@ -428,7 +459,7 @@ fn quit_button<'a>(look: &Look, enabled: bool) -> Element<'a, Msg> {
         hovered: Box::new(move |_, _| style(bg_hover)),
         pressed: Box::new(move |_, _| style(bg_press)),
     })
-    .on_press_maybe(enabled.then_some(Msg::Confirm))
+    .on_press_maybe(on_press)
     .into()
 }
 
