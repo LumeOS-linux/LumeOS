@@ -162,11 +162,17 @@ pub fn content_bg(theme: &cosmic::Theme) -> Color {
 
 /// An opaque container class.
 pub fn fill(color: fn(&cosmic::Theme) -> Color) -> cosmic::style::Container<'static> {
+    fill_rounded(color, 0.0)
+}
+
+/// The same under what has rounded corners.
+pub fn fill_rounded(color: fn(&cosmic::Theme) -> Color, radius: f32) -> cosmic::style::Container<'static> {
     cosmic::style::Container::Custom(Box::new(move |theme: &cosmic::Theme| {
         cosmic::iced::widget::container::Style {
             background: Some(Background::Color(color(theme))),
             text_color: Some(on_bg(theme)),
             icon_color: Some(on_bg(theme)),
+            border: cosmic::iced::Border { radius: radius.into(), ..Default::default() },
             ..Default::default()
         }
     }))
@@ -304,6 +310,10 @@ fn list_pad_bottom() -> f32 {
 fn grid_pad_bottom() -> f32 {
     if look::nevoa() { list_pad_bottom() } else { GRID_PAD }
 }
+/// How far over the pane's end the row the keys go to stays (new look).
+pub fn selection_clear() -> f32 {
+    if look::nevoa() { list_pad_bottom() } else { 0.0 }
+}
 /// What says what is selected, and what is under it.
 const SELECTION_H: f32 = 26.0;
 const SELECTION_BELOW: f32 = 4.0;
@@ -328,10 +338,11 @@ pub fn place_of(tab: &Tab) -> Place {
     }
 }
 
-/// One column's cell: its text at the column's width, dates at the right.
+/// One column's cell: its text at the column's width, under the column's title
+/// in the new look; dates at the right in today's.
 fn column_cell<'a>(tab: &'a Tab, item: &'a Item, i: usize, col: Column, w: f32, interactive: bool) -> Element<'a, Message> {
     let extra = || item.path_opt().and_then(|p| tab.extra_dates(p.as_path()));
-    let right = col.right_aligned();
+    let right = col.right_aligned() && !look::nevoa();
     let w_text = (w - 2.0 * CELL_PAD).max(0.0);
     let text_cell = |s: String| -> Element<'a, Message> {
         let t = dim_cell(s, w_text);

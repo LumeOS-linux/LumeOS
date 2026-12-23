@@ -341,7 +341,7 @@ fn a_search_in_another_tab_does_not_scroll_this_one() {
 }
 
 /// The item the keys go to is in sight: under the toolbar and over the end of
-/// the pane.
+/// the pane, and over what says what is selected there.
 #[test]
 fn the_item_chosen_is_in_sight() {
     for view in [View::List, View::Grid] {
@@ -360,7 +360,7 @@ fn the_item_chosen_is_in_sight() {
             };
             let (inset, rows) = (view::rows_inset(view, app.header_h()), view::rows(tab, &eff, w));
             let (top, end) = (rows.top(row) - at, inset + rows.top(row + 1) - at);
-            assert!(top >= -0.5 && end <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
+            assert!(top >= -0.5 && end + view::selection_clear() <= tab.viewport_h + 0.5, "{view:?}, key {k}: the row is at {top}..{end}");
         }
     }
 }
