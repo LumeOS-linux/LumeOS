@@ -39,9 +39,15 @@ const GAP: f32 = 4.0;
 /// The older cards an expanded group shows under its front one.
 const OLDER_SHOWN: usize = 2;
 
-/// Whether an expanded group of `count`, `kept` of them here, shows them all.
-fn all_in_sight(count: usize, kept: usize) -> bool {
-    count <= kept.min(1 + OLDER_SHOWN)
+/// The new look's line under the front card's words, as `pill::Opts` takes
+/// it: how many there are, and once the group opens only those out of sight.
+/// With none left it goes as the group opens, `expand` of the way.
+fn count_line(count: usize, kept: usize, expanded: bool, expand: f32) -> (usize, f32) {
+    match count.saturating_sub(kept.min(1 + OLDER_SHOWN)) {
+        0 => (count, 1.0 - expand),
+        hidden if expanded => (hidden + 1, 1.0),
+        _ => (count, 1.0),
+    }
 }
 
 /// Between the cards of an expanded group.
@@ -328,7 +334,7 @@ impl Overlay for Toasts {
                     &t,
                     Opts {
                         card_w: self.card_w,
-                        loose: true,
+                        loose: 1.0,
                         count: total,
                         expanded: false,
                         can_expand: false,
@@ -434,7 +440,7 @@ impl Overlay for Toasts {
                 Opts {
                     card_w: self.card_w,
                     // Open, its cards stand one under another too.
-                    loose: alone && !toast.expanded,
+                    loose: if alone { 1.0 - expand } else { 0.0 },
                     count,
                     expanded: false,
                     can_expand: false,
@@ -442,9 +448,7 @@ impl Overlay for Toasts {
                     hovered: !toast.hovered.is_empty(),
                     hover_veil: false,
                     color_copied: copied(toast, latest.id),
-                    // No count of the others once it opens with all of them in
-                    // sight. Today's look keeps it.
-                    stack_hint: (super::kit::nevoa() && all_in_sight(count, popup.members.len())).then_some((count, 1.0 - expand)),
+                    stack_hint: super::kit::nevoa().then(|| count_line(count, popup.members.len(), toast.expanded, expand)),
                 },
                 Msgs {
                     activate: Msg::Activate { key: key.clone(), id: latest.id },
@@ -467,7 +471,7 @@ impl Overlay for Toasts {
                         &t,
                         Opts {
                             card_w: self.card_w,
-                            loose: false,
+                            loose: 0.0,
                             count: 1,
                             expanded: false,
                             can_expand: false,
@@ -935,10 +939,14 @@ mod tests {
     }
 
     #[test]
-    fn an_open_group_drops_its_count_only_with_every_card_in_sight() {
-        for (count, kept, all) in [(1, 1, true), (2, 2, true), (3, 3, true), (4, 4, false), (5, 20, false), (3, 1, false)] {
-            assert_eq!(all_in_sight(count, kept), all, "{kept} kept of {count}");
+    fn an_open_group_counts_only_the_cards_out_of_sight() {
+        // The line says one less than the number it is given: the front card.
+        for (count, kept, hidden) in [(1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 1), (5, 5, 2), (5, 20, 2), (3, 1, 2)] {
+            assert_eq!(count_line(count, kept, false, 0.0), (count, 1.0), "closed, {kept} kept of {count}");
+            let open = if hidden == 0 { (count, 0.0) } else { (hidden + 1, 1.0) };
+            assert_eq!(count_line(count, kept, true, 1.0), open, "open, {kept} kept of {count}");
         }
+        assert_eq!(count_line(2, 2, true, 0.25), (2, 0.75), "opening");
     }
 
     #[test]

@@ -154,8 +154,9 @@ impl Tokens {
 pub struct Opts {
     /// The card's width.
     pub card_w: f32,
-    /// Over the desktop by itself, not one of a list (the new look's shadow).
-    pub loose: bool,
+    /// How much of a sheet's shadow it casts (the new look): `1` over the
+    /// desktop by itself, `0` as one of a list.
+    pub loose: f32,
     /// Notifications in its group (stacked sheets & hint show past 1).
     pub count: usize,
     pub expanded: bool,
@@ -339,7 +340,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         let b = b.width(Length::Fill);
         if kit::nevoa() && !expanded && show_hint && max_lines > 1 {
             // The second line takes the height the count releases: the title stays put.
-            text_col.push(container(b).max_height(TextStyle::Callout.line_height() * (2.0 - hint_factor)).clip(true).width(Length::Fill).into());
+            text_col.push(nevoa::second_line(b.into(), TextStyle::Callout.line_height(), hint_factor));
         } else {
             text_col.push(b.into());
         }
@@ -352,7 +353,8 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         } else {
             format!("+{extra} notifications")
         };
-        let hint_col = Color { a: look.fg_subtle.a * hint_factor * hint_factor, ..look.fg_subtle };
+        let shown = if kit::nevoa() { nevoa::count_or_line(hint_factor).0 } else { hint_factor * hint_factor };
+        let hint_col = Color { a: look.fg_subtle.a * shown, ..look.fg_subtle };
         let hint_text = ui_text::emphasized(hint, TextStyle::Footnote)
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(hint_col));
@@ -361,7 +363,8 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
             // title + body glide softly into vertical center with zero snap.
             let line_h = if kit::nevoa() { TextStyle::Footnote.line_height() } else { 13.0 };
             let h = (line_h * hint_factor).max(1.0);
-            text_col.push(container(hint_text).height(h).clip(true).width(Length::Fill).into());
+            // The new look's is gone before it would be cut.
+            text_col.push(container(hint_text).height(h).clip(!kit::nevoa()).width(Length::Fill).into());
         } else {
             text_col.push(hint_text.into());
         }
@@ -476,11 +479,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
     if kit::nevoa() {
         let press = if slot_count { m.slot.unwrap_or(m.activate) } else { m.activate };
         let hot = o.hovered && o.hover_veil;
-        let card = if o.loose {
-            nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot)
-        } else {
-            nevoa::card(look, card_body, nevoa::card_radius(), Length::Fill, hot)
-        };
+        let card = nevoa::loose(look, card_body, nevoa::card_radius(), Length::Fill, hot, o.loose);
         return with_close(card, look, o.hovered, press, m.dismiss, m.enter, m.exit);
     }
     let bg = o.bg;

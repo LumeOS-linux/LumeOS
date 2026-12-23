@@ -62,15 +62,16 @@ fn grounded(look: &Look, bg: Color) -> Look {
 }
 
 /// `content` on a sheet with corners of `radius`; `hot`, under the pointer.
-/// It casts a card's short shadows: the centre's stand one under another, and
-/// a sheet's wide ones would add up between them.
+/// It casts only what a card does: the centre's stand one under another, and
+/// a sheet's shadows would add up between them.
 pub fn card<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
     placed(look, content, radius, width, hot).low().into()
 }
 
-/// A [`card`] over the desktop by itself, with a sheet's shadows.
-pub fn loose<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> Element<'a, M> {
-    placed(look, content, radius, width, hot).into()
+/// A [`card`] over the desktop by itself, with `alone` of a sheet's shadow:
+/// less as others come under it.
+pub fn loose<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool, alone: f32) -> Element<'a, M> {
+    placed(look, content, radius, width, hot).lowered(1.0 - alone.clamp(0.0, 1.0)).into()
 }
 
 fn placed<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32, width: Length, hot: bool) -> sheet::Sheet<'a, M> {
@@ -255,6 +256,82 @@ pub fn foot_under(inset: f32) -> f32 {
     (r - (r * r - beside * beside).sqrt()).max(FOOT_UNDER)
 }
 
+/// How much is seen of a pile's count and of the body's second line, which
+/// come in the same place, the count at `hint` of its height: one is gone
+/// before the other comes.
+pub fn count_or_line(hint: f32) -> (f32, f32) {
+    let turn = 2.0 * hint.clamp(0.0, 1.0) - 1.0;
+    (turn.max(0.0), (-turn).max(0.0))
+}
+
+/// `body`, of lines `line` high, on its way from one to two of them as the
+/// count under it gives up its height ([`count_or_line`]). The second is never
+/// cut across its letters: it fades in where it stays.
+pub fn second_line<'a, M: 'a>(body: Element<'a, M>, line: f32, hint: f32) -> Element<'a, M> {
+    Element::new(SecondLine { body, line, hint: hint.clamp(0.0, 1.0) })
+}
+
+struct SecondLine<'a, M> {
+    body: Element<'a, M>,
+    line: f32,
+    hint: f32,
+}
+
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for SecondLine<'_, M> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.body)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.body));
+    }
+
+    fn size(&self) -> cosmic::iced::Size<Length> {
+        cosmic::iced::Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        let body = self.body.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
+        let size = body.size();
+        let taken = (self.line * (2.0 - self.hint)).min(size.height);
+        layout::Node::with_children(cosmic::iced::Size::new(size.width, taken), vec![body])
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, operation: &mut dyn cosmic::iced::core::widget::Operation) {
+        if let Some(body) = layout.children().next() {
+            self.body.as_widget_mut().operate(&mut tree.children[0], body, renderer, operation);
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use cosmic::iced::core::Renderer as _;
+        let Some(body) = layout.children().next() else { return };
+        let b = body.bounds();
+        let mut lines = |y: f32, height: f32, seen: f32| {
+            let Some(clip) = (Rectangle { y, height, ..b }).intersection(viewport) else { return };
+            renderer.with_layer(clip, |renderer| {
+                renderer.with_opacity(seen, |renderer| {
+                    self.body.as_widget().draw(&tree.children[0], renderer, theme, style, body, cursor, &clip);
+                });
+            });
+        };
+        lines(b.y, self.line.min(b.height), 1.0);
+        let (_, second) = count_or_line(self.hint);
+        if second > 0.0 && b.height > self.line {
+            lines(b.y + self.line, b.height - self.line, second);
+        }
+    }
+}
+
 /// The last `shown` of `content`, which only looks: nothing in it is pressed.
 struct Foot<'a, M> {
     content: Element<'a, M>,
@@ -301,6 +378,16 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_piles_count_and_the_second_line_are_never_seen_together() {
+        assert_eq!(count_or_line(1.0), (1.0, 0.0), "closed");
+        assert_eq!(count_or_line(0.0), (0.0, 1.0), "open");
+        for step in 0..=100 {
+            let (count, line) = count_or_line(step as f32 / 100.0);
+            assert!(count * line == 0.0 && (0.0..=1.0).contains(&(count + line)), "{step}: {count}, {line}");
+        }
+    }
 
     #[test]
     fn a_cards_cut_top_stays_under_the_round_corner_before_it() {
