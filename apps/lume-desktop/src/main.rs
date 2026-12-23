@@ -1942,6 +1942,7 @@ impl Desktop {
         self.prune_icons();
         self.keep_cells();
         let shown: HashSet<(&PathBuf, Option<SystemTime>)> = self.entries.iter().map(|e| (&e.path, e.modified)).collect();
+        nevoa::keep_names(self.entries.iter().map(|e| e.label.as_str()));
         self.thumbs.retain(|p, _| self.entries.iter().any(|e| &e.path == p));
         // What was asked of files gone or changed is forgotten with them.
         self.asked.retain(|(p, m)| shown.contains(&(p, *m)));
@@ -3883,20 +3884,11 @@ impl Desktop {
     fn icon_nevoa<'a>(&'a self, e: &'a Entry, picture: Element<'a, Message>, selected: bool) -> Element<'a, Message> {
         let (p, set) = (self.palette, lume_ui::tokens::now());
         let lines = nevoa::name_lines(lume_ui::text::Style::Callout.line_height());
-        let label = |c: Color| -> Element<'a, Message> {
-            lume_ui::text::callout(e.label.as_str())
-                .width(CELL.width - 10.0)
-                .align_x(atext::Alignment::Center)
-                .wrapping(atext::Wrapping::WordOrGlyph)
-                .ellipsize(atext::Ellipsize::Middle(atext::EllipsizeHeightLimit::Lines(lines)))
-                .class(cosmic::style::Text::Color(c))
-                .into()
-        };
         let picture = nevoa::plate(picture, selected.then_some(p.control.chosen), set.control.radius, [ICON_PLATE; 2]);
         let name = if selected {
-            nevoa::plate(label(p.control.on_accent), Some(p.accent), set.bar.badge_radius, [1.0, 4.0])
+            nevoa::plate(nevoa::name(&e.label, lines, p.control.on_accent), Some(p.accent), set.bar.badge_radius, [1.0, 4.0])
         } else {
-            nevoa::over_wallpaper(label, &p)
+            nevoa::over_wallpaper(&e.label, lines, &p)
         };
         widget::column::with_children(vec![picture, name])
             .spacing(nevoa::NAME_GAP)
