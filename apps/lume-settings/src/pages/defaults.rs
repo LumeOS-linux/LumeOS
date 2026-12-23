@@ -136,7 +136,7 @@ impl Page {
                     }
                     _ => label("—", 13.0, look.fg_subtle),
                 };
-                let icon = crate::icons::glyph(glyph, 18.0, look.fg);
+                let icon = crate::icons::glyph::<Msg>(glyph, 18.0, look.fg);
                 if crate::widgets::nevoa() {
                     return crate::widgets::lead_row(icon, title, None, select, look);
                 }

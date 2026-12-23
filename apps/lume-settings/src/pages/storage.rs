@@ -158,7 +158,7 @@ fn new_removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> E
     let (title, subtitle) = device_words(dev);
     let gap = lume_ui::tokens::now().group.row_gap;
     let buttons = widget::row::with_children(device_buttons(dev, busy, look)).spacing(gap);
-    widgets::lead_row(glyph("usb", 18.0, look.fg), title, Some(subtitle.into()), buttons, look)
+    widgets::lead_row(glyph::<Msg>("usb", 18.0, look.fg), title, Some(subtitle.into()), buttons, look)
 }
 
 /// A disk: what it is, how full, and in numbers. From 90 % on it is in red.
