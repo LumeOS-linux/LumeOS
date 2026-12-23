@@ -379,6 +379,10 @@ mod tests {
                     at(name, p.fg, on(plate), READS);
                 }
                 at("placeholder", p.subtle_on(c.fill), on(c.fill), READS);
+                // A row's detail, on the plate of the one chosen.
+                for (name, plate) in [("detail of the chosen", c.top), ("the same, base", c.base)] {
+                    at(name, p.subtle_on(plate), on(plate), READS);
+                }
                 at("bar's glyph, pressed", p.fg, on(p.window.pressed), SEEN);
                 for (name, ink) in [("danger", p.danger), ("success", p.success), ("warn", p.warn)] {
                     at(name, ink, ground, READS);
