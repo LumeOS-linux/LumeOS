@@ -153,6 +153,17 @@ pub fn text<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color, w
         .class(cosmic::style::Text::Color(color))
 }
 
+/// Text in a style of the tokens, at its regular weight or its emphasized one.
+pub fn styled<'a, M: 'a>(
+    s: impl Into<Cow<'a, str>> + 'a,
+    style: lume_ui::text::Style,
+    emphasized: bool,
+    color: Color,
+) -> widget::Text<'a, cosmic::Theme> {
+    let weight = if emphasized { style.emphasized_weight() } else { style.weight() };
+    text::<M>(s, style.token(tokens::now()).size, color, weight)
+}
+
 /// A one-line label that never wraps.
 pub fn label<'a, M: 'a>(s: impl Into<Cow<'a, str>> + 'a, px: f32, color: Color) -> Element<'a, M> {
     text::<M>(s, px, color, Weight::Normal).wrapping(Wrapping::None).into()

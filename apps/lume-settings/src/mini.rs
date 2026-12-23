@@ -13,7 +13,7 @@ use cosmic::iced::advanced::widget::{Tree, Widget};
 use cosmic::iced::advanced::{Renderer as _, renderer};
 use cosmic::iced::border::Radius;
 use cosmic::iced::widget::image::Handle;
-use cosmic::iced::{Background, Border, Color, ContentFit, Length, Rectangle, Shadow, Size, mouse};
+use cosmic::iced::{Background, Border, Color, ContentFit, Length, Rectangle, Shadow, Size, Vector, mouse};
 use cosmic::widget;
 use lume_settings_core::wallpapers;
 use lume_ui::tokens;
@@ -218,8 +218,8 @@ impl Scene {
         ];
         let w = 56.0 * tiles.len() as f32 + 16.0;
         let (x, y) = ((screen - w) / 2.0, foot - 78.0);
-        let edge = self.look.palette.sheet;
-        pen.quad([x, y, w, 66.0], 20.0, edge.solid, Shadow { color: edge.contact, blur_radius: 12.0, ..Shadow::default() });
+        let (edge, set) = (self.look.palette.sheet, &tokens::now().sheet);
+        pen.quad([x, y, w, 66.0], 20.0, edge.solid, cast(edge.contact, set.contact_y, set.contact_blur));
         for (i, s) in tiles.into_iter().enumerate() {
             pen.flat([x + 14.0 + 56.0 * i as f32, y + 11.0, 44.0, 44.0], 12.0, tint(s));
         }
@@ -234,11 +234,11 @@ impl Scene {
             [x, y, w, h],
             tokens::now().sheet.radius,
             sheet.solid,
-            Shadow { color: sheet.shadow, offset: cosmic::iced::Vector::new(0.0, 12.0), blur_radius: 36.0 },
+            cast(sheet.shadow, tokens::now().sheet.shadow_y, tokens::now().sheet.shadow_blur),
         );
         // The page, from under the bar and beside the list.
         let page = [x + side, y + 40.0, w - side, h - 40.0];
-        pen.quad(page, Radius { top_left: 16.0, ..Radius::default() }, l.content_bg, Shadow::default());
+        pen.quad(page, Radius { top_left: tokens::now().sheet.card_radius, ..Radius::default() }, l.content_bg, Shadow::default());
         pen.words(x + side + 84.0, y + 20.0, 96.0, l.fg);
         for i in 0..3 {
             pen.flat([x + w - 106.0 + 38.0 * i as f32, y + 15.0, 10.0, 10.0], 3.0, l.fg_subtle);
@@ -262,11 +262,7 @@ impl Scene {
                 [cx, top, cw, 2.0 * row_h],
                 set.group.radius,
                 sheet.card_solid,
-                Shadow {
-                    color: sheet.card_shadow,
-                    offset: cosmic::iced::Vector::new(0.0, set.sheet.card_shadow_y),
-                    blur_radius: set.sheet.card_shadow_blur,
-                },
+                cast(sheet.card_shadow, set.sheet.card_shadow_y, set.sheet.card_shadow_blur),
             );
             pen.flat([cx + 15.0, top + row_h - 0.5, cw - 30.0, 1.0], 0.0, control.line);
             for (row, words) in [(0.0, 86.0), (row_h, 108.0)] {
@@ -285,6 +281,11 @@ impl Scene {
             top += 2.0 * row_h + 30.0;
         }
     }
+}
+
+/// A shadow straight under what casts it.
+fn cast(color: Color, y: f32, blur: f32) -> Shadow {
+    Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
 }
 
 /// The colour of a page's tile.

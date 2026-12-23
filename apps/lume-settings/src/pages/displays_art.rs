@@ -30,6 +30,8 @@ use cosmic::iced::widget::canvas::{
 use cosmic::iced::{Color, Pixels, Point, Rectangle, Size, Vector};
 use cosmic::widget::image;
 
+use lume_ui::text::Style;
+
 use crate::widgets;
 
 /// What the GPU image cache knows an image by.
@@ -627,21 +629,24 @@ fn small_dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, pal: &Palet
 fn name_plates(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, s: &Screen, pal: &Palette) {
     let (x, y, h) = (inner.x + 6.0, inner.y + mb + 6.0, 19.0);
     let num = s.num.to_string();
-    let num_w = text_w(&num, 11.0, Weight::Semibold);
-    let w = 7.0 + num_w + 5.0 + text_w(s.label, 11.0, Weight::Semibold) + 8.0;
+    let (name, mode) = (Style::Subheadline, Style::Caption);
+    let (px, heavy) = (name.token(lume_ui::tokens::now()).size, name.emphasized_weight());
+    let num_w = text_w(&num, px, heavy);
+    let w = 7.0 + num_w + 5.0 + text_w(s.label, px, heavy) + 8.0;
     if w >= inner.width - 8.0 {
         return;
     }
     frame.fill(&rr(x, y, w, h, h / 2.0), pal.card);
     let mid = y + h / 2.0;
-    label(frame, &num, Point::new(x + 7.0, mid), 11.0, pal.accent_ink, Weight::Semibold, Horizontal::Left);
-    label(frame, s.label, Point::new(x + 12.0 + num_w, mid), 11.0, pal.fg, Weight::Semibold, Horizontal::Left);
+    label(frame, &num, Point::new(x + 7.0, mid), px, pal.accent_ink, heavy, Horizontal::Left);
+    label(frame, s.label, Point::new(x + 12.0 + num_w, mid), px, pal.fg, heavy, Horizontal::Left);
     let Some(sub) = s.sub else { return };
-    let w = text_w(sub, 10.0, Weight::Normal) + 15.0;
+    let px = mode.token(lume_ui::tokens::now()).size;
+    let w = text_w(sub, px, mode.weight()) + 15.0;
     if w < inner.width - 8.0 && inner.height - mb > 50.0 {
         let y = y + h + 3.0;
         frame.fill(&rr(x, y, w, 16.0, 8.0), pal.card);
-        label(frame, sub, Point::new(x + 7.0, y + 8.0), 10.0, pal.fg_subtle, Weight::Normal, Horizontal::Left);
+        label(frame, sub, Point::new(x + 7.0, y + 8.0), px, pal.fg_subtle, mode.weight(), Horizontal::Left);
     }
 }
 

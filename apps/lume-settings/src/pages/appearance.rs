@@ -1160,10 +1160,10 @@ fn theme_card<'a>(
     if crate::widgets::nevoa() {
         let wall = walls[usize::from(dark_opt)].1.clone();
         let shown = pictures.desktop(wall, Look::new(dark_opt, look.accent), mini::Shows::Window, THEME_SCREEN, Length::Fill, THEME_H);
-        let (ink, weight) = if active { (look.fg, Weight::Semibold) } else { (look.fg_subtle, Weight::Medium) };
+        let ink = if active { look.fg } else { look.fg_subtle };
         let col = widget::column::with_children(vec![
             crate::widgets::chosen(shown, active, lume_ui::tokens::now().control.radius, look),
-            crate::widgets::text::<Msg>(label, FONT_ROW, ink, weight).into(),
+            crate::widgets::styled::<Msg>(label, lume_ui::text::Style::Row, active, ink).into(),
         ])
         .spacing(8)
         .align_x(Alignment::Center)

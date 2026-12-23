@@ -739,7 +739,7 @@ impl Page {
                     "These apps open floating and stay visible on every workspace of their monitor. Super+Y pins or unpins the focused window.",
                     crate::widgets::FONT_SUB,
                     look.fg_subtle,
-                    Weight::Normal,
+                    crate::widgets::WEIGHT_BODY,
                 )
                 .into(),
             );

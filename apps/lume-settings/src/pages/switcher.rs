@@ -1033,6 +1033,7 @@ fn load_walls() -> Task<Msg> {
 /// A style of the switcher in the new look: a card with the switcher small in
 /// a well, the one in use with the accent's ring on its edge.
 fn new_style_card<'a>(style: SwitcherStyle, active: bool, look: &Look) -> Element<'a, Msg> {
+    use lume_ui::text::Style;
     let set = lume_ui::tokens::now();
     let (c, sheet) = (look.palette.control, look.palette.sheet);
     let mini = StyleMini {
@@ -1044,12 +1045,12 @@ fn new_style_card<'a>(style: SwitcherStyle, active: bool, look: &Look) -> Elemen
         plate: Some((sheet.solid, c.line)),
     };
     let well = widgets::plain(Element::new(mini), c.fill, Border { radius: set.control.radius.into(), ..Border::default() });
-    let says = |s: &'static str, px: f32, ink: Color, weight: Weight| text::<Msg>(s, px, ink, weight).align_x(Horizontal::Center).width(Length::Fill);
+    let says = |s: &'static str, style: Style, heavy: bool, ink: Color| widgets::styled::<Msg>(s, style, heavy, ink).align_x(Horizontal::Center).width(Length::Fill);
     let inner = widget::column::with_children(vec![
         well.width(Length::Fill).into(),
         widget::Space::new().height(4).into(),
-        says(style_name(style), 12.0, look.fg, if active { Weight::Semibold } else { Weight::Medium }).into(),
-        says(style.subtitle(), 10.0, look.fg_subtle, Weight::Normal).into(),
+        says(style_name(style), Style::Readout, active, look.fg).into(),
+        says(style.subtitle(), Style::Caption, false, look.fg_subtle).into(),
     ])
     .spacing(3)
     .width(Length::Fill);

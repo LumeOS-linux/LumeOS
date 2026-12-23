@@ -14,6 +14,7 @@ use crate::look::Look;
 use crate::widgets::{self, card, group, page, row, switch_row, text};
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button;
+use lume_ui::text::Style;
 use lume_ui::tokens;
 
 const ORB_META: &[(&str, &str, Color)] = &[
@@ -56,8 +57,9 @@ pub enum Msg {
 /// An orb in the new look: a small button's plate, to be dragged.
 fn new_chip<'a>(id: &str, label: &'static str, dot: Color, dragged: bool, look: &Look) -> Element<'a, Msg> {
     let (set, p) = (tokens::now(), &look.palette);
-    let mark = widgets::plain(widget::Space::new(), dot, Border { radius: 3.0.into(), ..Border::default() }).width(6).height(6);
-    let says = widget::row::with_children(vec![mark.into(), text::<Msg>(label, 11.0, look.fg, Weight::Semibold).into()])
+    let size = 6.0;
+    let mark = widgets::plain(widget::Space::new(), dot, Border { radius: (size / 2.0).into(), ..Border::default() }).width(size).height(size);
+    let says = widget::row::with_children(vec![mark.into(), widgets::styled::<Msg>(label, Style::Subheadline, true, look.fg).into()])
         .spacing(6)
         .align_y(Alignment::Center);
     let plate = button::raised(set, p, [p.control.top, p.control.base]);
@@ -641,7 +643,7 @@ impl Page {
         // As the island is on a bar of the new look, whole.
         let center_pill: Element<'a, Msg> = if new {
             let sheet = look.palette.sheet;
-            let pill = container(text::<Msg>("✦ Island", 11.0, look.fg, Weight::Semibold)).padding([0, 9]).center_y(30);
+            let pill = container(widgets::styled::<Msg>("✦ Island", Style::Subheadline, true, look.fg)).padding([0, 9]).center_y(30);
             let mut plate = button::raised(tokens::now(), &look.palette, [sheet.solid; 2]);
             plate.wire = look.palette.control.line;
             relief(pill, plate, 15.0).into()
