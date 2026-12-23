@@ -155,7 +155,7 @@ fn icons_that_are_not_installed_are_not_named() {
 fn only_what_changes_is_written() {
     use std::os::unix::fs::MetadataExt;
     let home = Home::new("few");
-    home.settings(r#"{"ui_font":"Adwaita Sans","accent":"#006ECE"}"#);
+    home.settings(r##"{"ui_font":"Adwaita Sans","accent":"#006ECE"}"##);
     assert!(home.run());
     // A file put in place of another is another inode.
     let picture = || {
@@ -171,7 +171,7 @@ fn only_what_changes_is_written() {
     let before = picture();
     assert!(before.len() > 100, "{} files", before.len());
 
-    home.settings(r#"{"ui_font":"Inter","accent":"#006ECE"}"#);
+    home.settings(r##"{"ui_font":"Inter","accent":"#006ECE"}"##);
     assert!(home.run());
     let after = picture();
     let touched: Vec<_> = after.iter().filter(|(k, (ino, _))| before[*k].0 != *ino).map(|(k, _)| k).collect();
@@ -179,7 +179,7 @@ fn only_what_changes_is_written() {
     assert!(touched.iter().all(|k| k.ends_with("font")));
 
     // The accent: more of them, and none that says the same as before.
-    home.settings(r#"{"ui_font":"Inter","accent":"#8A2BE2"}"#);
+    home.settings(r##"{"ui_font":"Inter","accent":"#8A2BE2"}"##);
     assert!(home.run());
     let last = picture();
     let touched: Vec<_> = last.iter().filter(|(k, (ino, _))| after[*k].0 != *ino).collect();
