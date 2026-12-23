@@ -44,12 +44,12 @@ struct Sent {
     to: f64,
     /// How many frames there had been.
     frames: u64,
-    /// A step after the last frame brings none: it is not waited for forever.
-    until: Option<Instant>,
+    /// Past the last frame there is none to come: it is not waited for forever.
+    until: Instant,
 }
 
-/// How long a step may take to bring its frame.
-const STEP: Duration = Duration::from_secs(1);
+/// How long the frame of a seek or a step is waited for.
+const WAIT: Duration = Duration::from_secs(2);
 
 impl Media {
     /// Opens `url` (blocks up to 5 s while the pipeline prerolls, as
@@ -132,7 +132,7 @@ impl Media {
         self.video.pipeline().query_position::<gst::ClockTime>().map(|at| Duration::from(at).as_secs_f64())
     }
 
-    fn send(&mut self, to: f64, until: Option<Instant>) {
+    fn send(&mut self, to: f64, until: Instant) {
         self.at.set(to);
         self.sent = Some(Sent { to, frames: self.video.frames(), until });
     }
@@ -146,7 +146,7 @@ impl Media {
         }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
         match self.video.seek(to, exact) {
-            Ok(()) => self.send(to.as_secs_f64(), None),
+            Ok(()) => self.send(to.as_secs_f64(), Instant::now() + WAIT),
             Err(err) => log::warn!("seek to {secs:.2}s failed: {err}"),
         }
     }
@@ -216,7 +216,7 @@ impl Media {
         if !self.video.eos() {
             let to = self.seen().0 + self.frame();
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
-            self.send(to.min(self.duration()), Some(Instant::now() + STEP));
+            self.send(to.min(self.duration()), Instant::now() + WAIT);
         }
     }
 
@@ -227,14 +227,20 @@ impl Media {
         }
         self.set_paused(true);
         let (middle, start) = self.seen();
-        self.seek(step_from(middle, self.frame(), start), true);
+        // From a place that is still waited for, that wait goes on.
+        let until = self.on_its_way().and(self.sent.as_ref()).map(|sent| sent.until);
+        let cut = self.sent.as_ref().map(|sent| sent.to);
+        self.seek(step_from(middle, self.frame(), start, cut), true);
+        if let (Some(until), Some(sent)) = (until, &mut self.sent) {
+            sent.until = until;
+        }
     }
 
     /// Where it was sent, while what is on screen is not yet that.
     fn on_its_way(&self) -> Option<f64> {
         let sent = self.sent.as_ref()?;
         let waits = !self.video.eos()
-            && sent.until.is_none_or(|until| Instant::now() < until)
+            && Instant::now() < sent.until
             && (sent.frames == self.video.frames() || self.asked().is_none());
         waits.then_some(sent.to)
     }
@@ -287,10 +293,14 @@ fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
 }
 
 /// Where to look for the frame before the one with its middle at `middle`. One
-/// that is there for longer than is usual starts earlier than that.
-fn step_from(middle: f64, frame: f64, start: Option<f64>) -> f64 {
+/// that is there for longer than is usual starts earlier than that: from its
+/// start it is half a frame, but from where the last seek `cut` it, a whole
+/// one, and it may take a few of these to get out of it.
+fn step_from(middle: f64, frame: f64, start: Option<f64>, cut: Option<f64>) -> f64 {
     let to = middle - frame;
-    start.map_or(to, |start| to.min(start - 0.001)).max(0.0)
+    let Some(start) = start else { return to.max(0.0) };
+    let is_cut = cut.is_some_and(|cut| (cut - start).abs() < 1e-6);
+    to.min(start - if is_cut { frame } else { frame / 2.0 }).max(0.0)
 }
 
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
@@ -346,18 +356,41 @@ mod tests {
                     if rounded { (at * 1000.0).round() / 1000.0 } else { at }
                 };
                 // As it is while playing, and cut by the seek there after that.
-                let mut start = time(1000);
+                let (mut start, mut cut) = (time(1000), None);
                 for n in (0..1000).rev() {
-                    let to = step_from(middle_of(start, time(n + 2), frame), frame, Some(start));
+                    let to = step_from(middle_of(start, time(n + 2), frame), frame, Some(start), cut);
                     assert!(time(n) < to && to < time(n + 1), "{fps} {rounded} {n}: {to}");
-                    start = to;
+                    (start, cut) = (to, Some(to));
                 }
-                assert_eq!(step_from(middle_of(start, time(1), frame), frame, Some(start)), 0.0);
+                assert_eq!(step_from(middle_of(start, time(1), frame), frame, Some(start), cut), 0.0);
             }
         }
-        // A frame there for three times as long as usual, whole.
-        assert!(step_from(middle_of(2.0, 2.3, 0.1), 0.1, Some(2.0)) < 2.0);
         // It is not known for how long: the start is all there is.
-        assert!((step_from(middle_of(2.0, 2.0, 0.1), 0.1, Some(2.0)) - 1.95).abs() < 1e-9);
+        assert!((step_from(middle_of(2.0, 2.0, 0.1), 0.1, Some(2.0), None) - 1.95).abs() < 1e-9);
+    }
+
+    #[test]
+    fn stepping_back_leaves_a_frame_that_is_there_for_long() {
+        let frame = 1.0 / 30.0;
+        // Twice as long, two of them in a row, and ten times.
+        let long = [1, 1, 2, 1, 2, 2, 1, 10, 1, 1];
+        let starts: Vec<f64> =
+            long.iter().scan(0, |at, n| Some(f64::from(std::mem::replace(at, *at + n)) * frame)).collect();
+        let end = |n: usize| starts[n] + f64::from(long[n]) * frame;
+        let mut at = long.len() - 1;
+        let (mut start, mut cut) = (starts[at], None);
+        let mut taken = vec![0; long.len()];
+        while at > 0 {
+            taken[at] += 1;
+            assert!(taken[at] <= long[at], "{at}: {taken:?}");
+            let to = step_from(middle_of(start, end(at), frame), frame, Some(start), cut);
+            let there = starts.iter().rposition(|start| *start <= to).unwrap();
+            assert!(at - there <= 1, "{at} to {there}");
+            (start, cut) = (to, Some(to));
+            at = there;
+        }
+        assert_eq!((taken[9], taken[8], taken[6], taken[1]), (1, 1, 1, 1), "{taken:?}");
+        // Come to while playing, the long one is whole, and left at once.
+        assert!(step_from(middle_of(starts[7], end(7), frame), frame, Some(starts[7]), None) < starts[7]);
     }
 }
