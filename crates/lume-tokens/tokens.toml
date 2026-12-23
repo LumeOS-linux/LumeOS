@@ -551,6 +551,38 @@ edge_w = 0.5
 glyph = 8.0
 glyph_alpha = 0.55
 
+# The bar along a window's top (`shell::window`). In `hoje` it is the strip
+# with the lights, and only its height is of here.
+[window]
+bar_h = 52.0
+pad_x = 6.0
+gap = 8.0
+# A button: where it is pressed, the disc seen under the pointer, its glyph.
+button = 40.0
+disc = 26.0
+glyph = 15.0
+# The ring of the keyboard's focus is this far out of the disc.
+focus_gap = 1.0
+# The page's corner beside a sidebar.
+page_radius = 16.0
+
+# A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
+# In `hoje` the tabs are `header_tabs`'.
+[tab]
+height = 24.0
+radius = 12.0
+pad_x = 12.0
+# Between two that share a strip, and between two in a window's bar.
+gap = 4.0
+bar_gap = 0.0
+text = 11.0
+# Its × and where that is pressed, between it and the name, and from it to
+# the edge of a tab that shares its strip.
+close = 12.0
+close_button = 20.0
+close_gap = 8.0
+close_edge = 10.0
+
 # The fade at a scrolled list's edges (`shell::edge_fade`).
 [edge_fade]
 # Default fade band height (`EdgeFade.qml`: `height: 28`).
@@ -702,6 +734,16 @@ chosen_line = { dark = { accent = 1.0, alpha = 0.0 }, light = { accent = 1.0, al
 danger_soft = { dark = "button", light = "button" }
 success_soft = { dark = "button", light = "button" }
 
+# A window's page and, until lume-comp's glass reaches it, its bar; and the
+# bar's buttons, pressed (the veil under the pointer is `control.fill_2`),
+# the one that closes under the pointer and pressed, and its × then.
+[palette.window]
+page = { dark = "panel", light = "panel" }
+pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
+close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
+close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
+on_close = { dark = "fg", light = "fg" }
+
 # The frame of a card: its line, and the rim inside it, this much of the way
 # from the card made opaque to white.
 [palette.frame]
@@ -841,6 +883,15 @@ text = 13.0
 edge_w = 1.0
 focus_w = 2.0
 
+[nevoa.window]
+bar_h = 40.0
+
+[nevoa.tab]
+height = 26.0
+radius = 13.0
+text = 12.0
+close = 11.0
+
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
 danger = { dark = "#FFB4AC", light = "#A8201A" }
@@ -879,6 +930,13 @@ danger_pressed = { dark = "#A8201A", light = "#A8201A" }
 on_danger_solid = { dark = "white", light = "white" }
 danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#A8201A", alpha = 0.12 } }
 success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
+
+[nevoa.palette.window]
+page = { dark = "#1B1C20", light = "#F8F8F6" }
+pressed = { dark = { color = "fg", alpha = 0.24 }, light = { color = "fg", alpha = 0.24 } }
+close_hover = { dark = "#B3261E", light = "#B3261E" }
+close_pressed = { dark = "#861D17", light = "#861D17" }
+on_close = { dark = "white", light = "white" }
 
 [nevoa.palette.card]
 divider = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
