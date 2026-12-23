@@ -648,7 +648,9 @@ pub enum Message {
     Scanned(Scan),
     ToggleExpand(PathBuf),
     FolderScanned(FolderScan),
-    Click(usize),
+    /// The items pressed are told by their `tab::key`: the listing may change
+    /// before the press is heard.
+    Click(PathBuf),
     Key(Modifiers, Key),
     Modifiers(Modifiers),
     Scrolled(u64, f32, f32),
@@ -772,7 +774,7 @@ pub enum Message {
     RenameStart,
     RenameInput(String),
     RenameSubmit,
-    ContextItem(usize, Option<Point>),
+    ContextItem(PathBuf, Option<Point>),
     ContextEmpty(Option<Point>),
     FolderMenuToggle,
     FolderMenuReady(u64, Vec<menu::Template>),
@@ -1489,7 +1491,7 @@ impl App {
                 }
                 return Task::batch(tasks);
             }
-            Message::Click(pos) => {
+            Message::Click(which) => {
                 self.menu = None;
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
@@ -1499,8 +1501,7 @@ impl App {
                 self.tab_mut().rename = None;
                 let id = self.tab().id;
                 let now = Instant::now();
-                let Some(item) = self.tab().item_at(pos) else { return Task::none() };
-                let which = item.path_opt().cloned().unwrap_or_else(|| item.name.clone().into());
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 let double =
                     matches!(&self.last_click, Some((t, w, at)) if *t == id && *w == which && now - *at < DOUBLE_CLICK);
                 let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
@@ -2156,7 +2157,7 @@ impl App {
             Message::TrashChanged => {
                 self.refresh_places();
                 let affected = ops::Affected { trash: true, ..Default::default() };
-                return self.rescan_affected(&affected, &[]);
+                return self.rescan_affected(&affected, &[], Instant::now());
             }
             Message::Open => return self.activate(),
             Message::OpenInNewTab => {
@@ -2455,13 +2456,16 @@ impl App {
                 self.tab_mut().rename = None;
                 return self.ops.start(Operation::Rename { from: rename.from, to });
             }
-            Message::ContextItem(pos, point) => {
+            Message::ContextItem(which, point) => {
                 self.bookmark_menu = None;
                 self.bookmark_rename = None;
                 self.tab_mut().rename = None;
+                let Some(pos) = self.tab().position_of(&which) else { return Task::none() };
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
+                // The menu is of these, whatever ends while it is open.
+                self.tab_mut().keep_choice();
                 let cache = self.mime_apps.get();
                 self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
@@ -2495,6 +2499,7 @@ impl App {
             }
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
+                    self.tab_mut().keep_choice();
                     self.templates = templates;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
@@ -2755,7 +2760,7 @@ impl App {
                             .unwrap_or_else(Task::none)
                     };
                     self.sync_close_notice();
-                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected);
+                    let rescan = self.rescan_affected(&done.affected, &done.selection.selected, done.began);
                     return match action {
                         CloseAction::CloseNow => Task::batch([task, rescan, self.close_window()]),
                         CloseAction::KeepOpen => Task::batch([task, stall_task, rescan]),
@@ -3079,7 +3084,9 @@ impl App {
         }
     }
 
-    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf]) -> Task<Message> {
+    /// What the operation that `began` then made is chosen once listed, unless
+    /// the person chose since: the next Delete is of what they chose.
+    fn rescan_affected(&mut self, affected: &ops::Affected, selected: &[PathBuf], began: Instant) -> Task<Message> {
         let sizes = self.sizes;
         let starred_paths = self.starred.paths_vec();
         let mut tasks = Vec::new();
@@ -3113,7 +3120,7 @@ impl App {
             if !root_hit && expanded_hits.is_empty() {
                 continue;
             }
-            if !selected.is_empty() {
+            if !selected.is_empty() && !tab.chose_since(began) {
                 let mut tab_dirs = std::collections::HashSet::new();
                 if let Some(dir) = tab.location.path_opt() {
                     tab_dirs.insert(ops::normalize_dir(dir));
@@ -4122,7 +4129,7 @@ impl App {
         let item = tab.item_at(pos)?.clone();
         let tab = self.tab_mut();
         if tab.selected.contains(&pos) {
-            tab.cursor = Some(pos);
+            tab.put_cursor(pos);
         } else {
             tab.click(pos, false, false);
         }
@@ -5035,9 +5042,6 @@ impl Application for App {
             // Its popup goes with it.
             return self.update(Message::MenuClose);
         }
-        if self.quick_look.take().is_some() {
-            return Task::none();
-        }
         if self.columns_dialog.is_some() {
             return self.update(Message::ColumnsDialog(false));
         }
@@ -5046,6 +5050,10 @@ impl Application for App {
         }
         if self.ops.has_dialog() {
             return self.ops.cancel_dialog();
+        }
+        // Under the dialogs: what it asks before deleting is over it.
+        if self.quick_look.take().is_some() {
+            return Task::none();
         }
         if self.bookmark_rename.take().is_some() {
             return Task::none();
@@ -5816,8 +5824,8 @@ mod args_tests {
             let mut this = Self { app, dir };
             this.scan();
             let tab = this.app.tab_mut();
-            tab.selected = chosen.iter().copied().collect();
-            tab.cursor = Some(shown);
+            chosen.iter().for_each(|&pos| tab.click(pos, true, false));
+            tab.put_cursor(shown);
             let _ = this.app.handle(Message::QuickLook);
             this
         }
@@ -5892,6 +5900,33 @@ mod args_tests {
     }
 
     #[test]
+    fn what_an_operation_made_does_not_take_the_place_of_what_was_chosen_since() {
+        let cases: [(&str, Option<fn(PathBuf) -> Message>); 4] = [
+            ("a (Copy)", None),
+            ("b", Some(|dir| Message::Click(dir.join("b")))),
+            // A menu opened on what was chosen already.
+            ("a", Some(|dir| Message::ContextItem(dir.join("a"), None))),
+            ("", Some(|_| Message::EmptyClick)),
+        ];
+        for (i, (want, since)) in cases.into_iter().enumerate() {
+            let mut look = Looking::new(&format!("made-{i}"), &["a", "b"], &[0], 0);
+            look.app.quick_look = None;
+            let to = look.dir.clone();
+            let _ = look.app.ops.start(Operation::Copy { paths: vec![look.dir.join("a")], to });
+            if let Some(since) = since {
+                let _ = look.app.update(since(look.dir.clone()));
+            }
+            let copy = look.dir.join("a (Copy)");
+            std::fs::write(&copy, "x").expect("a file");
+            let made = cosmic_files::operation::OperationSelection { selected: vec![copy.clone()], ..Default::default() };
+            let _ = look.app.update(Message::Op(ops::Event::Complete(0, made)));
+            look.scan();
+            let want: Vec<_> = Some(want).filter(|w| !w.is_empty()).map(|w| look.dir.join(w)).into_iter().collect();
+            assert_eq!(look.app.tab().selected_paths(), want);
+        }
+    }
+
+    #[test]
     fn quick_look_stays_on_what_could_not_be_deleted() {
         let mut look = Looking::new("failed", &["a", "b"], &[0], 0);
         assert_eq!(look.delete(), 1);
@@ -5945,8 +5980,11 @@ mod args_tests {
         let _ = look.app.update(Message::Key(Modifiers::SHIFT, Key::Named(Named::Delete)));
         assert!(look.app.ops.has_dialog() && look.app.look_next.is_some());
         let _ = look.app.on_escape();
+        assert!(!look.app.ops.has_dialog(), "Escape gives up the question");
         look.scan();
         assert_eq!(look.shown(), Some("a"));
+        let _ = look.app.on_escape();
+        assert_eq!(look.shown(), None);
     }
 
     fn a_places_menu() -> places::BookmarkMenu {

@@ -98,6 +98,7 @@ pub struct ReplacePrompt {
 pub struct CompletedOp {
     pub affected: Affected,
     pub selection: OperationSelection,
+    pub began: Instant,
     /// `true` when the operation failed with a real error (not user cancel).
     pub errored: bool,
 }
@@ -206,6 +207,7 @@ pub enum Event {
 }
 
 struct PendingOp {
+    began: Instant,
     operation: Operation,
     controller: Controller,
     progress: f32,
@@ -611,6 +613,7 @@ impl Ops {
         self.pending.insert(
             id,
             PendingOp {
+                began: Instant::now(),
                 operation,
                 controller,
                 progress,
@@ -644,6 +647,7 @@ impl Ops {
         self.pending.insert(
             id,
             PendingOp {
+                began: Instant::now(),
                 operation,
                 controller,
                 progress: 0.0,
@@ -810,6 +814,7 @@ impl Ops {
         self.pending.insert(
             id,
             PendingOp {
+                began: Instant::now(),
                 operation,
                 controller,
                 progress: 0.0,
@@ -931,7 +936,7 @@ impl Ops {
                     let affected = affected_by(&op.operation, &selection);
                     return (
                         Task::none(),
-                        Some(CompletedOp { affected, selection, errored: false }),
+                        Some(CompletedOp { affected, selection, began: op.began, errored: false }),
                     );
                 }
             }
@@ -962,6 +967,7 @@ impl Ops {
                         Some(CompletedOp {
                             affected,
                             selection: OperationSelection::default(),
+                            began: op.began,
                             errored,
                         }),
                     );

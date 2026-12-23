@@ -803,7 +803,7 @@ mod tests {
             },
             crate::viewprefs::Columns::default(),
         );
-        tab.selected.insert(0);
+        tab.click(0, false, false);
 
         let starred = Starred::new();
         let rows = item_rows(&tab, &starred, &[], None, true);

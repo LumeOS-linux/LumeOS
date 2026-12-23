@@ -137,6 +137,10 @@ impl Pop {
 
 /// settings.json `shell_animations` (default on), read once at startup.
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if STILL.get() {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let path = dirs::config_dir().map(|d| d.join("lumeos/settings.json"));
@@ -146,6 +150,24 @@ pub fn enabled() -> bool {
         let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
         !compact.contains("\"shell_animations\":false")
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static STILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The animations are off in this test until it is dropped.
+#[cfg(test)]
+pub(crate) fn still() -> impl Drop {
+    struct Still;
+    impl Drop for Still {
+        fn drop(&mut self) {
+            STILL.set(false);
+        }
+    }
+    STILL.set(true);
+    Still
 }
 
 /// A value going from `from` to `to` over `duration`, eased.
