@@ -233,6 +233,16 @@ fn next_key(look: &Look) -> (Color, Color) {
     (plate, written(look, plate))
 }
 
+/// The ring of that key: the accent where it is seen on the sheet, and what is
+/// where it is not. In the dark it is alone too close to the sheet: the key's ink.
+fn next_ring(look: &Look) -> Color {
+    match widgets::nevoa() {
+        true if look.dark => next_key(look).1,
+        true => look.palette.focus_ink(),
+        false => look.accent,
+    }
+}
+
 /// The accent as an ink on `plate`: in the new look, as it is read there.
 fn written(look: &Look, plate: Color) -> Color {
     if widgets::nevoa() { look.palette.on_soft(look.accent, plate) } else { look.accent }
@@ -1069,9 +1079,7 @@ impl Page {
                         let is_next = idx == entered;
                         let (next_bg, next_fg) = next_key(look);
                         let bg = if is_next { next_bg } else { look.control_bg };
-                        // In the dark the accent alone is too close to the sheet.
-                        let ring = if widgets::nevoa() && look.dark { next_fg } else { look.accent };
-                        let border_color = if is_next { ring } else { look.card_edge };
+                        let border_color = if is_next { next_ring(look) } else { look.card_edge };
                         let border_width = if is_next { 2.0 } else { 1.0 };
                         let fg = if is_next {
                             next_fg
@@ -1348,14 +1356,19 @@ mod tests {
     #[test]
     fn the_key_to_type_is_read_in_the_new_look() {
         for dark in [true, false] {
-            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93"] {
+            for accent in ["#006ECE", "#FF9500", "#5E5CE6", "#8E8E93", "#FFF3A0"] {
                 let look = Look::new(dark, crate::look::parse_hex(accent).unwrap());
                 let (plate, ink) = next_key(&look);
                 if widgets::nevoa() {
                     let read = lume_ui::palette::contrast(ink, plate);
                     assert!(read >= 4.5, "{accent}, dark {dark}: {read:.2}");
+                    let (ring, sheet) = (next_ring(&look), look.palette.sheet.solid);
+                    let seen = lume_ui::palette::contrast(ring, sheet);
+                    assert!(seen >= 3.0, "{accent}, dark {dark}: the ring is {seen:.2} on the sheet");
+                    // Where it is seen it is the accent itself.
+                    assert!(dark || accent != "#006ECE" || ring == look.accent, "{ring:?}");
                 } else {
-                    assert_eq!(ink, look.accent);
+                    assert_eq!((ink, next_ring(&look)), (look.accent, look.accent));
                 }
             }
         }

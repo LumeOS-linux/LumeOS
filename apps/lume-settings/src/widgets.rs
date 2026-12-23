@@ -49,7 +49,7 @@ impl Form {
     fn now() -> Form {
         if nevoa() {
             let t = &tokens::now().group;
-            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 * lume_ui::text::scale().max(1.0) }
+            Form { title_top: t.title_pad[0], row_pad: t.control_pad, row_gap: t.row_gap, lines_gap: t.detail_gap, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -1098,6 +1098,17 @@ where
 /// Compact right-aligned slider width (sliders never stretch full-row across a card).
 pub const SLIDER_COMPACT_W: f32 = 216.0;
 
+/// The number of a slider, at the end of `room`; in the new look on one line,
+/// and wider than that when it is.
+fn slider_number<'a, M: 'a>(value: String, ink: Color, room: f32) -> Element<'a, M> {
+    let number = text::<M>(value, 12.0, ink, Weight::Normal);
+    if !nevoa() {
+        return widget::container(number).align_right(Length::Fixed(room)).into();
+    }
+    let least = widget::Space::new().width(room).height(0);
+    widget::column::with_children(vec![number.wrapping(Wrapping::None).into(), least.into()]).align_x(Alignment::End).into()
+}
+
 /// A compact inline slider row: title + optional subtitle on the left, compact
 /// 216 px slider + value readout on the right (never spans the full row width).
 pub fn slider_row<'a, M: 'a>(
@@ -1112,7 +1123,7 @@ pub fn slider_row<'a, M: 'a>(
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
-        widget::container(text::<M>(value, 12.0, look.fg_subtle, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
+        slider_number(value, look.fg_subtle, form.number_w),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
@@ -1140,7 +1151,7 @@ pub fn slider_row_disabled<'a, M: 'a>(
     let form = Form::now();
     let ctl = widget::row::with_children(vec![
         widget::container(slider).width(Length::Fixed(form.slider_w)).into(),
-        widget::container(text::<M>(value, 12.0, sub_c, Weight::Normal)).align_right(Length::Fixed(form.number_w)).into(),
+        slider_number(value, sub_c, form.number_w),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
