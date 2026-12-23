@@ -122,6 +122,7 @@ impl Preview {
             island: self.surfaces.island.surface.pill_state(),
             island_open: false,
             applet_open: false,
+            open: Vec::new(),
             island_morph: None,
             look: self.look,
             base_look: self.look,

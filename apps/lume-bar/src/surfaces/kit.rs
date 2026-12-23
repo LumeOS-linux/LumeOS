@@ -155,8 +155,8 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Fitted<'_, M> {
 
 /// The title of a group of rows. The new look's is in `Look::fg_subtle`.
 pub fn section<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
-    let (font, height) = if nevoa() { (cosmic::font::semibold(), SECTION_H) } else { (cosmic::font::bold(), 18.0) };
-    container(text(s.to_string()).size(lume_ui::text::px(11.0)).font(font).class(cosmic::style::Text::Color(color)))
+    let (font, height) = if nevoa() { (TextStyle::Subheadline.font_emphasized(), SECTION_H) } else { (cosmic::font::bold(), 18.0) };
+    container(text(s.to_string()).size(TextStyle::Subheadline.size()).font(font).class(cosmic::style::Text::Color(color)))
         .height(height)
         .align_y(Alignment::Center)
         .padding([0, PAD as u16])
@@ -600,12 +600,12 @@ fn row_with<M: Clone + 'static>(
     let ink = |c: Color| lume_ui::palette::over(c, to, lit);
     let mut items: Vec<Element<'static, M>> = lead.into_iter().collect();
     let mut said = text(label)
-        .size(lume_ui::text::px(if footer { 12.0 } else { 13.0 }))
+        .size(if footer { TextStyle::Callout } else { TextStyle::Row }.size())
         .wrapping(cosmic::iced::widget::text::Wrapping::None)
         .class(cosmic::style::Text::Color(ink(label_ink)))
         .width(Length::Fill);
     if nevoa() {
-        said = said.font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() });
+        said = said.font(TextStyle::Row.font());
     }
     items.push(said.into());
     if checked {
@@ -718,8 +718,8 @@ pub fn well_row<M: Clone + 'static>(
 
     let mut text_col: Vec<Element<'static, M>> = vec![
         text(label)
-            .size(lume_ui::text::px(13.0))
-            .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
+            .size(TextStyle::Row.size())
+            .font(TextStyle::Row.font())
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
@@ -727,7 +727,7 @@ pub fn well_row<M: Clone + 'static>(
     if let Some(sub) = subtitle {
         text_col.push(
             text(sub)
-                .size(lume_ui::text::px(11.0))
+                .size(TextStyle::Subheadline.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -744,7 +744,7 @@ pub fn well_row<M: Clone + 'static>(
     if let Some(t) = trail {
         items.push(
             text(t)
-                .size(lume_ui::text::px(11.5))
+                .size(TextStyle::Compact.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -998,11 +998,11 @@ pub fn segmented<M: Clone + 'static>(
             }
             parts.push(
                 text(label)
-                    .size(lume_ui::text::px(11.5))
+                    .size(TextStyle::Compact.size())
                     .font(if active {
                         cosmic::font::semibold()
                     } else {
-                        cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() }
+                        TextStyle::Compact.font_emphasized()
                     })
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg))

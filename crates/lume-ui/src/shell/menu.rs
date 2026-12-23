@@ -294,7 +294,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         Line::Back(title, message) => {
             let title = text::emphasized(title, Style::Callout);
             let row = widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center);
-            let arrow = crate::symbol::symbol(crate::symbol::sym::CHEVRON_LEFT, t.sub, cosmic::iced::font::Weight::Medium);
+            let arrow = crate::symbol::symbol(crate::symbol::sym::CHEVRON_LEFT, t.sub, Style::Row.weight());
             return pressed_row(row.push(arrow).push(title).into(), Some(message), p, height, width, on, false, p.fg);
         }
         Line::Item(item) => item,
@@ -325,7 +325,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         row_of = row_of.push(row::check_icon(shown(p.accent_text())));
     }
     if item.sub {
-        row_of = row_of.push(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, cosmic::iced::font::Weight::Medium).class(cosmic::style::Text::Color(faint)));
+        row_of = row_of.push(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight()).class(cosmic::style::Text::Color(faint)));
     }
     let message = item.enabled.then_some(item.message);
     pressed_row(row_of.into(), message, p, height, width, on, item.closes, ink)
