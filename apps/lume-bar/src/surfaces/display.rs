@@ -18,6 +18,7 @@ use cosmic::widget::{self, container, text};
 use lume_settings_core::store::{self, Store};
 use lume_shell_core::{brightness, dim, shell};
 use lume_ui::shell::switch;
+use lume_ui::text::Style;
 
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
@@ -229,7 +230,7 @@ impl Surface for Display {
         col.push(kit::gap(8.0));
         if shared.sv.dim.supported {
             let label = text("Extra Dimming")
-                .size(lume_ui::text::px(13.0))
+                .size(lume_ui::text::px(Style::Body.size()))
                 .font(cosmic::font::bold())
                 .class(cosmic::style::Text::Color(look.fg))
                 .width(Length::Fill);
@@ -246,7 +247,7 @@ impl Surface for Display {
         let rows = self.rows(shared);
         if !self.read && self.outputs.is_empty() {
             col.push(
-                container(text("Reading displays…").size(lume_ui::text::px(12.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
+                container(text("Reading displays…").size(lume_ui::text::px(Style::Callout.size())).class(cosmic::style::Text::Color(look.fg_subtle)))
                     .padding([0, PAD as u16])
                     .height(40)
                     .align_y(Alignment::Center)
@@ -261,7 +262,7 @@ impl Surface for Display {
                     col.push(
                         container(
                             text(row.name.to_uppercase())
-                                .size(lume_ui::text::px(11.0))
+                                .size(lume_ui::text::px(Style::Subheadline.size()))
                                 .font(cosmic::font::bold())
                                 .class(cosmic::style::Text::Color(look.fg)),
                         )
