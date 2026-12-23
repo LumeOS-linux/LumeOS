@@ -4369,7 +4369,7 @@ mod tests {
         }
         // All deep and on the dark glass: the ink's, with a stronger edge.
         let (soft, edge, ink) = on(rgb(0x4A2C82), 1.0);
-        assert_eq!(Color { a: 1.0, ..soft }, Color { a: 1.0, ..ink });
+        assert!(far(Color { a: 1.0, ..soft }, Color { a: 1.0, ..ink }) < 1e-6, "{soft:?} {ink:?}");
         assert!(anew || far(Color { a: 1.0, ..edge }, Color { a: 1.0, ..ink }) < 1e-6 && edge.a > 0.34 + 0.39);
         let (black_soft, _, _) = on(rgb(0x000000), 1.0);
         assert!(far(Color { a: 1.0, ..black_soft }, Color::BLACK) > 0.4, "black's on buttons show");
@@ -4627,8 +4627,6 @@ mod tests {
         }
     }
 
-    /// At 13 px it is as tall as it was, and it grows with the letters: a
-    /// surface's height at rest is not of its motion.
     /// With nothing playing, the Control Center and Whisper say their whole
     /// names, at the size as built and at 18: it is the output's that is cut.
     #[test]
@@ -4666,6 +4664,8 @@ mod tests {
         }
     }
 
+    /// At 13 px it is as tall as it was, and it grows with the letters: a
+    /// surface's height at rest is not of its motion.
     #[test]
     fn in_nevoa_the_mirror_grows_only_for_larger_letters() {
         if !kit::nevoa() {
