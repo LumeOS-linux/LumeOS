@@ -420,7 +420,8 @@ fn dial(look: &Look, d: &Shown, cx: f64, cy: f64, across: f64, day: Option<&str>
     let u = across / 100.0;
     let p = |a: f64, r: f64| (n2(cx + r * u * a.sin()), n2(cy - r * u * a.cos()));
     let mut s = String::new();
-    for i in (0..60).filter(|i| i % 15 != 0) {
+    // None where a number is, nor on either side of the 12, which is wide.
+    for i in (2..59).filter(|i| i % 15 != 0) {
         let a = f64::from(i) * PI / 30.0;
         let hour = i % 5 == 0;
         let ((x1, y1), (x2, y2)) = (p(a, 47.0), p(a, if hour { 41.0 } else { 44.5 }));

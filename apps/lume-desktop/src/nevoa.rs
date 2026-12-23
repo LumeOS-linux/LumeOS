@@ -54,9 +54,11 @@ const NEAR: f32 = 1.0;
 const FAR: f32 = 2.0;
 const AROUND: [(f32, f32); 8] = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0), (0.7, 0.7), (0.7, -0.7), (-0.7, 0.7), (-0.7, -0.7)];
 
-/// Every step of the shade from the name it is under.
-fn shade_steps() -> impl Iterator<Item = Vector> {
-    [FAR, NEAR].into_iter().flat_map(|r| AROUND.into_iter().map(move |(x, y)| Vector::new(x * r, y * r)))
+/// Every step of the shade from the name it is under, and how dark it is
+/// there: as `far` further out, as two of those close by.
+fn shade_steps(far: f32) -> impl Iterator<Item = (Vector, f32)> {
+    let near = 1.0 - (1.0 - far).powi(2);
+    [(FAR, far), (NEAR, near)].into_iter().flat_map(|(r, a)| AROUND.into_iter().map(move |(x, y)| (Vector::new(x * r, y * r), a)))
 }
 
 /// A name over the wallpaper, `written` in the ink it is given: light, with a
@@ -64,10 +66,12 @@ fn shade_steps() -> impl Iterator<Item = Vector> {
 /// text has no shadow of its own: it is the same one, under it.)
 pub fn over_wallpaper<'a, M: 'a>(written: impl Fn(Color) -> Element<'a, M>, palette: &Palette) -> Element<'a, M> {
     let c = palette.bar.get(true);
-    let shade = Color { a: tokens::now().wall.shade, ..c.veil };
     // The first one, unseen, is what takes room.
     let mut layers = vec![written(Color::TRANSPARENT)];
-    layers.extend(shade_steps().map(|by| pin(written(shade)).position(Point::ORIGIN + by).overflow(true).into()));
+    layers.extend(shade_steps(tokens::now().wall.shade).map(|(by, a)| {
+        let shade = written(Color { a, ..c.veil });
+        pin(shade).position(Point::ORIGIN + by).overflow(true).into()
+    }));
     layers.push(written(palette.picture.ink));
     Stack::with_children(layers).into()
 }
