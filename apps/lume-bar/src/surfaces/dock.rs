@@ -3395,11 +3395,12 @@ impl Dock {
                 .opacity(opacity)
                 .into(),
             Some(None) => {
-                let (bg, ink, edge) = if nevoa::on() {
+                let (bg, ink, edge, line) = if nevoa::on() {
                     let (bg, ink) = nevoa::no_icon(look);
-                    (bg, ink, Color::TRANSPARENT)
+                    // No line, not a clear one: that would be cut out of the plate.
+                    (bg, ink, Color::TRANSPARENT, 0.0)
                 } else {
-                    (look.glyph_bg, look.fg_subtle, look.card.edge)
+                    (look.glyph_bg, look.fg_subtle, look.card.edge, 1.0)
                 };
                 container(
                     svg(symbols::get("desktop_windows"))
@@ -3414,7 +3415,7 @@ impl Dock {
                 .align_y(cosmic::iced::Alignment::Center)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(bg.into()),
-                    border: Border { radius: radius.into(), width: 1.0, color: edge },
+                    border: Border { radius: radius.into(), width: line, color: edge },
                     ..Default::default()
                 })))
                 .into()
