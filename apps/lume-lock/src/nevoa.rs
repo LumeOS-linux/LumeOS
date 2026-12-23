@@ -282,7 +282,8 @@ fn password<'a, M: Clone + 'static>(f: Field<'a, M>, said: Said<'a>, p: Palette)
         let dots = ["\u{2022}", "\u{2022}\u{2022}", "\u{2022}\u{2022}\u{2022}"][usize::from(f.phase % 3)];
         container(line(dots, Style::Callout, true, p.fg)).center_x(24).into()
     } else {
-        icon_button(ICON_GO.clone(), p)
+        icon_button(ICON_GO.clone(), "Continue", p)
+            .no_tip()
             .kind(if f.empty { Kind::Neutral } else { Kind::Primary })
             .size(Size::Inset)
             .on_press(f.submit)
