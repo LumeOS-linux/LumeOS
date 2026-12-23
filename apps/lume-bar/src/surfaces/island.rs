@@ -2869,8 +2869,12 @@ impl Island {
 
         // Left column: Today & Focus Session shortcuts. Drawn anew, its button
         // is wider: the room comes from around it, so that «Deep Focus Session»
-        // stays on a line and the tab as tall, in SF Pro Text too.
-        let (side, before_start) = if t.drawn_anew { (10, 8) } else { (12, 9) };
+        // stays on a line and the tab as tall, in SF Pro Text too. With larger
+        // letters the words go to another line: the button is never narrower.
+        let (side, before_start, inset, after_bar) = if t.drawn_anew { (10, 8, 6, 7) } else { (12, 9, 8, 9) };
+        // Its symbol keeps the green where only the main ink reads.
+        let start = Face::new("Start", TextStyle::Footnote).strong();
+        let start = if t.drawn_anew { start.symbol("play_fill", 11.0, 5.0) } else { start };
         let left_card = sub_card(
             t,
             CARD_RADIUS,
@@ -2904,20 +2908,20 @@ impl Island {
                             .spacing(1)
                             .width(Length::Fill),
                         ]
-                        .spacing(9)
+                        .spacing(after_bar)
                         .align_y(Alignment::Center),
                         lume_btn(
                             t,
                             BtnKind::Good,
                             true,
-                            Face::new("Start", TextStyle::Footnote).strong(),
+                            start,
                             Msg::FocusModeWorkflow,
                         ),
                     ]
                     .spacing(before_start)
                     .align_y(Alignment::Center),
                 )
-                .padding([7, 8])
+                .padding([7, inset])
                 .width(Length::Fill)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(t.ctl_bg.into()),
