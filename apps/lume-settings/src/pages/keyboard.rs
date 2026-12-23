@@ -13,7 +13,7 @@ use serde_json::json;
 use super::Ctx;
 use super::decorations::{Unread, shown};
 use crate::widgets::{
-    CARD_PAD_H, FieldEdge, RADIUS_GROUP, card, card_flush, group, hover_bg,
+    FieldEdge, RADIUS_GROUP, card, card_flush, card_pad_h, group, hover_bg,
     label, page, row, row_hover_color, stepper, switch_row, text, text_field,
 };
 use lume_settings_core::hypr_input;
@@ -401,7 +401,7 @@ impl Page {
         .align_y(Alignment::Center);
         let shortcuts_card = card_flush(
             widget::mouse_area(hover_bg(
-                widget::container(shortcuts_row_inner).padding([crate::widgets::row_pad(), CARD_PAD_H]).width(Length::Fill),
+                widget::container(shortcuts_row_inner).padding([crate::widgets::row_pad(), card_pad_h()]).width(Length::Fill),
                 row_hover_color(look),
                 RADIUS_GROUP,
             ))

@@ -18,7 +18,7 @@ use cosmic::widget;
 use lume_settings_core::wallpapers;
 use lume_ui::tokens;
 
-use crate::look::Look;
+use crate::look::{Look, mix};
 use crate::sections;
 
 /// What is on the desktop, under the bar.
@@ -159,6 +159,14 @@ impl Pen<'_> {
         );
     }
 
+    /// A plate with the hairline of the new look's edges, as thick as it is
+    /// seen: at the picture's scale it would be gone.
+    fn lined(&mut self, at: [f32; 4], radius: f32, fill: Color, line: Color, shadow: Shadow) {
+        let w = 1.0 / self.k.max(f32::EPSILON);
+        self.quad([at[0] - w, at[1] - w, at[2] + 2.0 * w, at[3] + 2.0 * w], radius + w, Color { a: 1.0, ..mix(line, fill, line.a) }, shadow);
+        self.flat(at, radius, fill);
+    }
+
     fn flat(&mut self, at: [f32; 4], radius: f32, fill: Color) {
         self.quad(at, radius, fill, Shadow::default());
     }
@@ -220,7 +228,7 @@ impl Scene {
         let w = 56.0 * tiles.len() as f32 + 16.0;
         let (x, y) = ((screen - w) / 2.0, foot - 78.0);
         let (edge, set) = (self.look.palette.sheet, &tokens::now().sheet);
-        pen.quad([x, y, w, 66.0], 20.0, edge.solid, cast(edge.contact, set.contact_y, set.contact_blur));
+        pen.lined([x, y, w, 66.0], 20.0, edge.solid, edge.line, cast(edge.shadow, set.shadow_y, set.shadow_blur));
         for (i, s) in tiles.into_iter().enumerate() {
             pen.flat([x + 14.0 + 56.0 * i as f32, y + 11.0, 44.0, 44.0], 12.0, s.info().color());
         }
@@ -231,10 +239,11 @@ impl Scene {
         let (sheet, control) = (l.palette.sheet, l.palette.control);
         let (w, h, side) = (screen * 0.755, 560.0, 248.0);
         let (x, y) = ((screen - w) / 2.0, 64.0);
-        pen.quad(
+        pen.lined(
             [x, y, w, h],
             tokens::now().sheet.radius,
             sheet.solid,
+            sheet.line,
             cast(sheet.shadow, tokens::now().sheet.shadow_y, tokens::now().sheet.shadow_blur),
         );
         // The page, from under the bar and beside the list.
@@ -248,6 +257,9 @@ impl Scene {
         pen.words(x + 42.0, y + 63.0, 90.0, l.fg_subtle);
         let mut top = y + 92.0;
         for (i, info) in sections::ALL.iter().take(8).enumerate() {
+            if i == 1 {
+                pen.flat([x + 10.0, top, side - 20.0, 34.0], tokens::now().control.radius, control.row_on);
+            }
             pen.flat([x + 18.0, top + 5.0, 24.0, 24.0], 7.0, info.color());
             pen.words(x + 52.0, top + 17.0, [54.0, 74.0, 66.0, 132.0, 48.0, 62.0, 116.0, 90.0][i], l.fg);
             top += 34.0;
@@ -259,12 +271,7 @@ impl Scene {
         for on in [false, true] {
             pen.words(cx + 6.0, top, 60.0, l.fg_subtle);
             top += 16.0;
-            pen.quad(
-                [cx, top, cw, 2.0 * row_h],
-                set.group.radius,
-                sheet.card_solid,
-                cast(sheet.card_shadow, set.sheet.card_shadow_y, set.sheet.card_shadow_blur),
-            );
+            pen.lined([cx, top, cw, 2.0 * row_h], set.group.radius, sheet.card_solid, sheet.line, Shadow::default());
             pen.flat([cx + 15.0, top + row_h - 0.5, cw - 30.0, 1.0], 0.0, control.line);
             for (row, words) in [(0.0, 86.0), (row_h, 108.0)] {
                 let mid = top + row + row_h / 2.0;
@@ -275,7 +282,7 @@ impl Scene {
                     let gap = (sh - knob) / 2.0;
                     pen.flat([end - gap - knob, mid - knob / 2.0, knob, knob], knob / 2.0, control.on_accent);
                 } else {
-                    pen.flat([cx + cw - 133.0, mid - 15.0, 118.0, 30.0], 12.0, control.hover);
+                    pen.flat([cx + cw - 133.0, mid - 15.0, 118.0, 30.0], 12.0, control.base);
                     pen.words(cx + cw - 121.0, mid, 76.0, l.fg_subtle);
                 }
             }

@@ -1762,24 +1762,35 @@ fn a_long_name_leaves_its_marks_whole() {
     assert_eq!(long.children()[1].bounds(), Rectangle { x: 188.0, y: 2.0, width: 12.0, height: 12.0 });
 }
 
-/// In the new look a card is as tall as its rows, 46 each, the lines between
-/// them counted; today a row is as tall as what is in it.
+/// In the new look a card is as tall as its rows, the lines between them
+/// counted: each at the least one, unless its words, clear by the row's
+/// padding, or its control, clear by its own, need more. Today a row is as tall
+/// as what is in it.
 #[test]
-fn the_rows_of_a_card_are_46_tall_in_the_new_look() {
+fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     use cosmic::iced::advanced::{layout::Limits, widget::Tree};
     let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
     let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
     let look = Look::new(false, Color::from_rgb8(0x25, 0x63, 0xEB));
-    let lay = |n: usize| {
-        let rows = (0..n).map(|_| crate::widgets::row("Title", Some("What it does".into()), cosmic::widget::Space::new(), &look)).collect();
+    let lay = |n: usize, under: Option<&'static str>, control: f32| {
+        let row = |_| crate::widgets::row("Title", under.map(Into::into), cosmic::widget::Space::new().width(40).height(control), &look);
+        let rows = (0..n).map(row).collect();
         let mut card: cosmic::Element<'_, ()> = crate::widgets::card(rows, &look);
         let mut tree = Tree::new(&card);
         card.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0))).size().height
     };
     if crate::widgets::nevoa() {
-        assert_eq!([lay(1), lay(3), lay(7)], [46.0, 138.0, 322.0]);
+        let t = &lume_ui::tokens::now().group;
+        let least = t.row_min_h;
+        assert_eq!([lay(1, None, 0.0), lay(3, None, 0.0), lay(7, None, 0.0)], [1.0, 3.0, 7.0].map(|n| n * least));
+        // A button does not make its row taller, and one too tall does.
+        assert_eq!([lay(1, None, 26.0), lay(1, None, least - 2.0 * t.control_pad)], [least; 2]);
+        assert_eq!(lay(1, None, least), least + 2.0 * t.control_pad);
+        let two = lay(1, Some("What it does"), 0.0);
+        assert!(two >= least && lay(1, Some("What it does"), 30.0) == two, "{two}");
+        assert_eq!(lay(3, Some("What it does"), 0.0), 3.0 * two);
     } else {
-        assert!(lay(1) > 46.0);
+        assert!(lay(1, Some("What it does"), 0.0) > 46.0);
     }
 }
 
