@@ -386,8 +386,14 @@ pub struct Switcher {
     epoch: u64,
     entries: Vec<Entry>,
     selected: usize,
+    /// The window the pointer is over, moved or not.
+    under: Option<usize>,
+    /// The one it lights: a pointer that rests where the card opens, or where
+    /// the card moves under it, lights nothing until it moves.
     hovered: Option<usize>,
     hover_action: Option<(usize, QuickAction)>,
+    /// Where the pointer was last seen, since the card last changed its place.
+    pointer: Option<Point>,
     /// The workspace it lists (or whose minimized windows), and its monitor: frozen at open.
     target_ws: i32,
     target_monitor: i32,
@@ -428,8 +434,10 @@ impl Default for Switcher {
             epoch: 0,
             entries: Vec::new(),
             selected: 0,
+            under: None,
             hovered: None,
             hover_action: None,
+            pointer: None,
             target_ws: 1,
             target_monitor: -1,
             target_monitor_name: String::new(),
@@ -769,8 +777,15 @@ impl Switcher {
         let i = kept.and_then(|a| self.entries.iter().position(|e| e.address == a));
         self.selected = i.unwrap_or(if keep { self.selected.min(self.entries.len().saturating_sub(1)) } else { 0 });
         self.hover_origin = None;
+        self.unlight();
+    }
+
+    /// The list changes, and the card with it: what is under the pointer now
+    /// is not what it was put on.
+    fn unlight(&mut self) {
         self.hovered = None;
         self.hover_action = None;
+        self.pointer = None;
     }
 
     const ICON_CACHE_CAP: usize = 64;
@@ -825,8 +840,7 @@ impl Switcher {
         self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
         self.hover_origin = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.unlight();
         let first = shared.sv.focus.mru.first();
         let live_focused = &shared.sv.focus.focused;
         self.activated.take_if(|(a, prev, at)| {
@@ -951,8 +965,8 @@ impl Switcher {
         self.shown = false;
         self.open_started = None;
         self.slide = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.under = None;
+        self.unlight();
         self.epoch = self.epoch.wrapping_add(1);
         if was_shown {
             if snap { cx.snap_close() } else { cx.close() }
@@ -1018,8 +1032,7 @@ impl Switcher {
         }
         let entry = self.entries.remove(i);
         self.list = self.list.wrapping_add(1);
-        self.hover_action = None;
-        self.hovered = None;
+        self.unlight();
         if self.entries.is_empty() {
             self.stop(cx, false);
         } else {
@@ -1047,8 +1060,7 @@ impl Switcher {
         let ws = self.entries[i].workspace_id.max(1);
         let address = self.entries[i].address.clone();
         self.list = self.list.wrapping_add(1);
-        self.hover_action = None;
-        self.hovered = None;
+        self.unlight();
         if self.mode == Mode::Window && self.profile.include_minimized {
             let mut entry = self.entries.remove(i);
             entry.origin = Some(ws);
@@ -1295,8 +1307,9 @@ impl Switcher {
                     Task::none()
                 }
             }
+            // After the entry or the exit the same motion made, if any.
             Msg::PointerMoved(p) => {
-                if !self.active || self.hover_armed {
+                if !self.active {
                     return Task::none();
                 }
                 match self.hover_origin {
@@ -1304,10 +1317,8 @@ impl Switcher {
                     Some(o) if (p.x - o.x).abs() + (p.y - o.y).abs() >= 4.0 => self.hover_armed = true,
                     Some(_) => {}
                 }
-                Task::none()
-            }
-            Msg::HoverEntry(i) => {
-                if self.active && i < self.entries.len() {
+                let moved = self.pointer.replace(p).is_some_and(|was| was != p);
+                if let Some(i) = self.under.filter(|&i| moved && i < self.entries.len() && self.hovered != Some(i)) {
                     self.hovered = Some(i);
                     if self.hover_armed {
                         self.selected = i;
@@ -1315,7 +1326,14 @@ impl Switcher {
                 }
                 Task::none()
             }
+            Msg::HoverEntry(i) => {
+                self.under = Some(i);
+                Task::none()
+            }
             Msg::HoverExit(i) => {
+                if self.under == Some(i) {
+                    self.under = None;
+                }
                 if self.hovered == Some(i) {
                     self.hovered = None;
                 }
@@ -1516,7 +1534,7 @@ impl Switcher {
             selected: self.selected,
             active: self.active,
             hovered: self.hovered,
-            hover_action: self.hover_action,
+            hover_action: self.hover_action.filter(|(i, _)| self.hovered == Some(*i)),
             quick_actions: self.profile.quick_actions,
             minimized,
             tag: if minimized { "Minimized" } else { self.slot.label() },
@@ -1641,8 +1659,8 @@ impl Surface for Switcher {
         self.shown = false;
         self.open_started = None;
         self.slide = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.under = None;
+        self.unlight();
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -1940,6 +1958,34 @@ pub(super) mod tests {
             s.copies.truncate(1);
             assert_eq!(s.capture_width(), alone, "{style:?}");
         }
+    }
+
+    /// A pointer that rests where the card opens lights nothing, whatever the
+    /// compositor sends as it comes in; its first pixel does. A list that
+    /// changes under it puts it out again.
+    #[test]
+    fn a_pointer_at_rest_lights_nothing() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+        slot.surface = Switcher { entries: vec![an_entry(); 6], selected: 1, active: true, shown: true, ..Default::default() };
+        let to = |x: f32| Msg::PointerMoved(Point::new(x, 100.0));
+        let mut say = |msgs: &[Msg]| {
+            for m in msgs {
+                let _ = slot.update(m.clone(), &shared);
+            }
+            (slot.surface.hovered, slot.surface.selected)
+        };
+        assert_eq!(say(&[Msg::HoverEntry(3), to(50.0), to(50.0)]), (None, 1), "it came in under it");
+        assert_eq!(say(&[to(51.0)]), (Some(3), 1), "one pixel lights, and chooses nothing");
+        assert_eq!(say(&[to(56.0)]), (Some(3), 1));
+        assert_eq!(say(&[Msg::HoverExit(3), Msg::HoverEntry(4), to(90.0)]), (Some(4), 4), "once it moved, it chooses what it goes to");
+        assert_eq!(say(&[Msg::Move(Step::Prev), to(90.0)]), (Some(4), 3), "the keys go on, and rest is no motion");
+        assert_eq!(say(&[to(91.0)]), (Some(4), 3), "nor does it choose again the one it is on");
+        // The card is another size, and in another place, under a pointer at rest.
+        assert_eq!(say(&[Msg::MinimizeWindow(0), to(40.0), to(40.0)]).0, None);
+        assert_eq!(say(&[to(41.0)]).0, Some(4));
+        assert_eq!(say(&[Msg::HoverExit(4), to(200.0)]).0, None);
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns
