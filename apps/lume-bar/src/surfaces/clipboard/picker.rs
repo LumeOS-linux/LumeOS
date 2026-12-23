@@ -12,7 +12,7 @@ use cosmic::widget::{self, icon};
 use lume_ui::palette::Place;
 use lume_ui::tokens;
 
-use crate::surfaces::kit::nevoa;
+use crate::surfaces::kit::{self, nevoa};
 use crate::{Look, symbols};
 
 /// What a list's plates and lines are, in the look in use.
@@ -21,6 +21,8 @@ pub struct Skin {
     /// The chosen row's or cell's plate, and its edge.
     pub selection: Color,
     pub selection_edge: Color,
+    /// What the chosen one takes over its plate under the pointer.
+    pub selection_hover: Color,
     /// Under the pointer, what is not chosen.
     pub hover: Color,
     /// Behind a picture until it is there, and around it.
@@ -45,8 +47,9 @@ impl Skin {
         if nevoa() {
             let (c, t) = (&look.control, &tokens::now().control);
             return Skin {
-                selection: c.fill_2,
+                selection: c.row_on,
                 selection_edge: Color::TRANSPARENT,
+                selection_hover: kit::more(c.row_on_hover, c.row_on),
                 hover: c.fill,
                 mat: c.fill,
                 mat_edge: c.line,
@@ -68,6 +71,7 @@ impl Skin {
             // Spotlight's veil and the CC tiles' edge.
             selection: veil(0.14, 0.075),
             selection_edge: look.card.edge,
+            selection_hover: Color::TRANSPARENT,
             hover: veil(0.07, 0.035),
             mat: veil(0.05, 0.035),
             mat_edge: veil(0.10, 0.08),
@@ -200,6 +204,7 @@ mod tests {
             let s = Skin::of(&look);
             let ink = if dark { 1.0 } else { 0.0 };
             let a = if dark { [0.14, 0.07, 0.05, 0.10] } else { [0.075, 0.035, 0.035, 0.08] };
+            assert_eq!(s.selection_hover, Color::TRANSPARENT);
             assert_eq!([s.selection, s.hover, s.mat, s.mat_edge], a.map(|a| Color::from_rgba(ink, ink, ink, a)));
             assert_eq!([s.row, s.tile_radius, s.picture, s.cell, s.tab, s.button], [11.0, 7.0, 10.0, 8.0, 14.0, 13.0]);
             assert_eq!((s.line, s.tile, s.tile_edge), (look.card.divider, look.plate, look.card.edge));
@@ -216,13 +221,55 @@ mod tests {
         for dark in [true, false] {
             let look = Look::new(dark, Color::from_rgb8(0x0A, 0x84, 0xFF), 1.0);
             let (s, c) = (Skin::of(&look), &look.control);
-            assert_eq!([s.selection, s.hover, s.mat], [c.fill_2, c.fill, c.fill]);
+            assert_eq!([s.selection, s.hover, s.mat], [c.row_on, c.fill, c.fill]);
+            let pointed = lume_ui::palette::atop(s.selection_hover, s.selection);
+            assert!((pointed.a - c.row_on_hover.a).abs() < 1e-3, "{pointed:?}");
             assert_eq!([s.line, s.mat_edge, s.tile_edge], [c.line; 3]);
             assert_eq!(s.selection_edge, Color::TRANSPARENT);
             // The chosen one shows over the one under the pointer.
             assert!(s.selection.a > s.hover.a);
             assert_eq!([s.row, s.tile_radius, s.picture, s.cell, s.tab], [t.radius; 5]);
             assert_eq!(s.button, t.radius_small);
+        }
+    }
+
+    /// Words at 4.5:1 and marks at 3:1 on the chosen row, under the pointer as
+    /// well, on the page and on the glass over the worst wallpaper; so is the
+    /// cross that removes it, on a veil of its own over that.
+    #[test]
+    fn the_chosen_row_reads() {
+        use lume_ui::palette::{atop, contrast};
+        if !nevoa() {
+            return;
+        }
+        for dark in [true, false] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), lume_ui::theme::accent(None, dark)] {
+                let page = Look::new(dark, accent, 1.0);
+                let glass = Look::new_with_blur(dark, accent, 1.0, true)
+                    .with_popup_material(Some(lume_ui::palette::POPUP_OPACITY_DEFAULT))
+                    .popup_look(if dark { 1.0 } else { 0.0 })
+                    .on_sheet();
+                let behind = if dark { Color::WHITE } else { Color::BLACK };
+                for (look, under) in [(page, page.sheet.solid), (glass, atop(glass.card.bg, behind))] {
+                    let s = Skin::of(&look);
+                    let c = &look.control;
+                    let least = |ink: Color, veil: Color, least: f64, what: &str| {
+                        let got = contrast(ink, atop(veil, under));
+                        assert!(got >= least - 0.02, "{what}, dark {dark}, {accent:?}, {:?}: {got:.2}", look.place);
+                    };
+                    let pointed = atop(s.selection_hover, s.selection);
+                    least(look.fg, pointed, 4.5, "the title");
+                    least(look.subtle_on(s.selection), s.selection, 4.5, "the second line");
+                    least(look.subtle_on(s.selection), Color::TRANSPARENT, 4.5, "the second line, not chosen");
+                    least(look.fg, atop(c.row_on_hover, s.selection), 3.0, "the cross");
+                    least(kit::accent_ink(&look, pointed), pointed, 3.0, "a category, pointed");
+                    least(kit::accent_ink(&look, pointed), s.selection, 3.0, "a category");
+                    for plate in [c.row_on, c.row_on_hover, c.row_on_pressed] {
+                        least(look.mark(), plate, 3.0, "a mode that is on");
+                    }
+                    least(kit::accent_ink(&look, s.mat), s.mat, 3.0, "a note with no cover");
+                }
+            }
         }
     }
 

@@ -196,8 +196,8 @@ impl Skin {
                 // An accent picked in Settings goes lighter or darker until it reads.
                 (true, _) => (c.chosen, button::Look::new(button::Kind::Chosen, p).ink),
                 (_, Touch::Rest) => (Color::TRANSPARENT, p.fg),
-                (_, Touch::Over) => (c.fill_2, p.fg),
-                (_, Touch::Held) => (c.fill, p.fg),
+                (_, Touch::Over) => (c.hover, p.fg),
+                (_, Touch::Held) => (c.pressed, p.fg),
             };
             return (Plate::flat(fill, high / 2.0), ink);
         }
@@ -238,7 +238,9 @@ impl Skin {
     pub fn key(&self, on_accent: bool) -> (Plate, Color, u16) {
         let p = &self.look;
         if self.drawn {
-            return (Plate::flat(p.control.top, tokens::now().key.radius), p.fg, 5);
+            // The accent under it is not to show through what is read on it.
+            let fill = if on_accent { p.sheet.solid } else { p.control.top };
+            return (Plate::flat(fill, tokens::now().key.radius), p.fg, 5);
         }
         let (line, ink) = if on_accent { (at(0.32, p.fg_on_accent), at(0.72, p.fg_on_accent)) } else { (self.veil(0.32), p.fg_subtle) };
         (Plate { line, line_w: 0.5, ..Plate::flat(Color::TRANSPARENT, 4.0) }, ink, 4)
@@ -329,6 +331,23 @@ mod tests {
                 let (plate, ink) = skin.button(true, false, Touch::Rest, 28.0);
                 let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
                 assert!(c >= 4.5, "{accent:?}, dark {dark}: {c}");
+            }
+        }
+    }
+
+    #[test]
+    fn drawn_a_key_reads_on_the_button_it_is_on() {
+        if !tokens::now().nevoa() {
+            return;
+        }
+        for dark in [true, false] {
+            for accent in [0x006ECE, 0xFFCC00, 0x202060_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)) {
+                let skin = Skin::of(&Look::new(dark, accent, 1.0));
+                for (on_accent, under) in [(true, accent), (false, skin.solid())] {
+                    let (plate, ink, _) = skin.key(on_accent);
+                    let c = contrast(ink, palette::atop(plate.fill, under));
+                    assert!(c >= 4.5, "{accent:?}, dark {dark}, on the accent {on_accent}: {c}");
+                }
             }
         }
     }

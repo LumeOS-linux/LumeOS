@@ -14,8 +14,8 @@ use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Size, Widget, layo
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use cosmic::widget::{self, container, svg, text};
 use lume_ui::palette::Place;
-use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::menu_plate::MenuPlate;
+use lume_ui::shell::segmented as shell_segmented;
 use lume_ui::shell::slider as shell_slider;
 use lume_ui::text::Style as TextStyle;
 use lume_ui::tokens::{self, menu as tm};
@@ -45,36 +45,26 @@ fn under(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
 }
 
-/// The two shadows of a raised control.
-fn control_shadows(look: &Look) -> [Shadow; 2] {
-    let t = &tokens::now().control;
-    [under(t.shadow_y, t.shadow_blur, look.control.shadow), under(t.contact_y, t.contact_blur, look.control.contact)]
+/// The new look's lit row, of a menu or of a list with nothing chosen in it:
+/// under the pointer or the keyboard, and held.
+pub fn lit_row(look: &Look) -> [Color; 2] {
+    look.menu_veils(tokens::now())
 }
 
-/// A plate from `top` to `base` on `shadows`, with no light along its edge.
-fn plain_relief([top, base]: [Color; 2], shadows: [Shadow; 2]) -> Relief {
-    Relief {
-        fill: [top, lume_ui::palette::mix(top, base, 0.5), base],
-        mid: 0.5,
-        ring: Color::TRANSPARENT,
-        top: Color::TRANSPARENT,
-        bottom: Color::TRANSPARENT,
-        wire: Color::TRANSPARENT,
-        shadows,
-        lens: None,
-    }
+/// What makes `to` of what `under` is already on, both of one ink.
+pub fn more(to: Color, under: Color) -> Color {
+    Color { a: ((to.a - under.a) / (1.0 - under.a)).max(0.0), ..to }
 }
 
-/// The new look's raised plate, a button's: the row of a menu under the
-/// pointer, the segment in use, a popover's last row.
-fn raised(look: &Look) -> Relief {
-    plain_relief([look.control.top, look.control.base], control_shadows(look))
-}
-
-/// `r` at `k` of its opacity.
-fn faded(r: Relief, k: f32) -> Relief {
-    let of = |c: Color| Color { a: c.a * k, ..c };
-    Relief { fill: r.fill.map(of), shadows: r.shadows.map(|s| Shadow { color: of(s.color), ..s }), ..r }
+/// `content` on a plate of `fill`, all in one colour.
+fn on_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, fill: Color, radius: f32) -> Element<'a, M> {
+    container(content)
+        .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
+            background: Some(fill.into()),
+            border: Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        })))
+        .into()
 }
 
 /// A popover's title.
@@ -256,7 +246,7 @@ pub fn row_item<M: Clone + 'static>(
 }
 
 /// The new look's popover row of one line (its last one, and what is chosen
-/// from a few): raised under the pointer, as a menu's.
+/// from a few): lit under the pointer, as a menu's.
 pub fn line_row<M: Clone + 'static>(look: &Look, name: String) -> LineRow<M> {
     LineRow { look: *look, lead: None, name, detail: None, trailing: None, checked: false, on_press: None }
 }
@@ -328,16 +318,16 @@ impl<M: Clone + 'static> LineRow<M> {
             .padding(0)
             .class(bare_button(look.fg, radius))
             .on_press_maybe(self.on_press);
-        let row = raised_veil(look, button, radius).enabled(on);
+        let row = lit_veil(look, button, radius).enabled(on);
         let shown = if on { 1.0 } else { tokens::now().row.disabled };
         container(widget::motion(row).opacity(shown)).padding([0.0, ROW_MARGIN]).into()
     }
 }
 
-/// A row's plate under a [`bare_button`] in the new look: a control's, raised
-/// under the pointer and sunk while it is held.
-fn raised_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> crate::hover::Veil<'a, M> {
-    crate::hover::veil(row, look.control.top, radius).pressed(look.control.pressed).relief(raised(look))
+/// A row's plate under a [`bare_button`] in the new look, as a menu's.
+fn lit_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> crate::hover::Veil<'a, M> {
+    let [lit, held] = lit_row(look);
+    crate::hover::veil(row, lit, radius).pressed(held)
 }
 
 /// What is written on a menu's lit row: white on the accent, or, in the new
@@ -347,7 +337,7 @@ pub fn lit_ink(look: &Look) -> Color {
 }
 
 /// The plate of a menu's lit row, as a layer under the rows: the accent, or
-/// the new look's raised control. `closes`: it is the row that closes
+/// the new look's veil. `closes`: it is the row that closes
 /// something, which the new look has soft in the danger's colour.
 pub fn menu_plate<'a, M: 'a>(
     look: &Look,
@@ -357,15 +347,12 @@ pub fn menu_plate<'a, M: 'a>(
     width: f32,
     closes: bool,
 ) -> Element<'a, M> {
-    let radius = highlight_radius(look);
-    if !nevoa() {
-        return plate.view(now, x, width, radius, look.accent);
-    }
-    let Some((y, h, a)) = plate.rect(now) else {
-        return widget::Space::new().width(0).height(0).into();
+    let color = match nevoa() {
+        false => look.accent,
+        true if closes => look.control.danger_soft,
+        true => lit_row(look)[0],
     };
-    let lit = if closes { plain_relief([look.control.danger_soft; 2], Default::default()) } else { raised(look) };
-    cosmic::iced::widget::pin(relief(widget::Space::new().width(width).height(h), faded(lit, a), radius)).x(x).y(y).into()
+    plate.view(now, x, width, highlight_radius(look), color)
 }
 
 /// A `row_item` in a menu on the highlight plate (`plated`), measured by
@@ -640,7 +627,7 @@ fn row_with<M: Clone + 'static>(
     // On a plate the accent shows the hover and the press; a grey veil would
     // cover it.
     if plated {
-        container(button).padding([0.0, outer]).into()
+        container(held_veil(look, button, radius)).padding([0.0, outer]).into()
     } else {
         container(row_veil(look, button, radius)).padding([0.0, outer]).into()
     }
@@ -673,6 +660,16 @@ fn inked_button(rest: Color, lit: Color, radius: f32) -> cosmic::style::Button {
 /// in the row itself (hover.rs), the press answers at once.
 pub fn row_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> crate::hover::Veil<'a, M> {
     crate::hover::veil(row, look.card.row_hover, radius).pressed(look.card.row_pressed)
+}
+
+/// What a menu's row takes while it is held, over its lit plate, in the new
+/// look. Today's takes nothing.
+pub fn held_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
+    if !nevoa() {
+        return row.into();
+    }
+    let [lit, held] = lit_row(look);
+    crate::hover::veil(row, Color::TRANSPARENT, radius).pressed(more(held, lit)).into()
 }
 
 /// LumeOS popover row with a 28×28 circular icon well (`.pop-well`),
@@ -774,25 +771,27 @@ pub fn well_row<M: Clone + 'static>(
 }
 
 /// What a row writes in `color`, under the pointer too: as near to it as reads
-/// there. `on`: the row in use, on its card. Today's look writes in `color`.
+/// there. `on`: the row in use, on its plate. Today's look writes in `color`.
 pub fn row_ink(look: &Look, color: Color, on: bool) -> Color {
-    let look = if on { look.on_card() } else { *look };
+    if on && nevoa() {
+        return Look { fg_subtle: color, ..*look }.subtle_on(look.control.row_on_pressed);
+    }
     look.on_row(color, lume_ui::palette::READS)
 }
 
 /// The same of a [`LineRow`]'s detail, whose plate under the pointer is a
-/// raised control and not the veil.
+/// menu's and not the veil.
 fn line_detail_ink(look: &Look) -> Color {
-    row_ink(look, look.subtle_on(look.control.top), false)
+    if nevoa() { look.subtle_on(lit_row(look)[1]) } else { look.fg_subtle }
 }
 
 /// The check of what is chosen, as the menus of every program have it. `on`:
-/// on the card of the row in use.
+/// on the plate of the row in use.
 pub fn check_ink(look: &Look, on: bool) -> Color {
     if !nevoa() {
         return look.accent;
     }
-    if on { look.on_card().mark() } else { look.mark() }
+    if on { accent_ink(look, look.control.row_on_pressed) } else { look.mark() }
 }
 
 /// A symbol in the accent, straight on the sheet or on `plate`: as near the
@@ -873,7 +872,7 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         self
     }
 
-    /// The one in use: its disc in the accent, and a card under it.
+    /// The one in use: its disc in the accent, and a plate under it.
     pub fn on(mut self, on: bool) -> Self {
         self.on = on;
         self
@@ -930,8 +929,13 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
             .padding(0)
             .class(bare_button(look.fg, radius))
             .on_press_maybe(self.on_press);
-        let row: Element<'a, M> = row_veil(look, button, radius).enabled(presses).into();
-        let row = if self.on { bubble(look, radius, row) } else { row };
+        let row: Element<'a, M> = if self.on {
+            let c = &look.control;
+            let [lit, held] = [c.row_on_hover, c.row_on_pressed].map(|to| more(to, c.row_on));
+            on_plate(crate::hover::veil(button, lit, radius).pressed(held).enabled(presses), c.row_on, radius)
+        } else {
+            row_veil(look, button, radius).enabled(presses).into()
+        };
         container(row).padding([0.0, ROW_MARGIN]).into()
     }
 }
@@ -1120,37 +1124,16 @@ pub fn segmented<M: Clone + 'static>(
     .into()
 }
 
-/// `lume_ui::shell::segmented` filled, with a symbol before the label, which
-/// it does not take.
+/// `lume_ui::shell::segmented`, as wide as the panel.
 fn new_segmented<M: Clone + 'static>(look: &Look, items: Vec<(Option<&'static str>, String, bool, M)>) -> Element<'static, M> {
-    let t = &tokens::now().segmented;
-    let inner_h = t.height - 2.0 * t.inset;
-    let buttons = items.into_iter().map(|(symbol, label, active, msg)| {
-        // In the hollow of the track; under the pointer it is the ink itself.
-        let ink = if active { look.fg } else { look.subtle_on(look.control.fill_2) };
-        let mut parts: Vec<Element<'static, M>> = symbol.map(|n| icon(n, 13.0, ink)).into_iter().collect();
-        parts.push(
-            lume_ui::text::styled(label, TextStyle::Control, active)
-                .size(lume_ui::text::px(t.text))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        );
-        let content = container(widget::row::with_children(parts).spacing(6).align_y(Alignment::Center))
-            .center_x(Length::Fill)
-            .center_y(inner_h);
-        let button = widget::button::custom(content)
-            .width(Length::Fill)
-            .padding(0)
-            .class(inked_button(ink, look.fg, t.thumb_radius))
-            .on_press(msg);
-        if active { relief(button, raised(look), t.thumb_radius).into() } else { button.into() }
-    });
-    let track = widget::row::with_children(buttons.collect::<Vec<Element<'static, M>>>()).spacing(t.gap).width(Length::Fill);
-    let sunken = plain_relief([look.control.fill_2; 2], Default::default());
-    container(relief(container(track).padding(t.inset).width(Length::Fill).height(t.height), sunken, t.radius))
-        .padding([0, PAD as u16])
-        .width(Length::Fill)
-        .into()
+    let (symbols, items) = items
+        .into_iter()
+        .map(|(symbol, label, active, msg)| {
+            (symbol.map(|n| widget::icon::Handle::new(true, widget::icon::Data::Svg(symbols::get(n)))), (label.into(), active, msg))
+        })
+        .unzip();
+    let row = shell_segmented::segmented(items, *look).some_icons(symbols).fill();
+    container(row).padding([0, PAD as u16]).width(Length::Fill).into()
 }
 
 /// The Tahoe slider with its two drawn ends (`low` and `high` icons). 30 px tall.
@@ -1352,10 +1335,11 @@ pub fn card_shadow(look: &Look) -> Shadow {
 /// `content` as a module on the popups' glass (F70: the Control Center's
 /// tiles, player and sliders' cards, the Wi-Fi's current network): a bubble
 /// of the same glass, convex, with corners of `radius`. Without the material,
+/// or in the new look, whose cards are `lume_ui::shell::sheet::card`'s,
 /// `content` as it is.
 pub fn bubble<'a, M: 'a>(look: &Look, radius: f32, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     if nevoa() {
-        return relief(content, card_relief(look), radius).into();
+        return content.into();
     }
     match look.glass {
         Some(g) => lume_ui::relief::relief(content, g.bubble, radius).into(),
@@ -1363,24 +1347,11 @@ pub fn bubble<'a, M: 'a>(look: &Look, radius: f32, content: impl Into<Element<'a
     }
 }
 
-/// The new look's card on a sheet (`lume_ui::shell::sheet::card`), for a card
-/// with corners of its own.
-fn card_relief(look: &Look) -> Relief {
-    let (t, c) = (&tokens::now().sheet, &look.sheet);
-    let fill = if look.place == Place::Solid { c.card_solid } else { c.card };
-    let shadows = [
-        under(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
-        under(t.card_contact_y, t.card_contact_blur, c.card_contact),
-    ];
-    plain_relief([fill; 2], shadows)
-}
-
 /// `content` in a round well of the popups' glass (an icon's disc), lit in
 /// `lit` when on. Without the material, `content` as it is.
 pub fn disc<'a, M: 'a>(look: &Look, radius: f32, lit: Option<Color>, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     if nevoa() {
-        let fill = lit.unwrap_or(look.control.fill_2);
-        return relief(content, plain_relief([fill; 2], Default::default()), radius).into();
+        return on_plate(content, lit.unwrap_or(look.control.fill_2), radius);
     }
     match look.glass {
         Some(g) => {
@@ -1428,13 +1399,15 @@ mod tests {
                     }
                     let behind = if dark { Color::WHITE } else { Color::BLACK };
                     let sheet = atop(look.card.bg, behind);
-                    let rest = if on { atop(look.sheet.card, sheet) } else { sheet };
-                    // A line of a panel lies on the sheet, and is raised.
-                    for ground in [Color::TRANSPARENT, look.control.fill, look.control.top, look.control.base] {
+                    let rest = if on { atop(look.control.row_on, sheet) } else { sheet };
+                    // A line of a panel lies on the sheet, and is lit.
+                    let [lit, held] = lit_row(&look);
+                    for ground in [Color::TRANSPARENT, look.control.fill, lit, held] {
                         let c = contrast(line_detail_ink(&look), atop(ground, sheet));
                         assert!(c >= 4.48, "a line's detail, dark {dark}, on {ground:?}: {c:.2}");
                     }
-                    for ground in [rest, atop(look.control.fill, rest), atop(look.card.row_hover, rest)] {
+                    let pointed = if on { look.control.row_on_pressed } else { look.card.row_hover };
+                    for ground in [rest, atop(pointed, sheet)] {
                         let c = contrast(check, ground);
                         assert!(c >= 2.98, "the check, dark {dark}, on {on}, {accent:?}: {c:.2}");
                         for ink in words {
@@ -1485,9 +1458,10 @@ mod tests {
             if nevoa() {
                 assert_eq!(lit_ink(&look), look.fg);
                 assert_eq!(highlight_radius(&look), tokens::now().menu.highlight_radius);
-                let plate = raised(&look);
-                assert_eq!((plate.fill[0], plate.fill[2]), (look.control.top, look.control.base));
-                assert!(plate.lens.is_none() && plate.wire.a == 0.0, "no light along an edge");
+                let [lit, held] = lit_row(&look);
+                assert!(0.0 < lit.a && lit.a < held.a, "it answers to the press");
+                let both = lume_ui::palette::atop(more(held, lit), lit);
+                assert!((both.a - held.a).abs() < 1e-3, "over the lit plate, it is the held one: {both:?}");
             } else {
                 assert_eq!(lit_ink(&look), look.fg_on_accent);
                 assert_eq!(highlight_radius(&look), 8.0);
@@ -1513,13 +1487,5 @@ mod tests {
             assert_eq!(whole.card.bg, Color::from_rgb(0.020, 0.024, 0.035));
             assert_eq!(whole.fg, Color::WHITE);
         }
-    }
-
-    #[test]
-    fn a_plate_fades_whole() {
-        let plate = raised(&look(true));
-        assert_eq!(faded(plate, 1.0), plate);
-        let none = faded(plate, 0.0);
-        assert!(none.fill.iter().all(|c| c.a == 0.0) && none.shadows.iter().all(|s| s.color.a == 0.0));
     }
 }

@@ -129,7 +129,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let height = if self.under.is_some() { t.double_item_h } else { t.item_h };
         let name: Element<'a, M> = match self.under {
             Some(under) => {
-                let ink = if self.chosen { p.subtle_on(c.top) } else { p.on_row(p.fg_subtle, READS) };
+                let ink = if self.chosen { p.on_plates(p.fg_subtle, &[c.row_on, c.row_on_hover, c.row_on_pressed], READS, false) } else { p.on_row(p.fg_subtle, READS) };
                 let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(ink));
                 widget::column::with_capacity(2).push(name).push(under).width(Length::Fill).into()
             }
@@ -141,9 +141,9 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
         let drop = self.drop;
         let raised = self.chosen && self.focused && !drop;
         let (rest, hover, pressed) = match (self.chosen, self.focused) {
-            (true, true) => (Some([c.top, c.base]), [c.hover; 2], [c.pressed; 2]),
-            (true, false) => (Some([c.fill; 2]), [c.fill; 2], [c.fill_2; 2]),
-            (false, _) => (None, [c.fill; 2], [c.fill_2; 2]),
+            (true, true) => (Some([c.row_on; 2]), [c.row_on_hover; 2], [c.row_on_pressed; 2]),
+            (true, false) => (Some([c.fill; 2]), [c.fill; 2], [p.row_pressed(); 2]),
+            (false, _) => (None, [c.fill; 2], [p.row_pressed(); 2]),
         };
         let style = move |plate: Option<[Color; 2]>, focused: bool| {
             let mut s = widget::button::Style::new();

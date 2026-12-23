@@ -298,6 +298,7 @@ pub mod tahoe {
 
         fn new(set: &Set, p: &Palette, enabled: bool) -> Drawn {
             let (t, c) = (&set.slider, &p.control);
+            let edge = Color { a: t.tahoe_knob_edge, ..Color::BLACK };
             // `nevoa`: filled in the ink, a round knob of a control's height.
             if set.nevoa() {
                 let shown = |c: Color| if enabled { c } else { Color { a: c.a * set.control.dimmed, ..c } };
@@ -307,7 +308,7 @@ pub mod tahoe {
                     tick: shown(c.ink_3),
                     // Never seen through: the track goes under it.
                     knob: [c.knob_top, c.knob_base].map(|c| if enabled { c } else { p.off(c, set.control.dimmed) }),
-                    knob_edge: shown(c.line),
+                    knob_edge: shown(edge),
                     knob_shadows: if enabled { shadows(set, p) } else { [Shadow::default(); 2] },
                 };
             }
@@ -318,7 +319,7 @@ pub mod tahoe {
                 filled: dim(p.accent),
                 tick: dim(palette::over(p.card.bg, tick, t.tahoe_tick_ink.get(p.dark))),
                 knob: if enabled { [c.knob_top, c.knob_base] } else { [palette::over(p.card.bg, Color::WHITE, t.tahoe_disabled_knob); 2] },
-                knob_edge: Color { a: t.tahoe_knob_edge, ..Color::BLACK },
+                knob_edge: edge,
                 knob_shadows: [
                     Shadow::default(),
                     // Settings: 228 under the knob on a 246 card, 236 over it.

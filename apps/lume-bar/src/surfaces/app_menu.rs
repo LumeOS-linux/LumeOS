@@ -338,10 +338,8 @@ fn menu_row<'a>(
         .padding(Padding { left: tm::TEXT_PAD_L, right: tm::TEXT_PAD_R, top: 0.0, bottom: 0.0 });
 
     if enabled {
-        mouse_area(body)
-            .interaction(cosmic::iced::mouse::Interaction::Pointer)
-            .on_release(Msg::Run(action))
-            .into()
+        let row = mouse_area(body).interaction(cosmic::iced::mouse::Interaction::Pointer).on_release(Msg::Run(action));
+        kit::held_veil(look, row, kit::highlight_radius(look))
     } else {
         body.into()
     }

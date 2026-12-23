@@ -73,7 +73,7 @@ impl Drawn {
         let written = |c: Color| if enabled { c } else { p.off(c, set.control.dimmed) };
         let ink = |a: f32| Color { a, ..p.fg };
         let (track, thumb, edge, shadows) = if set.nevoa() {
-            (c.fill_2, [c.top, c.base], Color::TRANSPARENT, button::shadows(set, p))
+            (c.track, [c.thumb; 2], c.line, button::shadows(set, p))
         } else {
             let thumb = if p.dark { ink(t.thumb_dark) } else { Color::WHITE };
             let shadow = palette::shadow(t.thumb_shadow_y, t.thumb_shadow_blur, Color { a: t.thumb_shadow, ..Color::BLACK });
