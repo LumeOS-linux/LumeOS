@@ -140,6 +140,8 @@ pub struct Palette {
     pub place: Place,
     /// Its values are the set `nevoa`'s.
     pub nevoa: bool,
+    /// The accent is one the user picked, not the set's.
+    pub picked: bool,
     /// The popups' material, on the look of a popup ([`Palette::popup_look`])
     /// while it is on; None everywhere else.
     pub glass: Option<PopupGlass>,
@@ -574,6 +576,7 @@ impl Palette {
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
             place: Place::Solid,
             nevoa: set.nevoa(),
+            picked: !own,
             glass: None,
             tokens: 0,
         }
@@ -1195,6 +1198,42 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
     Color { r, g, b, a: accent.a }
 }
 
+/// The contrast (WCAG) of a label, and of an icon.
+const READS: f64 = 4.5;
+const SEEN: f64 = 3.0;
+
+/// `ink` with a contrast of `least` on all of `under`: itself if it has it,
+/// else its hue at the nearest lightness that does; `or`, where none does.
+fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least);
+    if reads(ink) {
+        return ink;
+    }
+    let [l, a, b] = oklab(ink);
+    let chroma = a.hypot(b);
+    let (chroma, hue) = if chroma < 1e-6 { (0.0, 0.0) } else { (chroma, b.atan2(a)) };
+    // As it is drawn, in 8 bits.
+    let at = |l: f64| {
+        let [r, g, b] = in_gamut(l, chroma, hue).map(|x| ((encode(x) * 255.0).round() / 255.0) as f32);
+        Color { r, g, b, a: ink.a }
+    };
+    let toward = |end: f64| {
+        reads(at(end)).then(|| {
+            let (mut near, mut far) = (l, end);
+            for _ in 0..12 {
+                let mid = (near + far) / 2.0;
+                if reads(at(mid)) { far = mid } else { near = mid }
+            }
+            far
+        })
+    };
+    match (toward(1.0), toward(0.0)) {
+        (Some(up), Some(down)) => at(if up - l <= l - down { up } else { down }),
+        (Some(only), None) | (None, Some(only)) => at(only),
+        (None, None) => or,
+    }
+}
+
 /// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
 /// of it as sRGB has at that lightness, in linear sRGB.
 fn in_gamut(l: f64, chroma: f64, hue: f64) -> [f64; 3] {
@@ -1282,15 +1321,50 @@ impl Palette {
         self
     }
 
-    /// The ink of what is written in `color` on its own soft plate, or on a
-    /// field: over glass, not every one of them reads.
-    pub(crate) fn on_soft(&self, color: Color) -> Color {
+    /// The ink of what is written in `color` on `plate`, soft: over glass, not
+    /// every one of them reads. Where it is kept, an accent the user picked is
+    /// made lighter or darker by as little as it takes.
+    pub(crate) fn on_soft(&self, color: Color, plate: Color) -> Color {
         let reads = match self.place {
             Place::Solid => true,
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
-        if reads { color } else { self.fg }
+        if reads { self.on_plates(color, &[plate], READS) } else { self.fg }
+    }
+
+    /// The same of an icon. On a page it is the word's, as one; over glass,
+    /// where the word may not be in `color`, it still is, at 3:1.
+    pub(crate) fn on_soft_icon(&self, color: Color, plate: Color) -> Color {
+        if self.place == Place::Solid { self.on_soft(color, plate) } else { self.on_plates(color, &[plate], SEEN) }
+    }
+
+    /// `color` as it reads (`least`) on every one of `plates`, at rest and under
+    /// the pointer, where this palette writes.
+    fn on_plates(&self, color: Color, plates: &[Color], least: f64) -> Color {
+        // Today's are as they are, and so are the colours of the drawing.
+        if !self.nevoa || !self.picked || color != self.accent {
+            return color;
+        }
+        let under = |ground: Color| {
+            plates.iter().flat_map(move |plate| {
+                let rest = over(ground, *plate, plate.a);
+                [rest, over(rest, self.control.fill, self.control.fill.a)]
+            })
+        };
+        let page = self.sheet.solid;
+        let grounds = match self.place {
+            // The page, and a card on it.
+            Place::Solid => vec![page, over(page, self.sheet.card_solid, self.sheet.card_solid.a)],
+            // Over the least light glass, or the least dark.
+            Place::Sheet | Place::Card => {
+                let g = lume_tokens::values::popup_glass::CEILING;
+                let y = encode(f64::from(if self.dark { g } else { lume_tokens::values::popup_glass::FLOOR })) as f32;
+                let sheet = over(Color::from_rgb(y, y, y), self.card.bg, self.card.bg.a);
+                vec![if self.place == Place::Card { over(sheet, self.sheet.card, self.sheet.card.a) } else { sheet }]
+            }
+        };
+        readable(color, &grounds.into_iter().flat_map(under).collect::<Vec<Color>>(), least, self.fg)
     }
 
     /// `ink`, written or drawn on a plate that is off, where plate and ink
@@ -1307,7 +1381,15 @@ impl Palette {
         if self.place == Place::Card && self.dark {
             return self.fg;
         }
-        self.glass.map_or(self.accent, |g| g.accent_text(self.accent))
+        match self.glass {
+            Some(g) => g.accent_text(self.accent),
+            // On a page, and on a raised control: a menu's line that is lit.
+            None if self.nevoa => {
+                let c = &self.control;
+                self.on_plates(self.accent, &[Color::TRANSPARENT, c.top, c.base], READS)
+            }
+            None => self.accent,
+        }
     }
 
     /// This palette with the popups' material on at `opacity` (None: off).
