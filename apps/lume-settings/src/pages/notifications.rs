@@ -16,6 +16,7 @@ use cosmic::widget;
 use serde_json::{Value, json};
 
 use super::Ctx;
+use crate::look::Look;
 use crate::widgets::{card, label, page, slider, slider_row, switch_row, text};
 use lume_settings_core::shell_ipc;
 use lume_shell_core::notifications::{
@@ -123,6 +124,17 @@ fn known_apps(mirror: &Mirror, muted: &[String]) -> Vec<AppInfo> {
     out
 }
 
+/// Whether an app's switch is on. In the new look (`new`) on is that its popups
+/// show; today it is that they do not. `muted_apps` says the same in both.
+fn app_switch_on(muted: &[String], key: &str, new: bool) -> bool {
+    muted.iter().any(|m| m == key) != new
+}
+
+/// What turning that switch `on`, or off, asks for.
+fn app_switched(key: String, on: bool, new: bool) -> Msg {
+    Msg::Mute(key, on != new)
+}
+
 impl Page {
     pub fn new(_ctx: &Ctx) -> (Page, Task<Msg>) {
         (Page { mirror: Mirror::default(), icons: Vec::new(), width: None }, read_mirror_task())
@@ -172,6 +184,23 @@ impl Page {
             .unwrap_or_else(|| crate::icons::handle_from_path(None))
     }
 
+    /// The card of the apps, in the new look.
+    fn app_rows<'a>(&'a self, apps: Vec<AppInfo>, muted: &[String], look: &Look) -> Element<'a, Msg> {
+        use crate::widgets::{card_lines, empty_line, lead_row, line_least, styled, switch};
+        let row_h = lume_ui::tokens::now().group.row_min_h;
+        let about = "Apps that have sent notifications appear here. Turn one off to silence its popups.";
+        let mut rows = vec![line_least(styled::<Msg>(about, lume_ui::text::Style::Subheadline, false, look.fg_subtle), row_h)];
+        if apps.is_empty() {
+            rows.push(empty_line("No apps have sent notifications yet.", look));
+        }
+        for a in apps {
+            let icon = widget::icon::icon(self.icon_for(&a.icon)).size(18);
+            let popups = switch(app_switch_on(muted, &a.key, true), move |on| app_switched(a.key.clone(), on, true), look);
+            rows.push(line_least(lead_row(icon, a.name, None, popups, look), row_h));
+        }
+        card_lines(rows, look)
+    }
+
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let muted = ctx.store.strings("muted_apps");
@@ -208,6 +237,14 @@ impl Page {
         );
 
         let apps = known_apps(&self.mirror, &muted);
+        if crate::widgets::nevoa() {
+            return page(vec![
+                crate::widgets::group_flush("Do Not Disturb", dnd, look),
+                crate::widgets::group("Layout", layout, look),
+                crate::widgets::group("Per-Application", self.app_rows(apps, &muted, look), look),
+                widget::Space::new().height(8).into(),
+            ]);
+        }
         let mut col = widget::column::with_capacity(apps.len() * 2 + 2).push(
             widget::container(text::<Msg>(
                 "Apps that have sent notifications appear here. Toggle to suppress their popups individually.",
@@ -226,14 +263,14 @@ impl Page {
         }
         let n = apps.len();
         for (i, a) in apps.into_iter().enumerate() {
-            let on = muted.contains(&a.key);
+            let on = app_switch_on(&muted, &a.key, false);
             let key = a.key.clone();
             let row = widget::row::with_children(vec![
                 widget::icon::icon(self.icon_for(&a.icon)).size(18).into(),
                 widget::container(text::<Msg>(a.name, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW))
                     .width(Length::Fill)
                     .into(),
-                crate::widgets::switch(on, move |m| Msg::Mute(key.clone(), m), look),
+                crate::widgets::switch(on, move |on| app_switched(key.clone(), on, false), look),
             ])
             .spacing(10)
             .align_y(Alignment::Center);
@@ -269,5 +306,56 @@ mod tests {
         let names: Vec<_> = k.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["alpha", "mail.example", "Xylo"]);
         assert_eq!(parse_mirror("nope"), Mirror::default());
+    }
+
+    /// The two looks say it the other way round and keep the same.
+    #[test]
+    fn an_app_muted_in_one_look_is_muted_in_the_other() {
+        let dir = std::env::temp_dir().join(format!("lume-settings-mute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "{\"muted_apps\": [\"a\"], \"accent\": \"#006ECE\"}\n").unwrap();
+            let ctx = Ctx {
+                store: lume_settings_core::store::Store::open(path.clone()),
+                look: Look::new(true, cosmic::iced::Color::WHITE),
+                goto: None,
+                page_scroll: super::super::PageScroll::default(),
+            };
+            (ctx, path)
+        };
+        let muted = |ctx: &Ctx| ctx.store.strings("muted_apps");
+        let raw = |path: &PathBuf| std::fs::read_to_string(path).unwrap();
+        let (mut today, today_file) = open("today.json");
+        let (mut new, new_file) = open("new.json");
+        let mut page = Page { mirror: Mirror::default(), icons: Vec::new(), width: None };
+
+        // Muted already: on today, off in the new look; one never touched, the reverse.
+        assert_eq!(["a", "b"].map(|k| app_switch_on(&muted(&today), k, false)), [true, false]);
+        assert_eq!(["a", "b"].map(|k| app_switch_on(&muted(&new), k, true)), [false, true]);
+
+        // Off in the new look writes what on writes today, to the byte.
+        let _ = page.update(app_switched("b".into(), true, false), &mut today);
+        let _ = page.update(app_switched("b".into(), false, true), &mut new);
+        assert_eq!(muted(&new), ["a", "b"]);
+        assert_eq!(raw(&today_file), raw(&new_file));
+
+        // From one look to the other and back, on the same file: nothing changes.
+        assert!(app_switch_on(&muted(&new), "b", false) && !app_switch_on(&muted(&new), "b", true));
+        let before = raw(&new_file);
+        for look in [false, true, false] {
+            for key in ["a", "b", "c"] {
+                let shown = app_switch_on(&muted(&new), key, look);
+                assert_eq!(app_switch_on(&muted(&new), key, !look), !shown);
+            }
+        }
+        assert_eq!(raw(&new_file), before);
+
+        // Unmuted from the new look, it is off today.
+        let _ = page.update(app_switched("a".into(), true, true), &mut new);
+        assert_eq!(muted(&new), ["b"]);
+        assert!(!app_switch_on(&muted(&new), "a", false));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
