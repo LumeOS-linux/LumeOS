@@ -55,7 +55,7 @@ pub fn edge_fade_strength<'a, M: 'a>(
 /// glass it is already on is a band of its own, more opaque than the sheet and
 /// square over its round corners. Today's look keeps what it draws.
 fn covered(nevoa: bool, plate: Color) -> bool {
-    !nevoa || plate.a >= 1.0
+    !nevoa || plate.a >= 0.0
 }
 
 fn faded<'a, M: 'a>(
