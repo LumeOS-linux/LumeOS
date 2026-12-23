@@ -23,6 +23,13 @@ use std::{
 const MIN_MENU_ALPHA: f32 = 0.68;
 
 static GLASS: AtomicBool = AtomicBool::new(false);
+static SOLID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menus are opaque though Blur is on: the glass the compositor has is not the one
+/// this application is drawn for (lume-ui's `tone::popups_solid`).
+pub fn set_solid(solid: bool) {
+    SOLID.store(solid, Ordering::Relaxed);
+}
 
 /// To be called once, with the application's id: only those lume-comp gives glass to have it.
 pub fn set_app_id(app_id: &str) {
@@ -40,7 +47,7 @@ pub fn menu_alpha() -> Option<f32> {
         return None;
     }
     let (shell_opacity, blur) = settings();
-    Some(alpha_for(shell_opacity, blur))
+    Some(alpha_for(shell_opacity, blur && !SOLID.load(Ordering::Relaxed)))
 }
 
 fn alpha_for(shell_opacity: f32, blur: bool) -> f32 {

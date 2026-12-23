@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! What the bar writes on in the `Transparent` style of the new look: the
-//! wallpaper, a flat veil over it, and the plate of an open item. Whatever the
-//! wallpaper, what the bar writes reads at [`READS`].
+//! wallpaper, a flat veil over it, and the plate of an item. Whatever the
+//! wallpaper, what the bar writes reads at [`READS`], and what is fainter by
+//! design (its second ink, a desk at rest) is only as faint as that lets it
+//! be; a sign that says something is off, as [`SEEN`] does.
 //!
 //! No blur and nothing measured on screen: the picture is read from its file,
 //! once, and the veil is as strong as its worst part under the text needs.
@@ -12,6 +14,10 @@ use lume_ui::tokens::{self, Pair};
 
 /// The least contrast of the bar's text.
 pub const READS: f64 = 4.5;
+
+/// And of a sign that is fainter for being off, or that says something by its
+/// colour.
+pub const SEEN: f64 = 3.0;
 
 /// The veil's gradient, as drawn: where, down the layer, and how much of it
 /// is left.
@@ -115,18 +121,22 @@ fn veiled(wall: Color, c: BarColors, veil: f32) -> Color {
     mix(wall, Color { a: 1.0, ..c.veil }, veil)
 }
 
-/// The least veil that brings `c`'s ink to [`READS`] on `wall`.
-fn needed(wall: Color, c: BarColors) -> f32 {
-    let reads = |veil: f32| contrast(c.ink, veiled(wall, c, veil)) >= READS;
-    if reads(0.0) {
+/// The least of 0 to 1 that is `enough`; more of it always is, and 1 if none.
+fn least(enough: impl Fn(f32) -> bool) -> f32 {
+    if enough(0.0) {
         return 0.0;
     }
-    let (mut short, mut enough) = (0.0, 1.0);
+    let (mut short, mut long) = (0.0, 1.0);
     for _ in 0..12 {
-        let half = (short + enough) / 2.0;
-        *(if reads(half) { &mut enough } else { &mut short }) = half;
+        let half = (short + long) / 2.0;
+        *(if enough(half) { &mut long } else { &mut short }) = half;
     }
-    enough
+    long
+}
+
+/// The least veil that brings `c`'s ink to [`READS`] on `wall`.
+fn needed(wall: Color, c: BarColors) -> f32 {
+    least(|veil| contrast(c.ink, veiled(wall, c, veil)) >= READS)
 }
 
 /// What the settings and the moment say of it.
@@ -148,9 +158,32 @@ pub struct Backing {
     /// In light ink.
     pub light: bool,
     pub veil: Veil,
-    /// The plate of an item with its card open, and of one under the pointer.
+    /// The plate of an item with its card open, of one under the pointer, and
+    /// of the desk in use.
     pub on: Color,
     pub hover: Color,
+    pub ws_on: Color,
+    /// How faint the ink can be: of a text, and of a sign that is off
+    /// (`kit::no_fainter`).
+    pub text: f32,
+    pub sign: f32,
+    /// The ink, and what is under the text at both ends of the wallpaper.
+    ink: Color,
+    under: [Color; 2],
+}
+
+impl Backing {
+    /// `color` as it is seen on the bar, on its plates too: as little nearer
+    /// the ink as that takes.
+    pub fn mark(&self, color: Color) -> Color {
+        let clear = Color { a: 0.0, ..self.ws_on };
+        let plates = [clear, self.on, self.hover, self.ws_on];
+        let seen = |c: Color| {
+            let on = |g: Color, p: Color| mix(g, Color { a: 1.0, ..p }, p.a);
+            self.under.iter().all(|g| plates.iter().all(|p| contrast(c, on(*g, *p)) >= SEEN))
+        };
+        Color { a: color.a, ..mix(color, self.ink, least(|t| seen(mix(color, self.ink, t)))) }
+    }
 }
 
 impl Ask {
@@ -177,7 +210,21 @@ impl Ask {
             let reads = contrast(c.ink, mix(under, Color { a: 1.0, ..p }, p.a)) >= READS;
             if reads { p } else { Color { a: p.a, ..c.veil } }
         };
-        Backing { light, veil, on: plate(c.on), hover: plate(c.hover) }
+        // Both ends of the wallpaper: on a black one a faint light ink reads
+        // less than on one a little lighter.
+        let ends = [wall.light, wall.dark].map(|w| veiled(color(w), c, veil.under_text()));
+        let ink = |want: f64| least(|a| ends.iter().all(|g| contrast(mix(*g, c.ink, a), *g) >= want));
+        Backing {
+            light,
+            veil,
+            on: plate(c.on),
+            hover: plate(c.hover),
+            ws_on: plate(c.ws_on),
+            text: ink(READS),
+            sign: ink(SEEN),
+            ink: c.ink,
+            under: ends,
+        }
     }
 }
 
@@ -200,9 +247,29 @@ mod tests {
         for s in seen {
             let under = veiled(color(*s), c, b.veil.under_text());
             let on = |p: Color| mix(under, Color { a: 1.0, ..p }, p.a);
-            for (state, ground) in [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover))] {
+            for (state, ground) in
+                [("at rest", under), ("open", on(b.on)), ("under the pointer", on(b.hover)), ("the desk in use", on(b.ws_on))]
+            {
                 let r = contrast(c.ink, ground);
                 assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
+            }
+            let look = crate::Look::new(b.light, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            for color in [look.danger, look.accent] {
+                for p in [Color { a: 0.0, ..b.on }, b.on, b.hover, b.ws_on] {
+                    let r = contrast(b.mark(color), on(p));
+                    assert!(r >= SEEN - 0.02, "{what}, {s:?}, {color:?}: {r:.2} with {b:?}");
+                }
+            }
+            let t = &tokens::now().bar;
+            for (own, least, want) in [
+                (c.ink_2.a, b.text, READS),
+                (t.ws_idle, b.text, READS),
+                (t.ws_empty, b.text, READS),
+                (c.ink_2.a, b.sign, SEEN),
+            ] {
+                let ink = crate::surfaces::kit::no_fainter(Color { a: own, ..c.ink }, least);
+                let r = contrast(mix(under, Color { a: 1.0, ..ink }, ink.a), under);
+                assert!(ink.a >= own && r >= want - 0.02, "{what}, {s:?}, ink at {own}: {r:.2}, not {want}, with {b:?}");
             }
         }
     }
@@ -265,7 +332,12 @@ mod tests {
         for (v, light) in [(20, true), (240, false)] {
             let b = ask(Some(Hard::flat([v; 3]))).answer(&bar(), !light);
             assert_eq!((b.light, b.veil), (light, Veil::drawn(tokens::now().bar.veil_opacity)));
-            assert_eq!((b.on, b.hover), (bar().get(light).on, bar().get(light).hover));
+            let own = bar().get(light);
+            assert_eq!((b.on, b.hover, b.ws_on), (own.on, own.hover, own.ws_on));
+            let t = &tokens::now().bar;
+            assert!(b.text <= own.ink_2.a.min(t.ws_idle) && b.sign < b.text, "as faint as drawn: {b:?}");
+            // An empty desk's number, on the dark one, is the drawing's to the eye.
+            assert!(!light || b.text - t.ws_empty < 0.02, "{b:?}");
             assert_eq!(Ask { floor: 0.0, ..ask(Some(Hard::flat([v; 3]))) }.answer(&bar(), light).veil, Veil::drawn(0.0));
         }
     }

@@ -119,7 +119,7 @@ if command -v makepkg >/dev/null 2>&1; then
       lume-comp swaylock noto-fonts-emoji xorg-xrdb xdg-user-dirs pacman-contrib
       pipewire wireplumber polkit-gnome xdg-desktop-portal xdg-desktop-portal-gtk
       xdg-desktop-portal-cosmic swaybg swayidle greetd brightnessctl playerctl
-      wl-clipboard cliphist grim slurp fd fzf networkmanager bluez bluez-utils
+      'wl-clipboard>=1:2.3.0' cliphist grim slurp fd fzf networkmanager bluez bluez-utils
       upower power-profiles-daemon kvantum qt6ct xsettingsd inter-font
       ttf-jetbrains-mono-nerd adwaita-fonts python-gobject glib2 pam
       libjpeg-turbo libturbojpeg.so libheif libheif.so

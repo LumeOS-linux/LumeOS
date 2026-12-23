@@ -141,6 +141,24 @@ macro_rules! pages {
                 }
             }
 
+            /// Whether `section` has a secret to show: `private_title` decides when.
+            pub fn wants_secret(&self, section: Section) -> bool {
+                match section {
+                    Section::Wifi => self.wifi.as_ref().is_some_and(|p| p.wants_secret()),
+                    Section::Devices => self.devices.as_ref().is_some_and(|p| p.wants_secret()),
+                    _ => false,
+                }
+            }
+
+            pub fn allow_secret(&mut self, allowed: bool) {
+                if let Some(p) = &mut self.wifi {
+                    p.secret_allowed = allowed;
+                }
+                if let Some(p) = &mut self.devices {
+                    p.secret_allowed = allowed;
+                }
+            }
+
             pub fn modal<'a>(&'a self, section: Section, ctx: &'a Ctx) -> Option<Element<'a, PageMsg>> {
                 match section {
                     Section::Wifi => self
@@ -230,6 +248,16 @@ macro_rules! pages {
                         None => Subscription::none(),
                     },)*
                 }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn wifi(&self) -> Option<&wifi::Page> {
+                self.wifi.as_ref()
+            }
+
+            #[cfg(test)]
+            pub(crate) fn devices(&self) -> Option<&devices::Page> {
+                self.devices.as_ref()
             }
 
             #[cfg(test)]

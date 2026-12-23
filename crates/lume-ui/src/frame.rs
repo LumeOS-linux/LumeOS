@@ -24,6 +24,10 @@
 //! quad of its own, off the grid: the shader would snap a quad by the corner
 //! of its shadow.
 //!
+//! A sheet of `nevoa` has no rim ([`FrameColors::rimless`]): its panel goes to
+//! the card's edge and the line is laid over it, so that at a corner, where
+//! the edges of both are smoothed, there is no gap for one to leave.
+//!
 //! On the popups' material the rim is the light of lume-comp's lens instead
 //! ([`Framed::lens`], `crate::relief::draw_lens`), inside the line.
 
@@ -112,6 +116,17 @@ impl FrameGeometry {
             rim_width: px.min((inner.width.min(inner.height) * 0.5).max(0.0)),
         }
     }
+
+    /// The same for a frame of `colors`: with no rim, the panel is the whole
+    /// card and the line one physical pixel.
+    #[must_use]
+    pub fn framed_in(self, colors: FrameColors) -> Self {
+        if !colors.rimless() {
+            return self;
+        }
+        let px = self.inner.x - self.outer.x;
+        Self { line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
+    }
 }
 
 /// Draws `f` in the window's logical pixels, undoing `transformation` (the
@@ -170,7 +185,7 @@ pub fn draw_lines<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, co
             },
             Background::Color(Color::TRANSPARENT),
         );
-        if g.inner.width > 0.0 && g.inner.height > 0.0 {
+        if !colors.rimless() && g.inner.width > 0.0 && g.inner.height > 0.0 {
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: g.inner,
@@ -358,6 +373,7 @@ where
             style.scale_factor as f32,
             renderer.opacity() < 1.0 || self.lens.is_some(),
         );
+        let g = if self.lens.is_none() { g.framed_in(self.colors) } else { g };
         let zoomed = |s: Shadow| Shadow { offset: s.offset * zoom, blur_radius: s.blur_radius * zoom, ..s };
         let shadow = zoomed(self.shadow);
         if let Some(also) = self.also.filter(|s| s.color.a > 0.0) {
@@ -423,7 +439,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::palette::{FRAME_LINE_DARK, FRAME_LINE_LIGHT, Palette, over, popup_alpha};
+    use crate::palette::{FRAME_LINE_DARK, FRAME_LINE_LIGHT, Palette, card_alpha, over};
     use renderer::Renderer as _;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -639,7 +655,7 @@ mod tests {
                     assert_eq!(p.card.frame.outer.a, 1.0, "{what}");
                     assert_eq!(p.card.frame.inner.a, 1.0, "{what}");
                     // The panel keeps the opacity Settings gives it.
-                    assert!((p.card.bg.a - popup_alpha(opacity, blur)).abs() < 1e-6, "{what}");
+                    assert!((p.card.bg.a - card_alpha(crate::tokens::now(), opacity, blur)).abs() < 1e-6, "{what}");
                     let solid = Color { a: 1.0, ..p.card.bg };
                     if dark {
                         assert_eq!(p.card.frame.outer, FRAME_LINE_DARK, "{what}");

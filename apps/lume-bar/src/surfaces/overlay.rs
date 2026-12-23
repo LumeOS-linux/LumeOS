@@ -281,7 +281,9 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             let Some((screen, output)) = screens.iter().find(|(s, _)| s.name == *name) else { continue };
             let geometry = self.overlay.geometry(screen);
             let input = if hidden { Vec::new() } else { self.overlay.input(name) };
-            let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden, bare));
+            let solid = lume_ui::tone::popups_solid() && lume_ui::palette::is_solid_namespace(O::NAMESPACE);
+            // A key of its own: the material may come or go while it is up.
+            let blur_key = self.overlay.blur_key(name).map(|key| (key, hidden || solid, bare));
             let known = blur_key.is_some() && self.windows.iter().any(|w| w.output == *name && w.blur_key == blur_key);
             let blur = if known {
                 None
@@ -290,11 +292,12 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
             } else {
                 match self.overlay.blur_region(name, geometry) {
                     Some(_) if hidden => Some(Vec::new()),
+                    _ if solid => Some(Vec::new()),
                     other => other,
                 }
             };
             // Made with the glass, at the same key; none while hidden.
-            let material = if known || hidden || bare { Vec::new() } else { self.overlay.material_region(name) };
+            let material = if known || hidden || solid || bare { Vec::new() } else { self.overlay.material_region(name) };
             let keyboard = if hidden { KeyboardInteractivity::None } else { self.overlay.keyboard(name) };
             let opaque = !hidden && self.overlay.opaque(name);
             let whole = || {

@@ -38,6 +38,11 @@ pub(crate) fn nevoa() -> bool {
     tokens::now().nevoa()
 }
 
+/// `ink` no fainter than `least`, and as it is where that is less.
+pub(crate) fn no_fainter(ink: Color, least: f32) -> Color {
+    Color { a: ink.a.max(least), ..ink }
+}
+
 /// A shadow straight under what casts it.
 fn under(y: f32, blur: f32, color: Color) -> Shadow {
     Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
@@ -256,7 +261,7 @@ pub fn row_item<M: Clone + 'static>(
 /// The new look's popover row of one line (its last one, and what is chosen
 /// from a few): raised under the pointer, as a menu's.
 pub fn line_row<M: Clone + 'static>(look: &Look, name: String) -> LineRow<M> {
-    LineRow { look: *look, lead: None, name, detail: None, checked: false, on_press: None }
+    LineRow { look: *look, lead: None, name, detail: None, trailing: None, checked: false, on_press: None }
 }
 
 /// See [`line_row`]. Without a message to send it is off.
@@ -265,6 +270,7 @@ pub struct LineRow<M> {
     lead: Option<Element<'static, M>>,
     name: String,
     detail: Option<String>,
+    trailing: Option<Element<'static, M>>,
     checked: bool,
     on_press: Option<M>,
 }
@@ -279,6 +285,12 @@ impl<M: Clone + 'static> LineRow<M> {
     /// What it says at its end.
     pub fn detail(mut self, s: impl Into<String>) -> Self {
         self.detail = Some(s.into());
+        self
+    }
+
+    /// What is at its end, after what it says there.
+    pub fn trailing(mut self, e: impl Into<Element<'static, M>>) -> Self {
+        self.trailing = Some(e.into());
         self
     }
 
@@ -305,10 +317,11 @@ impl<M: Clone + 'static> LineRow<M> {
         );
         if let Some(s) = self.detail {
             let s = lume_ui::text::styled(s, TextStyle::Callout, false).wrapping(wrapping);
-            items.push(s.class(cosmic::style::Text::Color(look.fg_subtle)).into());
+            items.push(s.class(cosmic::style::Text::Color(line_detail_ink(look))).into());
         }
+        items.extend(self.trailing);
         if self.checked {
-            items.push(icon("checkmark_alt", 13.5, look.accent));
+            items.push(icon("checkmark_alt", 13.5, check_ink(look, false)));
         }
         let content = widget::row::with_children(items).spacing(tm::ICON_GAP).align_y(Alignment::Center);
         let radius = row_radius();
@@ -610,7 +623,7 @@ fn row_with<M: Clone + 'static>(
     items.push(said.into());
     if checked {
         // The new look's plate is no accent: the check keeps its colour on it.
-        items.push(icon("checkmark_alt", 15.0 * 0.9, if nevoa() { look.accent } else { ink(look.accent) }));
+        items.push(icon("checkmark_alt", 15.0 * 0.9, if nevoa() { check_ink(look, false) } else { ink(look.accent) }));
     }
     // On a plate, a menu row (tokens::menu); else a LumeOS popover row (`border-radius: 10px`).
     // On the popups' material (F70): a menu's rows round to 12, a popover's to 18.
@@ -682,11 +695,11 @@ pub fn well_row<M: Clone + 'static>(
         let subtle = |s: String| {
             lume_ui::text::styled(s, TextStyle::Subheadline, false)
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .class(cosmic::style::Text::Color(row_ink(look, look.fg_subtle, active)))
         };
         let mut end: Vec<Element<'static, M>> = trail.map(|t| subtle(t).into()).into_iter().collect();
         if checked {
-            end.push(icon("checkmark_alt", 13.5, look.accent));
+            end.push(icon("checkmark_alt", 13.5, check_ink(look, active)));
         }
         let mut row = disc_row(look, icon(icon_name, 14.5, disc_ink(look, active)), label).on(active).on_press_maybe(Some(on_press));
         if let Some(s) = subtitle {
@@ -761,6 +774,28 @@ pub fn well_row<M: Clone + 'static>(
         .class(bare_button(look.fg, 10.0))
         .on_press(on_press);
     container(row_veil(look, button, 10.0)).padding([0.0, 6.0]).into()
+}
+
+/// What a row writes in `color`, under the pointer too: as near to it as reads
+/// there. `on`: the row in use, on its card. Today's look writes in `color`.
+pub fn row_ink(look: &Look, color: Color, on: bool) -> Color {
+    let look = if on { look.on_card() } else { *look };
+    look.on_row(color, lume_ui::palette::READS)
+}
+
+/// The same of a [`LineRow`]'s detail, whose plate under the pointer is a
+/// raised control and not the veil.
+fn line_detail_ink(look: &Look) -> Color {
+    row_ink(look, look.subtle_on(look.control.top), false)
+}
+
+/// The check of what is chosen, as the menus of every program have it. `on`:
+/// on the card of the row in use.
+pub fn check_ink(look: &Look, on: bool) -> Color {
+    if !nevoa() {
+        return look.accent;
+    }
+    if on { look.on_card().mark() } else { look.mark() }
 }
 
 /// What a [`disc_row`]'s symbol is drawn in.
@@ -874,7 +909,7 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         let mut lines: Vec<Element<'a, M>> = vec![line(self.name, if self.plain { TextStyle::Body } else { TextStyle::Row }, look.fg).into()];
         if let Some((s, color)) = self.detail {
             let mut under: Vec<Element<'a, M>> = self.detail_mark.into_iter().collect();
-            under.push(line(s, TextStyle::Subheadline, color).into());
+            under.push(line(s, TextStyle::Subheadline, row_ink(look, color, self.on)).into());
             lines.push(widget::row::with_children(under).spacing(5).align_y(Alignment::Center).into());
         }
         let mark = container(self.mark).center(self.disc);
@@ -1088,7 +1123,8 @@ fn new_segmented<M: Clone + 'static>(look: &Look, items: Vec<(Option<&'static st
     let t = &tokens::now().segmented;
     let inner_h = t.height - 2.0 * t.inset;
     let buttons = items.into_iter().map(|(symbol, label, active, msg)| {
-        let ink = if active { look.fg } else { look.fg_subtle };
+        // In the hollow of the track; under the pointer it is the ink itself.
+        let ink = if active { look.fg } else { look.subtle_on(look.control.fill_2) };
         let mut parts: Vec<Element<'static, M>> = symbol.map(|n| icon(n, 13.0, ink)).into_iter().collect();
         parts.push(
             lume_ui::text::styled(label, TextStyle::Control, active)
@@ -1367,6 +1403,45 @@ mod tests {
 
     fn look(dark: bool) -> Look {
         Look::new_with_blur(dark, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0, true)
+    }
+
+    /// The check at 3:1 and a second line, or a red one, at 4.5 on the glass
+    /// over the worst wallpaper, at rest and under the pointer, on the sheet and
+    /// on the card of the row in use. Today's are as they were.
+    #[test]
+    fn what_a_row_says_reads_under_the_pointer() {
+        use lume_ui::palette::{atop, contrast};
+        for dark in [false, true] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), lume_ui::theme::accent(None, dark)] {
+                let base = Look::new_with_blur(dark, accent, 1.0, true)
+                    .with_popup_material(Some(lume_ui::palette::POPUP_OPACITY_DEFAULT));
+                let look = base.popup_look(if dark { 1.0 } else { 0.0 }).on_sheet();
+                for on in [false, true] {
+                    let (check, words) = (check_ink(&look, on), [look.fg_subtle, look.danger].map(|c| row_ink(&look, c, on)));
+                    if !nevoa() {
+                        assert_eq!((check, words), (look.accent, [look.fg_subtle, look.danger]));
+                        assert_eq!(line_detail_ink(&look), look.fg_subtle);
+                        continue;
+                    }
+                    let behind = if dark { Color::WHITE } else { Color::BLACK };
+                    let sheet = atop(look.card.bg, behind);
+                    let rest = if on { atop(look.sheet.card, sheet) } else { sheet };
+                    // A line of a panel lies on the sheet, and is raised.
+                    for ground in [Color::TRANSPARENT, look.control.fill, look.control.top, look.control.base] {
+                        let c = contrast(line_detail_ink(&look), atop(ground, sheet));
+                        assert!(c >= 4.48, "a line's detail, dark {dark}, on {ground:?}: {c:.2}");
+                    }
+                    for ground in [rest, atop(look.control.fill, rest), atop(look.card.row_hover, rest)] {
+                        let c = contrast(check, ground);
+                        assert!(c >= 2.98, "the check, dark {dark}, on {on}, {accent:?}: {c:.2}");
+                        for ink in words {
+                            let c = contrast(ink, ground);
+                            assert!(c >= 4.48, "dark {dark}, on {on}, {ink:?}: {c:.2}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Each build is asked for its own: today's kit stays as it was, and the

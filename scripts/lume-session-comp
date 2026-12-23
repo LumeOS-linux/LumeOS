@@ -177,6 +177,15 @@ export PATH="$HOME/.local/bin:$PATH"
 unset HYPRLAND_CMD HYPRLAND_INSTANCE_SIGNATURE
 _BOOT_COLOR_SCHEME="${_LUME_BOOT_COLOR_SCHEME:-}"
 unset _LUME_BOOT_COLOR_SCHEME
+# lume-comp ended before setpriv had the kernel tell of it: there is no session to run, and
+# another parent would be taken for lume-comp.
+# This needs lume-comp to start this script itself, from the pid it was given: were COMP_BIN a
+# script that runs lume-comp as a child, instead of by exec, every session would end here.
+if [[ -n "${_LUME_COMP_PID:-}" && "$PPID" != "$_LUME_COMP_PID" ]]; then
+    echo "lume-session-comp-inner: lume-comp ($_LUME_COMP_PID) is gone" >&2
+    exit 1
+fi
+unset _LUME_COMP_PID
 if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" || -L "$XDG_RUNTIME_DIR" || ! -O "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" || -k "$XDG_RUNTIME_DIR" ]]; then
     echo "lume-session-comp-inner: XDG_RUNTIME_DIR must be a private writable directory owned by the current user" >&2
     exit 1
@@ -366,12 +375,98 @@ _watch_ui_slice_fallbacks() {
     rm -f "${_UI_MARKS[@]}" 2>/dev/null || true
 }
 
+# Runs `<setpriv or ""> <lume-comp's pid> <once|always> <program>` and brings it back when it
+# goes away: after 1 s, at most 5 times a minute and only while this session's lume-comp and its
+# socket are there (killed, it leaves the socket behind, and this script running); TERM/HUP/INT
+# stop it with the session. `once`: an exit 0 is the end (a second copy), and so is one more fall in
+# that minute. `always`: any exit brings it back, after 5 in a minute every 30 s until it lasts
+# a minute; but not beside another copy in this session (one restarted by hand): it waits for
+# that one to end. No brace expansions in it: systemd-run replaces every one in its arguments
+# with the environment's value (or nothing) before bash sees it.
+_KEEP_UP='
+    setpriv=$1 comp=$2 how=$3 name=$4
+    child=
+    stop() {
+        if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
+        exit 143
+    }
+    trap stop TERM HUP INT
+    sock=$WAYLAND_DISPLAY
+    [[ -n $sock ]] || sock=wayland-0
+    [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
+    # This script is the child of lume-comp, and this bash is of the script. From stat, one line:
+    # read goes back over a longer file, which may have changed meanwhile.
+    session() {
+        local up=
+        { read -r _ _ _ up _ < "/proc/$PPID/stat"; } 2>/dev/null
+        [[ $up == "$comp" && -S $sock ]]
+    }
+    # The pid of another copy on this display, however it names the socket; its --preview and
+    # msg are not one.
+    another() {
+        local p c a e at run pid state
+        for p in /proc/[0-9]*; do
+            c= a= at= run= state=
+            { read -r c < "$p/comm"; } 2>/dev/null
+            [[ $c == "$name" && -O $p ]] || continue
+            { { IFS= read -r -d "" a; a=; IFS= read -r -d "" a; } < "$p/cmdline"; } 2>/dev/null
+            [[ $a != --preview && $a != msg ]] || continue
+            { while IFS= read -r -d "" e; do
+                case $e in
+                    WAYLAND_DISPLAY=*) IFS="=" read -r _ at <<< "$e" ;;
+                    XDG_RUNTIME_DIR=*) IFS="=" read -r _ run <<< "$e" ;;
+                esac
+            done < "$p/environ"; } 2>/dev/null
+            [[ -n $at ]] || at=wayland-0
+            [[ $at == /* ]] || at=$run/$at
+            [[ $at -ef $sock ]] || continue
+            { read -r pid _ state _ < "$p/stat"; } 2>/dev/null
+            [[ -n $state && $state != Z ]] && other=$pid && return 0
+        done
+        return 1
+    }
+    # KILL only when this bash went without stop(): nothing is left behind.
+    run() { if [[ -n $setpriv ]]; then exec "$setpriv" --pdeathsig=KILL -- "$@"; else exec "$@"; fi; }
+    rest() { run "$@" & child=$!; wait "$child"; child=; }
+    since=$SECONDS falls=0 slow=
+    while :; do
+        ran=$SECONDS
+        run "$name" &
+        child=$!
+        wait "$child"; rc=$?
+        child=
+        [[ $rc == 0 && $how == once ]] && exit 0
+        session || exit "$rc"
+        if (( SECONDS - since >= 60 )) && [[ -z $slow || $(( SECONDS - ran )) -ge 60 ]]; then
+            since=$SECONDS falls=0 slow=
+        fi
+        falls=$(( falls + 1 ))
+        if (( falls <= 5 )); then
+            echo "lume-session: $name exited with $rc; restarting" >&2
+            rest sleep 1
+        elif [[ $how == once ]]; then
+            echo "lume-session: $name exited with $rc, 5 restarts in a minute; giving up" >&2
+            exit "$rc"
+        else
+            [[ -n $slow ]] || echo "lume-session: $name exited with $rc, 5 restarts in a minute; now one every 30 s" >&2
+            slow=1
+            rest sleep 30
+        fi
+        while [[ $how == always ]] && another; do
+            echo "lume-session: another $name is running ($other); waiting for it to end" >&2
+            rest tail --pid="$other" -s 1 -f /dev/null
+            rest sleep 1
+        done
+        session || exit "$rc"
+    done
+'
+
 # 0. Start lume-bar at the top of the inner script (it does not depend on the
 #    portal drop-in, polkit, wallpaper or idle daemon) so systemd-run --scope
 #    overlaps with the setup work below instead of adding ~15 ms to bar start.
 _BAR_UI_IDX=-1
 if command -v lume-bar >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/bar.log" lume-bar lume-bar
+    _spawn_ui "$LOGDIR/bar.log" lume-bar "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" always lume-bar
     (( ${#_UI_PIDS[@]} > 0 )) && _BAR_UI_IDX=$(( ${#_UI_PIDS[@]} - 1 ))
 fi
 
@@ -578,8 +673,9 @@ fi
 #    lume-idle (timeouts from ~/.config/lumeos/idle.toml, ScreenSaver inhibits,
 #    logind Lock / PrepareForSleep), swayidle only when lume-idle is missing.
 #    hypridle belongs to the Hyprland preset and is never started here.
+#    Without lume-idle the screen is not locked before sleep: any exit brings it back.
 if command -v lume-idle >/dev/null 2>&1; then
-    _spawn "$LOGDIR/idle.log" lume-idle
+    _spawn "$LOGDIR/idle.log" "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" always lume-idle
 elif command -v swayidle >/dev/null 2>&1; then
     _lock_cmd=""
     if [[ -n "${LUME_LOCK_SESSION+x}" ]]; then
@@ -700,41 +796,8 @@ fi
 # Files and widgets over the wallpaper. Always started: turned off in Settings
 # (desktop_enabled) it maps no surface and only watches the settings file, so
 # turning it on needs no restart. A second copy exits 0 ("already running").
-# A crash (non-zero exit) restarts it after 1 s, at most 5 times a minute and
-# only while the Wayland socket is there; TERM/HUP/INT stop it with the session.
-# The program below has no brace expansions: systemd-run replaces every one in
-# its arguments with the environment's value (or nothing) before bash sees it.
 if command -v lume-desktop >/dev/null 2>&1; then
-    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c '
-        setpriv=$1; shift
-        child=
-        stop() {
-            if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
-            exit 143
-        }
-        trap stop TERM HUP INT
-        sock=$WAYLAND_DISPLAY
-        [[ -n $sock ]] || sock=wayland-0
-        [[ $sock == /* ]] || sock=$XDG_RUNTIME_DIR/$sock
-        since=$SECONDS crashes=0
-        while :; do
-            if [[ -n $setpriv ]]; then "$setpriv" --pdeathsig=TERM -- "$@" & else "$@" & fi
-            child=$!
-            wait "$child"; rc=$?
-            child=
-            (( rc == 0 )) && exit 0
-            [[ -S $sock ]] || exit "$rc"
-            (( SECONDS - since < 60 )) || { since=$SECONDS; crashes=0; }
-            crashes=$(( crashes + 1 ))
-            if (( crashes > 5 )); then
-                echo "lume-session: lume-desktop exited with $rc, 5 restarts in a minute; giving up" >&2
-                exit "$rc"
-            fi
-            echo "lume-session: lume-desktop exited with $rc; restarting" >&2
-            sleep 1 & child=$!
-            wait "$child"; child=
-        done
-    ' _ "$SETPRIV" lume-desktop
+    _spawn_ui "$LOGDIR/desktop.log" lume-desktop "${BASH:-bash}" -c "$_KEEP_UP" _ "$SETPRIV" "$PPID" once lume-desktop
 fi
 
 # 5. Clipboard history watchers (Super+V via cliphist)
@@ -759,7 +822,8 @@ _watch_ui_slice_fallbacks
         systemctl --user daemon-reload 2>/dev/null || true
         for _unit in xdg-desktop-portal-hyprland.service xdg-desktop-portal-gnome.service \
             xdg-desktop-portal-kde.service xdg-desktop-portal-wlr.service xdg-desktop-portal-gtk.service \
-            org.freedesktop.impl.portal.desktop.cosmic.service xdg-desktop-portal-gr08-files.service; do
+            org.freedesktop.impl.portal.desktop.cosmic.service xdg-desktop-portal-gr08-files.service \
+            xdg-desktop-portal-lume-files.service; do
             systemctl --user is-active --quiet "$_unit" 2>/dev/null && systemctl --user stop "$_unit" 2>/dev/null || true
         done
         systemctl --user try-restart xdg-desktop-portal.service 2>/dev/null || true
@@ -774,4 +838,11 @@ umask "$_old_umask"
 chmod 700 "$_inner_tmp"
 mv -f "$_inner_tmp" "$INNER"
 
-exec "$COMP_BIN" "$INNER"
+# Ended without a word (a crash, a signal), lume-comp left the script and what it runs behind,
+# for the next session to find. TERM has the script take it all down.
+# The script is given lume-comp's pid, this one, which exec keeps; lume-comp is not: every app it
+# starts would inherit it, and the script would refuse to run under another lume-comp among them.
+unset _LUME_COMP_PID
+SETPRIV="$(command -v setpriv 2>/dev/null || true)"
+[[ -n "$SETPRIV" ]] && exec "$COMP_BIN" "$SETPRIV" --pdeathsig=TERM -- /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"
+exec "$COMP_BIN" /usr/bin/env "_LUME_COMP_PID=$$" "$INNER"

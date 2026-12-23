@@ -109,7 +109,11 @@ impl Preview {
         match dark {
             Some(dark) => {
                 let i = lume_ui::theme::read();
-                Look::new(dark, i.accent, i.shell_opacity)
+                // The accent of the theme asked for: the session's own may be
+                // the other one.
+                let chosen = lume_ui::theme::settings();
+                let chosen = chosen.as_ref().and_then(|v| v.get("accent")?.as_str());
+                Look::new(dark, lume_ui::theme::accent(chosen, dark), i.shell_opacity)
             }
             None => lume_ui::theme::current(),
         }
@@ -125,6 +129,9 @@ impl Preview {
             open: Vec::new(),
             island_morph: None,
             look: self.look,
+            off: self.look.fg_subtle,
+            mark: self.look.accent,
+            least: 0.0,
             base_look: self.look,
             config: crate::topbar::TopbarConfig::default(),
             now: chrono::Local::now(),
