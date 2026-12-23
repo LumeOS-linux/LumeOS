@@ -76,9 +76,8 @@ pub const MENU_W: f32 = 276.0;
 const MENU_GAP: f32 = 4.0;
 pub const MENU_PAD_L: f32 = 48.0;
 pub const MENU_PAD_B: f32 = 64.0;
-/// From the menu's edge to what is drawn on its two lines of controls, the
-/// space under each part of the first, and the height of the second.
-const MENU_CONTROL_X: f32 = 5.0;
+/// Its two lines of controls: the space under each part of the first, and the
+/// height of the second.
 const MENU_LABEL_GAP: f32 = 5.0;
 const MENU_THEME_GAP: f32 = 4.0;
 const MENU_ZOOM_H: f32 = 34.0;
@@ -551,7 +550,7 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
     let on_sheet = p.on_sheet();
     lines.extend([
         menu::separator(),
-        menu::own(menu_theme(more.theme, &on_sheet), theme_h()),
+        menu::own(menu_theme(more, &on_sheet), theme_h()),
         menu::own(menu_zoom(more, &on_sheet), MENU_ZOOM_H),
         menu::separator(),
         item(MenuItem::Prefs, icons::prefs(), "Settings…", Some(KeyBindAction::Settings)),
@@ -560,13 +559,15 @@ pub(crate) fn more_menu<'a>(config: &shortcuts::ShortcutsConfig, more: More, p: 
     menu(lines, p).width(MENU_W)
 }
 
-fn menu_theme<'a>(theme: AppTheme, p: &Palette) -> Element<'a, Message> {
+fn menu_theme<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let label = text::emphasized("Appearance", Style::Subheadline).class(ink(p.fg_subtle));
-    let label = container(label).padding(Padding { right: tokens::now().menu.text_pad_l, bottom: MENU_LABEL_GAP, left: tokens::now().menu.text_pad_l, ..Padding::ZERO });
-    let choice = |label: &'static str, of: AppTheme| (Cow::Borrowed(label), theme == of, MenuItem::Theme(of).message());
-    let choices = segmented(vec![choice("Auto", AppTheme::System), choice("Light", AppTheme::Light), choice("Dark", AppTheme::Dark)], *p);
-    let choices = container(choices.small().fill().view()).padding(Padding { right: MENU_CONTROL_X, bottom: MENU_THEME_GAP, left: MENU_CONTROL_X, ..Padding::ZERO });
-    widget::column::with_children(vec![label.into(), choices.into()]).into()
+    let themes = [("Auto", AppTheme::System), ("Light", AppTheme::Light), ("Dark", AppTheme::Dark)];
+    let marked = themes.iter().position(|(_, of)| more.focused == Some(MenuItem::Theme(*of)));
+    let items = themes.map(|(label, of)| (Cow::Borrowed(label), more.theme == of, MenuItem::Theme(of).message()));
+    let choices = segmented(items.into(), *p).small().fill().focused(marked);
+    // As much under it as is told in `theme_h`.
+    let choices = container(choices.view()).padding(Padding { bottom: MENU_THEME_GAP, ..Padding::ZERO });
+    widget::column::with_children(vec![label.into(), choices.into()]).spacing(MENU_LABEL_GAP).into()
 }
 
 /// Smaller, how large the text is (pressed: as at first), larger.
@@ -592,7 +593,7 @@ fn menu_zoom<'a>(more: More, p: &Palette) -> Element<'a, Message> {
     let row = widget::row::with_children(vec![glass.into(), text::text("Zoom", Style::Row).width(Length::Fill).into(), steps.into()])
         .spacing(set.menu.icon_gap)
         .align_y(Alignment::Center);
-    container(row).center_y(MENU_ZOOM_H).padding(Padding { right: MENU_CONTROL_X, left: set.menu.text_pad_l, ..Padding::ZERO }).into()
+    row.into()
 }
 
 // ---------------------------------------------------------------------------
@@ -662,10 +663,12 @@ impl App {
         let p = self.window_look();
         let set = &tokens::now().window;
         let pages = [("Appearance", Page::Appearance), ("Behaviour", Page::Behaviour), ("Shortcuts", Page::Shortcuts)];
+        let pages = pages.map(|(label, of)| (Cow::Borrowed(label), of == page, send(PrefsMsg::Page(of))));
+        let pages = segmented(pages.into(), p).icons(vec![icons::half(), icons::prefs(), crate::menu::icon_keyboard()]);
         let head = widget::row::with_children(vec![
             // As wide as the button at the other end.
             widget::Space::new().width(set.button).into(),
-            container(choices(&pages, page, PrefsMsg::Page, &p)).center_x(Length::Fill).into(),
+            container(pages).center_x(Length::Fill).into(),
             window::control(icons::close(), false, p, send(PrefsMsg::Close)),
         ])
         .align_y(Alignment::Center);
