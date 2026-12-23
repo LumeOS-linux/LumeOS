@@ -110,7 +110,7 @@ mod tests {
     fn what_is_typed_is_read_and_the_focus_is_seen() {
         for visual in ["hoje", "nevoa"] {
             let set = lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
-            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::from_rgb8(0xF8, 0xF8, 0xF6))] {
+            for (dark, ground) in [(true, Color::from_rgb8(0x1B, 0x1C, 0x20)), (false, Color::WHITE)] {
                 let accent = tokens::color(lume_tokens::Color::parse(if dark { "#ABB1FF" } else { "#4149BE" }).unwrap());
                 let p = Palette::of(&set, dark, accent, 1.0, false);
                 let (rest, focused, wrong) = (look(&set, &p, State::Rest), look(&set, &p, State::Focused), look(&set, &p, State::Error));

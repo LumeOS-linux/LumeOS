@@ -8,12 +8,17 @@ use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
+use crate::core::time::{Duration, Instant};
 use crate::core::touch;
 use crate::core::widget;
 use crate::core::window;
 use crate::core::{
     Clipboard, Element, InputMethod, Layout, Rectangle, Shell, Size, Vector,
 };
+
+/// lume: how long the moves of a batch may take before the ones that others
+/// already followed are left out: see [`UserInterface::update_at`].
+pub const LATE: Duration = Duration::from_millis(4);
 
 /// A set of interactive graphical elements with a specific [`Layout`].
 ///
@@ -210,6 +215,7 @@ where
             renderer,
             clipboard,
             messages,
+            Duration::MAX,
         )
     }
 
@@ -222,6 +228,11 @@ where
     /// The pointer passes over what is on its way without being on it: moves
     /// with nothing else between them are all given where the last one ended
     /// (see [`settled`]). A `CursorMoved` keeps its own position in it.
+    ///
+    /// What takes long to hear of a move, as a list of a thousand rows, would
+    /// find more of them waiting each time, and draw nothing until the hand
+    /// stops: once it took `late` ([`LATE`]), only the last of them is told.
+    /// The others are answered as that one was.
     pub fn update_at(
         &mut self,
         events: &[Event],
@@ -230,6 +241,7 @@ where
         renderer: &mut Renderer,
         clipboard: &mut dyn Clipboard,
         messages: &mut Vec<Message>,
+        late: Duration,
     ) -> (State, Vec<event::Status>) {
         let mut outdated = false;
         let mut redraw_request = window::RedrawRequest::Wait;
@@ -238,6 +250,12 @@ where
         let viewport = Rectangle::with_size(self.bounds);
         let cursors = settled(events, cursors);
         let at = |i: usize| cursors.get(i).copied().unwrap_or(cursor);
+        let passing = |i: usize| {
+            events
+                .get(i + 1)
+                .is_some_and(|next| same_move(&events[i], next))
+                && at(i) == at(i + 1)
+        };
         // Where the base is told that the pointer was at each event: nowhere,
         // if it was over the overlay.
         let mut base_cursors = Vec::with_capacity(events.len());
@@ -262,8 +280,16 @@ where
                 let mut layout = overlay.layout(renderer, bounds);
                 let mut event_statuses = Vec::with_capacity(events.len());
                 let mut answered = None;
+                let mut left_out = vec![false; events.len()];
+                let begun = Instant::now();
 
                 for (i, event) in events.iter().enumerate() {
+                    if passing(i) && begun.elapsed() >= late {
+                        event_statuses.push(event::Status::Ignored);
+                        left_out[i] = true;
+                        continue;
+                    }
+
                     let mut shell = Shell::new(messages);
 
                     overlay.update(
@@ -320,9 +346,7 @@ where
                     // the base hears of the event, it may be another or gone.
                     // Of moves that end in the same place, asked once: a long
                     // menu goes through all of its rows to answer.
-                    if events.get(i + 1).is_some_and(|next| {
-                        same_move(event, next) && at(i) == at(i + 1)
-                    }) {
+                    if passing(i) {
                         continue;
                     }
 
@@ -337,6 +361,7 @@ where
                     base_cursors.push(at(i));
                 }
                 event_statuses.resize(events.len(), event::Status::Ignored);
+                as_the_next(&mut event_statuses, &left_out);
 
                 let (base_cursor, interaction) =
                     match (maybe_overlay.as_mut(), answered) {
@@ -367,12 +392,21 @@ where
 
         drop(maybe_overlay);
 
-        let event_statuses = events
+        let mut left_out = vec![false; events.len()];
+        let begun = Instant::now();
+
+        let mut event_statuses: Vec<_> = events
             .iter()
+            .enumerate()
             .zip(overlay_statuses)
             .zip(base_cursors)
-            .map(|((event, overlay_status), base_cursor)| {
+            .map(|(((i, event), overlay_status), base_cursor)| {
                 if matches!(overlay_status, event::Status::Captured) {
+                    return overlay_status;
+                }
+
+                if passing(i) && begun.elapsed() >= late {
+                    left_out[i] = true;
                     return overlay_status;
                 }
 
@@ -438,6 +472,7 @@ where
                 shell.event_status().merge(overlay_status)
             })
             .collect();
+        as_the_next(&mut event_statuses, &left_out);
 
         let mouse_interaction =
             if overlay_interaction == mouse::Interaction::None {
@@ -698,6 +733,15 @@ fn settled(
     }
 
     cursors
+}
+
+/// The `statuses` of what was `left_out` are those of what follows it.
+fn as_the_next(statuses: &mut [event::Status], left_out: &[bool]) {
+    for i in (1..statuses.len()).rev() {
+        if left_out[i - 1] {
+            statuses[i - 1] = statuses[i];
+        }
+    }
 }
 
 /// Whether both are moves of the pointer, or both of the same finger.
