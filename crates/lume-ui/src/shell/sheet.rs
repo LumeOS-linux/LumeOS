@@ -6,7 +6,7 @@
 //! ```
 
 use cosmic::Element;
-use cosmic::iced::{Background, Border, Color, Length, Padding};
+use cosmic::iced::{Background, Border, Color, Length, Padding, Shadow};
 use cosmic::widget::container;
 use lume_tokens::Set;
 
@@ -83,7 +83,7 @@ fn inked<'a, M: 'a>(content: Element<'a, M>, padding: Padding, width: Length, p:
 
 /// The sheet itself: its panel, its line and its shadows.
 pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, radius: f32, bg: Color) -> Element<'a, M> {
-    let (t, c) = (&set.sheet, &p.sheet);
+    let t = &set.sheet;
     if !p.nevoa {
         // As the popups are framed: by the glass, or by their card.
         return match p.glass {
@@ -92,12 +92,23 @@ pub(crate) fn drawn<'a, M: 'a>(set: &Set, p: &Palette, content: Element<'a, M>, 
         };
     }
     // The line is laid over the panel, never see-through on its own.
-    let frame = FrameColors { outer: atop(c.line, bg), inner: bg };
+    let frame = FrameColors { outer: atop(p.sheet.line, bg), inner: bg };
+    let [wide, contact] = shadows_of(set, p);
+    framed(content, bg, radius, frame, wide).and_shadow(contact).into()
+}
+
+/// The two shadows of a sheet of `nevoa`, the wide one and that of contact,
+/// for one a program draws itself; on the popups' material, only as dark as
+/// lume-comp takes for shadow.
+pub fn shadows(p: &Palette) -> [Shadow; 2] {
+    shadows_of(tokens::now(), p)
+}
+
+fn shadows_of(set: &Set, p: &Palette) -> [Shadow; 2] {
+    let (t, c) = (&set.sheet, &p.sheet);
     let k = p.glass.map_or(1.0, |g| shade_share(g.opacity / set.popup_glass.opacity, popup_shadow_ceiling(g.opacity), c.shadow.a, c.contact.a));
     let shade = |color: Color| Color { a: color.a * k, ..color };
-    framed(content, bg, radius, frame, shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)))
-        .and_shadow(shadow(t.contact_y, t.contact_blur, shade(c.contact)))
-        .into()
+    [shadow(t.shadow_y, t.shadow_blur, shade(c.shadow)), shadow(t.contact_y, t.contact_blur, shade(c.contact))]
 }
 
 /// How much of its two shadows a sheet of glass keeps: as much as it is
@@ -205,6 +216,18 @@ mod tests {
                 assert!(at_edge(k * large, k * contact) <= ceiling + 1e-4, "dark {dark} at {opacity}");
                 assert_eq!(k == 1.0, opacity >= set.popup_glass.opacity, "as the drawing has them: {opacity}");
             }
+        }
+    }
+
+    #[test]
+    fn the_shadows_given_are_those_drawn() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, set_accent(&set, dark), 1.0, true);
+            assert_eq!(shadows_of(&set, &p).map(|s| s.color), [p.sheet.shadow, p.sheet.contact], "solid: whole");
+            let glass = p.with_popup_material(Some(0.4)).popup_look_of(&set, p.popup_tone());
+            let [wide, contact] = shadows_of(&set, &glass).map(|s| s.color.a);
+            assert!(wide < glass.sheet.shadow.a && at_edge(wide, contact) <= popup_shadow_ceiling(0.4) + 1e-4, "dark {dark}");
         }
     }
 
