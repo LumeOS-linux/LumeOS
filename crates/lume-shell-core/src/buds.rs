@@ -413,13 +413,18 @@ const NO_HELPER: &str = "bt helper not configured";
 const NO_ANSWER: &str = "bt helper gave no answer";
 
 /// What the card says of a swap that failed, and under it why, where that is known for certain.
-/// The helper's own words are only for the log.
-fn swap_failed(error: &str) -> String {
-    match error {
-        NO_HELPER => "The swap failed\nMoving the buds isn’t set up on this PC.".into(),
-        NO_ANSWER => "The swap failed\nThere was no answer. Try again.".into(),
-        _ => "The swap failed".into(),
-    }
+/// The helper says it with a `code` (docs/CONFIGURATION.md, "The Bluetooth helper"); its `error` is
+/// only for the log.
+fn swap_failed(answer: &Value) -> String {
+    let why = match (answer["code"].as_str(), answer["error"].as_str()) {
+        (Some("buds_off"), _) => "The buds are off.",
+        (Some("out_of_reach"), _) => "The buds are out of reach.",
+        (Some("holder_silent"), _) => "The device they are on did not answer.",
+        (_, Some(NO_HELPER)) => "Moving the buds isn’t set up on this PC.",
+        (_, Some(NO_ANSWER)) => "There was no answer. Try again.",
+        _ => return "The swap failed".into(),
+    };
+    format!("The swap failed\n{why}")
 }
 
 async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
@@ -988,9 +993,8 @@ async fn run_service(
                 bring_task = None;
                 state.bringing = false;
                 if res["ok"].as_bool() != Some(true) {
-                    let error = res["error"].as_str().unwrap_or_default();
-                    log::warn!("buds: the swap failed: {error:?}");
-                    state.bring_error = swap_failed(error);
+                    log::warn!("buds: the swap failed: code {}, error {}", res["code"], res["error"]);
+                    state.bring_error = swap_failed(&res);
                     publish_state(&state);
                     start_locate(&mut state, &mut locate_task, false);
                 } else {
@@ -1007,10 +1011,16 @@ mod tests {
 
     #[test]
     fn a_failed_swap_says_why_only_where_it_is_known() {
-        assert_eq!(swap_failed(NO_ANSWER), "The swap failed\nThere was no answer. Try again.");
-        assert!(swap_failed(NO_HELPER).ends_with("set up on this PC."));
-        for raw in ["", "org.bluez.Error.Failed br-connection-page-timeout"] {
-            assert_eq!(swap_failed(raw), "The swap failed", "{raw:?}: the helper's words are not shown");
+        let says = |answer: Value| swap_failed(&answer);
+        assert_eq!(says(serde_json::json!({ "ok": false, "error": NO_ANSWER })), "The swap failed\nThere was no answer. Try again.");
+        assert!(says(serde_json::json!({ "ok": false, "error": NO_HELPER })).ends_with("set up on this PC."));
+        for (code, why) in [("buds_off", "are off."), ("out_of_reach", "out of reach."), ("holder_silent", "did not answer.")] {
+            let said = says(serde_json::json!({ "ok": false, "code": code, "error": "raw words" }));
+            assert!(said.ends_with(why) && !said.contains("raw"), "{code}: {said}");
+        }
+        // No code, one from a later helper, one that is no text: the helper's words are not shown.
+        for answer in [serde_json::json!({}), serde_json::json!({ "error": "raw words" }), serde_json::json!({ "code": "new", "error": "raw words" }), serde_json::json!({ "code": 7 })] {
+            assert_eq!(says(answer), "The swap failed");
         }
     }
 
