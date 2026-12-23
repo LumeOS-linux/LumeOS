@@ -100,9 +100,9 @@ const MENU_ROW_H: f32 = lume_ui::tokens::menu::ROW_H;
 /// More windows than this and the menu lists only the first ones.
 const MENU_WINDOWS: usize = 8;
 
-/// The windows' card ("Cards Táteis" Tahoe redesign): each open window sits inside
+/// The windows' card: each open window sits inside
 /// its own elevated sub-card with a recessed contrast-bordered thumbnail well,
-/// status badges (Ativa / Minimizada), quick hover actions (− / ×), and a clean
+/// status badges (Active / Minimized), quick hover actions (− / ×), and a clean
 /// 2-line title + workspace pill footer.
 const THUMB_MIN_FLOOR: f32 = 128.0;
 const TILE_GAP: f32 = 10.0;
@@ -2998,8 +2998,8 @@ impl Dock {
         widget::motion(root).offset(slide_off).moving(self.lively(up)).into()
     }
 
-    /// An app's windows ("Cards Táteis" Tahoe redesign):
-    /// header with icon + app name + count badge + "+ Nova" button, and each
+    /// An app's windows:
+    /// header with icon + app name + count badge + "+ New" button, and each
     /// window framed inside its own tactile card with a recessed contrast-bordered
     /// thumbnail well, status pills, hover quick actions (− / ×), and 2-line footer.
     fn windows_card<'a>(
@@ -3078,16 +3078,16 @@ impl Dock {
                 .into(),
             ];
 
-            // Top-left status pill inside thumbnail (Ativa / Minimizada)
+            // Top-left status pill inside thumbnail (Active / Minimized)
             if is_focused || is_min {
                 let (pill_bg, pill_fg, pill_edge, label) = if is_focused {
-                    (accent, Color::WHITE, Color::TRANSPARENT, "Ativa")
+                    (accent, Color::WHITE, Color::TRANSPARENT, "Active")
                 } else {
                     (
                         Color::from_rgba(0.09, 0.10, 0.13, 0.86),
                         Color::from_rgb8(0xF4, 0xF6, 0xFA),
                         Color::from_rgba(1.0, 1.0, 1.0, 0.15),
-                        "Minimizada",
+                        "Minimized",
                     )
                 };
                 let badge = container(
@@ -3193,11 +3193,11 @@ impl Dock {
             }
             meta_children.push(widget::Space::new().width(Length::Fill).into());
             let hint_label = if is_min {
-                "Restaurar"
+                "Restore"
             } else if is_focused {
-                "Em foco"
+                "Focused"
             } else {
-                "Alternar"
+                "Switch"
             };
             meta_children.push(
                 ui_text::subheadline(hint_label)
@@ -3252,11 +3252,11 @@ impl Dock {
 
         let row = widget::row::with_children(thumbs.collect::<Vec<Element<'a, Msg>>>()).spacing(TILE_GAP);
 
-        // Header bar: 20px app icon + emphasized name + window count pill + "+ Nova" action button
+        // Header bar: 20px app icon + emphasized name + window count pill + "+ New" action button
         let count_text = if app.windows.len() == 1 {
-            "1 janela".to_string()
+            "1 window".to_string()
         } else {
-            format!("{} janelas", app.windows.len())
+            format!("{} windows", app.windows.len())
         };
         let count_pill = container(
             ui_text::emphasized(count_text, TextStyle::Subheadline)
@@ -3279,7 +3279,7 @@ impl Dock {
         let (fg_subtle, fg) = (look.fg_subtle, look.fg);
         let new_win_btn = widget::button::custom(
             container(
-                ui_text::callout("+ Nova")
+                ui_text::callout("+ New")
                     .font(TextStyle::Caption.font_emphasized()),
             )
             .padding([3.0, 9.0])
