@@ -15,8 +15,7 @@ use crate::tokens;
 pub fn avatar<'a, M: 'a>(letter: impl Into<Cow<'a, str>> + 'a, nth: usize, palette: Palette) -> Element<'a, M> {
     let (t, c) = (&tokens::now().avatar, palette.avatar);
     let (fill, ink) = if nth == 0 { (c.own, c.on_own) } else { (c.other, c.on_other) };
-    let letter = text::text(letter, Style::Callout)
-        .font(cosmic::font::semibold())
+    let letter = text::styled(letter, Style::Callout, true)
         .size(Pixels(text::px(t.text)))
         .class(cosmic::style::Text::Color(ink));
     container(letter)
