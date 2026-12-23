@@ -110,16 +110,14 @@ grep -qs -- '--accent-bg-color: #006ece;' "$gtk4" || fail "a full disk halfway: 
 ok "a full disk halfway: gtk.css and Kvantum's whole, nothing left behind"
 run; grep -q 'a400 ' "$css" && grep -q 'accent.css' "$css" && grep -qx 'highlight.color=#006ece' "$kv" || fail "room again"; ok "room again: written"
 
-# Nautilus running: ended for the colour only when it says it has no window.
+# Nautilus running, with a window or copying files without one: never ended,
+# nor asked anything; the new accent is for the next time it starts.
 stub() { printf '#!/bin/sh\n%s\n' "$2" > "$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
-nautilus_case() { # <what the bus answers> <ended|kept> <the case>
-    fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; rm -f "$tmp/ended"
-    stub pgrep 'exit 0'; stub busctl "$1"; stub nautilus "[ \"\$*\" = -q ] && echo ended >> '$tmp/ended'"
-    run; everywhere '#006ece' "$3"
-    [[ "$(cat "$tmp/ended" 2>/dev/null || echo kept)" == "$2" ]] || fail "$3"
-    ok "$3"
-}
-nautilus_case 'printf "%s\n" / /org/gnome/Nautilus /org/gnome/Nautilus/window/1' kept "Nautilus with a window open is left alone"
-nautilus_case 'printf "%s\n" / /org/gnome/Nautilus /org/gnome/Nautilus/SearchProvider' ended "Nautilus with no window is ended"
-nautilus_case 'exit 1' kept "Nautilus that does not answer is left alone"
-rm -f "$tmp/ended"; run; [[ ! -e "$tmp/ended" ]] || fail "the same accent"; ok "the same accent again: Nautilus is not looked at"
+fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; rm -f "$tmp/called"
+stub pgrep 'exit 0'
+for cmd in nautilus pkill killall gapplication; do stub "$cmd" "echo $cmd >> '$tmp/called'"; done
+run; everywhere '#006ece' "Nautilus running"
+[[ ! -e "$tmp/called" ]] || fail "Nautilus was touched: $(cat "$tmp/called")"
+grep -q 'Nautilus is running and is left alone' "$tmp/out" || fail "Nautilus running: not said"; ok "Nautilus is never ended, and it is said when it changes"
+run; ! grep -q Nautilus "$tmp/out" && [[ ! -e "$tmp/called" ]] || fail "the same accent"; ok "the same accent again: nothing said of Nautilus"
+stub pgrep 'exit 1'; settings '{"accent":"#0f8"}'; run; ! grep -q Nautilus "$tmp/out" && [[ ! -e "$tmp/called" ]] || fail "Nautilus not running"; ok "Nautilus not running: nothing said, nothing started"
