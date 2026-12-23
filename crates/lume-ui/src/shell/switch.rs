@@ -425,8 +425,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn pal(dark: bool) -> Palette {
-        Palette::new(dark, Color::from_rgb8(0x33, 0x74, 0xEE), 1.0)
+    fn pal(set: &Set, dark: bool) -> Palette {
+        Palette::of(set, dark, Color::from_rgb8(0x33, 0x74, 0xEE), 1.0, false)
     }
 
     #[test]
@@ -481,7 +481,7 @@ mod tests {
     fn today_it_is_drawn_as_before() {
         let set = set("hoje");
         for dark in [false, true] {
-            let p = pal(dark);
+            let p = pal(&set, dark);
             let d = |on: f32, enabled, hovered, pressed| Drawn::new(&set, &p, on, enabled, hovered, pressed);
             let off = palette::over(p.card.bg, if dark { Color::WHITE } else { Color::BLACK }, if dark { 0.30 } else { 0.24 });
             assert_eq!(d(0.0, true, false, false).track, [off; 2]);

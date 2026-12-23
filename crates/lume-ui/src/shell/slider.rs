@@ -560,7 +560,7 @@ pub mod tahoe {
         fn today_it_is_drawn_as_before() {
             let set = set("hoje");
             for dark in [true, false] {
-                let p = Palette::new(dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0);
+                let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
                 let ink = if dark { Color::WHITE } else { Color::BLACK };
                 let track = palette::over(p.card.bg, ink, if dark { 0.30 } else { 0.24 });
                 let tick = palette::over(p.card.bg, ink, if dark { 0.30 } else { 0.28 });
