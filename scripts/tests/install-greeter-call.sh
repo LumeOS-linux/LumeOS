@@ -31,11 +31,13 @@ run() {
         step() { :; }; warn() { echo "warn: $*"; }; err() { echo "err: $*"; }; die() { err "$*"; exit 1; }
         has_cmd() { [[ "$1" != "${NO_CMD:-}" ]] && command -v "$1" > /dev/null; }
         '"$1"'
-        eval "$(sed -n "/^LOGIN_BROKEN/p; /^install_greeter() {/,/^}/p" "$0")"
+        WORK_TMP=""
+        eval "$(sed -n "/^cleanup_tmp() {/,/^trap at_exit/p; /^install_greeter() {/,/^}/p" "$0")"
         install_greeter
         echo went on
-        eval "$(sed -n "/^# The last thing said/,\$p" "$0")"
-    ' "$ROOT/install.sh" > "$T/out" 2>&1
+        [[ ! -e "$HOME/later-fails" ]] || false
+        echo done
+    ' "$ROOT/install.sh" > "$T/out" 2>&1; RC=$?
 }
 
 run ''
@@ -49,7 +51,11 @@ touch "$T/refuse"; run ''; rm "$T/refuse"
 t "a package that is refused skips the step" 'grep -q "warn: " "$T/out" && grep -q "went on" "$T/out" && [[ ! -e $T/installed ]]'
 echo 1 > "$T/broken"; run ''
 t "a login screen that does not install does not end the install" 'grep -q "warn: .*not installed" "$T/out" && grep -q "went on" "$T/out" && [[ -e $T/installed ]]'
-echo 70 > "$T/broken"; run ''; rm "$T/broken"
-t "one left half done is the last thing said" 'grep -q "went on" "$T/out" && tail -n1 "$T/out" | grep -q "err: .*do NOT restart"'
+rm "$T/broken"; run ''
+t "an install without trouble is a success" '[[ $RC == 0 ]] && grep -q "^done" "$T/out" && ! grep -q "err: " "$T/out"'
+echo 70 > "$T/broken"; run ''
+t "one left half done is the last thing said, and a failure" '[[ $RC == 1 ]] && grep -q "^done" "$T/out" && tail -n1 "$T/out" | grep -q "err: .*do NOT restart"'
+touch "$T/home/later-fails"; run ''; rm "$T/broken" "$T/home/later-fails"
+t "also when a later step ends the install" '! grep -q "^done" "$T/out" && [[ $RC == 1 ]] && tail -n1 "$T/out" | grep -q "err: .*do NOT restart"'
 t "nothing is left behind" '[[ -z "$(find "$T" -mindepth 1 -maxdepth 1 -name "tmp.*")" ]]'
 exit "$FAILED"

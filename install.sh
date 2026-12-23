@@ -662,7 +662,23 @@ cleanup_tmp() {
     rm -rf "$WORK_TMP"
   fi
 }
-trap cleanup_tmp EXIT
+
+# Its installer failed, and could not undo itself either (its exit code 70).
+LOGIN_BROKEN=0
+LOGIN_BROKEN_SAYS="The login screen is only half installed: do NOT restart before asking for help"
+
+# However it ends, also by a later step that fails: the last thing said, so
+# that nothing above it hides it, and never a success.
+at_exit() {
+  local rc=$?
+  cleanup_tmp || true
+  if [[ "$LOGIN_BROKEN" -eq 1 ]]; then
+    err "$LOGIN_BROKEN_SAYS"
+    [[ "$rc" -ne 0 ]] || rc=1
+  fi
+  exit "$rc"
+}
+trap at_exit EXIT
 
 BIN_SRC_DIR=""
 ASSETS_ROOT="${SCRIPT_DIR}"
@@ -1244,10 +1260,6 @@ EOF
   fi
 }
 
-# Its installer failed, and could not undo itself either (its exit code 70).
-LOGIN_BROKEN=0
-LOGIN_BROKEN_SAYS="The login screen is only half installed: do NOT restart before asking for help"
-
 install_greeter() {
   step "Installing LumeOS greetd + lume-greeter"
   local greeter_script="${ASSETS_ROOT}/scripts/greeter/install-greeter.sh"
@@ -1494,8 +1506,3 @@ info "Next steps:"
 [[ "$WITH_ICONS" -eq 0 ]]      && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'
 [[ "$WITH_PLUGINS" -eq 0 ]]    && printf '  - Build Hyprland plugins:      ./install.sh --with-plugins\n'
 printf '  - Re-run diagnostics anytime:  lume-doctor (or lume-doctor --markdown for bug reports)\n'
-
-# The last thing said, so that nothing above it hides it.
-if [[ "$LOGIN_BROKEN" -eq 1 ]]; then
-  die "$LOGIN_BROKEN_SAYS"
-fi
