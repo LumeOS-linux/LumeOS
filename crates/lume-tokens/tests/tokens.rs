@@ -109,14 +109,30 @@ fn a_comment_changes_no_stamp_and_a_value_does() {
     assert_ne!(stamp(FILE), stamp(&other));
 }
 
+/// The hash of `[popup_glass]` in `text`, with `visual` built in.
+fn glass_stamp(text: &str, visual: &str) -> String {
+    let rust = generate(text, Some(visual)).unwrap();
+    let glass = &rust[rust.find("pub mod popup_glass").unwrap()..];
+    glass.split("STAMP: &str = \"").nth(1).unwrap()[..16].to_string()
+}
+
+/// lume-comp has the same test with the same two. A program of another hash
+/// than the compositor's has solid popups.
+#[test]
+fn the_glass_is_the_one_lume_comp_draws() {
+    let stamps = ["hoje", "nevoa"].map(|v| glass_stamp(FILE, v));
+    assert_eq!(
+        stamps,
+        ["61ef4dfd90195b52", "f3bdd2fcedddc83b"],
+        "[popup_glass] is another: until lume-comp has the same values, and every program is built again, the popups are \
+         solid. If it is meant, change these two here and in lume-comp's test, in the same batch."
+    );
+}
+
 /// The hash told to lume-comp is of its table alone, and of all of it.
 #[test]
 fn the_glass_has_a_hash_of_its_own() {
-    let stamp = |text: &str, visual: &str| {
-        let rust = generate(text, Some(visual)).unwrap();
-        let glass = &rust[rust.find("pub mod popup_glass").unwrap()..];
-        glass.split("STAMP: &str = \"").nth(1).unwrap()[..16].to_string()
-    };
+    let stamp = glass_stamp;
     let [today, nevoa] = ["hoje", "nevoa"].map(|v| stamp(FILE, v));
     assert_ne!(today, nevoa);
     assert_eq!(lume_tokens::values::popup_glass::STAMP, if VISUAL == "hoje" { &today } else { &nevoa });
