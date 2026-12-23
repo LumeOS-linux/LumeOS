@@ -373,12 +373,21 @@ fn cost() {
         });
         cosmic::widget::column::with_children(rows).into()
     };
+    let palette = lume_ui::palette::Palette::new_with_blur(true, cosmic::iced::Color::from_rgb(0.0, 0.43, 0.8), 0.9, true);
     // Within one target, and across the whole grid.
     for (what, step) in [("within", 0.5_f32), ("across", 23.0)] {
-        for with_menu in ["none", "small, beside", "real, under the pointer"] {
+        for with_menu in ["none", "small, beside", "real, under the pointer", "142 fonts", "142 fonts, little beneath"] {
             let view = || match with_menu {
                 "none" => many(),
                 "small, beside" => menu(many()),
+                "142 fonts" | "142 fonts, little beneath" => {
+                    // The Terminal's list of fonts, as it opens it.
+                    let lines = (0..142).map(|i| lume_ui::shell::menu::item(format!("Font Mono {i}"), Said::Row("font")).checked(i == 3).into()).collect();
+                    let list = lume_ui::shell::menu::menu(lines, palette).width(200.0).scroll(270.0).view();
+                    let over = cosmic::widget::popover::Position::Point(Point::new(10.0, 5.0));
+                    let beneath = if with_menu == "142 fonts" { many() } else { pair(false) };
+                    cosmic::widget::popover(beneath).popup(list).position(over).into()
+                }
                 _ => {
                     let rows = (0..20).map(|_| {
                         let name = cosmic::widget::text::body("A row of a menu");
@@ -393,8 +402,8 @@ fn cost() {
             let (mut renderer, mut messages) = (software(), Vec::new());
             let mut uis = [(); 2].map(|()| UserInterface::build(view(), WINDOW, Cache::default(), &mut renderer));
             for frame in 0..4000_u32 {
-                let x = 125.0 + if step > 1.0 { (frame * 37 % 250) as f32 } else { 0.0 };
-                let events: Vec<Event> = (0..16).map(|i| moved(x + (i as f32 * step) % 30.0, 200.0 + if step > 1.0 { (i % 9) as f32 * 15.0 } else { 0.0 })).collect();
+                let x = if step > 1.0 { 20.0 + (frame * 37 % 150) as f32 } else { 125.0 };
+                let events: Vec<Event> = (0..16).map(|i| moved(x + (i as f32 * step) % 30.0, 120.0 + if step > 1.0 { (i % 9) as f32 * 15.0 } else { 0.0 })).collect();
                 let cursors = instants(&events);
                 let last = cursors[15];
                 for way in if frame % 2 == 0 { [0, 1] } else { [1, 0] } {
@@ -412,12 +421,12 @@ fn cost() {
                 }
             }
             // It is what it says: a click where all this was is the menu's.
-            if with_menu == "real, under the pointer" {
+            if with_menu.starts_with("real") || with_menu.starts_with("142") {
                 for ui in &mut uis {
                     messages.clear();
                     let click = [to(Point::new(125.0, 200.0)), PRESS, RELEASE];
                     let _ = ui.update_at(&click, instants(&click), mouse::Cursor::Available(Point::new(125.0, 200.0)), &mut renderer, &mut clipboard::Null, &mut messages);
-                    assert_eq!(messages, [Said::Row("real")]);
+                    assert!(matches!(messages[..], [Said::Row(_)]), "{messages:?}");
                 }
             }
             for (way, (mut us, redraws, messages)) in ["before", "now"].into_iter().zip(told) {
