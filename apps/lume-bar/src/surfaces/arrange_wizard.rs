@@ -32,6 +32,9 @@ use lume_shell_core::{display_profiles, lidswitch, monitor_heuristics, monitor_s
 
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 
+/// Saving comes after applying: where that fails, the displays did move.
+const NOT_APPLIED: &str = "Couldn’t apply or save this arrangement. Try again.";
+
 /// Physical direction of a secondary display relative to the anchor display.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -91,7 +94,8 @@ struct WizardSession {
     /// Direction chosen for each placed item in `queue[0..choices.len()]`.
     choices: Vec<Direction>,
     applying: bool,
-    error: Option<String>,
+    /// It was not applied, or not saved. Why is in the log.
+    failed: bool,
 }
 
 impl WizardSession {
@@ -128,7 +132,7 @@ impl WizardSession {
             queue,
             choices: Vec::new(),
             applying: false,
-            error: None,
+            failed: false,
         })
     }
 
@@ -446,7 +450,7 @@ impl Overlay for ArrangeWizard {
                     && !s.is_review()
                 {
                     s.choices.push(dir);
-                    s.error = None;
+                    s.failed = false;
                 }
                 Task::none()
             }
@@ -455,7 +459,7 @@ impl Overlay for ArrangeWizard {
                     && !s.applying
                 {
                     s.choices.pop();
-                    s.error = None;
+                    s.failed = false;
                 }
                 Task::none()
             }
@@ -473,7 +477,7 @@ impl Overlay for ArrangeWizard {
                     return Task::none();
                 }
                 s.applying = true;
-                s.error = None;
+                s.failed = false;
                 let serial = s.serial;
                 let solved = s.compute_solved_monitors();
                 let specs: Vec<Spec> = solved.iter().map(Monitor::to_spec).collect();
@@ -501,9 +505,10 @@ impl Overlay for ArrangeWizard {
                         self.session = None;
                     }
                     Err(e) => {
+                        log::warn!("arrange_wizard: {e}");
                         if let Some(s) = self.session.as_mut() {
                             s.applying = false;
-                            s.error = Some(e);
+                            s.failed = true;
                         }
                     }
                 }
@@ -666,9 +671,9 @@ impl Overlay for ArrangeWizard {
                         .into(),
                     summary_box.into(),
                 ];
-                if let Some(err) = &s.error {
+                if s.failed {
                     col.push(
-                        text(err.clone())
+                        text(NOT_APPLIED)
                             .size(12.0)
                             .class(cosmic::style::Text::Color(look.danger))
                             .into(),
