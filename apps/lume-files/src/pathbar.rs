@@ -230,6 +230,12 @@ impl PathEdit {
         self.input(format!("{head}{pick}/"), cwd)
     }
 
+    /// The line lit: what Enter opens, or what is under the pointer while
+    /// Enter goes where the text says.
+    fn lit(&self) -> Option<usize> {
+        self.selected.or(self.pointed)
+    }
+
     /// Where Enter goes: the picked suggestion, or the typed path.
     pub fn target(&self, cwd: &Path) -> PathBuf {
         match self.selected.and_then(|i| self.suggestions.get(i)) {
@@ -269,7 +275,7 @@ impl PathEdit {
             };
             // Over the folder, in the window: nothing shows through it.
             let lines = self.suggestions.iter().enumerate().map(line).collect();
-            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.pointed.or(self.selected)).on_pointer(Message::PathPoint).view());
+            return Some(menu::menu(lines, look::palette()).tall().width(Length::Fill).lit(self.lit()).on_pointer(Message::PathPoint).view());
         }
         let rows = self
             .suggestions
@@ -309,10 +315,10 @@ mod tests {
         let (request, dir) = edit.input("/srv/a".into(), cwd).expect("the folder is asked for");
         edit.listed(request, dir, vec!["alpha".into(), "area".into()], cwd);
         edit.pointed = Some(1);
-        assert_eq!(edit.target(cwd), Path::new("/srv/a"), "typed, pointed at the second");
+        assert_eq!((edit.target(cwd), edit.lit()), (PathBuf::from("/srv/a"), Some(1)), "typed, pointed at the second");
         edit.step(true);
         assert_eq!((edit.target(cwd), edit.pointed), (PathBuf::from("/srv/alpha"), None), "picked with the arrow");
         edit.pointed = Some(1);
-        assert_eq!(edit.target(cwd), Path::new("/srv/alpha"), "picked, then pointed at the other");
+        assert_eq!((edit.target(cwd), edit.lit()), (PathBuf::from("/srv/alpha"), Some(0)), "picked, then pointed at the other");
     }
 }
