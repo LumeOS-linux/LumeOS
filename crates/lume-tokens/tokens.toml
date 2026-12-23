@@ -657,7 +657,11 @@ text_small = 11.5
 # wallpaper under it is a dark one.
 [bar]
 wall_dark_to = 0.46
-# How strong its veil is until the user picks.
+# What the bar is until the user picks, 1.0 for yes: with nothing of its own
+# behind what is on it (or of glass), and with a veil under it; and how
+# strong that is.
+transparent = 0.0
+veil = 0.0
 veil_opacity = 0.22
 item_radius = 7.0
 ws_radius = 6.0
@@ -1191,6 +1195,8 @@ card_contact_y = 1.0
 card_contact_blur = 1.5
 
 [nevoa.bar]
+transparent = 1.0
+veil = 1.0
 wall_dark_to = 0.31
 veil_opacity = 0.25
 item_radius = 8.0

@@ -18,6 +18,7 @@ pub mod ipc;
 pub mod kit;
 pub mod overlay;
 pub use lume_ui::tone;
+use lume_ui::palette::is_popup_namespace as is_popup;
 mod applet_morph;
 
 #[allow(unused_imports)]
@@ -422,6 +423,11 @@ pub enum Event {
     /// material come or gone): the overlays work out again what they keep of
     /// it (`Overlay::on_look`) and their layers are synced after them.
     Look,
+}
+
+/// Asks lume-comp for no glass under the new layer `id`.
+fn no_glass(id: window::Id) -> Task<Message> {
+    overlay::set_blur_region(id, Some(Vec::new())).discard()
 }
 
 /// Whether news of a service may change the height of card `name`, which is
@@ -1340,6 +1346,7 @@ impl Registry {
         let bar = env.bar_window;
         self.reach = Reach::Everything;
         let applets = self.applet_open();
+        let regions = self.follow_material(&shared.look);
         let mut task = self.event(event, shared, env);
         // The bar's pills listen to the pointer only with an applet's card
         // open (`right::segment`): it draws again when that changes.
@@ -1356,6 +1363,9 @@ impl Registry {
             self.reach.extend(flipped);
             task = Task::batch([sync, task]);
         }
+        if let Some(regions) = regions {
+            task = Task::batch([regions, task]);
+        }
         let now = self.overlays.slots().iter().flat_map(|o| o.showing()).collect();
         match std::mem::take(&mut self.reach) {
             Reach::Everything => {
@@ -1366,6 +1376,20 @@ impl Registry {
             Reach::Only(names) => window::changed(self.windows_to_draw(&names, bar, now)),
         }
         task
+    }
+
+    /// The new look's popups are glass only over a lume-comp with the same
+    /// values (`tone::material_confirmed`, which `popup_opacity` follows):
+    /// over another their sheets are solid, and they ask for no glass under
+    /// them, which lume-comp would lay by their name. The open cards follow
+    /// when that changes; the overlays do as their layers are synced.
+    fn follow_material(&mut self, look: &Look) -> Option<Task<Message>> {
+        let bare = kit::nevoa() && look.popup_opacity.is_none();
+        if std::mem::replace(&mut self.bare, bare) == bare {
+            return None;
+        }
+        let open: Vec<_> = self.slots().iter().filter(|s| is_popup(s.namespace())).flat_map(|s| s.host().window_ids()).collect();
+        Some(Task::batch(open.into_iter().map(|id| overlay::set_blur_region(id, bare.then(Vec::new)).discard())))
     }
 
     /// The windows that show any of `names`, but for the layers whose last
@@ -1470,11 +1494,12 @@ impl Registry {
     fn sync_overlays(&mut self, screens: &[(Screen, WlOutput)]) -> (Task<Message>, Vec<&'static str>) {
         let open = self.open_names();
         let pieces = self.pieces.clone();
+        let bare = self.bare;
         let mut tasks = Vec::new();
         let mut flipped = Vec::new();
         for (&name, o) in OVERLAY_NAMES.iter().zip(self.overlays.slots_mut()) {
             let live = o.piece().is_none_or(|p| pieces.owns(p));
-            let (t, vis_changed) = o.sync(screens, &open, live);
+            let (t, vis_changed) = o.sync(screens, &open, live, bare);
             tasks.push(t);
             if vis_changed {
                 flipped.push(name);
@@ -1634,11 +1659,17 @@ impl Registry {
                 let Some(slot) = self.slot_mut(name) else { return Task::none() };
                 if let Some(b) = bounds {
                     let host = slot.host_mut();
+                    // As it was: nothing to draw again.
+                    let same = host.card_h == b.height && host.card_at.is_none_or(|at| at.height == b.height);
                     host.card_h = b.height;
                     if let Some(at) = host.card_at.as_mut() {
                         at.height = b.height;
                     }
+                    if same {
+                        self.reach = Reach::Nothing;
+                    }
                 }
+                let Some(slot) = self.slot(name) else { return Task::none() };
                 match (slot.host().id(), bounds) {
                     (Some(window), Some(b)) if slot.host().is_open() && !slot.leaving() => {
                         // Room for the slide.
@@ -1923,7 +1954,9 @@ impl Registry {
                 .unwrap_or(0.0);
             self.island.surface.set_anchor_rect(seg, pill_dx);
         }
+        let bare = self.bare;
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let bare = bare && is_popup(slot.namespace());
         let w = slot.width(shared, &screen);
         slot.host_mut().screen = Some(screen.clone());
         let corner = screen_w - w / 2.0 - 16.0;
@@ -1963,6 +1996,7 @@ impl Registry {
         }
         let id = window::Id::unique();
         tasks.push(get_layer_surface(slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))))));
+        tasks.extend(bare.then(|| no_glass(id)));
         slot.host_mut().window = Some((id, output_name.clone()));
         if !on_bar && monitor_policy == SurfaceMonitor::All {
             for (scr, wl) in &env.screens {
@@ -1979,6 +2013,7 @@ impl Registry {
                 let etop = eanchor.map_or(eplaced, |p| (p.y - pad).max(BAR_H).round());
                 let extra_id = window::Id::unique();
                 tasks.push(get_layer_surface(slot.mirror_layer(extra_id, wl.clone(), (etop, eleft, einset, (esw, esh)))));
+                tasks.extend(bare.then(|| no_glass(extra_id)));
                 slot.host_mut().extra_windows.push((extra_id, scr.name.clone(), einset, scr.clone()));
             }
         }
@@ -2758,6 +2793,8 @@ macro_rules! surfaces {
             place_gen: u64,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
+            /// The popups go without glass (`follow_material`).
+            bare: bool,
         }
 
         impl Default for Registry {
@@ -2773,6 +2810,7 @@ macro_rules! surfaces {
                     showing: Vec::new(),
                     place_gen: 0,
                     overlays_ready: true,
+                    bare: false,
                 }
             }
         }
@@ -3409,6 +3447,8 @@ mod popover_tests {
         zones: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         /// Keyboard modes given (window, taking keys).
         keys: Vec<(window::Id, bool)>,
+        /// Glass regions asked for (window, region).
+        glass: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         _kept: Vec<cosmic::iced::runtime::Action<cosmic::Action<Message>>>,
     }
 
@@ -3426,6 +3466,9 @@ mod popover_tests {
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::Motion(id, motion, _))) => {
                     out.motions.push((*id, *motion));
                 }
+                RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::BlurSurface(id, region))) => {
+                    out.glass.push((*id, region.clone()));
+                }
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
                     layer_surface::Action::InputZone { id, zone },
                 ))) => out.zones.push((*id, zone.clone())),
@@ -3437,6 +3480,32 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The new look over a lume-comp without its material: a card asks for no
+    /// glass as it opens, and has it back when the material comes. Today's
+    /// look never asks.
+    #[test]
+    fn a_card_without_the_material_asks_for_no_glass() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let with = |opacity| Shared { look: Look::new_with_blur(false, Color::BLACK, 1.0, true).with_popup_material(opacity), ..b.shared() };
+        let mut reg = Registry::default();
+        reg.set_overlays_ready(false);
+        let _ = asked(reg.handle(Event::Look, &with(None), b.env()));
+        let opened = asked(reg.open("battery", None, None, false, &with(None), b.env()));
+        let id = reg.battery.host.id().unwrap();
+        let come = asked(reg.handle(Event::Look, &with(Some(0.86)), b.env()));
+        let same = asked(reg.handle(Event::Look, &with(Some(0.86)), b.env()));
+        let gone = asked(reg.handle(Event::Look, &with(None), b.env()));
+        if kit::nevoa() {
+            assert_eq!(opened.glass, [(id, Some(Vec::new()))]);
+            assert_eq!(come.glass, [(id, None)]);
+            assert_eq!(gone.glass, [(id, Some(Vec::new()))]);
+        } else {
+            assert!(opened.glass.is_empty() && come.glass.is_empty() && gone.glass.is_empty());
+        }
+        assert!(same.glass.is_empty(), "only when it changes");
     }
 
     /// Bluetooth's card open, then Sound's in its place (by the compositor,
@@ -3875,6 +3944,14 @@ mod edge_tests {
 #[cfg(test)]
 mod look_tests {
     use super::*;
+
+    /// The bar's cards, the menus and the island all name our apps by this.
+    #[test]
+    fn the_viewer_and_the_player_go_by_their_names() {
+        for (id, name) in [("org.lumeos.Viewer", "Viewer"), ("org.lumeos.Player", "Player"), ("org.lumeos.Files", "Files")] {
+            assert_eq!(island::pretty_app_name(id), name);
+        }
+    }
 
     #[test]
     fn a_card_is_measured_again_when_its_rows_may_change() {

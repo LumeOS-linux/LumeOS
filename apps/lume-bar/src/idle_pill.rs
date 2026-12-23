@@ -15,7 +15,7 @@ use cosmic::iced::core::{Clipboard, Layout, Shell, Size, Vector, Widget, layout}
 use cosmic::iced::{Background, Border, Color, Event, Length, Rectangle, Shadow, mouse, window};
 use lume_ui::pace::FrameClock;
 
-use crate::surfaces::island::Spring;
+use crate::surfaces::island::{Spring, glass::Handle};
 
 /// Damped springs: awake, and back to sleep.
 const WAKE: (f32, f32) = (280.0, 27.0);
@@ -34,6 +34,8 @@ pub(crate) struct IdlePill<'a, M> {
     pub notch: bool,
     /// A popup was just absorbed into it: 0 to 1.
     pub swell: f32,
+    /// What it is painted with.
+    pub handle: Handle,
 }
 
 struct Waking {
@@ -152,11 +154,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for IdlePill<'_, M> {
                 cosmic::iced::border::Radius { top_left: 0.0, top_right: 0.0, bottom_right: low, bottom_left: low };
             Border { radius, width: 0.0, color: Color::TRANSPARENT }
         } else {
-            let edge = Color::from_rgb(
-                (0.22 + boost).min(0.45),
-                (0.24 + boost).min(0.47),
-                (0.29 + boost).min(0.52),
-            );
+            let lit = |v: f32| (v + boost).min(v + 0.23).min(1.0);
+            let edge = self.handle.edge;
+            let edge = Color::from_rgb(lit(edge.r), lit(edge.g), lit(edge.b));
             Border { radius: (bounds.height / 2.0).into(), width: 0.75, color: edge }
         };
         let shadow = Shadow {
@@ -167,7 +167,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for IdlePill<'_, M> {
         let rest = renderer::Quad::default();
         renderer.fill_quad(
             renderer::Quad { bounds, border, shadow, snap: rest.snap && !waking.level.moving() },
-            Background::Color(Color::from_rgb(0.020, 0.024, 0.035)),
+            Background::Color(self.handle.fill),
         );
         let shown = ((level - 0.35) / 0.65).clamp(0.0, 1.0);
         if shown > 0.0 && let Some(label) = layout.children().next() {
