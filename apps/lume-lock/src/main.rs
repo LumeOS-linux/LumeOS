@@ -364,7 +364,7 @@ impl LockApp {
         };
         let foot = widget::Space::new().height(72).into();
         let around = nevoa::Around { people: None, desktop: None, foot };
-        let column = nevoa::column(screen, field, around);
+        let column = nevoa::screen(screen, field, around);
         stack![nevoa::backdrop(screen, true), column].width(Length::Fill).height(Length::Fill).into()
     }
 

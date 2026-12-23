@@ -136,7 +136,7 @@ pub struct Around<'a, M> {
 /// The screen with the field, whose `input` is the program's: how a password
 /// is read and kept is not this module's. Without the wallpaper, which the
 /// login has on a surface of its own.
-pub fn column<'a, M: Clone + 'static>(s: Screen<'a>, field: Field<'a, M>, around: Around<'a, M>) -> Element<'a, M> {
+pub fn screen<'a, M: Clone + 'static>(s: Screen<'a>, field: Field<'a, M>, around: Around<'a, M>) -> Element<'a, M> {
     let Around { people, desktop, foot } = around;
     let bottom = if desktop.is_some() { 14.0 } else { 10.0 };
     let sheet = sheet(s.look, move |p| {
@@ -409,7 +409,7 @@ mod tests {
         };
         let input = widget::TextInput::new("Enter Password", "").password().size(input_text()).padding(0).style(input_style(look));
         let field = Field { input: input.into(), layout: Some("BR"), caps_lock: said == Said::CapsLock, empty: true, covered: false, phase: 1, submit: () };
-        then(super::column(screen, field, Around { people: None, desktop: None, foot: widget::Space::new().into() }), renderer)
+        then(super::screen(screen, field, Around { people: None, desktop: None, foot: widget::Space::new().into() }), renderer)
     }
 
     /// The boxes of the drawing: 272 for the password, and the sheet around
