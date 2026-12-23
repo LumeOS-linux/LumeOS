@@ -21,6 +21,7 @@
 //! it ([`declare`]) from the same state, so the compositor has the blur and the
 //! opaque part in the very commit of the frame that draws them.
 
+use std::cell::Cell;
 use std::sync::{Mutex, PoisonError};
 
 use cosmic::iced::platform_specific::shell::commands::glass::{Glass, set_glass};
@@ -197,6 +198,29 @@ pub(crate) fn sheet_declared(palette: &Palette) -> Color {
     sheet(palette, focused)
 }
 
+/// The palette to write with on the window's bar and side, as clear as they
+/// are now. What `shell::side`, `shell::window` and `shell::tabs` draw takes it
+/// by itself; an app's own words there, and a `shell::field`, are given it.
+/// `palette` itself where they are solid, and in `hoje`.
+pub fn on_glass(palette: &Palette) -> Palette {
+    over_glass(palette, sheet_declared(palette))
+}
+
+/// [`on_glass`], where the glass is `tint`.
+pub(crate) fn over_glass(palette: &Palette, tint: Color) -> Palette {
+    // Every row of a side asks for the same one.
+    thread_local!(static LAST: Cell<Option<(Palette, Color, Palette)>> = const { Cell::new(None) });
+    if !palette.nevoa || tint.a >= 1.0 {
+        return *palette;
+    }
+    if let Some((.., made)) = LAST.get().filter(|(of, on, _)| of == palette && *on == tint) {
+        return made;
+    }
+    let made = palette.on_window(tint);
+    LAST.set(Some((*palette, tint, made)));
+    made
+}
+
 /// The bar, `bar` high, and the sidebar in one piece; and the page, but for
 /// its corner by them, `corner` round, through which they are seen.
 fn regions_with_bar(width: f32, bar: f32, corner: f32) -> Glass {
@@ -316,6 +340,69 @@ mod tests {
                 assert_eq!((within(&blur, x, y), within(&opaque, x, y)), if glass { (1, 0) } else { (0, 1) }, "{x}, {y}");
             }
         }
+    }
+
+    /// In the four opacities it was asked for, on the worst there is behind it:
+    /// white under a dark window, black under a light one.
+    #[test]
+    fn what_is_written_on_the_window_s_glass_reads() {
+        use crate::palette::{READS, SEEN, contrast, over};
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let own = |dark: bool| tokens::color(lume_tokens::Color::parse(if dark { "#ABB1FF" } else { "#4149BE" }).unwrap());
+        let blue = tokens::color(lume_tokens::Color::parse("#006ECE").unwrap());
+        for dark in [true, false] {
+            for (accent, percent) in [own(dark), blue].into_iter().flat_map(|a| [100.0_f32, 86.0, 70.0, 50.0].map(|o| (a, o))) {
+                let was = Palette::of(&set, dark, accent, 1.0, true);
+                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                let tint = Color { r: gray, g: gray, b: gray, a: percent / 100.0 };
+                let p = over_glass(&was, tint);
+                if percent >= 100.0 {
+                    assert_eq!(p, was, "as it was approved");
+                    continue;
+                }
+                assert_eq!(over_glass(&p, tint), p, "twice is once");
+                assert_eq!((p.fg, p.accent), (was.fg, was.accent));
+                let behind = f32::from(u8::from(dark));
+                let ground = over(Color { r: behind, g: behind, b: behind, a: 1.0 }, tint, tint.a);
+                let on = |plate: Color| over(ground, plate, plate.a);
+                let at = |name: &str, ink: Color, under: Color, least: f64| {
+                    let (has, whole) = (contrast(ink, under), contrast(p.fg, under));
+                    println!("dark {dark} {percent} % {name}: {has:.2} (whole {whole:.2})");
+                    // Where the whole ink does not reach, it is the whole ink.
+                    assert!(has >= least || (percent <= 50.0 && ink == p.fg), "dark {dark} {percent} % {name}: {has:.2}");
+                };
+                let c = &p.control;
+                at("title", p.fg_subtle, ground, READS);
+                at("third ink", c.ink_3, ground, READS);
+                at("row", p.fg, ground, READS);
+                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
+                    at(name, p.fg, on(plate), READS);
+                }
+                at("placeholder", p.subtle_on(c.fill), on(c.fill), READS);
+                at("bar's glyph, pressed", p.fg, on(p.window.pressed), SEEN);
+                for (name, ink) in [("danger", p.danger), ("success", p.success), ("warn", p.warn)] {
+                    at(name, ink, ground, READS);
+                }
+                for (name, under) in [("ring", ground), ("ring of the chosen", on(c.top)), ("field's edge", on(c.fill))] {
+                    at(name, p.edge_accent(), under, SEEN);
+                }
+                // Weaker, and still there.
+                for (now, then) in [(c.top, was.control.top), (c.fill, was.control.fill), (c.chosen, was.control.chosen)] {
+                    assert!(now.a <= then.a && now.a >= then.a * 0.33, "dark {dark} {percent} %");
+                }
+                // As the drawing is where that reads.
+                if percent == 86.0 {
+                    assert_eq!((c.top, c.base, c.fill), (was.control.top, was.control.base, was.control.fill), "dark {dark}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn in_hoje_the_glass_changes_no_ink() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
+        let p = Palette::of(&set, true, Color::BLACK, 1.0, true);
+        assert_eq!(over_glass(&p, Color { a: 0.5, ..p.sheet.solid }), p);
     }
 
     #[test]
