@@ -175,7 +175,7 @@ pub struct Menu<'a, M> {
 /// A row's plate and ink when the pointer or the keyboard is on it.
 fn lit(p: &Palette, closes: bool) -> ([Color; 2], Color) {
     let c = &p.control;
-    if closes { ([c.danger_soft; 2], p.on_soft(p.danger)) } else { ([c.top, c.base], p.fg) }
+    if closes { ([c.danger_soft; 2], p.on_soft(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -213,15 +213,18 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         self
     }
 
-    /// The keyboard is on line `line`, by its place in the list.
+    /// The line lit, by its place in the list, and no other: the pointer
+    /// lights none by itself then. For a menu the keyboard goes about, with
+    /// [`Menu::on_pointer`]; without either, the one under the pointer is.
     #[must_use]
     pub fn lit(mut self, line: Option<usize>) -> Self {
         self.lit = line;
         self
     }
 
-    /// Told the line the pointer comes onto, by its place in the list: the
-    /// one lit is the last that the pointer or the keyboard went to.
+    /// Told the line the pointer moves on, by its place in the list, while it
+    /// is not the one lit: with [`Menu::lit`], one line is, the last that the
+    /// pointer or the keyboard went to. A pointer that is still says nothing.
     #[must_use]
     pub fn on_pointer(mut self, message: impl Fn(usize) -> M + 'a) -> Self {
         self.on_pointer = Some(Box::new(message));
@@ -255,14 +258,19 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         let (width, tall) = (self.width, self.tall);
         let (left, on, most, above) = (self.marks_left, self.lit, self.most, self.above);
         let (on_pointer, scroll_id) = (self.on_pointer, self.scroll_id);
+        // Whose it is to say which line is lit: the program's or the pointer's.
+        let told = on.is_some() || on_pointer.is_some() || self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.lit));
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
         let lines = self.lines;
         sheet::sheet(self.palette, |p| {
             let rows = lines.into_iter().enumerate().map(|(i, line)| {
-                let told = on_pointer.as_ref().filter(|_| line.takes()).map(|message| message(i));
-                let row = one(line, p, Row { icons, left, tall, lit: on == Some(i) });
-                match told {
-                    Some(message) => widget::mouse_area(row).on_enter(message).into(),
+                let lit = on == Some(i);
+                let message = on_pointer.as_ref().filter(|_| line.takes() && !lit).map(|message| message(i));
+                let row = one(line, p, Row { icons, left, tall, lit, told });
+                match message {
+                    // On a move, not on coming in: that is told of a row that
+                    // comes under a pointer that is still, too.
+                    Some(message) => widget::mouse_area(row).on_move(move |_| message.clone()).into(),
                     None => row,
                 }
             });
@@ -303,9 +311,11 @@ struct Row {
     left: bool,
     tall: bool,
     lit: bool,
+    /// The pointer lights none.
+    told: bool,
 }
 
-fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left, tall, lit: on }: Row) -> Element<'a, M> {
+fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left, tall, lit: on, told }: Row) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let height = line.height(tall);
     let item = match line {
@@ -329,7 +339,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
             let title = text::emphasized(title, Style::Callout);
             let row = widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center);
             let arrow = crate::symbol::symbol(crate::symbol::sym::CHEVRON_LEFT, t.sub, Style::Row.weight());
-            return pressed_row(row.push(arrow).push(title).into(), Some(message), p, height, on, false, p.fg);
+            return pressed_row(row.push(arrow).push(title).into(), Some(message), p, height, on, told, false, p.fg);
         }
         Line::Item(item) => item,
     };
@@ -363,12 +373,12 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         row_of = row_of.push(faint(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight())));
     }
     let message = item.enabled.then_some(item.message);
-    pressed_row(row_of.into(), message, p, height, on, item.closes, ink)
+    pressed_row(row_of.into(), message, p, height, on, told, item.closes, ink)
 }
 
 /// What is pressed of a menu, `content` on its plate.
 #[allow(clippy::too_many_arguments)]
-fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, closes: bool, ink: Color) -> Element<'a, M> {
+fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, told: bool, closes: bool, ink: Color) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let (plate, over) = lit(&p, closes);
     let content = container(content).center_y(height).padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO });
@@ -385,16 +395,17 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
         s
     };
     let (rest, rest_ink) = if on && message.is_some() { (Some(plate), over) } else { (None, ink) };
-    // Under the pointer it is a raised control; what closes is flat.
+    let (hover, hover_ink) = if told { (rest, rest_ink) } else { (Some(plate), over) };
+    // Lit it is a raised control; what closes is flat.
     let around = button::lifted(tokens::now(), &p);
-    let around = if closes || message.is_none() { Relief { shadows: Default::default(), ..around } } else { around };
+    let around = if closes || message.is_none() || (told && !on) { Relief { shadows: Default::default(), ..around } } else { around };
     let button = widget::button::custom(content)
         .padding(0)
         .width(Length::Fill)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(rest, rest_ink)),
             disabled: Box::new(move |_| style(None, ink)),
-            hovered: Box::new(move |_, _| style(Some(plate), over)),
+            hovered: Box::new(move |_, _| style(hover, hover_ink)),
             pressed: Box::new(move |_, _| style(Some(plate), over)),
         })
         .on_press_maybe(message);

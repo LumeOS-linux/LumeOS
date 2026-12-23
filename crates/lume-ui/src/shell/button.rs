@@ -98,7 +98,7 @@ impl Look {
             rest: [plate; 2],
             hover: [crate::palette::atop(c.fill, plate); 2],
             pressed: [plate; 2],
-            ink: p.on_soft(icon),
+            ink: p.on_soft(icon, plate),
             icon,
             raised: false,
             line: Color::TRANSPARENT,
@@ -443,6 +443,32 @@ mod tests {
                 for ink in [p.fg, p.fg_subtle, p.control.ink_3] {
                     let c = contrast(ink, ground);
                     assert!(c >= 4.5, "text dark {dark} {:?}: {c:.2}", p.place);
+                }
+            }
+        }
+    }
+
+    /// In any accent, that of the user too: on a page and on a card, solid
+    /// and over glass. The factory's is drawn as it is.
+    #[test]
+    fn in_nevoa_the_chosen_one_reads_in_the_accent_the_user_picked() {
+        let set = set("nevoa");
+        for dark in [true, false] {
+            let picked = [0x006ECE, 0x3E86BE, 0xFFD60A, 0xFF7043, 0x222222, 0xF0F0F0, 0x808080];
+            let picked = picked.map(|h: u32| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8));
+            for (i, accent) in [accent(&set, dark)].into_iter().chain(picked).enumerate() {
+                let solid = Palette::of(&set, dark, accent, 1.0, false);
+                let l = Look::new(Kind::Chosen, &solid);
+                if i == 0 {
+                    assert_eq!(l.ink, accent, "the factory's, dark {dark}");
+                }
+                let page = solid.sheet.solid;
+                let card = over(page, solid.sheet.card_solid, solid.sheet.card_solid.a);
+                for ground in [page, card] {
+                    for plate in [l.rest, l.hover, l.pressed].concat() {
+                        let c = contrast(l.ink, over(ground, plate, plate.a));
+                        assert!(c >= 4.5, "{accent:?} dark {dark}: {c:.2}");
+                    }
                 }
             }
         }
