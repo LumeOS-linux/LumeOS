@@ -184,8 +184,6 @@ enum Message {
     SelectHover(Option<usize>),
     SelectPick(usize),
     SelectClose,
-    /// Where the compositor put an open list, from the window's top.
-    SelectPlaced(window::Id, i32),
     Scale(f32),
     /// What the compositor says a window is: full screen, maximized.
     Mode(window::Id, lume_ui::window_state::Mode),
@@ -1304,11 +1302,6 @@ impl App {
             Message::SelectClose => {
                 return self.close_select_popup();
             }
-            Message::SelectPlaced(id, y) => {
-                if let Some(pop) = self.select_popup.as_mut().filter(|pop| pop.id == id) {
-                    pop.placed(y);
-                }
-            }
             Message::Mode(id, mode) => {
                 if self.win == Some(id) {
                     lume_ui::sidebar::set_fullscreen(mode.fullscreen);
@@ -1571,11 +1564,6 @@ impl Application for App {
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
                     event::wayland::WindowEvent::WindowState(state),
                 ))) => Some(Message::Mode(id, lume_ui::window_state::Mode::from_state(state))),
-                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Popup(
-                    event::wayland::PopupEvent::Configured { y, .. },
-                    _,
-                    popup,
-                ))) => Some(Message::SelectPlaced(popup, y)),
                 _ => None,
             }),
             if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
