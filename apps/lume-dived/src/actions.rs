@@ -2154,15 +2154,19 @@ pub(crate) const CLOSED: &str = "what was not saved was closed";
 const TAB_CLOSED: &str = "Ctrl+W went out as it was asked for";
 
 /// Whether these keys of a model only close what the user asked to close: Ctrl+W, once in a request, in the window that
-/// was in front when they asked, by the rule for closing a window. What may lose a text, or may be a terminal, is asked
-/// about.
+/// was in front when they asked, by the rule for closing a window. The tab is the one that they had in sight, or one
+/// that they named: the model may have gone to another since. What may lose a text, or may be a terminal, is asked about.
 async fn closes_as_asked(shared: &Arc<Mutex<SharedState>>, client: &SceneClient, front: &WmWindow, scene: &Scene, keys: &[String]) -> bool {
     let asked_for = {
         let st = shared.lock().await;
         let here = st.asked_in.as_deref() == Some(front.id.as_str());
-        here && risk::is_window_asked_for(&st.asked, &front.app_id, &front.title, here) && !st.turn_guard.told.iter().any(|told| told == TAB_CLOSED)
+        // The name of the program is no name of a tab.
+        let named = risk::is_window_asked_for(&st.asked, "", risk::split_title(&front.title).0, false);
+        let tab = named || st.asked_among.iter().any(|was| was.in_front && confirm::same_title(&was.title, &front.title, false));
+        here && tab && risk::is_window_asked_for(&st.asked, &front.app_id, &front.title, here) && !st.turn_guard.told.iter().any(|told| told == TAB_CLOSED)
     };
-    let quiet = has_letter(keys, "w") && !risk::is_unsaved(&front.title) && hands_off(front).is_none();
+    let marked = risk::is_unsaved(&front.title) || front.title.trim_start().starts_with('•');
+    let quiet = has_letter(keys, "w") && !marked && hands_off(front).is_none();
     asked_for && quiet && matches!(may_be_terminal(client, scene, scene.focused_field()).await, Ok(false))
 }
 
@@ -6010,6 +6014,21 @@ pub(crate) mod tests {
                             shared.lock().await.asked_in = Some("2".into());
                         }
                         assert_eq!(press(keys).await, what, "{asked} | {title} | {there} {focus:?} {keys:?}");
+                    }
+                    // the model went to another tab since: only a tab with a name of its own is told by that
+                    for (asked, was, title, what) in [
+                        ("fecha a aba", "ata.md - Editor", "contas.md - Editor", ASKS),
+                        ("fecha o editor", "ata.md - Editor", "contas.md - Editor", ASKS),
+                        ("fecha a aba das contas", "ata.md - Editor", "contas.md - Editor", GOES),
+                        ("fecha a aba", "ata.md - Editor", "• ata.md - Editor", ASKS),
+                        ("fecha a aba", "Contrato (1) - Editor", "Contrato (2) - Editor", ASKS),
+                        ("fecha a aba", "Caixa de entrada - Editor", "(3) Caixa de entrada - Editor", GOES),
+                        ("fecha a aba", "(3) Caixa de entrada - Editor", "(4) Caixa de entrada - Editor", GOES),
+                    ] {
+                        desk.lock().unwrap().title = was;
+                        asks_for(&shared, asked).await;
+                        desk.lock().unwrap().title = title;
+                        assert_eq!(press(W).await, what, "{asked} | {was} | {title}");
                     }
                     // once in a request
                     {

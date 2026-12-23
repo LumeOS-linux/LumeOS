@@ -1000,7 +1000,7 @@ fn means_all(asked: &str) -> bool {
 }
 
 /// A title without the name of its program, and that name: "ata.md" and "Mousepad".
-fn split_title(title: &str) -> (&str, &str) {
+pub fn split_title(title: &str) -> (&str, &str) {
     [" - ", " \u{2013} ", " \u{2014} "].iter().filter_map(|sign| title.rsplit_once(sign)).min_by_key(|(_, program)| program.len()).unwrap_or((title, ""))
 }
 

@@ -735,7 +735,7 @@ fn in_portuguese(why: &str) -> Option<&'static str> {
 /// Whether a window is where it was by its title. The count of what is new, a clock that goes on and the mark of
 /// what is not saved say nothing of it. The mark counts when the window would close. No other digit is let
 /// through: "Contrato (1)" and "Contrato (2)" are two documents.
-fn same_title(a: &str, b: &str, closes: bool) -> bool {
+pub fn same_title(a: &str, b: &str, closes: bool) -> bool {
     let (a, b) = (bare_title(a, closes), bare_title(b, closes));
     let goes_on = |(a, b): (&(u32, bool), &(u32, bool))| {
         // After 23:59 comes 00:00. What has more hours than a day is no clock of one.
