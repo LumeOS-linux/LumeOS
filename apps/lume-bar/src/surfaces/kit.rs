@@ -835,6 +835,7 @@ pub fn disc_row<'a, M: Clone + 'static>(look: &Look, mark: impl Into<Element<'a,
         plain: false,
         detail: None,
         detail_mark: None,
+        whole: false,
         trailing: None,
         on: false,
         lit: false,
@@ -852,6 +853,7 @@ pub struct DiscRow<'a, M> {
     plain: bool,
     detail: Option<(String, Color)>,
     detail_mark: Option<Element<'a, M>>,
+    whole: bool,
     trailing: Option<Element<'a, M>>,
     on: bool,
     lit: bool,
@@ -871,6 +873,12 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
     /// The same, when it says what went wrong.
     pub fn wrong(mut self, s: impl Into<String>) -> Self {
         self.detail = Some((s.into(), self.look.danger));
+        self
+    }
+
+    /// That line whole, on as many as it takes: the row grows with it.
+    pub fn whole(mut self) -> Self {
+        self.whole = true;
         self
     }
 
@@ -931,7 +939,12 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         let mut lines: Vec<Element<'a, M>> = vec![line(self.name, if self.plain { TextStyle::Body } else { TextStyle::Row }, look.fg).into()];
         if let Some((s, color)) = self.detail {
             let mut under: Vec<Element<'a, M>> = self.detail_mark.into_iter().collect();
-            under.push(line(s, TextStyle::Subheadline, row_ink(look, color, self.on)).into());
+            let ink = row_ink(look, color, self.on);
+            under.push(if self.whole {
+                lume_ui::text::styled(s, TextStyle::Subheadline, false).class(cosmic::style::Text::Color(ink)).into()
+            } else {
+                line(s, TextStyle::Subheadline, ink).into()
+            });
             lines.push(widget::row::with_children(under).spacing(5).align_y(Alignment::Center).into());
         }
         let mark = container(self.mark).center(self.disc);
@@ -941,7 +954,8 @@ impl<'a, M: Clone + 'static> DiscRow<'a, M> {
         ];
         items.extend(self.trailing);
         let content = widget::row::with_children(items).spacing(10).align_y(Alignment::Center);
-        let content = container(content).padding([0.0, ROW_PAD]).height(self.height).align_y(Alignment::Center);
+        let content = container(content).align_y(Alignment::Center);
+        let content = if self.whole { content.padding([6.0, ROW_PAD]) } else { content.padding([0.0, ROW_PAD]).height(self.height) };
         let radius = row_radius();
         let presses = self.on_press.is_some();
         let button = widget::button::custom(content)

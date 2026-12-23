@@ -345,6 +345,9 @@ pub struct PictureColors {
     pub plate: Color,
     pub button: Color,
     pub ink: Color,
+    /// Under what is chosen on the wallpaper, and the line round it.
+    pub chosen: Color,
+    pub chosen_line: Color,
 }
 
 /// On the bar, over the wallpaper.
@@ -611,6 +614,8 @@ impl Palette {
                 plate: paint(values.picture.plate),
                 button: paint(values.picture.button),
                 ink: paint(values.picture.ink),
+                chosen: paint(values.picture.chosen),
+                chosen_line: paint(values.picture.chosen_line),
             },
             bar: Pair { dark: bar(true), light: bar(false) },
             wall: [paint(values.wall.top), paint(values.wall.middle), paint(values.wall.bottom)],
@@ -1485,9 +1490,11 @@ impl Palette {
     }
 
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
-    /// every one of them reads. Where it is kept, it goes as little towards the
-    /// whole ink as it takes to be read under the pointer too; an accent the
-    /// user picked, lighter or darker on a page and towards that ink on glass.
+    /// every one of them reads. A red or a green there is made lighter or
+    /// darker, as little as it takes to be read under the pointer too, and is
+    /// still red or green; the whole ink is only for where that is not enough.
+    /// The accent is that ink on a sheet and on a card, and one the user picked
+    /// is made to read on a page.
     pub fn on_soft(&self, color: Color, plate: Color) -> Color {
         self.on_soft_plate(color, plate, true)
     }
@@ -1537,6 +1544,10 @@ impl Palette {
     }
 
     fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
+        let on_glass = matches!(self.place, Place::Sheet | Place::Card);
+        if self.nevoa && on_glass && color != self.accent {
+            return if self.turning() { color } else { readable(color, &self.under(&[plate], pointed), READS, self.fg, true) };
+        }
         let reads = match self.place {
             Place::Solid | Place::Window => true,
             Place::Sheet => self.dark && color != self.accent,
@@ -1722,6 +1733,10 @@ impl Palette {
             pressed: p.button_pressed,
             fill: g.hover,
             fill_2: g.pressed,
+            row_on: p.button,
+            row_on_hover: p.button_hover,
+            row_on_pressed: p.button_pressed,
+            thumb: p.button,
             ink_3: g.fg_subtle,
             danger_solid: red(self.control.danger_solid, self.button, p.button),
             danger_hover: red(self.control.danger_hover, self.button_hover, p.button_hover),
@@ -1871,6 +1886,11 @@ mod popup_material {
     /// At the factory's opacity none has to go that far.
     #[test]
     fn in_nevoa_every_ink_of_a_popup_reads_over_what_may_be_behind() {
+        // How dark and how light a sheet may get is agreed with lume-comp, and
+        // is of the set both were built with.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
         let behind = [0xFFFFFF, 0x000000, 0xB0522D, 0x2D5FB0, 0xE8C070, 0x808080_u32].map(|c| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8));
         for dark in [false, true] {
@@ -1909,7 +1929,10 @@ mod popup_material {
                         let hex = |c: Color| c.into_rgba8()[..3].iter().map(|v| format!("{v:02X}")).collect::<String>();
                         let at = format!("dark {dark} accent {} {opacity} {:?} {what}: {} {before:.2} -> {} {now:.2}", hex(accent), p.place, hex(was), hex(ink));
                         println!("INK {at}");
-                        assert!(now >= least || (ink == p.fg && opacity < 0.86), "{at}");
+                        // Nothing is lighter than the whole ink: on a dark
+                        // card at 0.7 it is what there is, 3.86.
+                        assert!(now >= least || (ink == p.fg && opacity < 0.86 && now >= 3.8), "{at}");
+                        assert!(what != "danger soft" || ink != p.fg || opacity < 0.86, "still red: {at}");
                     }
                 }
             }

@@ -19,7 +19,8 @@ use cosmic::widget;
 use super::Ctx;
 use crate::icons::glyph;
 use crate::look::{Look, with_alpha};
-use crate::widgets::{self, badge, card, card_pad, group, label, page, row, stepper, switch_row, text};
+use crate::widgets::{self, badge, card, card_pad, group, label, page, row, stepper, styled, switch_row, text};
+use lume_ui::text::Style;
 use lume_settings_core::power::{self, Battery, Idle};
 
 pub struct Page {
@@ -116,6 +117,30 @@ fn background(f: impl FnOnce() + Send + 'static) -> Task<Msg> {
         let _ = tokio::task::spawn_blocking(f).await;
         Msg::Done
     })
+}
+
+/// "In use", for the timeout that counts now; `alpha` fades it with its row.
+fn in_use_label<'a>(alpha: f32, look: &Look) -> Element<'a, Msg> {
+    let mut p = look.palette;
+    p.success.a *= alpha;
+    p.control.success_soft.a *= alpha;
+    lume_ui::shell::label::label("In use", lume_ui::shell::label::Kind::Good, p).strong().into()
+}
+
+/// What `read_battery` calls the state, as it is said when there is no time to
+/// give: nothing where it is not known.
+fn state_words(state: &str) -> &'static str {
+    match state {
+        "charging" => "Charging",
+        "discharging" => "Discharging",
+        "fully-charged" => "Fully charged",
+        "pending-charge" => "Not charging",
+        _ => "",
+    }
+}
+
+fn health_words(b: &Battery) -> String {
+    format!("{}% ({}/{} Wh)", (b.health() * 100.0).round(), b.full.round(), b.design.round())
 }
 
 fn plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, bg: Color, border: Border) -> widget::Container<'a, M, cosmic::Theme> {
@@ -230,6 +255,9 @@ impl Page {
 
     fn battery_card<'a>(&'a self, b: &'a Battery, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
+        if widgets::nevoa() {
+            return self.battery_card_new(b, look);
+        }
         let p = look.palette;
         let status = if b.time.is_empty() { b.state.as_str() } else { b.time.as_str() };
         let green = if look.dark {
@@ -299,7 +327,7 @@ impl Page {
             col = col.push(
                 widget::container(widgets::value_row(
                     "Health",
-                    format!("{}% ({}/{} Wh)", (b.health() * 100.0).round(), b.full.round(), b.design.round()),
+                    health_words(b),
                     look,
                 ))
                 .padding([4, 0, 0, 0]),
@@ -308,8 +336,59 @@ impl Page {
         card_pad(col, 16.0, look)
     }
 
+    fn battery_card_new<'a>(&'a self, b: &'a Battery, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::{label as plate, level};
+        let p = look.palette;
+        let low = b.level < 20;
+        let ink = p.on_row(if low { p.danger } else { p.success }, lume_ui::palette::READS);
+        let status = if b.time.is_empty() { state_words(&b.state) } else { b.time.as_str() };
+
+        let mut charge = widget::row::with_capacity(2)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(styled::<Msg>(format!("{}%", b.level), Style::LargeTitle, true, look.fg).wrapping(Wrapping::None));
+        if !status.is_empty() {
+            charge = charge.push(styled::<Msg>(format!("· {status}"), Style::Readout, false, ink).wrapping(Wrapping::None));
+        }
+        let left = widget::column::with_children(vec![
+            styled::<Msg>("Internal Battery", Style::Callout, false, look.fg_subtle).wrapping(Wrapping::None).into(),
+            charge.into(),
+        ])
+            .spacing(3)
+            .width(Length::Fill);
+
+        let (source, mark) = if self.on_battery() {
+            let drawn = lume_ui::symbol::Symbol::named("battery.100percent")
+                .map(|sym| {
+                    let weight = Style::Subheadline.emphasized_weight();
+                    lume_ui::symbol::symbol(sym, 11.0, weight).class(cosmic::style::Text::Color(ink)).into()
+                });
+            ("Battery", drawn.unwrap_or_else(|| glyph("bolt_fill", 11.0, ink)))
+        } else {
+            ("AC Adapter", glyph("bolt_fill", 11.0, ink))
+        };
+        let kind = if low { plate::Kind::Stop } else { plate::Kind::Good };
+        let source: Element<'a, Msg> = plate::label(source, kind, p).strong().icon(mark).into();
+        let head = widget::row::with_children(vec![left.into(), source]).align_y(Alignment::Center).width(Length::Fill);
+
+        let bar = level::level(b.level.min(100) as f32 / 100.0, if low { level::Kind::Stop } else { level::Kind::Good }, p);
+        let mut col = widget::column::with_children(vec![head.into(), bar]).spacing(10);
+        if b.design > 0.0 {
+            col = col.push(widgets::value_row("Health", health_words(b), look));
+        }
+        card(vec![widget::container(col).padding([9, 0]).into()], look)
+    }
+
     /// LumeOS `.seg` segmented mode picker (exact match to `docs/settings-lume.html`).
     fn mode_segment<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            let modes = [("power-saver", "Saver"), ("balanced", "Auto"), ("performance", "High")];
+            let items = modes.into_iter().map(|(id, says)| (says.into(), self.profile == id, Msg::Profile(id))).collect();
+            let icons = [Some("leaf_arrow_circlepath"), None, Some("bolt_fill")];
+            return lume_ui::shell::segmented::segmented(items, look.palette)
+                .some_icons(icons.map(|i| i.map(crate::icons::glyph_handle)).into())
+                .into();
+        }
         let dark = look.dark;
         let items: [(&'static str, &'static str, Option<&'static str>); 3] = [
             ("power-saver", "Saver", Some("leaf_arrow_circlepath")),
@@ -410,6 +489,7 @@ impl Page {
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
         let store = &ctx.store;
+        let new = widgets::nevoa();
         let mut items: Vec<Element<'a, Msg>> = Vec::new();
 
         if let Some(b) = &self.battery {
@@ -437,6 +517,13 @@ impl Page {
         };
         let minutes = |field: Field, value: i64| -> Element<'a, Msg> {
             let v = value as f32;
+            if new {
+                return stepper(v, 0.0..=240.0, 1.0, move |v| Msg::Idle(field, v), look)
+                    .suffix(" min")
+                    .special_text("Never")
+                    .enabled(!always)
+                    .view();
+            }
             if always {
                 // No range, no step: both signs go out with the faded number.
                 let s = stepper(v, v..=v, 1.0, move |v| Msg::Idle(field, v), &faded).suffix(" min");
@@ -445,11 +532,24 @@ impl Page {
             stepper(v, 0.0..=240.0, 1.0, move |v| Msg::Idle(field, v), look).suffix(" min").special_text("Never").view()
         };
         let has_battery = self.battery.is_some();
-        let alpha = if always { 0.4 } else { 1.0 };
-        let ink = with_alpha(look.fg, alpha);
-        let in_use = |on: bool| on.then(|| badge("In use", 6.0, 16.0, alpha, look));
+        let dimmed = lume_ui::tokens::now().control.dimmed;
+        let alpha = match always {
+            true if new => dimmed,
+            true => 0.4,
+            false => 1.0,
+        };
+        // Over the card, as solid inks, in the new look.
+        let shown = |c: Color| if new && always { look.palette.off(c, dimmed) } else { with_alpha(c, alpha) };
+        let ink = shown(look.fg);
+        let in_use = |on: bool| on.then(|| if new { in_use_label(alpha, look) } else { badge("In use", 6.0, 16.0, alpha, look) });
+        let name = |title: &'a str| -> Element<'a, Msg> {
+            if !new {
+                return label(title, 13.0, ink);
+            }
+            styled::<Msg>(title, Style::Row, false, ink).wrapping(Wrapping::None).into()
+        };
         let line = |title: &'a str, b: Option<Element<'a, Msg>>, right: Element<'a, Msg>| -> Element<'a, Msg> {
-            let left = widget::row::with_capacity(2).spacing(8).align_y(Alignment::Center).push(label(title, 13.0, ink)).push_maybe(b);
+            let left = widget::row::with_capacity(2).spacing(8).align_y(Alignment::Center).push(name(title)).push_maybe(b);
             widget::row::with_children(vec![widget::container(left).width(Length::Fill).into(), right])
                 .align_y(Alignment::Center)
                 .into()
@@ -473,9 +573,11 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
             ])
-            .spacing(8)
+            .spacing(if new { lume_ui::tokens::now().group.row_gap } else { 8.0 })
             .align_y(Alignment::Center);
-            idle_rows.push(
+            idle_rows.push(if new {
+                note.into()
+            } else {
                 plate(
                     note,
                     with_alpha(look.fg, 0.04),
@@ -483,8 +585,8 @@ impl Page {
                 )
                 .padding([6, 10])
                 .width(Length::Fill)
-                .into(),
-            );
+                .into()
+            });
         }
         idle_rows.push(switch_row(
             "Always Active",
@@ -521,7 +623,7 @@ impl Page {
         } else {
             "Applies on next login (requires authentication to change)"
         };
-        let lid_look = Look { fg: ink, fg_subtle: with_alpha(look.fg_subtle, alpha), ..look.clone() };
+        let lid_look = Look { fg: ink, fg_subtle: shown(look.fg_subtle), ..look.clone() };
         items.push(group("Lid Switch", card(vec![row("When lid is closed", Some(lid_sub.into()), lid_select, &lid_look)], look), look));
 
         let internal_sub = if self.lid_closed {
@@ -562,5 +664,16 @@ impl Page {
         } else {
             Subscription::none()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_battery_s_state_is_said_in_words() {
+        let said = ["charging", "discharging", "fully-charged", "pending-charge", "unknown", ""].map(state_words);
+        assert_eq!(said, ["Charging", "Discharging", "Fully charged", "Not charging", "", ""]);
     }
 }

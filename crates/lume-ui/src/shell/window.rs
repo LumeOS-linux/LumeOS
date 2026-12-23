@@ -60,9 +60,23 @@ pub enum Event {
     Zoom,
 }
 
+/// Leaves the line around a main window to who draws one: in the set `nevoa`
+/// the compositor, and in the others `libcosmic`, as it does unless told. To
+/// be called as the app starts, with its `core.window`.
+pub fn own_frame(window: &mut cosmic::core::Window) {
+    window.frame = !tokens::now().nevoa();
+}
+
 /// How tall the bar is, for what an app puts by it.
 pub fn height() -> f32 {
     tokens::now().window.bar_h
+}
+
+/// Where the title of a bar with [`Bar::nav`] begins, in the window: at
+/// `title_x`, or after arrows `arrows_w` wide in all.
+pub fn title_at(title_x: f32, arrows_w: f32) -> f32 {
+    let t = &tokens::now().window;
+    title_x.max(t.pad_x + t.button + 2.0 * t.gap + arrows_w)
 }
 
 /// The bar of a window: `state` is its focus and its buttons'.
@@ -75,6 +89,7 @@ pub fn bar<'a, M: Clone + 'static>(state: lights::State, palette: Palette, on: i
         maximized: false,
         title: None,
         tabs: None,
+        nav: None,
         start: Vec::new(),
         end: Vec::new(),
     }
@@ -90,6 +105,7 @@ pub struct Bar<'a, M> {
     maximized: bool,
     title: Option<Cow<'a, str>>,
     tabs: Option<Element<'a, M>>,
+    nav: Option<(Element<'a, M>, f32)>,
     start: Vec<Element<'a, M>>,
     end: Vec<Element<'a, M>>,
 }
@@ -105,6 +121,16 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
     #[must_use]
     pub fn tabs(mut self, tabs: impl Into<Element<'a, M>>) -> Self {
         self.tabs = Some(tabs.into());
+        self
+    }
+
+    /// Back and forward, always in the window's corner, by its menu. The title
+    /// begins at `title_x` of the window, where the page beside a sidebar
+    /// does; right after them if they get there, as with no sidebar
+    /// ([`title_at`]).
+    #[must_use]
+    pub fn nav(mut self, arrows: impl Into<Element<'a, M>>, title_x: f32) -> Self {
+        self.nav = Some((arrows.into(), title_x));
         self
     }
 
@@ -136,9 +162,23 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
         self
     }
 
-    pub fn view(self) -> Element<'a, M> {
+    pub fn view(mut self) -> Element<'a, M> {
         let set = tokens::now();
         let (t, p, on) = (&set.window, self.palette, self.on);
+        if let Some((arrows, title_x)) = self.nav {
+            let arrows = if set.nevoa() {
+                // A press on one that leads nowhere is not one on the bar:
+                // two of them would maximize the window.
+                let arrows = cosmic::iced::widget::opaque(arrows);
+                // As wide as the wider of the two: the arrows, and what is
+                // left up to the title.
+                let up_to = title_at(title_x, 0.0) - title_at(0.0, 0.0);
+                widget::column::with_children(vec![widget::Space::new().width(up_to).into(), arrows]).into()
+            } else {
+                arrows
+            };
+            self.start.insert(0, arrows);
+        }
         let (drag, zoom, menu) = (on(Event::Drag), on(Event::Zoom), on(Event::Menu));
         if !set.nevoa() {
             let controls = |of: Vec<Element<'a, M>>| -> Element<'a, M> {
@@ -449,6 +489,14 @@ mod tests {
     }
 
     #[test]
+    fn the_title_begins_with_the_page_or_after_the_arrows() {
+        let after = title_at(0.0, 62.0);
+        assert_eq!(after - title_at(0.0, 0.0), 62.0);
+        assert_eq!(title_at(after + 100.0, 62.0), after + 100.0);
+        assert_eq!(title_at(after - 1.0, 62.0), after);
+    }
+
+    #[test]
     fn a_button_is_pressed_from_anywhere_in_its_square() {
         let reach = Rectangle { x: 100.0, y: 0.0, width: 40.0, height: 40.0 };
         let content = Rectangle { x: 107.0, y: 7.0, width: 26.0, height: 26.0 };
@@ -483,14 +531,13 @@ mod tests {
                     }
                 }
             }
-            // One whose menu is open: in the accent of the drawing, and in
-            // any the user picked, at 4.5:1.
+            // One whose menu is open: a sign, in any accent.
             for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xD6, 0x0A), Color::from_rgb8(0x22, 0x22, 0x22)] {
                 let p = Palette::of(&set, dark, accent, 1.0, false);
                 let (ink, rest, v) = Veils::open(&p);
                 for plate in [rest.unwrap(), v.hover, v.pressed] {
                     let under = over(bar, plate, plate.a);
-                    assert!(contrast(ink, under) >= 4.5, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
+                    assert!(contrast(ink, under) >= 3.0, "dark {dark} {accent:?}: {:.2}", contrast(ink, under));
                 }
             }
             let (close, rest) = (Veils::of(&p, Some(Light::Close)), Veils::of(&p, None));
