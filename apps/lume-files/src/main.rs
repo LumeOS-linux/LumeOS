@@ -2464,6 +2464,8 @@ impl App {
                 if !self.tab().selected.contains(&pos) {
                     self.tab_mut().click(pos, false, false);
                 }
+                // The menu is of these, whatever ends while it is open.
+                self.tab_mut().keep_choice();
                 let cache = self.mime_apps.get();
                 self.open_with = open::apps_for(&cache, &self.tab().selected_paths());
                 self.menu = Some(menu::ContextMenu::new(menu::Kind::Item, point.unwrap_or_default()));
@@ -2497,6 +2499,7 @@ impl App {
             }
             Message::FolderMenuReady(menu_gen, templates) => {
                 if menu_gen == self.folder_menu_gen {
+                    self.tab_mut().keep_choice();
                     self.templates = templates;
                     self.menu = Some(menu::ContextMenu::new(menu::Kind::Folder, Point::ORIGIN));
                 }
@@ -5898,21 +5901,28 @@ mod args_tests {
 
     #[test]
     fn what_an_operation_made_does_not_take_the_place_of_what_was_chosen_since() {
-        for since in [false, true] {
-            let mut look = Looking::new(&format!("made-{since}"), &["a", "b"], &[0], 0);
+        let cases: [(&str, Option<fn(PathBuf) -> Message>); 4] = [
+            ("a (Copy)", None),
+            ("b", Some(|dir| Message::Click(dir.join("b")))),
+            // A menu opened on what was chosen already.
+            ("a", Some(|dir| Message::ContextItem(dir.join("a"), None))),
+            ("", Some(|_| Message::EmptyClick)),
+        ];
+        for (i, (want, since)) in cases.into_iter().enumerate() {
+            let mut look = Looking::new(&format!("made-{i}"), &["a", "b"], &[0], 0);
             look.app.quick_look = None;
             let to = look.dir.clone();
             let _ = look.app.ops.start(Operation::Copy { paths: vec![look.dir.join("a")], to });
-            if since {
-                let _ = look.app.update(Message::Click(look.dir.join("b")));
+            if let Some(since) = since {
+                let _ = look.app.update(since(look.dir.clone()));
             }
             let copy = look.dir.join("a (Copy)");
             std::fs::write(&copy, "x").expect("a file");
             let made = cosmic_files::operation::OperationSelection { selected: vec![copy.clone()], ..Default::default() };
             let _ = look.app.update(Message::Op(ops::Event::Complete(0, made)));
             look.scan();
-            let want = if since { look.dir.join("b") } else { copy };
-            assert_eq!(look.app.tab().selected_paths(), [want]);
+            let want: Vec<_> = Some(want).filter(|w| !w.is_empty()).map(|w| look.dir.join(w)).into_iter().collect();
+            assert_eq!(look.app.tab().selected_paths(), want);
         }
     }
 

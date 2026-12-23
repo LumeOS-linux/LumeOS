@@ -547,7 +547,8 @@ struct Chosen {
     cursor: Option<PathBuf>,
     /// Where Shift extends from.
     anchor: Option<PathBuf>,
-    /// When the person last chose, or gave up what was chosen.
+    /// When the person last chose, gave up what was chosen, or opened a menu
+    /// on it.
     at: Option<Instant>,
 }
 
@@ -1985,6 +1986,11 @@ impl Tab {
             self.chosen.files.remove(file);
         }
         self.chosen.files.extend(new);
+        self.keep_choice();
+    }
+
+    /// The person acts on what is chosen, as it is.
+    pub fn keep_choice(&mut self) {
         self.chosen.at = Some(Instant::now());
     }
 
