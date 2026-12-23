@@ -1280,7 +1280,13 @@ fn as_light(v: f32) -> Color {
 
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else as little of the way to `whole` as it takes, or `whole`.
-fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
+///
+/// For an ink on glass of a program's own, `under` is that glass over both
+/// ends of what there may be behind it, black and white. An ink between the
+/// two could read on both and not on what is between them: it has to start on
+/// the side `whole` is on. Where a [`Palette`] writes, it does this by itself
+/// ([`Palette::on_row`], [`Palette::subtle_on`]).
+pub fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
     // As it is drawn, in 8 bits.
     let at = |t: f32| {
         let c = mix(ink, whole, t);
@@ -1701,6 +1707,24 @@ mod popup_material {
     fn today(dark: bool, accent: Color, shell: f32, blur: bool) -> Palette {
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"hoje\"\n").unwrap().set;
         Palette::of(&set, dark, accent, shell, blur)
+    }
+
+    /// As little of the way as it takes: a step less does not read, what reads
+    /// is itself, and where nothing does it is the whole ink.
+    #[test]
+    fn an_ink_goes_no_farther_to_the_whole_one_than_it_takes_to_read() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
+            let gray = as_light(set.popup_glass.gray.get(dark) / 255.0);
+            let under = [0.0, 1.0].map(|v| over(as_light(v), gray, 0.74));
+            let least = |c: Color| under.iter().map(|u| contrast(c, *u)).fold(f64::MAX, f64::min);
+            let ink = toward(p.success, p.fg, &under, READS);
+            assert!(least(p.success) < READS, "dark {dark}: there is something to do");
+            assert!((READS..READS + 0.15).contains(&least(ink)), "dark {dark}: {ink:?} is {:.2}", least(ink));
+            assert_eq!(toward(ink, p.fg, &under, READS), ink);
+            assert_eq!(toward(p.success, p.fg, &under, 21.0), p.fg);
+        }
     }
 
     /// The sheet is the token's gray, as opaque as Settings says, and the
