@@ -335,6 +335,8 @@ struct Launcher {
     enter_down: bool,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
+    /// Goes up with each key, and as it opens: see [`Hand`].
+    presses: u32,
     hovered: Option<usize>,
     popover: Popover,
     pop_selected: usize,
@@ -910,6 +912,34 @@ struct ListState {
     nodes: Vec<cosmic::iced::core::layout::Node>,
     refill_sent: bool,
     decode_sent: bool,
+    hand: Hand,
+}
+
+/// Whether the pointer is being moved by a hand. A list that comes, or changes,
+/// under one that rests, or a desk that is knocked, must not take the choice
+/// from who is typing.
+#[derive(Default)]
+struct Hand {
+    /// The key it was still at, of [`Launcher::presses`].
+    key: u32,
+    /// Where the pointer was first seen since.
+    from: Option<Point>,
+    moving: bool,
+}
+
+impl Hand {
+    /// How far it goes before it counts.
+    const SLACK: f32 = 4.0;
+
+    /// The pointer is at `at`, after `key`: if what is under it is to know.
+    fn moved(&mut self, key: u32, at: Point) -> bool {
+        if self.key != key {
+            *self = Self { key, ..Self::default() };
+        }
+        let from = *self.from.get_or_insert(at);
+        self.moving |= from.distance(at) >= Self::SLACK;
+        self.moving
+    }
 }
 
 /// Single-layer positioned container for the clipped result list with built-in
@@ -937,6 +967,8 @@ struct PositionedList<'a> {
     undecoded_rows: Vec<f32>,
     /// The new look: instead of the veils, the shell's scroller in this ink.
     scroller: Option<Color>,
+    /// The new look, where the pointer chooses: only a [`Hand`] does, since this key.
+    by_hand: Option<u32>,
     items: Vec<ListItem<'a>>,
 }
 
@@ -974,6 +1006,7 @@ impl<'a> PositionedList<'a> {
             open_anim,
             undecoded_rows: Vec::new(),
             scroller: None,
+            by_hand: None,
             items: Vec::with_capacity(capacity),
         }
     }
@@ -1020,6 +1053,7 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
             nodes: Vec::new(),
             refill_sent: false,
             decode_sent: false,
+            hand: Hand::default(),
         })
     }
 
@@ -1168,6 +1202,11 @@ impl cosmic::iced::core::Widget<Message, cosmic::Theme, cosmic::Renderer> for Po
             event,
             Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft)
         );
+        if let (Some(key), Event::Mouse(mouse::Event::CursorMoved { position })) = (self.by_hand, event)
+            && !tree.state.downcast_mut::<ListState>().hand.moved(key, *position)
+        {
+            return;
+        }
         let nodes = &tree.state.downcast_ref::<ListState>().nodes;
         for ((item, state), node) in self
             .items
@@ -1827,6 +1866,7 @@ impl Application for Launcher {
                 enter_down: false,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
+                presses: 0,
                 hovered: None,
                 popover: Popover::None,
                 pop_selected: 0,
@@ -1952,6 +1992,9 @@ impl Application for Launcher {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Input(_) | Message::Key(..)) {
+            self.presses = self.presses.wrapping_add(1);
+        }
         match message {
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
@@ -2392,6 +2435,16 @@ impl Application for Launcher {
                 let icon_task = self.decode_missing_icons();
                 Task::batch([focus_task, icon_task])
             }
+            // In the new look one row is lit: the pointer moves the one the keyboard
+            // does, and the list stays where it is. A sum is what Enter copies, and
+            // what a menu is open on is not changed under it.
+            Message::Hover(i) if self.palette.nevoa => {
+                if self.calc_val.is_none() && self.popover == Popover::None && i < self.rows.rows.len() {
+                    self.selected = i;
+                    self.plate_anim.snap_to(self.target_plate_y());
+                }
+                Task::none()
+            }
             Message::Hover(i) => {
                 if i != self.selected && self.hovered != Some(i) {
                     self.hovered = Some(i);
@@ -2639,6 +2692,7 @@ impl Application for Launcher {
                 capacity,
             );
             list_items.scroller = look.kit.map(|p| p.fg_subtle);
+            list_items.by_hand = look.kit.is_some().then_some(self.presses);
 
             // GPU-direct sliding elevated selection card (Tahoe Depth: crisp floating
             // white/elevated plate + soft contact shadow). Rendered FIRST in the same
@@ -3370,6 +3424,7 @@ impl Launcher {
         self.focused = false;
         self.surface_focused = false;
         self.popover = Popover::None;
+        self.presses = self.presses.wrapping_add(1);
         self.hovered = None;
         self.list_expanded = false;
         self.open_requested_at = Some(Instant::now());
@@ -3908,6 +3963,10 @@ impl Launcher {
         // tree and redraw the surface unnecessarily.
         if !is_selected && !is_hovered {
             area = area.on_enter(Message::Hover(i));
+            // The keyboard may have taken the choice from under it.
+            if look.kit.is_some() && self.calc_val.is_none() && self.popover == Popover::None {
+                area = area.on_move(move |_| Message::Hover(i));
+            }
         }
         if is_hovered {
             area = area.on_exit(Message::Unhover(i));
@@ -4472,6 +4531,60 @@ mod tests {
             msgs.iter().any(|m| matches!(m, Message::Activate(i) if *i == edge_row)),
             "just above the band the row is the list's: {msgs:?}"
         );
+    }
+
+    /// The new look lights one row. A pointer that rests, or is knocked, as the rows
+    /// come under it leaves the choice to who types; a hand takes it, the list
+    /// where it was, and takes it back from the arrows in the row it is in.
+    #[test]
+    fn a_hand_and_the_keyboard_move_the_same_row() {
+        use cosmic::iced::core::clipboard;
+        use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+        let (mut app, id) = populated_launcher(40, true);
+        if !app.palette.nevoa {
+            return;
+        }
+        let mut renderer = headless_renderer();
+        let mut cache = Cache::default();
+        let mut to = |app: &mut Launcher, x: f32, y: f32| {
+            let size = Size::new(WIDTH as f32, HEIGHT as f32);
+            let mut ui = UserInterface::build(app.view_window(id), size, std::mem::take(&mut cache), &mut renderer);
+            let (at, mut msgs) = (list_cursor(x, y), Vec::new());
+            let moved = Event::Mouse(mouse::Event::CursorMoved { position: at.position().unwrap() });
+            let _ = ui.update(&[moved], at, &mut renderer, &mut clipboard::Null, &mut msgs);
+            cache = ui.into_cache();
+            for m in msgs {
+                let _ = app.update(m);
+            }
+            (app.selected, app.hovered)
+        };
+        let middle = |app: &Launcher, i: usize| app.row_y(i) + ROW_H / 2.0;
+        let down = |app: &mut Launcher| {
+            let key = keyboard::Key::Named(keyboard::key::Named::ArrowDown);
+            let _ = app.update(Message::Key(key, keyboard::Modifiers::empty(), event::Status::Ignored));
+        };
+        let (x, y) = (CARD_W / 2.0, middle(&app, 3));
+        assert_eq!(to(&mut app, x, y), (0, None), "it was there as the rows came");
+        assert_eq!(to(&mut app, x + 2.0, y), (0, None), "a knock");
+        assert_eq!(to(&mut app, x + 9.0, y), (3, None), "a hand");
+        assert_eq!(app.scroll_anim.target(), 0.0);
+        let y = middle(&app, 4);
+        assert_eq!(to(&mut app, x + 9.0, y), (4, None), "and on");
+        down(&mut app);
+        assert_eq!(app.selected, 5);
+        assert_eq!(to(&mut app, x + 8.0, y), (5, None), "it rests: the key has it");
+        assert_eq!(to(&mut app, x, y), (4, None), "back, from inside its row");
+        // What a menu is open on stays.
+        app.popover = Popover::Actions;
+        let y = middle(&app, 6);
+        let _ = app.update(Message::Hover(6));
+        assert_eq!((to(&mut app, x, y).0, app.popover), (4, Popover::Actions));
+        // A sum is what Enter copies.
+        app.popover = Popover::None;
+        app.calc_val = Some("4".into());
+        let _ = app.update(Message::Hover(6));
+        assert_eq!(app.selected, 4);
     }
 
     /// WCAG contrast of the card's ink over the VM's worst backgrounds at
