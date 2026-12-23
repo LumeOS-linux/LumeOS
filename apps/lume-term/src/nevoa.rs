@@ -206,7 +206,7 @@ fn framed(event: window::Event) -> Message {
 fn seen_on(mark: Color, ground: Color) -> Color {
     let ground = Color { a: 1.0, ..ground };
     // Toward the end that is farther from it: one of the two reads on any.
-    let ends = [Color::WHITE, Color::BLACK];
+    let ends = [true, false].map(|dark| Palette::new(dark, mark, 1.0).fg);
     let end = if contrast(ends[0], ground) >= contrast(ends[1], ground) { ends[0] } else { ends[1] };
     toward(mark, end, &[ground], SEEN)
 }
