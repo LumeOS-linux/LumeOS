@@ -906,11 +906,18 @@ impl Page {
         let accent = look.palette.on_row(look.accent, lume_ui::palette::READS);
         let mut lines: Vec<Element<'a, Msg>> = Vec::with_capacity(n);
         for (i, net) in avail.iter().take(shown).enumerate() {
+            let mut name = widget::column::with_capacity(2)
+                .spacing(t.detail_gap)
+                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+            if let Some((_, why)) = self.failed.as_ref().filter(|(ssid, _)| *ssid == net.ssid) {
+                let ink = look.palette.on_row(look.palette.danger, lume_ui::palette::READS);
+                name = name.push(text::<Msg>(why.words(), widgets::FONT_SUB, ink, widgets::WEIGHT_BODY).wrapping(Wrapping::Word));
+            }
             let mut row = widget::row::with_capacity(5)
                 .spacing(t.row_gap)
                 .align_y(Alignment::Center)
                 .push(symbolic_icon(signal_icon_path(net.signal), 18, look.fg))
-                .push(clipped(widgets::styled::<Msg>(net.ssid.as_str(), Style::Row, false, look.fg)));
+                .push(name.width(Length::Fill));
             if self.connecting_ssid.as_deref() == Some(net.ssid.as_str()) {
                 row = row.push(label("Connecting…", widgets::FONT_SUB, accent));
             }
@@ -920,7 +927,7 @@ impl Page {
             let signal = label(format!("{}%", net.signal), widgets::FONT_SUB, look.fg_subtle);
             row = row.push(widget::container(signal).align_right(widgets::scaled_px(SIGNAL_W).max(SIGNAL_W)));
             let press = (!self.busy).then(|| Msg::Connect(net.ssid.clone()));
-            lines.push(widgets::line_button(widgets::line(row, t.row_min_h), widgets::line_corners(i, n), press, look));
+            lines.push(widgets::line_button(widgets::line_least(row, t.row_min_h), widgets::line_corners(i, n), press, look));
         }
         if more {
             let (icon, says) = if self.show_all {
