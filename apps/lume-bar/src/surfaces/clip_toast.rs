@@ -172,10 +172,11 @@ impl Content {
                         card.ok = true;
                     }
                     "failed" => {
+                        // The reason alone: beside the heading there is room for some 130 px.
                         card.line = match e.reason.as_str() {
-                            "unreachable" => "Couldn't connect · phone out of reach",
-                            "no-adb" => "Couldn't connect · wireless debugging off · needs Wi-Fi",
-                            "scrcpy" => "Couldn't connect · scrcpy failed",
+                            "unreachable" => "Phone out of reach",
+                            "no-adb" => "Wireless debugging off",
+                            "scrcpy" => "Couldn't start mirroring",
                             _ => "Couldn't connect",
                         }
                         .into();
@@ -848,6 +849,20 @@ mod tests {
         assert_eq!((kept.heading, kept.secondary()), ("Not sent", "Password stays on this PC"));
         assert_eq!(shows(Event { reason: "too-big".into(), ..clip("in", "image", "refused") }), "Too big");
         assert_eq!(Content::Noise(1).card().secondary(), "Buds 3 Pro");
+    }
+
+    #[test]
+    fn a_mirror_that_failed_says_why_in_red() {
+        for (reason, says) in [
+            ("unreachable", "Phone out of reach"),
+            ("no-adb", "Wireless debugging off"),
+            ("scrcpy", "Couldn't start mirroring"),
+            ("", "Couldn't connect"),
+        ] {
+            let card = Content::File(Event { reason: reason.into(), ..clip("", "mirror", "failed") }).card();
+            assert!(card.failed);
+            assert_eq!((card.heading, card.secondary()), ("Screen Mirroring", says));
+        }
     }
 
     /// Not its text nor its size, and that it was not sent, on the part that shows.
