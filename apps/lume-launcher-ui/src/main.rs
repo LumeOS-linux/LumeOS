@@ -1903,9 +1903,12 @@ impl Application for Launcher {
                     .rows
                     .iter()
                     .map(|r| {
-                        r.id.as_deref()
-                            .and_then(lume_ui::lume_icons::svg_handle_for_class)
-                            .or_else(|| lume_ui::lume_icons::svg_handle_for_class(&r.name))
+                        use lume_ui::lume_icons::svg_handle_for_class as own;
+                        // A window's name is its title, which says nothing of the program.
+                        if r.kind == "running" {
+                            return r.cls.as_deref().and_then(own);
+                        }
+                        r.id.as_deref().and_then(own).or_else(|| own(&r.name))
                     })
                     .collect();
                 self.rows = resp;
@@ -4198,6 +4201,7 @@ mod tests {
             path: None,
             is_dir: None,
             address: None,
+            cls: None,
         }
     }
 
@@ -4439,6 +4443,15 @@ mod tests {
             press(&mut app, keyboard::key::Named::Enter, keyboard::Modifiers::empty());
             assert_eq!(app.mode, Mode::ALL[2 - i]);
         }
+    }
+
+    #[test]
+    fn a_window_has_its_program_s_icon_whatever_its_title() {
+        let mut app = launcher_of(Mode::Running, Vec::new());
+        let window = |title: &str, cls: &str| Row { cls: Some(cls.into()), ..row_of("running", title, None) };
+        let rows = vec![window("Documents", "org.lumeos.Files"), window("Files", "an.unknown.program")];
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!(app.row_bespoke_icons.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false]);
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
