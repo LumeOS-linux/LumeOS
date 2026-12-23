@@ -1386,6 +1386,16 @@ impl Application for Bar {
                 }
             }
             Message::Topbar(m) => {
+                // The pointer off a pill, or off the bar: its rest is over.
+                match &m {
+                    topbar::Msg::HoverExit(seg) => {
+                        if let Some(name) = seg.popup() {
+                            self.surfaces.rest_over(Some(name));
+                        }
+                    }
+                    topbar::Msg::PointerLeft => self.surfaces.rest_over(None),
+                    _ => {}
+                }
                 let task = self.topbar.update(m, &ctx!(self));
                 // What it leaves to main is done in this same update: sent
                 // back as a message, a click waited for every window's view
@@ -1440,7 +1450,10 @@ impl Application for Bar {
             Message::HoverSwitch(seg) => {
                 if let Some(name) = seg.popup().filter(|name| self.surfaces.hover_switch(name)) {
                     let open = surfaces::Request::Open(name, Some(seg.id()));
-                    return self.surfaces(surfaces::Event::Request(open));
+                    let open = self.surfaces(surfaces::Event::Request(open));
+                    // After its own request, which answers the rest before.
+                    self.surfaces.hovered(name);
+                    return open;
                 }
                 window::changed(None);
                 return Task::none();
@@ -1466,6 +1479,8 @@ impl Application for Bar {
             Message::ClosePopup => return self.surfaces.close_all_smooth(&shared!(self)),
             Message::Surfaces(surfaces::Event::Ipc(verb, name)) if verb == "press" && Seg::opening(&name).is_some() => {
                 let seg = Seg::opening(&name).expect("checked by the guard");
+                // A shortcut is not the click that came with the rest.
+                self.surfaces.rest_over(None);
                 return self.update(Message::Press(seg));
             }
             Message::Surfaces(event) => {
@@ -1510,9 +1525,12 @@ impl Application for Bar {
                     return self.surfaces(surfaces::Event::Ipc("open".to_string(), "dock".to_string()));
                 }
                 "edge_top_right_down" => {
+                    // A gesture is not the click that came with the rest.
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("cc", None)));
                 }
                 "edge_top_left_down" => {
+                    self.surfaces.rest_over(None);
                     return self.surfaces(surfaces::Event::Request(surfaces::Request::Toggle("notifications", None)));
                 }
                 "swipe_3_up" => {
