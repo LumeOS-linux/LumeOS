@@ -324,6 +324,7 @@ impl App {
         let mut doc = match Doc::open(&self.config, path) {
             Ok(doc) => doc,
             Err(e) => {
+                log::error!("failed to open {canonical:?}: {e}");
                 self.unread.push((canonical, e.kind()));
                 return Task::none();
             }
@@ -799,9 +800,10 @@ fn why_not(e: &std::io::Error) -> String {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "there’s no space left on the disk".to_string(),
         ErrorKind::NotFound => "its folder isn’t there".to_string(),
         ErrorKind::IsADirectory => "a folder has that name".to_string(),
-        // Those of our own, and of who wrote it as root, say it themselves.
-        ErrorKind::Other => e.to_string().trim_end_matches('.').to_string(),
-        kind => kind.to_string(),
+        // Those of our own say it themselves.
+        ErrorKind::Other if e.get_ref().is_some() => e.to_string().trim_end_matches('.').to_string(),
+        // The system's own words are in the log.
+        _ => "something went wrong while writing it".to_string(),
     }
 }
 
@@ -816,7 +818,7 @@ fn unread_notice(files: &[(PathBuf, std::io::ErrorKind)]) -> String {
                 ErrorKind::InvalidData => format!("{name} can’t be opened: it isn’t UTF-8 text."),
                 ErrorKind::PermissionDenied => format!("{name} can’t be opened: you don’t have permission to read it."),
                 ErrorKind::IsADirectory => format!("{name} can’t be opened: it’s a folder."),
-                kind => format!("{name} can’t be opened: {kind}."),
+                _ => format!("{name} can’t be opened: something went wrong while reading it."),
             }
         }
         _ => {
@@ -1241,6 +1243,7 @@ impl App {
                         Task::batch([self.after_switch(), self.save_session()])
                     }
                     Err(e) => {
+                        log::error!("failed to open {copy:?}: {e}");
                         self.unread = vec![(copy, e.kind())];
                         Task::none()
                     }
@@ -1673,5 +1676,15 @@ mod tests {
         let unsaved = |kind| unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from(kind));
         assert_eq!(unsaved(ErrorKind::PermissionDenied), "“hosts” wasn’t saved: you don’t have permission to write it.");
         assert_eq!(unsaved(ErrorKind::StorageFull), "“hosts” wasn’t saved: there’s no space left on the disk.");
+        // Never the system's words, whatever it was.
+        for kind in [ErrorKind::BrokenPipe, ErrorKind::TimedOut, ErrorKind::Other] {
+            assert_eq!(unsaved(kind), "“hosts” wasn’t saved: something went wrong while writing it.");
+            let unread = unread_notice(&[file("a.csv", kind)]);
+            assert_eq!(unread, "“a.csv” can’t be opened: something went wrong while reading it.");
+        }
+        let io = unsaved_notice(Path::new("/etc/hosts"), &std::io::Error::from_raw_os_error(5));
+        assert_eq!(io, "“hosts” wasn’t saved: something went wrong while writing it.");
+        let ours = unsaved_notice(Path::new("/etc/hosts"), &Refusal::Changed.into());
+        assert_eq!(ours, "“hosts” wasn’t saved: another program changed it meanwhile.");
     }
 }
