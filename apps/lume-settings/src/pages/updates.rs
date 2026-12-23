@@ -328,8 +328,14 @@ impl Page {
                 }
             }
             Msg::ShellAsks(asks) => {
+                // A «no» counts only while it is waited for: with two requests to a bar that hung, the
+                // late «yes» to the first has the card open by the time the second gives up.
+                if asks {
+                    self.confirm_reboot = false;
+                } else if self.asking {
+                    self.confirm_reboot = !self.rebooting && !self.applying();
+                }
                 self.asking = false;
-                self.confirm_reboot = !asks && !self.rebooting && !self.applying();
             }
             Msg::CancelRestart => {
                 self.confirm_reboot = false;
@@ -977,5 +983,12 @@ mod tests {
         // The bar was late: one card is enough.
         let _ = page.update(Msg::ShellAsks(true), &mut ctx);
         assert!(!page.confirm_reboot);
+
+        // Late to the first request, while the second waits.
+        for msg in [Msg::AskRestart, Msg::ShellAsks(false), Msg::CancelRestart, Msg::AskRestart, Msg::ShellAsks(true)] {
+            let _ = page.update(msg, &mut ctx);
+        }
+        let _ = page.update(Msg::ShellAsks(false), &mut ctx);
+        assert!(!page.confirm_reboot, "over the shell's card");
     }
 }
