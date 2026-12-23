@@ -107,6 +107,12 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
     let names = || tab.visible.iter().filter_map(|&i| tab.items.get(i)).map(|item| item.display_name.as_str());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (columns, layout.grid_icon_draw.to_bits(), tab.visible.len()).hash(&mut h);
+    // The row of the name being written is as tall as its field asks.
+    let written = tab.rename.as_ref().and_then(|r| {
+        let field = (rename_h() - FIELD_SPARE).max(0.0);
+        tab.visible.iter().position(|&i| tab.items.get(i).is_some_and(|item| item.path_opt() == Some(&r.from))).map(|pos| (pos, field))
+    });
+    written.map(|(pos, field)| (pos, field.to_bits())).hash(&mut h);
     names().for_each(|n| n.hash(&mut h));
     tab.groups.iter().for_each(|g| g.at.hash(&mut h));
     let key = h.finish();
@@ -128,7 +134,9 @@ pub fn rows(tab: &Tab, layout: &Layout, content_w: f32) -> crate::rows::Rows {
         }
         tops.push(y);
         let lines = lines[pair[0]..pair[1]].iter().copied().max().unwrap_or(1);
-        y += layout.grid_icon_draw + 3.0 * GRID_CELL_PAD + f32::from(lines) * GRID_LINE + GRID_GAP;
+        let name = f32::from(lines) * GRID_LINE;
+        let name = written.filter(|(pos, _)| (pair[0]..pair[1]).contains(pos)).map_or(name, |(_, field)| name.max(field));
+        y += layout.grid_icon_draw + 3.0 * GRID_CELL_PAD + name + GRID_GAP;
     }
     tops.push(y);
     // No gap after the last row.
@@ -686,6 +694,20 @@ fn grid_icon<'a>(
         .into()
 }
 
+/// Over and under what is typed in the field a name is written in.
+const RENAME_PAD: f32 = 2.0;
+/// How much of what is under a grid name that field may take.
+const FIELD_SPARE: f32 = 4.0;
+
+/// How tall that field asks to be: any less cuts the letters.
+pub fn rename_h() -> f32 {
+    if look::nevoa() {
+        return lume_ui::text::Style::Body.line_height() + 2.0 * RENAME_PAD;
+    }
+    // libcosmic's own text, and the ring around it.
+    (cosmic::font::text_px(14.0) * 1.4).ceil() + 2.0 * (RENAME_PAD + 1.0)
+}
+
 /// The inline rename/create field (macOS Finder style): compact height,
 /// crisp blue focus ring + subtle halo, keeping `widget::motion` always in the
 /// tree so finishing the reveal never drops keyboard focus or selection.
@@ -696,7 +718,7 @@ fn rename_input<'a>(rename: &'a Rename) -> Element<'a, Message> {
         .on_input(Message::RenameInput)
         .on_submit(|_| Message::RenameSubmit)
         .width(Length::Fill);
-    let input = look::field(input).padding([2, 6]);
+    let input = look::field(input).padding([RENAME_PAD, 6.0]);
     if look::nevoa() {
         // The field has its own ring.
         let p = rename.opening(std::time::Instant::now()).clamp(0.0, 1.0);
@@ -1247,11 +1269,16 @@ fn grid<'a>(
                 .spacing(GRID_CELL_PAD - crate::icons::MARGIN)
                 .align_x(Alignment::Center)
                 .width(Length::Fill);
+            // A field takes some of what is under a name.
+            let below = match renaming {
+                Some(_) => (cell_h - layout.grid_icon_draw - 2.0 * GRID_CELL_PAD - rename_h()).clamp(GRID_CELL_PAD - FIELD_SPARE, GRID_CELL_PAD),
+                None => GRID_CELL_PAD,
+            };
             // As wide as its icon asks and as tall as its name, at the top
             // middle of its column.
             let button = widget::button::custom(cell)
                 .width(cell_w)
-                .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, GRID_CELL_PAD, GRID_CELL_PAD])
+                .padding([GRID_CELL_PAD - crate::icons::MARGIN, GRID_CELL_PAD, below, GRID_CELL_PAD])
                 .class(item_class(selected, GRID_RADIUS))
                 .on_press_maybe(renaming.is_none().then_some(Message::Click(crate::tab::key(item).into_owned())));
             let button = crate::motion::item_highlight(button, (tab.id, tab.scan_gen), selected, locked, GRID_RADIUS);

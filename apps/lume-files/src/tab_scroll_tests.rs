@@ -488,3 +488,34 @@ fn a_suggestion_the_pointer_left_is_not_lit() {
         assert_eq!(sim.app.path_edit.as_ref().expect("the field").selected, Some(0), "at {y}");
     }
 }
+
+/// The field a name is written in has the room its letters ask for, inside
+/// the item, and the items under it are where the pointer finds them.
+#[test]
+fn a_name_is_written_without_a_cut() {
+    struct Field(Option<f32>);
+    impl Operation for Field {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+
+        fn text_input(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn operation::TextInput) {
+            self.0 = Some(bounds.height);
+        }
+    }
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new();
+        sim.read(view, 40);
+        for pos in [0, 7, 39] {
+            let from = sim.app.tab().path_at(pos).unwrap();
+            let field = tab::Rename { from, text: "gjpqyç".into(), id: widget::Id::unique(), opened: sim.now };
+            sim.app.tab_mut().rename = Some(field);
+            let mut seen = Field(None);
+            sim.operate(&mut seen);
+            let ring = if look::nevoa() { 0.0 } else { 2.0 };
+            let (is, asks) = (seen.0.expect("the field"), view::rename_h() - ring);
+            assert!(is >= asks - 1.0, "{view:?}, item {pos}: {is} px, it asks for {asks}");
+            sim.app.tab_mut().rename = None;
+        }
+    }
+}
