@@ -735,8 +735,10 @@ impl Page {
 
     fn apply_feedback_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         if self.applying() {
+            // In the new look the sign is seen in any accent.
+            let ink = if nevoa() { crate::widgets::chosen_ink(look) } else { look.accent };
             let icon = symbol(sym::ARROW_CLOCKWISE, sign_size(), WEIGHT_ROW)
-                .class(cosmic::style::Text::Color(look.accent));
+                .class(cosmic::style::Text::Color(ink));
             let sub = if self.last_line.is_empty() {
                 "Waiting for administrator authentication and starting detached upgrade service."
             } else {

@@ -56,9 +56,11 @@ impl Page {
         let i = self.info.as_ref().unwrap_or(&EMPTY);
         let dash = |s: &'a str| if s.is_empty() { "—" } else { s };
 
+        // In the new look the signs are seen in any accent.
+        let sign = if widgets::nevoa() { widgets::chosen_ink(look) } else { look.accent };
         let heading = |icon: &'static str, title: &'a str, caption: &'a str| -> Element<'a, Msg> {
             let row = widget::row::with_children(vec![
-                crate::icons::glyph(icon, 26.0, look.accent),
+                crate::icons::glyph(icon, 26.0, sign),
                 widget::column::with_children(vec![
                     text::<Msg>(title, 15.0, look.fg, Weight::Semibold).into(),
                     text::<Msg>(caption, 11.0, look.fg_subtle, Weight::Normal).into(),
