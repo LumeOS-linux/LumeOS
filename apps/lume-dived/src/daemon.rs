@@ -13647,8 +13647,8 @@ sys.stdin.read()
             let mut scene = Scene::empty(1, Some(&window("1", "firefox", PLACE, true)), "");
             scene.elements = vec![Element { id: 7, ..element("Seguir", 80.0, 40.0, false) }];
             if with_field {
-                // editable and focused, no bus to ask it again, and too far from the button to be what that sends
-                scene.elements.push(Element { id: 8, role: "text", states: 1 << 7 | 1 << 12, ..element("Nome", 80.0, 400.0, false) });
+                // editable and focused, and no bus to ask it again
+                scene.elements.push(Element { id: 8, role: "text", states: 1 << 7 | 1 << 12, ..element("Nome", 80.0, 200.0, false) });
                 assert!(scene.focused_field().is_some());
             }
             Some(scene)
@@ -14245,11 +14245,11 @@ sys.stdin.read()
                 Once::opening(&serde_json::from_value(json!({ "app": app, "url": url })).unwrap(), &config)
             };
             assert!(again(&open(Some("calc"), None), &open(Some("lume-calc"), None)) && again(&open(Some("chrome"), None), &open(Some("google-chrome"), None)));
-            assert!(again(&open(Some(RULED), Some("https://a.com/")), &open(None, Some("https://www.A.com"))));
+            assert!(again(&open(Some("firefox"), Some("https://a.com/")), &open(None, Some("https://www.A.com"))));
             for (a, b) in [("https://a.com/x", "https://a.com/X"), ("https://a.com", "https://b.com"), ("https://a.com/?p=1", "https://a.com/?p=2")] {
                 assert!(!again(&open(None, Some(a)), &open(None, Some(b))), "{a} {b}");
             }
-            assert!(!again(&open(Some(RULED), None), &open(Some(RULED), Some("https://a.com"))));
+            assert!(!again(&open(Some("firefox"), None), &open(Some("firefox"), Some("https://a.com"))));
             assert!(!key("enter", None).is_again(&key("delete", None)));
             // the same words in two fields that are known
             let text = |field: Option<&str>, sent| Once::Text { text: "oi".into(), field: field.map(String::from), sent };

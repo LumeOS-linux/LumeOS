@@ -1906,7 +1906,7 @@ async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> boo
         if risk::is_search(&field_is) {
             return false;
         }
-        client.letters_in(field).await.is_none_or(|letters| letters >= LITTLE || letters > 0 && risk::is_for_others(&field_is))
+        client.letters_in(field).await.is_none_or(|letters| letters >= LITTLE || letters > i32::from(!field_is.one_line) && risk::is_for_others(&field_is))
     }));
     look.await.into_iter().any(|draft| draft)
 }
@@ -2336,6 +2336,17 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     if hides {
                         return Err(no_page(front));
                     }
+                    if let Some(words) = client.words_at(&scene, &wm, point).await {
+                        let text = client.text_around(&words).await.unwrap_or_default();
+                        let near: Vec<&str> = text.near.iter().map(String::as_str).collect();
+                        let danger = client.is_marked_dangerous(&words).await;
+                        decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around })?;
+                        // Still the same words at the same place.
+                        if client.words_at(&scene, &wm, point).await.is_none_or(|now| now.obj != words.obj || now.name != words.name) {
+                            return Err(TARGET_CHANGED.into());
+                        }
+                        continue;
+                    }
                     spends.push(click_unnamed(shared, &front.id, &around).await?);
                     continue;
                 };
@@ -2372,7 +2383,7 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let writes = scene.elements.iter().any(|e| is_beside(e, &element) && risk::is_for_others(&as_target(e, true)));
                 let (draft, danger) = tokio::join!(has_draft(&client, &scene, &element), client.is_marked_dangerous(&element));
-                let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, inside: &inside, twins, writes, draft, danger, ..around };
+                let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
                 let agreed = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if agreed {
@@ -4377,11 +4388,6 @@ pub(crate) mod tests {
                 let click = |row: usize, button, count| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button, count }];
                 for (row, button, count) in [(0, DiveMouseButton::Left, 2), (1, DiveMouseButton::Left, 2), (2, DiveMouseButton::Left, 2), (0, DiveMouseButton::Right, 1), (3, DiveMouseButton::Right, 1)] {
                     later(&shared).await;
-                    if row == 1 {
-                        // a picture is in no list of what can be pressed: only by a yes
-                        assert!(dispatch_ops(&shared, &click(row, button, count)).await.unwrap_err().ends_with(NO_NAME));
-                        shared.lock().await.turn_guard.told.push(unnamed_in("1"));
-                    }
                     assert_eq!(dispatch_ops(&shared, &click(row, button, count)).await.err(), None, "{row} {button:?} {count}");
                     let sent = desk.lock().unwrap().sent.last().unwrap().clone();
                     assert_eq!((sent["type"].as_str(), sent["count"].as_u64()), (Some("pointer_click"), Some(count.into())));
@@ -4622,6 +4628,10 @@ pub(crate) mod tests {
                     desk.lock().unwrap().focus = Some(1);
                     assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err(), None, "{op:?}");
                 }
+                // what was typed waits, and the button beside it may send it
+                later(&shared).await;
+                desk.lock().unwrap().widgets[1].text = "a".into();
+                assert!(is_asked_why(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err(), "sends something"));
             });
         }
 
@@ -4759,7 +4769,7 @@ pub(crate) mod tests {
         fn a_drawing_of_a_program_is_clicked_only_by_a_yes() {
             let desk = Desk::new(None, vec![widget("Início", BUTTON, ""), widget("", CANVAS, ""), widget("", PARAGRAPH, "texto")]);
             on("a_drawing_of_a_program_is_clicked_only_by_a_yes", desk, async |shared, desk| {
-                for step in [click_at(1), says_at(1, "the magenta block"), click_at(2)] {
+                for step in [click_at(1), says_at(1, "the magenta block")] {
                     asks(&shared, "joga essa partida", &[]).await;
                     assert!(is_asked_why(does(&shared, step.clone()).await, UNKNOWN_TARGET), "{step}");
                     asks(&shared, "joga essa partida", &[unnamed_in("1")]).await;
@@ -4772,6 +4782,26 @@ pub(crate) mod tests {
                     assert!(does(&shared, says_at(1, said)).await.unwrap().starts_with(ONLY_THE_USER), "{said}");
                 }
                 assert_eq!(desk.lock().unwrap().acted.len(), sent);
+            });
+        }
+
+        #[test]
+        fn words_cells_and_pictures_are_clicked_by_what_they_say() {
+            const CELL: u32 = 56;
+            const IMAGE: u32 = 27;
+            let widgets = vec![widget("B2", CELL, ""), widget("", PARAGRAPH, "um texto qualquer"), widget("Foto da praia", IMAGE, ""), widget("Comprar agora", PARAGRAPH, ""), widget("", BUTTON, ""), widget("", CANVAS, ""), widget("", IMAGE, ""), widget("Menu", BUTTON, "")];
+            on("words_cells_and_pictures_are_clicked_by_what_they_say", Desk { app: "google-chrome", paged: true, ..Desk::new(None, widgets) }, async |shared, desk| {
+                for row in 0..3 {
+                    asks(&shared, "preenche a planilha", &[]).await;
+                    assert_eq!(does(&shared, click_at(row)).await, None, "{row}");
+                }
+                assert_eq!(desk.lock().unwrap().acted.len(), 3);
+                // what they say counts, and a control or a drawing that says nothing is still asked about
+                for row in 3..7 {
+                    asks(&shared, "preenche a planilha", &[]).await;
+                    assert!(does(&shared, click_at(row)).await.unwrap().starts_with(ONLY_THE_USER), "{row}");
+                }
+                assert_eq!(desk.lock().unwrap().acted.len(), 3);
             });
         }
 

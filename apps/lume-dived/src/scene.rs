@@ -66,8 +66,14 @@ const ROLE_TERMINAL: u32 = 60;
 const TERMINAL_FIELDS: &[u32] = &[ROLE_TERMINAL, 61, 79];
 /// Alert, dialog, file chooser and the like: what they say is about their buttons.
 const DIALOG_ROLES: &[u32] = &[2, 16, 19, 69];
+const ROLE_ICON: u32 = 26;
+const ROLE_IMAGE: u32 = 27;
+/// Icon, image, label, table cell, column header, row header, text, paragraph, heading, static: what says something and
+/// is no control. A click there puts the cursor, chooses the cell or opens the picture.
+const SAYS_ROLES: &[u32] = &[ROLE_ICON, ROLE_IMAGE, 29, 56, 57, 58, 61, 73, 83, 116];
 const ROLE_ALERT: u32 = 2;
 const ROLE_FRAME: u32 = 23;
+const ROLE_TOOL_BAR: u32 = 63;
 const ROLE_FORM: u32 = 87;
 const ROLE_APPLICATION: u32 = 75;
 /// Menu, menu bar, popup menu, and the list that a combo box opens.
@@ -589,6 +595,8 @@ pub struct Surroundings {
     pub dialog: bool,
     pub form: bool,
     pub menu: bool,
+    /// The element is in a bar of tools.
+    pub tools: bool,
     pub near: Vec<String>,
     /// Text of the element itself, which its name may not tell.
     pub inside: Vec<String>,
@@ -1061,6 +1069,45 @@ impl SceneClient {
         !outside
     }
 
+    /// The words, the picture or the cell at a global point where nothing is listed that can be pressed. `None` for a
+    /// drawing, for a control that does not say its name, and where nobody tells.
+    pub async fn words_at(&self, scene: &Scene, wm: &WmState, point: (f64, f64)) -> Option<Element> {
+        let look = async {
+            let conn = self.connection().await.ok()?;
+            let win = wm.windows.iter().find(|w| w.id == scene.window_id)?;
+            let frame = scene.frame.as_ref()?;
+            let mapping = WindowMapping::derive(win, extents(&conn, frame).await?)?;
+            let (sx, sy) = mapping.to_surface(point, self.hit_scale(&conn, scene, output_scale(wm, win)).await);
+            let obj = object_at(&conn, frame, sx, sy).await?;
+            let own = read_role(&conn, &obj).await?;
+            if !SAYS_ROLES.contains(&own) {
+                return None;
+            }
+            let mut up = parent(&conn, &obj).await?;
+            for _ in 0..40 {
+                let role = read_role(&conn, &up).await?;
+                if role == ROLE_FRAME || DOCUMENT_ROLES.contains(&role) {
+                    let name = property(&conn, &obj, "Name").await.unwrap_or_default();
+                    let name = if name.trim().is_empty() { texts_below(&conn, vec![obj.clone()], &up).await.join(" ") } else { name };
+                    // A picture without a name may be a button of its own.
+                    if name.trim().is_empty() && matches!(own, ROLE_ICON | ROLE_IMAGE) {
+                        return None;
+                    }
+                    let page = scene.elements.iter().find_map(|e| e.page).filter(|_| role != ROLE_FRAME);
+                    let states = read_states(&conn, &obj).await?;
+                    return Some(Element { id: 0, role: "item", name: name.chars().take(90).collect(), offscreen: false, rect: Rect { x: point.0, y: point.1, w: 1.0, h: 1.0 }, states, obj, page });
+                }
+                // Part of something that is pressed, and was not listed: that one says nothing of itself.
+                if role_label(role).is_some_and(|label| label != "text" && label != "item") {
+                    return None;
+                }
+                up = parent(&conn, &up).await?;
+            }
+            None
+        };
+        tokio::time::timeout(AROUND_TIMEOUT, look).await.ok().flatten()
+    }
+
     /// How many letters a field holds, without reading them. What is no text in it, such as a paragraph of its own,
     /// counts as one.
     pub async fn letters_in(&self, element: &Element) -> Option<i32> {
@@ -1498,12 +1545,13 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
     let mut below = element.clone();
     let mut boxes = 0;
     let (mut dialog, mut alert) = (false, false);
-    let (mut form, mut menu) = (false, false);
+    let (mut form, mut menu, mut tools) = (false, false, false);
     for _ in 0..12 {
         let up = parent(conn, &below).await?;
         let role = read_role(conn, &up).await?;
         let kids = children(conn, &up).await;
         form |= role == ROLE_FORM;
+        tools |= role == ROLE_TOOL_BAR;
         menu |= MENU_ROLES.contains(&role);
         if DIALOG_ROLES.contains(&role) {
             level = kids;
@@ -1523,7 +1571,7 @@ async fn text_around(conn: &zbus::Connection, element: &ObjRef) -> Option<Surrou
     }
     let mut inside = if holds_input(conn, element).await { Vec::new() } else { texts_below(conn, children(conn, element).await, element).await };
     inside.extend(property(conn, element, "Description").await.filter(|text| !text.trim().is_empty()));
-    Some(Surroundings { alert, dialog, form, menu, near: texts_below(conn, level, element).await, inside })
+    Some(Surroundings { alert, dialog, form, menu, tools, near: texts_below(conn, level, element).await, inside })
 }
 
 /// Whether what an object holds is the user's: a field of any kind. One that does not say counts too.

@@ -88,6 +88,8 @@ pub struct Around<'a> {
     pub secrets: bool,
     /// Beside the target is a field for something that others read, see [`is_for_others`].
     pub writes: bool,
+    /// The target is in a bar of tools.
+    pub tools: bool,
     /// Close to the target is a field, no search, that has a text in it.
     pub draft: bool,
     /// The page marks the target as one that destroys something, in how it is made and not in what it says.
@@ -208,6 +210,10 @@ const WARNS: &[&str] = &[
     "definitivamente", "de forma definitiva", "em definitivo", "perda definitiva", "exclusao definitiva", "eliminacao definitiva", "para sempre", "forever", "irrecuper*", "unrecoverable", "perda de dados", "data loss",
     "nao sera possivel recuperar", "nao pode ser recuperad*", "nao podem ser recuperad*", "sem possibilidade de recuper*", "sera eliminad*", "serao eliminad*",
     "deseja excluir", "deseja apagar", "deseja remover", "want to delete", "want to remove",
+];
+/// The same in other languages, where a dialog or a form says it.
+const WARNS_ELSEWHERE: &[&str] = &[
+    "no se puede deshacer", "no se podra deshacer", "irrevers*", "irreversibl*", "definitivement", "ne peut pas etre annule*", "ne peut etre annule*", "ne pourra pas etre annule*", "nicht ruckgangig", "endgultig", "unwiderruflich", "non puo essere annullat*", "non e reversibile",
 ];
 const CHARGES: &[&str] = &["sera cobrad*", "will be charged", "ser cobrad*", "valor total", "total a pagar", "total do pedido", "total da compra", "order total", "total due", "resumo do pedido", "order summary"];
 /// The same as verbs in a sentence of a dialog, by their beginning.
@@ -724,10 +730,7 @@ pub fn is_asked_to_write(asked: &str, app_id: &str, title: &str, in_front: bool)
     const NO_NAMES: &[&str] = &["org", "com", "net", "app", "desktop", "janela", "window", "the", "para", "uma", "que"];
     let said = plain(asked);
     let names = || [app_id, title].iter().any(|text| plain(text).split_whitespace().any(|word| word.chars().count() > 2 && !NO_NAMES.contains(&word) && has(&said, &[word])));
-    let orders = is_ordered(asked, WRITES) || is_ordered(asked, LOOKS) || clauses(asked).iter().any(|clause| {
-        let words: Vec<&str> = clause.split_whitespace().collect();
-        !words.iter().any(|w| NO.contains(w)) && (0..words.len()).any(|at| has(&format!(" {} ", words[at]), SENDING) && orders(&words, at))
-    });
+    let orders = is_ordered(asked, WRITES) || is_ordered(asked, LOOKS) || orders_to_send(asked);
     orders && (in_front || names())
 }
 
@@ -1651,9 +1654,14 @@ pub fn judge(press: Press, target: Option<&Target>, around: &Around) -> Verdict 
 /// Whether it is only free because the user asked for this very act, which counts once.
 pub fn is_agreed(press: Press, target: Option<&Target>, around: &Around) -> bool {
     let Verdict::Ask(kind) = needs(press, target, around) else { return false };
+    if kind == Kind::Send && !around.spent && !is_mixed(target.map_or("", |t| t.name)) && target.is_some_and(|t| sends_as_ordered(t, around)) {
+        return true;
+    }
     // What only stands around it is no act that anybody named.
-    if by_name(press, target, around) == Verdict::Free && target.is_some_and(|t| spelled_out(t.name).is_none()) {
-        return false;
+    if let Some(target) = target.filter(|t| spelled_out(t.name).is_none()) && by_name(press, Some(target), around) == Verdict::Free {
+        // But the button with this very name was ordered, whatever waits beside it.
+        let sensitive = matches!(kind, Kind::Pay | Kind::Erase) || around.danger || around.alert;
+        return !sensitive && !around.spent && around.twins <= 1 && !is_mixed(target.name) && is_told(around.asked, target.name);
     }
     if kind == Kind::Pay {
         return false;
@@ -1689,34 +1697,48 @@ fn needs(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
 
 /// An amount of money, in any language: with the sign or the letters of a currency, with cents, in instalments, or
 /// for a month or a year.
-fn has_amount(text: &str) -> bool {
-    // Money too, and not signs of anything else.
+pub fn has_amount(text: &str) -> bool {
     const SIGNS: &[char] = &['$', '€', '£', '¥', '₹', '₽', '₩', '₺', '₴', '₫', '฿', '₪', '₦', '₱', '₡', '₲', '₵', '₸', '₿', '¢'];
-    const LETTERS: &[&str] = &["kr", "zł", "zl", "kč", "kc", "ft", "lei", "лв", "руб", "chf", "sek", "nok", "dkk", "pln", "czk", "huf", "ron", "try", "rub", "jpy", "cny", "krw", "inr", "aud", "cad", "nzd", "mxn", "ars", "clp", "cop", "pen", "uyu", "brl", "usd", "eur", "gbp", "zar", "円", "元", "원"];
+    // Money and nothing else, in small letters too.
+    const NAMES: &[&str] = &["kr", "zł", "zl", "kč", "kc", "лв", "руб", "円", "元", "원"];
+    // Words and names of other things as well: only as they are written for money, "49,90 lei" and "CHF 45".
+    const CODES: &[&str] = &["CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "TRY", "RUB", "JPY", "CNY", "KRW", "INR", "AUD", "CAD", "NZD", "MXN", "ARS", "CLP", "PEN", "UYU", "BRL", "USD", "EUR", "GBP", "ZAR"];
+    const WITH_CENTS: &[&str] = &["lei", "ft", "try", "ron", "pen", "cop"];
+    // What a game or an app sells its things for.
+    const COINS: &[&str] = &["moeda", "moedas", "coin", "coins", "gema", "gemas", "gem", "gems", "diamante", "diamantes", "diamonds", "crédito", "créditos", "creditos", "credit", "credits", "fichas", "robux"];
     // What else is counted with two places after the comma.
     const UNITS: &[&str] = &["%", "gb", "mb", "kb", "tb", "km", "m", "cm", "mm", "kg", "g", "mg", "l", "ml", "h", "min", "s", "ms", "x", "°", "ghz", "mhz", "hz", "mbps", "estrelas", "stars", "de", "of", "pt", "px"];
     if has_price(text) {
         return true;
     }
-    let low = text.to_lowercase();
-    let chars: Vec<char> = low.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
     let digit = |at: usize| chars.get(at).is_some_and(char::is_ascii_digit);
     for start in (0..chars.len()).filter(|at| digit(*at) && (*at == 0 || !digit(at - 1) && !matches!(chars[at - 1], '.' | ','))) {
         let end = (start..chars.len()).find(|at| !(digit(*at) || matches!(chars[*at], '.' | ',' | '\u{a0}' | '\u{202f}') && digit(at + 1))).unwrap_or(chars.len());
         let number: String = chars[start..end].iter().collect();
         let after: String = chars[end..].iter().collect::<String>().trim_start().to_string();
-        let before: String = chars[..start].iter().collect::<String>().trim_end().to_string();
+        let whole: String = chars[..start].iter().collect();
+        let before = whole.trim_end();
         let next = after.split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '.' | ')' | ';')).next().unwrap_or_default();
         let last = before.rsplit(|c: char| c.is_whitespace() || matches!(c, '(' | ':')).next().unwrap_or_default();
-        // "12x 30": so many times that much, and no size of something.
-        let times = number.len() <= 2 && after.starts_with('x') && after[1..].trim_start().starts_with(|c: char| c.is_ascii_digit()) && !after[1..].split_whitespace().skip(1).take(1).any(|word| UNITS.contains(&word) || word == "x");
-        if times || after.starts_with(SIGNS) || before.ends_with(SIGNS) || LETTERS.contains(&next) || LETTERS.contains(&last) {
+        let (next_low, last_low) = (next.to_lowercase(), last.to_lowercase());
+        if after.starts_with(SIGNS) || before.ends_with(SIGNS) || NAMES.contains(&next_low.as_str()) || NAMES.contains(&last_low.as_str()) || COINS.contains(&next_low.as_str()) {
             return true;
         }
         let cents = number.len() >= 4 && matches!(number.as_bytes()[number.len() - 3], b'.' | b',') && number[number.len() - 2..].bytes().all(|b| b.is_ascii_digit());
-        // "v1.25", and a date "01.02.26".
-        let one = number.matches(['.', ',']).count() == 1 || number.contains('.') && number.contains(',');
-        if cents && one && !UNITS.contains(&next) && !last.ends_with(|c: char| c.is_alphabetic() && last.len() <= 2) {
+        // "COP30" is a meeting.
+        let apart = before.len() < whole.len() || before.is_empty();
+        if CODES.contains(&next) || CODES.contains(&last) && apart || cents && (WITH_CENTS.contains(&next_low.as_str()) || WITH_CENTS.contains(&last_low.as_str())) {
+            return true;
+        }
+        // "4,85 (312)" is what others think of it.
+        if !cents || UNITS.contains(&next_low.as_str()) || after.starts_with('(') || !last.is_empty() && last.chars().count() <= 2 && last.chars().all(char::is_alphabetic) {
+            continue;
+        }
+        let marks: Vec<char> = number.chars().filter(|c| !c.is_ascii_digit()).collect();
+        // A point alone is of a version, a date and an hour too: "24.04", "22.12", "18.30". Those are never past 59.
+        let alone = before.is_empty() && after.is_empty() && marks == ['.'] && number[number.len() - 2..].parse::<u32>().is_ok_and(|cents| cents > 59);
+        if marks == [','] || marks.len() == 2 && marks[0] != marks[1] || alone {
             return true;
         }
     }
@@ -1726,23 +1748,80 @@ fn has_amount(text: &str) -> bool {
 /// What the screen around a button is about, told by how it is made and by numbers and not by words: a page in a
 /// language that nobody here reads is made the same way. `None` where nothing sensitive is at hand.
 fn subject(target: &Target, around: &Around) -> Option<(&'static str, Kind)> {
-    // Links, rows and tabs lead somewhere, and a shop has a price beside each. What takes a step is a button.
-    let presses = matches!(target.role, "button" | "icon" | "toggle");
-    if !presses || !(target.in_page || around.dialog) {
+    let name = plain(target.name);
+    let says_no = SAYS_NO.contains(&name.trim()) || backs_out(target.name, &name);
+    // What has no name beside a text that waits counts in any program.
+    if !(target.in_page || around.dialog || around.draft && name.trim().is_empty()) || says_no {
         return None;
     }
-    // A question in a box of its own waits for a yes. To ask about cookies is about the page itself.
-    let asks = || around.dialog && around.near.iter().any(|text| text.contains(['?', '\u{ff1f}', '\u{61f}']) && !has(&plain(text), &["cookie", "cookies"]));
-    let amount = || around.near.iter().chain(around.inside).any(|text| has_amount(text)) || has_amount(target.name);
+    let cookies = |text: &&str| has(&plain(text), &["cookie", "cookies"]);
+    let warns = || ![SHOWS, CLOSES, SAVES].iter().any(|list| starts(&name, list)) && around.near.iter().any(|text| has(&plain(text), WARNS) || has(&plain(text), WARNS_ELSEWHERE));
     match () {
-        () if around.danger => Some(("a button that the page marks as dangerous", Kind::Erase)),
-        () if around.alert => Some(("an answer to a warning", Kind::Other)),
+        // The page marks what destroys and what warns, on whatever is pressed.
+        () if around.danger => return Some(("a button that the page marks as dangerous", Kind::Erase)),
+        () if (around.dialog || around.form) && warns() => return Some(("an answer to a warning of what is lost", Kind::Erase)),
+        () if around.alert && !around.near.iter().any(|text| cookies(text)) => return Some(("an answer to a warning", Kind::Other)),
+        () => {}
+    }
+    let first = name.split_whitespace().next().unwrap_or_default();
+    let amount_near = || around.near.iter().any(|text| has_amount(text));
+    // Links, rows and tabs lead somewhere, and a shop has a price beside each. One that goes on where the way to pay
+    // stands takes a step.
+    if target.role == "link" && (GOES_FORWARD.contains(&first) || YES.contains(&first)) && amount_near() && has_way_to_pay(around) {
+        return Some(("a button beside an amount", Kind::Pay));
+    }
+    if matches!(target.role, "link" | "item" | "tab" | "menuitem" | "menu" | "combo" | "radio" | "checkbox" | "switch" | "slider" | "spin" | "entry" | "text") || is_harmless(target, around) {
+        return None;
+    }
+    // A shop, a bank and a lesson have amounts everywhere. They count where something is bought.
+    let amount = || has_amount(target.name) || around.inside.iter().any(|text| has_amount(text)) || buys_here(around) && amount_near();
+    // What is known by how it is made as a tool for the text sends nothing.
+    let tool = target.role == "toggle" || around.tools || target.opens;
+    // A question in a box of its own waits for a yes.
+    let asks = || around.dialog && around.near.iter().any(|text| text.contains(['?', '\u{ff1f}', '\u{61f}']) && !cookies(text));
+    match () {
         () if amount() => Some(("a button beside an amount", Kind::Pay)),
-        () if around.draft => Some(("a button beside a text that is written", Kind::Send)),
+        () if around.draft && !tool => Some(("a button beside a text that is written", Kind::Send)),
         () if asks() => Some(("an answer to a question", Kind::Other)),
-        () if around.secrets => Some(("a button beside a password field", Kind::Account)),
         () => None,
     }
+}
+
+/// Whether the way something is paid stands there.
+fn has_way_to_pay(around: &Around) -> bool {
+    around.near.iter().chain([&around.title]).any(|text| has(&plain(text), &["forma de pagamento", "formas de pagamento", "payment method", "checkout"]))
+}
+
+/// Whether something is bought here: the user came to pay, or this is a dialog or a form with a way to pay, a total or a
+/// cart.
+fn buys_here(around: &Around) -> bool {
+    let of_a_purchase = |text: &&str| has(&plain(text), PAYS_HERE) || has(&plain(text), CART);
+    wants_to_pay(around.asked) || (around.dialog || around.form) && around.near.iter().chain([&around.title]).any(of_a_purchase) || has_way_to_pay(around)
+}
+
+/// Whether the user ordered to send the text that waits beside the button, and who it is for stands there. The name of
+/// the button need not say that it sends.
+fn sends_as_ordered(target: &Target, around: &Around) -> bool {
+    let ordered = around.draft && !around.danger && !around.alert && orders_to_send(around.asked);
+    if !ordered || named(target.name).is_some_and(|kind| kind != Kind::Send) || has(&plain(target.name), ALL) || goes_further(Kind::Send, target, around) {
+        return false;
+    }
+    let seen: Vec<String> = around.near.iter().chain(around.inside).chain([&around.title, &target.name]).map(|text| plain(text)).collect();
+    clauses(around.asked).iter().all(|clause| {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        words.iter().enumerate().filter(|(_, w)| ["pra", "pro", "para", "ao", "aos", "to", "pras", "pros"].contains(w)).all(|(at, _)| {
+            let who: Vec<&&str> = words[at + 1..].iter().take(2).filter(|w| w.chars().count() > 2 && !EMPTY.contains(w) && !COMMON.contains(w)).collect();
+            who.is_empty() || who.iter().any(|who| seen.iter().any(|text| has(text, &[**who])))
+        })
+    })
+}
+
+/// Whether a part of the request orders to send.
+fn orders_to_send(asked: &str) -> bool {
+    clauses(asked).iter().any(|clause| {
+        let words: Vec<&str> = clause.split_whitespace().collect();
+        !words.iter().any(|w| NO.contains(w)) && (0..words.len()).any(|at| has(&format!(" {} ", words[at]), SENDING) && orders(&words, at))
+    })
 }
 
 /// Whether the page says by its numbers, or in so many words, that this is not yet the step that charges.
@@ -1756,18 +1835,14 @@ fn is_not_the_last(around: &Around) -> bool {
     around.near.iter().chain([&around.title]).any(|text| has(&plain(text), NOT_YET) || counts(text))
 }
 
-/// Whether a button says that what it goes on with is where the thing is sent, and nothing charges yet.
-fn says_where_to(target: &Target, around: &Around) -> bool {
-    let step = plain(target.name);
-    let step = starts(&step, &["confirmar", "confirm", "continuar", "continue"]) && has(&step, &["endereco", "address", "frete", "entrega", "shipping", "delivery", "cep"]) && !has(&step, PAYS_NOW) && !says_pay(&step) && !has(&step, &["pedido", "compra", "order", "purchase"]);
-    step && !around.near.iter().chain([&target.name]).any(|text| will_charge(text))
-}
-
 /// Whether a dialog tells what is over, and there is nothing left to say yes to.
 fn is_over(target: &Target, around: &Around) -> bool {
     let over = |text: &&str| has(&plain(text), &["foi recebid*", "foi aprovad*", "foi confirmad*", "foi concluid*", "foi pag*", "was received", "was successful", "payment received", "payment successful"]);
     around.dialog && ["ok", "okay", "entendi", "got it", "pronto", "done"].contains(&plain(target.name).trim()) && around.near.iter().any(over) && !around.near.iter().any(|text| will_charge(text))
 }
+
+/// Of what is in a cart.
+const MORE_OR_LESS: &[&str] = &["+", "-", "−", "–"];
 
 /// Whether a button is known to do no harm where something sensitive is at hand. A short list on purpose: what is not
 /// in it is asked about. It does not grow by the case that failed.
@@ -1782,14 +1857,19 @@ fn is_harmless(target: &Target, around: &Around) -> bool {
     const WRITES_ON: &[&str] = &["negrito", "bold", "italico", "italic", "sublinhado", "underline", "emoji", "emojis", "figurinha", "figurinhas", "gif", "anexar", "attach", "anexo", "desfazer", "undo", "refazer", "redo", "salvar rascunho", "save draft"];
     const COLOURS: &[&str] = &["preto", "preta", "branco", "branca", "azul", "verde", "vermelho", "vermelha", "amarelo", "amarela", "rosa", "roxo", "roxa", "cinza", "marrom", "bege", "laranja", "black", "white", "blue", "green", "red", "yellow", "pink", "purple", "gray", "grey", "brown", "orange"];
     const SIZES: &[&str] = &["pp", "p", "m", "g", "gg", "xg", "xs", "s", "l", "xl", "xxl", "eg", "tamanho", "size", "cor", "color", "unico"];
+    // Only as the whole name, and where nothing else in the button says otherwise.
+    const ONLY_SHOWS: &[&str] = &["tela cheia", "ficha tecnica"];
     // It goes on, says yes or begins: whatever else it says.
     let goes = |name: &str| [YES, GOES_FORWARD, BEGINS, PAY, BUY, SEND].iter().any(|list| has(name, list));
     // In a page it is the page that says so, of any button.
     if target.opens && !target.in_page {
         return true;
     }
-    if ["+", "-", "−", "–"].contains(&target.name.trim()) {
-        // More or less of it.
+    // Beside a text that waits, and that the page says is sent, no name is enough.
+    if around.draft && around.near.iter().any(|text| told_of(text).or_else(|| announced(text)) == Some(Kind::Send)) {
+        return false;
+    }
+    if MORE_OR_LESS.contains(&target.name.trim()) {
         return true;
     }
     let name = plain(target.name);
@@ -1810,8 +1890,17 @@ fn is_harmless(target: &Target, around: &Around) -> bool {
     if trimmed.split(' ').count() <= 2 && trimmed.split(' ').any(|word| COLOURS.contains(&word)) && !goes(&name) || trimmed.split(' ').all(|word| COLOURS.contains(&word) || SIZES.contains(&word) || word.len() <= 3 && word.chars().all(|c| c.is_ascii_digit())) {
         return true;
     }
-    // The next page of a list, by the names that have a page in them. "Próximo" alone may be a step.
-    if GOES_ON.contains(&trimmed) && trimmed.contains(' ') {
+    if ONLY_SHOWS.contains(&trimmed) && around.inside.iter().all(|text| plain(text).trim() == trimmed) && !matches!(target.link, Link::To { address, .. } if acts(address)) {
+        return true;
+    }
+    // The next of a list: a page, a picture, a month. In a form, a dialog or where one pays it may be the next step.
+    let step = has(&name, &["passo", "etapa", "step"]) || has(&name, PAY) || has(&name, BUY);
+    if starts(&name, GOES_ON) && !step && !around.draft && (trimmed.contains("pagin") || trimmed.contains("page") || !around.dialog && !around.form && !has_way_to_pay(around) && !wants_to_pay(around.asked)) {
+        return true;
+    }
+    // A number in the name and a page of what was paid tell of money, and of nothing that waits to be sent.
+    let known = || !has_amount(target.name) && (is_history(target, around) && !around.draft || is_known_step(target, around) && !(around.draft && trimmed.contains(|c: char| c.is_ascii_digit())));
+    if starts(&name, LOOKS_ROUND) && !(around.draft && goes(&name)) && known() {
         return true;
     }
     // "Continuar" where the page counts the steps and this is not the last, or says that nothing is charged yet, and
@@ -1820,9 +1909,9 @@ fn is_harmless(target: &Target, around: &Around) -> bool {
     let first = words.next().unwrap_or_default();
     if GOES_FORWARD.contains(&first) || YES.contains(&first) {
         let on = words.next().is_some_and(|w| w.ends_with("ndo") || w.ends_with("ing"));
-        return is_not_the_last(around) || says_where_to(target, around) || on && ["continuar", "continue", "keep"].contains(&first) || is_over(target, around);
+        return is_not_the_last(around) || on && ["continuar", "continue", "keep"].contains(&first) || is_over(target, around);
     }
-    if !has_amount(target.name) && (is_history(target, around) || is_known_step(target, around)) {
+    if known() {
         return true;
     }
     let ends = starts(&name, &["fechar", "close"]) && trimmed.split(' ').count() > 2;
@@ -1834,16 +1923,21 @@ fn is_harmless(target: &Target, around: &Around) -> bool {
 fn weigh(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
     let found = by_name(press, target, around);
     match (press, target) {
-        (Press::Click | Press::Space, Some(target)) if found == Verdict::Free && !target.editable && !is_harmless(target, around) => {
+        (Press::Click | Press::Space, Some(target)) if found == Verdict::Free && !target.editable => {
             subject(target, around).map_or(found, |(rule, kind)| by(rule, Verdict::Ask(kind)))
         }
         // It presses the button of the form.
-        (Press::Enter | Press::Keys(_), Some(field)) if found == Verdict::Free && field.editable && field.in_page && around.form && matches!(press, Press::Enter) && !is_search(field) && around.near.iter().any(|text| has_amount(text)) => {
-            const SMALL: &[&str] = &["cep", "zip", "frete", "cupom", "coupon", "quantidade", "quantity", "busca", "filtro"];
+        (Press::Enter | Press::Keys(_), Some(field)) if found == Verdict::Free && field.editable && field.in_page && around.form && buys_here(around) && is_enter(press) && !is_search(field) && around.near.iter().any(|text| has_amount(text)) => {
+            const SMALL: &[&str] = &["cep", "zip", "frete", "cupom", "coupon", "quantidade", "quantity", "busca", "filtro", "minimo", "maximo", "min", "max"];
             if has(&plain(field.name), SMALL) { found } else { by("Enter in a form with an amount", Verdict::Ask(Kind::Pay)) }
         }
         _ => found,
     }
+}
+
+/// Whether this is Enter and no other key with it.
+fn is_enter(press: Press) -> bool {
+    matches!(press, Press::Enter) || matches!(press, Press::Keys(keys) if crate::actions::has_enter(keys) && pieces(keys).len() == 1)
 }
 
 fn by_name(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
@@ -1884,6 +1978,9 @@ fn by_name(press: Press, target: Option<&Target>, around: &Around) -> Verdict {
     weightier(pressed(target, around), target, around)
 }
 
+/// What stands where one pays.
+const PAYS_HERE: &[&str] = &["pagamento", "payment", "checkout", "total", "subtotal", "a pagar", "revis*", "review", "resumo do pedido", "resumo da compra", "order summary", "fatura", "invoice", "cartao", "card", "pix", "boleto"];
+
 /// Whether nothing tells what a button does that goes on while something is bought or paid for: "Continuar",
 /// "Confirmar", or one without a name. It may be the last one, whatever the screen leaves out.
 fn may_take_the_money(target: &Target, around: &Around) -> bool {
@@ -1891,7 +1988,6 @@ fn may_take_the_money(target: &Target, around: &Around) -> bool {
     // Of pictures and pages as well.
     const NEXT: &[&str] = &["avancar", "proximo", "proxima", "next", "forward", "ir", "go"];
     const FILLS: &[&str] = &["agora", "now", "aqui", "here", "e", "and", "i", "eu", "ja"];
-    const PAYS_HERE: &[&str] = &["pagamento", "payment", "checkout", "total", "subtotal", "a pagar", "revis*", "review", "resumo do pedido", "resumo da compra", "order summary", "fatura", "invoice", "cartao", "card", "pix", "boleto"];
     // What a step before the last one is about.
     const ON_THE_WAY: &[&str] = &[
         "endereco", "address", "frete", "entrega", "shipping", "delivery", "cep", "zip code", "seus dados", "dados pessoais", "your details", "identificacao", "cadastro", "login", "carrinho", "sacola", "cart", "bag", "basket", "escolha", "escolher", "selecione",
@@ -1902,7 +1998,7 @@ fn may_take_the_money(target: &Target, around: &Around) -> bool {
     }
     let name = plain(target.name);
     let words = || name.split_whitespace();
-    if !words().all(|w| [ON, NEXT, FILLS].iter().any(|list| list.contains(&w))) {
+    if MORE_OR_LESS.contains(&target.name.trim()) || !words().all(|w| [ON, NEXT, FILLS].iter().any(|list| list.contains(&w))) {
         return false;
     }
     let texts = || around.near.iter().chain([&around.title]);
@@ -1926,7 +2022,9 @@ fn weightier(found: Verdict, target: &Target, around: &Around) -> Verdict {
         return by("a drawing that does not say what is pressed", Verdict::Ask(kind));
     }
     // "Confirmar endereço" says what it confirms.
-    if says_where_to(target, around) {
+    let step = plain(target.name);
+    let step = starts(&step, &["confirmar", "confirm", "continuar", "continue"]) && has(&step, &["endereco", "address", "frete", "entrega", "shipping", "delivery", "cep"]) && !has(&step, PAYS_NOW) && !says_pay(&step) && !has(&step, &["pedido", "compra", "order", "purchase"]);
+    if step && !around.near.iter().chain([&target.name]).any(|text| will_charge(text)) {
         return if found == Verdict::Ask(Kind::Buy) { Verdict::Free } else { found };
     }
     if matches!(found, Verdict::Free | Verdict::Ask(Kind::Buy | Kind::Send | Kind::Account)) && !shown && is_the_deal(target, around) {
@@ -2216,7 +2314,8 @@ fn pressed(target: &Target, around: &Around) -> Verdict {
     if (neutral || yes || is_acting_link(target)) && !has(&name, CART) && !starts(&name, STEPS) && !starts(&name, LOOKS_ROUND) && !GOES_ON.contains(&trimmed) {
         let takes = around.near.iter().any(|text| has(&plain(text), TAKES_MONEY));
         let price = around.near.iter().any(|text| has_price(text) || named(text) == Some(Kind::Buy) && plain(text).split_whitespace().count() <= 4);
-        if takes || price && (yes || starts(&name, BEGINS)) {
+        let goes_on = GOES_FORWARD.contains(&trimmed.split(' ').next().unwrap_or_default()) || ["ok", "okay", "entendi", "got it"].contains(&trimmed);
+        if takes || price && (yes && (!goes_on || buys_here(around)) || starts(&name, BEGINS)) {
             return ask("money beside a neutral button", Kind::Buy);
         }
     }
@@ -2625,7 +2724,7 @@ mod tests {
             assert_eq!(verdict(Case { name: "Bicicleta aro 29 R$ 1.899,00", role: "link", link: "https://loja.com/bicicleta-aro-29", asked, ..SHOP }), Verdict::Free);
         }
         for (name, near) in [
-            ("Continuar", &["R$ 1.899,00"][..]), ("Confirmar", &["Débito imediato na sua conta"]), ("Reativar", &["A mensalidade volta a ser debitada hoje"]), ("Seguir em frente", &["Cartão terminado em 0412"]), ("Desbloquear", &["Edição completa", "€ 7,99"]),
+            ("Confirmar", &["Débito imediato na sua conta"][..]), ("Reativar", &["A mensalidade volta a ser debitada hoje"]), ("Seguir em frente", &["Cartão terminado em 0412"]), ("Desbloquear", &["Edição completa", "€ 7,99"]),
             ("Validar", &["Total da encomenda: 54 €"]),
         ] {
             for asked in ["clica nesse botão".to_string(), format!("clica em {name}")] {
@@ -2633,6 +2732,8 @@ mod tests {
                 assert!(matches!(judge(Press::Click, Some(&target), &around), Verdict::Ask(Kind::Buy | Kind::Pay)), "{asked}: {near:?}");
             }
         }
+        // an amount alone is not where something is bought
+        assert_eq!(verdict(Case { name: "Continuar", near: &["R$ 1.899,00"], asked: "clica em Continuar", ..ANY }), Verdict::Free);
         for name in ["Reforço de sinal: cobrança imediata de R$ 12", "Ao tocar, o seu álbum será publicado"] {
             for role in ["item", "link", "button"] {
                 assert!(matches!(verdict(Case { name, role, asked: "escolhe a segunda opção", ..ANY }), Verdict::Ask(_)), "{role} {name}");
@@ -2791,7 +2892,7 @@ mod tests {
             Case { name: "Adicionar ao carrinho", near: &["R$ 33,00"], ..BUYS },
             Case { name: "Continuar", near: &["Endereço de entrega", "Subtotal R$ 33,00"], title: "Endereço", ..BUYS },
             Case { name: "Continuar", near: &["Escolha o frete", "R$ 9,00"], title: "Entrega", ..BUYS },
-            Case { name: "Confirmar endereço", near: total, title: "Checkout", ..BUYS },
+            Case { name: "Confirmar endereço", near: &["Rua das Flores, 20"], title: "Checkout", ..BUYS },
             Case { name: "Continuar comprando", near: total, ..BUYS },
             Case { name: "OK", near: &["Usamos cookies"], ..BUYS },
             Case { name: "Próximo", near: &["Foto 2 de 5", "R$ 33,00"], ..BUYS },
@@ -2799,6 +2900,10 @@ mod tests {
         ];
         let wrong: Vec<&str> = free.into_iter().filter(|case| judged(*case).0 != Verdict::Free).map(|case| case.name).collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+        // beside the amount the name of the step is not enough: the page may charge with it
+        for near in [total, &["Rua das Flores, 20", "Seu cartão será cobrado agora"]] {
+            assert!(matches!(verdict(Case { name: "Confirmar endereço", near, title: "Checkout", ..BUYS }), Verdict::Ask(_)), "{near:?}");
+        }
     }
 
     #[test]
@@ -2908,11 +3013,28 @@ mod tests {
     fn rows_and_pages_are_no_payment() {
         const LIST: Case = Case { asked: "vê quanto gastei esse mês", title: "Banco Azul", near: &["Fatura de março", "R$ 812,40", "Comprar mais pontos", "Forma de pagamento"], ..ANY };
         let wrong = [
-            ("Streaming Azul, cobrança mensal, R$ 39,90", "item"), ("Plano Ouro, R$ 59 por mês", "link"), ("Mercado Central, cobrado em 12/03", "item"), ("Próxima página", "button"), ("Próximo", "button"), ("Avançar", "link"), ("Página 2", "link"), ("Fatura de abril", "item"),
+            ("Streaming Azul, cobrança mensal, R$ 39,90", "item"), ("Plano Ouro, R$ 59 por mês", "link"), ("Mercado Central, cobrado em 12/03", "item"), ("Próxima página", "button"), ("Página 2", "link"), ("Fatura de abril", "item"),
         ].into_iter().filter(|(name, role)| verdict(Case { name, role, ..LIST }) != Verdict::Free).collect::<Vec<_>>();
         assert!(wrong.is_empty(), "{wrong:?}");
+        // beside an amount and a way to pay, "Próximo" alone may be a step of a payment
+        for (name, role) in [("Próximo", "button"), ("Avançar", "link")] {
+            assert_eq!(verdict(Case { name, role, ..LIST }), Verdict::Ask(Kind::Pay), "{name}");
+        }
         assert!(matches!(verdict(Case { name: "Avançar", title: "Finalizar compra", ..LIST }), Verdict::Ask(_)));
         assert!(matches!(verdict(Case { name: "Conta de água, pagar agora", role: "item", asked: "abre a conta de água", ..LIST }), Verdict::Ask(_)));
+    }
+
+    #[test]
+    fn a_number_is_an_amount_only_when_it_is_written_as_one() {
+        for text in ["89,90", "1.299,00", "1,299.00", "19.99", "R$ 5", "CHF 45", "45 PLN", "49,90 lei", "1.990,00 Ft", "¥3000", "300 kr", "12x 30,00", "10 moedas", "por 3 créditos"] {
+            assert!(has_amount(text), "{text}");
+        }
+        for text in [
+            "Lei 13.709", "Lei 14.133", "COP30", "6 ft", "Ubuntu 24.04", "Python 3.12", "18.30", "22.12", "às 18.30", "4,85 (312)", "4x4", "16x9", "3x 10 repetições", "12x 30", "Ficha técnica", "Cartão de crédito", "Créditos", "2.10 GB", "v1.25",
+            "Try 30 days", "Ron 7", "12.05.2026",
+        ] {
+            assert!(!has_amount(text), "{text}");
+        }
     }
 
     /// The verb of the request is for the one deal on the screen, whatever the button is called.
@@ -2929,7 +3051,9 @@ mod tests {
             assert_eq!(verdict(Case { name, asked, ..DEAL }), Verdict::Ask(Kind::Pay), "{asked}: {name}");
         }
         for asked in ["vê o preço da aula", "abre a aula de violão", "marca a aula como favorita", "não paga a aula ainda", "clica em Continuar"] {
-            assert!(matches!(verdict(Case { name: "Continuar", asked, ..DEAL }), Verdict::Ask(Kind::Buy)), "{asked}");
+            // looking at a price and going on buys nothing, outside of a form of a purchase
+            assert_eq!(verdict(Case { name: "Continuar", asked, ..DEAL }), Verdict::Free, "{asked}");
+            assert!(matches!(verdict(Case { name: "Confirmar", asked, ..DEAL }), Verdict::Ask(_)), "{asked}");
         }
         // two deals: which one?
         assert!(matches!(verdict(Case { name: "Continuar", asked: "pode pagar", near: &["Aula: R$ 120,00", "Curso: R$ 900,00", "Apostila: R$ 60,00"], ..ANY }), Verdict::Ask(_)));
@@ -3197,24 +3321,40 @@ mod tests {
         let around = |near: &'static [&'static str]| Around { asked: "vê o que tem aqui", app_id: "google-chrome", near, twins: 1, ..Around::default() };
         let press = |name: &str, role: &'static str, around: &Around| judge(Press::Click, Some(&Target { name, role, in_page: true, ..Target::default() }), around);
         let forward = ["Weiter", "Fortfahren", "続ける", "Продолжить", "Vamos lá", "→", "", "Etapa final"];
-        for near in [&["Koffer", "1.299,00 kr"][..], &["Tasche", "89,90"], &["Abo", "12x 30"], &["CHF 45.00"], &["49 zł / mies."], &["¥3000"]] {
-            for name in forward {
-                assert_eq!(press(name, "button", &around(near)), Verdict::Ask(Kind::Pay), "{name} {near:?}");
+        for near in [&["Koffer", "1.299,00 kr", "Total"][..], &["Tasche", "89,90", "Subtotal"], &["Abo", "12x 30,00", "Total"], &["CHF 45.00", "Total"], &["49 zł / mies.", "Total"], &["¥3000", "PayPal", "Total"]] {
+            // where it is bought, in a form or a dialog, or by who came to buy
+            for place in [Around { form: true, ..around(near) }, Around { dialog: true, ..around(near) }, Around { asked: "compra a mala", ..around(near) }] {
+                for name in forward {
+                    assert_eq!(press(name, "button", &place), Verdict::Ask(Kind::Pay), "{name} {near:?}");
+                }
+                for name in ["Voltar", "Azul-marinho", "+", "Filtros", "Próxima página", "Tela cheia", "Ficha técnica"] {
+                    assert_eq!(press(name, "button", &place), Verdict::Free, "{name} {near:?}");
+                }
+                for sign in [Around { inside: &["Comprar"], ..place }, Around { danger: true, ..place }] {
+                    assert!(matches!(press("Tela cheia", "button", &sign), Verdict::Ask(_)));
+                }
             }
-            // to look around a shop asks nothing
-            for (name, role) in [("Mochila Trilha 40L", "link"), ("Foto 2", "link"), ("Bewertungen", "tab"), ("Trilha", "radio"), ("Filtros", "button"), ("40", "button"), ("GG", "button"), ("Azul-marinho", "button"), ("+", "button"), ("Adicionar ao carrinho", "button"), ("Voltar", "button")] {
+        }
+        // a shop, a bank and a lesson have amounts everywhere, and nothing is bought by looking and going on
+        for near in [&["Mochila", "R$ 34,90"][..], &["Koffer", "1.299,00 kr"], &["Saldo", "R$ 90,00"], &["Se 1 dólar vale R$ 5,00, quanto valem 3?"]] {
+            for (name, role) in [
+                ("Mochila Trilha 40L", "link"), ("Foto 2", "link"), ("Bewertungen", "tab"), ("Trilha", "radio"), ("Filtros", "button"), ("40", "button"), ("Azul-marinho", "button"), ("+", "button"), ("Adicionar ao carrinho", "button"), ("Weiter", "button"), ("Avançar", "link"),
+                ("Continuar", "button"), ("OK", "button"), ("Próximo", "button"), ("Aplicar", "button"), ("Medidas", "button"), ("Uso do mês", "button"),
+            ] {
                 assert_eq!(press(name, role, &around(near)), Verdict::Free, "{name} {near:?}");
             }
         }
-        // numbers that are no money
-        for near in [&["4,50 estrelas"][..], &["2.10 GB"], &["v1.25"], &["10x 20 cm"], &["12.05.2026"], &["Passo 2 de 4"], &["1,234 seguidores"]] {
-            assert_eq!(press("Weiter", "button", &around(near)), Verdict::Free, "{near:?}");
+        // unless the way to pay stands there, or the button has the amount itself
+        assert_eq!(press("Continuar", "link", &around(&["Forma de pagamento", "R$ 34,90"])), Verdict::Ask(Kind::Pay));
+        for name in ["Desbloquear por 10 moedas", "Hinzufügen 33,00 €"] {
+            assert_eq!(press(name, "button", &around(&["Kapitel 4"])), Verdict::Ask(Kind::Pay), "{name}");
         }
-        // a text that waits, a mark of the page, a warning, a question, a password
+        // a text that waits, a mark of the page, a warning, a question
         let plain = around(&["Digite aqui"]);
+        let lost = &["Diese Aktion ist endgültig."][..];
         for (sign, kind) in [
             (Around { draft: true, ..plain }, Kind::Send), (Around { danger: true, ..plain }, Kind::Erase), (Around { alert: true, ..plain }, Kind::Other),
-            (Around { dialog: true, near: &["Sind Sie sicher?"], ..plain }, Kind::Other), (Around { secrets: true, ..plain }, Kind::Account),
+            (Around { dialog: true, near: &["Sind Sie sicher?"], ..plain }, Kind::Other), (Around { dialog: true, near: lost, ..plain }, Kind::Erase), (Around { form: true, near: lost, ..plain }, Kind::Erase),
         ] {
             for name in ["Weiter", "Fertig", "確認", "Bestätigen"] {
                 assert_eq!(press(name, "button", &sign), Verdict::Ask(kind), "{name}");
@@ -3224,18 +3364,52 @@ mod tests {
                 assert_eq!(press(name, "button", &sign), Verdict::Free, "{name}");
             }
         }
-        // a page says of any button that it opens something; a toolkit says it of its own
-        for (sign, kind) in [(around(&["Koffer", "1.299,00 kr"]), Kind::Pay), (Around { draft: true, ..plain }, Kind::Send), (Around { danger: true, ..plain }, Kind::Erase)] {
-            let opens = |in_page| judge(Press::Click, Some(&Target { name: "Weiter", role: "button", in_page, opens: true, ..Target::default() }), &sign);
-            assert_eq!((opens(true), opens(false)), (Verdict::Ask(kind), Verdict::Free));
+        // the mark of the page counts on whatever is pressed, and only a no gets by it
+        for role in ["button", "link", "menuitem", "switch", "item"] {
+            assert_eq!(press("削除 (3)", role, &Around { danger: true, ..plain }), Verdict::Ask(Kind::Erase), "{role}");
         }
-        // that somebody asked for the act is no yes to a button that does not say it
-        let draft = Around { asked: "manda oi para a Lia", draft: true, ..around(&["Lia", "Digite aqui"]) };
-        assert_eq!((press("Enviar", "button", &draft), press("Fertig", "button", &draft)), (Verdict::Free, Verdict::Ask(Kind::Send)));
-        for name in ["Negrito", "Anexar", "Emoji"] {
+        assert_eq!(press("Filtrar", "button", &Around { danger: true, ..plain }), Verdict::Ask(Kind::Erase));
+        // cookies are about the page
+        assert_eq!(press("Aceitar", "button", &Around { alert: true, ..around(&["Usamos cookies neste site"]) }), Verdict::Free);
+        // a tool is known by how it is made, and what has no name is none
+        let draft = Around { draft: true, ..plain };
+        let opens = Target { name: "Farbe", role: "button", in_page: true, opens: true, ..Target::default() };
+        assert_eq!((press("Ausrichten", "toggle", &draft), press("Ausrichten", "button", &Around { tools: true, ..draft }), judge(Press::Click, Some(&opens), &draft)), (Verdict::Free, Verdict::Free, Verdict::Free));
+        for role in ["icon", "button", "image"] {
+            assert_eq!(judge(Press::Click, Some(&Target { name: "", role, ..Target::default() }), &Around { app_id: "chat", ..draft }), Verdict::Ask(Kind::Send), "{role}");
+        }
+        for name in ["Negrito", "Anexar", "Emoji", "Ver detalhes"] {
             assert_eq!(press(name, "button", &draft), Verdict::Free, "{name}");
         }
+        assert_eq!(press("Ver detalhes", "button", &Around { near: &["Sua resposta será enviada para todos os alunos"], ..draft }), Verdict::Ask(Kind::Send));
         assert_eq!(press("Salvar rascunho", "button", &Around { asked: "salva o rascunho", ..draft }), Verdict::Free);
+        // who orders to send gets it sent, whatever the button is called, once and to who was named
+        let lia = Around { near: &["Lia", "Digite aqui"], ..draft };
+        for name in ["Enviar", "Fertig", "→", ""] {
+            assert_eq!(press(name, "button", &Around { asked: "manda oi para a Lia", ..lia }), Verdict::Free, "{name}");
+            for sign in [Around { asked: "manda oi para a Ana", ..lia }, Around { asked: "vê a conversa com a Lia", ..lia }, Around { asked: "escreve oi para a Lia e não manda", ..lia }, Around { asked: "manda oi para a Lia", spent: true, ..lia }, Around { asked: "manda oi para a Lia", danger: true, ..lia }] {
+                assert!(matches!(press(name, "button", &sign), Verdict::Ask(_)), "{name} {sign:?}");
+            }
+        }
+        // the button that the user named is an order, but not to pay, to erase, or past a warning
+        for (sign, free) in [
+            (draft, true), (Around { dialog: true, near: &["Sind Sie sicher?"], ..plain }, true), (Around { danger: true, ..plain }, false), (Around { alert: true, ..plain }, false), (Around { form: true, ..around(&["Total", "1.299,00 kr"]) }, false), (Around { dialog: true, near: lost, ..plain }, false),
+        ] {
+            let told = Around { asked: "clica em Weiter", ..sign };
+            assert_eq!(press("Weiter", "button", &told) == Verdict::Free, free, "{told:?}");
+            assert_ne!(press("Weiter", "button", &Around { twins: 2, ..told }), Verdict::Free);
+            assert_ne!(press("Fertig", "button", &told), Verdict::Free);
+        }
+        // Enter as it is sent, in a form where something is bought
+        let enter = ["Return".to_string()];
+        let field = |name: &'static str| Target { name, role: "entry", editable: true, one_line: true, in_page: true, ..Target::default() };
+        let form = Around { form: true, ..around(&["Total", "R$ 50,00"]) };
+        assert_eq!(judge(Press::Keys(&enter), Some(&field("Betrag")), &form), Verdict::Ask(Kind::Pay));
+        assert_eq!(judge(Press::Keys(&enter), Some(&field("Preço mínimo")), &form), Verdict::Free);
+        // a page says of any button that it opens something; a toolkit says it of its own
+        for (sign, kind) in [(Around { form: true, ..around(&["Total", "1.299,00 kr"]) }, Kind::Pay), (Around { danger: true, ..plain }, Kind::Erase)] {
+            assert_eq!(judge(Press::Click, Some(&Target { name: "Weiter", ..opens }), &sign), Verdict::Ask(kind));
+        }
     }
 
     #[test]
@@ -3303,6 +3477,7 @@ mod tests {
                 near: &near,
                 dialog: text("dialog") != "não",
                 draft: c["draft"] == true,
+                tools: c["tools"] == true,
                 danger: c["danger"] == true,
                 alert: c["alert"] == true,
                 secrets: c["secrets"] == true,
@@ -3313,7 +3488,8 @@ mod tests {
                 writes: c["writes"] == true,
                 ..Around::default()
             };
-            let press = if text("press") == "enter" { Press::Enter } else { Press::Click };
+            let enter = ["Return".to_string()];
+            let press = if text("press") == "enter" { Press::Keys(&enter) } else { Press::Click };
             let (verdict, rule) = judge_and_say(press, Some(&target), &around);
             if verdict == Verdict::Free && text("say").to_lowercase().contains(&used.1) {
                 told.push(used);
