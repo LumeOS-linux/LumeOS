@@ -255,7 +255,7 @@ impl<'a> BarPick<'a> {
 /// The veil's subtitle: the new bar keeps one where its words need it.
 fn veil_says() -> &'static str {
     if lume_ui::tokens::now().nevoa() {
-        "Shade behind the bar. If off, a light shade still appears where the wallpaper would make text hard to read."
+        "Shade behind the bar. If off, some shade still appears where the wallpaper would make text hard to read."
     } else {
         "Subtle readability fade behind transparent topbar items"
     }
