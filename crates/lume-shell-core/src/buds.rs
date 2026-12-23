@@ -409,6 +409,9 @@ fn bt_cmd_from_settings() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// What the card says; the helper's own words go to the log.
+const SWAP_FAILED: &str = "The swap failed";
+
 async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
     let cmd_vec = bt_cmd_from_settings();
     let Some((prog, base)) = cmd_vec.split_first() else {
@@ -487,14 +490,6 @@ async fn sleep_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
-    }
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
     }
 }
 
@@ -983,8 +978,8 @@ async fn run_service(
                 bring_task = None;
                 state.bringing = false;
                 if res["ok"].as_bool() != Some(true) {
-                    let err = res["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("the swap failed");
-                    state.bring_error = capitalize_first(err);
+                    log::warn!("buds: the swap failed: {}", res["error"].as_str().unwrap_or("no reason given"));
+                    state.bring_error = SWAP_FAILED.into();
                     publish_state(&state);
                     start_locate(&mut state, &mut locate_task, false);
                 } else {
