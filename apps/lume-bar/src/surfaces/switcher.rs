@@ -783,14 +783,15 @@ impl Switcher {
         self.unlight();
     }
 
-    /// Which window has the first place of the card, where the choice moves
-    /// the windows from place to place: always on the strip, that keeps it in
-    /// the middle, and on a list too long to show whole.
-    fn slots(&self) -> usize {
+    /// What says which window is in which place of the card, where the choice
+    /// moves them: on the strip, that keeps it in the middle and goes round
+    /// (the count too), and on a list too long to show whole.
+    fn slots(&self) -> (usize, usize) {
+        let count = self.entries.len();
         match self.active_style() {
-            SwitcherStyle::CoverStrip => self.selected,
-            SwitcherStyle::SpotlightList => SpotlightGeo::first(self.entries.len(), self.selected),
-            SwitcherStyle::TahoeCards | SwitcherStyle::MacosIcons => 0,
+            SwitcherStyle::CoverStrip => (self.selected, count),
+            SwitcherStyle::SpotlightList => (SpotlightGeo::first(count, self.selected), 0),
+            SwitcherStyle::TahoeCards | SwitcherStyle::MacosIcons => (0, 0),
         }
     }
 
@@ -2029,6 +2030,14 @@ pub(super) mod tests {
         };
         assert_eq!(after(SwitcherStyle::CoverStrip, 6, 1, 2), (None, 4));
         assert_eq!(after(SwitcherStyle::SpotlightList, 13, 4, 6), (None, 7));
+        // One less, and the strip's ends show others with the same one chosen.
+        let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+        slot.surface = Switcher { entries: vec![an_entry(); 6], active: true, shown: true, ..Default::default() };
+        slot.surface.profile.style = SwitcherStyle::CoverStrip;
+        for m in [Msg::HoverEntry(4), to(50.0), Msg::CloseWindow(5), to(60.0), to(70.0)] {
+            let _ = slot.update(m, &shared);
+        }
+        assert_eq!((slot.surface.hovered, slot.surface.selected), (None, 0));
         // Where they keep their places it lights the one it rested on, and
         // leaves the choice to the keys.
         assert_eq!(after(SwitcherStyle::SpotlightList, 6, 1, 2), (Some(2), 4));
