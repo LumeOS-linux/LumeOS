@@ -310,8 +310,9 @@ impl Draw<'_> {
 
         let cell = at(row, col);
         self.outlined(cell, t.radius, Some(p.control.chosen), (t.parts_line_w, p.accent));
-        self.wire(cell, t.radius, t.parts_line_w, Side::In);
         self.lines(cell, (SUBGRID_KEYS.len(), SUBGRID_KEYS[0].len()), t.parts_line_w, p.accent);
+        // Over those, which would cut it where they meet the edge.
+        self.wire(cell, t.radius, t.parts_line_w, Side::In);
         let part = Size::new(cell.width / SUBGRID_KEYS[0].len() as f32, cell.height / SUBGRID_KEYS.len() as f32);
         for (r, keys) in SUBGRID_KEYS.iter().enumerate() {
             for (c, key) in keys.iter().enumerate() {
@@ -460,10 +461,11 @@ mod tests {
         assert_eq!(size.height, tokens::now().hint.bar_h + room.top + room.bottom);
     }
 
-    /// Over a white window and over a black one, a picked cell's veil on it or not: the line or its
-    /// wire at 3:1, in both themes, in the factory's accent and in one that was picked.
+    /// The line and its wire at 4.5:1 on each other, which is what is seen over a colour between the
+    /// two; over a white window and over a black one, a picked cell's veil on it or not, one of them
+    /// at 3:1. In both themes, in the factory's accent and in one that was picked.
     #[test]
-    fn a_line_or_its_wire_is_seen_over_anything() {
+    fn a_line_and_its_wire_are_told_apart() {
         use lume_ui::palette::{contrast, over};
         if !on() {
             return;
@@ -473,6 +475,8 @@ mod tests {
             let own = Palette::new(dark, factory, 1.0);
             let picked = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
             for p in [own, picked] {
+                let apart = contrast(p.accent, p.control.on_accent);
+                assert!(apart >= 4.5, "dark {dark}, {:?}: {apart:.2}", p.accent);
                 for window in [Color::WHITE, Color::BLACK] {
                     let veil = p.control.chosen;
                     for under in [window, over(window, veil, veil.a)] {
