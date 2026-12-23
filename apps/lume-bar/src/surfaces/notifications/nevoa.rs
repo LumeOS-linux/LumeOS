@@ -119,6 +119,17 @@ pub fn short(label: &str, card_w: f32, count: usize) -> String {
     cut(most)
 }
 
+/// Whether an app's name has room beside a title, for all of it or for a few
+/// letters: with less, only the dots of its ellipsis would be left.
+pub fn app_fits(title: &str, app: &str, time: &str, card_w: f32, chevron: bool) -> bool {
+    use lume_ui::text::Style;
+    const LETTERS: f32 = 44.0;
+    let wide = |s: &str, style: Style, font| lume_ui::text::width(s, font, style.size());
+    let beside = wide(time, Style::Subheadline, Style::Subheadline.font()) + 6.0 + if chevron { 16.0 + 6.0 } else { 0.0 };
+    let room = super::body_width(card_w) - beside - wide(title, Style::Headline, Style::Headline.font_emphasized()) - 4.0;
+    room >= wide(&format!("· {app}"), Style::Subheadline, Style::Subheadline.font()).min(lume_ui::text::px(LETTERS))
+}
+
 /// One of a card's actions.
 pub fn action<M: Clone + 'static>(look: &Look, label: String, kind: Kind, msg: Option<M>) -> Element<'static, M> {
     control::button(label, look.on_sheet()).kind(kind).size(Size::Small).strong().width(Length::Fill).on_press_maybe(msg).into()
@@ -280,6 +291,15 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Foot<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_apps_name_beside_a_long_title_is_left_out() {
+        let long = "Message 13: the list of boats that leave before noon";
+        assert!(app_fits("Marina", "WhatsApp", "now", 400.0, false));
+        assert!(app_fits("Ferry delayed", "Harbor Timetables and Tides Companion", "now", 400.0, true));
+        assert!(!app_fits(long, "Harbor", "now", 400.0, false));
+        assert!(app_fits(long, "Harbor", "now", 640.0, false));
+    }
 
     #[test]
     fn a_long_action_is_cut_where_its_button_ends() {

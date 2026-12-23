@@ -636,7 +636,9 @@ impl NotificationCenter {
         let mut cards: Vec<Element<'a, Msg>> = Vec::with_capacity(1 + older_limit);
         cards.push(lead_card);
         for n in members.iter().skip(1).take(older_limit) {
-            cards.push(self.card(n, 1, None, want, card_w, look, t));
+            // Closed, only its foot is seen: no piece of its buttons there.
+            let closed = kit::nevoa() && !want && spring.is_settled_collapsed() && !self.expanded_ids.contains(&n.id);
+            cards.push(if closed { pill::blank(n, look) } else { self.card(n, 1, None, want, card_w, look, t) });
         }
 
         rows.push(
