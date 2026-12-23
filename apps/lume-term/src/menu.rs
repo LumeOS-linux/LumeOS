@@ -38,11 +38,6 @@ const CARD_RIGHT_MARGIN: f32 = 12.0;
 /// pixel boundary at 1.0, 1.25, 1.5 and 2.0 scale, matching the in-window
 /// subpixel phase of the menu card.
 const SURF_TOP: i32 = 8;
-/// Transparent margin around the menu card inside its own `xdg_popup` surface
-/// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
-/// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
-/// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
-const SHADOW_PAD_R: f32 = CARD_RIGHT_MARGIN;
 
 fn menu_w() -> f32 {
     if nevoa::on() { nevoa::MENU_W } else { HOJE_W }
@@ -54,7 +49,18 @@ fn card_top() -> f32 {
 }
 
 fn shadow_pad_l() -> f32 {
-    if nevoa::on() { nevoa::MENU_PAD_L } else { 38.0 }
+    if nevoa::on() { nevoa::MENU_PAD_X } else { 38.0 }
+}
+
+/// At the card's right: up to the window's edge, and in the set `nevoa` as much
+/// as at its left, so that the shadow goes on over what is beside the window.
+fn shadow_pad_r() -> f32 {
+    if nevoa::on() { nevoa::MENU_PAD_X } else { CARD_RIGHT_MARGIN }
+}
+
+/// How far past the window's edge the popup's surface goes.
+fn past_window() -> i32 {
+    (shadow_pad_r() - CARD_RIGHT_MARGIN) as i32
 }
 
 fn shadow_pad_b() -> f32 {
@@ -65,8 +71,12 @@ fn max_pad_t() -> f32 {
     (card_top() + 1.0) - SURF_TOP as f32
 }
 
+/// Transparent margin around the menu card inside its own `xdg_popup` surface
+/// so the shadow (`blur_radius: 34`, `offset: (0, 14)`) and opening motion
+/// never clip. Width matches `38 + 250 + 12 = 300`, a multiple of 4 so
+/// physical widths are exact integers at 1.0, 1.25, 1.5 and 2.0 scale.
 fn surf_w() -> u32 {
-    (shadow_pad_l() + menu_w() + SHADOW_PAD_R) as u32
+    (shadow_pad_l() + menu_w() + shadow_pad_r()) as u32
 }
 
 /// `libcosmic`'s `ApplicationExt::view_main` wraps the window content in a
@@ -104,8 +114,11 @@ pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement
     // even so `surf_left * scale` lands on an exact physical pixel at 1.5x,
     // stopping before the compositor's focus border on unmaximized windows so
     // the card's shadow never overlaps the focus ring.
-    let surf_right = ((win_size.width.floor() as i32 - right_clip) & !1).max(surf_w() as i32);
-    let surf_left = surf_right - surf_w() as i32;
+    // Where the shadow goes past the window it goes over the ring too, and the
+    // surface is counted from the same edge.
+    let in_window = surf_w() as i32 - past_window();
+    let surf_left = ((win_size.width.floor() as i32 - right_clip) & !1).max(in_window) - in_window;
+    let surf_right = surf_left + surf_w() as i32;
     let card_left = (win_size.width - inset - CARD_RIGHT_MARGIN - menu_w()).max(surf_left as f32);
     let pad_l = (card_left - surf_left as f32).clamp(0.0, surf_w() as f32 - menu_w());
     let pad_r = (surf_w() as f32 - pad_l - menu_w()).max(0.0);
@@ -154,10 +167,11 @@ pub(crate) fn popup_positioner(
     SctkPositioner {
         size: Some((w, h)),
         size_limits: iced::Limits::NONE.min_width(wf).max_width(wf).min_height(hf).max_height(hf),
-        anchor_rect: Rectangle { x: place.surf_right, y: place.surf_top, width: 1, height: 1 },
+        // The anchor may not leave the window; the offset may.
+        anchor_rect: Rectangle { x: place.surf_right - past_window(), y: place.surf_top, width: 1, height: 1 },
         anchor: Anchor::TopLeft,
         gravity: Gravity::BottomLeft,
-        offset: (0, 0),
+        offset: (past_window(), 0),
         constraint_adjustment: 10,
         reactive: true,
     }
@@ -1546,9 +1560,16 @@ mod tests {
                     let surf_top = settings.positioner.anchor_rect.y + settings.positioner.offset.1;
                     let border_clip = focus_border_inset(maximized);
                     assert!(
-                        surf_right <= win_size.width as i32 - border_clip,
+                        surf_right <= win_size.width as i32 - border_clip + past_window(),
                         "win={win_size:?} max={maximized}: surf_right {surf_right} must stop before the {border_clip}px focus border"
                     );
+                    // On the edge itself in a maximized window, as it always was.
+                    let anchor = settings.positioner.anchor_rect;
+                    assert!(anchor.x <= win_size.width as i32, "the anchor {anchor:?} must not go past the window");
+                    if nevoa::on() {
+                        let room = w as f32 - settings.input_zone.as_ref().unwrap()[0].x - menu_w();
+                        assert!((room - shadow_pad_l()).abs() <= 3.0, "the shadow has {room} px at the right, {} at the left", shadow_pad_l());
+                    }
                     assert_eq!(surf_left % 2, 0, "surface left {surf_left} must stay even for exact 1.5x alignment");
                     assert_eq!(surf_top % 4, 0, "surface top {surf_top} must be a multiple of 4");
                     assert!(surf_top >= 0, "popup top {surf_top} must stay inside the window");
@@ -1729,7 +1750,8 @@ mod tests {
                     assert_eq!(*id, popup_id);
                     let surf_right = positioner.anchor_rect.x + positioner.offset.0;
                     assert_eq!(
-                        surf_right, expected_right,
+                        surf_right,
+                        expected_right + past_window(),
                         "size={size:?} max={maximized}: repositioned popup right edge"
                     );
                 }
