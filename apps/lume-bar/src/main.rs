@@ -288,6 +288,7 @@ macro_rules! ctx {
             island_morph: $bar.surfaces.is_open("island").then(|| $bar.surfaces.island.surface.morph()),
             look: $bar.effective_bar_look(),
             off: $bar.off_ink(),
+            mark: $bar.backing().map_or($bar.look.accent, |b| b.mark($bar.look.accent)),
             least: $bar.backing().map_or(0.0, |b| b.text),
             base_look: $bar.look,
             config: $bar.config,
@@ -515,6 +516,7 @@ impl Bar {
                 // A pill with a plate of its own (what plays, a recording) is
                 // on the bar's: the theme's could be as light as the ink.
                 (l.pill, l.hover) = (b.ws_on, b.hover);
+                l.danger = b.mark(l.danger);
                 let bar = if white { &mut l.bar.dark } else { &mut l.bar.light };
                 (bar.on, bar.hover, bar.ws_on) = (b.on, b.hover, b.ws_on);
             }

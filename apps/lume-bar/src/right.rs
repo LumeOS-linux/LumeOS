@@ -201,7 +201,7 @@ impl Topbar {
             let title = crate::surfaces::island::truncate_chars(raw, 18);
             let look = s.look;
             let content: Element<'a, Msg> = row![
-                sym("music_note", 12.0, if p.playing { look.accent } else { look.fg }),
+                sym("music_note", 12.0, if p.playing { s.mark } else { look.fg }),
                 label(title, look.fg),
             ]
             .spacing(5)
@@ -634,7 +634,7 @@ impl Topbar {
     fn cast_segment<'a>(&'a self, s: &Ctx<'a>) -> Option<Element<'a, Msg>> {
         let (reveal, present) = self.presence_cast()?;
         Some(reveal_box(
-            f7("rectangle_fill_on_rectangle_fill", 16.0, s.look.accent),
+            f7("rectangle_fill_on_rectangle_fill", 16.0, s.mark),
             reveal,
             0.0,
             15.0,
@@ -647,7 +647,7 @@ impl Topbar {
     fn transcribing_pill<'a>(&'a self, s: &Ctx<'a>) -> Element<'a, Msg> {
         let look = s.look;
         let c = row![
-            f7("cloud_upload_fill", 17.0, look.accent),
+            f7("cloud_upload_fill", 17.0, s.mark),
             text("Transcribing…")
                 .size(lume_ui::text::px(crate::FONT_PX))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)

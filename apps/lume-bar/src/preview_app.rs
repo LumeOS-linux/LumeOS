@@ -126,6 +126,7 @@ impl Preview {
             island_morph: None,
             look: self.look,
             off: self.look.fg_subtle,
+            mark: self.look.accent,
             least: 0.0,
             base_look: self.look,
             config: crate::topbar::TopbarConfig::default(),

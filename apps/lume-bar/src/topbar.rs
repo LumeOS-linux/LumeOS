@@ -564,6 +564,8 @@ pub struct Ctx<'a> {
     pub look: Look,
     /// The ink of a sign on the bar that is off.
     pub off: Color,
+    /// The accent, as a sign on the bar is seen in it.
+    pub mark: Color,
     /// How faint a text on the bar can be (`kit::no_fainter`); 0 but over the
     /// wallpaper, in the new look.
     pub least: f32,
@@ -3790,6 +3792,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Reveal<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The island's pill is a sheet of its own, in the theme's ink: the plates
+    /// and the inks of what is right on the bar (`Ctx::look`) are not its.
+    #[test]
+    fn the_island_s_pill_takes_nothing_of_the_bar_s_look() {
+        let code = include_str!("topbar.rs");
+        let pill = code.split("\n    fn dynamic_island<'a>").nth(1).and_then(|c| c.split("\n    }\n").next()).unwrap();
+        assert!(pill.contains("let pill_look = s.base_look;"));
+        for of_the_bar in ["s.look", "s.off", "s.mark", "s.least"] {
+            assert!(!pill.contains(of_the_bar), "{of_the_bar}");
+        }
+    }
 
     /// One build of the pill: what plays, whether anything else is to show,
     /// and what the bar then shows (the order of `dynamic_island`: a

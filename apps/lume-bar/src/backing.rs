@@ -15,7 +15,8 @@ use lume_ui::tokens::{self, Pair};
 /// The least contrast of the bar's text.
 pub const READS: f64 = 4.5;
 
-/// And of a sign that is fainter for being off.
+/// And of a sign that is fainter for being off, or that says something by its
+/// colour.
 pub const SEEN: f64 = 3.0;
 
 /// The veil's gradient, as drawn: where, down the layer, and how much of it
@@ -166,6 +167,23 @@ pub struct Backing {
     /// (`kit::no_fainter`).
     pub text: f32,
     pub sign: f32,
+    /// The ink, and what is under the text at both ends of the wallpaper.
+    ink: Color,
+    under: [Color; 2],
+}
+
+impl Backing {
+    /// `color` as it is seen on the bar, on its plates too: as little nearer
+    /// the ink as that takes.
+    pub fn mark(&self, color: Color) -> Color {
+        let clear = Color { a: 0.0, ..self.ws_on };
+        let plates = [clear, self.on, self.hover, self.ws_on];
+        let seen = |c: Color| {
+            let on = |g: Color, p: Color| mix(g, Color { a: 1.0, ..p }, p.a);
+            self.under.iter().all(|g| plates.iter().all(|p| contrast(c, on(*g, *p)) >= SEEN))
+        };
+        Color { a: color.a, ..mix(color, self.ink, least(|t| seen(mix(color, self.ink, t)))) }
+    }
 }
 
 impl Ask {
@@ -204,6 +222,8 @@ impl Ask {
             ws_on: plate(c.ws_on),
             text: ink(READS),
             sign: ink(SEEN),
+            ink: c.ink,
+            under: ends,
         }
     }
 }
@@ -232,6 +252,13 @@ mod tests {
             {
                 let r = contrast(c.ink, ground);
                 assert!(r >= READS - 0.01, "{what}, {s:?}, {state}: {r:.2} with {b:?}");
+            }
+            let look = crate::Look::new(b.light, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+            for color in [look.danger, look.accent] {
+                for p in [Color { a: 0.0, ..b.on }, b.on, b.hover, b.ws_on] {
+                    let r = contrast(b.mark(color), on(p));
+                    assert!(r >= SEEN - 0.02, "{what}, {s:?}, {color:?}: {r:.2} with {b:?}");
+                }
             }
             let t = &tokens::now().bar;
             for (own, least, want) in [
