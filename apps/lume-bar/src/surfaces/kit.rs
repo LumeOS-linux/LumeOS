@@ -256,7 +256,7 @@ pub fn row_item<M: Clone + 'static>(
 /// The new look's popover row of one line (its last one, and what is chosen
 /// from a few): raised under the pointer, as a menu's.
 pub fn line_row<M: Clone + 'static>(look: &Look, name: String) -> LineRow<M> {
-    LineRow { look: *look, lead: None, name, detail: None, checked: false, on_press: None }
+    LineRow { look: *look, lead: None, name, detail: None, trailing: None, checked: false, on_press: None }
 }
 
 /// See [`line_row`]. Without a message to send it is off.
@@ -265,6 +265,7 @@ pub struct LineRow<M> {
     lead: Option<Element<'static, M>>,
     name: String,
     detail: Option<String>,
+    trailing: Option<Element<'static, M>>,
     checked: bool,
     on_press: Option<M>,
 }
@@ -279,6 +280,12 @@ impl<M: Clone + 'static> LineRow<M> {
     /// What it says at its end.
     pub fn detail(mut self, s: impl Into<String>) -> Self {
         self.detail = Some(s.into());
+        self
+    }
+
+    /// What is at its end, after what it says there.
+    pub fn trailing(mut self, e: impl Into<Element<'static, M>>) -> Self {
+        self.trailing = Some(e.into());
         self
     }
 
@@ -307,6 +314,7 @@ impl<M: Clone + 'static> LineRow<M> {
             let s = lume_ui::text::styled(s, TextStyle::Callout, false).wrapping(wrapping);
             items.push(s.class(cosmic::style::Text::Color(look.fg_subtle)).into());
         }
+        items.extend(self.trailing);
         if self.checked {
             items.push(icon("checkmark_alt", 13.5, look.accent));
         }
