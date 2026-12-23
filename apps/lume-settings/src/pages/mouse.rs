@@ -18,7 +18,7 @@ use super::Ctx;
 use super::free_pointer::FreeTuning;
 use crate::look::Look;
 use crate::widgets::{
-    CARD_PAD_H, RADIUS_GROUP, ROW_MIN_H, ROW_PAD, card, card_flush, group, hover_bg, page, row,
+    CARD_PAD_H, RADIUS_GROUP, card, card_flush, group, hover_bg, page, row,
     row_hover_color, slider, switch_row, text,
 };
 use lume_settings_core::hypr_input::{self as hi, ACCEL_PROFILES, ACCEL_PROFILE_LABELS, MouseState};
@@ -349,7 +349,7 @@ impl Page {
         };
         let chevron = text::<Msg>("›", 18.0, look.fg_subtle, Weight::Normal);
         let focus_row_inner = widget::row::with_children(vec![
-            widget::Space::new().width(0).height(ROW_MIN_H - 2.0 * ROW_PAD).into(),
+            crate::widgets::row_strut(),
             widget::container(row("Window hover focus & raise", Some(focus_summary.into()), chevron, look))
                 .width(Length::Fill)
                 .into(),
@@ -357,7 +357,7 @@ impl Page {
         .align_y(Alignment::Center);
         let focus_card = card_flush(
             widget::mouse_area(hover_bg(
-                widget::container(focus_row_inner).padding([ROW_PAD, CARD_PAD_H]).width(Length::Fill),
+                widget::container(focus_row_inner).padding([crate::widgets::row_pad(), CARD_PAD_H]).width(Length::Fill),
                 row_hover_color(look),
                 RADIUS_GROUP,
             ))
