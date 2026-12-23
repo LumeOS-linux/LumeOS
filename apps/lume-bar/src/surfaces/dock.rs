@@ -39,7 +39,7 @@ use cosmic::iced::widget::{image, pin, stack, svg};
 use cosmic::iced::{Border, Color, ContentFit, Event, Length, Point, Rectangle, Shadow, Size, Vector, touch};
 use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::capture::{Capturer, Frame};
-use lume_shell_core::dock::{self as core, App, Click, Layout};
+use lume_shell_core::dock::{self as core, App, Click, Layout, plate_dot_room as dot_room};
 use lume_shell_core::notifications::apps::Index;
 use lume_shell_core::{desks, hypr, icons, overview};
 use lume_ui::anim::ease;
@@ -60,9 +60,6 @@ const STRIP: f32 = 4.0;
 /// window previews need extra headroom above the plate.
 const MIN_LAYER_H: f32 = 460.0;
 
-/// Over the icons, and under them (the running dot's room): with the icon,
-/// a plate 1.64 icons high, as the owner's macOS reference (21/12).
-const DOT_ROOM: f32 = core::PLATE_DOT_ROOM;
 const DOT: f32 = 3.0;
 const DOT_GAP: f32 = 3.0;
 const MAX_DOTS: usize = 4;
@@ -565,7 +562,7 @@ impl Dock {
     /// past the plate's top. The same through a hover and on every output; what
     /// the layer keeps room for, and what the peek card and the menus keep off.
     fn reach(&self) -> f32 {
-        self.plate_h().max(DOT_ROOM + self.icon_size() * (1.0 + self.magnify_scale()))
+        self.plate_h().max(dot_room() + self.icon_size() * (1.0 + self.magnify_scale()))
     }
 
     fn thumb_h(&self) -> f32 {
@@ -758,9 +755,9 @@ impl Dock {
     /// once it outgrows the room over it, as on macOS.
     fn icon_origin(&self, output: &str, slot: core::Slot) -> Point {
         match self.position(output) {
-            core::DockPosition::Bottom => Point::new(slot.x, self.layer_h() - BOTTOM - DOT_ROOM - slot.size),
-            core::DockPosition::Left => Point::new(BOTTOM + DOT_ROOM, slot.x),
-            core::DockPosition::Right => Point::new(self.sidebar_layer_w(output) - BOTTOM - DOT_ROOM - slot.size, slot.x),
+            core::DockPosition::Bottom => Point::new(slot.x, self.layer_h() - BOTTOM - dot_room() - slot.size),
+            core::DockPosition::Left => Point::new(BOTTOM + dot_room(), slot.x),
+            core::DockPosition::Right => Point::new(self.sidebar_layer_w(output) - BOTTOM - dot_room() - slot.size, slot.x),
         }
     }
 
@@ -784,7 +781,7 @@ impl Dock {
     /// How far the name's bubble is from the plate's bottom: tip_air off the
     /// fullest icon, the same wherever the pointer is.
     fn tip_off(&self) -> f32 {
-        DOT_ROOM + self.icon_size() * (1.0 + self.magnify_scale()) + shape().tip_air
+        dot_room() + self.icon_size() * (1.0 + self.magnify_scale()) + shape().tip_air
     }
 
     fn in_plate_band(&self, output: &str, p: Point) -> bool {
@@ -1335,7 +1332,7 @@ impl Dock {
         }
         let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") else { return };
         let groups = self.groups();
-        let edge_off = BOTTOM + DOT_ROOM + self.icon_size() * 0.5;
+        let edge_off = BOTTOM + dot_room() + self.icon_size() * 0.5;
         let mut buf = String::new();
         for m in &st.monitors {
             let (mw, mh) = m.logical_size();
@@ -2851,9 +2848,9 @@ impl Dock {
                     let main_pos = next;
                     next += long(w) + DOT_GAP;
                     let (dot_x, dot_y) = match pos {
-                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - DOT_ROOM + shape().dot_off),
-                        core::DockPosition::Left => (BOTTOM + DOT_ROOM - shape().dot_off - DOT, main_pos),
-                        core::DockPosition::Right => (layer_w - BOTTOM - DOT_ROOM + shape().dot_off, main_pos),
+                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - dot_room() + shape().dot_off),
+                        core::DockPosition::Left => (BOTTOM + dot_room() - shape().dot_off - DOT, main_pos),
+                        core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off, main_pos),
                     };
                     if core::minimized(w) {
                         layers.push(ring(dot_x, dot_y, DOT, look.fg_subtle));
@@ -2996,7 +2993,7 @@ impl Dock {
             };
             let slot = l.slots[i];
             let centre = slot.x + slot.size / 2.0;
-            // The fullest icon's top is DOT_ROOM + fullest over the plate's bottom, so the
+            // The fullest icon's top is the dots' room + fullest over the plate's bottom, so the
             // bubble is tip_air off that (tip_off).
             let off = self.tip_off();
             let side_h = TIP_H.max(ARROW_LONG);
@@ -4425,7 +4422,7 @@ mod tests {
         let mut up = Up::new("DP-1".into(), Glide::still(1.0));
         let near = |got: f32, want: f32, what: &str| assert!((got - want).abs() <= 1.0, "{what}: {got}, not {want}");
         let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
-        near(dock.plate_h(), 63.0, "the plate");
+        assert_eq!(dock.plate_h(), 63.0, "the plate");
         near(dock.plate_radius(), 20.0, "its corners");
         near(bottom(dock.menu_rect(&up.output, &dock.apps[0], 600.0)), 78.0, "the menu");
         up.peek = Some(("app0".into(), 600.0));
@@ -4451,7 +4448,7 @@ mod tests {
         up.glass = dock.glass_to(&up);
         // Two pixels around the bubble are the glass's.
         near(bottom(dock.name_rect(&up, 0)) + 2.0, 85.0, "the name");
-        assert_eq!((shape().dot_off, shape().dot_focused), (3.0, 12.0));
+        assert_eq!((dot_room(), shape().dot_off, shape().dot_focused), (13.0, 4.0, 12.0));
     }
 
     /// The glass is the plate's rounded region as it is drawn, and the plate
@@ -4747,7 +4744,7 @@ mod tests {
                 up.magnify = true;
                 let middle = rest.slots[n / 2];
                 let c = middle.x + middle.size / 2.0;
-                let row = (BOTTOM + DOT_ROOM + icon / 2.0).round();
+                let row = (BOTTOM + dot_room() + icon / 2.0).round();
                 up.pointer = Some(match position {
                     core::DockPosition::Bottom => Point::new(c, layer_h - row),
                     core::DockPosition::Left => Point::new(row, c),
@@ -4779,12 +4776,12 @@ mod tests {
                 let mut tallest = 0.0f32;
                 for s in &l.slots {
                     let o = dock.icon_origin(&up.output, *s);
-                    assert!((base(o, s.size) - (BOTTOM + DOT_ROOM)).abs() < 1e-3, "{at}: on the dots above the edge");
+                    assert!((base(o, s.size) - (BOTTOM + dot_room())).abs() < 1e-3, "{at}: on the dots above the edge");
                     tallest = tallest.max(reach(o, s.size));
                     let along = if position.is_vertical() { o.y } else { o.x };
                     assert_eq!(along, s.x);
                 }
-                assert!((tallest - (BOTTOM + DOT_ROOM + peak)).abs() < 1e-3);
+                assert!((tallest - (BOTTOM + dot_room() + peak)).abs() < 1e-3);
                 let plate_top = match position {
                     core::DockPosition::Bottom => far - top,
                     core::DockPosition::Left => top,
@@ -4969,7 +4966,7 @@ mod tests {
                 let s = dock.pixels("DP-1");
                 let flat = dock.layout("DP-1", None);
                 let side_w = dock.sidebar_layer_w("DP-1");
-                let row = (BOTTOM + DOT_ROOM + flat.icon / 2.0).round();
+                let row = (BOTTOM + dot_room() + flat.icon / 2.0).round();
                 let layer_h = dock.layer_h();
                 let at = |c: f32| match position {
                     core::DockPosition::Bottom => Point::new(c, layer_h - row),

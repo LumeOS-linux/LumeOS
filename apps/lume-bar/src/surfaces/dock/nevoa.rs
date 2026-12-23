@@ -22,12 +22,12 @@ pub(in crate::surfaces) fn on() -> bool {
 }
 
 pub(super) const SHAPE: Shape = Shape {
-    dot_off: 3.0,
+    dot_off: 4.0,
     dot_focused: 12.0,
     separator_inset: 0.18,
-    tip_air: 17.5,
-    menu_air: 10.5,
-    peek_air: 10.5,
+    tip_air: 16.5,
+    menu_air: 9.5,
+    peek_air: 9.5,
     head_gap: 10.0,
     foot_gap: 0.0,
 };
