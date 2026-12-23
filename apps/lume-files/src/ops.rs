@@ -1508,7 +1508,7 @@ fn format_item_modified(item: &Item) -> String {
         return String::new();
     };
     // In full: of two of last week, which is the newer is what is asked.
-    crate::dates::full(modified)
+    crate::dates::day_and_time(modified)
 }
 
 fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Element<'a, Message> {

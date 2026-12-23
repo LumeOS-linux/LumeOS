@@ -66,16 +66,30 @@ pub fn full(modified: SystemTime) -> String {
     full_in(lang(), DateTime::<Local>::from(modified).naive_local())
 }
 
+/// The local date and time without the weekday, to tell two files apart:
+/// `11 December 2026, 01:22` / `11 de dezembro de 2026, 01:22`.
+pub fn day_and_time(modified: SystemTime) -> String {
+    day_and_time_in(lang(), DateTime::<Local>::from(modified).naive_local())
+}
+
 fn hm(t: NaiveDateTime) -> String {
     format!("{:02}:{:02}", t.hour(), t.minute())
 }
 
 fn full_in(lang: Lang, t: NaiveDateTime) -> String {
     let wd = t.weekday().num_days_from_monday() as usize;
+    let day = match lang {
+        Lang::En => WEEKDAYS_EN[wd],
+        Lang::Pt => WEEKDAYS_PT[wd],
+    };
+    format!("{day}, {}", day_and_time_in(lang, t))
+}
+
+fn day_and_time_in(lang: Lang, t: NaiveDateTime) -> String {
     let m = t.month0() as usize;
     match lang {
-        Lang::En => format!("{}, {} {} {}, {}", WEEKDAYS_EN[wd], t.day(), MONTHS_EN[m], t.year(), hm(t)),
-        Lang::Pt => format!("{}, {} de {} de {}, {}", WEEKDAYS_PT[wd], t.day(), MONTHS_PT[m], t.year(), hm(t)),
+        Lang::En => format!("{} {} {}, {}", t.day(), MONTHS_EN[m], t.year(), hm(t)),
+        Lang::Pt => format!("{} de {} de {}, {}", t.day(), MONTHS_PT[m], t.year(), hm(t)),
     }
 }
 
@@ -202,6 +216,15 @@ mod tests {
         assert_eq!(pt(dt(2026, 12, 9, 23, 59, 0), now), "Há 2 dias");
         assert_eq!(relative_naive(dt(2026, 12, 5, 0, 0, 0), now), "6 days ago");
         assert_eq!(pt(dt(2026, 12, 12, 9, 0, 0), now), "Amanhã, 09:00");
+    }
+
+    #[test]
+    fn a_date_in_full_and_without_its_weekday() {
+        let t = dt(2026, 12, 11, 1, 22, 0);
+        assert_eq!(full_in(Lang::En, t), "Friday, 11 December 2026, 01:22");
+        assert_eq!(full_in(Lang::Pt, t), "sexta-feira, 11 de dezembro de 2026, 01:22");
+        assert_eq!(day_and_time_in(Lang::En, t), "11 December 2026, 01:22");
+        assert_eq!(day_and_time_in(Lang::Pt, t), "11 de dezembro de 2026, 01:22");
     }
 
     #[test]
