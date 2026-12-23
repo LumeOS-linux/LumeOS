@@ -8,6 +8,7 @@ use cosmic::iced::border::Radius;
 use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::{Background, Border, Color, Length, Shadow, Vector};
 use cosmic::widget::{self, container, text};
+use lume_ui::palette::Place;
 use lume_ui::shell::sheet::sheet;
 use lume_ui::text::{Style, Text};
 use lume_ui::{palette, tokens};
@@ -99,7 +100,7 @@ impl Skin {
     pub fn of(look: &Look) -> Skin {
         let drawn = kit::nevoa();
         // Nothing here is on glass.
-        Skin { look: if drawn { Look { glass: None, ..*look } } else { *look }, drawn }
+        Skin { look: if drawn { Look { place: Place::Solid, glass: None, ..*look } } else { *look }, drawn }
     }
 
     fn solid(&self) -> Color {
