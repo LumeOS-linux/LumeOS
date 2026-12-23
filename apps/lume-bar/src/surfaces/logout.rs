@@ -38,10 +38,15 @@ const BODY_H: f32 = LINES as f32 * BODY_LINE;
 const LINES: usize = 3;
 /// Two programs of two lines, and how many more there are.
 const LINES_MAX: usize = 5;
-/// The characters a line of the body has room for, with some to spare for wide ones.
+/// The characters a line of the body has room for, with some to spare for wide ones; and at most,
+/// as a larger text size leaves room for fewer.
 const LINE_CHARS: usize = 34;
+const LINE_CHARS_MAX: f32 = 40.0;
 /// How often it is read again while the card is open: a program may save meanwhile.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// So often in a row it asks again for something new, then it does as it is told: a program whose
+/// reason changes by itself would keep the user here for ever.
+const AGAIN_MAX: u8 = 2;
 /// Something more would be lost: a press so soon after was meant for what was there before.
 const READ_MIN: Duration = Duration::from_millis(500);
 const BUTTON_H: f32 = 28.0;
@@ -54,6 +59,33 @@ const CARD_W_NEVOA: f32 = 316.0;
 const CARD_H: f32 = TOP_PAD + ICON_SIZE + 10.0 + TITLE_H + 3.0 + BODY_H + 12.0 + BUTTON_H + PAD;
 
 const BODY: &str = "Open apps will close, and anything not saved will be lost.";
+
+/// «Shut Down Anyway» in SF Pro Text, the widest of the interface's fonts, and the least room beside
+/// it: the new look's button always keeps its own.
+fn widest_label() -> f32 {
+    let (label, room) = if kit::nevoa() { (112.9, lume_ui::tokens::now().control.pad_x) } else { (115.6, 5.0) };
+    label * text::scale() + 2.0 * room
+}
+
+/// A larger text: the two buttons are one over the other, whatever the card asks.
+fn stacked() -> bool {
+    widest_label() > (card_w() - 2.0 * PAD - BUTTON_GAP) / 2.0
+}
+
+/// A height made for a text, as the text grows.
+fn grown(height: f32) -> f32 {
+    height * text::scale().max(1.0)
+}
+
+/// Of the body's text. The card doesn't change its size while it is open.
+fn body_h(lines: usize) -> f32 {
+    grown(lines.max(LINES) as f32 * BODY_LINE)
+}
+
+fn card_h(lines: usize) -> f32 {
+    let buttons = if stacked() { 2.0 * button_h() + BUTTON_GAP } else { button_h() };
+    CARD_H - TITLE_H + grown(TITLE_H) - BODY_H + body_h(lines) - BUTTON_H + buttons
+}
 
 fn card_w() -> f32 {
     if kit::nevoa() { CARD_W_NEVOA } else { CARD_W }
@@ -116,9 +148,10 @@ async fn read() -> Vec<Unsaved> {
     look().await.unwrap_or_default()
 }
 
-/// Whether `now` has something that `before` didn't.
+/// Whether `now` has something that `before` didn't. Two of the same name are two.
 fn worse(now: &[Unsaved], before: &[Unsaved]) -> bool {
-    now.iter().any(|u| !before.contains(u))
+    let of = |all: &[Unsaved], u: &Unsaved| all.iter().filter(|a| *a == u).count();
+    now.iter().any(|u| of(now, u) > of(before, u))
 }
 
 #[derive(Debug, Clone)]
@@ -148,6 +181,9 @@ pub struct LogOut {
     was_unsaved: bool,
     /// The body's lines, from what was unsaved as it opened: an open card doesn't change its size.
     lines: usize,
+    open: bool,
+    /// How often in a row it asked again, see [`AGAIN_MAX`].
+    again: u8,
     /// Read already: it opens as it is.
     ready: bool,
     /// What the card said as the button went down, and when.
@@ -177,19 +213,21 @@ impl Surface for LogOut {
 
     /// The new look's buttons are taller, and the card with them.
     fn max_height(&self, _screen: &Screen) -> f32 {
-        CARD_H - BUTTON_H + button_h() + (self.lines.max(LINES) - LINES) as f32 * BODY_LINE
+        card_h(self.lines)
     }
 
     fn on_open(&mut self, _shared: &Shared, _screen: &Screen) -> Task<Msg> {
         if std::mem::take(&mut self.ready) {
+            self.open = true;
             return Task::none();
         }
-        *self = Self::default();
+        *self = Self { open: true, ..Self::default() };
         cosmic::task::future(async { Msg::Now(look().await) })
     }
 
     /// What it says stays for the fade; opening starts over.
     fn on_close(&mut self) {
+        self.open = false;
         self.ready = false;
         // Canceled as it was read once more: it stays.
         self.asking = false;
@@ -205,10 +243,15 @@ impl Surface for LogOut {
                 return after_exit(cx.shared.animations, power::act(PowerAction::PowerOff));
             }
             Msg::First(way, unsaved) => {
-                let lines = lines_for(unsaved.len());
-                *self = Self { way, lines, ready: true, ..Self::default() };
+                // Super+Shift+E with the card open, for Restart maybe: it says the new thing, as
+                // tall as it is.
+                let open = self.open;
+                let lines = if open { self.lines } else { lines_for(unsaved.len()) };
+                *self = Self { way, lines, open, ready: !open, ..Self::default() };
                 self.show(unsaved, Instant::now());
-                cx.open();
+                if !open {
+                    cx.open();
+                }
             }
             Msg::Look => return cosmic::task::future(async { Msg::Now(look().await) }),
             Msg::Now(unsaved) => {
@@ -262,16 +305,16 @@ impl Surface for LogOut {
                 .class(cosmic::style::Text::Color(look.fg)),
         )
         .width(Length::Fill)
-        .height(TITLE_H)
+        .height(grown(TITLE_H))
         .center_x(Length::Fill)
-        .center_y(TITLE_H)
+        .center_y(grown(TITLE_H))
         .clip(true);
 
         let (said, color) = match &self.error {
             Some(err) => (format!("Couldn't log out: {err}"), look.danger),
             None => (self.body(), look.fg_subtle),
         };
-        let body_h = self.lines.max(LINES) as f32 * BODY_LINE;
+        let body_h = body_h(self.lines);
         let body = container(
             text::text(said, Style::Subheadline)
                 .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.3))
@@ -294,12 +337,12 @@ impl Surface for LogOut {
         } else {
             neutral_button(look, self.way.verb(), on_press, false)
         };
-        let buttons = widget::row::with_children(vec![
-            cancel_button(look, Msg::Cancel, true),
-            confirm,
-        ])
-        .spacing(BUTTON_GAP)
-        .width(Length::Fill);
+        let cancel = cancel_button(look, Msg::Cancel, true);
+        let buttons: Element<'_, Msg> = if stacked() {
+            widget::column::with_children(vec![confirm, cancel]).spacing(BUTTON_GAP).width(Length::Fill).into()
+        } else {
+            widget::row::with_children(vec![cancel, confirm]).spacing(BUTTON_GAP).width(Length::Fill).into()
+        };
 
         widget::column::with_children(vec![
             container(kit::icon(self.way.icon(), 34.0, look.fg))
@@ -313,7 +356,7 @@ impl Surface for LogOut {
             kit::gap(3.0),
             body.into(),
             kit::gap(12.0),
-            buttons.into(),
+            buttons,
         ])
         .padding(Padding { top: TOP_PAD, right: PAD, bottom: PAD, left: PAD })
         .width(Length::Fill)
@@ -371,7 +414,8 @@ impl LogOut {
         if !self.asking {
             return false;
         }
-        let more = worse(&unsaved, &self.accepted);
+        let more = worse(&unsaved, &self.accepted) && self.again < AGAIN_MAX;
+        self.again = if more { self.again + 1 } else { 0 };
         self.show(unsaved, now);
         self.asking = !more;
         !more
@@ -384,7 +428,8 @@ impl LogOut {
 
     fn body(&self) -> String {
         if !self.unsaved.is_empty() {
-            lost(&self.unsaved, self.lines.max(LINES))
+            let chars = (LINE_CHARS_MAX / text::scale()).clamp(1.0, LINE_CHARS as f32) as usize;
+            lost(&self.unsaved, self.lines.max(LINES), chars)
         } else if self.way != Way::LogOut && self.was_unsaved {
             "Everything is saved now.".into()
         } else {
@@ -402,12 +447,13 @@ fn lines_for(programs: usize) -> usize {
     }
 }
 
-/// Whose work would be lost, in so many lines: two for a program, one for how many more there are.
-fn lost(unsaved: &[Unsaved], lines: usize) -> String {
+/// Whose work would be lost, in so many lines of so many characters: two for a program, one for how
+/// many more there are.
+fn lost(unsaved: &[Unsaved], lines: usize, chars: usize) -> String {
     let more = |shown| unsaved.len() - shown;
     let fits = |&shown: &usize| 2 * shown + usize::from(more(shown) > 0) <= lines;
     let shown = (1..=unsaved.len().min(2)).rev().find(fits).unwrap_or(1);
-    let mut said: Vec<String> = unsaved[..shown].iter().map(one).collect();
+    let mut said: Vec<String> = unsaved[..shown].iter().map(|u| one(u, chars)).collect();
     match more(shown) {
         0 => {}
         1 => said.push("and 1 more app".into()),
@@ -418,17 +464,17 @@ fn lost(unsaved: &[Unsaved], lines: usize) -> String {
 
 /// «Text Editor: “notes.txt” couldn’t be saved.», in one line, or with what happened in a second
 /// one. A long name loses its middle, never what happened.
-fn one(u: &Unsaved) -> String {
-    let app = middle_out(&u.app, LINE_CHARS / 2);
+fn one(u: &Unsaved, chars: usize) -> String {
+    let app = middle_out(&u.app, chars / 2);
     let whole = format!("{app}: {}", u.what);
-    if whole.chars().count() <= LINE_CHARS {
+    if whole.chars().count() <= chars {
         return whole;
     }
     let Some((name, rest)) = u.what.strip_prefix('“').and_then(|w| w.split_once('”')) else {
-        return format!("{app}:\n{}", middle_out(&u.what, LINE_CHARS));
+        return format!("{app}:\n{}", middle_out(&u.what, chars));
     };
-    let name = middle_out(name, LINE_CHARS - app.chars().count() - ": “”".chars().count());
-    format!("{app}: “{name}”\n{}", middle_out(rest.trim(), LINE_CHARS))
+    let name = middle_out(name, chars.saturating_sub(app.chars().count() + ": “”".chars().count()));
+    format!("{app}: “{name}”\n{}", middle_out(rest.trim(), chars))
 }
 
 /// `s` in `max` characters: its start and, a little longer, its end, where a file has its kind.
@@ -437,8 +483,9 @@ fn middle_out(s: &str, max: usize) -> String {
     if chars.len() <= max {
         return s.into();
     }
-    let start = (max - 1) / 2;
-    let end = chars.len() - (max - 1 - start);
+    let kept = max.saturating_sub(1);
+    let start = kept / 2;
+    let end = chars.len() - (kept - start);
     chars[..start].iter().chain(&['…']).chain(&chars[end..]).collect()
 }
 
@@ -490,10 +537,7 @@ mod tests {
 
     #[test]
     fn the_longest_label_fits_in_a_button() {
-        // Its width in SF Pro Text, the widest of the interface's fonts, and the room beside it.
-        let (label, room) =
-            if kit::nevoa() { (113.0, lume_ui::tokens::now().control.pad_x) } else { (116.0, 7.0) };
-        assert!((card_w() - 2.0 * PAD - BUTTON_GAP) / 2.0 >= label + 2.0 * room);
+        assert!(!stacked());
     }
 
     fn unsaved(app: &str, what: &str) -> Unsaved {
@@ -504,21 +548,21 @@ mod tests {
     fn it_says_whose_work_would_be_lost() {
         let notes = unsaved("Text Editor", "“notes.txt” couldn’t be saved.");
         let short = unsaved("Notes", "“a.txt” couldn’t be saved.");
-        assert_eq!(one(&short), "Notes: “a.txt” couldn’t be saved.");
-        assert_eq!(one(&notes), "Text Editor: “notes.txt”\ncouldn’t be saved.");
+        assert_eq!(one(&short, LINE_CHARS), "Notes: “a.txt” couldn’t be saved.");
+        assert_eq!(one(&notes, LINE_CHARS), "Text Editor: “notes.txt”\ncouldn’t be saved.");
         let more = unsaved("Text Editor", "“notes.txt” and 1 more couldn’t be saved.");
-        assert_eq!(one(&more), "Text Editor: “notes.txt”\nand 1 more couldn’t be saved.");
+        assert_eq!(one(&more, LINE_CHARS), "Text Editor: “notes.txt”\nand 1 more couldn’t be saved.");
         let long = unsaved("Text Editor", "“report-on-the-whole-year-final.txt” couldn’t be saved.");
-        assert_eq!(one(&long), "Text Editor: “report-on…final.txt”\ncouldn’t be saved.");
+        assert_eq!(one(&long, LINE_CHARS), "Text Editor: “report-on…final.txt”\ncouldn’t be saved.");
 
         let many = vec![notes; 4];
         for (n, end) in [(1, "saved."), (2, "saved."), (3, "and 1 more app"), (4, "and 2 more apps")] {
-            let said = lost(&many[..n], lines_for(n));
+            let said = lost(&many[..n], lines_for(n), LINE_CHARS);
             assert!(said.ends_with(end), "{said}");
             assert!(said.lines().count() <= lines_for(n), "{said}");
         }
         // Opened before it was read: there is room for one.
-        assert_eq!(lost(&many, LINES), "Text Editor: “notes.txt”\ncouldn’t be saved.\nand 3 more apps");
+        assert_eq!(lost(&many, LINES, LINE_CHARS), "Text Editor: “notes.txt”\ncouldn’t be saved.\nand 3 more apps");
     }
 
     #[test]
@@ -532,9 +576,11 @@ mod tests {
             ("Text Editor", "“no end".to_string()),
             ("", String::new()),
         ] {
-            let said = one(&unsaved(app, &what));
-            assert!(said.lines().count() <= 2, "{said}");
-            assert!(said.lines().all(|l| l.chars().count() <= LINE_CHARS), "{said}");
+            for chars in [LINE_CHARS, 20] {
+                let said = one(&unsaved(app, &what), chars);
+                assert!(said.lines().count() <= 2, "{said}");
+                assert!(said.lines().all(|l| l.chars().count() <= chars), "{said}");
+            }
         }
     }
 
@@ -571,6 +617,16 @@ mod tests {
                 assert!(card.may_act(notes(), at(1251)));
             }
         }
+
+        // A reason that changes by itself keeps nobody here.
+        let mut card = LogOut::default();
+        for (n, acts) in [(1, false), (2, false), (3, true)] {
+            card.pressed = Some((at(n * 1000), card.unsaved.clone()));
+            assert!(card.confirmed(at(n * 1000)));
+            assert_eq!(card.may_act(vec![unsaved("Clock", &n.to_string())], at(n * 1000 + 1)), acts);
+        }
+        // Two of the same name are two.
+        assert!(worse(&[notes(), notes()].concat(), &notes()));
 
         // Canceled before logind answered.
         let mut card = LogOut::default();
