@@ -222,8 +222,7 @@ fn lit(set: &Set, p: &Palette, closes: bool) -> Lit {
         let ink = p.on_still(p.danger, c.danger_soft);
         return Lit { plate: [c.danger_soft; 2], pressed: [c.danger_soft; 2], ink, faint: ink, raised: false };
     }
-    let veil = |a: f32| Color { a, ..p.fg };
-    let (plate, pressed) = (veil(set.menu.lit.get(p.dark)), veil(set.menu.lit_pressed.get(p.dark)));
+    let [plate, pressed] = p.menu_veils(set);
     if plate.a > 0.0 {
         return Lit { plate: [plate; 2], pressed: [pressed; 2], ink: p.fg, faint: p.subtle_on(pressed), raised: false };
     }
@@ -235,8 +234,7 @@ fn lit(set: &Set, p: &Palette, closes: bool) -> Lit {
 /// The check of what is on, in one colour: seen on a line that is lit, and
 /// pressed, too.
 fn mark(set: &Set, p: &Palette) -> Color {
-    let plates = [&set.menu.lit, &set.menu.lit_pressed].map(|a| Color { a: a.get(p.dark), ..p.fg });
-    p.on_plates(p.mark(), &plates, SEEN, false)
+    p.on_plates(p.mark(), &p.menu_veils(set), SEEN, false)
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -519,7 +517,7 @@ mod tests {
 
     /// The plate is told from the sheet, and what is written on it reads: on
     /// glass over white and over black, and on the solid sheet. In the dark it
-    /// is as it was, a raised control.
+    /// is a veil too, of the ink.
     #[test]
     fn in_the_light_the_lit_line_is_seen_on_its_sheet() {
         use crate::palette::{contrast, over};
@@ -549,7 +547,8 @@ mod tests {
         }
         let dark = Palette::of(&set, true, accent(true), 1.0, true);
         let l = lit(&set, &dark, false);
-        assert_eq!((l.plate, l.pressed, l.raised), ([dark.control.top, dark.control.base], [dark.control.top, dark.control.base], true));
+        let veil = |a: f32| [Color { a, ..dark.fg }; 2];
+        assert_eq!((l.plate, l.pressed, l.raised), (veil(0.13), veil(0.19), false));
     }
 
     #[test]

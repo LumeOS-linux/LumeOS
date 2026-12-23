@@ -59,7 +59,7 @@ impl Look {
     fn new(p: &Palette, glow: f32, focused: bool) -> Look {
         let c = &p.control;
         let glow = glow.clamp(0.0, 1.0);
-        let plate = [c.top, c.base].map(|c| Color { a: c.a * glow, ..c });
+        let plate = [Color { a: c.row_on.a * glow, ..c.row_on }; 2];
         let faint = p.on_plates(p.fg_subtle, &plate, READS, true);
         Look {
             plate,
