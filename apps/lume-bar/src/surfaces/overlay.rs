@@ -96,6 +96,15 @@ pub trait Overlay: Default + 'static {
     fn blur_region(&self, _output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
         None
     }
+    /// Its glass on `output` where it moves with what is drawn: said as the
+    /// view is made, it goes to the compositor in the commit of the very frame
+    /// that shows it, and one without the other is never on screen. An overlay
+    /// that has this leaves [`Overlay::blur_region`] at `None`: a surface has
+    /// one such effect, and asking for another is a protocol error. `None`:
+    /// its glass is that region.
+    fn frame_glass(&self, _output: &str) -> Option<Vec<Rectangle>> {
+        None
+    }
     /// A summary of [`Overlay::blur_region`] and [`Overlay::material_region`]
     /// on `output`: while it stays the same, the regions are neither asked
     /// for nor built again (a layer synced on every frame under the pointer).
@@ -390,6 +399,12 @@ impl<O: Overlay> AnyOverlay for OSlot<O> {
         part_closed(O::NAMESPACE, had_part, &self.windows);
         (chain(tasks), flipped)
     }
+}
+
+/// Has `glass` go with the next frame of the layer `id` ([`Overlay::frame_glass`]).
+pub(super) fn glass_with_frame(id: window::Id, glass: Vec<Rectangle>) {
+    use cosmic::iced::platform_specific::shell::commands::glass::{Glass, set_glass};
+    set_glass(id, Some(Glass { blur: glass, opaque: Vec::new() }));
 }
 
 /// Whether any of `windows` has a part of the popups' material.

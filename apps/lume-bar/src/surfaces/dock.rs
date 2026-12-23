@@ -842,8 +842,8 @@ impl Dock {
     /// shell (lume-comp's OWN_OPACITY), so its glass is the region it asks
     /// for, not its drawing, and lume-comp does not cut it to the drawing.
     /// The plate does not move under the pointer, so neither does its glass:
-    /// nothing is sent during a hover. The slide is the compositor's and moves
-    /// it along with the layer.
+    /// nothing is sent during a hover. The slide moves it
+    /// ([`Dock::moving_glass`]).
     ///
     /// With the popups' material ([`Dock::part`]) the card over the plate is
     /// not in it: it is the material region ([`Dock::part_region`]).
@@ -853,6 +853,35 @@ impl Dock {
             super::overlay::snug_blur_rects(self.glass_plate_rect(&up.output, x, width, depth), radius_for(depth));
         if let Some((card, radius)) = card.filter(|_| !self.part) {
             rects.extend(super::overlay::rounded_blur_rects(card, radius));
+        }
+        rects
+    }
+
+    /// How far from its place the Dock is drawn while it slides.
+    fn slide_off(&self, up: &Up) -> Vector {
+        let travel = (1.0 - up.slide.value()) * self.travel();
+        match self.position(&up.output) {
+            core::DockPosition::Bottom => Vector::new(0.0, travel),
+            core::DockPosition::Left => Vector::new(-travel, 0.0),
+            core::DockPosition::Right => Vector::new(travel, 0.0),
+        }
+    }
+
+    /// The glass where the Dock is drawn now. The slide is drawn here and not
+    /// by the compositor, whose glass stays where it was asked for: left at
+    /// rest it is a plate with nothing on it, on the way out and on the way in.
+    /// What is past the layer's edge is not asked for.
+    fn moving_glass(&self, up: &Up) -> Vec<Rectangle> {
+        let mut rects = self.glass_region(up);
+        let off = self.slide_off(up);
+        let off = Vector::new(off.x.round(), off.y.round());
+        if off != Vector::ZERO {
+            let layer = match self.position(&up.output) {
+                core::DockPosition::Bottom => Size::new(self.width(&up.output), self.layer_h()),
+                _ => Size::new(self.sidebar_layer_w(&up.output), self.height(&up.output)),
+            };
+            let layer = Rectangle::with_size(layer);
+            rects = rects.into_iter().filter_map(|r| (r + off).intersection(&layer)).collect();
         }
         rects
     }
@@ -981,7 +1010,6 @@ impl Dock {
         let bits = |h: &mut std::collections::hash_map::DefaultHasher, v: &[f32]| v.iter().for_each(|v| v.to_bits().hash(h));
         match up {
             None => 0u8.hash(&mut h),
-            Some(up) if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) => 1u8.hash(&mut h),
             Some(up) => {
                 2u8.hash(&mut h);
                 // Where the card's glass goes: the plate's region or the material's.
@@ -1896,16 +1924,8 @@ impl Overlay for Dock {
         self.zones(up)
     }
 
-    fn blur_region(&self, output: &str, _geometry: Geometry) -> Option<Vec<Rectangle>> {
-        let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
-            return Some(Vec::new());
-        };
-        // Without the compositor's slide, the layer itself moves: no glass
-        // until it nearly rests.
-        if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) {
-            return Some(Vec::new());
-        }
-        Some(self.glass_region(up))
+    fn frame_glass(&self, output: &str) -> Option<Vec<Rectangle>> {
+        Some(self.up.as_ref().filter(|u| u.output == output).map(|up| self.moving_glass(up)).unwrap_or_default())
     }
 
     fn blur_key(&self, output: &str) -> Option<u64> {
@@ -1919,9 +1939,6 @@ impl Overlay for Dock {
         let Some(up) = self.up.as_ref().filter(|u| u.output == output) else {
             return Vec::new();
         };
-        if !motion::is_supported() && (up.hiding || up.slide.value() <= 0.85) {
-            return Vec::new();
-        }
         self.part_region(up)
     }
 
@@ -3060,12 +3077,6 @@ impl Dock {
             }
         }
 
-        let travel = (1.0 - up.slide.value()) * self.travel();
-        let slide_off = match pos {
-            core::DockPosition::Bottom => Vector::new(0.0, travel),
-            core::DockPosition::Left => Vector::new(-travel, 0.0),
-            core::DockPosition::Right => Vector::new(travel, 0.0),
-        };
         let root = match pos {
             core::DockPosition::Bottom => {
                 container(stack(layers).width(Length::Fill).height(Length::Fill)).width(Length::Fill).height(layer_h)
@@ -3074,7 +3085,7 @@ impl Dock {
                 container(stack(layers).width(Length::Fill).height(Length::Fill)).width(layer_w).height(Length::Fill)
             }
         };
-        widget::motion(root).offset(slide_off).moving(self.lively(up)).into()
+        widget::motion(root).offset(self.slide_off(up)).moving(self.lively(up)).into()
     }
 
     /// An app's windows:
@@ -4768,6 +4779,62 @@ mod tests {
         let (cx, cw) = ends(&with_menu[rest.len()..]);
         assert!(cx >= card.x && cx + cw <= card.x + card.width, "inside the menu's card");
         assert_ne!(dock.glass_key(Some(&up)), rest_key);
+    }
+
+    /// The plate's glass is where the plate is drawn, all the way out and in, and
+    /// there is none once it is gone: whichever frame of the slide is the last to
+    /// reach the screen, it is not glass with nothing on it (the owner, 23/12).
+    #[test]
+    fn the_glass_slides_with_the_dock() {
+        for position in [core::DockPosition::Bottom, core::DockPosition::Left, core::DockPosition::Right] {
+            let app = |i| App {
+                key: format!("app{i}"),
+                class: format!("app{i}"),
+                name: format!("app{i}"),
+                entry: None,
+                windows: Vec::new(),
+                pinned: true,
+            };
+            let mut dock = Dock { monitors: vec!["DP-1".into()], apps: (0..8).map(app).collect(), ..Default::default() };
+            dock.cfg.primary_position = position;
+            let mut up = Up::new("DP-1".into(), Glide::still(1.0));
+            let rest = dock.glass_region(&up);
+            assert!(!rest.is_empty());
+            assert_eq!(dock.moving_glass(&up), rest, "{position:?}: in its place");
+            // Nobody asks for the same surface's glass in another way.
+            let at = Geometry { anchor: Anchor::BOTTOM, margin: (0, 0, 0, 0), size: (1920, 400) };
+            assert!(Overlay::blur_region(&dock, "DP-1", at).is_none());
+            let layer = match position {
+                core::DockPosition::Bottom => Size::new(dock.width("DP-1"), dock.layer_h()),
+                _ => Size::new(dock.sidebar_layer_w("DP-1"), dock.height("DP-1")),
+            };
+            let area = |r: &[Rectangle]| r.iter().map(|r| r.width * r.height).sum::<f32>();
+            let mut last = area(&rest);
+            for hiding in [false, true] {
+                up.hiding = hiding;
+                for i in (0..=20).rev() {
+                    up.slide = Glide::still(i as f32 / 20.0);
+                    let (off, glass) = (dock.slide_off(&up), dock.moving_glass(&up));
+                    let drawn: Vec<_> = rest
+                        .iter()
+                        .filter_map(|r| (*r + Vector::new(off.x.round(), off.y.round())).intersection(&Rectangle::with_size(layer)))
+                        .collect();
+                    assert_eq!(glass, drawn, "{position:?}, {i}: under the plate");
+                    if i < 20 {
+                        assert!(off != Vector::ZERO && glass != rest, "{position:?}, {i}: left behind");
+                        assert!(area(&glass) <= last, "{position:?}, {i}: it only goes");
+                    }
+                    last = area(&glass);
+                }
+                assert!(dock.moving_glass(&up).is_empty(), "{position:?}: gone before the last frame, which may not come");
+                last = area(&rest);
+            }
+            dock.up = Some(up);
+            assert_eq!(dock.frame_glass("DP-1"), Some(Vec::new()));
+            assert_eq!(dock.frame_glass("DP-2"), Some(Vec::new()), "the strip of another display");
+            dock.up = None;
+            assert_eq!(dock.frame_glass("DP-1"), Some(Vec::new()));
+        }
     }
 
     /// With the popups' material (F70) the cards over the plate are a part

@@ -3221,6 +3221,9 @@ macro_rules! overlays {
             #[allow(unused_variables)]
             fn view<'a>(&'a self, id: window::Id, shared: &Shared<'a>) -> Option<Element<'a, Message>> {
                 $(if let Some(w) = self.$name.windows.iter().find(|w| w.id == id) {
+                    if let Some(glass) = self.$name.overlay.frame_glass(&w.output) {
+                        overlay::glass_with_frame(id, if w.hidden { Vec::new() } else { glass });
+                    }
                     if w.hidden {
                         return Some(widget::Space::new().into());
                     }
@@ -3341,6 +3344,29 @@ mod popover_tests {
         assert!(!reg.overlays.fps.overlay.view_affected_by("sys"));
         assert!(!reg.overlays.display_identify.overlay.view_affected_by("hypr"));
         assert!(!reg.overlays.selector.overlay.view_affected_by("hypr"));
+    }
+
+    /// What the Dock's view shows and its glass go together: said as it is made.
+    #[test]
+    fn the_docks_glass_goes_with_its_frame() {
+        use cosmic::iced::platform_specific::shell::commands::glass::{glass, set_glass};
+        let (a, b) = (window::Id::unique(), window::Id::unique());
+        let mut reg = Registry::default();
+        reg.overlays.dock.overlay = dock::Dock::up_for_test(&["DP-1", "DP-2"]);
+        reg.overlays.dock.windows =
+            vec![overlay::OWin::dummy_for_test(a, "DP-1", false), overlay::OWin::dummy_for_test(b, "DP-2", false)];
+        let (sv, media) = (Services::default(), core_media::State::default());
+        let shared = Shared { look: Look::current(), animations: true, config: Default::default(), sv: &sv, media: &media };
+        assert_eq!((glass(a), glass(b)), (None, None));
+        let _ = (reg.overlays.view(a, &shared), reg.overlays.view(b, &shared));
+        let up = reg.overlays.dock.overlay.frame_glass("DP-1").expect("the Dock's glass is its frames'");
+        assert!(!up.is_empty() && glass(a).is_some_and(|g| g.blur == up && g.opaque.is_empty()));
+        assert!(glass(b).is_some_and(|g| g.blur.is_empty()), "the strip has none, and says so");
+        reg.overlays.dock.overlay.gone_for_test();
+        let _ = reg.overlays.view(a, &shared);
+        assert!(glass(a).is_some_and(|g| g.blur.is_empty()), "gone with what it was under");
+        set_glass(a, None);
+        set_glass(b, None);
     }
 
     #[test]
