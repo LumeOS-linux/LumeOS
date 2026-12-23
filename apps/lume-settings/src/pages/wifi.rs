@@ -1193,7 +1193,7 @@ impl Page {
 /// A password, or the field of one, and the button that shows it.
 fn with_reveal<'a>(password: Element<'a, Msg>, shown: bool, on_press: Msg, look: &Look) -> Element<'a, Msg> {
     // Of one width with either word: the field beside it does not move.
-    let reveal = lume_ui::shell::button::button(if shown { "Hide" } else { "Show" }, look.palette).width(60).on_press(on_press).view();
+    let reveal = lume_ui::shell::button::button(if shown { "Hide" } else { "Show" }, look.palette).width(60.0 * lume_ui::text::scale()).on_press(on_press).view();
     widget::row::with_children(vec![password, reveal]).spacing(8).align_y(Alignment::Center).width(Length::Fill).into()
 }
 

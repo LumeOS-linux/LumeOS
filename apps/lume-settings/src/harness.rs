@@ -1790,9 +1790,9 @@ fn a_sheet_gives_the_keyboard_back() {
     let mut b = Bench::new(Section::Shortcuts);
     let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::Read(keybinds::lume_comp_defaults()))));
     let _ = b.draw();
-    for _ in 0..stops_of_the_frame() + 3 {
-        b.focus_next();
-    }
+    // One of the page's own, wherever the frame's end.
+    let last = b.operate(count()).unwrap().total - 1;
+    let _ = b.operate::<()>(crate::sheet_focus::Nth { at: last, seen: 0 });
     let was = b.operate(count()).unwrap().focused;
     assert!(was.is_some());
     let _ = b.app.update(Message::Page(PageMsg::Shortcuts(pages::shortcuts::Msg::OpenNewModal)));

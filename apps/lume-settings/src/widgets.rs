@@ -934,7 +934,7 @@ pub fn sheet_says<'a, M: 'a>(words: impl Into<Cow<'a, str>> + 'a, look: &Look) -
 /// A field of a sheet's form, its name over it.
 pub fn sheet_field<'a, M: 'a>(name: &'a str, field: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
     let name = styled::<M>(name, Style::Subheadline, false, look.fg_subtle);
-    widget::column::with_children(vec![name.into(), field.into()]).spacing(4).width(Length::Fill).into()
+    widget::column::with_children(vec![name.into(), field.into()]).spacing(6).width(Length::Fill).into()
 }
 
 /// The column every page returns: blocks 18 px apart.
