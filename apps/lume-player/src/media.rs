@@ -236,9 +236,9 @@ impl Media {
         }
         self.set_paused(true);
         if !self.video.eos() {
-            let to = self.seen().0 + self.frame();
+            let to = step_to(self.seen().0, self.frame(), self.duration());
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
-            self.send(to.min(self.duration()), Until::new(Instant::now(), true));
+            self.send(to, Until::new(Instant::now(), true));
         }
     }
 
@@ -313,6 +313,13 @@ fn middle_of(start: f64, end: f64, frame: f64) -> f64 {
     if end > start { end - frame / 2.0 } else { start + frame / 2.0 }
 }
 
+/// The middle of the frame after the one with its middle at `middle`. Some
+/// films do not say how long they are: `duration` is 0 then.
+fn step_to(middle: f64, frame: f64, duration: f64) -> f64 {
+    let to = middle + frame;
+    if duration > 0.0 { to.min(duration) } else { to }
+}
+
 /// Where to look for the frame before the one with its middle at `middle`,
 /// which is what came of the seek to `sent`. One that is there for longer than
 /// is usual starts earlier than that: from its start it is half a frame, but
@@ -334,9 +341,9 @@ fn step_from(middle: f64, frame: f64, start: Option<f64>, sent: Option<f64>) -> 
 }
 
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
-/// is not it.
+/// is not it, nor is anything known of one with no `duration`.
 fn at_end(secs: f64, duration: f64) -> bool {
-    secs > 0.0 && secs >= duration - 0.001
+    duration > 0.0 && secs > 0.0 && secs >= duration - 0.001
 }
 
 impl Drop for Media {
@@ -365,7 +372,7 @@ fn language_name(code: &str) -> Option<String> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{Until, WAIT, at_end, middle_of, step_from};
+    use super::{Until, WAIT, at_end, middle_of, step_from, step_to};
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
@@ -476,5 +483,12 @@ mod tests {
             }
         }
         assert_eq!(seen, (110..=165).rev().filter(|n| there(*n)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_step_in_a_film_of_unknown_length_does_not_lead_to_its_start() {
+        assert_eq!(step_to(5.0, 0.1, 0.0), 5.1);
+        assert_eq!(step_to(5.0, 0.1, 5.05), 5.05);
+        assert!(!at_end(5.1, 0.0));
     }
 }

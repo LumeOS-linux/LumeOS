@@ -310,7 +310,8 @@ impl App {
     }
 
     fn seek_to(&mut self, secs: f64, exact: bool) {
-        let secs = secs.clamp(0.0, self.duration.max(0.0));
+        // Some do not say how long they are: `duration` is 0 then.
+        let secs = if self.duration > 0.0 { secs.clamp(0.0, self.duration) } else { secs.max(0.0) };
         if let Some(media) = &mut self.media {
             media.seek(secs, exact);
             self.position = secs;
