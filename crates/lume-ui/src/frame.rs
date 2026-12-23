@@ -26,7 +26,8 @@
 //!
 //! A sheet of `nevoa` has no rim ([`FrameColors::rimless`]): its panel goes to
 //! the card's edge and the line is laid over it, so that at a corner, where
-//! the edges of both are smoothed, there is no gap for one to leave.
+//! the edges of both are smoothed, there is no gap for one to leave. Its shadow
+//! is on the grid with it, or there would be one between the two.
 //!
 //! On the popups' material the rim is the light of lume-comp's lens instead
 //! ([`Framed::lens`], `crate::relief::draw_lens`), inside the line.
@@ -54,7 +55,8 @@ pub fn physical_px(scale: f32) -> f32 {
 /// Where the frame's quads go, in the window's logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameGeometry {
-    /// The card where it is drawn, off the grid: its shadow.
+    /// What casts the shadow: the card where it is drawn, off the grid; with no
+    /// rim, on it.
     pub card: Rectangle,
     /// The card on the pixel grid: the line.
     pub outer: Rectangle,
@@ -118,14 +120,16 @@ impl FrameGeometry {
     }
 
     /// The same for a frame of `colors`: with no rim, the panel is the whole
-    /// card and the line one physical pixel.
+    /// card and the line one physical pixel. The shadow is cut out by the
+    /// panel's own edge: by the card's, off the grid, a sheet as tall as its
+    /// words had a row of pixels under it that neither of the two reached.
     #[must_use]
     pub fn framed_in(self, colors: FrameColors) -> Self {
         if !colors.rimless() {
             return self;
         }
         let px = self.inner.x - self.outer.x;
-        Self { line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
+        Self { card: self.outer, line_width: self.line_width.min(px), inner: self.outer, inner_radius: self.outer_radius, rim_width: 0.0, ..self }
     }
 }
 
@@ -146,8 +150,8 @@ pub fn in_window<R: renderer::Renderer>(renderer: &mut R, transformation: Transf
 /// has), under what the card holds, in the window's logical pixels.
 pub fn draw_panel<R: renderer::Renderer>(renderer: &mut R, g: &FrameGeometry, background: Color, shadow: Shadow) {
     if shadow.color.a > 0.0 {
-        // Where the old card was, as it was (not on the grid): it is drawn
-        // only outside the quad, so nothing of it is seen in the card.
+        // Not for the shader to snap, which would by the shadow's corner. It
+        // is drawn only outside the quad, so nothing of it is seen in the card.
         renderer.fill_quad(
             renderer::Quad {
                 bounds: g.card,
@@ -609,6 +613,35 @@ mod tests {
         draw_moved(size, scale, opacity, Transformation::IDENTITY, bg, colors, shadow)
     }
 
+    /// The shadow begins where the sheet ends, however tall its words make it:
+    /// between the two there was a row of pixels with neither.
+    #[test]
+    fn a_sheet_without_a_rim_casts_its_shadow_from_its_own_edge() {
+        const PANEL: Color = Color::from_rgba(0.1, 0.1, 0.1, 0.86);
+        let colors = FrameColors::line(Color::from_rgba(1.0, 1.0, 1.0, 0.13));
+        let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.4), offset: Vector::new(0.0, 1.0), blur_radius: 2.0 };
+        for scale in [1.0, 16.0 / 15.0, 1.2, 1.25, 1.5, 1.6, 2.0] {
+            for tenth in 0..10_u8 {
+                // Its place and its width are off the grid too, each its own way.
+                let part = f32::from(tenth) / 10.0;
+                let size = Size::new(300.0 + part * 0.7, 200.0 + part);
+                let at = Transformation::translate(40.0 + part * 0.9, 30.0 + part * 0.3);
+                let r = draw_moved(size, scale, 1.0, at, PANEL, colors, shadow);
+                let quads = r.quads();
+                let what = format!("{scale}, {size:?}");
+                let [cast] = quads.iter().filter(|(q, _)| q.shadow.color.a > 0.0).map(|(q, _)| q).collect::<Vec<_>>()[..] else { panic!("{what}") };
+                let [panel] = quads.iter().filter(|(_, b)| *b == Background::Color(PANEL)).map(|(q, _)| q).collect::<Vec<_>>()[..] else { panic!("{what}") };
+                assert_eq!((cast.bounds, cast.border.radius), (panel.bounds, panel.border.radius), "{what}");
+                assert!(!cast.snap, "{what}");
+                // On the grid already: the shader moves the panel no more.
+                let Rectangle { x, y, width, height } = panel.bounds;
+                for edge in [x, y, x + width, y + height].map(|v| v * scale) {
+                    assert!((edge - edge.round()).abs() < 2e-3, "{what}: {edge}");
+                }
+            }
+        }
+    }
+
     /// The card's line and rim, as the shader puts them on the screen: the
     /// line on whole physical pixels around where the card is drawn
     /// (`card`, in the window), the rim and the panel exactly one physical
@@ -792,7 +825,7 @@ mod tests {
         let card = Rectangle::new([0.0, 0.0].into(), size);
         let bg = Color::from_rgba(246.0 / 255.0, 246.0 / 255.0, 246.0 / 255.0, 0.335);
         let colors = FrameColors { outer: Color { a: 0.08, ..Color::BLACK }, inner: Color { a: 0.34, ..Color::WHITE } };
-        for scale in [1.0, 1.25, 1.5, 1.6, 2.0] {
+        for scale in [1.0, 16.0 / 15.0, 1.2, 1.25, 1.5, 1.6, 2.0] {
             let px = 1.0 / scale;
             for tone in [0.0, 0.4, 1.0] {
                 let mut framed: cosmic::iced::Element<'_, (), (), Recorder> =
