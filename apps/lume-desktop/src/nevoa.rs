@@ -10,7 +10,7 @@ use cosmic::Element;
 use cosmic::iced::advanced::text::{self as atext, Paragraph as _};
 use cosmic::iced::advanced::graphics;
 use cosmic::iced::widget::{pin, stack};
-use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Length, Padding, Point, Size, mouse};
+use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Font, Length, Padding, Point, Size, mouse};
 use cosmic::widget::{self, container};
 use lume_ui::palette::{FrameColors, Palette};
 use lume_ui::shell::menu::{self, Line};
@@ -90,10 +90,14 @@ fn cut(lines: usize) -> atext::Ellipsize {
 pub fn over_wallpaper<'a, M: 'a>(words: &'a str, lines: usize, palette: &Palette) -> Element<'a, M> {
     let shade = shade_of(words, lines, palette.bar.get(true).veil);
     let under = widget::image(shade.picture).width(shade.size.width).height(shade.size.height).content_fit(ContentFit::Fill);
-    let at = Point::new((NAME_W - shade.size.width) / 2.0, -SHADE_PAD);
+    // A layer is given no more room than the words have, and the shade is
+    // larger, all around: a pin further out gives it as much more.
+    let out = 2.0 * SHADE_PAD;
+    let at = Point::new((NAME_W - shade.size.width) / 2.0 + out, out - SHADE_PAD);
+    let under = pin(pin(under).position(at).overflow(true)).position(Point::new(-out, -out));
     stack![
         widget::Space::new().width(NAME_W).height(shade.size.height - 2.0 * SHADE_PAD),
-        pin(under).position(at).overflow(true),
+        under,
         name(words, lines, palette.picture.ink),
     ]
     .into()
@@ -115,10 +119,21 @@ const SHADE_PAD: f32 = FAR + 1.0;
 /// Its picture's pixels to one of the screen at a scale of 1: enough for 2.
 const SHADE_SCALE: f32 = 2.0;
 
-/// The shades drawn, for the letters' size and the fonts there are now.
+/// What every shade is drawn of, besides its name: the letters' font and
+/// size, the fonts there are, its colour and how dark it is.
+#[derive(Clone, Copy, PartialEq)]
+struct Drawn {
+    font: Font,
+    size: f32,
+    fonts: graphics::text::Version,
+    veil: Color,
+    far: f32,
+}
+
+/// The shades drawn, all of the same.
 #[derive(Default)]
 struct Shades {
-    of: Option<(u32, graphics::text::Version)>,
+    of: Option<Drawn>,
     drawn: HashMap<(String, usize), Shade>,
 }
 
@@ -131,25 +146,28 @@ pub fn keep_names<'a>(shown: impl Iterator<Item = &'a str>) {
 }
 
 fn shade_of(name: &str, lines: usize, veil: Color) -> Shade {
-    let version = graphics::text::font_system().read().map(|f| f.version()).unwrap_or_default();
-    let of = Some((Style::Callout.size().to_bits(), version));
+    let fonts = graphics::text::font_system().read().map(|f| f.version()).unwrap_or_default();
+    shade_in(name, lines, Drawn { font: Style::Callout.font(), size: Style::Callout.size(), fonts, veil, far: tokens::now().wall.shade })
+}
+
+fn shade_in(name: &str, lines: usize, of: Drawn) -> Shade {
     SHADES.with_borrow_mut(|s| {
-        if s.of != of {
-            (s.of, s.drawn) = (of, HashMap::new());
+        if s.of != Some(of) {
+            (s.of, s.drawn) = (Some(of), HashMap::new());
         }
-        s.drawn.entry((name.to_string(), lines)).or_insert_with(|| draw_shade(name, lines, veil)).clone()
+        s.drawn.entry((name.to_string(), lines)).or_insert_with(|| draw_shade(name, lines, &of)).clone()
     })
 }
 
-fn draw_shade(name: &str, lines: usize, veil: Color) -> Shade {
+fn draw_shade(name: &str, lines: usize, of: &Drawn) -> Shade {
     use graphics::text::cosmic_text;
     // Laid out as [`name`] is.
     let words = graphics::text::Paragraph::with_text(atext::Text {
         content: name,
         bounds: Size::new(NAME_W, f32::INFINITY),
-        size: Style::Callout.size().into(),
+        size: of.size.into(),
         line_height: atext::LineHeight::Absolute(Style::Callout.line_height().into()),
-        font: Style::Callout.font(),
+        font: of.font,
         align_x: atext::Alignment::Center,
         align_y: cosmic::iced::alignment::Vertical::Top,
         shaping: atext::Shaping::Advanced,
@@ -179,8 +197,8 @@ fn draw_shade(name: &str, lines: usize, veil: Color) -> Shade {
             }
         }
     }
-    let [r, g, b] = [veil.r, veil.g, veil.b].map(|v| (v * 255.0).round() as u8);
-    let alpha = shade_around(&letters, w, h, tokens::now().wall.shade);
+    let [r, g, b] = [of.veil.r, of.veil.g, of.veil.b].map(|v| (v * 255.0).round() as u8);
+    let alpha = shade_around(&letters, w, h, of.far);
     let pixels: Vec<u8> = alpha.into_iter().flat_map(|a| [r, g, b, (a * 255.0).round() as u8]).collect();
     Shade { picture: widget::image::Handle::from_rgba(w as u32, h as u32, pixels), size }
 }
@@ -275,6 +293,7 @@ pub fn notice<'a, M: Clone + 'static>(said: &'a str, undo: Option<(&'a str, M)>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::iced::font::Family;
 
     #[test]
     fn a_name_has_as_many_lines_as_are_whole() {
@@ -293,6 +312,58 @@ mod tests {
         assert_eq!(shade_of("notes.md", 2, Color::BLACK).picture.id(), was[0]);
         // One line is another picture than two.
         assert_ne!(shade_of("A plan for the new greenhouse.txt", 1, Color::BLACK).picture.id(), was[1]);
+    }
+
+    /// In another font, colour or darkness it is another picture.
+    #[test]
+    fn a_shade_is_drawn_again_for_other_letters() {
+        let id = |of| shade_in("notes.md", 2, of).picture.id();
+        let of = Drawn { font: Font::DEFAULT, size: 12.0, fonts: Default::default(), veil: Color::BLACK, far: 0.2 };
+        let was = id(of);
+        assert_eq!(id(of), was);
+        for other in [
+            Drawn { font: Font { family: Family::Name("Open Sans"), ..of.font }, ..of },
+            Drawn { size: 14.0, ..of },
+            Drawn { veil: Color::WHITE, ..of },
+            Drawn { far: 0.3, ..of },
+        ] {
+            let now = id(of);
+            assert_ne!(id(other), now);
+        }
+    }
+
+    /// The shade is laid out whole, `SHADE_PAD` more than the words on every
+    /// side: under a short name, one of a line that is full, and one of two.
+    #[test]
+    fn a_shade_is_whole_and_around_its_words() {
+        use cosmic::iced::advanced::{Widget as _, layout, renderer::Headless, widget::Tree};
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer without a screen");
+        fn leaves(node: &layout::Node, at: cosmic::iced::Vector, out: &mut Vec<cosmic::iced::Rectangle>) {
+            let own = node.bounds() + at;
+            if node.children().is_empty() {
+                out.push(own);
+            }
+            node.children().iter().for_each(|n| leaves(n, own.position() - Point::ORIGIN, out));
+        }
+        let palette = Palette::new(false, Color::BLACK, 1.0);
+        let mut wide = 0.0f32;
+        for (words, lines) in [("a.md", 2), ("notes.md", 1), ("A plan for the new greenhouse in March.txt", 1), ("A plan for the new greenhouse in March.txt", 2)] {
+            let shade = shade_of(words, lines, palette.bar.get(true).veil).size;
+            let mut name = over_wallpaper::<()>(words, lines, &palette);
+            let mut tree = Tree::new(&name);
+            let node = name.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, CELL));
+            assert_eq!(node.size(), Size::new(NAME_W, shade.height - 2.0 * SHADE_PAD), "{words}: the words' own");
+            let mut parts = Vec::new();
+            leaves(&node, cosmic::iced::Vector::ZERO, &mut parts);
+            let [_, under, over] = parts[..] else { panic!("{words}: {parts:?}") };
+            assert_eq!(under.size(), shade, "{words}, on {lines}: not squeezed");
+            assert_eq!((under.x, under.y), ((NAME_W - shade.width) / 2.0, -SHADE_PAD), "{words}, on {lines}");
+            assert_eq!((over.x, over.y, over.width), (0.0, 0.0, NAME_W));
+            assert!((over.height - node.size().height).abs() <= 1.0, "{words}: {} in {}", over.height, node.size().height);
+            wide = wide.max(shade.width);
+        }
+        assert!(wide > NAME_W, "one of them is wider than its words' place: {wide}");
     }
 
     /// Around a letter it is dark enough for a light one to read on white,
