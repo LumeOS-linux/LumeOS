@@ -12,10 +12,13 @@ use std::borrow::Cow;
 use std::time::Instant;
 
 use cosmic::Element;
+use cosmic::iced::advanced::layout::{self, Layout};
+use cosmic::iced::advanced::widget::{Tree, Widget};
+use cosmic::iced::advanced::{Renderer as _, mouse, renderer};
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::font::Weight;
 use cosmic::iced::widget::text::Wrapping;
-use cosmic::iced::{self, Alignment, Background, Border, Color, Length, Padding, Vector};
+use cosmic::iced::{self, Alignment, Background, Border, Color, Length, Padding, Rectangle, Size, Vector};
 use cosmic::widget::popover::{Position, popover};
 use cosmic::widget::{self, container, icon, pane_grid, segmented_button};
 use cosmic_term::config::{AppTheme, ColorScheme, ColorSchemeKind};
@@ -58,6 +61,9 @@ const TAB_W: f32 = 200.0;
 const GHOST_H: f32 = 28.0;
 /// A dot before a name.
 const DOT: f32 = 6.0;
+/// Between two panes, and the least one is: as the grid lays them out.
+pub const PANES_GAP: f32 = 1.0;
+pub const PANE_MIN: f32 = 50.0;
 /// A pane's buttons and their glyphs; the find bar's.
 const PANE_BUTTON: f32 = 20.0;
 const PANE_GLYPH: f32 = 12.0;
@@ -200,6 +206,60 @@ fn first_pane(node: &pane_grid::Node) -> pane_grid::Pane {
     match node {
         pane_grid::Node::Split { a, .. } => first_pane(a),
         pane_grid::Node::Pane(pane) => *pane,
+    }
+}
+
+/// A line just inside the edge of a pane, over it: the grid draws its header
+/// and its terminal over whatever is behind them. Nothing in it is pressed.
+struct Outline<'a> {
+    node: &'a pane_grid::Node,
+    pane: pane_grid::Pane,
+    /// The pane has all the room there is.
+    whole: bool,
+    corner: f32,
+    color: Color,
+}
+
+impl Outline<'_> {
+    /// Where the pane is, in a grid of `size`.
+    fn region(&self, size: Size) -> Option<Rectangle> {
+        if self.whole {
+            return Some(Rectangle::with_size(size));
+        }
+        self.node.pane_regions(PANES_GAP, PANE_MIN, size).get(&self.pane).copied()
+    }
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Outline<'_> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &cosmic::Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        renderer: &mut cosmic::Renderer,
+        _: &cosmic::Theme,
+        _: &renderer::Style,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+        let at = layout.bounds();
+        let Some(region) = self.region(at.size()) else { return };
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: region + Vector::new(at.x, at.y),
+                border: Border { width: 1.0, color: self.color, radius: [self.corner, 0.0, 0.0, 0.0].into() },
+                snap: true,
+                ..Default::default()
+            },
+            Color::TRANSPARENT,
+        );
     }
 }
 
@@ -396,10 +456,17 @@ impl App {
             .class(filled(ground, [self.pane_corner(pane), 0.0, 0.0, 0.0]))
     }
 
-    /// The line round the terminal of a pane, one of several.
-    pub(crate) fn nevoa_pane_line(&self, focused: bool) -> Border {
-        let color = if focused { self.window_look().control.chosen_line } else { Color::TRANSPARENT };
-        Border { width: 1.0, color, radius: 0.0.into() }
+    /// The panes' `grid`, with a line round the one in use, its header in it.
+    pub(crate) fn nevoa_panes<'a>(&'a self, grid: Element<'a, Message>) -> Element<'a, Message> {
+        let (panes, focused) = (&self.pane_model.panes, self.pane_model.focused());
+        let line = Outline {
+            node: panes.layout(),
+            pane: focused,
+            whole: panes.maximized().is_some(),
+            corner: self.pane_corner(focused),
+            color: self.window_look().control.chosen_line,
+        };
+        iced::widget::Stack::with_children(vec![grid, Element::new(line)]).width(Length::Fill).height(Length::Fill).into()
     }
 
     /// The find bar's card; where it goes is `find_bar`'s.
@@ -853,5 +920,16 @@ mod tests {
         panes.split(Horizontal, right, ()).unwrap();
         panes.split(Horizontal, first, ()).unwrap();
         assert_eq!(first_pane(panes.layout()), first);
+    }
+
+    #[test]
+    fn the_line_is_round_the_pane_in_use() {
+        let (mut panes, left) = pane_grid::State::new(());
+        let (right, _) = panes.split(pane_grid::Axis::Vertical, left, ()).unwrap();
+        let size = Size::new(801.0, 400.0);
+        let line = |pane, whole| Outline { node: panes.layout(), pane, whole, corner: 0.0, color: Color::BLACK }.region(size).unwrap();
+        assert_eq!(line(left, false), Rectangle { x: 0.0, y: 0.0, width: 400.0, height: 400.0 });
+        assert_eq!(line(right, false), Rectangle { x: 401.0, y: 0.0, width: 400.0, height: 400.0 });
+        assert_eq!(line(right, true), Rectangle::with_size(size));
     }
 }

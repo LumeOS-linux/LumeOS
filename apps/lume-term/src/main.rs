@@ -1452,7 +1452,8 @@ impl App {
 
                 let raw_term: Element<'_, Message> = if let Some(terminal) = tab_model.data::<Mutex<Terminal>>(entity) {
                     let pane_border = if nevoa::on() {
-                        self.nevoa_pane_line(is_focused)
+                        // Its header has it too: `nevoa_panes`.
+                        Border::default()
                     } else {
                         let color = if is_focused { Color { a: 0.42, ..chrome.accent } } else { chrome.div };
                         Border { width: 1.0, color, radius: 0.0.into() }
@@ -1481,11 +1482,12 @@ impl App {
             })
             .width(Length::Fill)
             .height(Length::Fill)
-            .spacing(1.0)
+            .spacing(nevoa::PANES_GAP)
+            .min_size(nevoa::PANE_MIN)
             .on_click(Message::PaneClicked)
             .on_resize(6, Message::PaneResized)
             .on_drag(Message::PaneDragged);
-            grid.into()
+            if nevoa::on() { self.nevoa_panes(grid.into()) } else { grid.into() }
         };
 
         stage
