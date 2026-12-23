@@ -13,7 +13,7 @@ use cosmic::widget;
 use super::Ctx;
 use crate::look::Look;
 use crate::icons::glyph;
-use crate::widgets::{card_pad, fill, hover_bg, label, list_row, page, row_hover_color, text, text_button};
+use crate::widgets::{self, card_pad, fill, hover_bg, label, list_row, page, row_hover_color, text, text_button};
 use lume_settings_core::storage::{self, DeviceAction, MountInfo, RemovableDevice, StorageState};
 
 pub struct Page {
@@ -74,6 +74,9 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
+        if widgets::nevoa() {
+            return self.new_view(look);
+        }
         let mut blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(3);
 
         if !self.state.removable.is_empty() {
@@ -105,20 +108,102 @@ impl Page {
         page(blocks)
     }
 
+    fn new_view<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let row_h = lume_ui::tokens::now().group.row_min_h;
+        let mut blocks: Vec<Element<'a, Msg>> = Vec::with_capacity(3);
+        if !self.state.removable.is_empty() {
+            let rows = self.state.removable.iter().map(|dev| {
+                let busy = self.busy_device.as_deref() == Some(dev.device.as_str());
+                widgets::line_least(new_removable_row(dev, busy, look), row_h)
+            });
+            blocks.push(widgets::group_flush("Removable Devices", widgets::card_lines(rows.collect(), look), look));
+        }
+        let rows = if self.state.mounts.is_empty() {
+            vec![widgets::empty_line(if self.loaded { "No filesystems found." } else { "Loading…" }, look)]
+        } else {
+            self.state.mounts.iter().map(|m| widgets::line_least(new_mount_row(m, look), row_h)).collect()
+        };
+        blocks.push(widgets::group_at(blocks.is_empty(), "Filesystems", widgets::card_lines(rows, look), look));
+        blocks.push(widget::Space::new().height(Length::Fixed(8.0)).into());
+        page(blocks)
+    }
+
     pub fn subscription(&self) -> Subscription<Msg> {
         Subscription::none()
     }
 }
 
-fn removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Element<'a, Msg> {
+/// Its name, and what is under it.
+fn device_words(dev: &RemovableDevice) -> (&str, String) {
     let title = if dev.model.is_empty() { dev.device.as_str() } else { dev.model.as_str() };
     let subtitle = if dev.mountpoint.is_empty() {
         format!("{} · {}", dev.device, dev.size)
     } else {
         format!("{} · {} · {}", dev.device, dev.size, dev.mountpoint)
     };
+    (title, subtitle)
+}
+
+/// Its two buttons, off while it is `busy`.
+fn device_buttons<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> [Element<'a, Msg>; 2] {
     let (toggle_label, toggle_action) =
         if dev.mountpoint.is_empty() { ("Mount", DeviceAction::Mount) } else { ("Unmount", DeviceAction::Unmount) };
+    [
+        text_button(toggle_label).view((!busy).then(|| Msg::Action(toggle_action, dev.device.clone())), look),
+        text_button("Eject").view((!busy).then(|| Msg::Action(DeviceAction::Eject, dev.device.clone())), look),
+    ]
+}
+
+fn new_removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Element<'a, Msg> {
+    let (title, subtitle) = device_words(dev);
+    let gap = lume_ui::tokens::now().group.row_gap;
+    let buttons = widget::row::with_children(device_buttons(dev, busy, look).into()).spacing(gap);
+    widgets::lead_row(glyph("usb", 18.0, look.fg), title, Some(subtitle.into()), buttons, look)
+}
+
+/// A disk: what it is, how full, and in numbers. From 90 % on it is in red.
+fn new_mount_row<'a>(m: &'a MountInfo, look: &Look) -> Element<'a, Msg> {
+    use lume_ui::shell::level::{Kind, level};
+    use lume_ui::text::{Style, mono};
+    let (ink, kind) = if m.pct >= 0.90 { (look.palette.danger, Kind::Stop) } else { (look.fg, Kind::Neutral) };
+    let source = mono(format!("{}  ·  {}", m.source, m.fstype), Style::Footnote)
+        .wrapping(Wrapping::None)
+        .class(cosmic::style::Text::Color(look.fg_subtle));
+    let words = widget::column::with_children(vec![
+        widgets::styled::<Msg>(m.target.as_str(), Style::Body, true, look.fg).wrapping(Wrapping::None).into(),
+        source.into(),
+    ])
+    .spacing(1);
+    let top = widget::row::with_children(vec![
+        glyph("storage", 18.0, ink),
+        widget::container(words).width(Length::Fill).clip(true).into(),
+        widgets::styled::<Msg>(format!("{}%", (m.pct * 100.0).round() as u32), Style::Callout, true, ink).into(),
+    ])
+    .spacing(10)
+    .align_y(Alignment::Center);
+    widget::column::with_children(vec![
+        top.into(),
+        level(m.pct as f32, kind, look.palette),
+        widgets::styled::<Msg>(usage_words(m), Style::Footnote, false, look.fg_subtle).into(),
+    ])
+    .spacing(6)
+    .padding([4, 0])
+    .width(Length::Fill)
+    .into()
+}
+
+fn usage_words(m: &MountInfo) -> String {
+    format!(
+        "{} free of {}  ·  {} used",
+        storage::fmt_bytes(m.avail),
+        storage::fmt_bytes(m.size),
+        storage::fmt_bytes(m.used),
+    )
+}
+
+fn removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Element<'a, Msg> {
+    let (title, subtitle) = device_words(dev);
+    let [toggle, eject] = device_buttons(dev, busy, look);
 
     let info = widget::column::with_children(vec![
         text::<Msg>(title, crate::widgets::FONT_ROW, look.fg, crate::widgets::WEIGHT_ROW).wrapping(Wrapping::None).into(),
@@ -129,8 +214,8 @@ fn removable_row<'a>(dev: &'a RemovableDevice, busy: bool, look: &Look) -> Eleme
     widget::row::with_children(vec![
         glyph("usb", 18.0, look.fg),
         widget::container(info).width(Length::Fill).clip(true).into(),
-        text_button(toggle_label).view((!busy).then(|| Msg::Action(toggle_action, dev.device.clone())), look),
-        text_button("Eject").view((!busy).then(|| Msg::Action(DeviceAction::Eject, dev.device.clone())), look),
+        toggle,
+        eject,
     ])
     .spacing(10)
     .padding([10, 12])
@@ -171,17 +256,10 @@ fn mount_row<'a>(m: &'a MountInfo, look: &Look) -> Element<'a, Msg> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    let caption = format!(
-        "{} free of {}  ·  {} used",
-        storage::fmt_bytes(m.avail),
-        storage::fmt_bytes(m.size),
-        storage::fmt_bytes(m.used),
-    );
-
     widget::column::with_children(vec![
         top.into(),
         usage_bar(m.pct, look.palette.card.track, bar),
-        text::<Msg>(caption, 10.0, look.fg_subtle, Weight::Normal).into(),
+        text::<Msg>(usage_words(m), 10.0, look.fg_subtle, Weight::Normal).into(),
     ])
     .spacing(6)
     .padding([0, 12])
