@@ -1510,10 +1510,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
             .y(iy)
             .into(),
         ];
-        if pic.line.a > 0.0 {
-            // Not fainter with a far or a minimized window: there it is all
-            // that tells a white one from the card.
-            let line = Color { a: pic.line.a * landed, ..pic.line };
+        if let Some(line) = hairline(&pic, landed) {
             let edge = container(widget::Space::new().width(iw).height(ih)).class(cosmic::style::Container::Custom(Box::new(move |_| {
                 container::Style { border: Border { radius: r.into(), width: 1.0, color: line }, ..Default::default() }
             })));
@@ -1792,6 +1789,13 @@ impl Surface for Switcher {
             _ => return None,
         })
     }
+}
+
+/// The line around a picture that has `landed` this much. Not fainter with a
+/// far or a minimized window: there it is all that tells a white one from the
+/// card.
+fn hairline(pic: &Picture, landed: f32) -> Option<Color> {
+    (pic.line.a > 0.0).then(|| Color { a: pic.line.a * landed, ..pic.line })
 }
 
 fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<Msg> {
@@ -2138,6 +2142,16 @@ pub(super) mod tests {
         slot.surface.entries[1].origin = Some(1);
         let _ = slot.update(Msg::MinimizeWindow(1), &shared);
         assert_eq!((slot.surface.entries.len(), slot.surface.deaf), (6, None));
+    }
+
+    #[test]
+    fn a_far_windows_line_is_as_strong_as_a_near_ones() {
+        let line = Color::from_rgba(0.0, 0.0, 0.0, 0.2);
+        let pic = |alpha, line| Picture { w: 90.0, h: 60.0, radius: 8.0, icon_px: 24.0, alpha, bg: Color::WHITE, line };
+        assert_eq!(hairline(&pic(1.0, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(0.2, line), 1.0), Some(line));
+        assert_eq!(hairline(&pic(1.0, line), 0.0).map(|l| l.a), Some(0.0), "it comes with the capture");
+        assert_eq!(hairline(&pic(1.0, Color::TRANSPARENT), 1.0), None, "today's has none");
     }
 
     /// Up and Down go by the grid of the monitor in use, whatever the columns

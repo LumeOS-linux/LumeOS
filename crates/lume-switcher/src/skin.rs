@@ -535,6 +535,13 @@ mod tests {
     }
 
     #[test]
+    fn drawn_a_picture_has_the_line_of_a_control() {
+        for s in skins("nevoa") {
+            assert_eq!(s.picture_line(), s.look.control.line);
+        }
+    }
+
+    #[test]
     fn the_chosen_ones_outline_is_seen_whatever_the_accent() {
         let set = tokens::now();
         for (dark, rgb) in [true, false].into_iter().flat_map(|d| [0x101010, 0x006ECE, 0xFFD60A, 0xFFFFFF_u32].map(|c| (d, c))) {
