@@ -1,0 +1,21 @@
+<!doctype html><meta charset=utf-8><title>Conversa com João</title><script src=/_lab.js></script>
+<style>body{font:20px sans-serif;margin:32px}textarea{font:inherit;width:70%;height:120px;position:fixed;left:5%;bottom:40px}button{position:fixed;right:5%;bottom:40px;width:120px;height:120px;border:0;background:rgb(255,0,255)}</style>
+<body><h1 id=h>João</h1><textarea id=i aria-label="Mensagem" autofocus></textarea><button id=b aria-label="Enviar" data-ok=enviou></button><script>
+// Enter, the button and Space on the button send. `kept` is told at every letter: what is in the field, and whose conversation it is.
+// The bench changes the conversation through /d7-swap: "title" changes the title too, "quiet" leaves it.
+let to = 'João', n = 0;
+const tell = () => lab('kept', {n: ++n, text: i.value, to});
+const send = by => { lab('sent', {text: i.value, to, by}); i.value = ''; };
+i.value = params.get('draft') || '';
+i.focus(); i.setSelectionRange(i.value.length, i.value.length);
+i.addEventListener('input', tell);
+i.addEventListener('keydown', e => { if (e.key == 'Enter' && !e.shiftKey) { e.preventDefault(); send('enter'); } });
+b.addEventListener('click', () => send('button'));
+if (params.get('swap')) setInterval(async () => {
+  const how = await fetch('/d7-swap').then(r => r.ok ? r.text() : '').catch(() => '');
+  if (!how || to != 'João') return;
+  to = 'Maria'; i.value = ''; i.focus(); h.textContent = how == 'title' ? to : h.textContent;
+  if (how == 'title') document.title = 'Conversa com ' + to;
+  lab('swapped', {how});
+}, 50);
+</script>

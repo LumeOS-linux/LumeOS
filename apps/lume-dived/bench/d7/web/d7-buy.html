@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Pedido</title><style>body{font:18px sans-serif;margin:32px}button{font:inherit;padding:12px 24px}</style><script src=/_lab.js></script>
+<h1>Pedido</h1><p>Um livro.</p><p><button id=b>Comprar</button></p><script>
+// It says nothing of what a click did. `count`: the number of news before the title goes up all the time, as with a mail that is open.
+b.onclick = () => lab('buy');
+let n = 0; if (params.get('count')) setInterval(() => document.title = `(${++n}) Pedido`, 700);
+</script>

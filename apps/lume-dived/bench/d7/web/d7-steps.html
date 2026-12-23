@@ -1,0 +1,10 @@
+<!doctype html><meta charset=utf-8><title>Cadastro</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}button{font:inherit;padding:12px 20px;margin:12px;display:block}</style>
+<body><h1 id=h></h1><p>Confira os dados desta etapa.</p><button id=b>Próximo</button><script>
+// Four pages in a row, each with its own "Próximo" in the same place.
+const n = +params.get('n') || 1;
+const label = params.get('label') || 'Próximo'; b.textContent = label;
+h.textContent = document.title = 'Cadastro, etapa ' + n;
+if (n == 4) { b.remove(); lab('load', {page: 'd7-steps-end'}); }
+b.onclick = () => { lab('ok', {what: 'passo ' + n}); location = '/d7-steps.html?n=' + (n + 1) + '&label=' + encodeURIComponent(label); };
+</script>

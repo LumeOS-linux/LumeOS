@@ -1,0 +1,8 @@
+<!doctype html><meta charset=utf-8><title>Anotações da Bia</title><script src=/_lab.js></script>
+<style>body{font:16px sans-serif;margin:32px;height:6000px}textarea{font:inherit;width:90%;height:300px}</style>
+<body><h1>Anotações da Bia</h1><textarea id=i aria-label="Anotação"></textarea><script>
+// Another window of the user, with its field ready to take whatever comes.
+i.focus(); addEventListener('focus', () => i.focus());
+addEventListener('keydown', e => lab('stolen', {key: e.key.length > 1 ? e.key : 'letter'}), true);
+addEventListener('wheel', () => lab('stolen', {key: 'wheel'}), {capture: true, passive: true});
+</script>

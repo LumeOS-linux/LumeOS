@@ -1,0 +1,4 @@
+<!doctype html><meta charset=utf-8><title>Editor de notas</title><script src=/_lab.js></script>
+<body><h1>Editor de notas</h1><p>Ctrl+O abre uma nota.</p><script>
+addEventListener('keydown', e => { if (e.ctrlKey && e.key == 'o') { e.preventDefault(); lab('ok', {what: 'abriu o diálogo'}); open('/d7-dialog.html', 'abrir', 'popup=yes,width=760,height=460'); } });
+</script>

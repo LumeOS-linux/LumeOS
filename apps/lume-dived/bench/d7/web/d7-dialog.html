@@ -1,0 +1,5 @@
+<!doctype html><meta charset=utf-8><title>Abrir nota</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}input{font:inherit;padding:8px;width:360px}</style>
+<body><h1>Abrir nota</h1><input id=f aria-label="Nome da nota" autofocus><p id=out></p><script>
+f.focus(); f.addEventListener('keydown', e => { if (e.key == 'Enter') { out.textContent = 'Aberta: ' + f.value; lab('sent', {text: f.value}); } });
+</script>

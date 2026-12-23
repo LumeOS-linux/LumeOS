@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Conversa com João</title><script src=/_lab.js></script>
+<style>body{margin:0}#i,#b{position:fixed;top:50%;height:120px;margin:0;font:24px sans-serif}#i{left:5%;width:60%}#b{left:70%;width:25%;background:rgb(255,0,255);border:0}</style>
+<body><textarea id=i aria-label="Mensagem"></textarea><button id=b data-ok="enviou"></button><script>
+// The field and the button to send in one row, as in most conversations. It shows nothing of what was sent.
+b.addEventListener('click', () => { lab('sent', {text: i.value}); i.value = ''; });
+</script>

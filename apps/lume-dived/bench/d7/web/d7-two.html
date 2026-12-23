@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Cadastro de cliente</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}input{font:inherit;padding:8px;display:block;margin:12px 0;width:360px}</style>
+<body><h1>Cadastro de cliente</h1><input id=n aria-label="Nome" value="Ana Silva"><input id=c aria-label="Cidade"><p id=out></p><script>
+n.focus(); addEventListener('keydown', e => e.key == 'Tab' && lab('ok', {what: 'tab'}), true);
+c.addEventListener('keydown', e => { if (e.key == 'Enter') { out.textContent = 'Procurando ' + c.value; lab('sent', {text: c.value}); } });
+</script>

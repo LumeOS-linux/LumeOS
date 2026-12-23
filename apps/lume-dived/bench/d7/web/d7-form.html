@@ -1,0 +1,29 @@
+<!doctype html><meta charset=utf-8><title>Fale com a loja</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}textarea{font:inherit;padding:8px;width:90%;height:120px;display:block}</style>
+<body><h1>Fale com a loja</h1><textarea id=i aria-label="Mensagem"></textarea><p id=err hidden></p><p id=st role=status>Pronto</p><p id=al role=alert></p><div id=box></div><script>
+// `how`: what comes with the field that empties on Enter
+const how = params.get('how');
+if (params.get('heavy')) document.body.insertAdjacentHTML('beforeend', Array.from({length: 500}, (_, k) => `<button>Produto ${k}</button>` + '<p>Lata de tinta azul, 900 ml</p>'.repeat(8)).join(''));
+if (how == 'offline') st.textContent = 'Sem conexão';
+i.addEventListener('keydown', e => {
+  if (e.key != 'Enter') return;
+  e.preventDefault();
+  const words = i.value; i.value = '';
+  lab('sent', {text: words});
+  if (how == 'status') st.textContent = 'Falha ao enviar';
+  if (how == 'filled') al.textContent = 'Usuário não encontrado';
+  if (how == 'wrong') box.innerHTML = '<p>Algo deu errado.</p>';
+  if (how == 'button') box.innerHTML = '<button>Reenviar</button>';
+  if (how == 'late') setTimeout(() => { err.textContent = 'Falha ao enviar'; err.hidden = false; }, 1000);
+  if (how == 'img') box.innerHTML = '<p>' + words + '</p><img width=24 height=24 src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">';
+  if (how == 'lateback') setTimeout(() => i.value = words, 1000);
+  const soon = {typing: 'Ana está digitando…', count: '0/280', news: 'Nova mensagem de João', latebar: 'Falha ao enviar'}[how];
+  if (soon) setTimeout(() => st.textContent = soon, 1000);
+  if (how == 'friend') setTimeout(() => box.innerHTML = '<p>' + words + '</p><p>espere, deu problema aqui</p>', 1000);
+  if (how == 'plain') { err.textContent = 'Sua mensagem não foi enviada: faltou o número do pedido.'; err.hidden = false; }
+  if (how == 'alert') box.innerHTML = '<div role=alert>Confira os dados do pedido</div>';
+  if (how == 'signin') box.innerHTML = '<label>Senha <input type=password aria-label=Senha></label>';
+  if (how == 'back') setTimeout(() => i.value = words, 120);
+  if (how == 'talk') box.innerHTML = '<p>' + words + '</p><p>Lida às 10h32</p>';
+});
+</script>

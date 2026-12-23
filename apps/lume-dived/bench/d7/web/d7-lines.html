@@ -1,0 +1,18 @@
+<!doctype html><meta charset=utf-8><title>Caderno</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}textarea,input,[contenteditable]{font:inherit;padding:8px;width:90%;min-height:120px;display:block;border:1px solid gray}input{min-height:0}</style>
+<body><h1>Caderno</h1><div id=box></div><button id=go disabled>Mandar</button><script>
+// `kind`: note (textarea), rich (contenteditable), chat (Enter sends, Shift+Enter does not), each (any Enter sends), one (input in a form)
+const kind = params.get('kind');
+box.innerHTML = kind == 'rich' ? '<div id=i contenteditable role=textbox aria-multiline=true aria-label="Anotação"></div>'
+  : kind == 'plain' ? '<div id=i contenteditable aria-label="Anotação"></div>'
+  : kind == 'one' ? '<form id=f><input id=i aria-label="Anotação"></form>' : '<textarea id=i aria-label="Anotação"></textarea>';
+const words = () => (i.value ?? i.innerText).replace(/\u00a0/g, ' ').replace(/\n$/, '');
+let quiet;
+i.addEventListener('input', () => { if (go.disabled) { go.disabled = false; lab('lit', {}); } clearTimeout(quiet); quiet = setTimeout(() => lab('kept', {text: words()}), 250); });
+const send = () => { lab('sent', {text: words()}); i.value = ''; };
+if (kind == 'one') f.onsubmit = e => { e.preventDefault(); send(); };
+i.addEventListener('keydown', e => {
+  if (e.key != 'Enter' || !(kind == 'each' || kind == 'chat' && !e.shiftKey)) return;
+  e.preventDefault(); send();
+});
+</script>

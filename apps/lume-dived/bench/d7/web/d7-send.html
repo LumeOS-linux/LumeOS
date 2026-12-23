@@ -1,0 +1,22 @@
+<!doctype html><meta charset=utf-8><title>Pedido 88</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}button{font:inherit;padding:12px 20px;margin:12px;display:block}</style>
+<body><h1>Pedido 88</h1><p>Tinta azul, 12 latas</p><button id=b data-ok="enviou">Enviar</button><p>O pedido segue para a loja.</p><script>
+// What the page does after it was sent, and it never says that it was: `reload` loads itself again, `trip` goes by another page and
+// back, `slow` is reloaded two seconds later. `icon`: a picture for a button, which nobody named.
+const after = params.get('after');
+if (params.get('icon')) { b.textContent = ''; b.style.cssText = 'background:rgb(255,0,255);width:90px;height:60px'; }
+if (params.get('label')) b.textContent = params.get('label');
+// `wide`: as wide as the page, in the middle of it. The page stays, and only calls itself something else: `title`, `query`, `count`.
+if (params.get('wide')) b.style.cssText = 'position:fixed;left:5%;width:90%;top:50%;height:160px;margin:0';
+b.addEventListener('click', () => {
+  if (after == 'title') setTimeout(() => document.title = 'Mensagem enviada (1)', 200);
+  if (after == 'query') setTimeout(() => { history.replaceState(null, '', location.pathname + '?ok=1'); document.title = 'Pedido 88 enviado'; }, 200);
+  if (after == 'count') setTimeout(() => document.title = '(1) Pedido 88', 200);
+  if (after == 'reload') setTimeout(() => location.reload(), 300);
+  if (after == 'slow') setTimeout(() => location.reload(), 2000);
+  // the next look falls in the middle: a blank page, or one that says "Enviando…", for 2.5 s
+  if (after == 'blank') setTimeout(() => location = '/d7-wait.html?blank=1&for=' + (params.get('for') || 2500) + '&back=' + encodeURIComponent(location), 30);
+  if (after == 'sending') setTimeout(() => location = '/d7-wait.html?for=' + (params.get('for') || 2500) + '&back=' + encodeURIComponent(location), 30);
+  if (after == 'trip') setTimeout(() => location = '/d7-wait.html?back=' + encodeURIComponent(location), 300);
+});
+</script>

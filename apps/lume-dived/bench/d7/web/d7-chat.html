@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>Conversa com João</title><script src=/_lab.js></script>
+<style>body{font:16px sans-serif;margin:32px}textarea{font:inherit;padding:8px;width:90%;height:320px}</style>
+<body><h1>João</h1><textarea id=i aria-label="Mensagem"></textarea><div id=log></div><script>
+// `slow`: ms the page is busy per letter. `hang`: at that many letters it stops for 1.5 s. `cut`: it keeps only that many.
+let held = false, told = 0;
+if (params.get('cut')) i.maxLength = +params.get('cut');
+i.addEventListener('focus', () => lab('field', {}));
+i.addEventListener('input', () => {
+  if (params.get('opens') && i.value == 'chego') open('/d7-other.html', 'nova', 'popup=yes,width=900,height=600');
+  let till = performance.now() + (+params.get('slow') || 0);
+  if (params.get('hang') && !held && i.value.length >= +params.get('hang')) { held = true; till += 1500; lab('hung', {n: i.value.length}); }
+  while (performance.now() < till);
+  if (i.value.length < 3 || i.value.length - told >= 100) { told = i.value.length; lab('grow', {n: told, text: ''}); }
+});
+i.addEventListener('keydown', e => {
+  if (e.key != 'Enter') return;
+  e.preventDefault();
+  const words = i.value;
+  log.append(Object.assign(document.createElement('p'), {textContent: words.slice(0, 80)}));
+  i.value = ''; told = 0;
+  lab('sent', {text: words});
+});
+</script>

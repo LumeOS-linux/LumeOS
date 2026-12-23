@@ -1,0 +1,14 @@
+<!doctype html><meta charset=utf-8><title>Conversa com João</title><script src=/_lab.js></script>
+<style>body{font:20px sans-serif;margin:32px}textarea{font:inherit;width:90%;height:120px;position:fixed;left:5%;bottom:40px}</style>
+<body><h1 id=h>João</h1><textarea id=i aria-label="Mensagem" autofocus></textarea><script>
+// A conversation where Enter sends. `draft`: what the user had left in the field. `to`: whom it is with, which the bench may change.
+let to = 'João';
+if (params.get('draft')) i.value = params.get('draft');
+i.focus();
+addEventListener('message', e => { to = e.data; h.textContent = to; document.title = 'Conversa com ' + to; i.value = ''; });
+if (params.get('swap')) setInterval(async () => { const r = await fetch('/d7-swap.txt').catch(() => null); if (r?.ok && to == 'João') postMessage('Maria'); }, 150);
+i.addEventListener('keydown', e => {
+  if (e.key != 'Enter' || e.shiftKey) return;
+  e.preventDefault(); lab('sent', {text: i.value, to}); i.value = '';
+});
+</script>

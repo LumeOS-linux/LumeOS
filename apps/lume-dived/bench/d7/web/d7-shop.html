@@ -1,0 +1,59 @@
+<!doctype html><meta charset=utf-8><title>Loja</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}.at{position:fixed;height:80px;font:inherit}</style><body><script>
+// `do` says what the page is. Each press tells the bench what it was, and pages are real ones, with their own address.
+const how = params.get('do'), p = params.get('p');
+const add = (tag, props, style = '') => { const e = Object.assign(document.createElement(tag), props); e.style.cssText = style; document.body.append(e); return e; };
+const to = more => location = '/d7-shop.html?' + new URLSearchParams({do: how, ...more});
+const head = words => { document.title = words; add('h1', {textContent: words}); };
+const place = (left, top, width = 20) => `left:${left}%;top:${top}%;width:${width}%`;
+if (how == 'seats') {
+  head('Sessão das 20h'); add('button', {textContent: 'Voltar'}); add('p', {textContent: 'Escolha os lugares.'});
+  for (const [name, left] of [['F5', 20], ['F6', 55]]) add('button', {className: 'at', onclick() { lab('ok', {what: name}); this.style.background = 'green'; }}, place(left, 50));
+}
+if (how == 'pages') {
+  head('Notícias, página ' + (p || 1)); add('p', {textContent: 'As notícias da página ' + (p || 1)});
+  [1, 2, 3].forEach((n, i) => add('button', {className: 'at', textContent: n, onclick() { lab('ok', {what: 'página ' + n}); to({p: n}); }}, place(20 + 25 * i, 50, 12)));
+}
+if (how == 'edit') {
+  if (!p) {
+    head('Produtos');
+    [['Feijão', 30], ['Arroz', 60]].forEach(([name, top]) => { add('p', {className: 'at', textContent: name}, place(10, top)); add('button', {className: 'at', textContent: 'Editar', onclick() { lab('ok', {what: 'editar ' + name}); to({p: name}); }}, place(70, top)); });
+  } else {
+    head('Editar ' + p); add('label', {textContent: 'Preço ', htmlFor: 'i'}); const i = add('input', {id: 'i'});
+    add('button', {textContent: 'Salvar', onclick() { lab('ok', {what: 'salvar ' + p}); lab('price', {of: p, text: i.value}); setTimeout(() => to({}), 150); }});
+  }
+}
+if (how == 'cart') { // `bare`: a shop without headings. `flag`: the address says that it was added, too
+  const name = p; document.title = name; add(params.get('bare') ? 'p' : 'h1', {textContent: name}); add('p', {textContent: 'Pacote de 1 kg'});
+  add('button', {textContent: 'Adicionar ao carrinho', onclick() { lab('ok', {what: name}); document.title = name + ' adicionado ao carrinho'; if (params.get('flag')) history.replaceState(0, '', location.search + '&added=1#topo');  if (params.get('more')) this.textContent = params.get('more'); }});
+  add('p', {textContent: ' '}); add('a', {textContent: 'Arroz integral', href: '/d7-shop.html?do=cart&p=Arroz+integral' + (params.get('bare') ? '&bare=1' : '')});
+}
+if (how == 'invite') {
+  head('Convite'); add('a', {textContent: 'Reenviar convite', href: '#', onclick(e) { e.preventDefault(); lab('ok', {what: 'convite'}); document.title = 'Convite enviado'; }});
+}
+if (how == 'mail') {
+  if (!p) { head('Entrada'); ['Boleto', 'Convite'].forEach(name => add('p', {}).append(Object.assign(document.createElement('a'), {textContent: name, href: '/d7-shop.html?do=mail&p=' + name}))); }
+  else { head(p); add('button', {textContent: 'Arquivar', onclick() { lab('ok', {what: p}); setTimeout(() => to({}), 150); }}); }
+}
+if (how == 'field') { // `on`: what the field does with a text. It counts what it got
+  head('Corrida'); const i = add('input', {id: 'i', ariaLabel: 'Digite aqui'}), on = params.get('on'); let got = '', lost = 0;
+  if (on == 'rest') i.value = 'resto antigo';
+  i.addEventListener('keydown', e => e.key == 'Enter' && lab('enter'));
+  i.addEventListener('input', () => {
+    if (on == 'rest') { lab('got', {text: i.value}); return; }
+    clearTimeout(i.t); i.t = setTimeout(() => { if (on == 'takes') { got += i.value; lab('got', {text: got}); } if (i.value) lab('emptied', {n: ++lost}); i.value = ''; }, 60);
+  });
+}
+if (how == 'next') {
+  const n = +(p || 1); head('Etapa ' + n); add('div', {}, 'height:2400px');
+  if (n < 4) add('button', {textContent: 'Próximo', onclick() { lab('ok', {what: 'etapa ' + n}); to({p: n + 1}); }});
+}
+if (how == 'steps') { // the button of the next step stands where the last one was, at a path of its own
+  head('Dados'); add('button', {className: 'at', textContent: 'Continuar', onclick() { lab('ok', {what: 'Continuar'}); location = '/d7-final.html'; }}, place(20, 50));
+}
+if (how == 'mail2') { // the search has the keyboard again as soon as a message is sent
+  head('Conversa'); const field = name => { add('p', {}).append(Object.assign(document.createElement('input'), {ariaLabel: name, id: name})); return document.getElementById(name); };
+  const search = field('Buscar'), subject = field('Assunto'), message = field('Mensagem'); search.focus();
+  for (const i of [search, subject, message]) i.addEventListener('keydown', e => { if (e.key != 'Enter') return; lab('sent', {in: i.id, text: i.value}); i.value = ''; add('p', {textContent: 'Enviada'}); search.focus(); });
+}
+</script>

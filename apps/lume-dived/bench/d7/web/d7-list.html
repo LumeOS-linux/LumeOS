@@ -1,0 +1,9 @@
+<!doctype html><meta charset=utf-8><title>Lista de cores</title><script src=/_lab.js></script>
+<style>body{font:18px sans-serif;margin:32px}[role=option]{padding:8px}[aria-selected=true]{background:#cde}</style>
+<body><h1>Lista de cores</h1><div id=l role=listbox tabindex=0 aria-label="Cores"><div role=option aria-selected=true>Azul</div><div role=option>Verde</div><div role=option>Amarelo</div></div><p id=out></p><script>
+let at = 0; const all = [...l.children]; l.focus(); addEventListener('focus', () => l.focus());
+l.addEventListener('keydown', e => {
+  if (e.key == 'ArrowDown') { all[at].removeAttribute('aria-selected'); at = Math.min(at + 1, 2); all[at].setAttribute('aria-selected', true); lab('ok', {what: 'desceu'}); }
+  if (e.key == 'Enter') { out.textContent = 'Cor escolhida: ' + all[at].textContent; lab('ok', {what: 'escolheu ' + all[at].textContent}); }
+});
+</script>
