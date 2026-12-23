@@ -10,8 +10,8 @@ This directory contains Arch / CachyOS PKGBUILDs for installing LumeOS as a stan
 | File | Package | Purpose |
 |---|---|---|
 | `PKGBUILD.lume-comp` | `lume-comp` | Native Rust Wayland compositor dynamically linked against the target distro's shared libraries (`libdisplay-info.so`, `libseat.so`, `libinput.so`, `libpixman-1.so`, `libxkbcommon.so`, `libudev.so`, `mesa`, `vulkan-icd-loader`). |
-| `PKGBUILD.lumeos-desktop` | `lumeos-desktop` | Full LumeOS desktop: shell, native apps (`lume-viewer`, `lume-hints`, `lume-desktop`, `lume-greeter`, etc.), helper scripts, `/usr/lib/lumeos/lume-update-helper` + Polkit policy, `/usr/lib/systemd/user/` units & `90-lumeos.preset`, `tmpfiles.d` greeter cache rule, Wayland session, XDG portals, MIME defaults, Kvantum theme, default wallpaper, greetd template, and OOTB runtime dependencies (`swaylock`, fonts, portals, theming). |
-| `lumeos-desktop.install` | *(pacman hook)* | Applies `/usr/lib/systemd/user-preset/90-lumeos.preset` via `systemctl --global preset` on `post_install` (preserving admin overrides across upgrades), prints non-destructive `greetd` guidance, and warns on `post_remove` if `/etc/greetd/config.toml` still references `lume-greeter-session`. |
+| `PKGBUILD.lumeos-desktop` | `lumeos-desktop` | Full LumeOS desktop: shell, native apps (`lume-viewer`, `lume-hints`, `lume-desktop`, `lume-greeter`, etc.), helper scripts, `/usr/lib/lumeos/lume-update-helper` + Polkit policy, `/usr/lib/systemd/user/` units & `90-lumeos.preset`, `tmpfiles.d` greeter cache rule, Wayland session, XDG portals, MIME defaults, Kvantum theme, default wallpaper, and OOTB runtime dependencies (`swaylock`, fonts, portals, theming). |
+| `lumeos-desktop.install` | *(pacman hook)* | Applies `/usr/lib/systemd/user-preset/90-lumeos.preset` via `systemctl --global preset` on `post_install` (preserving admin overrides across upgrades), and warns on `post_upgrade` and `post_remove` if `/etc/greetd/config.toml` still references `lume-greeter-session`. |
 | `test-pkgbuilds.sh` | *(validator)* | Static + `makepkg --printsrcinfo` + dry-run `package()` validation suite (never compiles Rust locally). |
 | `PKGBUILD`, `PKGBUILD.bin` | `lumeos-git`, `lumeos-bin` | Legacy Hyprland-mode PKGBUILDs. |
 
@@ -89,16 +89,11 @@ sudo ./install.sh --prefix /usr --uninstall
 sudo pacman -Syu lumeos-desktop
 ```
 
-## Enabling the Login Screen (`greetd` + `lume-greeter`)
+## Logging In
 
-`lumeos-desktop` deliberately never overwrites `/etc/greetd/config.toml` or disables an existing display manager during package installation. Instead it ships a ready-to-use template referencing `/usr/bin/lume-greeter-session` at `/usr/share/lumeos/greeter/greetd.config.toml`, and creates `/var/cache/lume-greeter` (`0750 greeter:greeter`) via `/usr/lib/tmpfiles.d/lume-greeter.conf` after `greetd`'s `sysusers.d` hook creates the `greeter` user:
+`lumeos-desktop` never touches `/etc/greetd/config.toml` nor the display manager in use. Pick **LumeOS (lume-comp)** in it (`sddm`, `gdm`, `lightdm`, `greetd`).
 
-```bash
-sudo install -Dm644 /usr/share/lumeos/greeter/greetd.config.toml /etc/greetd/config.toml \
-  && sudo systemctl enable greetd.service
-```
-
-If another display manager (`sddm`, `gdm`, `lightdm`) is already enabled, either pick **LumeOS (lume-comp)** from it or disable it first (`sudo systemctl disable sddm.service`) before enabling `greetd.service`.
+LumeOS's own login screen (`greetd` + `lume-greeter`) is not set up by this package: it needs PAM services, rescue units and a `lume-comp` of its own, which are installed, checked and undone by `scripts/greeter/install-greeter.sh`. Do not point `greetd` at it by hand.
 
 After logging in, run `lume-doctor` to check GPU/Vulkan, portals, fonts, and systemd user units.
 
