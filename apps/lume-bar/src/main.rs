@@ -1439,6 +1439,7 @@ impl Application for Bar {
             Message::BootReady => return self.finish_boot(),
             Message::HoverSwitch(seg) => {
                 if let Some(name) = seg.popup().filter(|name| self.surfaces.hover_switch(name)) {
+                    self.surfaces.hovered(name);
                     let open = surfaces::Request::Open(name, Some(seg.id()));
                     return self.surfaces(surfaces::Event::Request(open));
                 }
