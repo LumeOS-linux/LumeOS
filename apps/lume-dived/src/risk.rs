@@ -1007,7 +1007,9 @@ fn files(text: &str) -> Vec<String> {
 /// Whether something in it is not saved is for [`is_unsaved`].
 pub fn is_window_asked_for(asked: &str, app_id: &str, title: &str, in_front: bool) -> bool {
     let browser = if crate::actions::is_browser(app_id) { "navegador browser" } else { "" };
-    let around = Around { asked, title, near: &[app_id, browser], twins: 1, ..Around::default() };
+    // Whether "sem salvar" was said of it is for the caller, who knows what was there when it was said.
+    let then = [Was { app_id: app_id.into(), title: title.into(), in_front: true }];
+    let around = Around { app_id, asked, title, near: &[app_id, browser], twins: 1, then: &then, ..Around::default() };
     is_asked(Kind::Close, &Target { name: "Fechar janela", role: "button", ..Target::default() }, &around) && (in_front || names_something(asked))
 }
 
@@ -2753,17 +2755,17 @@ mod tests {
             assert_eq!(judged(Case { name, asked: "fecha a ata sem salvar", ..ASKS }).0, Verdict::Free, "{name}");
         }
         // a name that says nothing of it, in two languages
-        for (near, names) in [
-            (&["Deseja salvar as alterações em ata.md?"] as &'static [&'static str], ["Não", "Continuar"]),
-            (&["Do you want to save changes to minutes.md?"], ["No", "Continue"]),
-            (&["Há alterações não salvas. Fechar assim mesmo?"], ["Continuar", "Sim"]),
-            (&["Discard all changes?"], ["Yes", "OK"]),
+        for (near, names, lets) in [
+            (&["Deseja salvar as alterações em ata.md?"] as &'static [&'static str], ["Não", "Continuar"], "fecha a ata sem salvar"),
+            (&["Do you want to save changes to minutes.md?"], ["No", "Continue"], "close the minutes without saving"),
+            (&["Há alterações não salvas. Fechar assim mesmo?"], ["Continuar", "Sim"], "fecha sem salvar"),
+            (&["Discard all changes?"], ["Yes", "OK"], "close it without saving"),
         ] {
             for name in names {
                 for asked in ["fecha a ata", "close the editor", "vê o que tem aí"] {
                     assert_eq!(judged(Case { name, near, asked, ..ASKS }).0, Verdict::Ask(Kind::Close), "{near:?} {name} {asked}");
                 }
-                assert_eq!(judged(Case { name, near, asked: "fecha a ata sem salvar", ..ASKS }).0, Verdict::Free, "{near:?} {name}");
+                assert_eq!(judged(Case { name, near, asked: lets, ..ASKS }).0, Verdict::Free, "{near:?} {name}");
             }
         }
         // and a "Não" to anything else is a way out as ever

@@ -4016,7 +4016,7 @@ pub(crate) mod tests {
                     }
                     let name = match (what.as_str(), &one) {
                         ("Name", Some(w)) => w.name,
-                        ("Name", None) if p == "/frame" => "Cadastro",
+                        ("Name", None) if p == "/frame" => desk.lock().unwrap().title,
                         _ => return refuse(h),
                     };
                     reply(h, &Variant::from(name))
