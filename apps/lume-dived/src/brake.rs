@@ -376,7 +376,8 @@ fn acts_on<'a>(action: &Action<'a>) -> Option<(&'a str, bool)> {
             | WmAction::SetDecorations { .. }
             | WmAction::SetEdgeBarrier { .. }
             | WmAction::MoveLayer { .. }
-            | WmAction::SetLayerCaptureHidden { .. },
+            | WmAction::SetLayerCaptureHidden { .. }
+            | WmAction::EndSession,
         )
         | Action::Shortcut(_)
         | Action::Lease
