@@ -3607,8 +3607,9 @@ impl Launcher {
             let sym = if r.is_dir == Some(true) { ICON_FILES.clone() } else { ICON_FILE_DOC.clone() };
             let is_dir = r.is_dir == Some(true);
             if let Some(p) = &look.kit {
-                let (size, ink) = if is_dir { (13.0, p.accent) } else { (14.0, p.fg) };
-                kit::disc(kit::tinted(sym, size, ink), ICON_SIZE, p)
+                // In the ink of a file's: an accent as dark as #006ECE is not
+                // seen on the disc.
+                kit::disc(kit::tinted(sym, if is_dir { 13.0 } else { 14.0 }, p.fg), ICON_SIZE, p)
             } else {
                 let tint = if is_dir { Color::from_rgb8(0x60, 0xA5, 0xFA) } else { look.sub };
                 container(
@@ -4905,7 +4906,12 @@ mod tests {
             {
                 check(format!("{what} on {place}"), ink, ground, 4.5);
             }
-            check(format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground), 4.5);
+            check(
+                format!("a letter, or the folder, on its disc on {place}"),
+                look.fg,
+                atop(look.glyph_bg, ground),
+                4.5,
+            );
         }
         // The chosen row's plate, from its top to its foot. The letter of a
         // program without an icon is in the middle of it: its line is 14 of
@@ -4914,6 +4920,12 @@ mod tests {
             for (what, ink) in [("title", look.fg), ("subtitle and kind", look.sel_sub)] {
                 check(format!("{what} on {place}"), ink, atop(plate, sheet), 4.5);
             }
+            check(
+                format!("a folder or a file on its disc on {place}"),
+                p.fg,
+                atop(look.glyph_bg, atop(plate, sheet)),
+                3.0,
+            );
         }
         let at = (ROW_H - 14.0) / 2.0 / ROW_H;
         let behind = atop(lume_ui::palette::mix(c.top, c.base, at), sheet);
