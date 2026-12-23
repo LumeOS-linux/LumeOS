@@ -24,7 +24,11 @@ const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
 const ICON_SIZE: f32 = 44.0;
 const TITLE_H: f32 = 18.0;
-const BODY_H: f32 = 30.0;
+/// The body's line at 11 px and 1.3 (a larger text size takes more).
+const BODY_LINE: f32 = 15.0;
+/// Room for three lines: the error («Couldn't log out: this lume-comp is too
+/// old for it. Super+Shift+E logs out.») takes three; the text, two, centred.
+const BODY_H: f32 = 3.0 * BODY_LINE;
 const BUTTON_H: f32 = 28.0;
 const BUTTON_GAP: f32 = 10.0;
 const CARD_W: f32 = 260.0;
@@ -115,6 +119,7 @@ impl Surface for LogOut {
         let body = container(
             text(said)
                 .size(lume_ui::text::px(11.0))
+                .line_height(cosmic::iced::widget::text::LineHeight::Relative(1.3))
                 .wrapping(Wrapping::Word)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(color)),
@@ -122,6 +127,7 @@ impl Surface for LogOut {
         .width(Length::Fill)
         .height(BODY_H)
         .center_x(Length::Fill)
+        .center_y(BODY_H)
         .clip(true);
 
         let buttons = widget::row::with_children(vec![
@@ -198,6 +204,13 @@ mod tests {
 
     #[test]
     fn the_card_is_as_tall_as_what_it_holds() {
-        assert_eq!(CARD_H, 175.0);
+        assert_eq!(CARD_H, 190.0);
+    }
+
+    /// Seen in the VM: the body's second line was cut at 30 px. The error takes three lines.
+    #[test]
+    fn the_body_holds_three_lines() {
+        assert!(BODY_H >= 3.0 * BODY_LINE);
+        assert!(BODY_LINE >= lume_ui::text::px(11.0) * 1.3);
     }
 }
