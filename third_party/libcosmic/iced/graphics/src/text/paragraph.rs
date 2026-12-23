@@ -228,7 +228,6 @@ impl core::text::Paragraph for Paragraph {
             || paragraph.shaping != text.shaping
             || paragraph.wrapping != text.wrapping
             // lume: where it is cut is of its shape too: a resize keeps the cut.
-            || paragraph.ellipsize != text.ellipsize
             || paragraph.align_x != text.align_x
             || paragraph.align_y != text.align_y
         {
