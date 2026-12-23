@@ -1901,8 +1901,6 @@ mod tests {
         }
     }
 
-    /// The measures the menu always had, by hand: what `nevoa` brought in is
-    /// not to move them.
     /// Enter presses the row the pointer is on, and none once it is on the zoom.
     #[test]
     fn enter_presses_what_the_pointer_is_on_and_not_where_it_was() {
@@ -1915,6 +1913,8 @@ mod tests {
         assert_eq!(place_of(Some(MenuItem::PaneClose), ONE), None, "of a menu that does not have it");
     }
 
+    /// The measures the menu always had, by hand: what `nevoa` brought in is
+    /// not to move them.
     #[test]
     fn in_hoje_the_menu_measures_what_it_did() {
         if nevoa::on() {
