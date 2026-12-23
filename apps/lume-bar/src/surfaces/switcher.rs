@@ -817,6 +817,24 @@ impl Switcher {
         image_cache::evict(evicted)
     }
 
+    /// Starts by the host (`lume-bar msg toggle switcher`), not by a key.
+    fn begin_by_host(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        self.slot = SwitcherSlot::AltTab;
+        self.profile = SwitcherConfig::read().alt_tab;
+        let evict = self.begin(Mode::Window, shared);
+        let focused = self.effective_focused(shared);
+        self.selected = self.initial(1, &focused);
+        self.shown = true;
+        self.resolve_icons();
+        self.screen = (screen.width, screen.height);
+        let epoch = self.epoch;
+        let refresh = cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Msg::Refresh(epoch, 5)
+        });
+        Task::batch([evict, refresh])
+    }
+
     /// The card shows: icons, fresh titles, captures.
     fn show(&mut self, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         self.shown = true;
@@ -1526,29 +1544,31 @@ impl Surface for Switcher {
         Some(Point::new(((screen.width - card_w) / 2.0).round(), top))
     }
 
-    fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
-        // Opened by the host (`lume-bar msg toggle switcher`), not by a key.
-        if !self.active {
-            let cfg = SwitcherConfig::read();
-            self.slot = SwitcherSlot::AltTab;
-            self.profile = cfg.alt_tab;
-            let evict = self.begin(Mode::Window, shared);
-            let focused = self.effective_focused(shared);
-            self.selected = self.initial(1, &focused);
-            self.shown = true;
-            self.open_started = Some(Instant::now());
-            self.resolve_icons();
-            self.screen = (screen.width, screen.height);
-            let epoch = self.epoch;
-            let refresh = cosmic::task::future(async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                Msg::Refresh(epoch, 5)
-            });
-            return Task::batch([evict, refresh]);
+    /// Its card takes another list while open (Super+Tab over Alt+Tab, the
+    /// minimized windows).
+    const GROWS: bool = true;
+
+    /// The list first: the card is as wide as it is long. By a key it is made
+    /// already, and shows even when there is nothing minimized to list.
+    fn before_open(&mut self, shared: &Shared, screen: &Screen) -> (bool, Task<Msg>) {
+        if self.active {
+            return (true, Task::none());
         }
+        let task = self.begin_by_host(shared, screen);
+        let opens = !self.entries.is_empty();
+        if !opens {
+            // The new epoch drops the refresh too.
+            self.on_close();
+        }
+        (opens, task)
+    }
+
+    fn on_open(&mut self, shared: &Shared, screen: &Screen) -> Task<Msg> {
+        // Only in a preview, where nothing is measured first.
+        let task = if self.active { Task::none() } else { self.begin_by_host(shared, screen) };
         self.open_started = Some(Instant::now());
         self.screen = (screen.width, screen.height);
-        Task::none()
+        task
     }
 
     fn on_close(&mut self) {
@@ -1654,8 +1674,23 @@ fn input_event(event: Event, _status: event::Status, _id: window::Id) -> Option<
 }
 
 #[cfg(test)]
-mod tests {
+impl Switcher {
+    /// The message that reads its list again.
+    pub(super) fn refreshed(&self) -> Msg {
+        Msg::Refresh(self.epoch, 0)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
     use super::*;
+
+    /// `n` windows on the desktop shown.
+    pub(in crate::surfaces) fn desktop(n: i32) -> hypr::State {
+        let monitor = hypr::Monitor { id: 0, name: "DP-1".into(), focused: true, ..Default::default() };
+        let clients = (0..n).map(|i| client(&format!("0x{i}"), "org.lumeos.Files", 1, "1", 0, i)).collect();
+        hypr::State { monitors: vec![monitor], clients, active: 1, ..Default::default() }
+    }
 
     fn client(address: &str, class: &str, ws: i32, name: &str, monitor: i32, history: i32) -> hypr::Client {
         hypr::Client {
