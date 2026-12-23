@@ -26,7 +26,15 @@ pub fn head<'a>(look: &Look, name: &str, said: &str) -> Element<'a, Msg> {
 
 /// The line under it: how it is, in as many lines as that takes.
 pub fn state<'a>(said: String, ink: Color) -> Element<'a, Msg> {
-    let said = style::text(said, Style::Callout).wrapping(Wrapping::Word).class(cosmic::style::Text::Color(ink));
+    state_and_why(said, ink, None)
+}
+
+/// The same, with the reason under it in an ink of its own.
+pub fn state_and_why<'a>(said: String, ink: Color, why: Option<(String, Color)>) -> Element<'a, Msg> {
+    let line = |(said, ink): (String, Color)| {
+        style::text(said, Style::Callout).wrapping(Wrapping::Word).class(cosmic::style::Text::Color(ink))
+    };
+    let said = widget::column::with_capacity(2).push(line((said, ink))).push_maybe(why.map(line));
     container(said).padding(Padding { top: 2.0, right: PAD, bottom: 8.0, left: PAD }).width(Length::Fill).into()
 }
 
