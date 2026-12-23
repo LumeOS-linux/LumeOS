@@ -497,6 +497,33 @@ fn a_name_being_edited_stays_while_scrolled_away() {
         }
         assert!(sim.offset() > 5000.0);
         assert_eq!(focused(&mut sim, None), Some(true), "{view:?}: the field lost the keyboard");
+        // What is typed there goes into the same name, and it is still there
+        // when its row comes back.
+        use cosmic::iced::keyboard;
+        let key = keyboard::Key::Character("x".into());
+        sim.event(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: Default::default(),
+            text: Some("x".into()),
+            repeat: false,
+        }));
+        let being = |sim: &Sim| {
+            let rename = sim.app.tab().rename.as_ref().expect("the name being edited");
+            assert_eq!(rename.from, PathBuf::from("/tmp/Item 00004.txt"));
+            rename.text.clone()
+        };
+        let text = being(&sim);
+        assert!(text.contains('x') && text != "half a na", "{view:?}: {text}");
+        for _ in 0..70 {
+            sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: 900.0 });
+            sim.now = Instant::now().max(sim.now + Duration::from_millis(16));
+            sim.pass(Event::Window(core_window::Event::RedrawRequested(sim.now)));
+        }
+        assert_eq!((sim.offset(), focused(&mut sim, None)), (0.0, Some(true)), "{view:?}");
+        assert_eq!(being(&sim), text, "{view:?}");
     }
 }
 
@@ -522,14 +549,14 @@ fn a_listing_builds_as_many_rows_however_long_it_is() {
     }
 }
 
-/// How long a frame takes with 50, 3000 and 20 000 items, whatever is done.
+/// How long a frame takes with 50 to 20 000 items, whatever is done.
 /// Times: by hand, on a release build and a machine with nothing else on.
 #[test]
 #[ignore = "measures times"]
 fn a_frame_costs_the_same_however_long_the_listing_is() {
     for view in [View::List, View::Grid] {
         let mut base = std::collections::HashMap::new();
-        for n in [50, 3000, 20_000] {
+        for n in [50, 500, 1200, 5000, 20_000] {
             let mut sim = Sim::new(view, n);
             for what in ["still", "zoom", "scroll", "select", "pointer", "select all"] {
                 let mut times = Vec::new();
@@ -778,4 +805,99 @@ fn a_drag_outlives_the_row_it_started_on() {
         sim.event(Event::Dnd(DndEvent::Source(SourceEvent::Finished)));
         assert!(!sim.app.own_drag, "{view:?}: the end of the drag was lost");
     }
+}
+
+/// A long Shift+click and Ctrl+A take also what is not built, and what is
+/// chosen stays the same files when others come before them.
+#[test]
+fn what_is_out_of_sight_is_chosen_too() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 3000);
+        sim.app.tab_mut().click(3, false, false);
+        for _ in 0..30 {
+            sim.wheel(mouse::ScrollDelta::Pixels { x: 0.0, y: -900.0 });
+            sim.frame();
+        }
+        let (name, at) = in_the_middle(&mut sim);
+        let built = sim.look().texts.len();
+        sim.app.modifiers = cosmic::iced::keyboard::Modifiers::SHIFT;
+        sim.point(at.x, at.y);
+        for button in [mouse::Event::ButtonPressed, mouse::Event::ButtonReleased] {
+            sim.event(Event::Mouse(button(mouse::Button::Left)));
+        }
+        let pos = place(&sim, &name);
+        assert_eq!(sim.app.tab().selected, (3..pos + 1).collect(), "{view:?}: up to {name}");
+        assert!(pos > 3 * built, "{view:?}: {pos} items chosen, {built} built");
+        let chosen = sim.app.tab().selected_paths();
+        // Three files come before them all, and the listing turns around.
+        let mut more = items(3000);
+        for k in 0..3 {
+            let name = format!("Item 0000{k}a.txt");
+            more.push(tab::tests::fake_item(&format!("/tmp/{name}"), &name, false, 1, "text/plain"));
+        }
+        scan(&mut sim.app, more);
+        sim.frame();
+        assert_eq!(sim.app.tab().selected_paths(), chosen, "{view:?}");
+        let mut sort = sim.app.tab().sort;
+        sort.ascending = !sort.ascending;
+        sim.app.tab_mut().set_sort(sort);
+        sim.frame();
+        let mut turned = sim.app.tab().selected_paths();
+        turned.sort();
+        assert_eq!(turned, chosen, "{view:?}");
+        let control = cosmic::iced::keyboard::Modifiers::CTRL;
+        sim.app.modifiers = control;
+        sim.send(Message::Key(control, cosmic::iced::keyboard::Key::Character("a".into())));
+        assert_eq!(sim.app.tab().selected_paths().len(), 3003, "{view:?}");
+    }
+}
+
+/// A rubber band held at the edge scrolls, and has every item it went over,
+/// also those no longer built.
+#[test]
+fn a_rubber_band_takes_what_it_scrolled_past() {
+    for view in [View::List, View::Grid] {
+        let mut sim = Sim::new(view, 3000);
+        let (_, pane, _) = sim.look().pane.unwrap();
+        // Off every name: past them in the list, before them in the grid.
+        let (from, to) = match view {
+            View::List => (pane.x + pane.width - 40.0, pane.x + 40.0),
+            View::Grid => (pane.x + 4.0, pane.x + pane.width - 40.0),
+        };
+        sim.point(from, pane.y + 200.0);
+        sim.event(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+        sim.point(to, pane.y + pane.height - 3.0);
+        for _ in 0..200 {
+            sim.frame();
+        }
+        let offset = sim.offset();
+        assert!(offset > 2000.0, "{view:?}: scrolled to {offset}");
+        let selected = sim.app.tab().selected.clone();
+        let (first, last) = (*selected.first().unwrap(), *selected.last().unwrap());
+        assert_eq!(selected.len(), last - first + 1, "{view:?}: {first} to {last}");
+        let texts = sim.look().texts;
+        let built = |pos: usize| {
+            let name = &sim.app.tab().item_at(pos).unwrap().display_name;
+            texts.iter().any(|(t, _)| t == name)
+        };
+        assert!(!built(first) && built(last), "{view:?}: {first} to {last}");
+        sim.event(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
+        sim.frame();
+        assert_eq!(sim.app.tab().selected, selected, "{view:?}: let go");
+    }
+}
+
+/// An item in the middle of the pane, and a point on its name.
+fn in_the_middle(sim: &mut Sim) -> (String, Point) {
+    let look = sim.look();
+    let (_, pane, offset) = look.pane.unwrap();
+    let y = |b: &Rectangle| b.y - offset.y + b.height / 2.0;
+    let inside = |b: &Rectangle| (pane.y + 250.0..pane.y + 450.0).contains(&y(b));
+    let (name, b) = look.texts.into_iter().find(|(_, b)| inside(b)).unwrap();
+    (name, Point::new(b.x + 10.0, y(&b)))
+}
+
+fn place(sim: &Sim, name: &str) -> usize {
+    let tab = sim.app.tab();
+    (0..tab.visible.len()).find(|&pos| tab.item_at(pos).unwrap().display_name == name).unwrap()
 }
