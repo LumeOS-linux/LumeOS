@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Length, Padding};
 use cosmic::widget::{self, container, mouse_area, svg, text};
@@ -513,7 +514,9 @@ fn mixer_row<M: Clone + 'static>(
 ) -> Element<'static, M> {
     let name = text(name)
         .size(lume_ui::text::px(12.0))
+        .width(Length::Fill)
         .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
         .class(cosmic::style::Text::Color(if muted { look.fg_subtle } else { look.fg }));
     widget::column::with_children(vec![
         container(name).padding([0, PAD as u16]).height(if kit::nevoa() { 15.0 } else { 16.0 }).width(Length::Fill).into(),
