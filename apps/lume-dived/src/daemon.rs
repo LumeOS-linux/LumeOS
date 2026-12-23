@@ -14563,7 +14563,9 @@ sys.stdin.read()
             let shop = "http://loja.test/p/feijao?id=1";
             for (first, now, kept) in [
                 ((shop, "Feijão", 0), (shop, "Avaliações", 0), true), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=1&added=1#topo", "Adicionado", 0), true),
-                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), false),
+                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=2", "Arroz", 0), false),
+                // the same page under another session or size: nothing tells it from another thing, and two of one are worse
+                ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), true),
                 (("", "Arroz", 0), ("", "Arroz integral", 0), false), (("", "Arroz", 0), ("", "Arroz adicionado ao carrinho", 0), true), (("", "", 0), ("", "Arroz", 0), true),
                 ((shop, "Produtos", 0), (shop, "Produtos", 1), false), ((shop, "Feijão", 0), ("", "Arroz", 0), true),
             ] {

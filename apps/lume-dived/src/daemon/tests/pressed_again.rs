@@ -316,9 +316,12 @@ async fn a_button_that_added_is_not_another_one_for_its_new_name() {
     let (pressed, said) = clicks("then-pay", "compra o feijão", pages, &[target("Adicionar ao carrinho"), target("Finalizar compra")]).await;
     assert_eq!(pressed.len(), 2, "{said}");
     for (name, then, times) in [("variant", "http://loja.test/p?variant=2 Feijão", 1), ("other-id", "http://loja.test/p?variant=2 Arroz", 2), ("other-path", "http://loja.test/q?variant=2 Feijão", 2)] {
-        let pages = vec![page("http://loja.test/p?variant=1 Feijão", "Adicionar ao carrinho"), page(then, "Adicionar ao carrinho")];
-        let (pressed, said) = clicks(name, "põe no carrinho", pages, &[target("Adicionar ao carrinho"), target("Adicionar ao carrinho")]).await;
-        assert_eq!(pressed.len(), times, "{name}: {said}");
+        // a link in between, or the very same step again would be held back by the screen alone
+        let shop = |title| (title, vec![("button", "Adicionar ao carrinho", 200.0, 300.0), ("link", "Outra opção", 200.0, 400.0)]);
+        let first = "http://loja.test/p?variant=1 Feijão";
+        let add = || target("Adicionar ao carrinho");
+        let (pressed, said) = clicks(name, "põe no carrinho", vec![shop(first), shop(first), shop(then)], &[add(), target("Outra opção"), add()]).await;
+        assert_eq!(pressed.len(), times + 1, "{name}: {said}");
     }
 }
 

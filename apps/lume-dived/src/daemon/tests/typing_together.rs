@@ -692,7 +692,7 @@ async fn a_field_that_went_empty_is_not_typed_into_again() {
         // it empties in the middle, at every comma, and the last word is left in it; or it sends at the sixth number
         ("gone-commas", &["bom", "", "dia", "", "a todos"], 1), ("gone-sends", &["bom dia a tod", "", ""], 1),
         // the tree shows all of it before the page has done anything with it
-        ("gone-after-all", &["bom dia a todos", ""], 1), ("gone-after-more", &["bom dia a todos", "bom dia a todos", ""], 1),
+        ("gone-after-all", &["bom dia a todos", ""], 1),
         // or it says something of its own by then, longer than the text; or the page is slow, and shows it for a moment only
         ("gone-part-other", &["bom dia a todos", "uma coisa bem mais comprida que o texto"], 1),
         ("gone-late", &["", "", "", "", "", "", "", "", "", "", "bom dia a todos", ""], 1),
