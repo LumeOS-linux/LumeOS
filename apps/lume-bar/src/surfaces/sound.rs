@@ -152,7 +152,7 @@ impl Surface for Sound {
     const NAMESPACE: &'static str = "lume_sound_popover";
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
-    const SERVICES: &'static [&'static str] = &["audio", "bt"];
+    const SERVICES: &'static [&'static str] = &["audio", "bt", "buds"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {
@@ -621,6 +621,11 @@ mod tests {
         assert_eq!(firefox.volume, 0.8, "the loudest stands for the app");
         assert!(!firefox.muted, "muted only when every stream is");
         assert!(g[0].muted && g[0].key == "mpv");
+    }
+
+    #[test]
+    fn what_the_buds_say_redraws_the_card() {
+        assert!(<Sound as Surface>::SERVICES.contains(&"buds"));
     }
 
     #[test]
