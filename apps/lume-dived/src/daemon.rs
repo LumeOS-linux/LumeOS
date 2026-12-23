@@ -58,6 +58,8 @@ use crate::usage::credits;
 use crate::brain::{self, BrainInput};
 use crate::scribe;
 use crate::titles::same_title;
+use crate::keyper;
+use crate::refusal::NO_ACCOUNT;
 use crate::switch::{self, Switch};
 use crate::voice::{
     MicGate, VoiceEvent, is_voice_stop_command, speak_reply_elevenlabs,
@@ -3731,10 +3733,11 @@ async fn start_prompt_turn(
         // Deep: the model works through Dive's MCP tools.
         let times = { shared_clone.lock().await.times.clone() };
         let mut at_work = Some(times.of(Some(epoch)).part(Part::Model));
+        let mut used_a_tool = false;
         let (tx, mut rx) = mpsc::channel::<TurnEvent>(64);
         let switch = shared_clone.lock().await.switch.clone();
         let prompt = format!("{}{prompt}", unsettled(&shared_clone).await);
-        tokio::spawn(switch.while_on(run_subscription_turn(config, mode, tier, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
+        tokio::spawn(switch.while_on(long_request(config, mode, wm_state, prompt, cancel_rx.clone(), epoch, tx)));
 
         while let Some(ev) = rx.recv().await {
             let mut st = shared_clone.lock().await;
@@ -3746,6 +3749,7 @@ async fn start_prompt_turn(
                 // Said before the next tool was used, and maybe turned down: only the last message is the answer.
                 TurnEvent::Delta(_) => {}
                 TurnEvent::Step(step) => {
+                    used_a_tool |= step.kind == "tool";
                     let _ = st.events_tx.send(DaemonEvent::StepLog { step });
                 }
                 TurnEvent::Spent(spent) => {
@@ -3763,7 +3767,7 @@ async fn start_prompt_turn(
                         summary
                     } else if on {
                         log::warn!("lume-dived: the Deep turn failed: {summary}");
-                        model_failure(&summary)
+                        long_failure(&summary, used_a_tool)
                     } else {
                         not_done(STOPPED, None)
                     };
@@ -3778,6 +3782,27 @@ async fn start_prompt_turn(
 
     let st = shared.lock().await;
     DaemonReply::ok_status(st.status.clone())
+}
+
+/// A request the model carries out with Dive's tools. The tunnel is waited for before it, and never after: a tool
+/// may have acted by then, and a second model would do it again.
+async fn long_request(
+    config: DiveConfig,
+    mode: DiveMode,
+    wm_state: WmState,
+    prompt: String,
+    mut cancel_rx: watch::Receiver<bool>,
+    epoch: u64,
+    tx: mpsc::Sender<TurnEvent>,
+) {
+    let there = tokio::select! {
+        there = keyper::is_there() => there,
+        () = async { _ = cancel_rx.wait_for(|stop| *stop).await } => Err("Cancelled by user.".into()),
+    };
+    match there {
+        Ok(()) => run_subscription_turn(config, mode, ExecutionTier::Deep, wm_state, prompt, cancel_rx, epoch, tx).await,
+        Err(summary) => _ = tx.send(TurnEvent::Finished { ok: false, summary }).await,
+    }
 }
 
 /// Refusals and failures by their fixed beginning, in the user's words. What is not here is told as
@@ -3872,12 +3897,14 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     (NOT_IN_FRONT, "a janela não veio para a frente"),
     (NO_SUCH_WINDOW, "o alvo não está mais na tela, ou não foi encontrado"),
     (BROKEN_PLAN, "a resposta do modelo veio quebrada, e nada dela foi feito"),
+    (NO_ACCOUNT, CLAUDE_FAILED),
 ];
 const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez nada na tela. Para ele agir, mude para Act no HUD.";
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
 const ON_SCREEN: &str = "Marquei na tela.";
+const CLAUDE_FAILED: &str = "o Claude não conseguiu responder";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
 const OPEN_OPTIONS: &str = "refused: the Dive opens an app without options, so nothing of the plan ran";
@@ -3968,6 +3995,9 @@ fn is_for_the_user(error: &str) -> bool {
 
 /// What the user reads when `what` was not done.
 fn not_done(error: &str, what: Option<&str>) -> String {
+    if let Some(said) = error.strip_prefix(NO_ACCOUNT) {
+        return model_failure(said);
+    }
     let why = in_plain_words(error);
     if why == INTERRUPTED {
         return "O pedido foi interrompido.".into();
@@ -4133,21 +4163,28 @@ fn outcome_of(error: &str, ran: bool, in_doubt: bool) -> String {
 }
 
 /// Why the model's own process failed, in the user's words. What it wrote goes to the log.
-fn why_no_answer(error: &str) -> &'static str {
-    let lower = error.to_lowercase();
+fn why_no_answer(error: &str) -> String {
     if error == crate::engine::NO_ANSWER {
-        in_plain_words(error)
-    } else if lower.contains("limit") {
-        "o limite de uso do Claude acabou por enquanto"
-    } else if lower.contains("login") || lower.contains("api key") || lower.contains("authentic") {
-        "o Claude pede para entrar na conta de novo"
-    } else {
-        "o Claude não conseguiu responder"
+        return in_plain_words(error).into();
     }
+    crate::refusal::of_the_account(error).unwrap_or_else(|| CLAUDE_FAILED.into())
 }
 
 fn model_failure(error: &str) -> String {
     if error == crate::engine::NO_ANSWER { error.into() } else { format!("Não consegui: {}.", why_no_answer(error)) }
+}
+
+const MAYBE_DONE: &str = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+
+/// The same for a long request. What its tools did stays done, so asking again may do it twice.
+fn long_failure(error: &str, used_a_tool: bool) -> String {
+    if crate::refusal::is_cut(error) {
+        format!("A ligação com o Claude caiu no meio. {MAYBE_DONE}")
+    } else if used_a_tool {
+        format!("{} {MAYBE_DONE}", model_failure(error))
+    } else {
+        model_failure(error)
+    }
 }
 
 /// Failed steps the Fast loop goes on after: in one request, and one after the other. Every look at
@@ -5614,7 +5651,7 @@ async fn run_claude_skydive_loop(
             Ok(p) => p,
             Err(err) => {
                 log::warn!("lume-dived: the Fast worker failed: {err}");
-                end = Some((false, log.failed(why_no_answer(&err))));
+                end = Some((false, log.failed(&why_no_answer(&err))));
                 break;
             }
         };
@@ -5771,6 +5808,11 @@ async fn run_claude_skydive_loop(
             Waiting { before: Arc::clone(&scene), app: launch.map(|launch| launch.bin), site, window, there: wm_state.windows.iter().map(|w| (w.id.clone(), w.pid)).collect(), in_menu: log.in_menu }
         });
         match result {
+            Err(Halted::Retry { error, .. }) if error.starts_with(NO_ACCOUNT) => {
+                trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
+                end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
+                break;
+            }
             Err(Halted::End(error)) => {
                 trace::emit("turn.trouble", json!({ "why": in_plain_words(&error), "retry": false, "done": log.done.len() }));
                 end = Some((false, log.ended_by(&error, &shared.lock().await.proof)));
@@ -14241,6 +14283,131 @@ sys.stdin.read()
     }
 
     #[tokio::test]
+    async fn both_models_and_the_aim_say_when_the_limit_is_over_and_what_to_do_without_an_account() {
+        let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+        let cases = [
+            ("limit", limit, "o limite de uso do Claude acabou; volta em 28/12, à 1h."),
+            ("key", "API Error: 403 Local Claude transport only.", "o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."),
+            ("room", "API Error: Request rejected (429) · No account in the pool can serve this model right now", "nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde."),
+        ];
+        for (name, said, told) in cases {
+            let refusal = json!({ "type": "result", "subtype": "success", "is_error": true, "result": said });
+            let claude = FakeCli::saying(&format!("account-{name}"), &format!("read -r line; cat <<'SAID'\n{refusal}\nSAID"));
+            for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+                let (sock, _) = fake_comp(&format!("account-{name}-{path}"), "ok");
+                let shared = acting(&sock);
+                let mut events = {
+                    let mut st = shared.lock().await;
+                    st.config.claude_bin = Some(claude.bin.clone());
+                    st.events_tx.subscribe()
+                };
+                assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+                let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+                assert!(!ok && summary.starts_with(&format!("Não consegui: {told}")), "{path}: {summary}");
+                assert!(!summary.contains("resets") && !summary.contains("API Error"), "{path}: {summary}");
+            }
+            let config = DiveConfig { claude_bin: Some(claude.bin.clone()), ..DiveConfig::default() };
+            let aimer = VisionAimer::new(Switch::new(true));
+            let picture = CapturedFrame { width: 800, height: 600, ..CapturedFrame::default() };
+            let error = tokio::time::timeout(Duration::from_secs(20), aimer.locate(&config, &picture, "o botão azul")).await.unwrap().unwrap_err();
+            assert!(not_done(&error, None).starts_with(&format!("Não consegui: {told}")), "aim: {error}");
+        }
+    }
+
+    /// A long request to a `claude` that says these lines and ends.
+    async fn long_request_that_ends(name: &str, lines: &[Value]) -> (usize, bool, String) {
+        let said: String = lines.iter().map(|line| format!("echo '{line}'; ")).collect();
+        let claude = FakeCli::saying(name, &format!("read -r l; {said}"));
+        let (sock, _) = fake_comp(name, "ok");
+        let shared = acting(&sock);
+        let mut events = {
+            let mut st = shared.lock().await;
+            st.config.claude_bin = Some(claude.bin.clone());
+            st.events_tx.subscribe()
+        };
+        assert!(start_prompt_turn(&shared, "pesquisa no jira e compara os dois projetos".into(), None, None).await.ok);
+        let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+        (claude.count(), ok, summary)
+    }
+
+    #[tokio::test]
+    async fn a_long_request_never_begins_again_and_says_that_a_part_may_be_done() {
+        let tool = json!({ "type": "assistant", "message": { "content": [{ "type": "tool_use", "name": "mcp__lume-dive__dive_act_batch", "input": {} }] } });
+        let failed = |said: &str| json!({ "type": "result", "is_error": true, "result": said });
+        let cut = "A ligação com o Claude caiu no meio. Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        for (at, said) in ["API Error: Connection closed mid-response.", "Unable to connect to API (ConnectionRefused)"].into_iter().enumerate() {
+            for (used, lines) in [("tool", vec![tool.clone(), failed(said)]), ("none", vec![failed(said)])] {
+                assert_eq!(long_request_that_ends(&format!("long-cut-{at}-{used}"), &lines).await, (1, false, cut.into()), "{said}");
+            }
+        }
+        let no_room = "API Error: Request rejected (429) · No account in the pool can serve this model right now";
+        let told = "Não consegui: nenhuma conta do Claude no Keyper tem cota agora. Tente mais tarde.";
+        assert_eq!(long_request_that_ends("long-room", &[failed(no_room)]).await, (1, false, told.into()));
+        let part = "Parte do pedido pode já ter sido feita: confira na tela antes de pedir de novo.";
+        assert_eq!(long_request_that_ends("long-room-tool", &[tool.clone(), failed(no_room)]).await, (1, false, format!("{told} {part}")));
+        // words that nobody here knows, as another version of `claude` may use
+        let (asked, ok, summary) = long_request_that_ends("long-unknown-tool", &[tool, failed("Zebra: the quasar left the building")]).await;
+        assert_eq!((asked, ok), (1, false));
+        assert!(summary.ends_with(part) && !summary.contains("Zebra"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_long_request_that_waits_for_the_tunnel_stops_when_asked_to() {
+        crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+        let (stop, stopped) = watch::channel(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let began = Instant::now();
+        let request = long_request(DiveConfig::default(), DiveMode::Act, WmState::default(), "oi".into(), stopped, 1, tx);
+        let ((), ()) = tokio::join!(request, async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(true).unwrap();
+        });
+        crate::session::KEYPER_MISSES.with(|left| left.set(0));
+        assert!(matches!(rx.recv().await, Some(TurnEvent::Finished { ok: false, .. })));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn without_the_tunnel_both_models_say_so_and_none_starts() {
+        let claude = FakeCli::new("no-tunnel");
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            crate::session::KEYPER_MISSES.with(|left| left.set(usize::MAX));
+            let (sock, _) = fake_comp(&format!("no-tunnel-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            let began = Instant::now();
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: o Keyper não respondeu"), "{path}: {summary}");
+            assert!(began.elapsed() < Duration::from_secs(4), "{path}: {:?}", began.elapsed());
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn without_the_key_of_keyper_both_models_refuse_at_once() {
+        let claude = FakeCli::new("no-key");
+        crate::session::KEYPER.with(|key| *key.borrow_mut() = Err(crate::keyper::NoKey::Missing));
+        for (path, prompt) in [("fast", "o que tem nessa tela?"), ("deep", "pesquisa no jira e compara os dois projetos")] {
+            let (sock, _) = fake_comp(&format!("no-key-{path}"), "ok");
+            let shared = acting(&sock);
+            let mut events = {
+                let mut st = shared.lock().await;
+                st.config.claude_bin = Some(claude.bin.clone());
+                st.events_tx.subscribe()
+            };
+            assert!(start_prompt_turn(&shared, prompt.into(), None, None).await.ok);
+            let (ok, summary) = tokio::time::timeout(Duration::from_secs(20), finished(&mut events)).await.unwrap();
+            assert!(!ok && summary.starts_with("Não consegui: falta a chave do Keyper. Para gravar a chave, rode no terminal: lume-dive-key."), "{path}: {summary}");
+        }
+        assert_eq!(claude.count(), 0);
+    }
+
+    #[tokio::test]
     async fn a_turn_that_runs_out_of_time_stops_its_step_and_keeps_no_lease() {
         let (sock, seen) = fake_comp("late", "ok");
         let shared = acting(&sock);
@@ -16102,6 +16269,20 @@ sys.stdin.read()
             // what the user decided is not handed back
             let turn = run("said-no", &[plan, plan], vec![failed("refused: the user did not allow it on the HUD. It was not done")]).await;
             assert!(turn.answer.contains("você não autorizou") && !turn.answer.contains("faça você mesmo"), "{}", turn.answer);
+        }
+
+        #[tokio::test]
+        async fn a_refusal_for_the_account_ends_the_request_and_says_when_or_what_to_do() {
+            let refused = |said: &str| format!("{NO_ACCOUNT}{said}");
+            let limit = "You've hit your weekly limit · resets Dec 28, 1am (America/Sao_Paulo)";
+            // while it aims: the model is asked no second time
+            let turn = run("aim-limit", &[CLICK; 3], vec![failed(&refused(limit))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o limite de uso do Claude acabou; volta em 28/12, à 1h."), "{}", turn.answer);
+            assert!(!turn.answer.contains("Dec") && !turn.answer.contains("resets"), "{}", turn.answer);
+            let turn = run("aim-login", &[CLICK; 3], vec![failed(&refused("API Error: 403 Local Claude transport only."))]).await;
+            assert_eq!((turn.ok, turn.asked.len()), (false, 1));
+            assert!(turn.answer.starts_with("Não consegui: o Keyper recusou a chave do Dive. Para gravar a chave, rode no terminal: lume-dive-key."), "{}", turn.answer);
         }
 
         #[tokio::test]

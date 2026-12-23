@@ -247,7 +247,8 @@ pub async fn look(shared: &Arc<Mutex<SharedState>>, question: &str, careful: boo
     tokio::spawn(async move { refill.prewarm(&config, careful).await });
     let answer = match reply {
         Ok(Ok(text)) => parse(&text),
-        Ok(Err(err)) => Err(err),
+        // The user reads why, when it is Keyper or the account.
+        Ok(Err(err)) => Err(crate::refusal::of_the_account(&err).unwrap_or(err)),
         Err(_) => Err("looking took too long".into()),
     };
     let out = match answer {
