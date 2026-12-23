@@ -242,7 +242,7 @@ fn srgba(c: lume_tokens::Color) -> Srgba {
 /// buttons and the veils from the grounds by rules of its own: those that the
 /// look draws are put in their place.
 fn dressed(mut theme: Theme, look: &look::Look) -> Theme {
-    use cosmic_theme::Component;
+    use cosmic_theme::{Component, Container};
     let c = |name: &str| srgba(look.color(name).expect("a colour of the look"));
     let (ink, line, accent) = (c("ink"), c("solid-line"), c("accent"));
     let off = |c: Srgba| Srgba::new(c.red, c.green, c.blue, c.alpha * 0.5);
@@ -291,25 +291,34 @@ fn dressed(mut theme: Theme, look: &look::Look) -> Theme {
     }
     // What this colour writes is `danger`; what it fills, the solid red.
     solid(&mut theme.destructive_button, ["danger-solid", "danger-hover", "danger-pressed", "on-danger"]);
-    for (ground, base) in [(&mut theme.background, "page"), (&mut theme.primary, "card"), (&mut theme.secondary, "solid-fill")] {
-        ground.base = c(base);
-        ground.on = ink;
-        ground.divider = line;
-        ground.component.on = ink;
-        ground.component.on_disabled = off(ink);
-        ground.component.divider = line;
-        ground.component.border = line;
-        ground.component.selected = c("solid-chosen");
-        ground.component.focus = accent;
+    // The grounds are libcosmic's own to write: they go through the form they
+    // have on disk. The see-through ones too, as solid: no glass is asked for.
+    let mut value = serde_json::to_value(&theme).expect("a theme is written");
+    for (names, base) in [
+        (["background", "transparent_background"], "page"),
+        (["primary", "transparent_primary"], "card"),
+        (["secondary", "transparent_secondary"], "solid-fill"),
+    ] {
+        for name in names {
+            let mut ground: Container = serde_json::from_value(value[name].take()).expect("a ground is read");
+            ground.base = c(base);
+            ground.on = ink;
+            ground.divider = line;
+            // The menus' and the lists' items lie on these.
+            let item = &mut ground.component;
+            item.base = c(base);
+            item.hover = c("solid-fill-2");
+            item.pressed = c("solid-pressed");
+            item.on = ink;
+            item.on_disabled = off(ink);
+            item.divider = line;
+            item.border = line;
+            item.selected = c("solid-chosen");
+            item.focus = accent;
+            value[name] = serde_json::to_value(ground).expect("a ground is written");
+        }
     }
-    // The menus' and the lists' items lie on these.
-    theme.background.component.base = c("page");
-    theme.background.component.hover = c("solid-fill");
-    theme.background.component.pressed = c("solid-fill-2");
-    theme.primary.component.base = c("card");
-    theme.primary.component.hover = c("solid-fill");
-    theme.primary.component.pressed = c("solid-fill-2");
-    theme
+    serde_json::from_value(value).expect("a theme is read")
 }
 
 fn builder(inp: &Inputs, dark: bool, icons_name: &str) -> ThemeBuilder {
@@ -547,18 +556,18 @@ mod tests {
                 if !set.nevoa() {
                     // Today's: untouched by all this.
                     let bg = if dark { lume::DARK_BG } else { lume::LIGHT_BG };
-                    assert_eq!(theme.background.base, rgba(bg));
+                    assert_eq!(theme.background(false).base, rgba(bg));
                     assert_eq!(theme.corner_radii, radii());
                     continue;
                 }
                 let look = look::Look::new(set, dark, inp.accent(dark));
                 let c = |n: &str| look.color(n).unwrap();
                 for (what, got, want) in [
-                    ("window", theme.background.base, "page"),
-                    ("card", theme.primary.base, "card"),
-                    ("text", theme.background.on, "ink"),
-                    ("text on a card", theme.primary.on, "ink"),
-                    ("a menu's item", theme.background.component.on, "ink"),
+                    ("window", theme.background(false).base, "page"),
+                    ("card", theme.primary(false).base, "card"),
+                    ("text", theme.background(false).on, "ink"),
+                    ("text on a card", theme.primary(false).on, "ink"),
+                    ("a menu's item", theme.background(false).component.on, "ink"),
                     ("button", theme.button.base, "solid-base"),
                     ("button's label", theme.button.on, "ink"),
                     ("accent", theme.accent_button.base, "accent"),
