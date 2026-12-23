@@ -39,11 +39,16 @@ use lume_settings_core::hypr_studio::{
     ShortcutOverrides, cubic_bezier, eval_spring, save_lume_motion_config, write_gui_overrides,
 };
 use lume_shell_core::hypr;
+use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
+use lume_ui::text::Style as TextStyle;
+use lume_ui::tokens;
 use lume_shell_core::monitors::lume_wm;
 
 use super::Ctx;
+use super::decorations::{Unread, shown};
 use crate::demo::{Drawn, Playhead, Run};
 use crate::look::Look;
+use crate::mini;
 use crate::widgets::{
     self, RADIUS_GROUP, RADIUS_TOOLBAR, card, card_flush, group_title, page, slider, slider_row,
     small_button, switch_row, text, text_button,
@@ -56,6 +61,28 @@ const LOOP_PAUSE_MS: u64 = 650;
 
 const GENIE_GRID_LABELS: &[&str] = &["12 × 12", "16 × 16", "24 × 24", "32 × 32"];
 const GENIE_GRID_VALUES: &[u32] = &[12, 16, 24, 32];
+
+/// How lume-comp opens a window: of all of [`STYLES`] it tells these three
+/// apart, each with the style that says it best.
+const EFFECTS: [(&str, &str); 3] = [("Pop in", "popin 92%"), ("Slide", "slide"), ("Fade", "fade")];
+const EFFECT_NAMES: &[&str] = &[EFFECTS[0].0, EFFECTS[1].0, EFFECTS[2].0];
+
+/// The one of [`EFFECTS`] a stored `style` is there (its `OpenStyle`).
+fn effect_of(style: &str) -> usize {
+    let style = style.trim().to_ascii_lowercase();
+    if style.starts_with("slide") {
+        1
+    } else if style.starts_with("fade") {
+        2
+    } else {
+        0
+    }
+}
+
+/// Whether the page offers [`EFFECTS`] and not every one of [`STYLES`].
+fn by_effect() -> bool {
+    widgets::nevoa() && hypr::is_lume_comp()
+}
 
 /// Which transition scene is previewed & edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +185,8 @@ pub struct Page {
     runs: u64,
     anim_dir: bool,
     curve_names: Vec<String>,
+    /// The two themes' wallpapers, for the stage (the new look's).
+    walls: [(String, Option<widget::image::Handle>); 2],
     apply_gen: u64,
     show_lua: bool,
     copied_lua: bool,
@@ -165,6 +194,7 @@ pub struct Page {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
+    Walls([(String, Option<widget::image::Handle>); 2]),
     SelectScene(Scene),
     ToggleSlowMo,
     ToggleLoop,
@@ -192,6 +222,18 @@ pub enum Msg {
     CopyLua,
     ClearCopied,
     Done,
+}
+
+/// The user's wallpapers, twice as fine as the stage shows them. Today's
+/// stage has none.
+fn walls() -> Task<Msg> {
+    if !widgets::nevoa() {
+        return Task::none();
+    }
+    Task::future(async {
+        let (w, h) = (2.0 * widgets::PAGE_MAX_W, 2.0 * STAGE_H);
+        Msg::Walls(tokio::task::spawn_blocking(move || mini::walls(w as u32, h as u32)).await.unwrap_or_default())
+    })
 }
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -256,18 +298,19 @@ impl Page {
             runs: 0,
             anim_dir: true,
             curve_names,
+            walls: Default::default(),
             apply_gen: 0,
             show_lua: false,
             copied_lua: false,
         };
         page.replay();
-        (page, Task::none())
+        (page, walls())
     }
 
     pub fn shown(&mut self, ctx: &Ctx) -> Task<Msg> {
         self.cfg = MotionConfig::load(&ctx.store);
         self.replay();
-        Task::none()
+        walls()
     }
 
     pub fn left(&mut self) {
@@ -389,7 +432,9 @@ impl Page {
                 let eff_ms = (self.cfg.genie.duration_ms as f32 * self.cfg.global_speed).round() as u32;
                 let style = self.cfg.genie.style;
                 let prefix = if lume_comp { "minimize" } else { "lume_winanim" };
-                if style.uses_mesh() {
+                if style.uses_mesh() && !shown(Unread::GenieMesh) {
+                    format!("{prefix} · {style} · {eff_ms} ms · curve {:.2}", self.cfg.genie.curve)
+                } else if style.uses_mesh() {
                     format!(
                         "{prefix} · {style} {g}×{g} · {eff_ms} ms · curve {:.2}",
                         self.cfg.genie.curve,
@@ -411,13 +456,15 @@ impl Page {
                     _ => "window open",
                 };
                 let eff_ms = (anim.dur_ms as f32 * self.cfg.global_speed).round() as u32;
-                format!("{leaf} · {} · {eff_ms} ms · {}", anim.style, anim.curve_name)
+                let style = if by_effect() { EFFECTS[effect_of(&anim.style)].0 } else { anim.style.as_str() };
+                format!("{leaf} · {style} · {eff_ms} ms · {}", anim.curve_name)
             }
         }
     }
 
     pub fn update(&mut self, msg: Msg, ctx: &mut Ctx) -> Task<Msg> {
         match msg {
+            Msg::Walls(walls) => self.walls = walls,
             Msg::SelectScene(scene) => {
                 self.scene = scene;
                 // Start Genie by minimizing first, Move left->right first.
@@ -462,6 +509,16 @@ impl Page {
             Msg::SetGlobalSpeed(speed) => {
                 self.cfg.global_speed = ((speed * 20.0).round() / 20.0).clamp(0.50, 1.60);
                 return self.schedule_commit();
+            }
+            // The effect in use already: what is stored may be another of its names.
+            Msg::SetStyle(idx) if by_effect() => {
+                if effect_of(&self.active_bezier().style) == idx {
+                    self.replay();
+                } else if let Some(&(_, style)) = EFFECTS.get(idx) {
+                    self.active_bezier_mut().style = style.to_string();
+                    self.replay();
+                    return self.commit_now(ctx);
+                }
             }
             Msg::SetStyle(idx) => {
                 if let Some(&style) = STYLES.get(idx) {
@@ -587,21 +644,26 @@ impl Page {
     // 1. Live Preview Stage Card
     // -------------------------------------------------------------------------
     fn stage_card<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+        let mut scenes = vec![(Scene::Open, "Open / Close"), (Scene::Move, "Move (Spring)"), (Scene::Genie, "Minimize")];
+        if shown(Unread::WorkspaceMotion) {
+            scenes.push((Scene::Workspace, "Workspaces"));
+        }
+        if shown(Unread::PopupMotion) {
+            scenes.push((Scene::Popup, "Popups"));
+        }
         let scene_bar = widgets::segmented_control(
-            &[
-                (Scene::Open, "Open / Close"),
-                (Scene::Move, "Move (Spring)"),
-                (Scene::Genie, "Minimize"),
-                (Scene::Workspace, "Workspaces"),
-                (Scene::Popup, "Popups"),
-            ],
+            &scenes,
             self.scene,
             Msg::SelectScene,
             true,
             look,
         );
 
+        // The style lume-comp makes of the one stored.
+        let style = &self.active_bezier().style;
+        let shown_style = if by_effect() { EFFECTS[effect_of(style)].1.to_string() } else { style.clone() };
         let stage_prog = StageCanvas {
+            sheet: widgets::nevoa().then(|| Sheet::of(look)),
             scene: self.scene,
             enabled: self.cfg.enabled,
             t: 1.0,
@@ -610,7 +672,7 @@ impl Page {
             dark: look.dark,
             accent: look.accent,
             bezier_pts: self.active_bezier().pts,
-            bezier_style: self.active_bezier().style.clone(),
+            bezier_style: shown_style,
             spring_settle_ms: self.cfg.spring.settle_ms,
             spring_solve: self.cfg.spring.solve(),
             minimize_style: self.cfg.genie.style,
@@ -622,6 +684,31 @@ impl Page {
             .width(Length::Fill)
             .height(Length::Fixed(STAGE_H))
             .into();
+
+        if widgets::nevoa() {
+            let wall = self.walls[usize::from(look.dark)].1.clone();
+            let desktop = mini::desktop(wall, *look, mini::Shows::Dock, STAGE_SCREEN, Length::Fill, STAGE_H);
+            let stage = cosmic::iced::widget::Stack::with_children(vec![desktop, stage_canvas]).width(Length::Fill);
+            let small = |says, icon: Option<&str>, on: bool, msg| {
+                let kind = if on { Kind::Chosen } else { Kind::Neutral };
+                let new = button(says, look.palette).kind(kind).size(ButtonSize::Small).on_press(msg);
+                match icon {
+                    Some(name) => new.icon(crate::icons::glyph_handle(name)).view(),
+                    None => new.view(),
+                }
+            };
+            let says = mono(self.stage_status_caption(), TextStyle::Footnote, look);
+            let foot = widget::row::with_children(vec![
+                container(says).width(Length::Fill).clip(true).into(),
+                small("Loop", Some("repeat"), self.loop_mode, Msg::ToggleLoop),
+                small("0.25× Slow-Mo", None, self.slow_mo, Msg::ToggleSlowMo),
+                small("Replay", Some("play_fill"), false, Msg::Replay),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center);
+            let body = widget::column::with_children(vec![scene_bar, stage.into(), foot.into()]).spacing(10).width(Length::Fill);
+            return card_flush(container(body).padding(12).width(Length::Fill), look);
+        }
 
         let stage_edge = if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.14)
@@ -741,6 +828,30 @@ impl Page {
                 .width(Length::Fixed(46.0))
                 .height(Length::Fixed(26.0))
                 .into();
+
+                if widgets::nevoa() {
+                    let says = |s, style, strong, ink| {
+                        widgets::styled::<Msg>(s, style, strong, ink)
+                            .wrapping(Wrapping::None)
+                            .align_x(Horizontal::Center)
+                            .width(Length::Fill)
+                            .into()
+                    };
+                    let inner = widget::column::with_children(vec![
+                        container(mini_curve).center_x(Length::Fill).into(),
+                        says(preset.label(), TextStyle::Readout, active, look.fg),
+                        says(preset.meta(), TextStyle::Footnote, false, look.fg_subtle),
+                    ])
+                    .spacing(3)
+                    .width(Length::Fill);
+                    let plate = card_flush(container(inner).padding([9, 6]).width(Length::Fill), look);
+                    let card = widgets::chosen(plate, active, tokens::now().group.radius, look);
+                    return container(
+                        widget::mouse_area(card).interaction(mouse::Interaction::Pointer).on_press(Msg::ApplyPreset(preset)),
+                    )
+                    .width(Length::FillPortion(1))
+                    .into();
+                }
 
                 let inner = widget::column::with_children(vec![
                     container(mini_curve).center_x(Length::Fill).into(),
@@ -962,6 +1073,14 @@ impl Page {
     }
 
     fn plot_well<'a>(canvas: Element<'a, Msg>, caption: String, look: &Look) -> Element<'a, Msg> {
+        if widgets::nevoa() {
+            let inside = widget::column::with_children(vec![canvas, mono(caption, TextStyle::Footnote, look).into()])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .width(Length::Fixed(PLOT_SIZE));
+            let edge = Border { radius: tokens::now().control.radius.into(), ..Default::default() };
+            return widgets::plain(inside, look.palette.control.fill, edge).padding(8).into();
+        }
         let well_bg = look.content_bg;
         let well_edge = look.card_edge;
         container(
@@ -1017,10 +1136,15 @@ impl Page {
         } else {
             "Hyprland leaf style for this transition"
         };
+        let styles = if by_effect() {
+            widgets::select(EFFECT_NAMES, Some(effect_of(&anim.style)), Msg::SetStyle, look)
+        } else {
+            widgets::select(STYLES, selected_style, Msg::SetStyle, look)
+        };
         let style_row = mini_dropdown_row(
             "Animation style",
             style_hint,
-            widgets::select(STYLES, selected_style, Msg::SetStyle, look),
+            styles,
             look,
         );
 
@@ -1172,7 +1296,7 @@ impl Page {
         .height(Length::Fixed(PLOT_SIZE))
         .into();
 
-        let plot_caption = if g.style.uses_mesh() {
+        let plot_caption = if g.style.uses_mesh() && shown(Unread::GenieMesh) {
             if hypr::is_lume_comp() {
                 format!("{} · grid {}×{}", g.style, g.grid, g.grid)
             } else {
@@ -1197,13 +1321,7 @@ impl Page {
             look,
         );
         let style_row: Element<'a, Msg> = widget::column::with_children(vec![
-            widget::column::with_children(vec![
-                text::<Msg>("Minimize effect", 12.5, look.fg, Weight::Medium).into(),
-                text::<Msg>(g.style.description(), 11.0, look.fg_subtle, Weight::Normal).into(),
-            ])
-            .spacing(1)
-            .width(Length::Fill)
-            .into(),
+            mini_title("Minimize effect", g.style.description(), look).into(),
             style_picker,
         ])
         .spacing(6)
@@ -1258,7 +1376,9 @@ impl Page {
             );
 
             controls.push(curve_row);
-            controls.push(grid_row);
+            if shown(Unread::GenieMesh) {
+                controls.push(grid_row);
+            }
         }
 
         let footer = widget::row::with_children(vec![
@@ -1299,20 +1419,31 @@ impl Page {
 // Compact Editor Row Helpers
 // =============================================================================
 
+/// Figures and formulas under a drawing.
+fn mono<'a>(s: String, style: TextStyle, look: &Look) -> widget::Text<'a, cosmic::Theme> {
+    lume_ui::text::mono(s, style).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle))
+}
+
+/// A compact row's title and what it is for.
+fn mini_title<'a>(title: &'a str, hint: &'a str, look: &Look) -> widget::Column<'a, Msg, cosmic::Theme> {
+    let (title, hint) = if widgets::nevoa() {
+        (
+            widgets::styled::<Msg>(title, TextStyle::Row, false, look.fg),
+            widgets::styled::<Msg>(hint, TextStyle::Subheadline, false, look.fg_subtle),
+        )
+    } else {
+        (text::<Msg>(title, 12.5, look.fg, Weight::Medium), text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal))
+    };
+    widget::column::with_children(vec![title.into(), hint.into()]).spacing(1).width(Length::Fill)
+}
+
 fn mini_dropdown_row<'a>(
     title: &'a str,
     hint: &'a str,
     control: Element<'a, Msg>,
     look: &Look,
 ) -> Element<'a, Msg> {
-    let left = widget::column::with_children(vec![
-        text::<Msg>(title, 12.5, look.fg, Weight::Medium).into(),
-        text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal).into(),
-    ])
-    .spacing(1)
-    .width(Length::Fill);
-
-    widget::row::with_children(vec![left.into(), control])
+    widget::row::with_children(vec![mini_title(title, hint, look).into(), control])
         .spacing(10)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -1327,13 +1458,7 @@ fn mini_slider_row<'a>(
     look: &Look,
 ) -> Element<'a, Msg> {
     let header = widget::row::with_children(vec![
-        widget::column::with_children(vec![
-            text::<Msg>(title, 12.5, look.fg, Weight::Medium).into(),
-            text::<Msg>(hint, 11.0, look.fg_subtle, Weight::Normal).into(),
-        ])
-        .spacing(1)
-        .width(Length::Fill)
-        .into(),
+        mini_title(title, hint, look).into(),
         widget::text(value)
             .size(12.0)
             .font(Font::MONOSPACE)
@@ -1449,8 +1574,42 @@ fn rounded_rect_radii(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32,
 // Canvas 1: Live Desktop Preview Stage (height 210 px)
 // =============================================================================
 
+/// The new look's window on the stage, which is over the user's own desktop
+/// ([`mini::desktop`]).
+#[derive(Clone, Copy, PartialEq)]
+struct Sheet {
+    body: Color,
+    head: Color,
+    ink: Color,
+    faint: Color,
+    line: Color,
+    shadow: Color,
+    radius: f32,
+}
+
+impl Sheet {
+    fn of(look: &Look) -> Sheet {
+        let (p, set) = (&look.palette, tokens::now());
+        Sheet {
+            body: p.sheet.solid,
+            head: lume_ui::palette::atop(p.control.fill, p.sheet.solid),
+            ink: look.fg,
+            faint: look.fg_subtle,
+            line: p.control.fill_2,
+            shadow: p.sheet.shadow,
+            radius: set.sheet.radius * STAGE_K,
+        }
+    }
+}
+
+/// The stage's scale: it is a screen this wide, on a page this wide.
+const STAGE_SCREEN: f32 = 1500.0;
+const STAGE_K: f32 = widgets::PAGE_MAX_W / STAGE_SCREEN;
+
 #[derive(Clone, PartialEq)]
 struct StageCanvas {
+    /// `None`: today's stage, which draws a desktop of its own.
+    sheet: Option<Sheet>,
     scene: Scene,
     enabled: bool,
     /// Where the playback is: set at drawing from the canvas's playhead.
@@ -1588,6 +1747,9 @@ impl StageCanvas {
         if a <= 0.01 || w <= 4.0 || h <= 4.0 {
             return;
         }
+        if let Some(sheet) = self.sheet {
+            return self.draw_sheet(frame, sheet, Rectangle { x, y, width: w, height: h }, a, is_popup);
+        }
         let r = if is_popup { 12.0 } else { 10.0 };
 
         // Soft drop shadow
@@ -1704,6 +1866,55 @@ impl StageCanvas {
     }
 }
 
+impl StageCanvas {
+    /// A window of the new look, or the Control Center, words as bars.
+    fn draw_sheet(&self, frame: &mut Frame<cosmic::Renderer>, sheet: Sheet, at: Rectangle, alpha: f32, is_popup: bool) {
+        let Rectangle { x, y, width: w, height: h } = at;
+        let of = |c: Color| Color { a: c.a * alpha, ..c };
+        let radius = sheet.radius.min(w / 2.0).min(h / 2.0);
+        frame.fill(&rounded_rect(x, y + 4.0, w, h, radius), of(sheet.shadow));
+        frame.fill(&rounded_rect(x, y, w, h, radius), of(sheet.body));
+        // At what is left of its size when it shrinks, each as far in.
+        let k = (h / 110.0).min(1.0);
+        let mut bar = |left: f32, top: f32, share: f32, tall: f32, color: Color| {
+            let (tall, wide) = (tall * k, (w - 24.0 * k) * share);
+            if (top * k + tall) < h && wide > tall {
+                frame.fill(&rounded_rect(x + left * k, y + top * k, wide, tall, tall / 2.0), of(color));
+            }
+        };
+        if is_popup {
+            bar(12.0, 12.0, 0.4, 5.0, sheet.ink);
+            bar(12.0, 26.0, 0.47, 26.0, self.accent);
+            bar(w / k * 0.5 + 2.0, 26.0, 0.47, 26.0, sheet.line);
+            for (top, share) in [(64.0, 0.68), (82.0, 0.45)] {
+                bar(12.0, top, 1.0, 9.0, sheet.line);
+                bar(12.0, top, share, 9.0, self.accent);
+            }
+            return;
+        }
+        bar(12.0, 10.0, 0.24, 5.0, sheet.ink);
+        for (top, share) in [(30.0, 0.62), (43.0, 0.84), (56.0, 0.48), (69.0, 0.72)] {
+            bar(12.0, top, share, 6.0, sheet.line);
+        }
+        for i in 0..3 {
+            let at = Point::new(x + w - (14.0 + 10.0 * i as f32) * k, y + 12.5 * k);
+            frame.fill(&Path::circle(at, 2.2 * k), of(sheet.faint));
+        }
+    }
+
+    /// A strip of the window the Genie bends: of its bar, or of its page.
+    fn strip(&self, is_header: bool) -> Color {
+        match (self.sheet, is_header, self.dark) {
+            (Some(sheet), true, _) => sheet.head,
+            (Some(sheet), false, _) => sheet.body,
+            (None, true, true) => Color::from_rgba8(54, 62, 80, 0.96),
+            (None, true, false) => Color::from_rgba8(230, 236, 246, 0.97),
+            (None, false, true) => Color::from_rgba8(30, 33, 43, 0.95),
+            (None, false, false) => Color::from_rgba8(248, 250, 253, 0.96),
+        }
+    }
+}
+
 /// The stage's playhead, and its two layers: the desktop behind (kept until
 /// the look or the workspace shown changes) and what moves over it (kept
 /// while the playback is at rest).
@@ -1739,6 +1950,9 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for StageCanvas {
             return Vec::new();
         }
         let now = StageCanvas { t: state.head.t(self.run), run: Run::REST, ..self.clone() };
+        if now.sheet.is_some() {
+            return vec![state.front.draw(renderer, bounds.size(), now.clone(), |frame| now.draw_moving(frame, w, h))];
+        }
         let active_ws = if now.scene == Scene::Workspace && now.t > 0.5 { 1 } else { 0 };
         let back = state.back.draw(renderer, bounds.size(), (now.dark, now.accent, active_ws), |frame| {
             now.draw_wallpaper(frame, w, h);
@@ -1838,18 +2052,7 @@ impl StageCanvas {
                                 b.close();
                             });
                             let is_header = i * 5 < strips;
-                            let col = if is_header {
-                                if self.dark {
-                                    Color::from_rgba8(54, 62, 80, 0.96)
-                                } else {
-                                    Color::from_rgba8(230, 236, 246, 0.97)
-                                }
-                            } else if self.dark {
-                                Color::from_rgba8(30, 33, 43, 0.95)
-                            } else {
-                                Color::from_rgba8(248, 250, 253, 0.96)
-                            };
-                            frame.fill(&strip_path, col);
+                            frame.fill(&strip_path, self.strip(is_header));
                         }
                     }
                     MinimizeStyle::Scale => {
@@ -1913,18 +2116,7 @@ impl StageCanvas {
                                 b.close();
                             });
                             let is_header = i * 5 < strips;
-                            let col = if is_header {
-                                if self.dark {
-                                    Color::from_rgba8(54, 62, 80, 0.96)
-                                } else {
-                                    Color::from_rgba8(230, 236, 246, 0.97)
-                                }
-                            } else if self.dark {
-                                Color::from_rgba8(30, 33, 43, 0.95)
-                            } else {
-                                Color::from_rgba8(248, 250, 253, 0.96)
-                            };
-                            frame.fill(&strip_path, col);
+                            frame.fill(&strip_path, self.strip(is_header));
                         }
                     }
                     MinimizeStyle::Slide => {
@@ -2632,6 +2824,17 @@ mod tests {
     /// Before, the dot was kept by the playhead's place alone: at rest
     /// (`t = 1`) a new curve redrew the plot and left the dot where the old
     /// curve ended (off the new one) until the next play.
+    #[test]
+    fn a_stored_style_is_the_effect_lume_comp_makes_of_it() {
+        let made: Vec<usize> = STYLES.iter().map(|s| effect_of(s)).collect();
+        assert_eq!(made, [0, 0, 1, 1, 2, 0]);
+        // the style each is stored as is one the page knows, and the effect itself
+        for (i, (_, style)) in EFFECTS.iter().enumerate() {
+            assert!(STYLES.contains(style));
+            assert_eq!(effect_of(style), i);
+        }
+    }
+
     #[test]
     fn the_dot_is_drawn_again_when_the_curve_changes_at_rest() {
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));

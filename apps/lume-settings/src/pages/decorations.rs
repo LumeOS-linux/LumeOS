@@ -49,6 +49,39 @@ const OPACITY_LOCKED: bool = true;
 const SANDBOX_H: f32 = 184.0;
 const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Auto-split)"];
 
+/// A control lume-comp does nothing with: it is stored, and nobody reads it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Everything of the tab Focus & Hover (`hypr_focus`).
+    Focus,
+    NumLock,
+    WorkspaceMotion,
+    PopupMotion,
+    GenieMesh,
+}
+
+/// The ones the new look leaves out on lume-comp. The day it reads one, that
+/// one comes off this list and its control is back; what is stored is never
+/// touched.
+pub(crate) const UNREAD: &[Unread] =
+    &[Unread::Focus, Unread::NumLock, Unread::WorkspaceMotion, Unread::PopupMotion, Unread::GenieMesh];
+
+/// Whether a page shows `control`.
+pub(crate) fn shown(control: Unread) -> bool {
+    shows(control, widgets::nevoa(), hypr::is_lume_comp())
+}
+
+fn shows(control: Unread, new: bool, lume_comp: bool) -> bool {
+    !(new && lume_comp && UNREAD.contains(&control))
+}
+
+/// What a stepper in a row of two is of.
+fn said_of<'a>(of: &'a str, look: &Look) -> Element<'a, Msg> {
+    widgets::styled::<Msg>(of, lume_ui::text::Style::Subheadline, false, look.fg_subtle)
+        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+        .into()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Focus,
@@ -168,7 +201,7 @@ async fn send(req: String) {
 impl Page {
     pub fn new(ctx: &Ctx) -> (Page, Task<Msg>) {
         let mut page = Page {
-            tab: Tab::Focus,
+            tab: if shown(Unread::Focus) { Tab::Focus } else { Tab::Decorations },
             focus: FocusConfig::load(&ctx.store),
             window_modes: WINDOW_MODES.iter().map(|s| (*s).to_string()).collect(),
             sandbox_focused: SandboxWin::Files,
@@ -575,7 +608,11 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let mut items: Vec<Element<'a, Msg>> = vec![self.tab_switcher(look)];
+        let mut items: Vec<Element<'a, Msg>> = Vec::new();
+        // A tab alone needs no switcher.
+        if shown(Unread::Focus) {
+            items.push(self.tab_switcher(look));
+        }
         match self.tab {
             Tab::Focus => items.extend(self.focus_blocks(look)),
             Tab::Decorations => items.extend(self.decorations_blocks(ctx)),
@@ -911,12 +948,12 @@ impl Page {
                 let pct = |v: f64| (v * 100.0).round() as f32;
                 let (act, inact) = (pct(active), pct(inactive));
                 let suffix = widget::row::with_children(vec![
-                    label("Focused", 11.0, look.fg_subtle),
+                    said_of("Focused", look),
                     stepper(act, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), v, inact), look)
                         .suffix("%")
                         .enabled(blur)
                         .view(),
-                    label("Unfocused", 11.0, look.fg_subtle),
+                    said_of("Unfocused", look),
                     stepper(inact, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), act, v), look)
                         .suffix("%")
                         .enabled(blur)
@@ -954,9 +991,9 @@ impl Page {
             col = col.push(
                 widget::row::with_children(vec![
                     widget::container(label(e.class, 13.0, look.fg)).width(Length::Fill).clip(true).into(),
-                    label("Focused", 11.0, look.fg_subtle),
+                    said_of("Focused", look),
                     stepper(act, 50.0..=100.0, 1.0, move |v| Msg::Exception(c1.clone(), v, inact), look).suffix("%").view(),
-                    label("Unfocused", 11.0, look.fg_subtle),
+                    said_of("Unfocused", look),
                     stepper(inact, 50.0..=100.0, 1.0, move |v| Msg::Exception(c2.clone(), act, v), look).suffix("%").view(),
                     remove.into(),
                 ])
@@ -1532,6 +1569,14 @@ impl SandboxCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_new_look_on_lume_comp_leaves_out_what_nobody_reads() {
+        for &control in UNREAD {
+            assert!(!shows(control, true, true), "{control:?}");
+            assert!(shows(control, false, true) && shows(control, true, false) && shows(control, false, false), "{control:?}");
+        }
+    }
 
     #[test]
     fn the_preview_has_the_shadows_of_the_settings() {
