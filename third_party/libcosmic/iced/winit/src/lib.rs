@@ -1674,6 +1674,7 @@ async fn run_instance<P>(
                             &mut window.renderer,
                             &mut clipboard,
                             &mut messages,
+                            user_interface::LATE,
                         );
                     if messages.len() > message_count {
                         told.push(id);
