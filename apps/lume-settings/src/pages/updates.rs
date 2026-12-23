@@ -570,7 +570,7 @@ impl Page {
             .spacing(8)
             .align_y(Alignment::Center);
 
-        let header = widget::row::with_children(vec![badge.into(), copy.into(), actions.into()])
+        let header = widget::row::with_children(vec![badge.into(), widgets::words(copy), actions.into()])
             .spacing(14)
             .align_y(Alignment::Center)
             .width(Length::Fill);
@@ -752,7 +752,7 @@ impl Page {
         .spacing(2)
         .width(Length::Fill);
         if nevoa() {
-            return told(vec![icon.into(), copy.into()], None, look);
+            return told(vec![icon.into(), widgets::words(copy)], None, look);
         }
         let content = widget::row::with_children(vec![icon.into(), copy.into()])
             .spacing(10)
@@ -783,15 +783,14 @@ impl Page {
             );
             let parts: Vec<Element<'a, Msg>> = vec![
                 icon.into(),
-                widget::column::with_children(vec![
+                widgets::words(widget::column::with_children(vec![
                     text::headline("Applying updates…")
                         .class(cosmic::style::Text::Color(look.fg))
                         .into(),
                     text::callout(sub).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
                 ])
                 .spacing(2)
-                .width(Length::Fill)
-                .into(),
+                .width(Length::Fill)),
                 toggle_btn,
             ];
             if nevoa() {
@@ -850,13 +849,12 @@ impl Page {
             symbol(status_sym, sign_size(), WEIGHT_TITLE)
                 .class(cosmic::style::Text::Color(status_color))
                 .into(),
-            widget::column::with_children(vec![
+            widgets::words(widget::column::with_children(vec![
                 text::headline(title).class(cosmic::style::Text::Color(look.fg)).into(),
                 text::callout(sub).class(cosmic::style::Text::Color(look.fg_subtle)).into(),
             ])
             .spacing(2)
-            .width(Length::Fill)
-            .into(),
+            .width(Length::Fill)),
             toggle_btn,
         ];
         if nevoa() {
@@ -961,7 +959,7 @@ fn note_line<'a>(icon: Option<(lume_ui::symbol::Symbol, Color)>, note: &'static 
     if let Some((sign, ink)) = icon {
         row = row.push(symbol(sign, Style::Body.size(), WEIGHT_ROW).class(cosmic::style::Text::Color(ink)));
     }
-    line_least(row.push(words), t.row_min_h)
+    line_least(row.push(widgets::words(words)), t.row_min_h)
 }
 
 /// A card that says what happened, in the new look: its sign, its words and

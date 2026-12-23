@@ -385,7 +385,7 @@ impl Page {
         .spacing(2);
         let head = widget::row::with_children(vec![
             widget::icon::icon(self.icon(&e.icon)).size(48).into(),
-            widget::container(words).width(Length::Fill).clip(true).into(),
+            widgets::words(widget::container(words).width(Length::Fill).clip(true)),
             text_button("Launch").view(Some(Msg::Launch), look),
         ])
         .spacing(t.group.row_gap)
