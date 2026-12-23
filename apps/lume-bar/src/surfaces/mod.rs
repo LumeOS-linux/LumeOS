@@ -316,6 +316,11 @@ pub trait Surface: Default + 'static {
     fn update(&mut self, msg: Self::Msg, cx: &mut Cx<'_, '_>) -> Task<Self::Msg>;
     /// The card's content (the host draws the card around it).
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Self::Msg>;
+    /// The same on `screen`: for one whose copies ([`SurfaceMonitor::All`])
+    /// are laid out each for its own monitor.
+    fn view_for<'a>(&'a self, shared: &Shared<'a>, _screen: &Screen) -> Element<'a, Self::Msg> {
+        self.view(shared)
+    }
     /// The surface's own subscriptions; `open` says whether it is shown, so
     /// anything costly runs only then.
     fn subscription(&self, _open: bool) -> Subscription<Self::Msg> {
@@ -807,6 +812,16 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
     }
 }
 
+/// A copy of an open surface on another output, with its own `Host::inset`,
+/// `layer` and `drop`: the card is as big as each screen lets it.
+struct Mirror {
+    id: window::Id,
+    screen: Screen,
+    inset: f32,
+    layer: (u32, u32),
+    drop: f32,
+}
+
 /// A surface's window and motion.
 ///
 /// The window is made once (on the first open, or by the preload) and then
@@ -820,9 +835,8 @@ impl<M> cosmic::iced::core::Widget<M, cosmic::Theme, cosmic::Renderer> for Popov
 struct Host {
     /// The window and the output it is on.
     window: Option<(window::Id, String)>,
-    /// Mirrored windows on secondary outputs when `Surface::monitor()` is `All`:
-    /// `(window_id, output_name, inset, screen)`.
-    extra_windows: Vec<(window::Id, String, f32, Screen)>,
+    /// Mirrored windows on secondary outputs when `Surface::monitor()` is `All`.
+    extra_windows: Vec<Mirror>,
     /// None when closed (parked or never made).
     reveal: Option<Reveal>,
     /// The card's left edge in its surface.
@@ -904,7 +918,7 @@ impl Host {
 
     /// Its window and the mirrored ones.
     fn window_ids(&self) -> Vec<window::Id> {
-        self.id().into_iter().chain(self.extra_windows.iter().map(|w| w.0)).collect()
+        self.id().into_iter().chain(self.extra_windows.iter().map(|w| w.id)).collect()
     }
 }
 
@@ -1039,13 +1053,13 @@ impl<S: Surface> Slot<S> {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Message> {
-        self.view_on(shared, self.host.screen.as_ref(), self.host.inset, true)
+        self.view_on(shared, self.host.screen.as_ref(), self.host.inset, self.host.drop, true)
     }
 
-    fn view_on<'a>(&'a self, shared: &Shared<'a>, screen: Option<&Screen>, inset: f32, primary: bool) -> Element<'a, Message> {
+    fn view_on<'a>(&'a self, shared: &Shared<'a>, screen: Option<&Screen>, inset: f32, drop: f32, primary: bool) -> Element<'a, Message> {
         let wrap = self.wrap;
         let width = screen.map_or(S::WIDTH, |s| self.surface.width(shared, s));
-        let content = self.surface.view(shared).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
+        let content = screen.map_or_else(|| self.surface.view(shared), |s| self.surface.view_for(shared, s)).map(move |m| Message::Surfaces(Event::Msg(wrap(m))));
         let card: Element<'a, Message> = if S::FRAMELESS {
             container(content).width(width).into()
         } else {
@@ -1065,7 +1079,7 @@ impl<S: Surface> Slot<S> {
                 .into()
         } else {
             container(card)
-                .padding(Padding { top: top_pad(S::PLACEMENT) + self.host.drop, left: inset, right: 0.0, bottom: 0.0 })
+                .padding(Padding { top: top_pad(S::PLACEMENT) + drop, left: inset, right: 0.0, bottom: 0.0 })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into()
@@ -1484,7 +1498,7 @@ impl Registry {
                 if let Some((id, _)) = s.host_mut().window.take() {
                     tasks.push(destroy_layer_surface(id));
                 }
-                for (id, _, _, _) in s.host_mut().extra_windows.drain(..) {
+                for Mirror { id, .. } in s.host_mut().extra_windows.drain(..) {
                     tasks.push(destroy_layer_surface(id));
                 }
             }
@@ -2053,7 +2067,7 @@ impl Registry {
         if let Some((old, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(old));
         }
-        for (old, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+        for Mirror { id: old, .. } in slot.host_mut().extra_windows.drain(..) {
             tasks.push(destroy_layer_surface(old));
         }
         let id = window::Id::unique();
@@ -2076,7 +2090,7 @@ impl Registry {
                 let extra_id = window::Id::unique();
                 tasks.push(get_layer_surface(slot.mirror_layer(extra_id, wl.clone(), (etop, eleft, einset, (esw, esh)))));
                 tasks.extend(bare.then(|| no_glass(extra_id)));
-                slot.host_mut().extra_windows.push((extra_id, scr.name.clone(), einset, scr.clone()));
+                slot.host_mut().extra_windows.push(Mirror { id: extra_id, screen: scr.clone(), inset: einset, layer: (esw, esh), drop: 0.0 });
             }
         }
         let origin = match slot.placement() {
@@ -2624,40 +2638,38 @@ impl Registry {
         if !slot.grows() || !host.is_open() {
             return Task::none();
         }
-        let had = host.layer;
-        let size = slot.size(shared, Some(&screen));
-        let fits = size.0 <= had.0 && size.1 <= had.1;
+        let layers: Vec<_> = std::iter::once((id, screen, host.layer))
+            .chain(host.extra_windows.iter().map(|w| (w.id, w.screen.clone(), w.layer)))
+            .collect();
         let (side, below) = bleed();
         let pad = top_pad(slot.placement());
-        let drop = if fits { ((had.1 - size.1) as f32 / 2.0).round() } else { 0.0 };
-        slot.host_mut().drop = drop;
-        let extras = slot.host().extra_windows.iter().map(|(id, _, _, screen)| (*id, screen.clone()));
-        let layers: Vec<_> = std::iter::once((id, screen)).chain(extras).collect();
         let mut tasks = Vec::new();
-        for (i, (id, screen)) in layers.into_iter().enumerate() {
+        for (i, (id, screen, had)) in layers.into_iter().enumerate() {
             let Some(at) = slot.anchor(&screen) else { continue };
             let w = slot.width(shared, &screen);
             let (sw, sh) = slot.size(shared, Some(&screen));
+            // Each on its own: another list may still fit on one screen alone.
+            let fits = sw <= had.0 && sh <= had.1;
+            let drop = if fits { ((had.1 - sh) as f32 / 2.0).round() } else { 0.0 };
             let card_x = at.x.clamp(EDGE, (screen.width - w - EDGE).max(EDGE));
             // The card the layer was made for was in the middle, as this one.
             let layer_x = if fits { ((screen.width - (had.0 as f32 - 2.0 * side)) / 2.0).round() } else { card_x };
             let left = (layer_x - side).max(0.0).round();
             let top = (at.y - pad).max(BAR_H).round();
             let inset = card_x - left;
+            let layer = if fits { had } else { (sw, sh) };
             if !fits {
                 tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
                 tasks.push(set_size(id, Some(sw), Some(sh)));
             }
             let host = slot.host_mut();
             if i == 0 {
-                host.inset = inset;
+                (host.inset, host.layer, host.drop) = (inset, layer, drop);
                 host.pivot = Point::new(inset + w / 2.0, pad + drop);
-                if !fits {
-                    host.layer = (sw, sh);
-                }
             } else {
+                let copy = &mut host.extra_windows[i - 1];
+                (copy.inset, copy.layer, copy.drop) = (inset, layer, drop);
                 // Never measured, unlike the first one's.
-                host.extra_windows[i - 1].2 = inset;
                 let card = Rectangle::new(Point::new(inset, pad + drop), Size::new(w, (sh as f32 - pad - below).max(1.0)));
                 tasks.push(set_input_zone(id, Some(vec![card])));
             }
@@ -2760,7 +2772,7 @@ impl Registry {
         if let Some((id, _)) = slot.host_mut().window.take() {
             tasks.push(destroy_layer_surface(id));
         }
-        for (id, _, _, _) in slot.host_mut().extra_windows.drain(..) {
+        for Mirror { id, .. } in slot.host_mut().extra_windows.drain(..) {
             tasks.push(destroy_layer_surface(id));
         }
         chain(tasks)
@@ -3011,10 +3023,10 @@ macro_rules! surfaces {
                         widget::Space::new().into()
                     });
                 }
-                if let Some((_, _, inset, scr)) = self.$name.host.extra_windows.iter().find(|w| w.0 == id) {
+                if let Some(copy) = self.$name.host.extra_windows.iter().find(|w| w.id == id) {
                     toned!(<$name::$ty as Surface>::NAMESPACE, <$name::$ty as Surface>::PLACEMENT.under_the_bar(), shared, toned_shared);
                     return Some(if self.$name.host.reveal.is_some() || self.$name.host.popover_anim.is_some() {
-                        self.$name.view_on(shared, Some(scr), *inset, false)
+                        self.$name.view_on(shared, Some(&copy.screen), copy.inset, copy.drop, false)
                     } else {
                         widget::Space::new().into()
                     });
@@ -3808,7 +3820,8 @@ mod popover_tests {
         let id = reg.switcher.host.id().unwrap();
         let mirror = window::Id::unique();
         let small = Screen { name: "DP-2".into(), width: 1800.0, height: 1125.0, bar: false, focused: false };
-        reg.switcher.host.extra_windows.push((mirror, small.name.clone(), 0.0, small.clone()));
+        let layer = reg.slot("switcher").unwrap().size(&b.shared(), Some(&small));
+        reg.switcher.host.extra_windows.push(Mirror { id: mirror, screen: small.clone(), inset: 0.0, layer, drop: 0.0 });
         let refresh = |reg: &mut Registry, b: &Bench| {
             let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
             asked(reg.event(Event::Msg(msg), &b.shared(), b.env()))
@@ -3820,12 +3833,14 @@ mod popover_tests {
         let size = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
         assert!(size.0 > had.0);
         assert_eq!(reg.switcher.host.layer, size);
-        assert_eq!(grown.sized, [(id, Some(size.0), Some(size.1)), (mirror, Some(size.0), Some(size.1))]);
+        let its = reg.slot("switcher").unwrap().size(&b.shared(), Some(&small));
+        assert_eq!(grown.sized, [(id, Some(size.0), Some(size.1)), (mirror, Some(its.0), Some(its.1))]);
+        assert_eq!(reg.switcher.host.extra_windows[0].layer, its);
         // Each in the middle of its own screen, the card's inset with it.
-        let w = reg.switcher.surface.width(&b.shared(), &b.screen);
         for (i, (screen, inset)) in
-            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].2)].into_iter().enumerate()
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].inset)].into_iter().enumerate()
         {
+            let w = reg.switcher.surface.width(&b.shared(), screen);
             let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
             assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
         }
@@ -3839,18 +3854,19 @@ mod popover_tests {
         // left and the top of its layer, it was off.
         let now = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
         assert!(now.0 < size.0 && now.1 < size.1);
-        let w = reg.switcher.surface.width(&b.shared(), &b.screen);
         for (i, (screen, inset)) in
-            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].2)].into_iter().enumerate()
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].inset)].into_iter().enumerate()
         {
+            let w = reg.switcher.surface.width(&b.shared(), screen);
             let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
             assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
-            let top = grown.placed[i].1 as f32 + reg.switcher.host.drop + top_pad(Placement::Center);
+            let drop = if i == 0 { reg.switcher.host.drop } else { reg.switcher.host.extra_windows[0].drop };
+            let top = grown.placed[i].1 as f32 + drop + top_pad(Placement::Center);
             let asked = reg.switcher.surface.anchor(screen).unwrap().y;
             assert!((top - asked).abs() <= 1.0, "{}: {top} for {asked}", screen.name);
         }
         let zone = less.zones.iter().find(|(at, _)| *at == mirror).and_then(|(_, z)| z.as_ref()).unwrap()[0];
-        assert_eq!((zone.x, zone.width), (reg.switcher.host.extra_windows[0].2, w));
+        assert_eq!((zone.x, zone.width), (reg.switcher.host.extra_windows[0].inset, reg.switcher.surface.width(&b.shared(), &small)));
 
         // Back to what the layer was made for, it is where it was.
         b.sv.hypr = switcher::tests::desktop(6);
@@ -3858,6 +3874,77 @@ mod popover_tests {
         assert!(back.sized.is_empty() && reg.switcher.host.drop == 0.0);
         let middle = grown.placed[0].2 as f32 + reg.switcher.host.inset + reg.switcher.surface.width(&b.shared(), &b.screen) / 2.0;
         assert!((middle - b.screen.width / 2.0).abs() <= 1.0);
+    }
+
+    /// "All", on a big screen and on a small one: the card of each is whole on
+    /// it, on 90% of its width at most, is drawn as wide as its layer was made for,
+    /// and is clicked where it is. Its layer follows its own list only.
+    #[test]
+    fn each_monitor_has_a_switcher_of_its_own_size() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let big = Screen { name: "DP-1".into(), width: 2560.0, height: 1440.0, bar: true, focused: true };
+        let small = Screen { name: "DP-2".into(), width: 1280.0, height: 800.0, bar: false, focused: false };
+        for (main, other) in [(&big, &small), (&small, &big)] {
+            let mut reg = Registry::default();
+            b.sv.hypr = switcher::tests::desktop(2);
+            let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+            let mirror = window::Id::unique();
+            let size = |reg: &Registry, b: &Bench, s: &Screen| reg.slot("switcher").unwrap().size(&b.shared(), Some(s));
+            let (at_main, at_other) = (size(&reg, &b, main), size(&reg, &b, other));
+            reg.switcher.host.screen = Some(main.clone());
+            reg.switcher.host.layer = at_main;
+            reg.switcher.host.extra_windows = vec![Mirror { id: mirror, screen: other.clone(), inset: 0.0, layer: at_other, drop: 0.0 }];
+            for count in [6, 12, 13, 6, 3] {
+                b.sv.hypr = switcher::tests::desktop(count);
+                let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
+                let had = [reg.switcher.host.layer, reg.switcher.host.extra_windows[0].layer];
+                let asks = asked(reg.event(Event::Msg(msg), &b.shared(), b.env()));
+                let host = &reg.switcher.host;
+                let copy = &host.extra_windows[0];
+                let cards = [(host.id().unwrap(), main, host.inset, host.layer, host.drop), (mirror, other, copy.inset, copy.layer, copy.drop)];
+                for ((id, screen, inset, layer, drop), had) in cards.into_iter().zip(had) {
+                    let (w, h) = (reg.switcher.surface.width(&b.shared(), screen), reg.switcher.surface.max_height(screen));
+                    let what = format!("{count} on {}", screen.name);
+                    assert!(w <= screen.width * 0.9, "{what}: {w} wide");
+                    let top = reg.switcher.surface.anchor(screen).unwrap().y;
+                    assert!(top >= BAR_H && top + h <= screen.height, "{what}: {top} and {h} tall");
+                    let own = size(&reg, &b, screen);
+                    assert!(own.0 <= layer.0 && own.1 <= layer.1, "{what}: the layer holds it");
+                    // Asked of the one that no longer fits, and of it alone.
+                    let grew = own.0 > had.0 || own.1 > had.1;
+                    assert_eq!(asks.sized.iter().any(|(at, ..)| *at == id), grew, "{what}");
+                    assert_eq!(layer, if grew { own } else { had }, "{what}");
+                    assert_eq!(drop, if grew { 0.0 } else { ((had.1 - own.1) as f32 / 2.0).round() }, "{what}");
+                    if id == mirror {
+                        let zone = asks.zones.iter().find(|(at, _)| *at == mirror).and_then(|(_, z)| z.as_ref()).unwrap()[0];
+                        assert_eq!((zone.x, zone.y, zone.width), (inset, top_pad(Placement::Center) + drop, w), "{what}");
+                        assert!((zone.height - h).abs() <= 1.0, "{what}: {} for {h}", zone.height);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A list that no longer fits on one screen alone: only its layer grows.
+    #[test]
+    fn a_layer_grows_without_the_other_monitors() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        b.sv.hypr = switcher::tests::desktop(2);
+        let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+        let mirror = window::Id::unique();
+        let small = Screen { name: "DP-2".into(), width: 1280.0, height: 800.0, bar: false, focused: false };
+        let room = (4000, 4000);
+        reg.switcher.host.layer = room;
+        reg.switcher.host.extra_windows = vec![Mirror { id: mirror, screen: small, inset: 0.0, layer: (1, 1), drop: 0.0 }];
+        b.sv.hypr = switcher::tests::desktop(6);
+        let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
+        let asks = asked(reg.event(Event::Msg(msg), &b.shared(), b.env()));
+        assert_eq!(asks.sized.iter().map(|s| s.0).collect::<Vec<_>>(), [mirror]);
+        assert_eq!(reg.switcher.host.layer, room);
+        assert!(reg.switcher.host.drop > 0.0 && reg.switcher.host.extra_windows[0].drop == 0.0);
     }
 
     /// The new look over a lume-comp without its material: a card asks for no
