@@ -4042,12 +4042,20 @@ mod tests {
                         assert_eq!(media_ink(&look, skin, Some(g)), t.ink, "{skin:?}, tone {tone}, theme dark {theme_dark}");
                     }
                     assert_eq!(t.ink, palette::accent_text(look.accent, g.dark()));
+                    // The glass's tone says the side, whatever the theme's is.
                     let skin = if g.dark() {
-                        Tokens::new(&look, IslandSkin::Obsidian)
+                        Tokens::new(&Look { dark: true, ..look }, IslandSkin::Obsidian)
                     } else {
                         Tokens::new(&Look { dark: false, ..look }, IslandSkin::Frosted)
                     };
                     assert_eq!(signals(&t), signals(&skin), "tone {tone}, theme dark {theme_dark}");
+                    if t.drawn_anew {
+                        let gray = Color { a: 1.0, ..t.shell_bg };
+                        for (ink, what) in [(t.red, "red"), (t.good, "green")] {
+                            let c = palette::contrast(ink, gray);
+                            assert!(c >= 4.5, "{what} at tone {tone}, theme dark {theme_dark}: {c:.2}");
+                        }
+                    }
                     by_accent.push(signals(&t));
                 }
                 for skin in [IslandSkin::Obsidian, IslandSkin::Frosted] {
