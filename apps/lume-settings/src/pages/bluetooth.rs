@@ -1069,7 +1069,9 @@ impl Page {
                         let is_next = idx == entered;
                         let (next_bg, next_fg) = next_key(look);
                         let bg = if is_next { next_bg } else { look.control_bg };
-                        let border_color = if is_next { look.accent } else { look.card_edge };
+                        // In the dark the accent alone is too close to the sheet.
+                        let ring = if widgets::nevoa() && look.dark { next_fg } else { look.accent };
+                        let border_color = if is_next { ring } else { look.card_edge };
                         let border_width = if is_next { 2.0 } else { 1.0 };
                         let fg = if is_next {
                             next_fg
