@@ -125,7 +125,9 @@ fn desktops(app: &GreeterApp, look: Palette) -> Element<'_, Message> {
 
 fn power<'a>(look: Palette) -> Element<'a, Message> {
     let one = move |action: PowerAction, picture: &'static [u8], p: Palette| {
-        let button = icon_button(icon::from_svg_bytes(picture).symbolic(true), p).size(Size::Large);
+        let picture = icon::from_svg_bytes(picture).symbolic(true);
+        // Its name is written under it.
+        let button = icon_button(picture, action.label(), p).no_tip().size(Size::Large);
         let name = letter::text(action.label(), Style::Subheadline).class(cosmic::style::Text::Color(p.fg));
         let one = column![button.on_press(Message::PowerPressed(action)).view(), name].spacing(6).align_x(Alignment::Center);
         // As wide as the drawing's, or as a longer name.
