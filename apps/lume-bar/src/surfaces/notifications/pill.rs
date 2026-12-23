@@ -204,14 +204,6 @@ fn body_lines(hint: f32, nevoa: bool) -> usize {
     if hint > if nevoa { 0.995 } else { 0.5 } { 1 } else { 2 }
 }
 
-/// The text widget keeps its laid-out paragraph while the text, the font, the
-/// wrapping and the size are the same: a new line cap alone is not seen, and
-/// the lead card of an opened pile stayed cut at one line. Another wrapping
-/// makes it lay the body out again; on one line it only lets a long word be cut.
-fn body_wrapping(max_lines: usize, nevoa: bool) -> Wrapping {
-    if nevoa && max_lines == 1 { Wrapping::WordOrGlyph } else { Wrapping::Word }
-}
-
 pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens, o: Opts, m: Msgs<M>) -> Element<'a, M> {
     let slot_count = o.count > 1;
     let (hint_count, hint_factor) = match o.stack_hint {
@@ -321,7 +313,7 @@ pub fn pill<'a, M: Clone + 'static>(n: &'a Notification, look: &Look, t: &Tokens
         // Stacked cards also show "+N notifications" underneath, so cap body at 1 line.
         let max_lines = body_lines(hint_factor, kit::nevoa());
         let b = ui_text::callout(body_text_str)
-            .wrapping(if expanded { Wrapping::Word } else { body_wrapping(max_lines, kit::nevoa()) })
+            .wrapping(Wrapping::Word)
             .class(cosmic::style::Text::Color(body_ink));
         let b = if expanded { b } else { b.ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(max_lines))) };
         let b = b.width(Length::Fill);
@@ -1584,9 +1576,8 @@ mod tests {
         use cosmic::iced::advanced::text::{self, Paragraph as _, paragraph::Plain};
         type Line = Plain<<cosmic::Renderer as text::Renderer>::Paragraph>;
         let line_h = TextStyle::Callout.line_height();
-        let body = "The tide table, the list of boats and what is left to load before noon.";
-        let lay = |line: &mut Line, hint: f32, nevoa: bool| {
-            let lines = body_lines(hint, nevoa);
+        let body = "The tide table, the list of boats and what is left to load before noon. The photos from the trip are ready, sorted by day.";
+        let lay = |line: &mut Line, ellipsize: Ellipsize| {
             line.update(text::Text {
                 content: body,
                 bounds: cosmic::iced::Size::new(320.0, 500.0),
@@ -1596,16 +1587,21 @@ mod tests {
                 align_x: text::Alignment::Default,
                 align_y: cosmic::iced::alignment::Vertical::Top,
                 shaping: text::Shaping::Advanced,
-                wrapping: body_wrapping(lines, nevoa),
-                ellipsize: Ellipsize::End(EllipsizeHeightLimit::Lines(lines)),
+                wrapping: Wrapping::Word,
+                ellipsize,
             });
             line.raw().min_bounds().height
         };
-        let mut line = Line::default();
-        assert_eq!(lay(&mut line, 1.0, true), line_h, "closed");
-        assert_eq!(lay(&mut line, 0.9, true), 2.0 * line_h, "opening");
-        assert_eq!(lay(&mut line, 0.0, true), 2.0 * line_h, "open");
-        assert_eq!(lay(&mut line, 1.0, true), line_h, "closed again");
+        let cut = |hint: f32, nevoa: bool| Ellipsize::End(EllipsizeHeightLimit::Lines(body_lines(hint, nevoa)));
+        for nevoa in [true, false] {
+            let mut line = Line::default();
+            assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed");
+            assert_eq!(lay(&mut line, cut(0.9, nevoa)), if nevoa { 2.0 } else { 1.0 } * line_h, "opening");
+            assert_eq!(lay(&mut line, cut(0.0, nevoa)), 2.0 * line_h, "open");
+            assert!(lay(&mut line, Ellipsize::None) > 2.0 * line_h, "its chevron pressed");
+            assert_eq!(lay(&mut line, cut(0.0, nevoa)), 2.0 * line_h, "pressed again");
+            assert_eq!(lay(&mut line, cut(1.0, nevoa)), line_h, "closed again");
+        }
     }
 
     #[test]
