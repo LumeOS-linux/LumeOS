@@ -231,3 +231,17 @@ desktop; toggled light; named "Adwaita Adwaita Adwaita Adwaita KvLibadwaita" "to
 toggled dark; named "Adwaita Adwaita Adwaita Adwaita KvLibadwaitaDark" "today, dark"; ok "toggle-theme without the look: today's names"
 again; rm "$home/.local/share/themes/LumeOS/gtk-3.0/gtk-dark.css" "$home/.config/Kvantum/LumeOS/LumeOS.svg"; toggled light
 named "Adwaita Adwaita Adwaita LumeOS KvLibadwaita" "half a look"; ok "toggle-theme: half a look is not named"
+
+# Nautilus running: ended for the colour only when it says it has no window.
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$tmp/bin/$1"; chmod +x "$tmp/bin/$1"; }
+nautilus_case() { # <what the bus answers> <ended|kept> <the case>
+    fresh; tool "$tmp/bin" '#4DA7F5'; settings '{"accent":"#006ECE"}'; rm -f "$tmp/ended"
+    stub pgrep 'exit 0'; stub busctl "$1"; stub nautilus "[ \"\$*\" = -q ] && echo ended >> '$tmp/ended'"
+    run; everywhere '#006ece' "$3"
+    [[ "$(cat "$tmp/ended" 2>/dev/null || echo kept)" == "$2" ]] || fail "$3"
+    ok "$3"
+}
+nautilus_case 'printf "%s\n" / /org/gnome/Nautilus /org/gnome/Nautilus/window/1' kept "Nautilus with a window open is left alone"
+nautilus_case 'printf "%s\n" / /org/gnome/Nautilus /org/gnome/Nautilus/SearchProvider' ended "Nautilus with no window is ended"
+nautilus_case 'exit 1' kept "Nautilus that does not answer is left alone"
+rm -f "$tmp/ended"; run; [[ ! -e "$tmp/ended" ]] || fail "the same accent"; ok "the same accent again: Nautilus is not looked at"
