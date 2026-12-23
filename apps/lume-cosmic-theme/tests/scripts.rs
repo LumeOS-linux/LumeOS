@@ -6,7 +6,7 @@ use std::process::Command;
 
 #[test]
 fn accent_sync() {
-    let script = Path::new(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("../../scripts/tests/accent-sync.sh");
+    let script = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("../../scripts/tests/accent-sync.sh");
     let mut bash = Command::new("bash");
     bash.arg(&script).env_remove("LUME_COSMIC_THEME");
     // Without a look of its own there is only the script's stand-in.
