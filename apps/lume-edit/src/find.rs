@@ -624,10 +624,10 @@ fn letters<'a>(label: &'static str) -> Element<'a, Message> {
 
 /// An option at a field's right end: in the accent while it is on.
 fn option<'a>(content: Element<'a, Message>, tip: &'static str, on: bool, press: Message, look: &Look) -> Element<'a, Message> {
-    let tip = text::body(tip);
     if let Some(p) = &look.nevoa {
-        return widget::tooltip(nevoa::option(content, on, press, p), tip, widget::tooltip::Position::Bottom).into();
+        return nevoa::option(content, tip, on, press, p);
     }
+    let tip = text::body(tip);
     let look = *look;
     let style = move |plate: f32| {
         let mut s = widget::button::Style::new();

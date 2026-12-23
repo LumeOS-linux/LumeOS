@@ -18,7 +18,7 @@ use lume_ui::palette::Palette;
 use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, Kind as Means, Size, button, icon_button};
 use lume_ui::shell::menu::{self, Line, menu};
-use lume_ui::shell::{dialog, side, tabs, window};
+use lume_ui::shell::{dialog, focus, side, tabs, window};
 use lume_ui::sidebar as glass;
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
@@ -77,43 +77,44 @@ fn rule<'a, M: 'a>(p: &Palette) -> Element<'a, M> {
 }
 
 /// A control with nothing under it until the pointer is there, or until it is
-/// on: the bar's, and the options at a field's end.
-fn flat<'a, M: Clone + 'static>(content: Element<'a, M>, (width, height): (f32, f32), on: bool, press: M, p: &Palette) -> Element<'a, M> {
+/// on: the bar's, and the options at a field's end. Called `name`.
+fn flat<'a, M: Clone + 'static>(
+    content: Element<'a, M>,
+    name: &'static str,
+    (width, height): (f32, f32),
+    on: bool,
+    press: M,
+    p: &Palette,
+) -> focus::Named<'a, M> {
     let (set, p) = (tokens::now(), *p);
     let chosen = button::Look::new(Means::Chosen, &p);
     let over = if on { chosen.ink } else { p.fg };
-    let style = move |veil: Option<Color>, focused: bool| {
+    let style = move |veil: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = if on { Some(Background::Color(chosen.rest[0])) } else { veil.map(Background::Color) };
         s.border_radius = set.control.radius_small.into();
         s.text_color = Some(over);
         s.icon_color = Some(over);
-        if focused {
-            s.border_width = set.control.focus_gap;
-            s.border_color = Color::TRANSPARENT;
-            s.outline_width = set.control.focus_w;
-            s.outline_color = p.accent;
-        }
         s
     };
-    widget::button::custom(container(content).center_x(Length::Fill).center_y(Length::Fill))
+    let button = widget::button::custom(container(content).center_x(Length::Fill).center_y(Length::Fill))
         .width(width)
         .height(height)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| style(None, focused)),
-            disabled: Box::new(move |_| style(None, false)),
-            hovered: Box::new(move |focused, _| style(Some(p.control.fill_2), focused)),
-            pressed: Box::new(move |focused, _| style(Some(p.control.fill), focused)),
+            active: Box::new(move |_, _| style(None)),
+            disabled: Box::new(move |_| style(None)),
+            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
+            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
         })
-        .on_press(press)
-        .into()
+        .on_press(press);
+    focus::named(button, name, set.control.radius_small, &p)
 }
 
 /// One of the bar's.
-fn tool<'a>(icon: Symbol, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
+fn tool<'a>(icon: Symbol, name: &'static str, size: f32, on: bool, press: Message, p: &Palette) -> Element<'a, Message> {
     let side = tokens::now().control.height;
-    flat(symbol(icon, size, Style::Row.weight()).into(), (side, side), on, press, p)
+    flat(symbol(icon, size, Style::Row.weight()).into(), name, (side, side), on, press, p).in_bar().into()
 }
 
 /// A chevron for a button, which takes no character for its icon.
@@ -163,7 +164,7 @@ impl App {
         if !doc.folder.is_empty() {
             heading = heading.push(one_line(&doc.folder, Style::Subheadline, false).class(ink(p.fg_subtle)));
         }
-        let toggle = tool(sym::SIDEBAR_LEFT, 16.0, false, Message::Sidebar(sidebar::Message::Toggle), p);
+        let toggle = tool(sym::SIDEBAR_LEFT, "Sidebar", 16.0, false, Message::Sidebar(sidebar::Message::Toggle), p);
         // Beside the sidebar, in the page's corner; without one, by the
         // window's menu.
         let set = &tokens::now().window;
@@ -172,13 +173,13 @@ impl App {
         let room = || widget::Space::new().width(8);
         let menu = self.menu || self.popup_is(|k| *k == Kind::Main);
         let tools = widget::row::with_children(vec![
-            tool(sym::PLUS, 14.0, false, Message::NewTab, p),
-            tool(sym::FOLDER, 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p),
-            tool(sym::SQUARE_AND_ARROW_DOWN, 16.0, false, Message::Save, p),
+            tool(sym::PLUS, "New Tab", 14.0, false, Message::NewTab, p),
+            tool(sym::FOLDER, "Open", 16.0, self.recent.is_open(), Message::Recent(recent::Message::Toggle), p),
+            tool(sym::SQUARE_AND_ARROW_DOWN, "Save", 16.0, false, Message::Save, p),
             room().into(),
-            tool(sym::MAGNIFYINGGLASS, 14.5, self.find.is_open(), Message::FindToggle, p),
+            tool(sym::MAGNIFYINGGLASS, "Find", 14.5, self.find.is_open(), Message::FindToggle, p),
             room().into(),
-            tool(sym::ELLIPSIS, 15.0, menu, Message::MenuToggle, p),
+            tool(sym::ELLIPSIS, "More", 15.0, menu, Message::MenuToggle, p),
         ])
         .spacing(2);
         window::bar(self.lights, solid, |event| match event {
@@ -263,9 +264,9 @@ impl App {
         let percent = text::emphasized(format!("{}%", self.zoom_percent()), Style::Compact).wrapping(Wrapping::None);
         let middle = MENU_W - 2.0 * (set.menu.card_pad + 5.0) - 2.0 * t.button;
         let row = widget::row::with_children(vec![
-            flat(sign(lume_ui::icons::remove()), side, false, Message::ZoomOut, p),
-            flat(percent.into(), (middle, t.height), false, Message::ZoomReset, p),
-            flat(sign(lume_ui::icons::add()), side, false, Message::ZoomIn, p),
+            flat(sign(lume_ui::icons::remove()), "Zoom Out", side, false, Message::ZoomOut, p).no_tip().inside().into(),
+            flat(percent.into(), "Reset Zoom", (middle, t.height), false, Message::ZoomReset, p).no_tip().inside().into(),
+            flat(sign(lume_ui::icons::add()), "Zoom In", side, false, Message::ZoomIn, p).no_tip().inside().into(),
         ]);
         relief(row, button::raised(set, p, [p.control.top, p.control.base]), t.radius).into()
     }
@@ -391,9 +392,9 @@ fn boxed<'a, M: 'a>(parts: Vec<Element<'a, M>>, p: &Palette) -> Element<'a, M> {
     crate::chrome::ringed(field, t.radius, t.focus_w, p.accent)
 }
 
-/// An option at a field's right end.
-pub fn option<'a>(content: Element<'a, find::Message>, on: bool, press: find::Message, p: &Palette) -> Element<'a, find::Message> {
-    flat(content, (28.0, 22.0), on, press, p)
+/// An option at a field's right end, with its name for a tip.
+pub fn option<'a>(content: Element<'a, find::Message>, name: &'static str, on: bool, press: find::Message, p: &Palette) -> Element<'a, find::Message> {
+    flat(content, name, (28.0, 22.0), on, press, p).into()
 }
 
 pub fn steps<'a>(back: Option<find::Message>, on: Option<find::Message>, p: &Palette) -> Element<'a, find::Message> {
