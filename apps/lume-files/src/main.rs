@@ -5337,7 +5337,7 @@ impl Application for App {
         // A tab switch brings the new folder in from the side it was
         // reached by (only the drawing moves).
         let allow_multi = self.chooser.as_ref().map_or(true, chooser::ChooserState::allow_multiple);
-        let items = lume_ui::tab_entrance(
+        let items = lume_ui::tab_entrance_within(
             view::items(
                 tab,
                 &self.starred,
@@ -5354,6 +5354,7 @@ impl Application for App {
                 self.zoom_pin,
             ),
             self.tab_motion.content(now),
+            look::page_corners(),
             view::content_bg,
         );
         let mut item_layers = vec![items];
