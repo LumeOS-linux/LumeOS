@@ -149,7 +149,7 @@ impl Surface for Sound {
     const NAMESPACE: &'static str = "lume_sound_popover";
     type Msg = Msg;
     const WIDTH: f32 = 290.0;
-    const SERVICES: &'static [&'static str] = &["audio", "bt"];
+    const SERVICES: &'static [&'static str] = &["audio", "bt", "buds"];
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
         cosmic::task::future(async {

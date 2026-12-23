@@ -242,6 +242,10 @@ pub fn window_glass_confirmed() -> bool {
 }
 
 fn has_window_glass(answer: &str) -> bool {
+    says_window_glass(answer) && has_material(answer)
+}
+
+fn says_window_glass(answer: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(answer.trim())
         .is_ok_and(|v| v.get("window_glass").and_then(serde_json::Value::as_bool) == Some(true))
 }
@@ -263,11 +267,16 @@ fn ask_tones() -> Option<String> {
 
 /// Whether lume-comp's answer to `popup_tones` says it has the material: an
 /// older one refuses the request (`ok` false).
+///
+/// And that it is this one's: `popup_glass` is the hash of the values its
+/// glass was built with (`lume_tokens::values::popup_glass::STAMP`). With
+/// other values the card and the glass under it would not agree, so there is
+/// none and the popups are solid.
 pub fn has_material(answer: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(answer.trim())
-        .ok()
-        .and_then(|v| v.get("ok")?.as_bool())
-        .unwrap_or(false)
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return false };
+    // Something that is no hash is not this one's.
+    let theirs = v.get("popup_glass").map(|t| t.as_str().unwrap_or_default());
+    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && lume_tokens::glass_agrees(theirs)
 }
 
 #[cfg(test)]
@@ -278,8 +287,11 @@ mod tests {
 
     #[test]
     fn only_a_lume_comp_that_says_so_has_glass_for_windows() {
-        assert!(has_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
-        assert!(!has_window_glass(r#"{"ok":true,"tones":[]}"#));
+        let stamp = lume_tokens::values::popup_glass::STAMP;
+        assert!(has_window_glass(&format!("{{\"ok\":true,\"window_glass\":true,\"popup_glass\":\"{stamp}\"}}\n")));
+        assert!(!has_window_glass(r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#), "other values");
+        assert!(says_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
+        assert!(!says_window_glass(r#"{"ok":true,"tones":[]}"#));
         assert!(!has_window_glass(r#"{"ok":false,"error":"unknown op"}"#));
         assert!(!has_window_glass(""));
     }
@@ -342,7 +354,12 @@ mod tests {
 
     #[test]
     fn only_a_lume_comp_that_answers_ok_has_the_material() {
-        assert!(has_material(r#"{"ok":true,"tones":[]}"#));
+        let stamp = lume_tokens::values::popup_glass::STAMP;
+        assert!(has_material(&format!(r#"{{"ok":true,"popup_glass":"{stamp}","tones":[]}}"#)));
+        assert_eq!(has_material(r#"{"ok":true,"tones":[]}"#), lume_tokens::glass_agrees(None), "from before the hash");
+        assert!(!has_material(r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#), "other values");
+        assert!(!has_material(r#"{"ok":true,"popup_glass":7}"#));
+        assert!(!has_material(&format!(r#"{{"ok":false,"popup_glass":"{stamp}"}}"#)));
         // An older lume-comp: the request is not one it knows.
         assert!(!has_material(r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`"}"#));
         assert!(!has_material(""));
