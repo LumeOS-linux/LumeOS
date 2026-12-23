@@ -202,7 +202,7 @@ impl Overlay for Toasts {
                 if reveal > 0.15 {
                     let inner_h = pill::card_inner_height(latest) * reveal;
                     let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
-                    out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                    out.extend(super::overlay::rounded_blur_rects(rect, pill::corner()));
                 }
             }
             return Some(out);
@@ -217,7 +217,7 @@ impl Overlay for Toasts {
             if reveal > 0.15 {
                 let inner_h = (body - CLOSE_OVERHANG).max(0.0) * reveal;
                 let rect = Rectangle::new(Point::new(card_x, y + CLOSE_OVERHANG), Size::new(card_w, inner_h));
-                out.extend(super::overlay::rounded_blur_rects(rect, pill::RADIUS));
+                out.extend(super::overlay::rounded_blur_rects(rect, pill::corner()));
             }
             y += (body + 2.0 + GAP) * reveal;
         }

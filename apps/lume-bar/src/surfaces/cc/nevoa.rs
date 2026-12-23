@@ -54,15 +54,15 @@ fn sub_on_plate(look: &Look) -> Color {
 /// A plate's colours: from top to base at rest, under the pointer, pressed,
 /// and its ink.
 #[derive(Clone, Copy)]
-struct Plate {
+pub(in crate::surfaces) struct Plate {
     rest: [Color; 2],
     hover: Color,
     pressed: Color,
-    ink: Color,
+    pub(in crate::surfaces) ink: Color,
 }
 
 impl Plate {
-    fn raised(look: &Look) -> Plate {
+    pub(in crate::surfaces) fn raised(look: &Look) -> Plate {
         let c = &look.control;
         Plate { rest: [c.top, c.base], hover: c.hover, pressed: c.pressed, ink: look.fg }
     }
@@ -70,6 +70,11 @@ impl Plate {
     fn accent(look: &Look) -> Plate {
         let c = &look.control;
         Plate { rest: [c.accent_top, look.accent], hover: c.accent_hover, pressed: c.accent_pressed, ink: c.on_accent }
+    }
+
+    /// Over `ground`, for what hangs out of its card: nothing under it shows.
+    pub(in crate::surfaces) fn over(self, ground: Color) -> Plate {
+        Plate { rest: self.rest.map(|c| atop(c, ground)), hover: atop(self.hover, ground), pressed: atop(self.pressed, ground), ..self }
     }
 
     /// All in one colour: a small tile that is on.
@@ -113,24 +118,24 @@ impl Plate {
 }
 
 /// `content`, which draws its own plate, on a raised control's shadows.
-fn lifted<'a>(look: &Look, content: impl Into<Element<'a, Msg>>, radius: f32) -> Element<'a, Msg> {
+pub(in crate::surfaces) fn lifted<'a, M: 'a>(look: &Look, content: impl Into<Element<'a, M>>, radius: f32) -> Element<'a, M> {
     relief(content, control::raised(tokens::now(), look, [Color::TRANSPARENT; 2]), radius).into()
 }
 
 /// A button of `content` on `plate`.
-fn pressable<'a>(look: &Look, content: impl Into<Element<'a, Msg>>, plate: Plate, radius: f32, msg: Msg) -> Element<'a, Msg> {
+pub(in crate::surfaces) fn pressable<'a, M: Clone + 'static>(look: &Look, content: impl Into<Element<'a, M>>, plate: Plate, radius: f32, msg: M) -> Element<'a, M> {
     lifted(look, widget::button::custom(content).padding(0).class(plate.class(radius)).on_press(msg), radius)
 }
 
 /// A button with no plate until the pointer is on it.
-fn veiled<'a>(
+pub(in crate::surfaces) fn veiled<'a, M: Clone + 'static>(
     look: &Look,
-    content: impl Into<Element<'a, Msg>>,
+    content: impl Into<Element<'a, M>>,
     rest: Option<Color>,
     ink: Color,
     corners: [f32; 4],
-    msg: Msg,
-) -> widget::Button<'a, Msg> {
+    msg: M,
+) -> widget::Button<'a, M> {
     let (hover, pressed) = match rest {
         Some(fill) => (atop(look.control.fill, fill), fill),
         None => (look.control.fill_2, look.control.fill),
@@ -154,7 +159,7 @@ fn veiled<'a>(
         .on_press(msg)
 }
 
-fn square<'a>(content: impl Into<Element<'a, Msg>>, w: f32, h: f32) -> widget::Container<'a, Msg, cosmic::Theme> {
+pub(in crate::surfaces) fn square<'a, M: 'a>(content: impl Into<Element<'a, M>>, w: f32, h: f32) -> widget::Container<'a, M, cosmic::Theme> {
     container(content).width(w).height(h).align_x(Alignment::Center).align_y(Alignment::Center)
 }
 
@@ -288,7 +293,7 @@ pub(super) fn remove_badge<'a>(look: &Look, hot: bool) -> Element<'a, Msg> {
     })));
     // It hangs out of the tile: on a sheet's own colour, not on what is under it.
     let ground = if look.place == Place::Solid { look.sheet.solid } else { look.card.bg };
-    let plate = Plate { rest: plate.rest.map(|c| atop(c, ground)), ..plate };
+    let plate = plate.over(ground);
     lifted(look, square(dash, BADGE_SIZE, BADGE_SIZE).class(plate.style(radius)), radius)
 }
 

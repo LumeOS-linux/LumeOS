@@ -8,6 +8,7 @@
 //! surface only keeps which groups and bodies are expanded.
 
 mod deck;
+mod nevoa;
 pub mod pill;
 
 use std::collections::{HashMap, HashSet};
@@ -439,7 +440,11 @@ impl Surface for NotificationCenter {
             pressed: Box::new(move |_, _| nc_ctrl_style(focus_hov, focus_fg)),
         })
         .on_press(Msg::Dnd(None));
-        let focus_btn: Element<'a, Msg> = pill::glass_card(look, focus_btn, 12.0);
+        let focus_btn: Element<'a, Msg> = if kit::nevoa() {
+            nevoa::capsule(look, "moon_fill", 11.0, Some(focus_label), state.dnd, Msg::Dnd(None))
+        } else {
+            pill::glass_card(look, focus_btn, 12.0)
+        };
 
         let mut right_ctrls: Vec<Element<'a, Msg>> = vec![focus_btn];
         if !state.list.is_empty() {
@@ -454,7 +459,11 @@ impl Surface for NotificationCenter {
                     pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
                 })
                 .on_press(Msg::ClearAll);
-            right_ctrls.push(pill::glass_card(look, clear_btn, 12.0));
+            right_ctrls.push(if kit::nevoa() {
+                nevoa::capsule(look, "xmark", 10.5, None, false, Msg::ClearAll)
+            } else {
+                pill::glass_card(look, clear_btn, 12.0)
+            });
         }
 
         // The title: white on the wallpaper; on the popups' material, in a capsule
@@ -462,6 +471,7 @@ impl Surface for NotificationCenter {
         // any wallpaper (no colour reaches 4.5:1 on all of it, the preview's 5th
         // round). No halo, no shadow on the text.
         let title: Element<'a, Msg> = match glass {
+            _ if kit::nevoa() => container(nevoa::title(look, "Notification Center")).width(Length::Fill).into(),
             Some(g) => {
                 let label = text("Notification Center")
                     .size(lume_ui::text::px(15.0))
@@ -491,7 +501,16 @@ impl Surface for NotificationCenter {
         .width(Length::Fill);
 
         let mut sections: Vec<Element<'a, Msg>> = vec![header.into()];
-        if state.list.is_empty() {
+        if state.list.is_empty() && kit::nevoa() {
+            let words = ui_text::body("No notifications").class(cosmic::style::Text::Color(look.fg_subtle));
+            let words = container(words).width(Length::Fill).height(52).align_x(Alignment::Center).align_y(Alignment::Center);
+            sections.push(
+                container(nevoa::card(look, words, nevoa::card_radius(), Length::Fill, false))
+                    .padding(Padding { left: CLOSE_OVERHANG, ..Padding::ZERO })
+                    .width(Length::Fill)
+                    .into(),
+            );
+        } else if state.list.is_empty() {
             sections.push(
                 container(lume_ui::frame::framed(
                     container(
@@ -724,7 +743,11 @@ impl NotificationCenter {
             pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
         })
         .on_press(Msg::ToggleGroup(g.key.clone()));
-        let less_btn: Element<'a, Msg> = pill::glass_card(look, less_btn, 12.0);
+        let less_btn: Element<'a, Msg> = if kit::nevoa() {
+            nevoa::capsule(look, "chevron_up", 11.0, Some("Show less"), false, Msg::ToggleGroup(g.key.clone()))
+        } else {
+            pill::glass_card(look, less_btn, 12.0)
+        };
 
         let clear_btn = widget::button::custom(container(pill::glyph("xmark", 10.5, ctrl_fg)).center(24))
             .padding(0)
@@ -737,13 +760,19 @@ impl NotificationCenter {
                 pressed: Box::new(move |_, _| nc_ctrl_style(ctrl_hover, ctrl_fg)),
             })
             .on_press(Msg::DismissGroup(g.key.clone()));
-        let clear_btn: Element<'a, Msg> = pill::glass_card(look, clear_btn, 12.0);
+        let clear_btn: Element<'a, Msg> = if kit::nevoa() {
+            nevoa::capsule(look, "xmark", 10.5, None, false, Msg::DismissGroup(g.key.clone()))
+        } else {
+            pill::glass_card(look, clear_btn, 12.0)
+        };
+        // On the wallpaper itself, as the bar.
+        let name_ink = if kit::nevoa() { look.bar.get(true).ink } else { Color::WHITE };
 
         container(
             widget::row::with_children(vec![
                 ui_text::emphasized(g.name.clone(), TextStyle::Title3)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::WHITE))
+                    .class(cosmic::style::Text::Color(name_ink))
                     .width(Length::Fill)
                     .into(),
                 widget::row::with_children(vec![less_btn, clear_btn])
@@ -820,13 +849,13 @@ impl NotificationCenter {
             text(format!("{month_name} {year}"))
                 .size(lume_ui::text::px(13.5))
                 .font(cosmic::font::bold())
-                .class(cosmic::style::Text::Color(red))
+                .class(cosmic::style::Text::Color(if kit::nevoa() { fg } else { red }))
                 .width(Length::Fill)
                 .into(),
             widget::row::with_children(vec![
-                nav_btn(kit::icon("chevron_left", 10.0, fg), Msg::CalNav(-1)),
-                nav_btn(text("Today").size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)).into(), Msg::CalNav(0)),
-                nav_btn(kit::icon("chevron_right", 10.0, fg), Msg::CalNav(1)),
+                if kit::nevoa() { nevoa::step(look, "chevron_left", Msg::CalNav(-1)) } else { nav_btn(kit::icon("chevron_left", 10.0, fg), Msg::CalNav(-1)) },
+                if kit::nevoa() { nevoa::word(look, "Today", Msg::CalNav(0)) } else { nav_btn(text("Today").size(lume_ui::text::px(11.0)).font(cosmic::font::semibold()).class(cosmic::style::Text::Color(fg)).into(), Msg::CalNav(0)) },
+                if kit::nevoa() { nevoa::step(look, "chevron_right", Msg::CalNav(1)) } else { nav_btn(kit::icon("chevron_right", 10.0, fg), Msg::CalNav(1)) },
             ])
             .spacing(4)
             .align_y(Alignment::Center)
@@ -840,7 +869,7 @@ impl NotificationCenter {
                     container(
                         text(d)
                             .size(lume_ui::text::px(10.0))
-                            .font(cosmic::font::bold())
+                            .font(if kit::nevoa() { cosmic::font::semibold() } else { cosmic::font::bold() })
                             .class(cosmic::style::Text::Color(look.fg_subtle)),
                     )
                     .width(Length::Fill)
@@ -885,6 +914,10 @@ impl NotificationCenter {
                     Some(d) => {
                         let is_today = year == today.year() && month == today.month() && d == today.day();
                         let is_sel = !is_today && self.cal_selected == Some((year, month, d));
+                        if kit::nevoa() {
+                            let day = nevoa::day(look, d, is_today, is_sel, Msg::CalSelect(d));
+                            return container(day).width(Length::Fill).align_x(Alignment::Center).into();
+                        }
                         let (fill, ink) = if is_today {
                             (Some(red), Color::WHITE)
                         } else if is_sel {
@@ -931,16 +964,16 @@ impl NotificationCenter {
 
         let card_shadow = nc_shadow(look);
 
+        let content = container(
+            widget::column::with_children(vec![head.into(), widget::column::with_children(week_rows).spacing(4).into()]).spacing(10),
+        )
+        .width(Length::Fill)
+        .padding([14, 15]);
+        if kit::nevoa() {
+            return nevoa::card(look, content, nevoa::widget_radius(), Length::Fill, false);
+        }
         lume_ui::frame::framed(
-            container(
-                widget::column::with_children(vec![
-                    head.into(),
-                    widget::column::with_children(week_rows).spacing(4).into(),
-                ])
-                .spacing(10),
-            )
-            .width(Length::Fill)
-            .padding([14, 15]),
+            content,
             look.card.bg,
             if look.glass.is_some() { pill::GLASS_RADIUS } else { 22.0 },
             look.card.frame,
@@ -990,11 +1023,13 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
     // On the popups' material the card is glass like the others (no longer an
     // opaque deep blue), with the same hierarchy: the hour in 42 light.
     let glass = shared.look.glass;
+    let new_look = kit::nevoa();
     let (white, soft, div_col) = match glass {
+        _ if new_look => (shared.look.fg, shared.look.fg_subtle, shared.look.sheet.line),
         Some(g) => (g.fg, g.fg_subtle, g.divider),
         None => (Color::WHITE, Color::from_rgba(1.0, 1.0, 1.0, 0.78), Color::from_rgba(1.0, 1.0, 1.0, 0.18)),
     };
-    let hour_size = if glass.is_some() { 42.0 } else { 34.0 };
+    let hour_size = if glass.is_some() || new_look { 42.0 } else { 34.0 };
 
     let top = widget::row::with_children(vec![
         widget::column::with_children(vec![
@@ -1061,6 +1096,9 @@ fn live_glance_widget<'a>(shared: &Shared<'a>) -> Element<'a, Msg> {
     )
     .width(Length::Fill)
     .padding(Padding { top: 14.0, right: 16.0, bottom: 13.0, left: 16.0 });
+    if new_look {
+        return nevoa::card(&shared.look, content, nevoa::widget_radius(), Length::Fill, false);
+    }
     if glass.is_some() {
         return pill::glass_card(&shared.look, content, pill::GLASS_RADIUS);
     }

@@ -22,7 +22,8 @@ use cosmic::iced::advanced::widget::tree::{self, Tree};
 use cosmic::iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
 use cosmic::iced::{Background, Border, Color, Event, Length, Point, Rectangle, Size, Transformation, Vector};
 
-use super::pill::{CLOSE_OVERHANG, PEEK_H, PEEK_H2, RADIUS};
+use super::pill::{self, CLOSE_OVERHANG, PEEK_H, PEEK_H2};
+use crate::surfaces::kit;
 
 /// Exact analytical damped harmonic oscillator (`0.0` = collapsed, `1.0` = expanded).
 ///
@@ -673,7 +674,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
             // Behind the lead card, only the band its rounded foot leaves
             // open is drawn: through the lead card's glass, the older card's
             // opaque frame would show.
-            let behind = (card0_bounds.y + card0_bounds.height - RADIUS).max(card0_visual_top);
+            let behind = (card0_bounds.y + card0_bounds.height - pill::corner()).max(card0_visual_top);
             let layer_clip = if visual_top < behind && pi_clamped < 0.95 {
                 let top = behind.max(viewport.y);
                 let bottom = viewport.y + viewport.height;
@@ -694,6 +695,8 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                 2 => if self.dark { 0.38 } else { 0.13 },
                 _ => if self.dark { 0.44 } else { 0.16 },
             };
+            // The new look's are only fainter, not shaded.
+            let rest_dim = if kit::nevoa() { 0.0 } else { rest_dim };
             let depth_dim = rest_dim * (1.0 - pi_clamped).powf(1.25);
 
             renderer.with_layer(layer_clip, |renderer| {
@@ -748,7 +751,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Notifica
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: quad_bounds,
-                                border: Border { radius: RADIUS.into(), ..Default::default() },
+                                border: Border { radius: pill::corner().into(), ..Default::default() },
                                 ..Default::default()
                             },
                             Background::Color(shade),

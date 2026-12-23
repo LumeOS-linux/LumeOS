@@ -39,7 +39,7 @@
 //!   exposes `settings dnd(bool)`, no state to show or toggle from, so the
 //!   tile does nothing until the `notifications` piece is Rust's.
 
-mod nevoa;
+pub(super) mod nevoa;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
