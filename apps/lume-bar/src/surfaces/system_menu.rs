@@ -30,10 +30,44 @@ const AFTER_CLOSE: Duration = Duration::from_millis(40);
 /// before the machine suspends.
 const AFTER_FADE: Duration = Duration::from_millis(240);
 
-/// The card of this menu and of the program's.
+/// The card of this menu and of the program's. In the new look, wide enough at
+/// any text size for this one's names beside their shortcuts.
 pub(super) fn card_w() -> f32 {
-    if kit::nevoa() { 276.0 } else { CARD_W }
+    thread_local! {
+        /// The text's scale it was last measured at.
+        static WIDEST: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    }
+    if !kit::nevoa() {
+        return CARD_W;
+    }
+    let scale = lume_ui::text::scale();
+    let (at, known) = WIDEST.get();
+    if at == scale {
+        return known;
+    }
+    let widest = build_rows(true)
+        .iter()
+        .filter_map(|row| match row {
+            Row::Item { title, kbd: Some(key), .. } => Some(beside(title, key)),
+            _ => None,
+        })
+        .fold(276.0, f32::max);
+    WIDEST.set((scale, widest));
+    widest
 }
+
+/// What a row takes with `title` beside `key`.
+fn beside(title: &str, key: &str) -> f32 {
+    let room = 2.0 * PAD + tm::TEXT_PAD_L + tm::ICON_COL + 2.0 * tm::ICON_GAP + tm::TEXT_PAD_R;
+    let title = kit::text_width(title, lume_ui::text::px(tm::FONT), title_font());
+    room + title + kit::text_width(key, lume_ui::text::px(KEY_SIZE), cosmic::font::default())
+}
+
+/// A row's name, and its shortcut's size.
+pub(super) fn title_font() -> cosmic::iced::Font {
+    cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() }
+}
+pub(super) const KEY_SIZE: f32 = 11.5;
 
 /// What a menu's row is written with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -382,7 +416,7 @@ fn menu_row<'a>(
         container(
             text(title.to_string())
                 .size(lume_ui::text::px(tm::FONT))
-                .font(cosmic::iced::Font { weight: lume_ui::text::WEIGHT_ROW, ..cosmic::font::default() })
+                .font(title_font())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(ink)),
         )
@@ -393,7 +427,7 @@ fn menu_row<'a>(
     if let Some(k) = kbd {
         parts.push(
             text(k)
-                .size(lume_ui::text::px(11.5))
+                .size(lume_ui::text::px(KEY_SIZE))
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(kbd_ink))
                 .into(),
@@ -417,6 +451,17 @@ fn menu_row<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_widest_name_fits_beside_its_shortcut_at_any_size() {
+        kit::again_at_18(module_path!(), "the_widest_name_fits_beside_its_shortcut_at_any_size");
+        let (w, needs) = (card_w(), beside("Task Manager…", "Ctrl+Shift+Esc"));
+        if kit::nevoa() {
+            assert!(w >= needs, "{w} for {needs}");
+        } else {
+            assert_eq!(w, CARD_W);
+        }
+    }
 
     #[test]
     fn the_shortcuts_are_the_ones_of_lume_comp() {
