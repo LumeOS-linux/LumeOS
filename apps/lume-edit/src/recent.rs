@@ -16,6 +16,8 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Length};
 use cosmic::{Element, widget};
 
+use crate::view::Look;
+
 const MAX_ENTRIES: usize = 20;
 const MAX_VISIBLE_ROWS: usize = 6;
 const MAX_LIST_HEIGHT: f32 = 320.0;
@@ -144,7 +146,26 @@ impl State {
         }
     }
 
-    pub fn view(&self) -> Element<'_, crate::Message> {
+    pub fn view(&self, look: &Look) -> Element<'_, crate::Message> {
+        if let Some(p) = &look.nevoa {
+            let search = widget::text_input::text_input("Search documents…", &self.query)
+                .id(self.search_id.clone())
+                .padding([0, 0])
+                .size(lume_ui::text::Style::Body.size())
+                .style(crate::find::bare(*look))
+                .on_input(|q| crate::Message::Recent(Message::Query(q)))
+                .on_submit(|_| crate::Message::Recent(Message::Submit))
+                .width(Length::Fill);
+            let none = if !self.loaded {
+                "Loading…"
+            } else if self.query.trim().is_empty() {
+                "No recent documents"
+            } else {
+                "No matching documents"
+            };
+            let card = crate::nevoa::recent_list(search, self.filtered().collect(), none, p);
+            return crate::nevoa::under_bar(card, crate::Message::Recent(Message::Close), crate::Message::Recent(Message::Swallow));
+        }
         let search = widget::container(
             widget::text_input::search_input("Search documents…", &self.query)
                 .id(self.search_id.clone())

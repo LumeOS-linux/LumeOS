@@ -12,12 +12,13 @@ use cosmic::Element;
 use cosmic::iced::font::Weight;
 use cosmic::iced::{Alignment, Length, Padding, Subscription, Task};
 use cosmic::widget;
+use lume_ui::text::Style;
 
 use super::Ctx;
 use crate::icons::glyph;
 use crate::look::Look;
 use crate::sections::Section;
-use crate::widgets::{card_flush, card_pad, fill, hover_bg, page, row_hover_color, text, RADIUS_CTL};
+use crate::widgets::{self, card_flush, card_pad, fill, hover_bg, nevoa, page, row_hover_color, text, RADIUS_CTL};
 
 /// Single grouped card matching `docs/settings-lume.html` (`htmlGeneral`).
 const ROWS: &[(Section, &str)] = &[
@@ -55,6 +56,15 @@ impl Page {
 
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
+        if nevoa() {
+            let row_h = lume_ui::tokens::now().group.row_min_h;
+            let rows = ROWS.iter().enumerate().map(|(i, &(s, sub))| {
+                let chevron = glyph::<Msg>("chevron_right", 11.0, look.fg_subtle);
+                let row = widgets::lead_row(tile(s, 24.0, 0.0, look), s.info().label, Some(sub.into()), chevron, look);
+                widgets::line_button(widgets::line_least(row, row_h), widgets::line_corners(i, ROWS.len()), Some(Msg::Open(s)), look)
+            });
+            return page(vec![hero(look), widgets::card_lines(rows.collect(), look)]);
+        }
         let mut col = widget::column::with_capacity(ROWS.len() * 2);
         for (i, &(s, sub)) in ROWS.iter().enumerate() {
             if i > 0 {
@@ -79,22 +89,28 @@ fn hero<'a>(look: &Look) -> Element<'a, Msg> {
         Some(bytes) => widget::svg(widget::svg::Handle::from_memory(bytes)).width(42).height(42).into(),
         None => tile(Section::General, 42.0, 10.0, look),
     };
-    let copy = widget::column::with_children(vec![
-        text::<Msg>("LumeOS 1.0", 17.0, look.fg, Weight::Bold).into(),
-        text::<Msg>(
-            "Manage system information, storage, time zone and default applications.",
-            12.5,
-            look.fg_subtle,
-            Weight::Normal,
-        )
-        .into(),
-    ])
+    const SAYS: [&str; 2] = ["LumeOS 1.0", "Manage system information, storage, time zone and default applications."];
+    let lines: [Element<'a, Msg>; 2] = if nevoa() {
+        [
+            widgets::styled::<Msg>(SAYS[0], Style::Title2, true, look.fg).into(),
+            widgets::styled::<Msg>(SAYS[1], Style::Callout, false, look.fg_subtle).into(),
+        ]
+    } else {
+        [
+            text::<Msg>(SAYS[0], 17.0, look.fg, Weight::Bold).into(),
+            text::<Msg>(SAYS[1], 12.5, look.fg_subtle, Weight::Normal).into(),
+        ]
+    };
+    let copy = widget::column::with_children(lines)
     .spacing(2)
     .width(Length::Fill);
     let body = widget::row::with_children(vec![icon, copy.into()])
         .spacing(14)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+    if nevoa() {
+        return widgets::card_lines(vec![widgets::line_least(body, 70.0)], look);
+    }
     card_pad(widget::container(body).padding(Padding { top: 14.0, bottom: 14.0, left: 0.0, right: 0.0 }), 16.0, look)
 }
 
