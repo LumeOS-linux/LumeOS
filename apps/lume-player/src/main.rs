@@ -422,6 +422,8 @@ impl Application for App {
         // The header is ours (view), with the window's frame in it: the
         // compositor leaves `org.lumeos.*` windows to the app.
         core.window.show_headerbar = false;
+        // F11 is full screen here.
+        core.set_f11_maximizes(false);
         let mut app = App {
             core,
             media: None,
