@@ -244,6 +244,8 @@ pub async fn scroll(
         );
         // One scroll is one act.
         let mut acted = false;
+        // Whether the program took all of it, as far as lume-comp knows.
+        let mut confirmed = true;
         while stop.is_none() {
             clock.tick().await;
             // After a stall, go on from here: catching up would be a jump.
@@ -265,6 +267,7 @@ pub async fn scroll(
                 if units != 0.0 {
                     let sent_at = Instant::now();
                     answer = lease.send(vec![op], only).await;
+                    confirmed &= lease.settled() != Some(false);
                     if answer.is_ok() && !std::mem::replace(&mut acted, true) {
                         marks_of_time.acted(sent_at);
                     }
@@ -283,7 +286,7 @@ pub async fn scroll(
             shared.lock().await.did_not_act(before);
         }
         view.finished.store(true, Ordering::Release);
-        (stop, ticks, sent, acted)
+        (stop, ticks, sent, acted, confirmed)
     };
     let watch = follow(shared, marks, point, horizontal, &view);
     let guard = async {
@@ -297,7 +300,7 @@ pub async fn scroll(
     };
     tokio::pin!(drive, watch, guard);
     let mut seen = None;
-    let (stop, ticks, sent, acted) = loop {
+    let (stop, ticks, sent, acted, confirmed) = loop {
         tokio::select! {
             biased;
             end = &mut drive => break end,
@@ -321,13 +324,14 @@ pub async fn scroll(
             "sent_px": sent.round(),
             "moved_px": moved.map(f64::round),
             "ticks": ticks,
+            "confirmed": confirmed,
             "ms": started.elapsed().as_millis() as u64,
         }),
     );
     if stop == Stop::Astray {
         return Err(if acted { POINTER_LEFT } else { POINTER_ELSEWHERE }.into());
     }
-    let line = describe(stop, distance, moved, direction);
+    let line = describe(stop, distance, moved, confirmed, direction);
     if stop.breaks_off() { Err(line) } else { Ok(line) }
 }
 
@@ -401,8 +405,11 @@ async fn follow(
 /// How a scroll ends that the app did not confirm.
 pub const APP_DID_NOT_CONFIRM: &str = "the app did not confirm the last part in time, so look at the screen before you scroll again";
 
+/// How a scroll ends that nobody could measure and that the program did not confirm: there may have been none.
+pub const NOT_CONFIRMED_AT_ALL: &str = "but nobody saw it move and the app did not confirm that it got the scroll, so look at the screen before you scroll again";
+
 /// What to tell the model. It only knows what is written here, so it must not be optimistic.
-fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, f64)) -> String {
+fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, confirmed: bool, (dx, dy): (f64, f64)) -> String {
     let way = match (dx.abs() > dy.abs(), dx > 0.0, dy > 0.0) {
         (true, true, _) => "right",
         (true, false, _) => "left",
@@ -430,6 +437,8 @@ fn describe(stop: Stop, asked: Option<f64>, moved: Option<f64>, (dx, dy): (f64, 
         _ if moved.is_some_and(|px| px < 1.0) => {
             format!("nothing moved: it is already at the {edge}, or this spot does not scroll")
         }
+        // What was measured counts more than what the program says of itself.
+        _ if moved.is_none() && !confirmed => format!("scrolled {way} some way, {NOT_CONFIRMED_AT_ALL}"),
         Stop::Edge => format!("scrolled {way} {far} and reached the {edge}"),
         Stop::Arrived if short => format!("scrolled {way} {far} and reached the {edge}"),
         Stop::Arrived => format!("scrolled {way} {far}"),
@@ -484,10 +493,25 @@ mod tests {
     #[test]
     fn never_claims_a_scroll_that_did_not_happen() {
         let down = (0.0, 1.0);
-        assert!(describe(Stop::Arrived, Some(500.0), Some(0.0), down).contains("nothing moved"));
-        assert!(describe(Stop::Arrived, Some(500.0), Some(120.0), down).contains("reached the end"));
-        assert_eq!(describe(Stop::Arrived, Some(500.0), Some(480.0), down), "scrolled down 480 px");
-        assert!(describe(Stop::Halted, None, Some(900.0), down).contains("900 px"));
-        assert!(describe(Stop::Edge, None, Some(900.0), (0.0, -1.0)).contains("up 900 px and reached the start"));
+        assert!(describe(Stop::Arrived, Some(500.0), Some(0.0), true, down).contains("nothing moved"));
+        assert!(describe(Stop::Arrived, Some(500.0), Some(120.0), true, down).contains("reached the end"));
+        assert_eq!(describe(Stop::Arrived, Some(500.0), Some(480.0), true, down), "scrolled down 480 px");
+        assert!(describe(Stop::Halted, None, Some(900.0), true, down).contains("900 px"));
+        assert!(describe(Stop::Edge, None, Some(900.0), true, (0.0, -1.0)).contains("up 900 px and reached the start"));
+    }
+
+    #[test]
+    fn what_the_program_did_not_confirm_is_told_only_if_nobody_measured_it() {
+        let down = (0.0, 1.0);
+        let doubt = format!("scrolled down some way, {NOT_CONFIRMED_AT_ALL}");
+        for stop in [Stop::Arrived, Stop::TooLong] {
+            assert_eq!(describe(stop, Some(500.0), None, false, down), doubt, "{stop:?}");
+        }
+        assert_eq!(describe(Stop::Arrived, Some(500.0), Some(480.0), false, down), "scrolled down 480 px");
+        assert!(describe(Stop::Arrived, Some(500.0), Some(0.0), false, down).starts_with("nothing moved"));
+        assert_eq!(describe(Stop::Arrived, Some(500.0), None, true, down), "scrolled down some way", "a yes is no measure");
+        // whoever took it back knows more than the program
+        assert!(describe(Stop::Halted, None, None, false, down).contains("the user stopped it"));
+        assert_eq!(crate::proof::fate_of_scroll(&doubt), crate::proof::Fate::Ran);
     }
 }
