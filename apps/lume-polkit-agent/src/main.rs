@@ -15,11 +15,14 @@
 //! - Idle: no surface, no timer.
 
 mod agent;
+#[cfg(feature = "demo")]
+mod demo;
 mod dialog;
 mod helper;
 mod manager;
 mod request;
 mod secret;
+mod view;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -126,7 +129,7 @@ impl App {
         }
         let id = window::Id::unique();
         self.dialog_id = Some(id);
-        let (w, h) = dialog::SURFACE;
+        let (w, h) = dialog::surface();
         tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
@@ -256,6 +259,10 @@ impl App {
         } = m
         {
             self.dialog = Some(Dialog::new(serial, shown, picked));
+            #[cfg(feature = "demo")]
+            if let Some(d) = self.dialog.as_mut() {
+                demo::pose(d);
+            }
             return self.open();
         }
         let serial = match &m {
@@ -676,6 +683,15 @@ fn main() -> cosmic::iced::Result {
     harden();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-polkit-agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    #[cfg(feature = "demo")]
+    if std::env::args().nth(1).as_deref() == Some("--show") {
+        return demo::run();
+    }
+    #[cfg(feature = "demo")]
+    if std::env::args().nth(1).as_deref() == Some("--draw") {
+        demo::draw();
         return Ok(());
     }
 
