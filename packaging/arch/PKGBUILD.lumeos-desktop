@@ -69,7 +69,7 @@ depends=(
   'slurp'
   'upower'
   'wireplumber'
-  'wl-clipboard'
+  'wl-clipboard>=1:2.3.0'
   'xdg-user-dirs'
   # Portals, media/calc/image backends (with SONAME pins), theming & fonts
   'adwaita-cursors'

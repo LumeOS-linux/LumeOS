@@ -59,6 +59,29 @@ pub struct DiveStatus {
     /// The user pressed Esc twice: programs outside the Dive may not act until its window lets them.
     #[serde(default)]
     pub outside_shut: bool,
+    /// What there is to say about the accessibility of the session, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accessibility: Option<Accessibility>,
+}
+
+/// The Dive turns it on, and it stays on without it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accessibility {
+    /// The Dive is off, and what it turned on is not: the user may take it back.
+    StillOn,
+    /// The same, but only the setting of the desktop is on: this session came up without it.
+    SettingOn,
+    /// The user asked for it, and it goes off right now.
+    GoingOff,
+    /// The user asked for it, and nobody could see that it is off. They may try again.
+    NotOff,
+    /// The user asked for it, and it stays: the screen reader is on.
+    ReaderOn,
+    /// It stays, for nobody can tell whether a screen reader needs it.
+    ReaderUnknown,
+    /// The Dive turned it on, and what it was like it could not tell or not write down: it will not offer to take it back.
+    NoWayBack,
 }
 
 /// Single step shown in the HUD's live activity feed.
@@ -83,6 +106,8 @@ pub enum ClientRequest {
     UpdateConfig { config: crate::config::DiveConfig },
     /// The user clicked "Control" in the HUD: whether the Dive may act.
     SetControl { on: bool },
+    /// The user, with the Dive off: the accessibility that it turned on goes off again.
+    GiveAccessibilityBack,
     /// Submit a user instruction to the active subscription AI backend (`agy` or `claude`).
     Prompt {
         text: String,
