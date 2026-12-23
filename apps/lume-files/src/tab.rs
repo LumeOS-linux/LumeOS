@@ -1904,8 +1904,9 @@ impl Tab {
                 self.chosen.files.insert(key.into_owned());
             }
         }
-        if from_pending {
-            // The keys go from among what was just chosen for the person.
+        if from_pending && !self.selected.is_empty() {
+            // The keys go from among what was just chosen for the person. None
+            // of it listed any more, they stay where they were.
             cursor = cursor.filter(|pos| self.selected.contains(pos));
             anchor = anchor.filter(|pos| self.selected.contains(pos));
         }
@@ -2553,6 +2554,28 @@ pub(crate) mod tests {
         listed(&mut tab, &["a", "b", "c", "d", "e"]);
         tab.move_cursor(1, true);
         assert_eq!(tab.selected_paths(), ["/tmp/c", "/tmp/d", "/tmp/e"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn the_keys_stay_where_they_were_as_the_chosen_file_goes_with_its_folder_read() {
+        let mut tab = videos_open();
+        let (videos, clip) = (at(&tab, "/root/Videos"), at(&tab, "/root/Videos/clip.mp4"));
+        // The clip is chosen, and the keys are on the folder.
+        tab.click(videos, false, false);
+        tab.click(clip, true, false);
+        tab.click(videos, true, false);
+        let _ = tab.rescan();
+        let items = vec![
+            fake_item("/root/Videos", "Videos", true, 3, "inode/directory"),
+            fake_item("/root/vms", "vms", true, 0, "inode/directory"),
+        ];
+        let dates = vec![String::new(); 2];
+        let scan =
+            Scan { tab: 1, scan_gen: tab.scan_gen, items, modified: dates.clone(), modified_full: dates, free: None };
+        let req = tab.scanned(scan, Columns::default()).pop().expect("Videos is open");
+        feed(&mut tab, req, videos_children().into_iter().take(2).collect());
+        assert!(tab.selected.is_empty());
+        assert_eq!(cursor_path(&tab), Some("/root/Videos".into()));
     }
 
     /// Whatever changes the listing, in any order: what is chosen is what the
