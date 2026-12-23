@@ -8,7 +8,6 @@ use crate::core::layout;
 use crate::core::mouse;
 use crate::core::overlay;
 use crate::core::renderer;
-use crate::core::touch;
 use crate::core::widget;
 use crate::core::window;
 use crate::core::{
@@ -203,44 +202,11 @@ where
         clipboard: &mut dyn Clipboard,
         messages: &mut Vec<Message>,
     ) -> (State, Vec<event::Status>) {
-        self.update_at(
-            events,
-            Vec::new(),
-            cursor,
-            renderer,
-            clipboard,
-            messages,
-        )
-    }
-
-    /// lume: as [`UserInterface::update`], with where the pointer was at each
-    /// of the `events`. A program that was busy finds several of them at once,
-    /// and a click is of what was under the pointer then, not of what is under
-    /// it by now, at `cursor`: that is where one without its own is, and what
-    /// is asked at the end (the pointer's shape) is asked of.
-    ///
-    /// The pointer passes over what is on its way without being on it: moves
-    /// with nothing else between them are all given where the last one ended
-    /// (see [`settled`]). A `CursorMoved` keeps its own position in it.
-    pub fn update_at(
-        &mut self,
-        events: &[Event],
-        cursors: Vec<mouse::Cursor>,
-        cursor: mouse::Cursor,
-        renderer: &mut Renderer,
-        clipboard: &mut dyn Clipboard,
-        messages: &mut Vec<Message>,
-    ) -> (State, Vec<event::Status>) {
         let mut outdated = false;
         let mut redraw_request = window::RedrawRequest::Wait;
         let mut input_method = InputMethod::Disabled;
         let mut has_layout_changed = false;
         let viewport = Rectangle::with_size(self.bounds);
-        let cursors = settled(events, cursors);
-        let at = |i: usize| cursors.get(i).copied().unwrap_or(cursor);
-        // Where the base is told that the pointer was at each event: nowhere,
-        // if it was over the overlay.
-        let mut base_cursors = Vec::with_capacity(events.len());
 
         let mut maybe_overlay = self
             .root
@@ -260,16 +226,15 @@ where
 
                 let mut overlay = maybe_overlay.as_mut().unwrap();
                 let mut layout = overlay.layout(renderer, bounds);
-                let mut event_statuses = Vec::with_capacity(events.len());
-                let mut answered = None;
+                let mut event_statuses = Vec::new();
 
-                for (i, event) in events.iter().enumerate() {
+                for event in events {
                     let mut shell = Shell::new(messages);
 
                     overlay.update(
                         event,
                         Layout::new(&layout),
-                        at(i),
+                        cursor,
                         renderer,
                         clipboard,
                         &mut shell,
@@ -315,39 +280,28 @@ where
                     if shell.are_widgets_invalid() {
                         outdated = true;
                     }
-
-                    // Asked of the overlay as this event left it: by the time
-                    // the base hears of the event, it may be another or gone.
-                    // Of moves that end in the same place, asked once: a long
-                    // menu goes through all of its rows to answer.
-                    if events.get(i + 1).is_some_and(|next| {
-                        same_move(event, next) && at(i) == at(i + 1)
-                    }) {
-                        continue;
-                    }
-
-                    let answer =
-                        beneath(overlay, Layout::new(&layout), at(i), renderer);
-                    base_cursors.resize(i + 1, answer.0);
-                    answered = Some((at(i), answer));
                 }
-
-                // What came once the overlay was gone is the base's.
-                for i in base_cursors.len()..events.len() {
-                    base_cursors.push(at(i));
-                }
-                event_statuses.resize(events.len(), event::Status::Ignored);
 
                 let (base_cursor, interaction) =
-                    match (maybe_overlay.as_mut(), answered) {
-                        (None, _) => (cursor, mouse::Interaction::None),
-                        (Some(_), Some((of, answer))) if of == cursor => answer,
-                        (Some(overlay), _) => beneath(
-                            overlay,
-                            Layout::new(&layout),
-                            cursor,
-                            renderer,
-                        ),
+                    if let Some(overlay) = maybe_overlay.as_mut() {
+                        let interaction = cursor
+                            .position()
+                            .map(|cursor_position| {
+                                overlay.mouse_interaction(
+                                    Layout::new(&layout),
+                                    mouse::Cursor::Available(cursor_position),
+                                    renderer,
+                                )
+                            })
+                            .unwrap_or_default();
+
+                        if interaction == mouse::Interaction::None {
+                            (cursor, mouse::Interaction::None)
+                        } else {
+                            (mouse::Cursor::Unavailable, interaction)
+                        }
+                    } else {
+                        (cursor, mouse::Interaction::None)
                     };
 
                 self.overlay = Some(Overlay {
@@ -357,7 +311,6 @@ where
 
                 (base_cursor, event_statuses, interaction)
             } else {
-                base_cursors.extend((0..events.len()).map(at));
                 (
                     cursor,
                     vec![event::Status::Ignored; events.len()],
@@ -370,8 +323,7 @@ where
         let event_statuses = events
             .iter()
             .zip(overlay_statuses)
-            .zip(base_cursors)
-            .map(|((event, overlay_status), base_cursor)| {
+            .map(|(event, overlay_status)| {
                 if matches!(overlay_status, event::Status::Captured) {
                     return overlay_status;
                 }
@@ -682,64 +634,6 @@ where
             &mut ret,
         );
         ret
-    }
-}
-
-/// The `cursors` of `events` where the pointer settled: each of the moves with
-/// nothing else between them is given the last one's. A finger's are its own.
-fn settled(
-    events: &[Event],
-    mut cursors: Vec<mouse::Cursor>,
-) -> Vec<mouse::Cursor> {
-    for i in (1..cursors.len().min(events.len())).rev() {
-        if same_move(&events[i - 1], &events[i]) {
-            cursors[i - 1] = cursors[i];
-        }
-    }
-
-    cursors
-}
-
-/// Whether both are moves of the pointer, or both of the same finger.
-fn same_move(one: &Event, next: &Event) -> bool {
-    match (one, next) {
-        (
-            Event::Mouse(mouse::Event::CursorMoved { .. }),
-            Event::Mouse(mouse::Event::CursorMoved { .. }),
-        ) => true,
-        (
-            Event::Touch(touch::Event::FingerMoved { id: one, .. }),
-            Event::Touch(touch::Event::FingerMoved { id: next, .. }),
-        ) => one == next,
-        _ => false,
-    }
-}
-
-/// Where the pointer is for what is beneath `overlay`, and what it does there.
-fn beneath<Message, Theme, Renderer>(
-    overlay: &mut overlay::Nested<'_, Message, Theme, Renderer>,
-    layout: Layout<'_>,
-    cursor: mouse::Cursor,
-    renderer: &Renderer,
-) -> (mouse::Cursor, mouse::Interaction)
-where
-    Renderer: crate::core::Renderer,
-{
-    let interaction = cursor
-        .position()
-        .map(|position| {
-            overlay.mouse_interaction(
-                layout,
-                mouse::Cursor::Available(position),
-                renderer,
-            )
-        })
-        .unwrap_or_default();
-
-    if interaction == mouse::Interaction::None {
-        (cursor, mouse::Interaction::None)
-    } else {
-        (mouse::Cursor::Unavailable, interaction)
     }
 }
 

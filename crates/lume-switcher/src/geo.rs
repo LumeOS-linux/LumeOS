@@ -146,6 +146,12 @@ pub struct SpotlightGeo {
 }
 
 impl SpotlightGeo {
+    /// The first of `count` windows in the list: the ones round the chosen
+    /// one, so the keys always keep its row in sight.
+    pub fn first(count: usize, selected: usize) -> usize {
+        if count <= SPOT_MAX_ROWS { 0 } else { selected.saturating_sub(SPOT_MAX_ROWS / 2).min(count - SPOT_MAX_ROWS) }
+    }
+
     pub fn new(count: usize, screen_w: f32, screen_h: f32) -> Self {
         let card_w = (screen_w * 0.84).clamp(680.0, 860.0);
         let list_w = (card_w * 0.45).round().clamp(300.0, 380.0);

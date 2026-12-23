@@ -321,8 +321,8 @@ mod tests {
         for (visual, dark, want) in [
             ("hoje", true, ["2F333F/1.00", "2F333F/1.00", "FFFFFF/0.13", "FFFFFF/0.09", "F5F7FC/1.00", "FFFFFF/0.10", "FFFFFF/0.16", "F5F7FC/0.30"]),
             ("hoje", false, ["FBFCFE/1.00", "FBFCFE/1.00", "0F172A/0.12", "0F172A/0.09", "1D1D1F/1.00", "0F172A/0.08", "0F172A/0.13", "1D1D1F/0.30"]),
-            ("nevoa", true, ["FFFFFF/0.15", "FFFFFF/0.10", "000000/0.00", "000000/0.00", "F4F4F2/1.00", "FFFFFF/0.07", "FFFFFF/0.13", "F4F4F2/0.35"]),
-            ("nevoa", false, ["FFFFFF/1.00", "F3F3F5/1.00", "000000/0.00", "000000/0.00", "1A1B1E/1.00", "14161E/0.06", "14161E/0.11", "1A1B1E/0.35"]),
+            ("nevoa", true, ["FFFFFF/0.08", "FFFFFF/0.08", "000000/0.00", "000000/0.00", "F4F4F2/1.00", "FFFFFF/0.08", "FFFFFF/0.13", "F4F4F2/0.35"]),
+            ("nevoa", false, ["14161E/0.06", "14161E/0.06", "000000/0.00", "000000/0.00", "1A1B1E/1.00", "14161E/0.06", "14161E/0.11", "1A1B1E/0.35"]),
         ] {
             let set = lume_tokens::live::tried(&format!("[tokens]\nvisual = \"{visual}\"\n")).unwrap().set;
             let p = Palette::of(&set, dark, Color::from_rgb8(0x32, 0x75, 0xF0), 1.0, false);
