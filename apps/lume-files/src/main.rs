@@ -4884,34 +4884,36 @@ impl App {
         self.window_w - t.pad_x - 3.0 * t.button - t.gap
     }
 
+    /// Where the folder's title starts in the bar: over the names.
+    fn title_x(&self) -> f32 {
+        self.sidebar_w() + 16.0
+    }
+
     /// The search field's width: it gives way to a long title.
     fn search_w(&self) -> f32 {
         let gap = lume_ui::tokens::now().window.gap;
         let title = view::label_w(&self.toolbar_title(), lume_ui::text::Style::Title3, true);
-        let before = self.sidebar_w() + 16.0 + 2.0 * BAR_GLYPH + 2.0 + gap + title + gap;
+        let before = lume_ui::shell::window::title_at(self.title_x(), NAV_W) + title + gap;
         let tools = VIEWS_W + 2.0 * TOOLBAR_GAP + BAR_GLYPH;
         (self.window_buttons_x() - before - tools).clamp(SEARCH_MIN_W, SEARCH_W)
     }
 
     /// The bar of the new look, along the whole of the window: its menu, back
-    /// and forward at the folder's edge, the title, the view and the folder's
-    /// actions, the search and the window's buttons.
+    /// and forward by it, the title at the folder's edge, the view and the
+    /// folder's actions, the search and the window's buttons.
     fn window_bar(&self) -> Element<'_, Message> {
         use lume_ui::shell::window as frame;
         use lume_ui::symbol::sym;
         use look::glyph;
         let tab = self.tab();
         let p = look::palette();
-        let set = lume_ui::tokens::now();
         let named = |name: &str, size: f32| glyph(symbol_or_dot(name), size);
 
-        // The menu's button and the two gaps are of the sidebar's width too.
-        let over_sidebar = (self.sidebar_w() + 16.0 - set.window.pad_x - set.window.button - 2.0 * set.window.gap).max(0.0);
         let go = |s, on: bool, message| look::bar_button(glyph(s, 13.0), BAR_GLYPH, false, on.then_some(message));
         let nav = widget::row::with_capacity(2)
             .push(go(sym::CHEVRON_LEFT, tab.can_back(), Message::Back))
             .push(go(sym::CHEVRON_RIGHT, tab.can_forward(), Message::Forward))
-            .spacing(2);
+            .spacing(NAV_GAP);
         let menu_open = |kind| self.menu.as_ref().is_some_and(|m| m.kind == kind);
         let views = widget::row::with_capacity(2)
             .push(look::choices(vec![
@@ -4955,7 +4957,7 @@ impl App {
             frame::Event::Drag => Message::Drag,
             frame::Event::Zoom => Message::ToggleMaximize,
         });
-        bar.start(widget::Space::new().width(over_sidebar)).start(nav).title(self.toolbar_title()).end(tools).view()
+        bar.nav(nav, self.title_x()).title(self.toolbar_title()).end(tools).view()
     }
 
     /// Right edge of the `⋯` actions capsule in window coordinates.
@@ -4983,6 +4985,9 @@ const SEARCH_W: f32 = 176.0;
 /// with its options, and what is left of the search by a long title.
 const BAR_GLYPH: f32 = 30.0;
 const VIEWS_W: f32 = 102.0;
+/// Back and forward, one beside the other.
+const NAV_GAP: f32 = 2.0;
+const NAV_W: f32 = 2.0 * BAR_GLYPH + NAV_GAP;
 const SEARCH_MIN_W: f32 = 96.0;
 const TOOLBAR_END: f32 = 14.0;
 

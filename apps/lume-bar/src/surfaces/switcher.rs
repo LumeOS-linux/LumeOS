@@ -386,8 +386,16 @@ pub struct Switcher {
     epoch: u64,
     entries: Vec<Entry>,
     selected: usize,
+    /// The window the pointer is over, moved or not.
+    under: Option<usize>,
+    /// It came there moving: it chooses that window too, once.
+    chooses: bool,
+    /// The one it lights: a pointer that rests where the card opens, or where
+    /// the card moves under it, lights nothing until it moves.
     hovered: Option<usize>,
     hover_action: Option<(usize, QuickAction)>,
+    /// Where the pointer was last seen, since the card last changed its place.
+    pointer: Option<Point>,
     /// The workspace it lists (or whose minimized windows), and its monitor: frozen at open.
     target_ws: i32,
     target_monitor: i32,
@@ -403,13 +411,15 @@ pub struct Switcher {
     hover_armed: bool,
     /// The screen's scale: captures are taken at the preview's real pixel size.
     scale: f32,
+    /// With "All", the logical size and the scale of every monitor.
+    copies: Vec<((f32, f32), f32)>,
     thumbs: HashMap<String, Thumb>,
     /// This pass: the windows done, and the failures of the others.
     grabbed: HashMap<String, Grab>,
     /// Bumped when the list changes: the ring snaps then, it does not slide.
     list: u64,
-    /// Where the ring slides from, and since when (TahoeCards).
-    slide: Option<(Point, Instant)>,
+    /// Where the ring slides from ([`Switcher::ring`]), and since when (TahoeCards).
+    slide: Option<(Vec<(usize, f32)>, Instant)>,
     /// When the overlay revealed, driving the per-profile GPU entrance animation.
     open_started: Option<Instant>,
 }
@@ -426,8 +436,11 @@ impl Default for Switcher {
             epoch: 0,
             entries: Vec::new(),
             selected: 0,
+            under: None,
+            chooses: false,
             hovered: None,
             hover_action: None,
+            pointer: None,
             target_ws: 1,
             target_monitor: -1,
             target_monitor_name: String::new(),
@@ -437,6 +450,7 @@ impl Default for Switcher {
             hover_origin: None,
             hover_armed: false,
             scale: 1.0,
+            copies: Vec::new(),
             thumbs: HashMap::new(),
             grabbed: HashMap::new(),
             list: 0,
@@ -625,6 +639,11 @@ fn build_entries(
     }
 }
 
+/// A monitor's logical size, and its scale.
+fn sized(m: &hypr::Monitor) -> ((f32, f32), f32) {
+    (m.logical_size(), (m.scale as f32).max(1.0))
+}
+
 impl Switcher {
     fn active_style(&self) -> SwitcherStyle {
         match self.mode {
@@ -634,34 +653,39 @@ impl Switcher {
     }
 
     fn tahoe_geo(&self) -> TahoeGeo {
-        TahoeGeo::new(self.entries.len(), self.screen.0, self.screen.1)
+        self.tahoe_geo_on(self.screen)
+    }
+
+    fn tahoe_geo_on(&self, screen: (f32, f32)) -> TahoeGeo {
+        TahoeGeo::new(self.entries.len(), screen.0, screen.1)
     }
 
     fn icons_geo(&self) -> IconsGeo {
         IconsGeo::new(self.entries.len(), self.screen.0, self.screen.1)
     }
 
-    fn spotlight_geo(&self) -> SpotlightGeo {
-        SpotlightGeo::new(self.entries.len(), self.screen.0, self.screen.1)
+    /// The card's size on `screen`: with "All", each monitor has its own.
+    fn card_size(&self, screen: (f32, f32)) -> (f32, f32) {
+        lume_switcher::card_size(self.active_style(), self.entries.len(), screen)
     }
 
-    fn cover_geo(&self) -> CoverGeo {
-        CoverGeo::new(self.entries.len(), self.screen.0, self.screen.1)
-    }
-
-    fn card_size(&self) -> (f32, f32) {
-        lume_switcher::card_size(self.active_style(), self.entries.len(), self.screen)
-    }
-
-    /// Capture width in physical pixels appropriate for the active style.
+    /// Capture width in physical pixels appropriate for the active style: what
+    /// the monitor that draws it the biggest needs.
     fn capture_width(&self) -> u32 {
-        let logical = match self.active_style() {
-            SwitcherStyle::TahoeCards => self.tahoe_geo().thumb_w,
-            SwitcherStyle::MacosIcons => return 0,
-            SwitcherStyle::SpotlightList => self.spotlight_geo().preview_w,
-            SwitcherStyle::CoverStrip => self.cover_geo().hero_w,
+        let count = self.entries.len();
+        let on = |((w, h), scale): ((f32, f32), f32)| {
+            let logical = match self.active_style() {
+                SwitcherStyle::TahoeCards => TahoeGeo::new(count, w, h).thumb_w,
+                SwitcherStyle::MacosIcons => 0.0,
+                SwitcherStyle::SpotlightList => SpotlightGeo::new(count, w, h).preview_w,
+                SwitcherStyle::CoverStrip => CoverGeo::new(count, w, h).hero_w,
+            };
+            (logical * scale).ceil() as u32
         };
-        ((logical * self.scale).ceil() as u32).clamp(160, CAPTURE_MAX_PX)
+        if self.active_style() == SwitcherStyle::MacosIcons {
+            return 0;
+        }
+        self.copies.iter().copied().map(on).fold(on((self.screen, self.scale)), u32::max).clamp(160, CAPTURE_MAX_PX)
     }
 
     /// The workspace shown on the focused monitor, that monitor's id, and its name.
@@ -710,7 +734,7 @@ impl Switcher {
         .or_else(|| hypr.monitors.iter().find(|m| m.focused))
         .or_else(|| hypr.monitors.first());
         match mon {
-            Some(m) => (m.logical_size(), (m.scale as f32).max(1.0)),
+            Some(m) => sized(m),
             None => ((1920.0, 1080.0), 1.0),
         }
     }
@@ -756,8 +780,27 @@ impl Switcher {
         let i = kept.and_then(|a| self.entries.iter().position(|e| e.address == a));
         self.selected = i.unwrap_or(if keep { self.selected.min(self.entries.len().saturating_sub(1)) } else { 0 });
         self.hover_origin = None;
+        self.unlight();
+    }
+
+    /// What says which window is in which place of the card, where the choice
+    /// moves them: on the strip, that keeps it in the middle and goes round
+    /// (the count too), and on a list too long to show whole.
+    fn slots(&self) -> (usize, usize) {
+        let count = self.entries.len();
+        match self.active_style() {
+            SwitcherStyle::CoverStrip => (self.selected, count),
+            SwitcherStyle::SpotlightList => (SpotlightGeo::first(count, self.selected), 0),
+            SwitcherStyle::TahoeCards | SwitcherStyle::MacosIcons => (0, 0),
+        }
+    }
+
+    /// The list changes, and the card with it: what is under the pointer now
+    /// is not what it was put on.
+    fn unlight(&mut self) {
         self.hovered = None;
         self.hover_action = None;
+        self.pointer = None;
     }
 
     const ICON_CACHE_CAP: usize = 64;
@@ -794,6 +837,10 @@ impl Switcher {
         self.epoch = self.epoch.wrapping_add(1);
         (self.target_ws, self.target_monitor, self.target_monitor_name) = Self::target(&shared.sv.hypr);
         (self.screen, self.scale) = self.target_screen(&shared.sv.hypr);
+        self.copies = match self.profile.monitor {
+            SwitcherMonitor::All => shared.sv.hypr.monitors.iter().map(sized).collect(),
+            SwitcherMonitor::Active | SwitcherMonitor::Primary => Vec::new(),
+        };
         self.grabbed.clear();
         // The closed windows' captures go.
         let mut evicted = Vec::new();
@@ -808,8 +855,7 @@ impl Switcher {
         self.prune_icons(|class| shared.sv.hypr.clients.iter().any(|c| c.class == class));
         self.hover_armed = false;
         self.hover_origin = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.unlight();
         let first = shared.sv.focus.mru.first();
         let live_focused = &shared.sv.focus.focused;
         self.activated.take_if(|(a, prev, at)| {
@@ -896,27 +942,34 @@ impl Switcher {
             .map(|(_, _, e)| e.address.clone())
     }
 
-    /// The ring's place now (TahoeCards only).
-    fn ring(&self) -> Point {
-        let to = self.tahoe_geo().cell(self.selected);
+    /// The ring's place now, as how much of it is on each cell (TahoeCards
+    /// only): the cells are not at the same place on every monitor.
+    fn ring(&self) -> Vec<(usize, f32)> {
         let dur_ms = self.profile.effective_ring_ms();
-        if dur_ms == 0 {
-            return to;
-        }
-        match self.slide {
-            Some((from, start)) => {
-                let t = ring_progress(start, dur_ms, self.profile.anim_curve);
-                Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
-            }
-            None => to,
-        }
+        let Some((from, start)) = self.slide.as_ref().filter(|_| dur_ms > 0) else {
+            return vec![(self.selected, 1.0)];
+        };
+        let t = ring_progress(*start, dur_ms, self.profile.anim_curve);
+        let mut at: Vec<(usize, f32)> = from.iter().filter(|(i, _)| *i != self.selected).map(|(i, part)| (*i, part * (1.0 - t))).collect();
+        let had: f32 = from.iter().filter(|(i, _)| *i == self.selected).map(|(_, part)| part).sum();
+        at.push((self.selected, had * (1.0 - t) + t));
+        at
+    }
+
+    /// [`Self::ring`] in the card of `screen`.
+    fn ring_on(&self, screen: (f32, f32)) -> Point {
+        let geo = self.tahoe_geo_on(screen);
+        self.ring().into_iter().fold(Point::ORIGIN, |p, (i, part)| {
+            let cell = geo.cell(i);
+            Point::new(p.x + cell.x * part, p.y + cell.y * part)
+        })
     }
 
     #[cfg(test)]
     fn moving(&self) -> bool {
         let ring_ms = self.profile.effective_ring_ms();
         (self.active_style() == SwitcherStyle::TahoeCards
-            && self.slide.is_some_and(|(_, s)| ring_sliding(s, ring_ms)))
+            && self.slide.as_ref().is_some_and(|(_, s)| ring_sliding(*s, ring_ms)))
             || self.thumbs.values().any(|t| t.since.is_some_and(quick_running))
     }
 
@@ -927,8 +980,8 @@ impl Switcher {
         self.shown = false;
         self.open_started = None;
         self.slide = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.under = None;
+        self.unlight();
         self.epoch = self.epoch.wrapping_add(1);
         if was_shown {
             if snap { cx.snap_close() } else { cx.close() }
@@ -994,8 +1047,7 @@ impl Switcher {
         }
         let entry = self.entries.remove(i);
         self.list = self.list.wrapping_add(1);
-        self.hover_action = None;
-        self.hovered = None;
+        self.unlight();
         if self.entries.is_empty() {
             self.stop(cx, false);
         } else {
@@ -1023,8 +1075,7 @@ impl Switcher {
         let ws = self.entries[i].workspace_id.max(1);
         let address = self.entries[i].address.clone();
         self.list = self.list.wrapping_add(1);
-        self.hover_action = None;
-        self.hovered = None;
+        self.unlight();
         if self.mode == Mode::Window && self.profile.include_minimized {
             let mut entry = self.entries.remove(i);
             entry.origin = Some(ws);
@@ -1209,7 +1260,7 @@ impl Switcher {
             }
             Msg::Frame => {
                 let ring_ms = self.profile.effective_ring_ms();
-                if self.slide.is_some_and(|(_, s)| !ring_sliding(s, ring_ms)) {
+                if self.slide.as_ref().is_some_and(|(_, s)| !ring_sliding(*s, ring_ms)) {
                     self.slide = None;
                 }
                 for thumb in self.thumbs.values_mut() {
@@ -1271,8 +1322,9 @@ impl Switcher {
                     Task::none()
                 }
             }
+            // After the entry or the exit the same motion made, if any.
             Msg::PointerMoved(p) => {
-                if !self.active || self.hover_armed {
+                if !self.active {
                     return Task::none();
                 }
                 match self.hover_origin {
@@ -1280,18 +1332,24 @@ impl Switcher {
                     Some(o) if (p.x - o.x).abs() + (p.y - o.y).abs() >= 4.0 => self.hover_armed = true,
                     Some(_) => {}
                 }
-                Task::none()
-            }
-            Msg::HoverEntry(i) => {
-                if self.active && i < self.entries.len() {
+                let moved = self.pointer.replace(p).is_some_and(|was| was != p);
+                if let Some(i) = self.under.filter(|&i| moved && i < self.entries.len() && self.hovered != Some(i)) {
                     self.hovered = Some(i);
-                    if self.hover_armed {
+                    if std::mem::take(&mut self.chooses) {
                         self.selected = i;
                     }
                 }
                 Task::none()
             }
+            Msg::HoverEntry(i) => {
+                self.under = Some(i);
+                self.chooses = self.hover_armed;
+                Task::none()
+            }
             Msg::HoverExit(i) => {
+                if self.under == Some(i) {
+                    self.under = None;
+                }
                 if self.hovered == Some(i) {
                     self.hovered = None;
                 }
@@ -1354,6 +1412,8 @@ fn window_corner(boxed: f32, drawn: f32, full: f32) -> f32 {
 struct BarHost<'a, 'l> {
     sw: &'a Switcher,
     look: &'l Look,
+    /// The one this card is on.
+    screen: (f32, f32),
 }
 
 impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
@@ -1413,7 +1473,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
 
     /// Where the glide has got to (`Switcher::ring`), not where it goes.
     fn ring(&self, ring: Element<'a, Msg>, _at: Point) -> Element<'a, Msg> {
-        let rc = self.sw.ring();
+        let rc = self.sw.ring_on(self.screen);
         pin(ring).x(rc.x - RING_OUT).y(rc.y - RING_OUT).into()
     }
 
@@ -1467,8 +1527,8 @@ impl Switcher {
         }
     }
 
-    /// The card's content, in the active style.
-    fn card_view<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
+    /// The card's content, in the active style, on `screen`.
+    fn card_view<'a>(&'a self, look: &Look, screen: (f32, f32)) -> Element<'a, Msg> {
         let items: Vec<Item> = self
             .entries
             .iter()
@@ -1485,12 +1545,12 @@ impl Switcher {
         let card = Card {
             look,
             style: self.active_style(),
-            screen: self.screen,
+            screen,
             items: &items,
             selected: self.selected,
             active: self.active,
             hovered: self.hovered,
-            hover_action: self.hover_action,
+            hover_action: self.hover_action.filter(|(i, _)| self.hovered == Some(*i)),
             quick_actions: self.profile.quick_actions,
             minimized,
             tag: if minimized { "Minimized" } else { self.slot.label() },
@@ -1502,9 +1562,32 @@ impl Switcher {
                 SwitcherSlot::SuperTab => "Super",
             },
         };
-        lume_switcher::view(&card, &BarHost { sw: self, look })
+        lume_switcher::view(&card, &BarHost { sw: self, look, screen })
+    }
+
+    /// The whole card, laid out for `screen`.
+    fn view_at<'a>(&'a self, shared: &Shared<'a>, screen: (f32, f32)) -> Element<'a, Msg> {
+        let look = &shared.look;
+        let card = lume_switcher::frame(self.card_size(screen).0, look, self.card_view(look, screen));
+        let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
+        let out = match self.open_started {
+            Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
+                content: card,
+                started,
+                style: self.profile.anim_style,
+                curve: self.profile.anim_curve,
+                dur_ms,
+            }),
+            _ => card,
+        };
+        let busy = (self.active_style() == SwitcherStyle::TahoeCards
+            && self.profile.effective_ring_ms() > 0
+            && self.slide.is_some())
+            || self.thumbs.values().any(|t| t.since.is_some());
+        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
     }
 }
+
 // ── Surface Trait Implementation ───────────────────────────────────────────
 
 impl Surface for Switcher {
@@ -1544,17 +1627,17 @@ impl Surface for Switcher {
         }
     }
 
-    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
-        self.card_size().0
+    fn width(&self, _shared: &Shared, screen: &Screen) -> f32 {
+        self.card_size((screen.width, screen.height)).0
     }
 
-    fn max_height(&self, _screen: &Screen) -> f32 {
-        self.card_size().1
+    fn max_height(&self, screen: &Screen) -> f32 {
+        self.card_size((screen.width, screen.height)).1
     }
 
     /// Centered in the screen BELOW the bar (room for shadow above/below).
     fn anchor(&self, screen: &Screen) -> Option<Point> {
-        let (card_w, card_h) = self.card_size();
+        let (card_w, card_h) = self.card_size((screen.width, screen.height));
         let top = BAR_H + ((screen.height - BAR_H - card_h - 68.0) / 2.0).round().max(0.0) + 30.0;
         Some(Point::new(((screen.width - card_w) / 2.0).round(), top))
     }
@@ -1592,8 +1675,8 @@ impl Surface for Switcher {
         self.shown = false;
         self.open_started = None;
         self.slide = None;
-        self.hovered = None;
-        self.hover_action = None;
+        self.under = None;
+        self.unlight();
         self.epoch = self.epoch.wrapping_add(1);
     }
 
@@ -1601,7 +1684,14 @@ impl Surface for Switcher {
     /// on a new one (an open, a window gone) or when ring glide is `0 ms`.
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         let (list, selected, at) = (self.list, self.selected, self.ring());
+        let slots = self.slots();
         let task = self.handle(msg, cx);
+        // Another window is under the pointer now, and nothing says so: the
+        // place it is over has not changed.
+        if self.slots() != slots {
+            self.under = None;
+            self.unlight();
+        }
         if self.list != list {
             self.slide = None;
         } else if self.selected != selected && self.active_style() == SwitcherStyle::TahoeCards {
@@ -1612,25 +1702,11 @@ impl Surface for Switcher {
     }
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
-        let look = &shared.look;
-        let card_w = self.card_size().0;
-        let card = lume_switcher::frame(card_w, look, self.card_view(look));
-        let dur_ms = if shared.animations { self.profile.effective_entrance_ms() } else { 0 };
-        let out = match self.open_started {
-            Some(started) if dur_ms > 0 => Element::new(SwitcherMotion {
-                content: card,
-                started,
-                style: self.profile.anim_style,
-                curve: self.profile.anim_curve,
-                dur_ms,
-            }),
-            _ => card,
-        };
-        let busy = (self.active_style() == SwitcherStyle::TahoeCards
-            && self.profile.effective_ring_ms() > 0
-            && self.slide.is_some())
-            || self.thumbs.values().any(|t| t.since.is_some());
-        lume_ui::pace::paced(out, busy, |_| Msg::Frame)
+        self.view_at(shared, self.screen)
+    }
+
+    fn view_for<'a>(&'a self, shared: &Shared<'a>, screen: &Screen) -> Element<'a, Msg> {
+        self.view_at(shared, (screen.width, screen.height))
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -1850,10 +1926,9 @@ pub(super) mod tests {
         assert!(!eval_entrance(SwitcherAnimStyle::PopIn, SwitcherAnimCurve::Spring, 200, 200.0).active);
     }
 
-    #[test]
-    fn ring_glide_respects_profile_duration_and_anim_toggle() {
-        let entry = |a: &str| Entry {
-            address: a.into(),
+    fn an_entry() -> Entry {
+        Entry {
+            address: "a".into(),
             class: String::new(),
             title: String::new(),
             workspace_id: 1,
@@ -1861,15 +1936,144 @@ pub(super) mod tests {
             origin: None,
             group_count: 1,
             width: 0.0,
+        }
+    }
+
+    /// Where the glide has got to, on each monitor's own grid; a second move
+    /// midway goes on from there.
+    #[test]
+    fn the_ring_is_at_the_same_point_of_its_way_on_every_screen() {
+        let mut s = Switcher { selected: 5, ..Default::default() };
+        s.entries = vec![an_entry(); 13];
+        let (big, small) = ((1800.0, 1125.0), (1280.0, 800.0));
+        assert_ne!(s.tahoe_geo_on(big).cell(5), s.tahoe_geo_on(small).cell(5));
+        for screen in [big, small] {
+            assert_eq!(s.ring_on(screen), s.tahoe_geo_on(screen).cell(5), "at rest");
+        }
+        // On its way from the first to the third, sent on to the sixth: it sets
+        // off from where it was, on both.
+        let midway = vec![(0, 0.25), (2, 0.75)];
+        s.slide = Some((midway.clone(), Instant::now() + Duration::from_secs(60)));
+        for screen in [big, small] {
+            let (from, to) = (s.tahoe_geo_on(screen).cell(0), s.tahoe_geo_on(screen).cell(2));
+            let (at, ring) = (Point::new(from.x + (to.x - from.x) * 0.75, from.y + (to.y - from.y) * 0.75), s.ring_on(screen));
+            assert!((ring.x - at.x).abs() < 0.1 && (ring.y - at.y).abs() < 0.1, "{ring:?} for {at:?}");
+        }
+        // Back to one it is partly on already: one part a cell, all of it there.
+        s.selected = 0;
+        s.slide = Some((midway, Instant::now()));
+        let parts = s.ring();
+        assert!((parts.iter().map(|p| p.1).sum::<f32>() - 1.0).abs() < 1e-4, "{parts:?}");
+        assert_eq!(parts.len(), 2, "{parts:?}");
+    }
+
+    /// With "All", the captures are as sharp as the monitor that draws them the
+    /// biggest needs, not only the one in use; alone, as this one does.
+    #[test]
+    fn the_captures_are_for_the_biggest_card() {
+        let mut s = Switcher { entries: vec![an_entry(); 6], screen: (1280.0, 800.0), scale: 1.0, ..Default::default() };
+        for style in [SwitcherStyle::TahoeCards, SwitcherStyle::SpotlightList, SwitcherStyle::CoverStrip] {
+            s.profile.style = style;
+            s.copies.clear();
+            let alone = s.capture_width();
+            s.copies = vec![((1280.0, 800.0), 1.0), ((2560.0, 1440.0), 1.5)];
+            assert!(s.capture_width() > alone, "{style:?}");
+            s.copies.truncate(1);
+            assert_eq!(s.capture_width(), alone, "{style:?}");
+        }
+    }
+
+    /// A pointer that rests where the card opens lights nothing, whatever the
+    /// compositor sends as it comes in; its first pixel does. A list that
+    /// changes under it puts it out again.
+    #[test]
+    fn a_pointer_at_rest_lights_nothing() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+        slot.surface = Switcher { entries: vec![an_entry(); 6], selected: 1, active: true, shown: true, ..Default::default() };
+        let to = |x: f32| Msg::PointerMoved(Point::new(x, 100.0));
+        let mut say = |msgs: &[Msg]| {
+            for m in msgs {
+                let _ = slot.update(m.clone(), &shared);
+            }
+            (slot.surface.hovered, slot.surface.selected)
         };
+        assert_eq!(say(&[Msg::HoverEntry(3), to(50.0), to(50.0)]), (None, 1), "it came in under it");
+        assert_eq!(say(&[to(51.0)]), (Some(3), 1), "one pixel lights, and chooses nothing");
+        assert_eq!(say(&[to(56.0)]), (Some(3), 1));
+        assert_eq!(say(&[Msg::HoverExit(3), Msg::HoverEntry(4), to(90.0)]), (Some(4), 4), "once it moved, it chooses what it goes to");
+        assert_eq!(say(&[Msg::Move(Step::Prev), to(90.0)]), (Some(4), 3), "the keys go on, and rest is no motion");
+        assert_eq!(say(&[to(91.0)]), (Some(4), 3), "nor does it choose again the one it is on");
+        // The card is another size, and in another place, under a pointer at rest.
+        assert_eq!(say(&[Msg::MinimizeWindow(0), to(40.0), to(40.0)]).0, None);
+        assert_eq!(say(&[to(41.0)]).0, Some(4));
+        assert_eq!(say(&[Msg::HoverExit(4), to(200.0)]).0, None);
+    }
+
+    /// Where the choice moves the windows, the pointer that rested on one is on
+    /// another after the keys: its motion neither lights nor chooses the first.
+    #[test]
+    fn the_keys_move_the_windows_from_under_the_pointer() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        let to = |x: f32| Msg::PointerMoved(Point::new(x, 100.0));
+        let after = |style, count, selected, under| {
+            let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+            slot.surface = Switcher { entries: vec![an_entry(); count], selected, active: true, shown: true, ..Default::default() };
+            slot.surface.profile.style = style;
+            let tab = || Msg::Move(Step::Next);
+            for m in [Msg::HoverEntry(under), to(50.0), tab(), tab(), tab(), to(60.0), to(70.0)] {
+                let _ = slot.update(m, &shared);
+            }
+            (slot.surface.hovered, slot.surface.selected)
+        };
+        assert_eq!(after(SwitcherStyle::CoverStrip, 6, 1, 2), (None, 4));
+        assert_eq!(after(SwitcherStyle::SpotlightList, 13, 4, 6), (None, 7));
+        // One less, and the strip's ends show others with the same one chosen.
+        let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+        slot.surface = Switcher { entries: vec![an_entry(); 6], active: true, shown: true, ..Default::default() };
+        slot.surface.profile.style = SwitcherStyle::CoverStrip;
+        for m in [Msg::HoverEntry(4), to(50.0), Msg::CloseWindow(5), to(60.0), to(70.0)] {
+            let _ = slot.update(m, &shared);
+        }
+        assert_eq!((slot.surface.hovered, slot.surface.selected), (None, 0));
+        // Where they keep their places it lights the one it rested on, and
+        // leaves the choice to the keys.
+        assert_eq!(after(SwitcherStyle::SpotlightList, 6, 1, 2), (Some(2), 4));
+        assert_eq!(after(SwitcherStyle::TahoeCards, 13, 4, 6), (Some(6), 7));
+        assert_eq!(after(SwitcherStyle::MacosIcons, 13, 4, 6), (Some(6), 7));
+    }
+
+    /// Up and Down go by the grid of the monitor in use, whatever the columns
+    /// of the others' (each has its own card with "All").
+    #[test]
+    fn up_and_down_go_by_the_screen_in_use() {
+        let (sv, media) = (super::super::Services::default(), Default::default());
+        let shared = Shared { look: Look::current(), animations: false, config: Default::default(), sv: &sv, media: &media };
+        for screen in [(2560.0, 1440.0), (1280.0, 800.0), (500.0, 900.0)] {
+            for style in [SwitcherStyle::TahoeCards, SwitcherStyle::MacosIcons] {
+                let mut slot = super::super::Slot::<Switcher>::new("switcher", super::super::SurfaceMsg::switcher);
+                slot.surface = Switcher { entries: vec![an_entry(); 13], screen, active: true, ..Default::default() };
+                slot.surface.profile.style = style;
+                let columns = if style == SwitcherStyle::MacosIcons { slot.surface.icons_geo().columns } else { slot.surface.tahoe_geo().columns };
+                let _ = slot.update(Msg::Move(Step::Down), &shared);
+                assert_eq!(slot.surface.selected, columns, "{style:?} on {screen:?}");
+                let _ = slot.update(Msg::Move(Step::Up), &shared);
+                assert_eq!(slot.surface.selected, 0, "{style:?} on {screen:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ring_glide_respects_profile_duration_and_anim_toggle() {
         let mut s = Switcher {
-            entries: ["a", "b"].map(entry).into(),
+            entries: vec![an_entry(); 2],
             selected: 1,
             ..Default::default()
         };
-        let from = s.tahoe_geo().cell(0);
-        let to = s.tahoe_geo().cell(1);
-        s.slide = Some((from, Instant::now()));
+        let to = vec![(1, 1.0)];
+        s.slide = Some((vec![(0, 1.0)], Instant::now()));
 
         // Active glide with default profile (ring_duration_ms = 110, Spring).
         assert!(s.moving());

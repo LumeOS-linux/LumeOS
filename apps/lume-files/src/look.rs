@@ -292,7 +292,8 @@ pub fn new_button<'a>(label: impl Into<Cow<'a, str>>, act: Act, message: Option<
 
 /// A button that is only its glyph until the pointer is on it, `side` square.
 pub fn glyph_button<'a>(glyph: impl Into<Element<'a, Message>>, side: f32, message: Option<Message>) -> Element<'a, Message> {
-    glyph_button_in(palette(), glyph, side, false, message)
+    let p = palette();
+    glyph_button_in(p, p.control.ink_3, glyph, side, false, message)
 }
 
 /// The same, on the window's bar; `open` while the menu it opens is.
@@ -302,11 +303,20 @@ pub fn bar_button<'a>(
     open: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    glyph_button_in(on_glass(), glyph, side, open, message)
+    let p = on_glass();
+    glyph_button_in(p, bar_off(&p), glyph, side, open, message)
 }
 
+/// A glyph on the bar with nothing to do: as every control that is off. Not a
+/// fainter ink of what is read, which glass brings up to the full one.
+fn bar_off(p: &Palette) -> Color {
+    p.off(p.fg, lume_ui::tokens::now().control.disabled)
+}
+
+/// `off` is the glyph's ink with no `message`.
 fn glyph_button_in<'a>(
     p: Palette,
+    off: Color,
     glyph: impl Into<Element<'a, Message>>,
     side: f32,
     open: bool,
@@ -314,7 +324,7 @@ fn glyph_button_in<'a>(
 ) -> Element<'a, Message> {
     let ring = glass_accent(&p);
     let radius = lume_ui::tokens::now().control.radius_small.min(side / 2.0);
-    let ink = if message.is_some() { p.fg } else { p.control.ink_3 };
+    let ink = if message.is_some() { p.fg } else { off };
     let style = move |veil: Option<cosmic::iced::Color>, focused: bool| {
         let mut s = widget::button::Style::new();
         s.background = veil.map(cosmic::iced::Background::Color);
@@ -552,7 +562,7 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
     let ink = p.subtle_on(p.control.fill);
     let magnifier = field_glyph(sym::MAGNIFYINGGLASS).class(cosmic::style::Text::Color(ink));
     let line = lume_ui::text::Style::Body.line_height();
-    let clear = glyph_button_in(p, field_glyph(sym::XMARK_CIRCLE_FILL), line, false, Some(Message::SearchInput(String::new())));
+    let clear = glyph_button_in(p, bar_off(&p), field_glyph(sym::XMARK_CIRCLE_FILL), line, false, Some(Message::SearchInput(String::new())));
     let input = widget::text_input("Search", query)
         .id(id)
         .on_input(Message::SearchInput)
@@ -630,6 +640,26 @@ mod tests {
         let closed = size(closed_field(lume_ui::text::body("Search"), 176.0, Message::SearchToggle));
         for query in ["", "harbor"] {
             assert_eq!(size(open_field(query, widget::Id::unique(), 176.0).into()), closed, "{query:?}");
+        }
+    }
+
+    /// Whatever the window shows of what is behind it.
+    #[test]
+    fn a_glyph_that_is_off_on_the_bar_does_not_look_on() {
+        use lume_ui::palette::{Place, READS, contrast, over};
+        for dark in [true, false] {
+            for percent in [100.0_f32, 86.0, 70.0] {
+                let mut p = Palette::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0);
+                if percent < 100.0 {
+                    (p.place, p.card.bg.a) = (Place::Window, percent / 100.0);
+                }
+                let p = lume_ui::sidebar::on_glass(&p);
+                let behind = if dark { Color::WHITE } else { Color::BLACK };
+                let bar = over(behind, p.card.bg, p.card.bg.a);
+                let (on, off) = (contrast(p.fg, bar), contrast(bar_off(&p), bar));
+                assert!(on >= READS, "dark {dark} at {percent} %: {on:.2}");
+                assert!(off < 0.6 * on, "dark {dark} at {percent} %: {off:.2} off, {on:.2} on");
+            }
         }
     }
 

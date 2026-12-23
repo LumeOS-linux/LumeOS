@@ -28,14 +28,14 @@ pub const TRANSPARENCY_MIN: f32 = 0.2;
 /// (sigma 21.0, the owner's 60 % of 22/12; it was 3, sigma 8.0), and the
 /// range Settings offers. lume-comp's popups' line of `OWN_STRENGTH` is the
 /// same.
-pub const BLUR_STRENGTH_DEFAULT: u8 = 6;
+pub const BLUR_STRENGTH_DEFAULT: u8 = lume_tokens::values::popup_glass::BLUR as u8;
 pub const BLUR_STRENGTH_MAX: u8 = 10;
 pub const SPOTLIGHT_BLUR_KEY: &str = "spotlight_blur_strength";
 /// lume-comp's own blur for the Spotlight unless Settings says otherwise
 /// (sigma 26.7), never under the popups': over a window full of text and
 /// controls the list does not compete with what is behind. lume-comp's
 /// Spotlight line of `OWN_STRENGTH` is the same.
-pub const SPOTLIGHT_BLUR_STRENGTH_DEFAULT: u8 = 8;
+pub const SPOTLIGHT_BLUR_STRENGTH_DEFAULT: u8 = if BLUR_STRENGTH_DEFAULT > 8 { BLUR_STRENGTH_DEFAULT } else { 8 };
 
 /// What Settings > Appearance says about the popups.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -102,8 +102,8 @@ mod tests {
         // The owner's defaults (22/12), as lume-comp has them: `Tint::BASE` and the popups' line
         // of `OWN_STRENGTH` (its test `the_popup_defaults_are_the_clients`).
         // The new look's sheet is more opaque, by its tokens.
-        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.55 } else { 0.86 };
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 6));
+        let own = if lume_tokens::values::VISUAL == "hoje" { (0.55, 6) } else { (0.92, 10) };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), own);
     }
 
     /// The Spotlight's blur is its own key, 8 unless it says otherwise, in
@@ -118,12 +118,13 @@ mod tests {
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
             (c.blur_strength, c.spotlight_blur_strength)
         };
-        assert_eq!((SPOTLIGHT_BLUR_KEY, SPOTLIGHT_BLUR_STRENGTH_DEFAULT), ("spotlight_blur_strength", 8));
+        let (popups, own) = if lume_tokens::values::VISUAL == "hoje" { (6, 8) } else { (10, 10) };
+        assert_eq!((SPOTLIGHT_BLUR_KEY, SPOTLIGHT_BLUR_STRENGTH_DEFAULT), ("spotlight_blur_strength", own));
         assert!(SPOTLIGHT_BLUR_STRENGTH_DEFAULT >= BLUR_STRENGTH_DEFAULT);
-        assert_eq!(read("{}"), (6, 8));
-        assert_eq!(read(r#"{"popup_transparency":0.53,"popup_blur_strength":3}"#), (3, 8), "a value of the owner's stays");
-        assert_eq!(read(r#"{"spotlight_blur_strength":10}"#), (6, 10));
+        assert_eq!(read("{}"), (popups, own));
+        assert_eq!(read(r#"{"popup_transparency":0.53,"popup_blur_strength":3}"#), (3, own), "a value of the owner's stays");
+        assert_eq!(read(r#"{"spotlight_blur_strength":10}"#), (popups, 10));
         assert_eq!(read(r#"{"popup_blur_strength":5,"spotlight_blur_strength":0}"#), (5, 1));
-        assert_eq!(read(r#"{"spotlight_blur_strength":99}"#), (6, BLUR_STRENGTH_MAX));
+        assert_eq!(read(r#"{"spotlight_blur_strength":99}"#), (popups, BLUR_STRENGTH_MAX));
     }
 }

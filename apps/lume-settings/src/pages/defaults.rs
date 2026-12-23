@@ -136,8 +136,12 @@ impl Page {
                     }
                     _ => label("—", 13.0, look.fg_subtle),
                 };
+                let icon = crate::icons::glyph::<Msg>(glyph, 18.0, look.fg);
+                if crate::widgets::nevoa() {
+                    return crate::widgets::lead_row(icon, title, None, select, look);
+                }
                 widget::row::with_children(vec![
-                    crate::icons::glyph(glyph, 18.0, look.fg),
+                    icon,
                     widget::container(label(title, 13.0, look.fg)).width(Length::Fill).into(),
                     select,
                 ])
@@ -146,7 +150,12 @@ impl Page {
                 .into()
             })
             .collect();
-        page(vec![crate::widgets::group_flush("Default Applications", crate::widgets::card_ruled(rows, 14.0, 10.0, look), look), widget::Space::new().height(8).into()])
+        let card = if crate::widgets::nevoa() {
+            crate::widgets::card(rows, look)
+        } else {
+            crate::widgets::card_ruled(rows, 14.0, 10.0, look)
+        };
+        page(vec![crate::widgets::group_flush("Default Applications", card, look), widget::Space::new().height(8).into()])
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
