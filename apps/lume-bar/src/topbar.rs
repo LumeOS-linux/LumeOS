@@ -408,13 +408,13 @@ pub struct TopbarConfig {
 
 /// The bar's style until Settings says, which is to read the same.
 fn style() -> TopbarStyle {
-    if surfaces::kit::nevoa() { TopbarStyle::Transparent } else { TopbarStyle::Glass }
+    if tokens::now().bar.transparent > 0.0 { TopbarStyle::Transparent } else { TopbarStyle::Glass }
 }
 
 /// Whether the veil over the wallpaper is on until Settings says, which is to
 /// read the same.
 fn veil_on() -> bool {
-    surfaces::kit::nevoa()
+    tokens::now().bar.veil > 0.0
 }
 
 impl Default for TopbarConfig {
