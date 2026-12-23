@@ -16,6 +16,7 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Rectangle, Size};
 use cosmic::widget;
 
+use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
 use lume_ui::tokens;
 
@@ -44,7 +45,8 @@ struct Form {
 impl Form {
     fn now() -> Form {
         if nevoa() {
-            Form { title_top: 0.0, row_pad: 7.0, row_gap: 12.0, lines_gap: 1.0, slider_w: 210.0, number_w: 60.0 }
+            let t = &tokens::now().group;
+            Form { title_top: t.title_pad[0], row_pad: t.row_pad[0], row_gap: t.row_gap, lines_gap: 0.0, slider_w: 210.0, number_w: 60.0 }
         } else {
             Form { title_top: TITLE_TOP, row_pad: ROW_PAD, row_gap: 14.0, lines_gap: 2.0, slider_w: SLIDER_COMPACT_W, number_w: 46.0 }
         }
@@ -230,27 +232,26 @@ pub fn card_raw<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> E
     card_flush(widget::container(content).padding([CARD_PAD_V, CARD_PAD_H]).width(Length::Fill), look)
 }
 
+/// The plate of `shell::group`, for the cards whose rows a page lays out.
+fn group_plate(look: &Look) -> Relief {
+    let (set, p) = (tokens::now(), look.palette.on_card());
+    let (t, c) = (&set.sheet, &p.sheet);
+    let shadow = |y: f32, blur: f32, color: Color| cosmic::iced::Shadow { color, offset: cosmic::iced::Vector::new(0.0, y), blur_radius: blur };
+    Relief {
+        wire: p.control.line,
+        shadows: [
+            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
+        ],
+        ..lume_ui::shell::button::raised(set, &p, [c.card_solid; 2])
+    }
+}
+
 /// The card's plate with no padding of its own (LumeOS card: subtle 1px border + soft depth).
 pub fn card_flush<'a, M: 'a>(content: impl Into<Element<'a, M>>, look: &Look) -> Element<'a, M> {
     let (bg, edge, dark) = (look.card_bg, look.card_edge, look.dark);
     if nevoa() {
-        // Until the crate has a card: its line, and the controls' soft shadow.
-        let t = tokens::now();
-        let shadow = cosmic::iced::Shadow {
-            color: look.palette.control.contact,
-            offset: cosmic::iced::Vector::new(0.0, t.control.contact_y),
-            blur_radius: t.control.contact_blur,
-        };
-        let border = Border { radius: t.radius_group.into(), width: 1.0, color: look.palette.control.line };
-        return widget::container(content)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
-                background: Some(Background::Color(bg)),
-                border,
-                shadow,
-                ..Default::default()
-            })))
-            .width(Length::Fill)
-            .into();
+        return relief(widget::container(content).width(Length::Fill), group_plate(look), tokens::now().group.radius).into();
     }
     widget::container(content)
         .class(cosmic::style::Container::Custom(Box::new(move |_| cosmic::iced::widget::container::Style {
@@ -1475,13 +1476,11 @@ pub fn segmented_control_enabled<'a, T: Copy + PartialEq + 'static, M: Clone + '
 /// `pad` px at both ends, `height` tall. `alpha` fades it with its row.
 pub fn badge<'a, M: 'a>(label_text: &'a str, pad: f32, height: f32, alpha: f32, look: &Look) -> Element<'a, M> {
     if nevoa() {
-        let (p, radius) = (look.palette, tokens::now().control.radius_tiny.min(height / 2.0));
-        let (plate, ink) = (Color { a: p.control.chosen.a * alpha, ..p.control.chosen }, Color { a: alpha, ..p.accent });
-        let says = text::<M>(label_text, lume_ui::text::Style::Footnote.size(), ink, Weight::Normal).wrapping(Wrapping::None);
-        return self::plain(widget::container(says).center_y(height), plate, Border { radius: radius.into(), ..Default::default() })
-            .padding([0.0, pad])
-            .height(height)
-            .into();
+        // Faded with its row, it has the label's own form and height.
+        let mut p = look.palette;
+        p.accent.a *= alpha;
+        p.control.chosen.a *= alpha;
+        return lume_ui::shell::label::label(label_text, lume_ui::shell::label::Kind::Accent, p).into();
     }
     let bg = if look.dark {
         Color { a: 0.22 * alpha, ..look.accent }

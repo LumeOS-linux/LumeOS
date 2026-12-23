@@ -49,7 +49,7 @@ impl Menu {
     fn now() -> Menu {
         if nevoa() {
             let t = lume_ui::tokens::now();
-            Menu { pad: t.menu.card_pad, row_h: t.menu.row_h, gap: 0.0, radius: t.menu.card_radius, row_radius: t.control.radius }
+            Menu { pad: t.menu.card_pad, row_h: t.menu.tall_row_h, gap: 0.0, radius: t.menu.card_radius, row_radius: t.menu.highlight_radius }
         } else {
             Menu { pad: MENU_PAD, row_h: ROW_H, gap: ROW_GAP, radius: MENU_RADIUS, row_radius: ROW_RADIUS }
         }
