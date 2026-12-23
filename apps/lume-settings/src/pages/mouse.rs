@@ -282,7 +282,7 @@ impl Page {
             look,
         );
 
-        let mut blocks = vec![crate::widgets::group_flush("MOUSE", mouse_card, look)];
+        let mut blocks = vec![crate::widgets::group_flush("Mouse", mouse_card, look)];
 
         if self.state.has_touchpad {
             let touchpad_card = card(
@@ -299,7 +299,7 @@ impl Page {
                 ],
                 look,
             );
-            blocks.push(group("TOUCHPAD", touchpad_card, look));
+            blocks.push(group("Touchpad", touchpad_card, look));
         }
 
         let free_card = card(

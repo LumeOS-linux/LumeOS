@@ -49,7 +49,9 @@ pub fn buds_view<'a>(
     } else {
         ""
     };
-    col.push(if nevoa {
+    col.push(if nevoa && compact {
+        look::subhead(look, title, state_txt)
+    } else if nevoa {
         look::head(look, title, state_txt)
     } else {
         container(

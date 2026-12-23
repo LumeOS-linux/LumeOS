@@ -11,13 +11,15 @@ use cosmic::Element;
 use cosmic::iced::core::svg::Renderer as _;
 use cosmic::iced::core::widget::{Tree, tree};
 use cosmic::iced::core::{Clipboard, Layout, Renderer as _, Shell, Widget, layout, renderer};
+use cosmic::iced::gradient::Linear;
 use cosmic::iced::{
-    Background, Border, Color, Event, Length, Point, Rectangle, Shadow, Size, Vector, mouse, touch,
+    Background, Border, Color, Event, Gradient, Length, Point, Radians, Rectangle, Shadow, Size, Vector, mouse, touch,
     window,
 };
 use cosmic::widget::svg;
 use lume_shell_core::launchpad::GridMetrics;
 
+use crate::Look;
 use crate::motion::{FrameClock, Level, critically_damped};
 use crate::tile::{faded, mix};
 
@@ -505,16 +507,12 @@ pub enum DragPayload {
         is_folder: bool,
         label: String,
         app_id: Option<String>,
-        icon_file: Option<String>,
-        wm_class: String,
     },
     /// An app dragged out of an open folder modal.
     FolderApp {
         folder_id: String,
         app_id: String,
         label: String,
-        icon_file: Option<String>,
-        wm_class: String,
     },
 }
 
@@ -777,13 +775,37 @@ pub struct PageDots<M> {
     pager: Pager,
     page_count: usize,
     stride: f32,
-    dark: bool,
+    paint: DotsPaint,
     on_select: fn(usize) -> M,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DotsPaint {
+    /// A dot, and that of the current page.
+    pub rest: Color,
+    pub current: Color,
+    /// What they are on, and its edge.
+    pub capsule: Option<(Color, Color)>,
+}
+
+impl DotsPaint {
+    pub fn today(look: &Look) -> Self {
+        let (ink, fill, edge) = if look.dark {
+            (Color::WHITE, Color::from_rgba(0.0, 0.0, 0.0, 0.22), Color::from_rgba(1.0, 1.0, 1.0, 0.12))
+        } else {
+            (
+                Color::from_rgb(0.10, 0.12, 0.16),
+                look.pill_bg,
+                Color::from_rgba(0.08, 0.10, 0.16, 0.10),
+            )
+        };
+        Self { rest: ink.scale_alpha(0.30), current: ink.scale_alpha(0.96), capsule: Some((fill, edge)) }
+    }
+}
+
 impl<M> PageDots<M> {
-    pub fn new(pager: Pager, page_count: usize, stride: f32, dark: bool, on_select: fn(usize) -> M) -> Self {
-        Self { pager, page_count, stride, dark, on_select }
+    pub fn new(pager: Pager, page_count: usize, stride: f32, paint: DotsPaint, on_select: fn(usize) -> M) -> Self {
+        Self { pager, page_count, stride, paint, on_select }
     }
 
     /// What each dot answers to, and how much it is the current one (0..=1).
@@ -871,24 +893,18 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for PageDots<M> {
         if self.page_count < 2 {
             return;
         }
-        let (ink, fill, edge) = if self.dark {
-            (Color::WHITE, Color::from_rgba(0.0, 0.0, 0.0, 0.22), Color::from_rgba(1.0, 1.0, 1.0, 0.12))
-        } else {
-            (
-                Color::from_rgb(0.10, 0.12, 0.16),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.38),
-                Color::from_rgba(0.08, 0.10, 0.16, 0.10),
-            )
-        };
+        let DotsPaint { rest, current, capsule } = self.paint;
         let bounds = layout.bounds();
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds,
-                border: Border { radius: (DOTS_HEIGHT / 2.0).into(), width: 1.0, color: edge },
-                ..Default::default()
-            },
-            Background::Color(fill),
-        );
+        if let Some((fill, edge)) = capsule {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border { radius: (DOTS_HEIGHT / 2.0).into(), width: 1.0, color: edge },
+                    ..Default::default()
+                },
+                Background::Color(fill),
+            );
+        }
         // As one grows the others give way, by parts of a pixel.
         let y = lume_ui::scroll::snap_offset(bounds.center_y() - DOT / 2.0);
         renderer.with_motion(true, |renderer| {
@@ -904,7 +920,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for PageDots<M> {
                         border: Border { radius: (DOT / 2.0).into(), ..Default::default() },
                         ..Default::default()
                     },
-                    Background::Color(ink.scale_alpha(0.30 + 0.66 * active)),
+                    Background::Color(mix(rest, current, active)),
                 );
             }
         });
@@ -923,16 +939,56 @@ impl<'a, M: 'a> From<PageDots<M>> for Element<'a, M> {
 pub struct Chevron<M> {
     is_next: bool,
     shown: bool,
-    dark: bool,
+    paint: ChevronPaint,
     animate: bool,
     on_press: M,
 }
 
-const CHEVRON_SIDE: f32 = 40.0;
+/// How an arrow is drawn: its plate from top to bottom, at rest, under the
+/// pointer and pressed, and what is cast around it.
+#[derive(Debug, Clone, Copy)]
+pub struct ChevronPaint {
+    pub side: f32,
+    pub radius: f32,
+    pub glyph: f32,
+    pub rest: [Color; 2],
+    pub hover: [Color; 2],
+    pub pressed: [Color; 2],
+    pub ink: Color,
+    pub shadows: [Shadow; 2],
+    /// Its edge and its glyph's opacity, each at rest and under the pointer,
+    /// when it is a faint disc.
+    pub faint: Option<([Color; 2], [f32; 2])>,
+}
+
+impl ChevronPaint {
+    pub fn today(look: &Look) -> Self {
+        const SIDE: f32 = 40.0;
+        let white = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
+        let ink = |a: f32| Color::from_rgba(0.08, 0.10, 0.16, a);
+        let (rest, hover, edge, mark, marked) = if look.dark {
+            (white(0.08), white(0.20), [white(0.10), white(0.26)], white(1.0), [0.52, 0.96])
+        } else {
+            (look.tile_hover, white(0.72), [ink(0.08), ink(0.18)], ink(1.0), [0.45, 0.90])
+        };
+        let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.24), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 };
+        Self {
+            side: SIDE,
+            radius: SIDE / 2.0,
+            glyph: SIDE - 20.0,
+            rest: [rest; 2],
+            hover: [hover; 2],
+            pressed: [hover; 2],
+            ink: mark,
+            shadows: [shadow, Shadow::default()],
+            faint: Some((edge, marked)),
+        }
+    }
+}
 
 impl<M> Chevron<M> {
-    pub fn new(is_next: bool, dark: bool, animate: bool, on_press: M) -> Self {
-        Self { is_next, shown: true, dark, animate, on_press }
+    pub fn new(is_next: bool, paint: ChevronPaint, animate: bool, on_press: M) -> Self {
+        Self { is_next, shown: true, paint, animate, on_press }
     }
 
     pub fn shown(mut self, shown: bool) -> Self {
@@ -964,11 +1020,11 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Chevron<M> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(CHEVRON_SIDE), Length::Fixed(CHEVRON_SIDE))
+        Size::new(Length::Fixed(self.paint.side), Length::Fixed(self.paint.side))
     }
 
     fn layout(&mut self, _tree: &mut Tree, _renderer: &cosmic::Renderer, _limits: &layout::Limits) -> layout::Node {
-        layout::Node::new(Size::new(CHEVRON_SIDE, CHEVRON_SIDE))
+        layout::Node::new(Size::new(self.paint.side, self.paint.side))
     }
 
     fn update(
@@ -1049,33 +1105,41 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Chevron<M> {
         let state = tree.state.downcast_ref::<ChevronState>();
         let hover = state.hover.value(state.now);
         let press = state.press.value(state.now);
-        let white = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
-        let ink = |a: f32| Color::from_rgba(0.08, 0.10, 0.16, a);
-        let (fill, edge, mark, marked) = if self.dark {
-            (mix(white(0.08), white(0.20), hover), mix(white(0.10), white(0.26), hover), white(1.0), (0.52, 0.96))
-        } else {
-            (mix(white(0.36), white(0.72), hover), mix(ink(0.08), ink(0.18), hover), ink(1.0), (0.45, 0.90))
-        };
-        let bounds = layout.bounds().shrink(CHEVRON_SIDE * 0.03 * press);
+        let ChevronPaint { side, radius, glyph, rest, hover: lit, pressed, ink, shadows, faint } = self.paint;
+        let between = |[a, b]: [f32; 2]| a + (b - a) * hover;
+        let plate: [Color; 2] = std::array::from_fn(|i| mix(mix(rest[i], lit[i], hover), pressed[i], press));
+        let edge = faint.map_or(Color::TRANSPARENT, |(edge, _)| mix(edge[0], edge[1], hover));
+        let bounds = layout.bounds().shrink(side * 0.03 * press);
         faded(renderer, state.shown.value(state.now), |renderer| {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds,
-                    border: Border { radius: (bounds.width / 2.0).into(), width: 1.0, color: edge },
-                    shadow: Shadow {
-                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.24 * hover),
-                        offset: Vector::new(0.0, 4.0),
-                        blur_radius: 12.0,
+            // Today's casts its shadow under the pointer only.
+            let cast = if faint.is_some() { hover } else { 1.0 };
+            let mut quad = |mut shadow: Shadow, border: f32, fill: Background| {
+                shadow.color = shadow.color.scale_alpha(cast);
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border { radius: radius.into(), width: border, color: edge },
+                        shadow,
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                Background::Color(fill),
-            );
-            let glyph = layout.bounds().shrink(10.0);
+                    fill,
+                );
+            };
+            if shadows[1].color.a > 0.0 {
+                quad(shadows[1], 0.0, Background::Color(Color::TRANSPARENT));
+            }
+            let fill = if plate[0] == plate[1] {
+                Background::Color(plate[0])
+            } else {
+                let down = Linear::new(Radians(std::f32::consts::PI)).add_stop(0.0, plate[0]).add_stop(1.0, plate[1]);
+                Background::Gradient(Gradient::Linear(down))
+            };
+            quad(shadows[0], if faint.is_some() { 1.0 } else { 0.0 }, fill);
+            let glyph = layout.bounds().shrink((side - glyph) / 2.0);
             let handle = if self.is_next { ICON_CHEVRON_RIGHT.clone() } else { ICON_CHEVRON_LEFT.clone() };
             // Lit by opacity: the tint is part of the key of its raster.
-            let opacity = marked.0 + (marked.1 - marked.0) * hover;
-            renderer.draw_svg(cosmic::iced::core::svg::Svg::new(handle).color(mark).opacity(opacity), glyph, glyph);
+            let opacity = faint.map_or(1.0, |(_, marked)| between(marked));
+            renderer.draw_svg(cosmic::iced::core::svg::Svg::new(handle).color(ink).opacity(opacity), glyph, glyph);
         });
     }
 }
@@ -1297,7 +1361,7 @@ mod tests {
     #[test]
     fn the_dots_take_the_same_room_all_along_a_slide() {
         let pager = Pager::default();
-        let dots = PageDots::new(pager.clone(), 4, 1000.0, true, |page| page);
+        let dots = PageDots::new(pager.clone(), 4, 1000.0, DotsPaint::today(&Look::today(&Default::default())), |page| page);
         let bounds = Rectangle { x: 100.0, y: 0.0, width: dots_width(4), height: DOTS_HEIGHT };
         for offset in [0.0, 250.0, 1500.0, 2999.0, 3000.0] {
             pager.0.borrow_mut().offset = offset;
@@ -1322,8 +1386,6 @@ mod tests {
                 is_folder: false,
                 label: "App".into(),
                 app_id: Some("a".into()),
-                icon_file: None,
-                wm_class: String::new(),
             },
             Point::new(metrics.side_pad + 10.0, metrics.top_pad + 10.0),
         );

@@ -28,6 +28,8 @@ struct Bench {
     cursor: mouse::Cursor,
     /// Every message the view has sent.
     sent: Vec<Message>,
+    /// Whether what the view sends stays out of the app.
+    deaf: bool,
 }
 
 /// Nothing here may read or write the config of whoever runs the tests.
@@ -101,12 +103,18 @@ impl Bench {
         app.entrance = Entrance::open(true);
         let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), backend);
         let renderer = cosmic::iced::futures::executor::block_on(new).expect("a renderer");
-        Self { app, size, scale, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new() }
+        Self { app, size, scale, renderer, cache: Cache::default(), now: Instant::now(), cursor: mouse::Cursor::Unavailable, sent: Vec::new(), deaf: false }
     }
 
     /// One event through the view; the messages it sent (already handled by
     /// the app) and the redraw it asked for.
     fn send(&mut self, event: Event) -> (Vec<Message>, RedrawRequest) {
+        let (messages, redraw, _) = self.tell(event);
+        (messages, redraw)
+    }
+
+    /// [`Self::send`], and whether the view took the event for itself.
+    fn tell(&mut self, event: Event) -> (Vec<Message>, RedrawRequest, event::Status) {
         let mut messages = Vec::new();
         let id = self.app.window.expect("a window");
         let mut ui = UserInterface::build(
@@ -115,10 +123,10 @@ impl Bench {
             std::mem::take(&mut self.cache),
             &mut self.renderer,
         );
-        let (state, _) =
+        let (state, taken) =
             ui.update(&[event], self.cursor, &mut self.renderer, &mut clipboard::Null, &mut messages);
         self.cache = ui.into_cache();
-        for message in &messages {
+        for message in messages.iter().filter(|_| !self.deaf) {
             let _ = self.app.update(message.clone());
         }
         self.sent.extend(messages.iter().cloned());
@@ -126,7 +134,40 @@ impl Bench {
             State::Updated { redraw_request, .. } => redraw_request,
             State::Outdated => RedrawRequest::NextFrame,
         };
-        (messages, redraw)
+        (messages, redraw, taken.first().copied().unwrap_or(event::Status::Ignored))
+    }
+
+    /// Presses a key, as the view and then the app hear it.
+    fn key(&mut self, key: keyboard::Key) -> Vec<Message> {
+        let modifiers = keyboard::Modifiers::empty();
+        let (sent, _, status) = self.tell(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        }));
+        let _ = self.app.update(Message::Key(key, modifiers, status));
+        sent
+    }
+
+    /// The focus goes on, as Tab moves it.
+    fn tab(&mut self) {
+        use cosmic::iced::core::widget::operation::{self, Operation, Outcome};
+        let id = self.app.window.expect("a window");
+        let cache = std::mem::take(&mut self.cache);
+        let mut ui = UserInterface::build(self.app.view_window(id), self.size, cache, &mut self.renderer);
+        let mut next: Box<dyn Operation> = Box::new(operation::focusable::focus_next());
+        loop {
+            ui.operate(&self.renderer, next.as_mut());
+            match next.finish() {
+                Outcome::Chain(then) => next = then,
+                _ => break,
+            }
+        }
+        self.cache = ui.into_cache();
     }
 
     /// The next frame, `ms` later, drawn; whether one more is wanted.
@@ -276,6 +317,76 @@ fn a_folder_opens_closes_and_reopens_from_where_it_is() {
     b.settle();
     assert!(b.app.leaving_folder.is_none(), "dropped once it is back in its tile");
     assert!(!b.entrance_closing());
+}
+
+fn space() -> keyboard::Key {
+    keyboard::Key::Character(" ".into())
+}
+
+fn enter() -> keyboard::Key {
+    keyboard::Key::Named(keyboard::key::Named::Enter)
+}
+
+/// The chosen slot is a folder's here: what Enter does to the grid is seen in
+/// [`Launchpad::open_folder`], and no app is run.
+#[test]
+fn enter_opens_what_is_chosen_from_the_grid_and_from_the_field() {
+    for tabs in [0, 1] {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.settle();
+        b.app.selected = Some((0, 8));
+        // The first to get the focus is the search field.
+        (0..tabs).for_each(|_| b.tab());
+        b.key(space());
+        assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space opens nothing");
+        let _ = b.app.update(Message::ClearSearch);
+        b.app.selected = Some((0, 8));
+        b.key(enter());
+        assert!(b.app.open_folder.is_some(), "after {tabs} Tabs");
+        assert!(!b.entrance_closing());
+    }
+}
+
+#[test]
+fn enter_on_a_button_does_only_what_the_button_does() {
+    let info: fn(&mut Launchpad) = |a| a.info_app_id = Some("test.app3".into());
+    let hidden: fn(&mut Launchpad) = |a| a.show_hidden_sheet = true;
+    let menu: fn(&mut Launchpad) = |a| {
+        let _ = a.update(Message::OpenAppContextMenu { app_id: "test.app3".into(), in_folder: None });
+    };
+    let mut on_buttons = 0;
+    let cards = [("the bar", None), ("App Info", Some(info)), ("the hidden", Some(hidden)), ("a menu", Some(menu))];
+    for (what, open) in cards {
+        // Each key on a bench of its own: Space is typed, and typing closes a card.
+        for (tabs, key) in (0..10).flat_map(|tabs| [(tabs, space()), (tabs, enter())]) {
+            let mut b = Bench::new(Some("tiny-skia"));
+            b.app.store.hidden = vec!["test.app3".into()];
+            b.app.rebuild_pages();
+            b.app.entrance = Entrance::open(false);
+            b.frame(8);
+            if let Some(open) = open {
+                open(&mut b.app);
+            }
+            let folder = b.app.cached_pages[0].iter().position(|item| matches!(item, LaunchpadItem::Folder { .. }));
+            b.app.selected = Some((0, folder.expect("a folder")));
+            (0..tabs).for_each(|_| b.tab());
+            // What the buttons say is only listened to: nothing is run.
+            b.deaf = true;
+            let sent = b.key(key.clone());
+            if key == space() {
+                assert!(b.app.open_folder.is_none() && !b.entrance_closing(), "Space, {what}, {tabs}, {sent:?}");
+                continue;
+            }
+            let of_a_button = sent.iter().any(|m| !matches!(m, Message::Nop | Message::ActivateChosen | Message::SearchInput(_)));
+            on_buttons += usize::from(of_a_button);
+            for m in sent.iter().filter(|m| matches!(m, Message::ActivateChosen)) {
+                let _ = b.app.update(m.clone());
+            }
+            let opened = b.app.open_folder.is_some();
+            assert_eq!(opened, !of_a_button && open.is_none(), "{what}, {tabs} Tabs, {sent:?}");
+        }
+    }
+    assert_eq!(on_buttons > 0, nevoa::is_on(), "today's are not in the focus's way");
 }
 
 /// The display it opens on is the pointer's, the one it can ask about is the
@@ -530,6 +641,14 @@ fn pictures() {
     }
     b.settle();
     b.shoot(&dir, "7-back");
+    let (x, y) = b.tile(9);
+    b.point(x, y);
+    let _ = b.send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)));
+    let _ = b.app.update(Message::PointerMoved(Point::new(x + 180.0, y + 60.0)));
+    b.settle();
+    b.shoot(&dir, "7-drag-folder");
+    b.app.drag = None;
+    b.settle();
     let _ = b.app.update(Message::StepPage(1));
     for n in 0..4 {
         for _ in 0..5 {

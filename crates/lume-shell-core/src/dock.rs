@@ -317,8 +317,8 @@ pub struct DockConfig {
     pub blur_strength: u8,
 }
 
-/// The plate's opacity unless Settings says otherwise: the owner's macOS
-/// reference, measured (21/12).
+/// The plate's opacity unless Settings says otherwise: in today's look the
+/// owner's macOS reference, measured (21/12).
 pub const TRANSPARENCY_DEFAULT: f32 = lume_tokens::values::dock::OPACITY;
 /// The clearest the plate gets: below this the icons float on nothing.
 pub const TRANSPARENCY_MIN: f32 = 0.2;
@@ -1298,18 +1298,20 @@ mod tests {
     fn the_docks_transparency_and_blur_are_what_settings_allow() {
         let d = DockConfig::default();
         assert_eq!((d.transparency, d.blur_strength), (TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT));
-        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (0.335, 2));
+        // The new look's plate is as opaque as its sheets, by its tokens.
+        let opacity = if lume_tokens::values::VISUAL == "hoje" { 0.335 } else { 0.86 };
+        assert_eq!((TRANSPARENCY_DEFAULT, BLUR_STRENGTH_DEFAULT), (opacity, 2));
         let both = |json: &str| {
             let c = config_of(json);
             (c.transparency, c.blur_strength)
         };
-        assert_eq!(both("{}"), (0.335, 2));
+        assert_eq!(both("{}"), (opacity, 2));
         assert_eq!(both(r#"{"dock_transparency":0.5,"dock_blur_strength":4}"#), (0.5, 4));
         assert_eq!(both(r#"{"dock_transparency":0.05,"dock_blur_strength":0}"#), (TRANSPARENCY_MIN, 1));
         assert_eq!(both(r#"{"dock_transparency":3,"dock_blur_strength":99}"#), (1.0, BLUR_STRENGTH_MAX));
         assert_eq!(both(r#"{"dock_transparency":-1,"dock_blur_strength":-7}"#), (TRANSPARENCY_MIN, 1));
-        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (0.335, 2));
-        assert_eq!(both("{ not json"), (0.335, 2));
+        assert_eq!(both(r#"{"dock_transparency":"clear","dock_blur_strength":[2]}"#), (opacity, 2));
+        assert_eq!(both("{ not json"), (opacity, 2));
     }
     use super::*;
 

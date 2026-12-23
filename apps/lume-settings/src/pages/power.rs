@@ -522,7 +522,7 @@ impl Page {
             "Applies on next login (requires authentication to change)"
         };
         let lid_look = Look { fg: ink, fg_subtle: with_alpha(look.fg_subtle, alpha), ..look.clone() };
-        items.push(group("LID SWITCH", card(vec![row("When lid is closed", Some(lid_sub.into()), lid_select, &lid_look)], look), look));
+        items.push(group("Lid Switch", card(vec![row("When lid is closed", Some(lid_sub.into()), lid_select, &lid_look)], look), look));
 
         let internal_sub = if self.lid_closed {
             "Lid is closed — internal display is off while external is connected"
@@ -530,7 +530,7 @@ impl Page {
             "Only with an external display connected"
         };
         items.push(group(
-            "INTERNAL DISPLAY",
+            "Internal Display",
             card(
                 vec![
                     switch_row(

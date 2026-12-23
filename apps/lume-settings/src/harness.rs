@@ -1661,3 +1661,23 @@ fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
     assert_eq!(b.app.update(Message::SelectShown(window::Id::unique())).units(), 0, "another window");
     assert_eq!(b.app.update(Message::SelectShown(popup)).units(), 1, "the list's");
 }
+
+/// A name too long for its row gives way to the marks after it, which stay
+/// whole; one that fits has them right after it.
+#[test]
+fn a_long_name_leaves_its_marks_whole() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let lay = |head: f32| {
+        let head = cosmic::widget::Space::new().width(head).height(16);
+        let tail = cosmic::widget::Space::new().width(12).height(12);
+        let mut row: cosmic::Element<'_, ()> = crate::widgets::head_and_tail(head, tail, 6.0);
+        let mut tree = Tree::new(&row);
+        row.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(200.0, 40.0)))
+    };
+    let (short, long) = (lay(50.0), lay(500.0));
+    assert_eq!(short.children()[1].bounds(), Rectangle { x: 56.0, y: 2.0, width: 12.0, height: 12.0 });
+    assert_eq!(long.children()[0].bounds().width, 182.0);
+    assert_eq!(long.children()[1].bounds(), Rectangle { x: 188.0, y: 2.0, width: 12.0, height: 12.0 });
+}

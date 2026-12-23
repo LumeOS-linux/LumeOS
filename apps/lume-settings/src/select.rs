@@ -128,6 +128,9 @@ pub struct PopupState {
     pub hovered: Option<usize>,
     pub typeahead: String,
     pub typeahead_at: Option<Instant>,
+    /// Its material (`lume_ui::tone::popup_opacity`), asked for as it opens:
+    /// the answer may take a while, and drawing does not wait for it.
+    pub opacity: Option<f32>,
     opened: Instant,
 }
 
@@ -142,6 +145,7 @@ impl PopupState {
             hovered: req.selected,
             typeahead: String::new(),
             typeahead_at: None,
+            opacity: None,
             opened: Instant::now(),
         }
     }

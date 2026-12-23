@@ -203,7 +203,9 @@ impl App {
     }
 
     fn paused(&self) -> bool {
-        self.media.as_ref().is_none_or(|m| m.video.paused() || m.video.eos())
+        // Not `eos()` too: played again from the end, it is over until a
+        // frame comes. The end itself pauses it.
+        self.media.as_ref().is_none_or(Media::paused)
     }
 
     fn has_video(&self) -> bool {
@@ -293,9 +295,18 @@ impl App {
             if !paused && media.video.eos() {
                 media.seek(0.0, false);
             }
-            media.video.set_paused(paused);
+            media.set_paused(paused);
         }
         self.publish();
+    }
+
+    /// The file gave an error: it stays, paused, under what is said of it.
+    fn failed(&mut self) -> Task<Message> {
+        if let Some(media) = &mut self.media {
+            media.fail();
+        }
+        self.publish();
+        self.show_controls()
     }
 
     fn seek_to(&mut self, secs: f64, exact: bool) {
@@ -568,6 +579,9 @@ impl App {
                     return self.load();
                 } else {
                     // The last frame stays, paused (Celluloid).
+                    if let Some(media) = &mut self.media {
+                        media.set_paused(true);
+                    }
                     self.publish();
                     return self.show_controls();
                 }
@@ -575,11 +589,12 @@ impl App {
             Message::MissingPlugin(msg) => {
                 log::warn!("missing plugin: {msg:?}");
                 self.error = Some("A codec this file needs is not installed".into());
-                self.set_paused(true);
+                return self.failed();
             }
             Message::PlaybackError(err) => {
                 log::warn!("playback error: {err}");
                 self.error = Some(CANNOT_PLAY.into());
+                return self.failed();
             }
             Message::Tags(tags) => {
                 if self.meta.merge(&tags) {
@@ -606,8 +621,8 @@ impl App {
                 self.preview.exit();
                 if let Some(media) = &mut self.media {
                     if !self.dragging {
-                        self.paused_on_scrub = media.video.paused();
-                        media.video.set_paused(true);
+                        self.paused_on_scrub = media.paused();
+                        media.set_paused(true);
                     }
                     self.dragging = true;
                     self.position = secs;
@@ -695,7 +710,7 @@ impl App {
                 if self.menu.is_some() {
                     self.preview.exit();
                 }
-                return self.show_controls();
+                return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
             }
             Message::PointerEntered => return self.show_controls(),
             Message::PointerMoved(x) => {
@@ -749,7 +764,14 @@ impl App {
                     self.preview.exit();
                 }
             }
-            Message::ControlsHover(on) => self.controls_hovered = on,
+            Message::ControlsHover(on) => {
+                self.controls_hovered = on;
+                // Out of them, and it may be out of the window with no move
+                // told: the time they have starts now.
+                if !on {
+                    return self.show_controls();
+                }
+            }
             Message::VideoClick => {
                 if self.menu.take().is_some() {
                     return Task::none();
@@ -904,5 +926,11 @@ mod tests {
         let message = heard(Event::Mouse(MouseEvent::CursorEntered), event::Status::Ignored).expect("it is heard");
         let _ = app.update(message);
         assert!(app.controls);
+        // Over them the time to hide passed and nobody waits for it: it
+        // starts again as the pointer leaves them.
+        let _ = app.update(Message::ControlsHover(true));
+        app.hide_armed = false;
+        let _ = app.update(Message::ControlsHover(false));
+        assert!(app.hide_armed);
     }
 }

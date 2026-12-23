@@ -117,7 +117,7 @@ impl PresetId {
     fn label(self) -> &'static str {
         match self {
             PresetId::LumeDefault => "Lume Default",
-            PresetId::MacosSmooth => "macOS Smooth",
+            PresetId::MacosSmooth => crate::widgets::said("macOS Smooth", "Smooth"),
             PresetId::Snappy => "Snappy",
             PresetId::Elastic => "Elastic",
             PresetId::Reduced => "Reduced",

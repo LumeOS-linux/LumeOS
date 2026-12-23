@@ -1186,7 +1186,7 @@ impl Page {
 
         // Synced Folders header with + Add Folder button
         let folders_head = widget::row::with_children(vec![
-            widget::container(text::<Msg>("SYNCED FOLDERS", 11.0, look.fg_subtle, Weight::Semibold))
+            widget::container(text::<Msg>(crate::widgets::said("SYNCED FOLDERS", "Synced Folders"), 11.0, look.fg_subtle, Weight::Semibold))
                 .padding(cosmic::iced::Padding { left: 6.0, ..cosmic::iced::Padding::ZERO })
                 .width(Length::Fill)
                 .into(),

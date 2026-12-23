@@ -245,9 +245,9 @@ impl Page {
         }
 
         page(vec![
-            crate::widgets::group_flush("DO NOT DISTURB", dnd, look),
-            crate::widgets::group("LAYOUT", layout, look),
-            crate::widgets::group("PER-APPLICATION", crate::widgets::card_pad(col.width(Length::Fill), 14.0, look), look),
+            crate::widgets::group_flush("Do Not Disturb", dnd, look),
+            crate::widgets::group("Layout", layout, look),
+            crate::widgets::group("Per-Application", crate::widgets::card_pad(col.width(Length::Fill), 14.0, look), look),
             widget::Space::new().height(8).into(),
         ])
     }
