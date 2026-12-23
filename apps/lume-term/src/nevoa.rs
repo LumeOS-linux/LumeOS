@@ -70,11 +70,13 @@ const PANE_GLYPH: f32 = 12.0;
 const FIND_BUTTON: f32 = 26.0;
 const FIND_GLYPH: f32 = 13.0;
 const FIND_W: f32 = 348.0;
+/// How thick the bar and the underline cursors are.
+const CURSOR_LINE: f32 = 2.0;
 /// The ⋯ menu: its width, from the bar to it, and the room its shadow takes
-/// at its left and under it (multiples of 4: see `menu::SURF_TOP`).
+/// at its sides and under it (multiples of 4: see `menu::SURF_TOP`).
 pub const MENU_W: f32 = 276.0;
 const MENU_GAP: f32 = 4.0;
-pub const MENU_PAD_L: f32 = 48.0;
+pub const MENU_PAD_X: f32 = 48.0;
 pub const MENU_PAD_B: f32 = 64.0;
 /// Its two lines of controls: how far a control is from the rows' edge, the
 /// space under each part of the first line, the height of the second.
@@ -590,6 +592,11 @@ impl App {
         let said = dialog::scrim(said, Some(Message::Closing(ClosingMsg::Cancel)), p);
         Some(iced::widget::Stack::with_children(vec![said, Element::new(Keys)]).width(Length::Fill).height(Length::Fill).into())
     }
+}
+
+/// The bar and the underline cursors' thickness, in this set alone.
+pub fn cursor_line() -> Option<f32> {
+    on().then_some(CURSOR_LINE)
 }
 
 // ---------------------------------------------------------------------------
