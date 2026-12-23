@@ -303,12 +303,12 @@ impl App {
     /// The popup's content: its card of the material as it is now, the rows
     /// on it. Nothing while the material is off (the popup closes with it).
     pub(crate) fn popup_view(&self, popup: &Popup) -> Element<'_, Message> {
-        let Some(g) = self.material else {
-            return widget::Space::new().into();
-        };
         if self.look().nevoa.is_some() {
             return widget::container(self.nevoa_popup(popup.kind).view()).padding(margin()).into();
         }
+        let Some(g) = self.material else {
+            return widget::Space::new().into();
+        };
         let rows = rows(self, popup.kind);
         let card = card_size(&rows, width(popup.kind));
         let column = widget::column::with_children(rows.into_iter().map(|row| row_view(row, &g)).collect::<Vec<_>>())

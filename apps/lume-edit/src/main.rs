@@ -142,6 +142,8 @@ pub struct Flags {
 #[derive(Clone, Debug)]
 pub enum Message {
     Key(Modifiers, Key),
+    /// A key with Ctrl that a field, or the text, took for itself.
+    FieldKey(Modifiers, Key),
     /// Ctrl+Shift+T: the last closed file again.
     ReopenTab,
     /// The window took the keyboard for the first time: the text gets it.
@@ -1104,9 +1106,10 @@ impl Application for App {
         };
         let has_selection = doc.tab.editor.lock().unwrap().selection() != Selection::None;
         // On the popups' material the right-click menu is the app's own
-        // popup (`popup.rs`), opened where the press was; off it, libcosmic's.
+        // popup (`popup.rs`), opened where the press was, and in the set
+        // `nevoa` always; else libcosmic's.
         let text = popup::right_press(text, Message::ContextAt);
-        let tree = self.material.is_none().then(|| context::tree(&self.edit_binds, has_selection));
+        let tree = (!self.own_context()).then(|| context::tree(&self.edit_binds, has_selection));
         let mut text = widget::context_menu(text, tree)
             .on_close(Message::ContextMenu(false))
             .on_surface_action(Message::Surface);
@@ -1172,6 +1175,10 @@ impl Application for App {
             event::listen_with(|event, status, window_id| match event {
                 Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => {
                     Some(Message::Key(modifiers, key))
+                }
+                // The find bar's fields keep all that is typed in them.
+                Event::Keyboard(KeyEvent::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
+                    Some(Message::FieldKey(modifiers, key))
                 }
                 Event::Window(window::Event::CloseRequested) => {
                     Some(Message::Close(close::Msg::WindowClose(window_id)))
@@ -1244,6 +1251,11 @@ impl Application for App {
 }
 
 impl App {
+    /// Whether the right-click menu is the app's own (`popup.rs`).
+    fn own_context(&self) -> bool {
+        self.material.is_some() || self.look().nevoa.is_some()
+    }
+
     /// The app's own update; `update` follows it with the tabs' motion.
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
@@ -1252,6 +1264,13 @@ impl App {
                 return Task::batch([close, widget::text_input::focus(self.text_box_id.clone())]);
             }
             Message::Key(mods, key) => return self.on_key(mods, key),
+            // From the find bar one goes to the next, to Replace, to a line.
+            Message::FieldKey(mods, Key::Character(c))
+                if self.find.is_open() && !mods.alt() && matches!(c.to_lowercase().as_str(), "f" | "g" | "h" | "i") =>
+            {
+                return self.on_key(mods, Key::Character(c));
+            }
+            Message::FieldKey(..) => {}
             Message::ReopenTab => {
                 while let Some(path) = self.closed.pop() {
                     if path.is_file() && !self.docs.iter().any(|d| d.path() == Some(path.as_path())) {
@@ -1498,7 +1517,7 @@ impl App {
                     return self.popup_close();
                 }
                 // Marked open only where a menu does open (`popup::context_opens`).
-                match popup::context_opens(self.material.is_some(), at) {
+                match popup::context_opens(self.own_context(), at) {
                     popup::ContextOpens::Popup(at) => {
                         let has_selection = self.doc().tab.editor.lock().unwrap().selection() != Selection::None;
                         let open = self.popup_open(popup::Kind::Context { has_selection }, at);
