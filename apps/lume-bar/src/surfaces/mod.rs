@@ -2286,6 +2286,12 @@ impl Registry {
         let (fade_in, fade_out) = (going.fade_in, going.fade_out);
         let screen = slot.host().screen.clone()?;
         let feel = applet_morph::Feel::now();
+        // With one card always whole, only one that never left turns around:
+        // on screen, waiting for the next one's first frame. Any other is
+        // gone, or was never seen: it comes in again, over the one there now.
+        if feel.covers() && !(slot.host().waits && slot.host().track.is_none_or(|t| !t.unseen())) {
+            return None;
+        }
         // Only another applet's card in its place.
         let open: Vec<&dyn AnySlot> =
             self.slots().into_iter().filter(|s| s.modal() && s.name() != name && s.host().is_open()).collect();
@@ -2313,7 +2319,7 @@ impl Registry {
         host.popover_gen = host.popover_gen.wrapping_add(1);
         host.popover_anim = Some(PopoverAnim::open(true, fade_in, fade_out, host.popover_gen));
         host.reveal_open(false, false, true);
-        let back = applet_morph::back(host.pivot, &feel);
+        let back = applet_morph::entrance(host.pivot, &feel);
         let mut tasks: Vec<_> =
             host.window_ids().into_iter().map(|id| motion::surface_motion(id, back).discard()).collect();
         if let Some(id) = host.id() {
@@ -4066,7 +4072,8 @@ mod popover_tests {
         assert_eq!(opacity(&swap, snd), [(None, Some(1.0), true)]);
         assert!(opacity(&swap, bt).is_empty(), "{:?}", swap.motions);
         // On screen: it sets off, never less than whole, and Bluetooth goes at once.
-        let off = asked(reg.morph_off("sound", reg.sound.host.popover_gen));
+        let gen_id = reg.sound.host.popover_gen;
+        let off = asked(reg.morph_off("sound", gen_id));
         assert_eq!(opacity(&off, snd), [(None, Some(1.0), false)]);
         assert_eq!(opacity(&off, bt), [(None, Some(0.0), true)]);
         // Wi-Fi at once after it, Sound still on its way: Sound stays whole
@@ -4075,15 +4082,42 @@ mod popover_tests {
         let wifi = reg.wifi.host.id().unwrap();
         assert_eq!(opacity(&next, wifi), [(None, Some(1.0), true)]);
         assert!(opacity(&next, snd).is_empty(), "{:?}", next.motions);
-        let off = asked(reg.morph_off("wifi", reg.wifi.host.popover_gen));
+        let gen_id = reg.wifi.host.popover_gen;
+        let off = asked(reg.morph_off("wifi", gen_id));
         assert_eq!(opacity(&off, snd), [(None, Some(0.0), true)]);
-        // Back to Sound, gone but not taken down yet: whole at once.
+        // Back to Sound, gone but not taken down yet: it comes in again, and
+        // Wi-Fi stays whole until it is there.
         let back = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
-        assert_eq!(reg.sound.host.id(), Some(snd), "the same card");
-        assert_eq!(opacity(&back, snd), [(Some(1.0), Some(1.0), false)]);
-        assert_eq!(opacity(&back, wifi), [(None, Some(0.0), true)]);
-        let order = |id| back.motions.iter().position(|(i, _)| *i == id);
-        assert!(order(snd) < order(wifi), "the one that stays first");
+        let again = reg.sound.host.id().unwrap();
+        assert_ne!(again, snd);
+        assert_eq!(opacity(&back, again), [(None, Some(1.0), true)]);
+        assert!(opacity(&back, wifi).is_empty(), "{:?}", back.motions);
+        // And to Wi-Fi before Sound's first frame: it never left.
+        let back = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        assert_eq!(reg.wifi.host.id(), Some(wifi), "the same card");
+        assert_eq!(opacity(&back, wifi), [(None, Some(1.0), false)]);
+        assert_eq!(opacity(&back, again), [(None, Some(0.0), true)]);
+        TEST_MOVES.set(None);
+    }
+
+    /// R-MENUS: Bluetooth, Sound, Wi-Fi and Sound again, before Sound's first
+    /// frame: Sound has nothing on screen to come back with, so Bluetooth, the
+    /// one still seen, stays until the new Sound is there.
+    #[test]
+    fn a_card_never_seen_does_not_come_back_as_if_it_were() {
+        if !kit::nevoa() {
+            return;
+        }
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let (mut reg, bt, snd, _) = bluetooth_then_sound(&b);
+        let _ = asked(reg.open("wifi", None, None, false, &b.shared(), b.env()));
+        let back = asked(reg.open("sound", None, None, false, &b.shared(), b.env()));
+        assert!(!back.motions.iter().any(|(id, m)| *id == bt && m.to.opacity == Some(0.0)), "{:?}", back.motions);
+        assert!(reg.bluetooth.host.waits && reg.sound.host.id() != Some(snd));
+        let gen_id = reg.sound.host.popover_gen;
+        let off = asked(reg.morph_off("sound", gen_id));
+        assert!(off.motions.iter().any(|(id, m)| *id == bt && gone_at_once(m)), "{:?}", off.motions);
         TEST_MOVES.set(None);
     }
 
@@ -4165,7 +4199,8 @@ mod popover_tests {
         let _ = asked(reg.morph_off("sound", gen_id));
         let back = asked(reg.open("bluetooth", None, None, false, &b.shared(), b.env()));
         assert!(back.zones.contains(&(snd, Some(Vec::new()))), "{:?}", back.zones);
-        assert!(!reg.sound.host.waits);
+        // In the new look it stays, whole, until Bluetooth's card is there again.
+        assert_eq!(reg.sound.host.waits, kit::nevoa());
         TEST_MOVES.set(None);
     }
 
@@ -4189,6 +4224,10 @@ mod popover_tests {
     /// of its way.
     #[test]
     fn turned_back_it_is_seen_from_where_it_was() {
+        // In the new look a card that left does not turn back.
+        if kit::nevoa() {
+            return;
+        }
         let b = Bench::new();
         let _runtime = b.rt.enter();
         let (mut reg, _, _, _) = bluetooth_then_sound(&b);

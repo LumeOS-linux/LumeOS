@@ -251,14 +251,6 @@ pub fn entrance(pivot: Point, feel: &Feel) -> Motion {
     Motion::to(self::rest(pivot)).over(Duration::from_millis(feel.in_ms), feel.in_curve)
 }
 
-/// [`entrance`] of a card that comes back while on its way out. Where it was
-/// already gone, or going, it is whole at once: the one it takes over from
-/// goes at once too.
-pub fn back(pivot: Point, feel: &Feel) -> Motion {
-    let back = entrance(pivot, feel);
-    if feel.covers() { back.from(Look::new().opacity(1.0)) } else { back }
-}
-
 /// The old card's way out: towards `new` (where the next one rests), fading,
 /// from where it is seen.
 pub fn exit(rest: Rectangle, origin: Point, new: Rectangle, feel: &Feel) -> Motion {
@@ -348,17 +340,11 @@ mod tests {
         assert!((progress(Curve::InOutQuad, 0.5) - 0.5).abs() < 1e-6);
     }
 
-    /// A card that comes back is whole at once, from where it is seen.
     #[test]
-    fn a_card_that_covers_comes_back_whole() {
-        let f = feel("[applets]\nfrom_opacity = 1\n");
-        assert!(f.covers());
-        let m = back(Point::ORIGIN, &f);
-        assert_eq!(m.from, Some(Look::new().opacity(1.0)), "its place and its size as they are seen");
-        assert_eq!((m.to, m.duration, m.curve), (rest(Point::ORIGIN), Duration::from_millis(f.in_ms), f.in_curve));
-        let f = feel("[applets]\nfrom_opacity = 0\n");
-        assert!(!f.covers());
-        assert_eq!(back(Point::ORIGIN, &f), entrance(Point::ORIGIN, &f));
+    fn a_card_whole_from_the_start_covers() {
+        assert!(feel("[applets]\nfrom_opacity = 1\n").covers());
+        assert!(!feel("[applets]\nfrom_opacity = 0.9\n").covers());
+        assert_eq!(Feel::default().covers(), super::super::kit::nevoa());
     }
 
     #[test]
