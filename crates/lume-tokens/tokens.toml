@@ -252,6 +252,12 @@ text_pad_r = 13.0
 sep_gap = 5.0
 sep_h = 1.0
 font = 13.0
+# A row of a list to choose from; one that is off, of its opacity; the ›.
+tall_row_h = 30.0
+disabled = 0.4
+sub = 10.0
+# A row that says two things.
+double_row_h = 44.0
 
 # The shell's pieces (lumeos's QML, measured)
 
@@ -286,6 +292,8 @@ height_tiny = 22.0
 height_large = 34.0
 # The label's side inset, and its size at the scale 1 of Text size.
 pad_x = 12.0
+pad_x_tight = 5.0
+text_tight = 11.0
 pad_x_small = 9.0
 pad_x_tiny = 9.0
 pad_x_large = 12.0
@@ -551,6 +559,112 @@ edge_w = 0.5
 glyph = 8.0
 glyph_alpha = 0.55
 
+# What a popup or a dialog is on, and the card and the box inside it
+# (`shell::sheet`), each with its two shadows.
+[sheet]
+radius = 18.0
+shadow_y = 11.0
+shadow_blur = 30.0
+contact_y = 0.0
+contact_blur = 0.0
+card_radius = 14.0
+card_shadow_y = 0.0
+card_shadow_blur = 0.0
+card_contact_y = 0.0
+card_contact_blur = 0.0
+inset_radius = 12.0
+line_w = 1.0
+
+# A dialog inside a window, and a notice (`shell::dialog`).
+[dialog]
+width = 420.0
+pad = 20.0
+icon_gap = 14.0
+# From the title to what it says, from that to the buttons, between two.
+gap = 10.0
+actions_gap = 18.0
+button_gap = 10.0
+notice_line_w = 1.5
+notice_min_h = 38.0
+notice_pad = [4.0, 12.0]
+notice_radius = 12.0
+
+# A box for what is typed that its program draws (`shell::field::well`).
+[well]
+height = 50.0
+radius = 15.0
+pad_l = 11.0
+pad_r = 13.0
+line_w = 2.0
+# While what is in it is looked at.
+busy = 0.7
+
+# A person, by their first letter (`shell::avatar`).
+[avatar]
+size = 28.0
+text = 12.0
+
+# A word or a number on a plate (`shell::label`).
+[label]
+# One with more room, on a line of controls: its height and its text.
+large_h = 24.0
+large_text = 12.0
+radius = 7.0
+pad = [2.0, 8.0]
+text = 10.0
+line = 13.0
+gap = 5.0
+
+# Titled groups of rows (`shell::group`).
+[group]
+radius = 16.0
+title_pad = [0.0, 6.0]
+title_gap = 6.0
+row_min_h = 46.0
+row_pad = [7.0, 15.0]
+row_gap = 12.0
+
+# A key of the keyboard, and one in a line of hints (`shell::key`).
+[key]
+height = 24.0
+height_small = 20.0
+pad_x = 7.0
+pad_x_small = 6.0
+radius = 8.0
+text = 11.5
+text_small = 11.0
+
+# The bar's items (lume-bar). `wall_dark_to`: up to this lightness, the
+# wallpaper under it is a dark one.
+[bar]
+wall_dark_to = 0.46
+item_radius = 7.0
+ws_radius = 6.0
+ws_shadow_y = 1.0
+ws_shadow_blur = 4.0
+# How seen a workspace that is not the one shown is, and an empty one.
+ws_idle = 0.78
+ws_empty = 0.46
+badge_radius = 6.0
+text = 12.5
+text_strong = 13.0
+text_small = 11.5
+text_badge = 10.0
+art_radius = 5.5
+art_shadow_y = 1.0
+art_shadow_blur = 4.0
+
+# The places at a window's side (`shell::side`).
+[side]
+width = 248.0
+# Of a place inside another, by level.
+indent = 16.0
+item_h = 32.0
+radius = 12.0
+pad_x = 8.0
+gap = 9.0
+between = 2.0
+
 # The bar along a window's top (`shell::window`). In `hoje` it is the strip
 # with the lights, and only its height is of here.
 [window]
@@ -635,6 +749,9 @@ opacity = 1.0
 # `dock_transparency`.
 [dock]
 opacity = 0.335
+# Its plate's corner, and that of an app's name over it.
+radius = 20.0
+tip_radius = 9.0
 
 # `island_transparency`; lume-comp's `IslandLens::FORTE` is the same.
 [island]
@@ -699,6 +816,8 @@ accent_soft_hover = { dark = { accent = 1.0, alpha = 0.30 }, light = { over = "w
 # On light, `Theme._ccAccentTint`: the accent 62 % of the way to white.
 accent_outline = { dark = { accent = 1.28 }, light = { over = "accent", with = "white", amount = 0.62 } }
 success = { dark = "#6FCF97", light = "#2E7D32" }
+# To be looked at, and not yet wrong.
+warn = { dark = "#FF9F0A", light = "#FF9500" }
 link = { dark = "#85B8FF", light = "#1A6FD8" }
 selection = { dark = { color = "white", alpha = 0.10 }, light = { color = "black", alpha = 0.075 } }
 glyph_bg = { dark = { color = "white", alpha = 0.07 }, light = { color = "black", alpha = 0.06 } }
@@ -773,6 +892,54 @@ pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha
 close_hover = { dark = { color = "fg", alpha = 0.10 }, light = { color = "fg", alpha = 0.07 } }
 close_pressed = { dark = { color = "fg", alpha = 0.16 }, light = { color = "fg", alpha = 0.12 } }
 on_close = { dark = "fg", light = "fg" }
+
+# A sheet that nothing shows through, the line and the two shadows of a sheet;
+# the card on one with glass and on a solid one, its two shadows; and what
+# dims the window under a dialog.
+[palette.sheet]
+solid = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
+line = { dark = { over = "card", with = "white", amount = 0.095 }, light = { over = "card", with = "black", amount = 0.12 } }
+shadow = { dark = { color = "black", alpha = 0.34 }, light = { color = [0.05, 0.08, 0.14], alpha = 0.24 } }
+contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+card = { dark = { color = "fg", alpha = 0.055 }, light = { color = "fg", alpha = 0.035 } }
+card_solid = { dark = { color = "fg", alpha = 0.055 }, light = { color = "fg", alpha = 0.035 } }
+card_shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+card_contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
+scrim = { dark = { color = "black", alpha = 0.28 }, light = { color = "black", alpha = 0.28 } }
+# Over the whole screen, while a part of it is chosen.
+scrim_capture = { dark = { color = "black", alpha = 0.50 }, light = { color = "black", alpha = 0.50 } }
+
+# What is going on, the same on both themes.
+[palette.mark]
+recording = { dark = "#E5484D", light = "#E5484D" }
+focus = { dark = "#F59E0B", light = "#F59E0B" }
+music = { dark = "#93251D", light = "#93251D" }
+
+# On a picture, whatever it is: a word's plate, a button's, and their ink.
+[palette.picture]
+plate = { dark = { color = "#0F1117", alpha = 0.86 }, light = { color = "#0F1117", alpha = 0.86 } }
+button = { dark = { color = "#0F1117", alpha = 0.78 }, light = { color = "#0F1117", alpha = 0.78 } }
+ink = { dark = "white", light = "white" }
+
+# On the bar. `dark` and `light` are the wallpaper's here, not the theme's.
+[palette.bar]
+ink = { dark = "#F5F7FC", light = "#12151C" }
+ink_2 = { dark = { color = "#F5F7FC", alpha = 0.74 }, light = { color = "#12151C", alpha = 0.68 } }
+veil = { dark = "black", light = "white" }
+hover = { dark = { color = "white", alpha = 0.14 }, light = { color = "#0F172A", alpha = 0.08 } }
+on = { dark = { color = "white", alpha = 0.0 }, light = { color = "#0F172A", alpha = 0.0 } }
+rule = { dark = { color = "white", alpha = 0.16 }, light = { color = "#0F172A", alpha = 0.16 } }
+ws_on = { dark = { color = "white", alpha = 0.16 }, light = { color = "white", alpha = 0.44 } }
+ws_line = { dark = { color = "white", alpha = 0.095 }, light = { color = "#0F172A", alpha = 0.10 } }
+ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.05 } }
+art_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.20 } }
+
+# Behind a person's letter: the first one's, and the others'; and the letter.
+[palette.avatar]
+own = { dark = "#98989E", light = "#98989E" }
+other = { dark = "#468CC6", light = "#468CC6" }
+on_own = { dark = "white", light = "white" }
+on_other = { dark = "white", light = "white" }
 
 # The frame of a card: its line, and the rim inside it, this much of the way
 # from the card made opaque to white.
@@ -928,10 +1095,31 @@ radius = 13.0
 text = 12.0
 close = 11.0
 
+[nevoa.sheet]
+radius = 24.0
+shadow_y = 18.0
+shadow_blur = 44.0
+contact_y = 1.0
+contact_blur = 2.0
+card_radius = 16.0
+card_shadow_y = 3.0
+card_shadow_blur = 9.0
+card_contact_y = 1.0
+card_contact_blur = 1.5
+
+[nevoa.bar]
+wall_dark_to = 0.31
+item_radius = 8.0
+ws_idle = 0.84
+
+[nevoa.menu]
+highlight_radius = 12.0
+
 [nevoa.palette]
 accent = { dark = "#ABB1FF", light = "#4149BE" }
 danger = { dark = "#FFB4AC", light = "#A8201A" }
 success = { dark = "#8FE0A6", light = "#1A6530" }
+warn = { dark = "#FFB65C", light = "#884A00" }
 rule = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 divider = { dark = { over = "panel", with = "white", amount = 0.13 }, light = { over = "panel", with = "#14161E", amount = 0.13 } }
 separator = { dark = { over = "card", with = "white", amount = 0.13 }, light = { over = "card", with = "#14161E", amount = 0.13 } }
@@ -966,6 +1154,27 @@ danger_pressed = { dark = "#A8201A", light = "#A8201A" }
 on_danger_solid = { dark = "white", light = "white" }
 danger_soft = { dark = { color = "#FF786C", alpha = 0.17 }, light = { color = "#A8201A", alpha = 0.12 } }
 success_soft = { dark = { color = "#6ED28C", alpha = 0.16 }, light = { color = "#1E6B34", alpha = 0.13 } }
+
+[nevoa.palette.sheet]
+solid = { dark = "#1B1C20", light = "#F8F8F6" }
+line = { dark = { color = "white", alpha = 0.13 }, light = { color = "#14161E", alpha = 0.13 } }
+shadow = { dark = { color = "black", alpha = 0.46 }, light = { color = "#14161E", alpha = 0.20 } }
+contact = { dark = { color = "black", alpha = 0.40 }, light = { color = "#14161E", alpha = 0.10 } }
+card = { dark = { color = "white", alpha = 0.075 }, light = { color = "white", alpha = 0.52 } }
+card_solid = { dark = { color = "white", alpha = 0.055 }, light = "white" }
+card_shadow = { dark = { color = "black", alpha = 0.14 }, light = { color = "#14161E", alpha = 0.055 } }
+card_contact = { dark = { color = "black", alpha = 0.20 }, light = { color = "#14161E", alpha = 0.07 } }
+
+[nevoa.palette.bar]
+hover = { dark = { color = "#F5F7FC", alpha = 0.12 }, light = { color = "#12151C", alpha = 0.12 } }
+on = { dark = { color = "#F5F7FC", alpha = 0.18 }, light = { color = "#12151C", alpha = 0.18 } }
+rule = { dark = { color = "#F5F7FC", alpha = 0.16 }, light = { color = "#12151C", alpha = 0.16 } }
+ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.0 } }
+
+[nevoa.palette.avatar]
+own = { dark = "fg", light = "fg" }
+other = { dark = "#2F6FA8", light = "#2F6FA8" }
+on_own = { dark = "#1B1C20", light = "#F8F8F6" }
 
 [nevoa.palette.window]
 page = { dark = "#1B1C20", light = "#F8F8F6" }

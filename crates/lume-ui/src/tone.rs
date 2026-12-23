@@ -133,7 +133,7 @@ pub fn look_for(namespace: &str, base: &Palette) -> Option<Palette> {
     let mut tones = tones();
     tones.shell = base.popup_tone();
     let tone = tones.tone(namespace, Instant::now()).unwrap_or(tones.shell);
-    Some(base.popup_look(tone))
+    Some(base.popup_look(tone).on_sheet())
 }
 
 /// What is known of lume-comp's material: not asked yet, it has it, it has

@@ -28,8 +28,8 @@ use lume_tokens::values;
 pub use lume_tokens::{Pair, Set, now};
 // The palette and the texts are not here: `crate::palette`, `crate::text`.
 pub use lume_tokens::values::{
-    card, control, dim, dock, edge_fade, field, header, island, list, menu, neutral_slider, row, scrollbar, segmented, shell, select,
-    slider, stepper, switch, tab, window, HEADER_COMPACT_H, HEADER_H, HEADER_ICON, RADIUS_CTL, RADIUS_DIALOG,
+    avatar, bar, card, control, dialog, dim, dock, edge_fade, field, group, header, island, key, label, list, menu, neutral_slider, row, scrollbar, segmented, sheet, shell, select,
+    side, slider, stepper, switch, tab, well, window, HEADER_COMPACT_H, HEADER_H, HEADER_ICON, RADIUS_CTL, RADIUS_DIALOG,
     RADIUS_GROUP, RADIUS_POPOVER, RADIUS_SELECTION, ROUND_ICON, TAB_ADD_GAP, TAB_CHIP_LIFT_DARK,
     TAB_CHIP_TINT, TAB_GLASS_SHADOW, TAB_H, TAB_INSET, TAB_TEXT, TAB_TRACK_TONES, TAB_W,
 };

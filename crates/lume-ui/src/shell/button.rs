@@ -39,6 +39,8 @@ pub enum Kind {
 pub enum Size {
     Tiny,
     Small,
+    /// As tall as a row's, with less room: several in a narrow place.
+    Tight,
     /// A row's, a toolbar's.
     #[default]
     Normal,
@@ -61,6 +63,7 @@ impl Size {
         let (height, pad_x, text, radius) = match self {
             Size::Tiny => (t.height_tiny, t.pad_x_tiny, t.text_tiny, t.radius_tiny),
             Size::Small => (t.height_small, t.pad_x_small, t.text_small, t.radius_small),
+            Size::Tight => (t.height, t.pad_x_tight, t.text_tight, t.radius),
             Size::Normal => (t.height, t.pad_x, t.text, t.radius),
             Size::Large => (t.height_large, t.pad_x_large, t.text_large, t.radius_large),
         };
@@ -105,10 +108,10 @@ impl Look {
         match kind {
             Kind::Neutral => raised([c.top, c.base], c.hover, c.pressed, p.fg),
             Kind::Primary => raised([c.accent_top, p.accent], c.accent_hover, c.accent_pressed, c.on_accent),
-            Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.accent) },
+            Kind::Chosen => Look { line: c.chosen_line, ..soft(c.chosen, p.on_soft(p.accent)) },
             Kind::Danger => raised([c.danger_solid; 2], c.danger_hover, c.danger_pressed, c.on_danger_solid),
-            Kind::Stop => soft(c.danger_soft, p.danger),
-            Kind::Good => soft(c.success_soft, p.success),
+            Kind::Stop => soft(c.danger_soft, p.on_soft(p.danger)),
+            Kind::Good => soft(c.success_soft, p.on_soft(p.success)),
         }
     }
 
@@ -168,18 +171,18 @@ pub(crate) fn ring(s: &mut widget::button::Style, set: &Set, p: &Palette) {
 }
 
 /// A raised control's plate, from `top` to `base`, with its shadows.
-pub(crate) fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
+pub fn raised(set: &Set, p: &Palette, [top, base]: [Color; 2]) -> Relief {
     Relief { fill: [top, crate::palette::mix(top, base, 0.5), base], ..lifted(set, p) }
 }
 
 /// A button that says `label`.
 pub fn button<'a, M: Clone + 'static>(label: impl Into<Cow<'a, str>>, palette: Palette) -> Button<'a, M> {
-    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
+    Button { label: Some(label.into()), icon: None, kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, key: None, lit: false, on_press: None, palette }
 }
 
-/// A square one with an icon alone.
+/// One with an icon alone, square unless [`Button::width`] says.
 pub fn icon_button<'a, M: Clone + 'static>(icon: icon::Handle, palette: Palette) -> Button<'a, M> {
-    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, on_press: None, palette }
+    Button { label: None, icon: Some(icon), kind: Kind::Neutral, size: Size::Normal, width: Length::Shrink, strong: false, key: None, lit: false, on_press: None, palette }
 }
 
 /// See [`button`]. Without a message to send it is off.
@@ -191,6 +194,8 @@ pub struct Button<'a, M> {
     size: Size,
     width: Length,
     strong: bool,
+    key: Option<Cow<'a, str>>,
+    lit: bool,
     on_press: Option<M>,
     palette: Palette,
 }
@@ -228,6 +233,20 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         self
     }
 
+    /// The keys that do the same, after the label.
+    #[must_use]
+    pub fn key(mut self, key: impl Into<Cow<'a, str>>) -> Self {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// Held as pressed: the menu it opens is open.
+    #[must_use]
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
+
     #[must_use]
     pub fn on_press(mut self, message: M) -> Self {
         self.on_press = Some(message);
@@ -246,9 +265,13 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         let on = self.on_press.is_some();
         let look = Look::new(self.kind, &p);
         let look = if on { look } else { look.off(set, &p) };
+        // Held, it is not raised.
+        let look = if on && self.lit { Look { rest: look.pressed, hover: look.pressed, raised: false, ..look } } else { look };
         let ink = look.ink;
         let square = self.label.is_none();
-        let mut content = widget::row::with_capacity(2).spacing(t.gap).align_y(Alignment::Center);
+        // One with an icon alone is square until it is told how wide it is.
+        let wide = if self.width == Length::Shrink { Length::Fixed(m.height) } else { self.width };
+        let mut content = widget::row::with_capacity(3).spacing(t.gap).align_y(Alignment::Center);
         if let Some(icon) = self.icon {
             content = content.push(widget::icon::icon(icon).size(text::px(t.icon).round() as u16));
         }
@@ -261,8 +284,12 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
                     .class(cosmic::style::Text::Color(ink)),
             );
         }
+        if let Some(key) = self.key {
+            let ink = if on { p.fg_subtle } else { ink };
+            content = content.push(text::text(key, Style::Callout).wrapping(Wrapping::None).class(cosmic::style::Text::Color(ink)));
+        }
         let content = widget::container(content).center_y(m.height).padding([0.0, if square { 0.0 } else { m.pad_x }]);
-        let content = if square { content.center_x(m.height) } else { content.center_x(self.width) };
+        let content = if square { content.center_x(wide) } else { content.center_x(self.width) };
         let style = move |plate_of: [Color; 2], focused: bool| {
             let mut s = widget::button::Style::new();
             s.background = Some(plate(plate_of));
@@ -279,7 +306,7 @@ impl<'a, M: Clone + 'static> Button<'a, M> {
         };
         let button = widget::button::custom(content)
             .padding(0)
-            .width(if square { Length::Shrink } else { self.width })
+            .width(if square { wide } else { self.width })
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |focused, _| style(look.rest, focused)),
                 disabled: Box::new(move |_| style(look.rest, false)),
