@@ -19,6 +19,7 @@
 //!   lume-launchpad quit       terminate daemon
 
 mod backend;
+mod closes;
 mod feel;
 mod folder;
 #[cfg(test)]
@@ -28,30 +29,30 @@ mod icons;
 mod motion;
 mod nevoa;
 mod pager;
+mod pointer;
 mod stage;
 mod tile;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-static LAST_CURSOR_XY: AtomicU64 = AtomicU64::new(0);
-static DRAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Where the pointer was when the surface came under it: where it was clicked
+/// to open, if it was.
+static CAME_UNDER: Mutex<Option<Point>> = Mutex::new(None);
 
-fn store_cursor(pos: Point) {
-    let packed = ((pos.x.to_bits() as u64) << 32) | (pos.y.to_bits() as u64);
-    LAST_CURSOR_XY.store(packed, Ordering::Relaxed);
-}
+/// A second toggle this soon is the first one's double click.
+const TOGGLE_ONCE: Duration = Duration::from_millis(150);
+/// So is a press on the empty space, where the Dock was clicked. A press of
+/// 400 ms after that one is still to be found in time.
+const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+/// How far apart the two halves may be (logical px).
+const DOUBLE_CLICK_REACH: f32 = 8.0;
 
-fn load_cursor() -> Point {
-    let packed = LAST_CURSOR_XY.load(Ordering::Relaxed);
-    Point::new(
-        f32::from_bits((packed >> 32) as u32),
-        f32::from_bits((packed & 0xFFFF_FFFF) as u32),
-    )
+fn came_under() -> std::sync::MutexGuard<'static, Option<Point>> {
+    CAME_UNDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 use cosmic::app::{Core, Settings, Task};
@@ -86,6 +87,8 @@ use lume_ui::shell::menu_plate::MenuPlate;
 use backend::{AppRow, BackendTx, MonitorGeometry, Response};
 use folder::{FOLDER_TITLE_INPUT_ID, OpenFolder};
 use icons::{IconCache, bespoke_svg};
+use closes::Reason;
+use pointer::InOrder;
 use motion::{Entrance, FolderMotion};
 use pager::{Chevron, DragPayload, DragState, DropIntent, EdgeDir, PageDots, Pager};
 use stage::{EntranceLayer, LayerKind, Page, PageStrip, PartCard, Uncovered, Veil, VeilPaint};
@@ -157,6 +160,7 @@ fn main() -> cosmic::iced::Result {
         eprintln!("[lume-launchpad] fatal: cannot bind control socket {}: {e}", backend::control_socket());
         std::process::exit(1);
     }
+    closes::started();
     let settings = lume_ui::settings(
         Settings::default()
             .no_main_window(true)
@@ -401,6 +405,8 @@ struct ContextMenu {
 #[derive(Debug, Clone)]
 pub enum Message {
     Ipc(String),
+    /// The same, with when it came and whether the bar sent it.
+    Asked(closes::Ask),
     BackendReady(BackendTx),
     BackendConnected,
     AppsLoaded(Arc<Response>),
@@ -417,8 +423,12 @@ pub enum Message {
     PagesTurned,
     Pinch(f32),
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
+    /// Any button, before what it says to what is under it.
+    PointerPressed(Point),
+    /// Only while the left button is held.
     PointerMoved(Point),
-    PointerReleased(mouse::Button),
+    /// Of a press of the left button here. `None`: the pointer is gone.
+    PointerReleased(Option<Point>),
     /// The surface has this size, and the view was made for another.
     Surface(Size),
     WindowRescaled(window::Id, f32),
@@ -528,6 +538,13 @@ struct Launchpad {
     show_hidden_sheet: bool,
     pinch_accum: f32,
     hide_epoch: u64,
+    shown_at: Option<Instant>,
+    /// When the bar was clicked for it to open, if that is what opened it.
+    clicked_at: Option<Instant>,
+    /// The last toggle obeyed.
+    toggled_at: Option<Instant>,
+    /// Why it closed last.
+    closed: Option<Reason>,
     animations_enabled: bool,
 }
 
@@ -604,6 +621,10 @@ impl Application for Launchpad {
             show_hidden_sheet: false,
             pinch_accum: 0.0,
             hide_epoch: 0,
+            shown_at: None,
+            clicked_at: None,
+            toggled_at: None,
+            closed: None,
             animations_enabled,
         };
         (app, Task::none())
@@ -615,9 +636,6 @@ impl Application for Launchpad {
                 || self.menu_plate.running(Instant::now())
                 // The part turning to another tone draws every frame of it.
                 || lume_ui::tone::turning());
-
-        let is_dragging = self.drag.is_some();
-        DRAGGING_ACTIVE.store(is_dragging, Ordering::Relaxed);
 
         Subscription::batch([
             if needs_frames {
@@ -643,21 +661,6 @@ impl Application for Launchpad {
             event::listen_with(|event, status, id| match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     Some(Message::Key(key, modifiers, status))
-                }
-                Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    store_cursor(position);
-                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
-                        Some(Message::PointerMoved(position))
-                    } else {
-                        None
-                    }
-                }
-                Event::Mouse(mouse::Event::ButtonReleased(btn)) => {
-                    if DRAGGING_ACTIVE.load(Ordering::Relaxed) {
-                        Some(Message::PointerReleased(btn))
-                    } else {
-                        None
-                    }
                 }
                 Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
                 Event::Window(window::Event::Rescaled(scale)) => {
@@ -764,7 +767,8 @@ impl Application for Launchpad {
         let main_col = Uncovered::new(
             column![top_bar, center_body, bottom_bar].width(Length::Fill).height(Length::Fill),
             covered,
-        );
+        )
+        .out_of_reach(self.covered());
 
         // Every layer has its place in the stack whether it is up or not: were
         // they pushed only when needed, the grid under them would change
@@ -840,28 +844,45 @@ impl Application for Launchpad {
         let fg_layer = EntranceLayer::new(fg_layers, Rc::clone(&self.entrance), LayerKind::Content)
             .laid_out_for(self.surface);
 
-        stack![bg_layer, fg_layer]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        InOrder::new(stack![bg_layer, fg_layer].width(Length::Fill).height(Length::Fill)).into()
     }
 }
 
 impl Launchpad {
     fn on_message(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::Asked(ask) => {
+                if ask.cmd.trim() == "toggle" {
+                    let again = self.toggled_at.is_some_and(|at| ask.at.saturating_duration_since(at) <= TOGGLE_ONCE);
+                    if again {
+                        closes::double_click("the second toggle");
+                        return Task::none();
+                    }
+                    self.toggled_at = Some(ask.at);
+                }
+                let before = self.shown_at;
+                let task = self.on_message(Message::Ipc(ask.cmd));
+                if self.shown_at.is_some() && self.shown_at != before {
+                    self.clicked_at = ask.by_bar.then_some(ask.at);
+                }
+                task
+            }
+
             Message::Ipc(cmd) => match cmd.trim() {
                 "toggle" => {
                     if self.window.is_some() && !self.entrance.is_closing() && self.window_drawn {
-                        self.begin_hide()
+                        self.begin_hide(Reason::Toggle)
                     } else {
                         self.show()
                     }
                 }
                 "open" => self.show(),
-                "close" | "hide" => self.begin_hide(),
+                "close" | "hide" => self.begin_hide(Reason::Asked),
                 "reload" => self.reload_state(),
-                "quit" => iced::exit(),
+                "quit" => {
+                    closes::ending(Reason::Quit);
+                    iced::exit()
+                }
                 // Turns a page as the arrows on screen do (`lume-prova`'s demo).
                 "next" | "previous" if self.window.is_some() && !self.entrance.is_closing() => {
                     self.update(Message::StepPage(if cmd.trim() == "next" { 1 } else { -1 }))
@@ -877,7 +898,10 @@ impl Launchpad {
             Message::BackendConnected => {
                 self.request_all_apps();
                 if std::mem::take(&mut self.open_at_boot) {
-                    return self.show();
+                    // Not running yet, it is the bar that starts it.
+                    let task = self.show();
+                    self.clicked_at = self.shown_at;
+                    return task;
                 }
                 self.warm_up()
             }
@@ -1019,7 +1043,7 @@ impl Launchpad {
                     self.pinch_accum += delta;
                     if self.pinch_accum >= PINCH_DISMISS_THRESHOLD {
                         self.pinch_accum = 0.0;
-                        return self.begin_hide();
+                        return self.begin_hide(Reason::Pinch);
                     }
                 } else {
                     self.pinch_accum = (self.pinch_accum + delta).max(0.0);
@@ -1034,6 +1058,11 @@ impl Launchpad {
                     self.surface_scale = Some(scale);
                     self.set_monitor(MonitorGeometry { scale, ..self.monitor });
                 }
+                Task::none()
+            }
+
+            Message::PointerPressed(pos) => {
+                self.cursor = pos;
                 Task::none()
             }
 
@@ -1100,8 +1129,12 @@ impl Launchpad {
                 Task::none()
             }
 
-            Message::PointerReleased(mouse::Button::Left) => {
+            Message::PointerReleased(at) => {
                 let Some(drag) = self.drag.take() else {
+                    return Task::none();
+                };
+                // With nowhere to drop it, it goes back.
+                let Some(at) = at else {
                     return Task::none();
                 };
                 if !drag.active {
@@ -1147,7 +1180,7 @@ impl Launchpad {
                 } else if let DragPayload::FolderApp { folder_id, app_id, .. } = drag.payload {
                     // Dropped outside the folder modal -> immediate eject even before dwell.
                     let mb = folder::modal_bounds(self.monitor.width, self.monitor.height);
-                    if !mb.contains(load_cursor()) {
+                    if !mb.contains(at) {
                         let target_page = self.pager.page();
                         let cap = self.metrics.capacity();
                         if self.store.eject_from_folder(&folder_id, &app_id, Some(target_page), cap) {
@@ -1160,8 +1193,6 @@ impl Launchpad {
                 }
                 Task::none()
             }
-
-            Message::PointerReleased(_) => Task::none(),
 
             Message::TilePress { page, index } => {
                 self.context_menu = None;
@@ -1189,7 +1220,7 @@ impl Launchpad {
                                 label,
                                 app_id,
                             },
-                            load_cursor(),
+                            self.cursor,
                         ));
                         return Task::none();
                     }
@@ -1260,7 +1291,7 @@ impl Launchpad {
                 });
 
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { of: app_id, position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of: app_id, position: self.cursor, entries });
                 Task::none()
             }
 
@@ -1282,7 +1313,7 @@ impl Launchpad {
                     });
                 }
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { of, position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of, position: self.cursor, entries });
                 Task::none()
             }
 
@@ -1405,7 +1436,7 @@ impl Launchpad {
                             app_id: app_id.clone(),
                             label: row.map(|r| r.name.clone()).unwrap_or(app_id),
                         },
-                        load_cursor(),
+                        self.cursor,
                     ));
                     return Task::none();
                 }
@@ -1497,7 +1528,7 @@ impl Launchpad {
                 if let Some(parent) = Path::new(&path).parent().and_then(|p| p.to_str()) {
                     spawn(&["xdg-open", parent]);
                 }
-                self.begin_hide()
+                self.begin_hide(Reason::ShowFile)
             }
 
             Message::ToggleHiddenSheet => {
@@ -1534,6 +1565,7 @@ impl Launchpad {
             Message::IdleExitCheck(epoch) => {
                 if self.window.is_none() && self.hide_epoch == epoch {
                     self.icons.clear();
+                    closes::ending(Reason::Idle);
                     return iced::exit();
                 }
                 Task::none()
@@ -1556,12 +1588,21 @@ impl Launchpad {
                     self.warm = None;
                 }
                 if self.window == Some(id) {
+                    if !self.entrance.is_closing() {
+                        self.note_closed(Reason::Compositor);
+                    }
                     return self.finish_hide();
                 }
                 Task::none()
             }
 
-            Message::Dismiss => self.begin_hide(),
+            Message::Dismiss => {
+                if self.ends_a_double_click(self.cursor, *came_under(), Instant::now()) {
+                    closes::double_click("the second press");
+                    return Task::none();
+                }
+                self.begin_hide(Reason::EmptySpace)
+            }
 
             Message::Hidden => {
                 if self.entrance.is_closing() { self.finish_hide() } else { Task::none() }
@@ -2000,6 +2041,9 @@ impl Launchpad {
         if self.window.is_some() && !self.entrance.is_closing() {
             return Task::none();
         }
+        self.shown_at = Some(Instant::now());
+        self.clicked_at = None;
+        *came_under() = None;
         // Cancel any pending idle exit.
         self.hide_epoch = self.hide_epoch.wrapping_add(1);
 
@@ -2126,13 +2170,44 @@ impl Launchpad {
         }))
     }
 
+    /// Whether a press on the empty space is what is left of the double click
+    /// that opened it: the Launchpad comes under the pointer in between, which
+    /// was at `first` then.
+    fn ends_a_double_click(&self, at: Point, first: Option<Point>, now: Instant) -> bool {
+        if !self.clicked_at.is_some_and(|clicked| now.saturating_duration_since(clicked) <= DOUBLE_CLICK) {
+            return false;
+        }
+        let Some(first) = first else { return true };
+        // On its way in the surface is bigger than at rest, and the same place
+        // on the screen is another one on it, more so away from the center.
+        let center = Point::new(self.monitor.width / 2.0, self.monitor.height / 2.0);
+        let reach = DOUBLE_CLICK_REACH + first.distance(center) * feel::now().open.zoom;
+        first.distance(at) <= reach
+    }
+
+    fn note_closed(&mut self, why: Reason) {
+        self.closed = Some(why);
+        closes::closed(why, self.shown_at.take().map(|at| at.elapsed()));
+    }
+
+    /// Whether a card, a folder or a menu is over the grid and its bar.
+    fn covered(&self) -> bool {
+        self.context_menu.is_some()
+            || self.info_app_id.is_some()
+            || self.show_hidden_sheet
+            || self.open_folder.is_some()
+    }
+
     /// Starts fading out. The pointer and the keyboard go back to the desktop
     /// at once, not when the last frame is gone.
-    fn begin_hide(&mut self) -> Task<Message> {
+    fn begin_hide(&mut self, why: Reason) -> Task<Message> {
         self.open_at_boot = false;
         let Some(id) = self.window else {
             return Task::none();
         };
+        if !self.entrance.is_closing() {
+            self.note_closed(why);
+        }
         if !self.animations_enabled || !self.window_drawn {
             return self.finish_hide();
         }
@@ -2201,17 +2276,13 @@ impl Launchpad {
             spawn(&["gtk-launch", app_id]);
             self.record_open(app_id);
         }
-        self.begin_hide()
+        self.begin_hide(Reason::App)
     }
 
     /// Opens what is chosen in the search or in the grid; nothing while a
     /// card is over them.
     fn activate_chosen(&mut self) -> Task<Message> {
-        let covered = self.context_menu.is_some()
-            || self.info_app_id.is_some()
-            || self.show_hidden_sheet
-            || self.open_folder.is_some();
-        if covered || self.window.is_none() || self.entrance.is_closing() {
+        if self.covered() || self.window.is_none() || self.entrance.is_closing() {
             return Task::none();
         }
         if !self.query.trim().is_empty() {
@@ -2393,7 +2464,7 @@ impl Launchpad {
             if !self.query.is_empty() {
                 return self.update(Message::ClearSearch);
             }
-            return self.begin_hide();
+            return self.begin_hide(Reason::Escape);
         }
 
         // Alt + 1..9 jumps directly to page 1..9.
