@@ -1453,16 +1453,18 @@ impl Topbar {
         };
 
         let capsule: Element<'a, Msg> = if is_idle {
+            let handle = surfaces::island::glass::Handle::of(glass, dark);
             crate::idle_pill::IdlePill {
                 id: Seg::Island.id(),
                 label: ui_text::emphasized("Open Hub", TextStyle::Subheadline)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .class(cosmic::style::Text::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.94)))
+                    .class(cosmic::style::Text::Color(handle.ink))
                     .into(),
                 awake: hovered && !s.island_open,
                 animated: self.animations,
                 notch: is_notch,
                 swell: absorb_swell,
+                handle,
             }
             .into()
         } else {

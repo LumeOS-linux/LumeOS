@@ -208,7 +208,8 @@ impl Overlay for IslandToasts {
         let now = Instant::now();
         let base = Duration::from_millis(anim::BASE);
         let mut busy = false;
-        let look = kit::obsidian_popup_look(&shared.look, 1.0);
+        // In the set `nevoa` a banner follows the theme, as every other surface.
+        let look = if kit::nevoa() { shared.look } else { kit::obsidian_popup_look(&shared.look, 1.0) };
         let width = shared.config.notification_width;
         let mut col: Vec<Element<'a, Msg>> = Vec::new();
         for key in self.keys_on(output) {
@@ -264,6 +265,64 @@ fn card_height(n: &Notification) -> f32 {
     h
 }
 
+/// What a banner is painted with: the one place that tells the two looks apart.
+#[derive(Clone, Copy)]
+struct Coat {
+    bg: Color,
+    edge: Color,
+    shadow: Color,
+    /// The card in it, its line, and a button under the pointer.
+    card: Color,
+    card_edge: Color,
+    hover: Color,
+    /// A message's initial: its plate, line and ink; and any other's.
+    chat: (Color, Color, Color),
+    other: (Color, Color, Color),
+    avatar_radius: f32,
+    close_radius: f32,
+    anew: bool,
+}
+
+impl Coat {
+    fn of(look: &Look) -> Self {
+        let set = lume_ui::tokens::now();
+        if kit::nevoa() {
+            let c = &look.control;
+            let clear = Color::TRANSPARENT;
+            // Whole, unless lume-comp has glass for it.
+            let bg = if look.glass.is_some() { look.card.bg } else { look.sheet.solid };
+            return Coat {
+                bg,
+                edge: lume_ui::palette::atop(look.sheet.line, bg),
+                shadow: look.sheet.shadow,
+                card: if look.glass.is_some() { look.sheet.card } else { look.sheet.card_solid },
+                card_edge: clear,
+                hover: c.hover,
+                chat: (c.success_soft, clear, look.success),
+                other: (c.chosen, clear, lume_ui::palette::accent_text(look.accent, look.dark)),
+                avatar_radius: set.control.radius_small,
+                close_radius: set.control.radius_tiny,
+                anew: true,
+            };
+        }
+        let good = Color::from_rgb8(0x30, 0xD1, 0x58);
+        let crisp = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
+        Coat {
+            bg: Color::from_rgb(0.020, 0.024, 0.035),
+            edge: Color::from_rgba(1.0, 1.0, 1.0, 0.045),
+            shadow: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
+            card: Color::from_rgb(0.082, 0.088, 0.105),
+            card_edge: crisp,
+            hover: Color::from_rgb(0.135, 0.143, 0.168),
+            chat: (Color { a: 0.16, ..good }, Color { a: 0.32, ..good }, good),
+            other: (Color { a: 0.18, ..look.accent }, Color { a: 0.42, ..look.accent }, look.accent),
+            avatar_radius: 9.0,
+            close_radius: 7.0,
+            anew: false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn banner_card<'a>(
     look: &Look,
@@ -274,21 +333,8 @@ fn banner_card<'a>(
     width: f32,
     height: f32,
 ) -> Element<'a, Msg> {
-    let dark = true;
-    let shell_bg = Color::from_rgb(0.020, 0.024, 0.035);
-    let shell_edge = Color::from_rgba(1.0, 1.0, 1.0, 0.045);
-    let shell_shadow = Color::from_rgba(0.0, 0.0, 0.0, 0.48);
-    let elev_bg = Color::from_rgb(0.082, 0.088, 0.105);
-    let ctl_bg = elev_bg;
-    let ctl_hover = Color::from_rgb(0.135, 0.143, 0.168);
-    let edge_crisp = Color::from_rgba(1.0, 1.0, 1.0, 0.08);
-    let sh_card = Shadow::default();
-    let divider = edge_crisp;
-    let good = if dark { Color::from_rgb8(0x30, 0xD1, 0x58) } else { Color::from_rgb8(0x22, 0xA7, 0x48) };
-    let good_soft = Color { a: if dark { 0.16 } else { 0.12 }, ..good };
-    let good_edge = Color { a: 0.32, ..good };
-    let accent_soft = Color { a: if dark { 0.18 } else { 0.12 }, ..look.accent };
-    let accent_edge = Color { a: if dark { 0.42 } else { 0.34 }, ..look.accent };
+    let coat = Coat::of(look);
+    let (ctl_bg, ctl_hover, divider) = (coat.card, coat.hover, coat.card_edge);
 
     let app_label = if !n.app.name.trim().is_empty() {
         n.app.name.trim()
@@ -314,11 +360,7 @@ fn banner_card<'a>(
         .to_uppercase()
         .to_string();
 
-    let (av_bg, av_edge, av_fg) = if is_chat {
-        (good_soft, good_edge, good)
-    } else {
-        (accent_soft, accent_edge, look.accent)
-    };
+    let (av_bg, av_edge, av_fg) = if is_chat { coat.chat } else { coat.other };
     let avatar = container(
         ui_text::emphasized(initial, TextStyle::Headline)
             .class(cosmic::style::Text::Color(av_fg)),
@@ -329,23 +371,25 @@ fn banner_card<'a>(
     .align_y(Alignment::Center)
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
         background: Some(av_bg.into()),
-        border: Border { radius: 9.0.into(), width: 1.0, color: av_edge },
+        border: line(coat.avatar_radius, av_edge),
         ..Default::default()
     })));
 
-    let close_btn = {
+    let close_btn: Element<'a, Msg> = {
         let fg = look.fg_subtle;
         let fg_h = look.fg;
         let mk = move |bg: Color, ic: Color| {
             let mut s = widget::button::Style::new();
             s.background = Some(Background::Color(bg));
-            s.border_radius = 7.0.into();
-            s.border_width = 1.0;
+            s.border_radius = coat.close_radius.into();
+            s.border_width = if divider.a > 0.0 { 1.0 } else { 0.0 };
             s.border_color = divider;
             s.icon_color = Some(ic);
             s
         };
-        widget::button::custom(
+        // Raised, its plate is under it.
+        let ctl_bg = if coat.anew { Color::TRANSPARENT } else { ctl_bg };
+        let button = widget::button::custom(
             container(kit::icon("xmark", 10.0, fg))
                 .width(24)
                 .height(24)
@@ -359,7 +403,13 @@ fn banner_card<'a>(
             hovered: Box::new(move |_, _| mk(ctl_hover, fg_h)),
             pressed: Box::new(move |_, _| mk(ctl_hover, fg_h)),
         })
-        .on_press(Msg::Dismiss(key.to_string()))
+        .on_press(Msg::Dismiss(key.to_string()));
+        if coat.anew {
+            let plate = lume_ui::shell::button::raised(lume_ui::tokens::now(), look, [look.control.top, look.control.base]);
+            lume_ui::relief::relief(button, plate, coat.close_radius).into()
+        } else {
+            button.into()
+        }
     };
 
     let width_scale = width / DEFAULT_WIDTH;
@@ -404,9 +454,8 @@ fn banner_card<'a>(
     .padding([9, 11])
     .width(Length::Fill)
     .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(elev_bg.into()),
-        border: Border { radius: 14.0.into(), width: 1.0, color: edge_crisp },
-        shadow: sh_card,
+        background: Some(coat.card.into()),
+        border: line(14.0, coat.card_edge),
         ..Default::default()
     })));
 
@@ -458,16 +507,22 @@ fn banner_card<'a>(
         let out_in = output.to_string();
         let k_sub = key.to_string();
         let nid = n.id;
-        let field = text_input(placeholder, draft)
-            .on_input(move |s| Msg::ReplyInput {
-                key: k_in.clone(),
-                output: out_in.clone(),
-                text: s,
-            })
-            .on_submit(Msg::ReplySubmit { key: k_sub.clone(), id: nid })
-            .size(TextStyle::Callout.size())
-            .padding([5, 10])
-            .width(Length::Fill);
+        let typed = move |s| Msg::ReplyInput { key: k_in.clone(), output: out_in.clone(), text: s };
+        let field: Element<'a, Msg> = if coat.anew {
+            let input = widget::text_input(placeholder.to_string(), draft.to_string())
+                .on_input(typed)
+                .on_submit(move |_| Msg::ReplySubmit { key: k_sub.clone(), id: nid })
+                .width(Length::Fill);
+            lume_ui::shell::field::field(input, false, *look).into()
+        } else {
+            text_input(placeholder, draft)
+                .on_input(typed)
+                .on_submit(Msg::ReplySubmit { key: k_sub, id: nid })
+                .size(TextStyle::Callout.size())
+                .padding([5, 10])
+                .width(Length::Fill)
+                .into()
+        };
 
         let send = action_btn(
             look,
@@ -494,12 +549,17 @@ fn banner_card<'a>(
         .width(width)
         .height(height)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            background: Some(shell_bg.into()),
-            border: Border { radius: RADIUS.into(), width: 1.0, color: shell_edge },
-            shadow: Shadow { color: shell_shadow, offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
+            background: Some(coat.bg.into()),
+            border: line(RADIUS, coat.edge),
+            shadow: Shadow { color: coat.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 26.0 },
             ..Default::default()
         })))
         .into()
+}
+
+/// A line inside a plate's edge, where it has one.
+fn line(radius: f32, color: Color) -> Border {
+    Border { radius: radius.into(), width: if color.a > 0.0 { 1.0 } else { 0.0 }, color }
 }
 
 fn action_btn<'a>(
@@ -511,6 +571,11 @@ fn action_btn<'a>(
     primary: bool,
     on_press: Msg,
 ) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        use lume_ui::shell::button::{Kind, button};
+        let b = button(label, *look).kind(if primary { Kind::Primary } else { Kind::Neutral }).on_press(on_press);
+        return if primary { b.strong() } else { b }.view();
+    }
     let (bg, hover, edge, fg) = if primary {
         (look.accent, look.accent, Color::from_rgba(0.0, 0.0, 0.0, 0.08), Color::WHITE)
     } else {
