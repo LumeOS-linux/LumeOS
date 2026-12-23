@@ -10,7 +10,9 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::widget::{self, container};
 
-use crate::palette::{Palette, Place};
+use lume_tokens::Set;
+
+use crate::palette::{Palette, Place, SEEN};
 use crate::relief::Relief;
 use crate::shell::faint::faint;
 use crate::shell::lift::Lift;
@@ -193,10 +195,39 @@ pub struct Menu<'a, M> {
     scroll_id: Option<widget::Id>,
 }
 
-/// A row's plate and ink when the pointer or the keyboard is on it.
-fn lit(p: &Palette, closes: bool) -> ([Color; 2], Color) {
+/// A row when the pointer or the keyboard is on it.
+#[derive(Debug, Clone, Copy)]
+struct Lit {
+    plate: [Color; 2],
+    pressed: [Color; 2],
+    ink: Color,
+    /// What is fainter than the name.
+    faint: Color,
+    /// With a raised control's shadows.
+    raised: bool,
+}
+
+fn lit(set: &Set, p: &Palette, closes: bool) -> Lit {
     let c = &p.control;
-    if closes { ([c.danger_soft; 2], p.on_still(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
+    if closes {
+        let ink = p.on_still(p.danger, c.danger_soft);
+        return Lit { plate: [c.danger_soft; 2], pressed: [c.danger_soft; 2], ink, faint: ink, raised: false };
+    }
+    let veil = |a: f32| Color { a, ..p.fg };
+    let (plate, pressed) = (veil(set.menu.lit.get(p.dark)), veil(set.menu.lit_pressed.get(p.dark)));
+    if plate.a > 0.0 {
+        return Lit { plate: [plate; 2], pressed: [pressed; 2], ink: p.fg, faint: p.subtle_on(pressed), raised: false };
+    }
+    // All in the whole ink over the dark glass, where nothing else reads.
+    let faint = if p.dark && p.place != Place::Solid { p.fg } else { p.fg_subtle };
+    Lit { plate: [c.top, c.base], pressed: [c.top, c.base], ink: p.fg, faint, raised: true }
+}
+
+/// The check of what is on, in one colour: seen on a line that is lit, and
+/// pressed, too.
+fn mark(set: &Set, p: &Palette) -> Color {
+    let plates = [&set.menu.lit, &set.menu.lit_pressed].map(|a| Color { a: a.get(p.dark), ..p.fg });
+    p.on_plates(p.mark(), &plates, SEEN, false)
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -381,7 +412,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
     let ink = shown(red.unwrap_or(p.fg));
     let mut row_of = widget::row::with_capacity(6).spacing(t.icon_gap).align_y(Alignment::Center);
     if icons {
-        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.mark())).into());
+        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(mark(tokens::now(), &p))).into());
         let icon = item.icon.or(mark).unwrap_or_else(|| widget::Space::new().into());
         row_of = row_of.push(container(icon).center_x(t.icon_col));
     }
@@ -396,7 +427,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         None => row_of.push(name),
     };
     if item.checked && !left {
-        row_of = row_of.push(row::check_of(t.check, shown(p.mark())));
+        row_of = row_of.push(row::check_of(t.check, shown(mark(tokens::now(), &p))));
     }
     if let Some(key) = item.key {
         row_of = row_of.push(widget::Space::new().width(t.key_gap - t.icon_gap));
@@ -413,12 +444,9 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
 #[allow(clippy::too_many_arguments)]
 fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, told: bool, closes: bool, ink: Color) -> Element<'a, M> {
     let t = &tokens::now().menu;
-    let (plate, over) = lit(&p, closes);
+    let Lit { plate, pressed, ink: over, faint: over_faint, raised } = lit(tokens::now(), &p, closes);
     let off = message.is_none();
     let content = container(content).center_y(height).padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO });
-    // What is fainter than the name: all in red where it closes, all in the
-    // whole ink over the dark glass, where nothing else reads.
-    let over_faint = if closes || (p.dark && p.place != Place::Solid) { over } else { p.fg_subtle };
     let icon = match &message {
         _ if ink != p.fg && message.is_some() => ink,
         Some(_) => p.fg_subtle,
@@ -434,9 +462,8 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
     };
     let (rest, rest_ink) = if on && message.is_some() { (Some(plate), over) } else { (None, ink) };
     let (hover, hover_ink) = if told { (rest, rest_ink) } else { (Some(plate), over) };
-    // Lit it is a raised control; what closes is flat.
     let around = button::lifted(tokens::now(), &p);
-    let around = if closes || message.is_none() || (told && !on) { Relief { shadows: Default::default(), ..around } } else { around };
+    let around = if !raised || message.is_none() || (told && !on) { Relief { shadows: Default::default(), ..around } } else { around };
     let button = widget::button::custom(content)
         .padding(0)
         .width(Length::Fill)
@@ -444,7 +471,7 @@ fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<
             active: Box::new(move |_, _| style(rest, rest_ink)),
             disabled: Box::new(move |_| style(None, ink)),
             hovered: Box::new(move |_, _| style(hover, hover_ink)),
-            pressed: Box::new(move |_, _| style(Some(plate), over)),
+            pressed: Box::new(move |_, _| style(Some(pressed), over)),
         })
         .on_press_maybe(message);
     let row = Lift::new(button, around, t.highlight_radius);
@@ -479,6 +506,41 @@ mod tests {
                 assert!(view(Some(lit), told) == still, "line {lit}, told {told}");
             }
         }
+    }
+
+    /// The plate is told from the sheet, and what is written on it reads: on
+    /// glass over white and over black, and on the solid sheet. In the dark it
+    /// is as it was, a raised control.
+    #[test]
+    fn in_the_light_the_lit_line_is_seen_on_its_sheet() {
+        use crate::palette::{contrast, over};
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let accent = |dark: bool| match set.palette.accent.get(dark) {
+            lume_tokens::Paint::Color { opaque, .. } => tokens::color(opaque),
+            _ => unreachable!(),
+        };
+        for own in [None, Some(Color::from_rgb8(0x00, 0x6E, 0xCE)), Some(Color::from_rgb8(0xE8, 0xA3, 0x17))] {
+            let solid = Palette::of(&set, false, own.unwrap_or(accent(false)), 1.0, true);
+            let glass = solid.with_popup_material(Some(set.popup_glass.opacity)).popup_look_of(&set, 0.0).on_sheet();
+            let on = |ground: Color| over(ground, glass.card.bg, glass.card.bg.a);
+            for (name, p, sheet) in [("solid", solid, solid.sheet.solid), ("over white", glass, on(Color::WHITE)), ("over black", glass, on(Color::BLACK))] {
+                let l = lit(&set, &p, false);
+                assert!(!l.raised && l.plate[0] == l.plate[1]);
+                for (state, plate) in [("lit", l.plate[0]), ("pressed", l.pressed[0])] {
+                    let under = over(sheet, plate, plate.a);
+                    let [seen, word, faint, check] = [sheet, l.ink, l.faint, mark(&set, &p)].map(|c| contrast(c, under));
+                    println!("{own:?} {name} {state}: sheet {seen:.2}, word {word:.2}, shortcut {faint:.2}, mark {check:.2}");
+                    assert!(seen >= 1.15 && word >= 4.5 && faint >= 4.49 && check >= 2.99, "{own:?} {name} {state}: {seen:.2} {word:.2} {faint:.2} {check:.2}");
+                }
+                let deep = |plate: Color| contrast(sheet, over(sheet, plate, plate.a));
+                assert!(deep(l.pressed[0]) > deep(l.plate[0]) + 0.05, "{own:?} {name}: pressed is deeper");
+                let red = lit(&set, &p, true);
+                assert_eq!((red.plate, red.raised), ([p.control.danger_soft; 2], false));
+            }
+        }
+        let dark = Palette::of(&set, true, accent(true), 1.0, true);
+        let l = lit(&set, &dark, false);
+        assert_eq!((l.plate, l.pressed, l.raised), ([dark.control.top, dark.control.base], [dark.control.top, dark.control.base], true));
     }
 
     #[test]
