@@ -9969,28 +9969,94 @@ pub(crate) mod tests {
         assert_eq!(asks_as(&shared, Peer::Other, &a_key()).await.error.as_deref(), Some(crate::peer::OUTSIDE_SHUT));
     }
 
-    #[tokio::test]
-    async fn a_batch_that_waits_when_esc_comes_does_not_go_after_it() {
-        let (sock, seen) = fake_comp_showing("esc-waits", "ok", vec![Some(alone("1", "firefox", PLACE))]);
+    /// A program outside asks for a key while somebody else has the controls. Esc twice comes once `now` says so, which
+    /// is told whether the request stands in line for them; then the user lets programs act again, and it is its turn.
+    /// Returns what it was told, how many inputs went out, and whether it stood in line.
+    async fn esc_while_it_waits(name: &str, mut now: impl FnMut(bool) -> bool) -> (String, usize, bool) {
+        let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(alone("1", "firefox", PLACE))]);
         let shared = acting(&sock);
         shared.lock().await.outside_may_act = true;
         let gate = { Arc::clone(&shared.lock().await.lease_gate) };
         let held = gate.lock().await;
+        let ours = Arc::strong_count(&gate);
         let (mut lines, mut write) = connect_as(&shared, Peer::Other);
         send_line(&mut write, &a_key()).await;
-        let waits = async {
+        let comes = async {
             while shared.lock().await.holders == 0 {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::task::yield_now().await;
+            }
+            // whoever wants the controls holds the gate while it waits
+            while !now(Arc::strong_count(&gate) > ours) {
+                tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(5), waits).await.expect("it waits for the controls");
+        tokio::time::timeout(Duration::from_secs(20), comes).await.expect("it gets to where Esc is pressed");
+        let in_line = Arc::strong_count(&gate) > ours;
         on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
-        // the user lets programs act before it gets its turn, and it is still of before
         shared.lock().await.shut_outside(false);
         drop(held);
         let said = answer(&mut lines).await;
-        assert_eq!(inputs(&seen), 0, "{said}");
+        (said, inputs(&seen), in_line)
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_waits_when_esc_comes_does_not_go_after_it() {
+        let (said, sent, _) = esc_while_it_waits("esc-waits", |in_line| in_line).await;
+        assert_eq!(sent, 0, "{said}");
         assert!(said.contains(STOPPED), "{said}");
+    }
+
+    /// The same at each point of the way, from the moment the request is taken up to where it stands in line.
+    #[tokio::test]
+    async fn wherever_esc_finds_a_batch_nothing_of_it_goes_out() {
+        let mut points = 0;
+        for after in 0..4000 {
+            let mut left = after;
+            let (said, sent, in_line) = esc_while_it_waits(&format!("esc-at-{after}"), |in_line| {
+                let now = left == 0 || in_line;
+                left -= i32::from(!now);
+                now
+            })
+            .await;
+            assert_eq!(sent, 0, "{after}: {said}");
+            let said: DaemonReply = serde_json::from_str(&said).unwrap();
+            assert!(!said.ok && said.error.is_some(), "{after}: {said:?}");
+            if in_line {
+                assert!(points > 0, "it was in line from the beginning");
+                return;
+            }
+            points += 1;
+        }
+        panic!("it never stood in line");
+    }
+
+    /// BANCADA: o teste como era, em laço, com a resposta contada.
+    #[tokio::test]
+    async fn bancada_como_era() {
+        let ate = Instant::now() + Duration::from_secs(90);
+        let (mut ditas, mut saiu, mut k) = (std::collections::BTreeMap::<String, u32>::new(), 0, 0u32);
+        while Instant::now() < ate {
+            k += 1;
+            let (sock, seen) = fake_comp_showing(&format!("esc-era-{k}"), "ok", vec![Some(alone("1", "firefox", PLACE))]);
+            let shared = acting(&sock);
+            shared.lock().await.outside_may_act = true;
+            let gate = { Arc::clone(&shared.lock().await.lease_gate) };
+            let held = gate.lock().await;
+            let (mut lines, mut write) = connect_as(&shared, Peer::Other);
+            send_line(&mut write, &a_key()).await;
+            while shared.lock().await.holders == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            on_aborted(&mut *shared.lock().await, 0, DiveAbortReason::DoubleEscape, None);
+            shared.lock().await.shut_outside(false);
+            drop(held);
+            let said: Value = serde_json::from_str(&answer(&mut lines).await).unwrap();
+            saiu += inputs(&seen);
+            *ditas.entry(format!("ok={} {}", said["ok"], said["error"])).or_default() += 1;
+            drop((lines, write));
+            let _ = fs::remove_dir_all(sock.parent().unwrap());
+        }
+        println!("ANTIGO {k} voltas, {saiu} entradas depois do Esc: {ditas:?}");
     }
 
     #[test]

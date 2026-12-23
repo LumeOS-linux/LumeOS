@@ -9,7 +9,10 @@ fn roda(args: &[&str]) {
 fn lote_a() { roda(&["--lote", "0", "25"]) }
 #[test]
 #[ignore]
-fn lote_b() { roda(&["--lote", "25", "51"]) }
+fn lote_b() { roda(&["--lote", "25", "57", "--mais", "9", "21"]) }
+#[test]
+#[ignore]
+fn causa() { roda(&["--lote", "0", "0", "--causa"]) }
 #[test]
 #[ignore]
 fn voltas() { roda(&["--voltas"]) }
