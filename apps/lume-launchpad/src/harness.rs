@@ -462,8 +462,9 @@ fn tab_stays_out_of_what_a_card_covers() {
                 open(&mut b.app);
             }
             b.deaf = true;
-            // At once, with the focus where it was.
-            let mut reached = behind(&b.key(enter()));
+            // At once, with the focus where it was. With none anywhere and no
+            // card it is the grid's, which opens what is chosen.
+            let mut reached = (before > 0 || open.is_some()) && behind(&b.key(enter()));
             for _ in 0..8 {
                 b.tab();
                 reached |= behind(&b.key(enter()));
