@@ -51,9 +51,12 @@ pub fn veil_to(from: Color, to: Color) -> Color {
 /// Over the plate of the place shown ([`place_plate`]) with the pointer on it,
 /// or pressed.
 pub fn veil_on_place(pressed: bool) -> Color {
-    let p = on_glass();
+    veil_on_place_in(&on_glass(), FOCUSED.get(), pressed)
+}
+
+fn veil_on_place_in(p: &Palette, focused: bool, pressed: bool) -> Color {
     let c = &p.control;
-    match (FOCUSED.get(), pressed) {
+    match (focused, pressed) {
         (true, false) => veil_to(c.row_on, c.row_on_hover),
         (true, true) => veil_to(c.row_on, c.row_on_pressed),
         (false, false) => Color::TRANSPARENT,
@@ -377,7 +380,7 @@ fn object_in(p: Palette, chosen: bool, drop: bool, hovered: bool) -> cosmic::ice
     let set = lume_ui::tokens::now();
     let fill = match (drop, chosen, hovered) {
         (true, ..) => Some(p.control.chosen),
-        (_, true, over) => Some(if over { p.control.row_on_hover } else { p.control.row_on }),
+        (_, true, over) => Some(chosen_plate(&p, FOCUSED.get(), over)),
         (_, _, true) => Some(p.control.fill),
         _ => None,
     };
@@ -404,7 +407,7 @@ pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::
     let style = object(selected, false, !selected && hover > 0.0);
     let Some(cosmic::iced::Background::Color(mut fill)) = style.background else { return None };
     if selected {
-        fill = lume_ui::palette::mix(fill, palette().control.row_on_hover, hover);
+        fill = lume_ui::palette::mix(fill, chosen_plate(&palette(), FOCUSED.get(), true), hover);
     } else {
         fill.a *= hover;
     }
@@ -414,9 +417,19 @@ pub fn item(selected: bool, hover: f32) -> Option<(cosmic::iced::Color, cosmic::
 /// The plate of the place shown, at `opacity`: any chosen row's; quieter in a
 /// window without the focus.
 pub fn place_plate(opacity: f32) -> Color {
-    let c = on_glass().control;
-    let plate = if FOCUSED.get() { c.row_on } else { c.fill };
+    let plate = chosen_plate(&on_glass(), FOCUSED.get(), false);
     Color { a: plate.a * opacity, ..plate }
+}
+
+/// Under what is chosen; as quiet as what is pointed at in a window without
+/// the focus.
+fn chosen_plate(p: &Palette, focused: bool, hovered: bool) -> Color {
+    let c = &p.control;
+    match (focused, hovered) {
+        (false, _) => c.fill,
+        (true, false) => c.row_on,
+        (true, true) => c.row_on_hover,
+    }
 }
 
 /// Around what a drop would go into.
@@ -617,6 +630,51 @@ mod tests {
                 assert_eq!((row.background, row.border.width), (Some(cosmic::iced::Background::Color(want)), 0.0));
             }
             assert_eq!(object_in(p, true, true, false).background, Some(cosmic::iced::Background::Color(c.chosen)));
+            // Without the focus it is quieter, and comes back at once with it.
+            focus(false);
+            let quiet = object_in(p, true, false, false).background;
+            focus(true);
+            assert_eq!(quiet, Some(cosmic::iced::Background::Color(c.fill)));
+            assert_eq!(object_in(p, true, false, false).background, Some(cosmic::iced::Background::Color(c.row_on)));
+        }
+    }
+
+    /// The name of the place shown over the glass of the sidebar, whatever is
+    /// behind the window: it reads on its plate, also pointed at and pressed.
+    /// Where the plate would take that from it there is less of a plate.
+    #[test]
+    fn the_place_shown_is_read_over_the_glass() {
+        use lume_ui::palette::{READS, contrast, over};
+        if !nevoa() {
+            return;
+        }
+        let set = lume_ui::tokens::now();
+        for dark in [false, true] {
+            for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xE8, 0xC0, 0x70)] {
+                let page = Palette::new(dark, accent, 1.0);
+                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                for percent in [1.0, 0.86, 0.7_f32] {
+                    let tint = if percent < 1.0 { Color { r: gray, g: gray, b: gray, a: percent } } else { page.sheet.solid };
+                    let p = lume_ui::sidebar::over_glass(&page, tint);
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let glass = over(behind, tint, tint.a);
+                        let on = |ground: Color, plate: Color| over(ground, plate, plate.a);
+                        let bare = contrast(p.fg, glass);
+                        for focused in [true, false] {
+                            let plate = on(glass, chosen_plate(&p, focused, false));
+                            let [over_it, pressed] = [false, true].map(|pressed| on(plate, veil_on_place_in(&p, focused, pressed)));
+                            for (what, ground) in [("still", plate), ("pointed", over_it), ("pressed", pressed)] {
+                                let at = format!("dark {dark}, {percent}, over {behind:?}, focused {focused}, {what}");
+                                let name = contrast(p.fg, ground);
+                                println!("PLACE {at}: {name:.2} of {bare:.2}");
+                                assert!(name >= READS.min(bare) - 0.05, "{at}: the name is {name:.2} of {bare:.2}");
+                                let number = contrast(p.subtle_on(p.control.row_on_pressed), ground);
+                                assert!(number >= READS.min(bare) - 0.05, "{at}: the number is {number:.2} of {bare:.2}");
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

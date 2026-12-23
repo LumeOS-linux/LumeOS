@@ -210,7 +210,7 @@ pub fn on_glass(palette: &Palette) -> Palette {
 }
 
 /// [`on_glass`], where the glass is `tint`.
-pub(crate) fn over_glass(palette: &Palette, tint: Color) -> Palette {
+pub fn over_glass(palette: &Palette, tint: Color) -> Palette {
     // Every row of a side asks for the same one.
     thread_local!(static LAST: Cell<Option<(Palette, Color, Palette)>> = const { Cell::new(None) });
     if !palette.nevoa || tint.a >= 1.0 {
