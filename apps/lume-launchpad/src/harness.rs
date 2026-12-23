@@ -365,8 +365,8 @@ fn enter_on_a_button_does_only_what_the_button_does() {
             if let Some(open) = open {
                 open(&mut b.app);
             }
-            b.app.selected = Some((0, 7));
-            assert!(matches!(b.app.cached_pages[0][7], LaunchpadItem::Folder { .. }));
+            let folder = b.app.cached_pages[0].iter().position(|item| matches!(item, LaunchpadItem::Folder { .. }));
+            b.app.selected = Some((0, folder.expect("a folder")));
             (0..tabs).for_each(|_| b.tab());
             // What the buttons say is only listened to: nothing is run.
             b.deaf = true;

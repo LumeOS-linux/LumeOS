@@ -798,7 +798,8 @@ impl DotsPaint {
                 Color::from_rgba(0.08, 0.10, 0.16, 0.10),
             )
         };
-        Self { rest: ink.scale_alpha(0.30), current: ink.scale_alpha(0.96), capsule: Some((fill, edge)) }
+        let [rest, current] = [0.30, 0.96].map(|a| ink.scale_alpha(a));
+        Self { rest, current, capsule: Some((fill, edge)) }
     }
 }
 
@@ -966,9 +967,9 @@ impl ChevronPaint {
         let white = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
         let ink = |a: f32| Color::from_rgba(0.08, 0.10, 0.16, a);
         let (rest, hover, edge, mark, marked) = if dark {
-            (white(0.08), white(0.20), [white(0.10), white(0.26)], white(1.0), [0.52, 0.96])
+            (white(0.08), white(0.20), [0.10, 0.26].map(white), white(1.0), [0.52, 0.96])
         } else {
-            (white(0.36), white(0.72), [ink(0.08), ink(0.18)], ink(1.0), [0.45, 0.90])
+            (white(0.36), white(0.72), [0.08, 0.18].map(ink), ink(1.0), [0.45, 0.90])
         };
         let shadow = Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.24), offset: Vector::new(0.0, 4.0), blur_radius: 12.0 };
         Self {
@@ -1112,12 +1113,13 @@ impl<M: Clone> Widget<M, cosmic::Theme, cosmic::Renderer> for Chevron<M> {
         faded(renderer, state.shown.value(state.now), |renderer| {
             // Today's casts its shadow under the pointer only.
             let cast = if faint.is_some() { hover } else { 1.0 };
-            let mut quad = |shadow: Shadow, border: f32, fill: Background| {
+            let mut quad = |mut shadow: Shadow, border: f32, fill: Background| {
+                shadow.color = shadow.color.scale_alpha(cast);
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds,
                         border: Border { radius: radius.into(), width: border, color: edge },
-                        shadow: Shadow { color: shadow.color.scale_alpha(cast), ..shadow },
+                        shadow,
                         ..Default::default()
                     },
                     fill,

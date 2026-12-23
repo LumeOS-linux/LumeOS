@@ -302,7 +302,7 @@ pub fn open_folder_modal<'a>(
         let title = lume_ui::text::Style::Title1;
         let mut font = title.font_emphasized();
         if new {
-            font.weight = cosmic::iced::font::Weight::Semibold;
+            font.weight = lume_ui::text::Style::Title3.emphasized_weight();
         }
         let heading = lume_ui::text::styled(folder.name.as_str(), title, true)
             .font(font)
