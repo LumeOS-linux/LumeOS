@@ -1641,8 +1641,8 @@ impl Look {
     fn read(inputs: &lume_ui::theme::Inputs) -> Look {
         let accent = inputs.accent;
         let dark = inputs.dark;
-        let alpha = lume_ui::palette::popup_alpha(inputs.shell_opacity, inputs.blur_enabled);
-        let blur_enabled = inputs.blur_enabled;
+        let blur_enabled = inputs.blur_enabled && !lume_ui::tone::popups_solid();
+        let alpha = lume_ui::palette::popup_alpha(inputs.shell_opacity, blur_enabled);
         let w = |a: f32| Color::from_rgba(1.0, 1.0, 1.0, a);
         let b = |a: f32| Color::from_rgba(0.0, 0.0, 0.0, a);
 

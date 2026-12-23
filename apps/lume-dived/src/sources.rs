@@ -8,7 +8,13 @@ use std::path::Path;
 
 /// The code of every file under `dir` (from this crate), by its path there. Tests are left out.
 pub(crate) fn code_in(dir: &str) -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
+    // Asked for when it runs, never `env!`: worktrees that share a target directory share this test
+    // too, and it would read the one it was compiled in.
+    let here = std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo");
+    let root = Path::new(&here).join(dir);
+    // Straight to the log, past what the test runner keeps to itself.
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| drop(std::io::Write::write_all(&mut std::io::stderr(), format!("sources read in {}\n", root.display()).as_bytes())));
     let mut folders = vec![root.clone()];
     let mut found = Vec::new();
     while let Some(folder) = folders.pop() {

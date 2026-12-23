@@ -151,6 +151,9 @@ pub struct Data<'a> {
     pub history_min: u32,
     pub batteries: &'a Batteries,
     pub palette: Palette,
+    /// The popups are solid (`lume_ui::tone::popups_solid`), and so is the
+    /// widgets' card: there is no glass under it.
+    pub solid: bool,
     /// The words by `LC_MESSAGES`, the dates by `LC_TIME` (as the bar's).
     pub lang: glass::Lang,
 }
@@ -158,11 +161,16 @@ pub struct Data<'a> {
 impl Data<'_> {
     /// The popups' material (F70) the widgets are made of, at their tone
     /// (`lume_ui::tone`, lume-comp's for `lume_desktop_widget`), when Settings
-    /// has Popup transparency; None otherwise (the look of proposal A).
+    /// has Popup transparency; the same card and ink, opaque and in the
+    /// shell's tone, while the popups are solid; None otherwise (the look of
+    /// proposal A, a thin veil that needs the glass under it).
     pub fn material(&self) -> Option<glass::Material> {
-        let look = lume_ui::tone::look_for(lume_ui::palette::WIDGET_NAMESPACE, &self.palette)?;
-        let g = look.glass?;
-        Some(glass::Material::new(g.card.r, g.card.a, g.tone))
+        let of = |look: Palette| look.glass.map(|g| glass::Material::new(g.card.r, g.card.a, g.tone));
+        if let Some(look) = lume_ui::tone::look_for(lume_ui::palette::WIDGET_NAMESPACE, &self.palette) {
+            return of(look);
+        }
+        let p = &self.palette;
+        self.solid.then(|| of(p.with_popup_material(Some(1.0)).popup_look(p.popup_tone()))).flatten()
     }
 
     /// What a widget of `kind` and `span` shows, and nothing else: a tick
@@ -370,6 +378,7 @@ mod tests {
             history_min: 2,
             batteries,
             palette: Palette::new(false, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83),
+            solid: false,
             lang: glass::Lang { words_pt: false, dates_pt: true },
         }
     }
@@ -437,10 +446,12 @@ mod tests {
     fn the_widgets_take_the_material_and_its_tone() {
         let (b, hist, load) = (Batteries::default(), [], Load::default());
         let mut d = data(&load, &hist, &b);
+        let set = lume_ui::tokens::now();
+        let greys = if set.nevoa() { (set.popup_glass.gray.light as u8, set.popup_glass.gray.dark as u8) } else { (246, 34) };
         assert_eq!(d.material(), None, "no Popup transparency");
         d.palette = d.palette.with_popup_material(Some(0.335));
         let m = d.material().expect("the material");
-        assert_eq!((m.grey, m.alpha, m.dark()), (246, 335, false));
+        assert_eq!((m.grey, m.alpha, m.dark()), (greys.0, 335, false));
         let light = card(170.0, 170.0, false, Some(m));
         assert_eq!(card(170.0, 170.0, false, Some(m)).id(), light.id(), "the same card while the tone stays");
         // The ink of the light glass, then of the dark one: here the shell's
@@ -449,9 +460,32 @@ mod tests {
         let (base, _) = content(Kind::Clock, Span::S, &d, Some(m));
         d.palette = Palette::new(true, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), 0.83).with_popup_material(Some(0.335));
         let dm = d.material().expect("the material");
-        assert_eq!((dm.grey, dm.alpha, dm.dark()), (34, 335, true));
+        assert_eq!((dm.grey, dm.alpha, dm.dark()), (greys.1, 335, true));
         assert_ne!(card(170.0, 170.0, true, Some(dm)).id(), light.id());
         assert_ne!(content(Kind::Clock, Span::S, &d, Some(dm)).0.id(), base.id());
+    }
+
+    /// Without the material and with no glass asked for, a widget is not left
+    /// as its thin veil over the bare wallpaper.
+    #[test]
+    fn the_widgets_are_opaque_while_the_popups_are_solid() {
+        let (b, hist, load) = (Batteries::default(), [], Load::default());
+        for (dark, shell) in [(false, 0.5), (false, 0.92), (true, 0.5), (true, 0.92)] {
+            let mut d = data(&load, &hist, &b);
+            d.palette = Palette::new_with_blur(dark, cosmic::iced::Color::from_rgb(0.24, 0.53, 0.75), shell, true);
+            // Today's, by the same bytes as before.
+            assert_eq!(d.material(), None);
+            let thin = glass::card(170.0, 170.0, &glass::A, dark);
+            assert_eq!(card(170.0, 170.0, dark, d.material()).id(), svg::Handle::from_memory(thin.into_bytes()).id());
+            d.solid = true;
+            let m = d.material().expect("a solid card");
+            assert_eq!((m.alpha, m.dark()), (1000, dark), "Shell {shell}");
+            let drawn = glass::material_card(170.0, 170.0, &glass::M, &m);
+            assert!(drawn.contains(&format!("fill=\"rgb({g},{g},{g})\" fill-opacity=\"1\"", g = m.grey)), "{drawn}");
+            // The material, once it is on, goes before.
+            d.palette = d.palette.with_popup_material(Some(0.335));
+            assert_eq!(d.material().expect("the material").alpha, 335);
+        }
     }
 
     /// B3 of R-F75: the gallery's previews (not of the material) and the

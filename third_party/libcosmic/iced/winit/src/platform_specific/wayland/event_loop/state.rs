@@ -1083,7 +1083,8 @@ impl SctkState {
         }
         _ = self.corner_radii.remove(&settings.id);
 
-        if let Some(blur) = self.pending_blur.remove(&settings.id) {
+        let asked = self.pending_blur.remove(&settings.id);
+        if let Some(blur) = self.blur_at_open(asked, None) {
             self.apply_blur(settings.id, Some(blur), &wl_surface);
         }
 
@@ -1188,6 +1189,7 @@ impl SctkState {
         } else {
             size.0 = Some(size.0.unwrap_or(1).max(1));
         }
+        let layer_name = namespace.clone();
         let layer_surface = layer_shell.create_layer_surface(
             &self.queue_handle,
             wl_surface.clone(),
@@ -1228,7 +1230,8 @@ impl SctkState {
         }
         _ = self.corner_radii.remove(&id);
 
-        if let Some(blur) = self.pending_blur.remove(&id) {
+        let asked = self.pending_blur.remove(&id);
+        if let Some(blur) = self.blur_at_open(asked, Some(&layer_name)) {
             self.apply_blur(id, Some(blur), &wl_surface);
         }
 
@@ -2238,6 +2241,20 @@ impl SctkState {
             );
         }
         None
+    }
+
+    /// lume: what a surface that opens asks for; nothing where the compositor
+    /// has no such protocol.
+    fn blur_at_open(
+        &self,
+        asked: Option<Vec<Rectangle>>,
+        namespace: Option<&str>,
+    ) -> Option<Vec<Rectangle>> {
+        if asked.is_none() && self.ext_background_effect_manager.is_none() {
+            return None;
+        }
+        use super::super::commands::blur;
+        blur::at_open(blur::without(), asked, namespace)
     }
 
     fn apply_blur(
