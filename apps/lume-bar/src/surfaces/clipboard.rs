@@ -999,7 +999,7 @@ impl Clipboard {
         if !self.items.is_empty() {
             let n = self.items.len();
             let noun = if n == 1 { "item" } else { "items" };
-            row.push(label(format!("{n} {noun}  ·  ↵ copies  ·  ⇧⌦ removes"), 11.0, kind_fg(look)).into());
+            row.push(label(format!("{n} {noun}  ·  Enter copies  ·  Shift+Delete removes"), 11.0, kind_fg(look)).into());
             row.push(widget::Space::new().width(Length::Fill).into());
             let bg = if self.hover_clear { look.hover } else { Color::TRANSPARENT };
             let clear = container(label("Clear All", 11.0, danger(look)))
