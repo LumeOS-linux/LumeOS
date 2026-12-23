@@ -893,6 +893,15 @@ fn told_by_a_line() -> bool {
     *ON
 }
 
+/// What a word on the open island's glass is to have over anything, in the new
+/// look: a little over [`palette::READS`], as its other inks.
+const WORDS: f64 = 4.6;
+
+/// Whether `c` is still seen as a colour, and not as the main ink.
+fn has_hue(c: Color) -> bool {
+    c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b) >= 0.1
+}
+
 /// `p`, of the island's sheet, with its plates as strong as the main ink still
 /// reads on them on one of its cards, which lightens the dark one a little
 /// more; and whether any is weaker than `drawn`. Then what is held is on the
@@ -904,7 +913,7 @@ fn held_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, bool) {
     // `plate` over `under`, with `over` on it.
     let held = |plate: Color, under: Color, over: Color| {
         let reads = |c: Color| {
-            card.iter().all(|g| palette::contrast(fg, palette::atop(over, palette::atop(c, palette::atop(under, *g)))) >= palette::READS)
+            card.iter().all(|g| palette::contrast(fg, palette::atop(over, palette::atop(c, palette::atop(under, *g)))) >= WORDS)
         };
         (0..64).map(|i| part(plate, 1.0 - i as f32 / 64.0)).find(|c| reads(*c)).unwrap_or(part(plate, 1.0 / 64.0))
     };
@@ -921,9 +930,18 @@ fn held_on_cards(mut p: Look, drawn: &palette::ControlColors) -> (Look, bool) {
     for soft in [&mut c.danger_soft, &mut c.success_soft] {
         *soft = held(*soft, clear, c.fill);
     }
+    // The red and the green, on their buttons at rest and under the pointer
+    // (held, they are as at rest); where only the main ink would read there,
+    // they are the symbol's alone (`shell::button`).
+    let reads_on = |ink: Color, soft: Color, veil: Color| {
+        let under: Vec<Color> = card.iter().flat_map(|g| [*g, palette::atop(soft, *g), palette::atop(veil, palette::atop(soft, *g))]).collect();
+        Some(palette::toward(ink, fg, &under, WORDS)).filter(|c| has_hue(*c)).unwrap_or(ink)
+    };
+    let (danger, success) = (reads_on(p.danger, c.danger_soft, c.fill), reads_on(p.success, c.success_soft, c.fill));
     // The track leaves its thumb what it takes to be seen.
     c.track = held(c.track, clear, part(c.thumb, 0.4));
     c.thumb = held(c.thumb, c.track, clear);
+    (p.danger, p.success) = (danger, success);
     (p, tight)
 }
 
@@ -4515,6 +4533,13 @@ mod tests {
                         for plate in [b.rest, b.hover, b.pressed].concat() {
                             reads(b.ink, palette::atop(plate, card), 4.5, &format!("{kind:?}'s label"));
                             reads(b.icon, palette::atop(plate, card), 3.0, &format!("{kind:?}'s symbol"));
+                            if matches!(kind, Kind::Good | Kind::Stop) {
+                                assert!(has_hue(b.icon), "{kind:?}'s symbol, dark {dark}, {opacity}: {:?}", b.icon);
+                                if !dark {
+                                    assert!(has_hue(b.ink), "{kind:?}'s label, {opacity}: {:?}", b.ink);
+                                    reads(b.ink, palette::atop(plate, card), 4.6, &format!("{kind:?}'s label"));
+                                }
+                            }
                         }
                     }
                 }
