@@ -243,8 +243,8 @@ fn card<'a, M: 'a>(content: impl Into<Element<'a, M>>, width: Length, look: &Loo
 /// stays whole: the top goes first.
 fn has_top(width: f32, scale: f32) -> bool {
     // "Temperature", "Fan 5,000 rpm", "CPU", "GPU" and "100 °C"; the dots and
-    // the gaps by them.
-    const LETTERS: f32 = 220.0;
+    // the gaps by them. The letters at 15 px do not fit in 965 (seen).
+    const LETTERS: f32 = 230.0;
     const REST: f32 = 75.0;
     let card = (width - NUMBERS_W - 4.0 * PAD) / 2.0;
     LETTERS * scale + REST <= card - 25.0
@@ -644,8 +644,8 @@ mod tests {
 
     #[test]
     fn the_temperatures_title_keeps_what_is_now() {
-        assert!(has_top(965.0, 1.0) && has_top(920.0, 1.0) && has_top(965.0, 15.0 / 13.0));
-        assert!(!has_top(920.0, 15.0 / 13.0));
+        assert!(has_top(965.0, 1.0) && has_top(920.0, 1.0) && has_top(1100.0, 15.0 / 13.0));
+        assert!(!has_top(920.0, 15.0 / 13.0) && !has_top(965.0, 15.0 / 13.0));
     }
 
     #[test]
