@@ -988,6 +988,39 @@ fn pixel_parity_all_pages_light_and_dark() {
     }
 }
 
+/// In the new look what opens a page takes the focus, from the top down, and
+/// Enter opens it. Today only the pointer does.
+#[test]
+fn generals_rows_open_with_the_keyboard() {
+    use crate::sections::Section::{About, Applications, DateTime, Defaults, Storage};
+    if !widgets::nevoa() {
+        return;
+    }
+    let enter = || {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            modified_key: Key::Named(Named::Enter),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+    let mut b = Bench::new(Section::General);
+    let _ = b.draw();
+    // The sidebar's search.
+    b.focus_next();
+    for row in [About, Storage, DateTime, Applications, Defaults] {
+        b.focus_next();
+        let (msgs, _) = b.send(enter());
+        assert!(
+            msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::General(pages::general::Msg::Open(s))) if *s == row)),
+            "{row:?}: {msgs:?}"
+        );
+    }
+}
+
 #[test]
 fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     let mut b = Bench::new(Section::Applications);
@@ -1003,8 +1036,9 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
     assert!(r0.len() <= 24, "expected bounded virtual window for 200 apps, got {r0:?}");
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
-    // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    for _ in 0..3 {
+    // Focus order: 1. sidebar search, 2. page search, in the new look the link to
+    // Default Apps, then the first app button.
+    for _ in 0..3 + usize::from(widgets::nevoa()) {
         b.focus_next();
     }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {

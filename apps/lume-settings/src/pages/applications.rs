@@ -351,9 +351,7 @@ impl Page {
         let row_h = app_row_h();
         let sub = "Choose which apps open links, files and media";
         let link = widgets::row("Default Apps", Some(sub.into()), chevron(), look);
-        // By the pointer alone, as today: Tab goes from the search to the apps.
-        let link = widgets::hover_bg(widgets::line_least(link, row_h), look.palette.control.fill, lume_ui::tokens::now().group.radius);
-        let link = widget::mouse_area(link).interaction(mouse::Interaction::Pointer).on_press(Msg::GotoDefaults);
+        let link = widgets::line_button(widgets::line_least(link, row_h), widgets::line_corners(0, 1), Some(Msg::GotoDefaults), look);
 
         let count = self.filtered.len();
         let title = if count == 0 { "Installed".to_string() } else { format!("Installed · {count}") };
@@ -373,7 +371,7 @@ impl Page {
         let installed = widget::column::with_children(vec![widgets::group_title_owned(title, look), widgets::card_flush(list, look)])
             .spacing(lume_ui::tokens::now().group.title_gap)
             .padding([0, 0, 8, 0]);
-        page(vec![search, widgets::card_flush(link, look), installed.into()])
+        page(vec![search, widgets::card_lines(vec![link], look), installed.into()])
     }
 
     /// One app, in the new look.
