@@ -3143,9 +3143,9 @@ pub use platform_specific::*;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{core, stamp};
     use core::mouse::Cursor;
-    use core::{Point, mouse};
+    use core::{Point, mouse, window};
 
     /// A window and a layer surface are told of by the same queue.
     #[test]

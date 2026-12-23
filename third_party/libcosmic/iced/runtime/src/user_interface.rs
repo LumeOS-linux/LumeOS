@@ -213,6 +213,232 @@ where
         )
     }
 
+    /// Measured with, never merged: as it was.
+    pub fn update_before(
+        &mut self,
+        events: &[Event],
+        cursor: mouse::Cursor,
+        renderer: &mut Renderer,
+        clipboard: &mut dyn Clipboard,
+        messages: &mut Vec<Message>,
+    ) -> (State, Vec<event::Status>) {
+        let mut outdated = false;
+        let mut redraw_request = window::RedrawRequest::Wait;
+        let mut input_method = InputMethod::Disabled;
+        let mut has_layout_changed = false;
+        let viewport = Rectangle::with_size(self.bounds);
+
+        let mut maybe_overlay = self
+            .root
+            .as_widget_mut()
+            .overlay(
+                &mut self.state,
+                Layout::new(&self.base),
+                renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .map(overlay::Nested::new);
+
+        let (base_cursor, overlay_statuses, overlay_interaction) =
+            if maybe_overlay.is_some() {
+                let bounds = self.bounds;
+
+                let mut overlay = maybe_overlay.as_mut().unwrap();
+                let mut layout = overlay.layout(renderer, bounds);
+                let mut event_statuses = Vec::new();
+
+                for event in events {
+                    let mut shell = Shell::new(messages);
+
+                    overlay.update(
+                        event,
+                        Layout::new(&layout),
+                        cursor,
+                        renderer,
+                        clipboard,
+                        &mut shell,
+                    );
+
+                    event_statuses.push(shell.event_status());
+                    redraw_request = redraw_request.min(shell.redraw_request());
+                    input_method.merge(shell.input_method());
+
+                    if shell.is_layout_invalid() {
+                        drop(maybe_overlay);
+
+                        self.base = self.root.as_widget_mut().layout(
+                            &mut self.state,
+                            renderer,
+                            &layout::Limits::new(Size::ZERO, self.bounds),
+                        );
+
+                        maybe_overlay = self
+                            .root
+                            .as_widget_mut()
+                            .overlay(
+                                &mut self.state,
+                                Layout::new(&self.base),
+                                renderer,
+                                &viewport,
+                                Vector::ZERO,
+                            )
+                            .map(overlay::Nested::new);
+
+                        if maybe_overlay.is_none() {
+                            break;
+                        }
+
+                        overlay = maybe_overlay.as_mut().unwrap();
+
+                        shell.revalidate_layout(|| {
+                            layout = overlay.layout(renderer, bounds);
+                            has_layout_changed = true;
+                        });
+                    }
+
+                    if shell.are_widgets_invalid() {
+                        outdated = true;
+                    }
+                }
+
+                let (base_cursor, interaction) =
+                    if let Some(overlay) = maybe_overlay.as_mut() {
+                        let interaction = cursor
+                            .position()
+                            .map(|cursor_position| {
+                                overlay.mouse_interaction(
+                                    Layout::new(&layout),
+                                    mouse::Cursor::Available(cursor_position),
+                                    renderer,
+                                )
+                            })
+                            .unwrap_or_default();
+
+                        if interaction == mouse::Interaction::None {
+                            (cursor, mouse::Interaction::None)
+                        } else {
+                            (mouse::Cursor::Unavailable, interaction)
+                        }
+                    } else {
+                        (cursor, mouse::Interaction::None)
+                    };
+
+                self.overlay = Some(Overlay {
+                    layout,
+                    interaction,
+                });
+
+                (base_cursor, event_statuses, interaction)
+            } else {
+                (
+                    cursor,
+                    vec![event::Status::Ignored; events.len()],
+                    mouse::Interaction::None,
+                )
+            };
+
+        drop(maybe_overlay);
+
+        let event_statuses = events
+            .iter()
+            .zip(overlay_statuses)
+            .map(|(event, overlay_status)| {
+                if matches!(overlay_status, event::Status::Captured) {
+                    return overlay_status;
+                }
+
+                let mut shell = Shell::new(messages);
+
+                self.root.as_widget_mut().update(
+                    &mut self.state,
+                    event,
+                    Layout::new(&self.base),
+                    base_cursor,
+                    renderer,
+                    clipboard,
+                    &mut shell,
+                    &viewport,
+                );
+
+                if shell.event_status() == event::Status::Captured {
+                    self.overlay = None;
+                }
+
+                redraw_request = redraw_request.min(shell.redraw_request());
+                input_method.merge(shell.input_method());
+
+                shell.revalidate_layout(|| {
+                    has_layout_changed = true;
+
+                    self.base = self.root.as_widget_mut().layout(
+                        &mut self.state,
+                        renderer,
+                        &layout::Limits::new(Size::ZERO, self.bounds),
+                    );
+
+                    if let Some(mut overlay) = self
+                        .root
+                        .as_widget_mut()
+                        .overlay(
+                            &mut self.state,
+                            Layout::new(&self.base),
+                            renderer,
+                            &viewport,
+                            Vector::ZERO,
+                        )
+                        .map(overlay::Nested::new)
+                    {
+                        let layout = overlay.layout(renderer, self.bounds);
+                        let interaction = overlay.mouse_interaction(
+                            Layout::new(&layout),
+                            cursor,
+                            renderer,
+                        );
+
+                        self.overlay = Some(Overlay {
+                            layout,
+                            interaction,
+                        });
+                    }
+                });
+
+                if shell.are_widgets_invalid() {
+                    outdated = true;
+                }
+
+                shell.event_status().merge(overlay_status)
+            })
+            .collect();
+
+        let mouse_interaction =
+            if overlay_interaction == mouse::Interaction::None {
+                self.root.as_widget().mouse_interaction(
+                    &self.state,
+                    Layout::new(&self.base),
+                    base_cursor,
+                    &viewport,
+                    renderer,
+                )
+            } else {
+                overlay_interaction
+            };
+
+        (
+            if outdated {
+                State::Outdated
+            } else {
+                State::Updated {
+                    mouse_interaction,
+                    redraw_request,
+                    input_method,
+                    has_layout_changed,
+                }
+            },
+            event_statuses,
+        )
+    }
+
     /// lume: as [`UserInterface::update`], with where the pointer was at each
     /// of the `events`. A program that was busy finds several of them at once,
     /// and a click is of what was under the pointer then, not of what is under
