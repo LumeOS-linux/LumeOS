@@ -898,11 +898,11 @@ on_close = { dark = "fg", light = "fg" }
 # dims the window under a dialog.
 [palette.sheet]
 solid = { dark = [0.086, 0.094, 0.118], light = [0.965, 0.973, 0.988] }
-line = { dark = { over = "card", with = "white", amount = 0.095 }, light = { over = "card", with = "black", amount = 0.12 } }
+line = { dark = { color = "white", alpha = 0.095 }, light = { color = "black", alpha = 0.12 } }
 shadow = { dark = { color = "black", alpha = 0.34 }, light = { color = [0.05, 0.08, 0.14], alpha = 0.24 } }
 contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
-card = { dark = { color = "fg", alpha = 0.055 }, light = { color = "fg", alpha = 0.035 } }
-card_solid = { dark = { color = "fg", alpha = 0.055 }, light = { color = "fg", alpha = 0.035 } }
+card = { dark = { color = "ink-dark", alpha = 0.055 }, light = { color = "ink-light", alpha = 0.035 } }
+card_solid = { dark = { color = "ink-dark", alpha = 0.055 }, light = { color = "ink-light", alpha = 0.035 } }
 card_shadow = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
 card_contact = { dark = { color = "black", alpha = 0.0 }, light = { color = "black", alpha = 0.0 } }
 scrim = { dark = { color = "black", alpha = 0.28 }, light = { color = "black", alpha = 0.28 } }
@@ -1172,7 +1172,7 @@ rule = { dark = { color = "#F5F7FC", alpha = 0.16 }, light = { color = "#12151C"
 ws_shadow = { dark = { color = "black", alpha = 0.20 }, light = { color = "black", alpha = 0.0 } }
 
 [nevoa.palette.avatar]
-own = { dark = "fg", light = "fg" }
+own = { dark = "#F4F4F2", light = "#1A1B1E" }
 other = { dark = "#2F6FA8", light = "#2F6FA8" }
 on_own = { dark = "#1B1C20", light = "#F8F8F6" }
 

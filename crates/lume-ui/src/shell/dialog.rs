@@ -148,7 +148,7 @@ impl<'a, M: Clone + 'static> Notice<'a, M> {
 
     pub fn view(self) -> Element<'a, M> {
         let (t, p) = (&tokens::now().dialog, self.palette);
-        let said = text::body(self.text).class(cosmic::style::Text::Color(p.fg)).width(Length::Fill);
+        let said = text::text(self.text, Style::Body).class(cosmic::style::Text::Color(p.fg)).width(Length::Fill);
         let row = widget::row::with_capacity(3 + self.actions.len()).spacing(t.button_gap).align_y(Alignment::Center);
         // At least as tall as the token says: an unseen strut beside it.
         let strut = widget::Space::new().width(0).height(t.notice_min_h - 2.0 * t.notice_pad[0]);
