@@ -422,6 +422,20 @@ fn a_double_click_on_the_dock_leaves_it_open() {
         }
     }
 
+    // The same when the first half is what started it: the Dock is still under
+    // the pointer. Only the Dock's, and only that once.
+    for (after, by_bar, stays) in [(0, true, true), (300, true, true), (440, true, true), (460, true, false), (300, false, false)] {
+        let mut b = Bench::new(Some("tiny-skia"));
+        b.settle();
+        let _ = b.app.finish_hide();
+        b.app.open_at_boot = true;
+        let _ = b.app.update(Message::BackendConnected);
+        b.app.window_drawn = true;
+        let t0 = b.app.shown_at.expect("open");
+        let _ = b.app.update(ask(t0 + ms(after), by_bar));
+        assert_eq!(b.app.closed.is_none(), stays, "started, {after} ms, by the bar: {by_bar}");
+    }
+
     // A press on the empty space.
     let dock = Point::new(W * 0.41, H - 34.0);
     let near = Point::new(dock.x + 3.0, dock.y - 2.0);
@@ -497,6 +511,7 @@ fn a_click_is_what_was_pressed_however_it_comes() {
         let mut moved = kept.clone();
         let item = moved[0].remove(folder);
         moved[0].insert(if folder < app { app - 1 } else { app }, item);
+        assert_ne!(moved, kept);
         let nudged = (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1);
         for (from, to, order) in [(on, off, &moved), (off, on, &kept), (on, nudged, &kept)] {
             let (mut b, _) = a_bench_with_a_folder();
@@ -592,6 +607,33 @@ fn tab_stays_out_of_what_a_card_covers() {
             assert_eq!(reached, open.is_none(), "{what}, {before} Tabs before it");
         }
     }
+}
+
+/// The arrows go along the menu once Tab is in it, and never along the grid
+/// behind a card.
+#[test]
+fn the_keyboard_is_the_menus_while_it_is_open() {
+    use keyboard::key::Named;
+    let arrows = [Named::ArrowDown, Named::ArrowRight, Named::End, Named::PageDown];
+    let mut b = Bench::new(Some("tiny-skia"));
+    b.settle();
+    let _ = b.app.update(Message::OpenAppContextMenu { app_id: "test.app3".into(), in_folder: None });
+    let (chosen, page) = (b.app.selected, b.app.pager.page());
+    b.deaf = true;
+    for arrow in arrows {
+        b.key(keyboard::Key::Named(arrow));
+    }
+    assert_eq!((b.app.selected, b.app.pager.page()), (chosen, page), "behind the menu");
+    if !nevoa::is_on() {
+        return;
+    }
+    let run = |sent: &[Message]| sent.iter().find_map(|m| if let Message::RunContextAction(of) = m { Some(format!("{of:?}")) } else { None });
+    let of: Vec<String> = b.app.context_menu.as_ref().expect("a menu").entries.iter().map(|e| format!("{:?}", e.action)).collect();
+    b.tab();
+    assert_eq!(run(&b.key(enter())), Some(of[0].clone()));
+    b.key(keyboard::Key::Named(Named::ArrowDown));
+    assert_eq!(run(&b.key(enter())), Some(of[1].clone()));
+    assert_eq!((b.app.selected, b.app.pager.page()), (chosen, page), "with the focus in the menu");
 }
 
 /// The log's reason is that of the way out taken, and only the first one's.

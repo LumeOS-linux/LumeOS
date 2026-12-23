@@ -211,6 +211,11 @@ impl Skin {
         if self.drawn { 5 } else { 4 }
     }
 
+    /// A word of the grid: today's, or the drawn one, with a capital as in every other label.
+    pub fn word(&self, today: &'static str, drawn: &'static str) -> &'static str {
+        if self.drawn { drawn } else { today }
+    }
+
     /// What an empty box, a row's name or its size says.
     pub fn say<'a>(&self, s: impl Into<std::borrow::Cow<'a, str>> + 'a, small: bool, ink: Color) -> lume_ui::text::Text<'a> {
         let style = if small { Style::Footnote } else { Style::Callout };
@@ -302,6 +307,13 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_the_drawn_words_start_with_a_capital() {
+        for (_, today, drawn) in skins() {
+            assert_eq!([today, drawn].map(|s| s.word("special", "Special")), ["special", "Special"]);
         }
     }
 
