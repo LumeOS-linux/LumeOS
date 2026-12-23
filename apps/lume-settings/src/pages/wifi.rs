@@ -411,6 +411,9 @@ impl Page {
                 self.connect_gen = self.connect_gen.wrapping_add(1);
                 let generation = self.connect_gen;
                 return Task::future(async move {
+                    if wifi_connect::needs_password(&ssid).await {
+                        return Msg::ConnectDone { generation, ssid, used_password: false, ok: false };
+                    }
                     let ssid_run = ssid.clone();
                     let ok = tokio::task::spawn_blocking(move || wifi::connect(&ssid_run)).await.unwrap_or(false);
                     Msg::ConnectDone { generation, ssid, used_password: false, ok }
