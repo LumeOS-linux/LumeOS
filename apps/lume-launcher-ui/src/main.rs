@@ -1900,6 +1900,10 @@ impl Application for Launcher {
                     })
                     .collect();
                 self.rows = resp;
+                // What was open was of a row of the ones before.
+                if self.popover == Popover::Actions {
+                    self.popover = Popover::None;
+                }
                 self.selected = 0;
                 self.hovered = None;
                 self.reset_scroll();
@@ -1992,7 +1996,7 @@ impl Application for Launcher {
                 widget::text_input::focus(INPUT_ID.clone())
             }
             Message::TogglePopover(pop) => {
-                if self.popover == pop {
+                if self.popover == pop || (pop == Popover::Actions && !self.has_target()) {
                     self.popover = Popover::None;
                 } else {
                     self.popover = pop;
@@ -2571,29 +2575,33 @@ impl Application for Launcher {
         } else {
             Message::Activate(self.selected)
         };
+        // With nothing found there is nothing to open, nor to do with it.
+        let has_target = self.has_target();
+        let off = |c: Color| if has_target { c } else { Color { a: c.a * lume_ui::tokens::now().control.disabled, ..c } };
+        let press = |msg: Message| if has_target { msg } else { Message::Nop };
 
         let action_row = row![
             mouse_area(
                 row![
                     lume_ui::text::styled(primary_label, lume_ui::text::Style::Callout, true)
-                        .class(cosmic::style::Text::Color(look.fg)),
+                        .class(cosmic::style::Text::Color(off(look.fg))),
                     keycap(ENTER, 20.0, look),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .interaction(mouse::Interaction::Pointer)
-            .on_press(primary_msg),
+            .on_press(press(primary_msg)),
             mouse_area(
                 row![
-                    lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(look.kbd_fg)),
+                    lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(off(look.kbd_fg))),
                     keycap("Ctrl+K", 20.0, look),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             )
             .interaction(mouse::Interaction::Pointer)
-            .on_press(Message::TogglePopover(Popover::Actions)),
+            .on_press(press(Message::TogglePopover(Popover::Actions))),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -2874,7 +2882,20 @@ impl Launcher {
         }
     }
 
+    /// Whether Enter, and the actions, have something to act on.
+    fn has_target(&self) -> bool {
+        self.calc_val.is_some() || self.rows.rows.get(self.selected).is_some()
+    }
+
     fn context_actions(&self) -> Vec<ActionEntry> {
+        if let Some(val) = &self.calc_val {
+            return vec![ActionEntry {
+                label: "Copy Result",
+                key: Some(ENTER),
+                danger: false,
+                kind: ActionKind::CopyValue(val.clone()),
+            }];
+        }
         let Some(r) = self.rows.rows.get(self.selected) else {
             return Vec::new();
         };
@@ -3594,12 +3615,11 @@ impl Launcher {
     }
 
     fn actions_popover(&self, look: Look) -> Element<'_, Message> {
-        let title = self
-            .rows
-            .rows
-            .get(self.selected)
-            .map(|r| r.name.as_str())
-            .unwrap_or("Actions");
+        let title = match self.rows.rows.get(self.selected) {
+            _ if self.calc_val.is_some() => "Calculator",
+            Some(r) => r.name.as_str(),
+            None => "Actions",
+        };
         let actions = self.context_actions();
         let mut rows_col = column![].spacing(2);
         for (idx, act) in actions.into_iter().enumerate() {
@@ -4372,6 +4392,27 @@ mod tests {
         let mut app = launcher_of(Mode::Files, Vec::new());
         let _ = app.update(Message::Key(keyboard::Key::Character("1".into()), keyboard::Modifiers::ALT, event::Status::Ignored));
         assert_eq!(app.mode, Mode::Apps);
+    }
+
+    #[test]
+    fn the_actions_open_only_with_something_to_act_on() {
+        let mut app = launcher_of(Mode::Files, Vec::new());
+        let _ = app.update(Message::TogglePopover(Popover::Actions));
+        assert_eq!(app.popover, Popover::None);
+        let _ = app.update(Message::TogglePopover(Popover::Modes));
+        assert_eq!(app.popover, Popover::Modes);
+
+        // A sum has its own, whatever was found besides.
+        app.set_query("2*3".into());
+        let _ = app.update(Message::TogglePopover(Popover::Actions));
+        assert_eq!(app.popover, Popover::Actions);
+        let actions = app.context_actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!((actions[0].label, actions[0].kind.clone()), ("Copy Result", ActionKind::CopyValue("6".into())));
+
+        // They were for a row that may no longer be the one that is chosen.
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, ..Response::default() })));
+        assert_eq!(app.popover, Popover::None);
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
