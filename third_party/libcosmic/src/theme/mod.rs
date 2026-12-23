@@ -6,6 +6,7 @@
 pub mod glass_menus;
 #[cfg(xdg_portal)]
 pub mod portal;
+pub mod scroller;
 pub mod style;
 
 use ::iced::Alignment;

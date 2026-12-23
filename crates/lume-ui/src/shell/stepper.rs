@@ -14,7 +14,8 @@ use cosmic::Element;
 
 use crate::palette::{self, Palette};
 use crate::relief::{Relief, relief};
-use crate::shell::button;
+use crate::shell::fit::at_least;
+use crate::shell::{button, focus};
 use crate::text::{self, Style};
 use crate::tokens::{self, Set, color};
 
@@ -176,16 +177,10 @@ impl<'a, M: Clone + 'static> Stepper<'a, M> {
             .size(Pixels(text::px(t.text)))
             .wrapping(Wrapping::None)
             .class(cosmic::style::Text::Color(look.ink));
-        // At least as wide as the token says: an unseen strut under it.
-        let value = widget::column::with_children(vec![
-            widget::Space::new().width(t.value_min_w).height(0).into(),
-            container(value).center_y(t.button).into(),
-        ])
-        .align_x(Alignment::Center);
-        let value = container(value).padding([0.0, t.value_pad_x]);
+        let value = container(at_least(t.value_min_w, value)).center_y(t.button).padding([0.0, t.value_pad_x]);
 
         let mut parts: Vec<Element<'a, M>> =
-            vec![step_button(MINUS_SVG, dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, inc_msg, look, p, set)];
+            vec![step_button(MINUS_SVG, "Decrease", dec_msg, look, p, set), value.into(), step_button(PLUS_SVG, "Increase", inc_msg, look, p, set)];
         if !nevoa {
             for at in [2, 1] {
                 parts.insert(at, container(widget::Space::new().width(1).height(t.divider_h)).class(filled(look.divider)).into());
@@ -226,6 +221,7 @@ fn value_font(set: &Set) -> cosmic::iced::Font {
 
 fn step_button<'a, M: Clone + 'static>(
     glyph: &'static [u8],
+    name: &'static str,
     on_press: Option<M>,
     look: Look,
     p: Palette,
@@ -234,15 +230,12 @@ fn step_button<'a, M: Clone + 'static>(
     let t = &set.stepper;
     let ink = if on_press.is_some() { look.sign } else { look.sign_off };
 
-    let make_style = move |bg: Option<Color>, focused: bool| {
+    let make_style = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
         s.border_radius = t.button_radius.into();
         s.icon_color = Some(ink);
         s.text_color = Some(ink);
-        if focused && set.nevoa() {
-            button::ring(&mut s, set, &p);
-        }
         s
     };
 
@@ -251,18 +244,18 @@ fn step_button<'a, M: Clone + 'static>(
         .height(t.sign)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(ink) })));
 
-    widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
+    let button = widget::button::custom(container(icon).center_x(Length::Fill).center_y(Length::Fill))
         .width(t.button)
         .height(t.button)
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |focused, _| make_style(None, focused)),
-            disabled: Box::new(move |_| make_style(None, false)),
-            hovered: Box::new(move |focused, _| make_style(Some(look.hover), focused)),
-            pressed: Box::new(move |focused, _| make_style(Some(look.pressed), focused)),
+            active: Box::new(move |_, _| make_style(None)),
+            disabled: Box::new(move |_| make_style(None)),
+            hovered: Box::new(move |_, _| make_style(Some(look.hover))),
+            pressed: Box::new(move |_, _| make_style(Some(look.pressed))),
         })
-        .on_press_maybe(on_press)
-        .into()
+        .on_press_maybe(on_press);
+    focus::ring(focus::called(button, name.into()), t.button_radius, &p).inside().into()
 }
 
 fn quantize(v: f32, decimals: usize) -> f32 {

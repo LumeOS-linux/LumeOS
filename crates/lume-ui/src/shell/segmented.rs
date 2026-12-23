@@ -11,7 +11,7 @@ use lume_tokens::Set;
 
 use crate::palette::{self, Palette};
 use crate::relief::relief;
-use crate::shell::button;
+use crate::shell::{button, stop};
 use crate::text::{self, Style};
 use crate::tokens;
 
@@ -166,15 +166,17 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
                     pressed: Box::new(move |focused, _| style(d.ink, focused)),
                 })
                 .on_press_maybe(enabled.then_some(message));
-            if active && enabled {
+            let item: Element<'a, M> = if active && enabled {
                 let lifted = crate::relief::Relief { shadows: d.shadows, ..button::lifted(set, &p) };
                 relief(item, lifted, m.thumb_radius).into()
             } else {
                 item.into()
-            }
+            };
+            // Its neighbours are nearer than a ring round it.
+            stop::chosen(crate::shell::focus::ring(item, m.thumb_radius, &p).inside().marked(marked), active)
         });
         let row = widget::row::with_children(items.collect::<Vec<Element<'a, M>>>()).spacing(t.gap).align_y(Alignment::Center);
-        container(row)
+        container(stop::along(row, stop::Along::Columns, &p))
             .padding(t.inset)
             .height(m.height)
             .width(if self.fill { Length::Fill } else { Length::Shrink })

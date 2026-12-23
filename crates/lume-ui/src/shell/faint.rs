@@ -53,4 +53,9 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Faint<'_, M> {
         let style = renderer::Style { text_color: style.icon_color, ..*style };
         self.0.as_widget().draw(&tree.children[0], renderer, theme, &style, layout, cursor, viewport);
     }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.0.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
 }

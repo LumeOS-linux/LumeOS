@@ -148,6 +148,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Lift<'_, M> {
     fn drag_destinations(&self, tree: &Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, dnd_rectangles: &mut DndDestinationRectangles) {
         self.content.as_widget().drag_destinations(&tree.children[0], layout, renderer, dnd_rectangles);
     }
+
+    #[cfg(feature = "a11y")]
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> cosmic::iced_accessibility::A11yTree {
+        self.content.as_widget().a11y_nodes(layout, &tree.children[0], cursor)
+    }
 }
 
 impl<'a, M: 'a> From<Lift<'a, M>> for Element<'a, M> {
