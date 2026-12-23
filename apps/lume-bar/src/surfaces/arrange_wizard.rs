@@ -30,7 +30,6 @@ use lume_shell_core::monitor_solver::MonitorBox;
 use lume_shell_core::monitors::{self, Monitor, Spec};
 use lume_shell_core::{display_profiles, lidswitch, monitor_heuristics, monitor_solver};
 
-use lume_ui::relief::relief;
 use lume_ui::shell::button::{self, button};
 use lume_ui::shell::focus;
 use lume_ui::shell::sheet::{card, sheet};
@@ -522,28 +521,28 @@ fn actions_row<'a>(actions: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
 
 /// The button of a direction, a control as tall as the display it is around.
 fn direction<'a>(dir: Direction, p: Look) -> Element<'a, Msg> {
-    let (set, c) = (tokens::now(), p.control);
-    let radius = set.sheet.card_radius;
+    let c = p.control;
+    let radius = tokens::now().sheet.card_radius;
     let content = widget::column::with_children(vec![
         said(dir.arrow(), Style::Title2, true, p.fg),
         said(dir.label(), Style::Callout, false, p.fg),
     ]);
-    let plate = move |fill: Option<Color>| {
+    let plate = move |fill: Color| {
         let mut s = widget::button::Style::new();
-        s.background = fill.map(Background::Color);
+        s.background = Some(Background::Color(fill));
         s.border_radius = radius.into();
         s
     };
     let press = widget::button::custom(container(content.spacing(2).align_x(Alignment::Center)).center_x(104.0).center_y(64.0))
         .padding(0)
         .class(cosmic::style::Button::Custom {
-            active: Box::new(move |_, _| plate(None)),
-            disabled: Box::new(move |_| plate(None)),
-            hovered: Box::new(move |_, _| plate(Some(c.hover))),
-            pressed: Box::new(move |_, _| plate(Some(c.pressed))),
+            active: Box::new(move |_, _| plate(c.base)),
+            disabled: Box::new(move |_| plate(c.base)),
+            hovered: Box::new(move |_, _| plate(c.hover)),
+            pressed: Box::new(move |_, _| plate(c.pressed)),
         })
         .on_press(Msg::PickDirection(dir));
-    relief(focus::ring(press, radius, &p), button::raised(set, &p, [c.top, c.base]), radius).into()
+    focus::ring(press, radius, &p).into()
 }
 
 impl Overlay for ArrangeWizard {

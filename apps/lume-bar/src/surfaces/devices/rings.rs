@@ -170,16 +170,17 @@ pub fn ring_strip<'a>(
 }
 
 /// The new look's strip: each device's symbol, its percentage and a short
-/// bar, the one shown on a soft tile.
+/// bar, the one shown on the plate of what is chosen.
 pub fn level_strip<'a>(look: &Look, tabs: &[TabInfo], current: Option<&TabId>, card_width: f32) -> Element<'a, Msg> {
     let n = tabs.len().max(1) as f32;
     let tab_w = ((card_width - 20.0 - 6.0 * (n - 1.0)) / n).clamp(32.0, 64.0);
     let radius = look::row_radius();
-    let (chosen, under) = (look.control.fill, look.control.fill_2);
+    let c = look.control;
 
     let tile = |tab: &TabInfo| {
         let on = current == Some(&tab.id);
-        let ink = if tab.live { look.fg } else { look.fg_subtle };
+        let (rest, lit, held) = if on { (Some(c.row_on), c.row_on_hover, c.row_on_pressed) } else { (None, c.fill, c.pressed) };
+        let ink = if tab.live { look.fg } else { look.subtle_on(held) };
         let said = match tab.level {
             0.. => format!("{}%", tab.level),
             _ if tab.live => "—".into(),
@@ -203,14 +204,13 @@ pub fn level_strip<'a>(look: &Look, tabs: &[TabInfo], current: Option<&TabId>, c
             s.border_radius = radius.into();
             s
         };
-        let rest = on.then_some(chosen);
         widget::button::custom(container(content).padding(Padding { top: 7.0, ..Padding::ZERO }).height(76).center_x(tab_w))
             .padding(0)
             .class(cosmic::style::Button::Custom {
                 active: Box::new(move |_, _| plate(rest)),
                 disabled: Box::new(move |_| plate(rest)),
-                hovered: Box::new(move |_, _| plate(Some(if on { under } else { chosen }))),
-                pressed: Box::new(move |_, _| plate(Some(under))),
+                hovered: Box::new(move |_, _| plate(Some(lit))),
+                pressed: Box::new(move |_, _| plate(Some(held))),
             })
             .on_press(Msg::Select(tab.id.clone()))
             .into()
