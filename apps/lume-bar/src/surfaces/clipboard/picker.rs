@@ -9,15 +9,11 @@ use cosmic::iced::widget::text::LineHeight;
 use cosmic::iced::{Color, Font, font::Weight};
 use cosmic::widget::text_input::Appearance;
 use cosmic::widget::{self, icon};
+use lume_ui::palette::Place;
 use lume_ui::tokens;
 
+use crate::surfaces::kit::nevoa;
 use crate::{Look, symbols};
-
-/// Whether these surfaces are drawn in the new look. The one place that they
-/// ask, and it goes with the old one.
-pub fn nevoa() -> bool {
-    tokens::now().nevoa()
-}
 
 /// What a list's plates and lines are, in the look in use.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,11 +28,12 @@ pub struct Skin {
     pub mat_edge: Color,
     /// Between two parts, and around a row's tile.
     pub line: Color,
+    pub tile: Color,
     pub tile_edge: Color,
     /// The corners: a row's plate, its tile, a picture, an emoji's cell, a
     /// category's plate, a small round button's.
     pub row: f32,
-    pub tile: f32,
+    pub tile_radius: f32,
     pub picture: f32,
     pub cell: f32,
     pub tab: f32,
@@ -54,9 +51,10 @@ impl Skin {
                 mat: c.fill,
                 mat_edge: c.line,
                 line: c.line,
+                tile: if look.place == Place::Solid { look.sheet.card_solid } else { look.sheet.card },
                 tile_edge: c.line,
                 row: t.radius,
-                tile: t.radius,
+                tile_radius: t.radius,
                 picture: t.radius,
                 cell: t.radius,
                 tab: t.radius,
@@ -74,9 +72,10 @@ impl Skin {
             mat: veil(0.05, 0.035),
             mat_edge: veil(0.10, 0.08),
             line: look.card.divider,
+            tile: look.plate,
             tile_edge: look.card.edge,
             row: 11.0,
-            tile: 7.0,
+            tile_radius: 7.0,
             picture: 10.0,
             cell: 8.0,
             tab: 14.0,
@@ -202,8 +201,8 @@ mod tests {
             let ink = if dark { 1.0 } else { 0.0 };
             let a = if dark { [0.14, 0.07, 0.05, 0.10] } else { [0.075, 0.035, 0.035, 0.08] };
             assert_eq!([s.selection, s.hover, s.mat, s.mat_edge], a.map(|a| Color::from_rgba(ink, ink, ink, a)));
-            assert_eq!([s.row, s.tile, s.picture, s.cell, s.tab, s.button], [11.0, 7.0, 10.0, 8.0, 14.0, 13.0]);
-            assert_eq!((s.line, s.tile_edge), (look.card.divider, look.card.edge));
+            assert_eq!([s.row, s.tile_radius, s.picture, s.cell, s.tab, s.button], [11.0, 7.0, 10.0, 8.0, 14.0, 13.0]);
+            assert_eq!((s.line, s.tile, s.tile_edge), (look.card.divider, look.plate, look.card.edge));
         }
     }
 

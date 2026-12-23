@@ -25,8 +25,8 @@ use lume_ui::virtual_list;
 use serde::{Deserialize, Serialize};
 
 use self::data::{CATEGORIES, EMOJIS};
-use super::clipboard::picker::{Skin, Slide, font, kind_fg, label, line_px, nevoa, search_style};
-use super::kit;
+use super::clipboard::picker::{Skin, Slide, font, kind_fg, label, line_px, search_style};
+use super::kit::{self, nevoa};
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::Look;
 
@@ -352,9 +352,8 @@ impl Emoji {
             .on_input(Msg::Query)
             .on_submit(|_| Msg::Activate(None))
             .on_tab(Msg::Move(1))
-            .leading_icon(
-                container(kit::icon("search", 14.0, look.fg_subtle)).padding(Padding { right: 7.0, ..Padding::ZERO }).into(),
-            )
+            // The input leaves its own gap after it.
+            .leading_icon(kit::icon("search", 14.0, look.fg_subtle))
             .width(Length::Fill);
         lume_ui::shell::field::field(input, false, *look).into()
     }

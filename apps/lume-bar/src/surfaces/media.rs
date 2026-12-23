@@ -24,7 +24,8 @@ use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_shell_core::media::{self, Command, Loop, Player};
 use lume_ui::{anim, palette};
 
-use super::clipboard::picker::{Skin, nevoa};
+use super::clipboard::picker::Skin;
+use super::kit::nevoa;
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::{F7_SCALE, Look, symbols};
 

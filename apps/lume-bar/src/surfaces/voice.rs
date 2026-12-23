@@ -33,8 +33,8 @@ use lume_ui::palette;
 use lume_ui::shell::button::{Kind, Size, button};
 use lume_ui::text::Style;
 
-use super::clipboard::picker::{Skin, nevoa, symbol};
-use super::kit;
+use super::clipboard::picker::{Skin, symbol};
+use super::kit::{self, nevoa};
 use super::{Cx, Placement, Screen, Shared, Surface, run};
 use crate::{F7_SCALE, Look};
 

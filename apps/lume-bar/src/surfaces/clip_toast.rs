@@ -33,7 +33,7 @@ use lume_ui::anim::{self, ease};
 use lume_ui::palette;
 
 use super::bluetooth::{SPINNER_SPOKES, SPINNER_TICK, spinner_svg};
-use super::clipboard::picker::nevoa;
+use super::kit::nevoa;
 use super::volume_osd::focused;
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared, kit};
 use crate::Look;

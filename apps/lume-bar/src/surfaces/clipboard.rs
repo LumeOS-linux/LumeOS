@@ -35,8 +35,8 @@ use lume_ui::shell::row::hover_gate;
 use lume_ui::text::Style;
 use lume_ui::virtual_list;
 
-use self::picker::{Skin, Slide, danger, kind_fg, label, line_px, nevoa, search_style};
-use super::kit;
+use self::picker::{Skin, Slide, danger, kind_fg, label, line_px, search_style};
+use super::kit::{self, nevoa};
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::Look;
 
@@ -838,15 +838,14 @@ impl Clipboard {
                 .width(26)
                 .height(26)
                 .content_fit(ContentFit::Cover)
-                .border_radius([skin.tile; 4])
+                .border_radius([skin.tile_radius; 4])
                 .into(),
             None => container(kit::icon(info.icon, 15.0, look.accent)).center(26).into(),
         };
-        let plate = look.plate;
         let tile = container(tile_inner).width(26).height(26).class(cosmic::style::Container::Custom(Box::new(move |_| {
             container::Style {
-                background: Some(Background::Color(plate)),
-                border: Border { radius: skin.tile.into(), width: 1.0, color: skin.tile_edge },
+                background: Some(Background::Color(skin.tile)),
+                border: Border { radius: skin.tile_radius.into(), width: 1.0, color: skin.tile_edge },
                 ..Default::default()
             }
         })));
