@@ -1815,7 +1815,7 @@ fn what_is_in_a_card_begins_where_it_asks() {
         }
         (x, whole.bounds().width - x - node.bounds().width)
     };
-    for pad in [2.0, 14.0, 20.0] {
+    for pad in [2.0_f32, 14.0, 20.0] {
         let room = if crate::widgets::nevoa() { pad.max(crate::widgets::card_pad_h()) } else { pad };
         let (left, right) = sides(pad);
         assert!((left - room).abs() < 0.1 && (right - room).abs() < 0.1, "{pad}: {left} and {right}, not {room}");
