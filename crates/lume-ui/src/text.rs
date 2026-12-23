@@ -340,6 +340,16 @@ pub fn mono<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style) -> Text<'a> {
     build(s, style, style.font_mono())
 }
 
+/// The theme's monospace, for what is read or typed digit by digit.
+pub fn code_font(weight: Weight) -> Font {
+    Font { weight, ..cosmic::font::mono() }
+}
+
+/// A code or a password in [`code_font`], in `style`, emphasized or not.
+pub fn code<'a>(s: impl Into<Cow<'a, str>> + 'a, style: Style, emphasized: bool) -> Text<'a> {
+    build(s, style, code_font(if emphasized { style.emphasized_weight() } else { style.weight() }))
+}
+
 macro_rules! styles {
     ($($name:ident => $style:ident),* $(,)?) => {$(
         #[doc = concat!("`s` in [`Style::", stringify!($style), "`].")]

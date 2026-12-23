@@ -1315,6 +1315,26 @@ impl Page {
 
     // ─── Modals ──────────────────────────────────────────────────────────────
 
+    /// A sheet of the page as it is asked for, for a picture of it.
+    #[cfg(test)]
+    pub(crate) fn stage(&mut self, which: &str) {
+        self.modal = match which {
+            "parear" => Some(ModalKind::PairDevice),
+            "pasta" => Some(ModalKind::AddFolder),
+            _ => None,
+        };
+        self.connect.pairing_pin = "123 456".into();
+        self.secret_allowed = true;
+    }
+
+    fn relay_hint(&self) -> String {
+        if self.connect.relay_url.is_empty() {
+            "Local network / Tailscale discovery active".to_string()
+        } else {
+            format!("Relay: {}", self.connect.relay_url)
+        }
+    }
+
     fn pair_modal<'a>(&'a self, look: &Look) -> Element<'a, Msg> {
         let pin = if self.connect.pairing_pin.trim().is_empty() {
             "482910"
@@ -1348,6 +1368,10 @@ impl Page {
             }
         })));
 
+        if widgets::nevoa() {
+            return self.pair_sheet(formatted_pin, qr_plate.into(), look);
+        }
+
         let pin_bg = if look.dark {
             Color::from_rgba(1.0, 1.0, 1.0, 0.07)
         } else {
@@ -1369,11 +1393,7 @@ impl Page {
             }
         })));
 
-        let relay_hint = if self.connect.relay_url.is_empty() {
-            "Local network / Tailscale discovery active".to_string()
-        } else {
-            format!("Relay: {}", self.connect.relay_url)
-        };
+        let relay_hint = self.relay_hint();
 
         let col = widget::column::with_children(vec![
             text::<Msg>("Pair New Device", 16.0, look.fg, Weight::Bold)
@@ -1434,6 +1454,10 @@ impl Page {
             look,
         );
 
+        if widgets::nevoa() {
+            return self.folder_sheet(label_field.into(), path_field.into(), can_submit, look);
+        }
+
         let form = widget::column::with_children(vec![
             widget::column::with_children(vec![
                 text::<Msg>("Label", 12.0, look.fg_subtle, Weight::Medium).into(),
@@ -1490,6 +1514,50 @@ impl Page {
         .width(Length::Fill);
 
         dialog_frame(col.into(), 384.0, Msg::CloseModal, self.modal_progress(), look)
+    }
+}
+
+impl Page {
+    fn pair_sheet<'a>(&'a self, pin: String, code: Element<'a, Msg>, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::Kind;
+        let pin = lume_ui::text::code(pin, lume_ui::text::Style::Title1, true).class(cosmic::style::Text::Color(look.fg));
+        let shown = widget::column::with_children(vec![
+            code,
+            pin.into(),
+            widgets::styled::<Msg>(self.relay_hint(), lume_ui::text::Style::Subheadline, false, look.fg_subtle).into(),
+        ])
+        .spacing(10)
+        .align_x(Alignment::Center);
+        let body = widget::column::with_children(vec![
+            widgets::sheet_says("Scan this QR code in Lume Connect on your phone or enter the 6-digit PIN.", look),
+            widget::container(shown).center_x(Length::Fill).into(),
+            widgets::sheet_says("1. Open Lume Connect on your peer device\n2. Tap Pair Device and scan the code or type the PIN", look),
+        ])
+        .spacing(14);
+        let ask = widgets::question(crate::sections::Section::Devices, "Pair New Device", body, look)
+            .action(widgets::sheet_button("Done", Kind::Primary, Some(Msg::CloseModal), look));
+        widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
+    }
+
+    fn folder_sheet<'a>(&'a self, label: Element<'a, Msg>, path: Element<'a, Msg>, can_add: bool, look: &Look) -> Element<'a, Msg> {
+        use lume_ui::shell::button::Kind;
+        let direction = widget::row::with_children(vec![
+            widgets::styled::<Msg>("Sync Direction", lume_ui::text::Style::Body, false, look.fg).width(Length::Fill).into(),
+            select(SYNC_DIRECTION_LABELS, Some(self.folder_mode_idx), Msg::FolderModePick, look),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+        let form = widget::column::with_children(vec![
+            widgets::sheet_says("Register a local directory in Syncthing and share it with connected peers.", look),
+            widgets::sheet_field("Label", label, look),
+            widgets::sheet_field("Local Path", path, look),
+            direction.into(),
+        ])
+        .spacing(12);
+        let ask = widgets::question(crate::sections::Section::Devices, "Add Synced Folder", form, look)
+            .action(widgets::sheet_button("Cancel", Kind::Neutral, Some(Msg::CloseModal), look))
+            .action(widgets::sheet_button("Add & Share", Kind::Primary, can_add.then_some(Msg::SubmitAddFolder), look));
+        widgets::sheet(ask, Some(Msg::CloseModal), self.modal_progress(), look)
     }
 }
 
