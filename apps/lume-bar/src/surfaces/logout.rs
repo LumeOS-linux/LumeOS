@@ -391,7 +391,11 @@ impl LogOut {
         if worse(&unsaved, &self.unsaved) {
             self.worse_at = Some(now);
         }
-        self.was_unsaved |= !unsaved.is_empty();
+        if unsaved.is_empty() {
+            self.again = 0;
+        } else {
+            self.was_unsaved = true;
+        }
         self.unsaved = unsaved;
     }
 
@@ -415,8 +419,12 @@ impl LogOut {
             return false;
         }
         let more = worse(&unsaved, &self.accepted) && self.again < AGAIN_MAX;
-        self.again = if more { self.again + 1 } else { 0 };
         self.show(unsaved, now);
+        if more {
+            self.again += 1;
+            // It asks anew, even if it said so a while ago: a quick second click is no answer.
+            self.worse_at = Some(now);
+        }
         self.asking = !more;
         !more
     }
@@ -625,6 +633,19 @@ mod tests {
             assert!(card.confirmed(at(n * 1000)));
             assert_eq!(card.may_act(vec![unsaved("Clock", &n.to_string())], at(n * 1000 + 1)), acts);
         }
+        // Nor does it let clicks through that nobody read between.
+        let mut card = LogOut::default();
+        for (n, counts) in [(0, true), (150, false), (300, false), (450, false), (502, true)] {
+            card.pressed = Some((at(n), card.unsaved.clone()));
+            assert_eq!(card.confirmed(at(n)), counts, "{n}");
+            if counts {
+                assert!(!card.may_act(vec![unsaved("Clock", &n.to_string())], at(n + 1)));
+            }
+        }
+        // Everything saved: counted from the start.
+        assert_eq!(card.again, 2);
+        card.show(vec![], at(600));
+        assert_eq!(card.again, 0);
         // Two of the same name are two.
         assert!(worse(&[notes(), notes()].concat(), &notes()));
 
