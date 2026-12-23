@@ -79,6 +79,14 @@ pub(super) fn on_grid(x: f32, y: f32, w: f32, h: f32, px: f32) -> (Rectangle, f3
     (Rectangle { x: at(x, w), y: at(y, h), width: side(w) / px, height: side(h) / px }, px.round().max(1.0) / px)
 }
 
+/// The middle, across the edge, of a row whose dots of `dot` start at `at`:
+/// where the marks with a line have theirs once [`on_grid`], so that the dots
+/// between them are on it too.
+pub(super) fn row_middle(at: f32, dot: f32, px: f32) -> f32 {
+    let deep = SHAPE.dot_minimized;
+    on_grid(0.0, at + (dot - deep) / 2.0, deep, deep, px).0.center_y()
+}
+
 /// The room beside the windows' card, which its shadow takes.
 pub(super) fn card_room() -> f32 {
     tokens::now().sheet.shadow_blur

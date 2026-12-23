@@ -2873,12 +2873,15 @@ impl Dock {
                 for w in app.windows.iter().take(MAX_DOTS) {
                     let (main_pos, (long, deep)) = (next, mark(w));
                     next += long + DOT_GAP;
-                    // The deeper ones are on the middle of the others.
-                    let past = (deep - DOT) / 2.0;
+                    // All on one middle, the deeper ones too.
+                    let across = |at: f32| {
+                        let middle = if nevoa::on() { nevoa::row_middle(at, DOT, px) } else { at + DOT / 2.0 };
+                        middle - deep / 2.0
+                    };
                     let (dot_x, dot_y) = match pos {
-                        core::DockPosition::Bottom => (main_pos, layer_h - BOTTOM - dot_room() + shape().dot_off - past),
-                        core::DockPosition::Left => (BOTTOM + dot_room() - shape().dot_off - DOT - past, main_pos),
-                        core::DockPosition::Right => (layer_w - BOTTOM - dot_room() + shape().dot_off - past, main_pos),
+                        core::DockPosition::Bottom => (main_pos, across(layer_h - BOTTOM - dot_room() + shape().dot_off)),
+                        core::DockPosition::Left => (across(BOTTOM + dot_room() - shape().dot_off - DOT), main_pos),
+                        core::DockPosition::Right => (across(layer_w - BOTTOM - dot_room() + shape().dot_off), main_pos),
                     };
                     if core::minimized(w) {
                         let (at, line) = if nevoa::on() { nevoa::on_grid(dot_x, dot_y, long, long, px) } else { (Rectangle::new(Point::new(dot_x, dot_y), Size::new(long, long)), 1.0) };
@@ -4587,7 +4590,12 @@ mod tests {
     /// covered at 1.5, it fell to 2.55 to 1 in the photo (F94).
     #[test]
     fn a_marks_line_is_on_the_pixels() {
-        for (px, line_px) in [(1.0, 1.0), (1.25, 1.0), (1.5, 2.0), (1.75, 2.0), (2.0, 2.0)] {
+        for (px, line_px) in [(1.0, 1.0), (16.0 / 15.0, 1.0), (1.25, 1.0), (1.5, 2.0), (1.75, 2.0), (2.0, 2.0)] {
+            // The dots are on the marks' middle; at 1 it is their own.
+            let middle = nevoa::row_middle(42.0, DOT, px);
+            let mark = nevoa::on_grid(0.0, middle - 2.5, 14.0, 5.0, px).0;
+            assert!((mark.center_y() - middle).abs() < 1e-3, "{px}: {mark:?}, not on {middle}");
+            assert!(px != 1.0 || middle == 43.5, "{middle}");
             for (w, h) in [(14.0, 5.0), (5.0, 14.0), (5.0, 5.0)] {
                 for x in [100.0, 100.5, 100.3] {
                     let (at, line) = nevoa::on_grid(x, 41.0, w, h, px);
@@ -4599,7 +4607,7 @@ mod tests {
                     let off = |a: f32, b: f32| ((a - b) * px).abs();
                     assert!(off(at.width, w) <= 0.51 && off(at.height, h) <= 0.51, "{said}: its size");
                     assert!(off(at.center_x(), x + w / 2.0) <= 0.51 && off(at.center_y(), 41.0 + h / 2.0) <= 0.51, "{said}: its middle");
-                    assert!(at.width.min(at.height) - 2.0 * line >= 2.0 / px, "{said}: what is in it");
+                    assert!((at.width.min(at.height) - 2.0 * line) * px > 2.99, "{said}: what is in it");
                 }
             }
         }
