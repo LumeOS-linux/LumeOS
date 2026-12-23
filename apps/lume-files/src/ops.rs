@@ -1539,9 +1539,7 @@ fn format_item_modified(item: &Item) -> String {
     let Some(modified) = item.metadata.modified() else {
         return String::new();
     };
-    let date_time = cosmic_files::format_time::date_time_formatter(false);
-    let time = cosmic_files::format_time::time_formatter(false);
-    cosmic_files::format_time::format_time(modified, &date_time, &time).to_string()
+    crate::dates::relative(modified, std::time::SystemTime::now())
 }
 
 fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Element<'a, Message> {
