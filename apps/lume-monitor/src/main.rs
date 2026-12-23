@@ -81,6 +81,8 @@ const ACTIONS_X: f32 = 209.0;
 const TABS_GAP: f32 = 12.0;
 const SEARCH_W: f32 = 175.0;
 const ACTION_GLYPH: f32 = 14.5;
+/// What holds a dialog: the keyboard goes round its buttons and no others.
+const DIALOG: widget::Id = widget::Id::new("dialog");
 /// The window opens on numbers this old at most, or on none.
 const STALE: Duration = Duration::from_secs(5);
 
@@ -177,7 +179,7 @@ struct Flags {
 #[derive(Debug, Clone)]
 enum Message {
     Link(Verb),
-    Look(Palette),
+    Look(Box<Palette>),
     /// A reading of the sampler of this epoch.
     Sample(u64, Arc<Sample>),
     Icons(icons::Found),
@@ -196,7 +198,7 @@ enum Message {
     Drag,
     Zoom,
     Tab(Tab),
-    /// The next tab, or the one before.
+    /// Tab: the next tab or the one before; in a dialog, its buttons.
     TabBy(isize),
     Menu(bool),
     MenuLit(Option<Scope>),
@@ -286,7 +288,10 @@ impl cosmic::Application for App {
         &mut self.core
     }
 
-    fn init(core: Core, flags: Flags) -> (Self, Task<Message>) {
+    fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
+        // Tab is this app's: the next tab, or a dialog's next button. Enter
+        // must never be a button's of the bar.
+        core.set_keyboard_nav(false);
         let mut app = App {
             core,
             look: Look::new(lume_ui::theme::current(), false),
@@ -399,7 +404,7 @@ impl cosmic::Application for App {
         if let Some(dialog) = &self.dialog {
             let says =
                 over::Says { cancel: Message::CloseDialog, quit: Message::Quit(false), force: Message::Quit(true) };
-            let card = over::dialog(dialog, &self.icons, look, says);
+            let card = container(over::dialog(dialog, &self.icons, look, says)).id(DIALOG);
             // Nothing under it is to be pressed or scrolled.
             layers.push(if look.nevoa {
                 shell::dialog::scrim(card, None, look.palette)
@@ -512,6 +517,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::Tab(tab) => return self.set_tab(tab),
+            Message::TabBy(by) if self.dialog.is_some() => return focus_in_dialog(by),
             Message::TabBy(by) => return Task::batch([self.leave_search(), self.set_tab(self.table.tab.next(by))]),
             Message::Menu(open) => self.menu = (open && self.table.tab != Tab::Network).then_some(None),
             Message::MenuLit(lit) => {
@@ -585,7 +591,9 @@ impl cosmic::Application for App {
             Message::Quitted(name, result) => {
                 if let Err(why) = result {
                     if self.win.is_some() && self.dialog.is_none() {
+                        self.menu = None;
                         self.dialog = Some(Dialog::Failed(name, why));
+                        return self.leave_search();
                     }
                     return Task::none();
                 }
@@ -654,7 +662,7 @@ impl cosmic::Application for App {
         ];
         if self.win.is_some() {
             if self.seen {
-                subs.push(lume_ui::theme::subscription().map(Message::Look));
+                subs.push(lume_ui::theme::subscription().map(|p| Message::Look(Box::new(p))));
             }
             // Not seen it can still be closed, from the Dock.
             subs.push(window_events());
@@ -1169,33 +1177,48 @@ fn window_events() -> Subscription<Message> {
         // only the surface's end, never this request.
         IcedEvent::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(id)),
         IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, text, .. }) => {
-            let plain = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
-            // Not the search field's.
-            let ignored = status == event::Status::Ignored;
-            match key.as_ref() {
-                Pressed::Named(Named::Escape) => Some(Message::Escape),
-                Pressed::Named(Named::ArrowDown) if plain => Some(Message::Step(1)),
-                Pressed::Named(Named::ArrowUp) if plain => Some(Message::Step(-1)),
-                Pressed::Named(Named::ArrowRight) if plain && ignored => Some(Message::Unfold(true)),
-                Pressed::Named(Named::ArrowLeft) if plain && ignored => Some(Message::Unfold(false)),
-                Pressed::Named(Named::PageDown) if plain => Some(Message::Step(12)),
-                Pressed::Named(Named::PageUp) if plain => Some(Message::Step(-12)),
-                Pressed::Named(Named::Tab) if ignored && plain => Some(Message::TabBy(if modifiers.shift() { -1 } else { 1 })),
-                Pressed::Named(Named::Delete) if ignored && !repeat && plain => Some(Message::AskQuit),
-                // A button with the focus took it: Enter on Cancel only cancels.
-                Pressed::Named(Named::Enter) if ignored && !repeat && plain => Some(Message::Enter),
-                Pressed::Character("f") if modifiers.control() => Some(Message::FocusSearch),
-                _ if ignored && plain => text
-                    .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
-                    .map(|t| Message::Type(t.to_string())),
-                _ => None,
-            }
+            key_pressed(&key, modifiers, repeat, text.as_deref(), status == event::Status::Ignored)
         }
         IcedEvent::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
             event::wayland::WindowEvent::WindowState(state),
         ))) => Some(Message::Mode(id, Mode::from_state(state))),
         _ => None,
     })
+}
+
+/// What a key does. `ignored`: nothing with the focus took it, neither the
+/// search nor a dialog's button.
+fn key_pressed(key: &Pressed, modifiers: keyboard::Modifiers, repeat: bool, text: Option<&str>, ignored: bool) -> Option<Message> {
+    let plain = !modifiers.control() && !modifiers.alt() && !modifiers.logo();
+    match key.as_ref() {
+        Pressed::Named(Named::Escape) => Some(Message::Escape),
+        Pressed::Named(Named::ArrowDown) if plain => Some(Message::Step(1)),
+        Pressed::Named(Named::ArrowUp) if plain => Some(Message::Step(-1)),
+        Pressed::Named(Named::ArrowRight) if plain && ignored => Some(Message::Unfold(true)),
+        Pressed::Named(Named::ArrowLeft) if plain && ignored => Some(Message::Unfold(false)),
+        Pressed::Named(Named::PageDown) if plain => Some(Message::Step(12)),
+        Pressed::Named(Named::PageUp) if plain => Some(Message::Step(-12)),
+        Pressed::Named(Named::Tab) if ignored && plain => Some(Message::TabBy(if modifiers.shift() { -1 } else { 1 })),
+        Pressed::Named(Named::Delete) if ignored && !repeat && plain => Some(Message::AskQuit),
+        // A button with the focus took it: Enter on Cancel only cancels.
+        Pressed::Named(Named::Enter) if ignored && !repeat && plain => Some(Message::Enter),
+        Pressed::Character("f") if modifiers.control() => Some(Message::FocusSearch),
+        _ if ignored && plain => text
+            .filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+            .map(|t| Message::Type(t.to_string())),
+        _ => None,
+    }
+}
+
+/// The focus goes to the dialog's next button, or to the one before, and
+/// never to what is behind it.
+fn focus_in_dialog(by: isize) -> Task<Message> {
+    use iced::advanced::widget::operation::{focusable, scoped};
+    if by < 0 {
+        iced::runtime::task::widget(scoped(DIALOG, focusable::focus_previous()))
+    } else {
+        iced::runtime::task::widget(scoped(DIALOG, focusable::focus_next()))
+    }
 }
 
 #[cfg(test)]
@@ -1221,6 +1244,25 @@ mod tests {
         assert!(!seen_in(&wm));
         wm.windows[0].output = "B".into();
         assert!(seen_in(&wm));
+    }
+
+    #[test]
+    fn enter_and_delete_are_the_windows_only_when_no_button_took_them() {
+        let press = |key: Named, ignored| key_pressed(&Pressed::Named(key), keyboard::Modifiers::empty(), false, None, ignored);
+        assert!(matches!(press(Named::Enter, true), Some(Message::Enter)));
+        assert!(matches!(press(Named::Delete, true), Some(Message::AskQuit)));
+        // Force Quit with the focus is pressed by Enter: that is all of it.
+        assert!(press(Named::Enter, false).is_none());
+        assert!(press(Named::Delete, false).is_none());
+        assert!(key_pressed(&Pressed::Named(Named::Enter), keyboard::Modifiers::empty(), true, None, true).is_none(), "held");
+    }
+
+    #[test]
+    fn tab_is_the_next_tab_and_shift_the_one_before() {
+        let tab = |modifiers| key_pressed(&Pressed::Named(Named::Tab), modifiers, false, None, true);
+        assert!(matches!(tab(keyboard::Modifiers::empty()), Some(Message::TabBy(1))));
+        assert!(matches!(tab(keyboard::Modifiers::SHIFT), Some(Message::TabBy(-1))));
+        assert!(tab(keyboard::Modifiers::CTRL).is_none());
     }
 
     #[test]
