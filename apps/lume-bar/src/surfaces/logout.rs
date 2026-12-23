@@ -46,10 +46,12 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 const READ_MIN: Duration = Duration::from_millis(500);
 const BUTTON_H: f32 = 28.0;
 const BUTTON_GAP: f32 = 10.0;
-/// Cancel's share of the row and the other's: «Shut Down Anyway» takes 114 px of the 111 of a half.
-/// Always the same, so that neither moves under the pointer.
-const BUTTON_SHARES: (u16, u16) = (4, 7);
-const CARD_W: f32 = 260.0;
+/// The widest button's label, «Shut Down Anyway»: 116 px in SF Pro Text, 114 in Adwaita Sans.
+#[cfg(test)]
+const LABEL_W: f32 = 116.0;
+/// Room for that in one of two equal buttons. The same whatever the card asks, so that no button
+/// moves under the pointer.
+const CARD_W: f32 = 300.0;
 const CARD_H: f32 = TOP_PAD + ICON_SIZE + 10.0 + TITLE_H + 3.0 + BODY_H + 12.0 + BUTTON_H + PAD;
 
 const BODY: &str = "Open apps will close, and anything not saved will be lost.";
@@ -285,8 +287,8 @@ impl Surface for LogOut {
             neutral_button(look, self.way.verb(), on_press, false)
         };
         let buttons = widget::row::with_children(vec![
-            container(cancel_button(look, Msg::Cancel, true)).width(Length::FillPortion(BUTTON_SHARES.0)).into(),
-            container(confirm).width(Length::FillPortion(BUTTON_SHARES.1)).into(),
+            cancel_button(look, Msg::Cancel, true),
+            confirm,
         ])
         .spacing(BUTTON_GAP)
         .width(Length::Fill);
@@ -473,6 +475,11 @@ mod tests {
     #[test]
     fn the_card_is_as_tall_as_what_it_holds() {
         assert_eq!(CARD_H, 194.0);
+    }
+
+    #[test]
+    fn the_longest_label_fits_in_a_button() {
+        assert!((CARD_W - 2.0 * PAD - BUTTON_GAP) / 2.0 >= LABEL_W + 2.0 * 7.0);
     }
 
     fn unsaved(app: &str, what: &str) -> Unsaved {

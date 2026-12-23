@@ -24,8 +24,11 @@ pub struct Unsaved {
 /// A lock, as `ListInhibitors` has it: what, who, why, mode, uid, pid.
 type Inhibitor = (String, String, String, String, u32, u32);
 
-/// In one line: a file's name may have a line break, which would push the rest off the card.
+/// In one line, and read in its own order: a file's name may have a line break, which would push the
+/// rest off the card, or a mark that turns the text around.
 fn line(s: &str) -> String {
+    let turns = |c| matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let s: String = s.chars().filter(|&c| !turns(c)).collect();
     s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
@@ -68,7 +71,7 @@ mod tests {
         let told = Unsaved { app: "Text Editor".into(), what: "“notes.txt” couldn’t be saved.".into() };
         assert_eq!(of_user(vec![lock("shutdown", why, "delay", 1000)], 1000), [told.clone()]);
         assert_eq!(of_user(vec![lock("shutdown:sleep", why, "delay", 1000)], 1000), [told]);
-        let broken = lock("shutdown", "Unsaved: “a\n\tb\u{2028}\u{7}.txt” couldn’t be saved.\n", "delay", 1000);
+        let broken = lock("shutdown", "Unsaved: “a\n\tb\u{2028}\u{7}.\u{202E}txt” couldn’t be saved.\n", "delay", 1000);
         assert_eq!(of_user(vec![broken], 1000)[0].what, "“a b .txt” couldn’t be saved.");
         let others = vec![
             lock("shutdown", "Saving browser state", "delay", 1000),
