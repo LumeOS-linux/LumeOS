@@ -209,7 +209,8 @@ pub fn on_glass(palette: &Palette) -> Palette {
     over_glass(palette, sheet_declared(palette))
 }
 
-/// [`on_glass`], where the glass is `tint`.
+/// [`on_glass`], where the glass is `tint`: to measure at an opacity given.
+/// What is drawn takes [`on_glass`], which knows how clear it is now.
 pub fn over_glass(palette: &Palette, tint: Color) -> Palette {
     // Every row of a side asks for the same one.
     thread_local!(static LAST: Cell<Option<(Palette, Color, Palette)>> = const { Cell::new(None) });
