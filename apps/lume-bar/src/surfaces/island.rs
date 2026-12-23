@@ -1600,9 +1600,10 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for MorphClip<'_> {
         let share = if self.coat.glass && morph.is_closed() { glass::island_share() } else { 1.0 };
         // On its way back it says what the bar's pill does, or nothing: a tab
         // the wheel chose or an activity is the bar's to say, and two texts are
-        // not to be read one over the other.
+        // not to be read one over the other. The same clock a second behind is
+        // no other text: gone for a frame, it would blink.
         let said_w = layout.children().nth(1).map_or(0.0, |pill| pill.bounds().width);
-        let another = !morph.is_open() && self.coat.live && glass::bar_pill_w().is_some_and(|w| (w - said_w).abs() > 2.0);
+        let another = !morph.is_open() && self.coat.live && glass::bar_pill_w().is_some_and(|w| (w - said_w).abs() > morph::ANOTHER);
         let pill_shown = if another { 0.0 } else { pill_shown * glass::ink_part_over(self.coat.bg.a, share) };
         if self.coat.glass {
             // This window is above the bar's: its lens would blur the bar's

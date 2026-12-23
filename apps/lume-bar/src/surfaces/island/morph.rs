@@ -483,7 +483,7 @@ pub struct Morph {
 }
 
 /// How much wider or narrower the pill is with something else in it, at least.
-const ANOTHER: f32 = 8.0;
+pub(super) const ANOTHER: f32 = 8.0;
 
 impl Morph {
     /// Out of `pill`, towards an island of width `w` at `y`.
