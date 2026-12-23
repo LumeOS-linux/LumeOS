@@ -136,7 +136,7 @@ impl Look {
 
 /// What is around a button that is off: a hairline on a page or in a dialog,
 /// nothing on glass.
-fn around_off(set: &Set, p: &Palette) -> Relief {
+pub fn around_off(set: &Set, p: &Palette) -> Relief {
     let line = p.control.off_line;
     let wire = if p.glass.is_some() { Color::TRANSPARENT } else { Color { a: line.a * set.control.disabled, ..line } };
     Relief { wire, shadows: Default::default(), ..lifted(set, p) }
