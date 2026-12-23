@@ -169,7 +169,7 @@ struct Drawn {
 impl Drawn {
     fn now(veil: Color) -> Drawn {
         let fonts = graphics::text::font_system().read().map(|f| f.version()).unwrap_or_default();
-        let wall = tokens::now().wall;
+        let wall = &tokens::now().wall;
         Drawn { font: Style::Callout.font(), size: Style::Callout.size(), fonts, veil: Color { a: wall.name_shade, ..veil }, far: wall.shade }
     }
 }
