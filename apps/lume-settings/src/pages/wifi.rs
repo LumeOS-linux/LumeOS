@@ -641,6 +641,18 @@ impl Page {
         self.pending_ssid = which.starts_with("senha").then(|| {
             if which == "senha-longa" { "CoffeeShopGuestWithoutASingleSpc".to_string() } else { "Coffee Shop Guest".to_string() }
         });
+        // In the row, no sheet over it.
+        self.failed = match which {
+            "linha-permissao" => Some(Why::NotAllowed),
+            "linha-falha" => Some(Why::Other),
+            _ => None,
+        }
+        .map(|why| ("CoffeeShopGuestWithoutASingleSpc".to_string(), why));
+        if self.failed.is_some() {
+            let network = |ssid: &str, security: &str| WifiNetwork { ssid: ssid.into(), signal: 80, security: security.into(), in_use: false };
+            self.wifi_enabled = true;
+            self.available = vec![network("Home", "WPA2"), network("CoffeeShopGuestWithoutASingleSpc", ""), network("Library", "")];
+        }
         self.details_name = which.starts_with("rede").then(|| "Coffee Shop Guest".to_string());
         self.details_password = Secret::new("not a real one".into());
         self.details_has_pw = which != "rede-aberta";

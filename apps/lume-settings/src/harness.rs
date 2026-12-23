@@ -1822,6 +1822,8 @@ fn sheets_snapshot() {
         (Section::Wifi, "senha-permissao"),
         (Section::Wifi, "senha-falha"),
         (Section::Wifi, "senha-longa"),
+        (Section::Wifi, "linha-permissao"),
+        (Section::Wifi, "linha-falha"),
         (Section::Wifi, "rede"),
         (Section::Wifi, "rede-aberta"),
         (Section::Bluetooth, "esquecer"),
@@ -1850,7 +1852,7 @@ fn sheets_snapshot() {
                 };
                 let _ = b.app.update(Message::Page(open));
             }
-            assert!(b.app.pages.has_modal(section), "{which}");
+            assert_eq!(b.app.pages.has_modal(section), !which.starts_with("linha"), "{which}");
             let px = b.screenshot();
             std::fs::write(format!("{out}/{}-{which}-{look}-{}x{}.rgba", section.info().id, size.0, size.1), px).unwrap();
         }
