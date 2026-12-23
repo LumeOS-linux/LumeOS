@@ -226,7 +226,13 @@ impl Surface for Display {
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
         let mut col: Vec<Element<'static, Msg>> = Vec::new();
-        col.push(container(kit::title("Display", look.fg)).padding([0, PAD as u16]).height(20).into());
+        // The new look's head and rule have its measures; the rest is the kit's.
+        let nevoa = kit::nevoa();
+        col.push(if nevoa {
+            kit::head(look, "Display", None)
+        } else {
+            container(kit::title("Display", look.fg)).padding([0, PAD as u16]).height(20).into()
+        });
         col.push(kit::gap(8.0));
         if shared.sv.dim.supported {
             let label = text("Extra Dimming")
@@ -300,8 +306,12 @@ impl Surface for Display {
                 col.push(kit::gap(DISPLAY_GAP));
             }
         }
-        col.push(kit::divider(look));
-        col.push(kit::gap(4.0));
+        if nevoa {
+            col.push(kit::rule(look));
+        } else {
+            col.push(kit::divider(look));
+            col.push(kit::gap(4.0));
+        }
         col.push(kit::row_item(look, None, "Displays Settings…".into(), false, true, Msg::OpenSettings));
         kit::column(col)
     }
