@@ -1244,6 +1244,10 @@ EOF
   fi
 }
 
+# Its installer failed, and could not undo itself either (its exit code 70).
+LOGIN_BROKEN=0
+LOGIN_BROKEN_SAYS="The login screen is only half installed: do NOT restart before asking for help"
+
 install_greeter() {
   step "Installing LumeOS greetd + lume-greeter"
   local greeter_script="${ASSETS_ROOT}/scripts/greeter/install-greeter.sh"
@@ -1275,7 +1279,13 @@ install_greeter() {
     as_root=(sudo)
   fi
   # It undoes what it did when it fails, and says why.
-  "${as_root[@]}" "${pkg}/install-greeter.sh" || warn "The login screen was not installed; the one in use stays"
+  local rc=0
+  "${as_root[@]}" "${pkg}/install-greeter.sh" || rc=$?
+  case $rc in
+    0) ;;
+    70) LOGIN_BROKEN=1; err "$LOGIN_BROKEN_SAYS" ;;
+    *) warn "The login screen was not installed; the one in use stays" ;;
+  esac
   rm -rf "$pkg"
 }
 
@@ -1484,3 +1494,8 @@ info "Next steps:"
 [[ "$WITH_ICONS" -eq 0 ]]      && printf '  - Set up icon theme & fonts:   ./install.sh --with-icons\n'
 [[ "$WITH_PLUGINS" -eq 0 ]]    && printf '  - Build Hyprland plugins:      ./install.sh --with-plugins\n'
 printf '  - Re-run diagnostics anytime:  lume-doctor (or lume-doctor --markdown for bug reports)\n'
+
+# The last thing said, so that nothing above it hides it.
+if [[ "$LOGIN_BROKEN" -eq 1 ]]; then
+  die "$LOGIN_BROKEN_SAYS"
+fi

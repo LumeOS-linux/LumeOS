@@ -18,7 +18,7 @@ set -euo pipefail
 $(cat "$T/arguments")
 echo "\$DISPLAY_INFO" > "$T/got"
 [[ ! -e "$T/refuse" ]] || exit 1
-printf '#!/bin/sh\ntouch $T/installed; [ ! -e $T/broken ]\n' > "\$OUT/install-greeter.sh"; chmod +x "\$OUT/install-greeter.sh"
+printf '#!/bin/sh\ntouch $T/installed; exit \$(cat $T/broken 2>/dev/null || echo 0)\n' > "\$OUT/install-greeter.sh"; chmod +x "\$OUT/install-greeter.sh"
 SH
 printf '#!/bin/sh\n[ -e %s/no-lib ] || echo "	libdisplay-info.so.3 => %s/libdisplay-info.so.3 (0x0)"\n' "$T" "$T" > "$T/tools/ldd"
 printf '#!/bin/sh\nexec "$@"\n' > "$T/tools/sudo"
@@ -28,12 +28,13 @@ run() {
     rm -f "$T/installed" "$T/got"
     env -i PATH="$T/tools:/usr/bin:/bin" HOME="$T/home" TMPDIR="$T" ASSETS_ROOT="$T/assets" BIN_DIR="$T/prefix" bash -c '
         set -euo pipefail
-        step() { :; }; warn() { echo "warn: $*"; }
+        step() { :; }; warn() { echo "warn: $*"; }; err() { echo "err: $*"; }; die() { err "$*"; exit 1; }
         has_cmd() { [[ "$1" != "${NO_CMD:-}" ]] && command -v "$1" > /dev/null; }
         '"$1"'
-        eval "$(sed -n "/^install_greeter() {/,/^}/p" "$0")"
+        eval "$(sed -n "/^LOGIN_BROKEN/p; /^install_greeter() {/,/^}/p" "$0")"
         install_greeter
         echo went on
+        eval "$(sed -n "/^# The last thing said/,\$p" "$0")"
     ' "$ROOT/install.sh" > "$T/out" 2>&1
 }
 
@@ -46,7 +47,9 @@ touch "$T/no-lib"; run ''; rm "$T/no-lib"
 t "without the library the step is skipped" 'grep -q "warn: .*libdisplay-info" "$T/out" && grep -q "went on" "$T/out" && [[ ! -e $T/got ]]'
 touch "$T/refuse"; run ''; rm "$T/refuse"
 t "a package that is refused skips the step" 'grep -q "warn: " "$T/out" && grep -q "went on" "$T/out" && [[ ! -e $T/installed ]]'
-touch "$T/broken"; run ''; rm "$T/broken"
+echo 1 > "$T/broken"; run ''
 t "a login screen that does not install does not end the install" 'grep -q "warn: .*not installed" "$T/out" && grep -q "went on" "$T/out" && [[ -e $T/installed ]]'
+echo 70 > "$T/broken"; run ''; rm "$T/broken"
+t "one left half done is the last thing said" 'grep -q "went on" "$T/out" && tail -n1 "$T/out" | grep -q "err: .*do NOT restart"'
 t "nothing is left behind" '[[ -z "$(find "$T" -mindepth 1 -maxdepth 1 -name "tmp.*")" ]]'
 exit "$FAILED"
