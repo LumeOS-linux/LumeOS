@@ -200,6 +200,10 @@ pub trait Surface: Default + 'static {
     /// grabs the pointer too, so a click outside the card reaches nothing:
     /// the surface must close on Esc.
     const KEYBOARD_EXCLUSIVE: bool = false;
+    /// Takes the keyboard (OnDemand) when it is opened by hand (a click, a
+    /// finger, a shortcut) or pressed on, and not when the pointer's rest
+    /// opened it: what is being typed in a window stays there. Esc closes it.
+    const KEYBOARD_BY_HAND: bool = false;
     /// Darkens the screen behind it by this much (0 to 1) while open, on the
     /// scrim (the window switcher's 0.28).
     const DIM: f32 = 0.0;
@@ -293,6 +297,9 @@ pub trait Surface: Default + 'static {
     const GROWS: bool = false;
     /// Asked to open, before the host reads its size: what the size depends
     /// on is made here. False: it has nothing to show and stays closed.
+    /// It has the keys for the rest of its open time now
+    /// ([`Surface::KEYBOARD_BY_HAND`]), or not anymore.
+    fn keys(&mut self, _on: bool) {}
     fn before_open(&mut self, _shared: &Shared, _screen: &Screen) -> (bool, Task<Self::Msg>) {
         (true, Task::none())
     }
@@ -419,6 +426,8 @@ pub enum Event {
     /// the bar's surfaces. A finger's lift is its release: without it a tap
     /// on the scrim held every surface for `PRESS_TIMEOUT` (F85).
     Button(bool),
+    /// A mouse button or a finger went down on this surface of the bar.
+    Pressed(window::Id),
     /// A press seen this long ago never got its release: settle anyway.
     PressTimeout(u64),
     /// A popover's GPU close glide finished (matched by its close generation).
@@ -582,6 +591,8 @@ fn on_output(host: &Host, output: &str) -> bool {
 fn keys_off(s: &mut dyn AnySlot) -> Option<Task<Message>> {
     let takes = s.host().keyboard_on || !matches!(s.keyboard(), KeyboardInteractivity::None);
     s.host_mut().keyboard_on = false;
+    s.host_mut().by_hand = false;
+    s.keys(false);
     let id = s.host().id().filter(|_| takes)?;
     Some(set_keyboard_interactivity(id, KeyboardInteractivity::None))
 }
@@ -862,6 +873,9 @@ struct Host {
     /// or while it asks (`Cx::keyboard`: the Wi-Fi password, the Control
     /// Centre's views). What gives them back when it goes reads this.
     keyboard_on: bool,
+    /// Opened by hand ([`Surface::KEYBOARD_BY_HAND`]): its layer asks for
+    /// the keys from its first frame, and has them as it maps.
+    by_hand: bool,
     /// The card's dissolve; still there after `reveal` while it goes.
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     /// Its input is off while it leaves on its own (`Surface::leaving`).
@@ -1083,6 +1097,8 @@ trait AnySlot {
     fn size(&self, shared: &Shared, screen: Option<&Screen>) -> (u32, u32);
     fn placement(&self) -> Placement;
     fn keyboard(&self) -> KeyboardInteractivity;
+    fn by_hand(&self) -> bool;
+    fn keys(&mut self, on: bool);
     fn dim(&self) -> f32;
     fn monitor(&self) -> SurfaceMonitor;
     fn modal(&self) -> bool;
@@ -1139,6 +1155,12 @@ impl<S: Surface> AnySlot for Slot<S> {
             KeyboardInteractivity::None
         }
     }
+    fn by_hand(&self) -> bool {
+        S::KEYBOARD_BY_HAND
+    }
+    fn keys(&mut self, on: bool) {
+        self.surface.keys(on);
+    }
     fn modal(&self) -> bool {
         S::MODAL
     }
@@ -1188,7 +1210,11 @@ impl<S: Surface> AnySlot for Slot<S> {
         SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
-            keyboard_interactivity: if open_at.is_some() { self.keyboard() } else { KeyboardInteractivity::None },
+            keyboard_interactivity: match open_at {
+                Some(_) if self.host.by_hand => KeyboardInteractivity::OnDemand,
+                Some(_) => self.keyboard(),
+                None => KeyboardInteractivity::None,
+            },
             anchor: if is_top_edge && open_at.is_some() { Anchor::TOP } else { Anchor::TOP | Anchor::LEFT },
             output: IcedOutput::Output(output),
             namespace: S::NAMESPACE.to_string(),
@@ -1755,6 +1781,10 @@ impl Registry {
                 cosmic::iced::Task::future(tokio::time::sleep(PRESS_TIMEOUT))
                     .map(move |()| cosmic::Action::App(Message::Surfaces(Event::PressTimeout(epoch))))
             }
+            Event::Pressed(id) => {
+                self.reach = Reach::Nothing;
+                self.keys_for_a_press(id)
+            }
             Event::Button(false) => {
                 if !self.press.down {
                     self.reach = Reach::Nothing;
@@ -1931,6 +1961,8 @@ impl Registry {
             .map(|b| b.x + b.width)
             .unwrap_or(screen.width);
 
+        // What the pointer's rest opened takes no keys (`KEYBOARD_BY_HAND`).
+        let rested = self.hovered == Some(name);
         // Before anything makes way for it: it may have nothing to show.
         let Some(slot) = self.slot_mut(name) else { return Task::none() };
         let (opens, readied) = slot.before_open(shared, &screen);
@@ -2055,6 +2087,10 @@ impl Registry {
         for (old, _, _, _) in slot.host_mut().extra_windows.drain(..) {
             tasks.push(destroy_layer_surface(old));
         }
+        // By hand, not by the pointer's rest: it maps asking for the keys.
+        let by_hand = slot.by_hand() && !rested;
+        slot.host_mut().by_hand = by_hand;
+        slot.keys(by_hand);
         let id = window::Id::unique();
         tasks.push(get_layer_surface(slot.layer(id, output.clone(), Some((top, left, inset, (sw, sh))))));
         tasks.extend(bare.then(|| no_glass(id)));
@@ -2085,7 +2121,7 @@ impl Registry {
         };
         let own_keys = !matches!(slot.keyboard(), KeyboardInteractivity::None);
         let host = slot.host_mut();
-        host.keyboard_on = own_keys;
+        host.keyboard_on = own_keys || by_hand;
         host.inset = inset;
         host.layer = (sw, sh);
         host.drop = 0.0;
@@ -2355,6 +2391,21 @@ impl Registry {
             self.place_gen = self.place_gen.wrapping_add(1);
             self.placing = None;
         }
+    }
+
+    /// A press on a card the pointer's rest opened gives it the keys
+    /// (`KEYBOARD_BY_HAND`): lume-comp hands them over as the press is let
+    /// go, the press being on it (layer_keys).
+    fn keys_for_a_press(&mut self, id: window::Id) -> Task<Message> {
+        let Some(slot) = self.slots_mut().into_iter().find(|s| s.host().id() == Some(id)) else {
+            return Task::none();
+        };
+        if !slot.by_hand() || !slot.host().is_open() || slot.host().keyboard_on {
+            return Task::none();
+        }
+        slot.host_mut().keyboard_on = true;
+        slot.keys(true);
+        set_keyboard_interactivity(id, KeyboardInteractivity::OnDemand)
     }
 
     /// With an applet's card open, the pointer over another applet's pill
@@ -2824,6 +2875,10 @@ impl Registry {
             },
             // Every button and finger down and up on the bar's surfaces (`Press`).
             cosmic::iced::event::listen_with(|event, _, _| press_of(&event).map(|down| Message::Surfaces(Event::Button(down)))),
+            // And on which one it went down (`KEYBOARD_BY_HAND`).
+            cosmic::iced::event::listen_with(|event, _, id| {
+                (press_of(&event) == Some(true)).then_some(Message::Surfaces(Event::Pressed(id)))
+            }),
         ])
     }
 }
@@ -4177,6 +4232,67 @@ mod popover_tests {
         let mut reg = rested();
         ev(&mut reg, Event::Ipc("toggle".into(), "cc".into()));
         assert!(!reg.is_open("cc"), "the shortcut was taken for the click after the rest");
+    }
+
+    /// The Control Center opened by hand (a click, a finger, a shortcut)
+    /// maps asking for the keys, and Esc closes it. Opened by the pointer's
+    /// rest it takes none, so what is typed stays in the window, until it
+    /// is pressed on; a sub-view's Esc goes back first, keeping them.
+    #[test]
+    fn the_control_center_has_the_keys_by_hand_and_not_by_the_rest_till_pressed() {
+        let b = Bench::new();
+        let _runtime = b.rt.enter();
+        let esc = |reg: &mut Registry| {
+            let _ = reg.handle(Event::Msg(SurfaceMsg::cc(cc::Msg::Escape)), &b.shared(), b.env());
+        };
+        let held = |reg: &Registry| (reg.cc.host.keyboard_on, reg.cc.surface.keys);
+
+        // By hand: it asks as it maps, and Esc closes it, giving them back.
+        let mut reg = Registry::default();
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        assert!(reg.cc.host.by_hand, "opened by hand, its layer did not ask for the keys");
+        assert_eq!(held(&reg), (true, true));
+        esc(&mut reg);
+        assert!(!reg.is_open("cc"), "Esc did not close it");
+        assert_eq!(held(&reg), (false, false));
+
+        // A sub-view's Esc goes back to the main view first, keeping them.
+        let mut reg = Registry::default();
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        let _ = reg.handle(Event::Msg(SurfaceMsg::cc(cc::Msg::OpenAudio)), &b.shared(), b.env());
+        esc(&mut reg);
+        assert!(reg.is_open("cc"));
+        assert_eq!(held(&reg), (true, true), "back from the sub-view, it let go of the keys");
+        esc(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // By the rest: no keys, and Esc is not its own.
+        let mut reg = Registry::default();
+        reg.hovered("cc");
+        let _ = reg.open("cc", None, None, false, &b.shared(), b.env());
+        assert!(reg.is_open("cc") && !reg.cc.host.by_hand);
+        assert_eq!(held(&reg), (false, false), "the rest took the keys from the window");
+        esc(&mut reg);
+        assert!(reg.is_open("cc"));
+        // A press somewhere else gives it nothing.
+        let elsewhere = asked(reg.event(Event::Pressed(window::Id::unique()), &b.shared(), b.env()));
+        assert!(elsewhere.keys.is_empty());
+        assert_eq!(held(&reg), (false, false));
+        // A press on it asks for them, once.
+        let id = reg.cc.host.id().unwrap();
+        let pressed = asked(reg.event(Event::Pressed(id), &b.shared(), b.env()));
+        assert_eq!(pressed.keys, vec![(id, true)]);
+        assert_eq!(held(&reg), (true, true));
+        assert!(asked(reg.event(Event::Pressed(id), &b.shared(), b.env())).keys.is_empty());
+        esc(&mut reg);
+        assert!(!reg.is_open("cc"));
+
+        // The cards that do not take keys by hand stay as they were.
+        let mut reg = Registry::default();
+        let _ = reg.open("sound", None, None, false, &b.shared(), b.env());
+        assert!(!reg.sound.host.by_hand && !reg.sound.host.keyboard_on);
+        let id = reg.sound.host.id().unwrap();
+        assert!(asked(reg.event(Event::Pressed(id), &b.shared(), b.env())).keys.is_empty());
     }
 
     /// F82: what closes while a card's bounds are in flight takes only its

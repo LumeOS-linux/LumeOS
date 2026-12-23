@@ -290,6 +290,8 @@ pub enum Msg {
     Frame(Instant),
     /// Returns from a sub-view to the main Control Center view.
     Back,
+    /// Esc: back from a sub-view, else closed, when it has the keys.
+    Escape,
     /// Selects the default audio output sink in the Audio sub-view.
     SetSink(String),
     /// Now Playing media controls inside the Control Center card.
@@ -746,6 +748,9 @@ pub struct ControlCenter {
     slides: HashMap<TileId, TileSlide>,
     dirty: DirtyKeys,
     persist_seq: u64,
+    /// It has the keys for its open time: opened by hand, or pressed on
+    /// (`Surface::KEYBOARD_BY_HAND`). Esc closes it.
+    pub(super) keys: bool,
 }
 
 impl ControlCenter {
@@ -884,10 +889,15 @@ impl Surface for ControlCenter {
     const GLASS_RADIUS: f32 = GLASS_PANEL_RADIUS;
     const MAX_HEIGHT: f32 = MAIN_MAX_H;
     const PLACEMENT: Placement = Placement::TopRight;
+    const KEYBOARD_BY_HAND: bool = true;
     const SERVICES: &'static [&'static str] = &[
         "airplane", "audio", "backlight", "bluelight", "bt", "caffeine", "cast", "media", "net", "notifications",
         "pieces", "power",
     ];
+
+    fn keys(&mut self, on: bool) {
+        self.keys = on;
+    }
 
     fn max_height(&self, screen: &Screen) -> f32 {
         Self::MAX_HEIGHT.min((screen.height - super::TOP - super::bleed().1).max(AUDIO_VIEW_H))
@@ -1204,8 +1214,17 @@ impl Surface for ControlCenter {
             Msg::Back => {
                 if self.view != View::Main {
                     self.view = View::Main;
-                    cx.keyboard(false);
+                    // Held for its open time, it keeps them.
+                    if !self.keys {
+                        cx.keyboard(false);
+                    }
                     cx.remeasure();
+                }
+            }
+            Msg::Escape if self.view != View::Main => return self.update(Msg::Back, cx),
+            Msg::Escape => {
+                if self.keys {
+                    cx.close();
                 }
             }
             Msg::SetSink(name) => return run(async move { audio::set_default(&name).await }),
@@ -1229,13 +1248,14 @@ impl Surface for ControlCenter {
         if !open {
             return Subscription::none();
         }
-        // Keyboard is only held while a sub-view is open (for Esc back to main).
-        if self.view != View::Main {
+        // The keyboard is held while a sub-view is open (Esc back to main),
+        // and for its whole open time when opened by hand (Esc closes it).
+        if self.view != View::Main || self.keys {
             event::listen_with(|ev, _, _| match ev {
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
-                }) => Some(Msg::Back),
+                }) => Some(Msg::Escape),
                 _ => None,
             })
         } else {
