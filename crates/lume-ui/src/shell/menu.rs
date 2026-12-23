@@ -133,8 +133,9 @@ impl<'a, M> Item<'a, M> {
         self
     }
 
-    /// What it does cannot be undone, or throws something out: it is red
-    /// before the pointer is on it, too.
+    /// What it does cannot be undone: it is red before the pointer is on it,
+    /// too. Only for what deletes for good. Move to Trash is a plain line,
+    /// and what closes or quits is [`Item::closes`].
     #[must_use]
     pub fn danger(mut self) -> Self {
         self.danger = true;
