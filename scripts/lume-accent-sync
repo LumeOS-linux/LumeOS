@@ -339,16 +339,9 @@ done
 
 fi
 
-# GTK reads its CSS once, when a program starts, and Nautilus stays running
-# after its last window: with none open it is ended, so the next one starts in
-# the new colour. A window is never closed for a colour. Nautilus itself says
-# if it has one, whatever the compositor; no answer counts as a window.
+# GTK reads its CSS once, when a program starts. Nautilus stays running after
+# its last window, and may be copying files with none open: it is never ended
+# for a colour, only said.
 if (( gtk4_changed )) && pgrep -x nautilus >/dev/null; then
-    objects=$(timeout 3 busctl --user --list tree org.gnome.Nautilus 2>/dev/null || true)
-    if [[ "$objects" != */org/gnome/Nautilus* || "$objects" == */org/gnome/Nautilus/window/* ]]; then
-        echo "lume-accent-sync: Nautilus is in use: it takes the new accent the next time it starts"
-    else
-        nautilus -q 2>/dev/null || true
-        echo "lume-accent-sync: Nautilus had no window: ended, to start in the new accent"
-    fi
+    echo "lume-accent-sync: Nautilus is running and is left alone: it takes the new accent the next time it starts"
 fi
