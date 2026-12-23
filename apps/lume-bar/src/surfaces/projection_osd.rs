@@ -193,7 +193,7 @@ impl Surface for ProjectionOsd {
             None => widget::Space::new().width(CARD_W).height(CARD_H).into(),
             Some(false) => container(
                 text("No external display connected")
-                    .size(lume_ui::text::px(13.0))
+                    .size(lume_ui::text::Style::Body.size())
                     .class(cosmic::style::Text::Color(shared.look.fg_subtle)),
             )
             .width(CARD_W)

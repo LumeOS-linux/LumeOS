@@ -17,6 +17,7 @@ use cosmic::widget::{self, container, mouse_area, text};
 use lume_shell_core::power::{self, PowerAction};
 use lume_ui::relief::{Relief, relief};
 use lume_ui::shell::button;
+use lume_ui::text::Style as TextStyle;
 use lume_ui::{anim, palette, tokens};
 
 use super::kit;
@@ -357,7 +358,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
 
     let header = container(
         text(title)
-            .size(lume_ui::text::px(13.0))
+            .size(TextStyle::Body.size())
             .font(cosmic::font::semibold())
             .class(cosmic::style::Text::Color(colors.fg)),
     )
@@ -402,7 +403,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
             container(tile.graphic).width(TILE_W).height(PLATE_H).center_x(TILE_W).center_y(PLATE_H);
         let label_box = container(
             text(tile.label)
-                .size(lume_ui::text::px(11.0))
+                .size(TextStyle::Subheadline.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(label_color)),
         )
