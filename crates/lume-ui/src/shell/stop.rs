@@ -922,7 +922,7 @@ mod tests {
         }
     }
 
-    /// What is off is passed over by the arrows, as Tab passes it over.
+    /// Only in a menu: a button that is off, by itself, still takes Tab.
     #[test]
     fn the_arrows_pass_over_a_line_that_is_off() {
         use crate::shell::menu;
