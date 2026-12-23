@@ -331,6 +331,8 @@ struct Launcher {
     closing: Option<(String, f32)>,
     /// The id of the query that says if it is still there.
     asking_query: Option<u64>,
+    /// Enter is under a finger.
+    enter_down: bool,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
     hovered: Option<usize>,
@@ -367,6 +369,8 @@ const BAR_WARM_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOSING_TIME: Duration = Duration::from_secs(1);
 /// One still there by then is not slow: it asks something, or does not answer.
 const ASKING_TIME: Duration = Duration::from_secs(2);
+/// How often a key that is still down is looked at again.
+const HELD_TIME: Duration = Duration::from_millis(100);
 /// After one is closed another row is where it was. The next press or click is
 /// not for that one until the person had the time to see it.
 const SEEING_TIME: Duration = Duration::from_millis(400);
@@ -1761,6 +1765,7 @@ enum Message {
     ClosedWindowDue(u64),
     /// The same later on: if it is still there, the person goes to it.
     AskingWindowDue(u64),
+    EnterUp,
     Hover(usize),
     Unhover(usize),
     Activate(usize),
@@ -1819,6 +1824,7 @@ impl Application for Launcher {
                 closed_at: None,
                 closing: None,
                 asking_query: None,
+                enter_down: false,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
                 hovered: None,
@@ -1896,6 +1902,10 @@ impl Application for Launcher {
                     Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) => {
                         heard(key, modifiers, repeat, status)
                     }
+                    Event::Keyboard(keyboard::Event::KeyReleased {
+                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        ..
+                    }) => Some(Message::EnterUp),
                     Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(id)),
                     Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(id)),
                     Event::PlatformSpecific(event::PlatformSpecific::Wayland(
@@ -2178,6 +2188,15 @@ impl Application for Launcher {
                 }
                 Task::none()
             }
+            Message::EnterUp => {
+                self.enter_down = false;
+                Task::none()
+            }
+            // Not with the key that closed it still down: it would be pressed on
+            // what the window asks.
+            Message::AskingWindowDue(n) if n == self.closings && self.enter_down => {
+                after(HELD_TIME, Message::AskingWindowDue(n))
+            }
             Message::AskingWindowDue(n) => {
                 // `ViewportMoved` is not only of the wheel: where the list is tells it.
                 let here = |at: f32| (self.scroll_anim.cur() - at).abs() <= ANIM_EPS;
@@ -2193,6 +2212,7 @@ impl Application for Launcher {
                 }
                 self.closing = None;
                 use keyboard::key::Named;
+                self.enter_down |= matches!(key, keyboard::Key::Named(Named::Enter));
 
                 // Cmd/Ctrl+K toggles Raycast Action Panel.
                 if (mods.control() || mods.logo())
@@ -3507,6 +3527,7 @@ impl Launcher {
         self.focused = false;
         self.surface_focused = false;
         self.closing = None;
+        self.enter_down = false;
         let should_refresh =
             std::mem::take(&mut self.needs_default_refresh) || !self.query.is_empty() || self.mode != Mode::Apps;
         self.set_query(String::new());
@@ -3548,13 +3569,13 @@ impl Launcher {
 
     /// Other rows under the same eyes: the list stays where it was, as far as it goes.
     fn stay_at(&mut self, scroll: f32) {
+        let was = self.scroll_anim.cur();
         let scroll = self.scroll_showing(scroll.clamp(0.0, self.max_scroll()));
         self.list_expanded = scroll > 0.0;
         self.scroll_anim.snap_to(scroll);
         self.plate_anim.snap_to(self.target_plate_y());
-        if let Some((_, at)) = &mut self.closing {
-            *at = scroll;
-        }
+        // Scrolled since: that is something else done here.
+        self.closing = self.closing.take().filter(|(_, at)| (was - at).abs() <= ANIM_EPS).map(|(id, _)| (id, scroll));
     }
 
     fn target_plate_y(&self) -> f32 {
@@ -3635,12 +3656,6 @@ impl Launcher {
         }
         self.closings += 1;
         let n = self.closings;
-        let after = |time, then: Message| {
-            cosmic::task::future(async move {
-                tokio::time::sleep(time).await;
-                then
-            })
-        };
         let due = Task::batch([
             after(CLOSING_TIME, Message::ClosedWindowDue(n)),
             after(ASKING_TIME, Message::AskingWindowDue(n)),
@@ -4252,6 +4267,13 @@ thread_local!(static TOLD: std::cell::RefCell<Vec<lume_wm::WmAction>> = const { 
 fn tell_the_test(action: &lume_wm::WmAction) -> bool {
     TOLD.with(|t| t.borrow_mut().push(action.clone()));
     true
+}
+
+fn after(time: Duration, then: Message) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(time).await;
+        then
+    })
 }
 
 fn focus_window(addr: String) {
@@ -4888,6 +4910,7 @@ mod tests {
             for _ in 0..5 {
                 press(&mut app, mods, true);
             }
+            assert!(app.enter_down);
             assert_eq!(told(), [closed(2)], "actions open: {actions}, {mods:?}");
             assert_eq!(app.rows.rows.len(), 5);
         }
@@ -4981,16 +5004,30 @@ mod tests {
         }
 
         // The wheel is something else too, and a list that is redrawn is not.
-        for (wheel, goes) in [(true, false), (false, true)] {
+        for (before, after, goes) in [(true, false, false), (false, true, false), (false, false, true)] {
             let mut app = closed();
+            if before {
+                app.scroll_anim.snap_to(40.0);
+            }
             assert!(at(&mut app, soon, &[1, 2, 3]));
             let _ = app.update(Message::ViewportMoved);
-            if wheel {
+            if after {
                 app.scroll_anim.snap_to(40.0);
             }
             assert_eq!(at(&mut app, late, &[1, 2, 3]), goes);
             assert_eq!(told().len(), if goes { 2 } else { 1 });
         }
+
+        // With the key still down it waits: it would answer what the window asks.
+        let mut app = closed();
+        app.enter_down = true;
+        assert!(at(&mut app, soon, &[1, 2, 3]));
+        assert!(!at(&mut app, late, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_some()), (vec![close(2)], true));
+        let _ = app.update(Message::EnterUp);
+        assert!(at(&mut app, late, &[1, 2, 3]));
+        assert_eq!((told(), app.window.is_none()), (vec![focus(2)], true));
+        assert!(!app.enter_down);
 
         // Shut and opened again in between: that was another time.
         let mut app = closed();
