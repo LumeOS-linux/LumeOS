@@ -8,7 +8,7 @@
 //! surface only keeps which groups and bodies are expanded.
 
 mod deck;
-mod nevoa;
+pub(super) mod nevoa;
 pub mod pill;
 
 use std::collections::{HashMap, HashSet};

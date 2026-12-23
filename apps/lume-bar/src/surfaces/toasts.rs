@@ -28,6 +28,7 @@ use lume_shell_core::notifications::{self, Command, Id, Notification, State};
 use lume_ui::anim::{self, ease};
 use lume_ui::text::{self as ui_text, Style as TextStyle};
 
+use super::notifications::nevoa;
 use super::notifications::pill::{self, CLOSE_OVERHANG, Msgs, Opts, PILL_H, Tokens};
 use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
 
@@ -380,6 +381,11 @@ impl Overlay for Toasts {
             )
             .interaction(cosmic::iced::mouse::Interaction::Pointer)
             .on_press(Msg::ToggleDeck);
+            let collapse_btn: Element<'a, Msg> = if super::kit::nevoa() {
+                nevoa::capsule(look, "chevron_up", 11.0, Some("Show less"), false, Msg::ToggleDeck)
+            } else {
+                collapse_btn.into()
+            };
             col.push(
                 container(collapse_btn)
                     .width(Length::Fill)
