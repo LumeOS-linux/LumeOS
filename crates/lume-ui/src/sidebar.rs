@@ -381,14 +381,18 @@ mod tests {
                 assert_eq!(over_glass(&p, tint), p, "twice is once");
                 let whole = if percent < 100.0 && dark { Color::WHITE } else { was.fg };
                 assert_eq!((p.fg, p.accent), (whole, was.accent));
+                assert!(p.control.row_on.a > p.control.row_lit.a, "dark {dark} {percent} %");
+                if !dark || percent >= 100.0 {
+                    assert_eq!(p.control.row_lit, p.control.fill);
+                }
                 if percent == 70.0 {
                     // On paper that is almost black the row chosen is told from
                     // the side, and from one that is only pointed at.
                     let near = over(Color::from_rgb8(20, 20, 20), tint, tint.a);
                     let from = |plate: Color| (over(near, plate, plate.a).r - near.r).abs() * 255.0;
-                    let (chosen, pointed) = (from(p.control.row_on), from(p.control.fill));
+                    let (chosen, pointed) = (from(p.control.row_on), from(p.control.row_lit));
                     println!("dark {dark}, chosen {chosen:.1} and pointed {pointed:.1} levels off the side");
-                    assert!(!dark || chosen >= 18.0 && chosen > pointed, "{chosen:.1} and {pointed:.1}");
+                    assert!(!dark || chosen >= 18.0 && (8.0..=12.0).contains(&pointed), "{chosen:.1} and {pointed:.1}");
                 }
                 let behind = f32::from(u8::from(dark));
                 let ground = over(Color { r: behind, g: behind, b: behind, a: 1.0 }, tint, tint.a);
@@ -403,7 +407,7 @@ mod tests {
                 at("title", p.fg_subtle, ground, READS);
                 at("third ink", c.ink_3, ground, READS);
                 at("row", p.fg, ground, READS);
-                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
+                for (name, plate) in [("chosen", c.top), ("chosen, base", c.base), ("chosen, pointed", c.hover), ("chosen, pressed", c.pressed), ("pointed", c.fill), ("row pointed", c.row_lit), ("row chosen", c.row_on), ("the same, pointed", c.row_on_hover), ("the same, pressed", c.row_on_pressed), ("pressed", c.fill_2), ("dropped on", c.chosen)] {
                     at(name, p.fg, on(plate), READS);
                 }
                 at("placeholder", p.subtle_on(c.fill), on(c.fill), READS);

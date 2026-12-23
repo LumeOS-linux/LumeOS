@@ -251,6 +251,9 @@ pub struct ControlColors {
     /// The veil of what is sunken or under the pointer, and a stronger one.
     pub fill: Color,
     pub fill_2: Color,
+    /// `fill`, under a row of a sidebar's list that is pointed at: weaker with
+    /// the plate of the chosen one, to be told from it.
+    pub row_lit: Color,
     /// A row that is the chosen one, at rest, under the pointer and pressed.
     pub row_on: Color,
     pub row_on_hover: Color,
@@ -557,6 +560,7 @@ impl Palette {
                 pressed: paint(values.control.pressed),
                 fill: paint(values.control.fill),
                 fill_2: paint(values.control.fill_2),
+                row_lit: paint(values.control.fill),
                 row_on: paint(values.control.row_on),
                 row_on_hover: paint(values.control.row_on_hover),
                 row_on_pressed: paint(values.control.row_on_pressed),
@@ -1460,10 +1464,17 @@ impl Palette {
         }
         self.place = Place::Window;
         self.card.bg = tint;
-        if tint.a < 1.0 && Color { a: 1.0, ..tint } == self.window.side_glass {
+        let side = tint.a < 1.0 && Color { a: 1.0, ..tint } == self.window.side_glass;
+        if side {
             self.fg = self.window.side_ink;
         }
+        let was = self.control;
         self.see_through(&[Color::TRANSPARENT]);
+        if side && self.dark {
+            // As much of itself as is left of the chosen one's.
+            let c = &mut self.control;
+            c.row_lit.a = was.row_lit.a * (c.row_on.a / was.row_on.a);
+        }
         self
     }
 
@@ -1473,7 +1484,7 @@ impl Palette {
     fn see_through(&mut self, grounds: &[Color]) {
         let was = *self;
         let c = &mut self.control;
-        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
+        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.row_lit, &mut c.row_on, &mut c.row_on_hover, &mut c.row_on_pressed, &mut c.track, &mut c.thumb, &mut c.chosen] {
             *plate = was.weakened(*plate, READS);
         }
         // Only a glyph is on this one.
@@ -1747,6 +1758,7 @@ impl Palette {
             pressed: p.button_pressed,
             fill: g.hover,
             fill_2: g.pressed,
+            row_lit: g.hover,
             row_on: p.button,
             row_on_hover: p.button_hover,
             row_on_pressed: p.button_pressed,
