@@ -2268,10 +2268,7 @@ fn cc_slider<'a>(
         Some(m) => mouse_area(left_icon).interaction(mouse::Interaction::Pointer).on_press(m).into(),
         None => left_icon,
     };
-    // The new look's slider is one, also over glass: lume-ui's draws there the
-    // white capsule of today's.
-    let plain = if kit::nevoa() { Look { glass: None, ..*look } } else { *look };
-    let s = shell_slider::tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, plain)
+    let s = shell_slider::tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, *look)
         .step(0.01_f32)
         .on_release(on_release);
     if as_glass(look) {
