@@ -278,7 +278,8 @@ enum Popover {
     Actions,
 }
 
-const SHIFT_ENTER: &[&str] = &["⇧", "↵"];
+const ENTER: &str = "Enter";
+const SHIFT_ENTER: &str = "Shift+Enter";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ActionKind {
@@ -291,7 +292,9 @@ enum ActionKind {
 #[derive(Debug, Clone)]
 struct ActionEntry {
     label: &'static str,
-    keys: &'static [&'static str],
+    /// Written beside it, and then it does it: a shortcut that does
+    /// nothing is not promised.
+    key: Option<&'static str>,
     danger: bool,
     kind: ActionKind,
 }
@@ -2346,7 +2349,7 @@ impl Application for Launcher {
         } else {
             let (hint_lbl, hint_key, target_mode) = match self.mode {
                 Mode::Apps => ("Files", "/", Mode::Files),
-                Mode::Files | Mode::Running => ("Back", "⌫", Mode::Apps),
+                Mode::Files | Mode::Running => ("Back", "Backspace", Mode::Apps),
             };
             mouse_area(
                 row![
@@ -2574,7 +2577,7 @@ impl Application for Launcher {
                 row![
                     lume_ui::text::styled(primary_label, lume_ui::text::Style::Callout, true)
                         .class(cosmic::style::Text::Color(look.fg)),
-                    keycap("↵", 20.0, look),
+                    keycap(ENTER, 20.0, look),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -2584,7 +2587,7 @@ impl Application for Launcher {
             mouse_area(
                 row![
                     lume_ui::text::callout("Actions").class(cosmic::style::Text::Color(look.kbd_fg)),
-                    row![keycap("⌘", 20.0, look), keycap("K", 20.0, look)].spacing(3),
+                    keycap("Ctrl+K", 20.0, look),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -2879,14 +2882,14 @@ impl Launcher {
             Mode::Apps => {
                 let mut v = vec![ActionEntry {
                     label: "Open Application",
-                    keys: &["↵"],
+                    key: Some(ENTER),
                     danger: false,
                     kind: ActionKind::OpenPrimary,
                 }];
                 if let Some(id) = &r.id {
                     v.push(ActionEntry {
                         label: "Copy .desktop ID",
-                        keys: &["⌘", "C"],
+                        key: None,
                         danger: false,
                         kind: ActionKind::CopyValue(id.clone()),
                     });
@@ -2897,13 +2900,13 @@ impl Launcher {
                 let mut v = vec![
                     ActionEntry {
                         label: self.primary_action_label(),
-                        keys: &["↵"],
+                        key: Some(ENTER),
                         danger: false,
                         kind: ActionKind::OpenPrimary,
                     },
                     ActionEntry {
                         label: "Reveal in Folder",
-                        keys: SHIFT_ENTER,
+                        key: Some(SHIFT_ENTER),
                         danger: false,
                         kind: ActionKind::RevealInFolder,
                     },
@@ -2911,7 +2914,7 @@ impl Launcher {
                 if let Some(path) = &r.path {
                     v.push(ActionEntry {
                         label: "Copy Path",
-                        keys: &["⌘", "C"],
+                        key: None,
                         danger: false,
                         kind: ActionKind::CopyValue(path.clone()),
                     });
@@ -2921,13 +2924,13 @@ impl Launcher {
             Mode::Running => vec![
                 ActionEntry {
                     label: "Focus Window",
-                    keys: &["↵"],
+                    key: Some(ENTER),
                     danger: false,
                     kind: ActionKind::OpenPrimary,
                 },
                 ActionEntry {
                     label: "Close Window",
-                    keys: SHIFT_ENTER,
+                    key: Some(SHIFT_ENTER),
                     danger: true,
                     kind: ActionKind::CloseWindow,
                 },
@@ -2937,7 +2940,7 @@ impl Launcher {
 
     /// What Shift+Enter does to the selected row, with the actions open or not.
     fn shifted_action(&self) -> Option<ActionKind> {
-        self.context_actions().into_iter().find(|a| a.keys == SHIFT_ENTER).map(|a| a.kind)
+        self.context_actions().into_iter().find(|a| a.key == Some(SHIFT_ENTER)).map(|a| a.kind)
     }
 
     fn popover_item_count(&self) -> usize {
@@ -3578,7 +3581,7 @@ impl Launcher {
             container(lume_ui::text::subheadline("Launcher Modes").class(cosmic::style::Text::Color(look.section)))
                 .padding(Padding { top: 8.0, right: 12.0, bottom: 5.0, left: 12.0 }),
             container(column![
-                item(0, ICON_APPS.clone(), "Applications", Some("⌘1"), self.mode == Mode::Apps, Message::SetMode(Mode::Apps)),
+                item(0, ICON_APPS.clone(), "Applications", Some("Alt+1"), self.mode == Mode::Apps, Message::SetMode(Mode::Apps)),
                 item(1, ICON_FILES.clone(), "Files", Some("/"), self.mode == Mode::Files, Message::SetMode(Mode::Files)),
                 item(2, ICON_WINDOWS.clone(), "Open Windows", Some("?"), self.mode == Mode::Running, Message::SetMode(Mode::Running)),
                 container(div).padding([4, 6]),
@@ -3603,14 +3606,13 @@ impl Launcher {
             let hl = self.pop_selected == idx;
             let bg = if hl { Some(look.selection) } else { None };
             let fg = if act.danger { Color::from_rgb8(0xF8, 0x71, 0x71) } else { look.fg };
-            let keys = row(act.keys.iter().map(|k| keycap(k, 19.0, look))).spacing(3);
             let btn = mouse_area(
                 container(
                     row![
                         lume_ui::text::callout(act.label).class(cosmic::style::Text::Color(fg)),
                         widget::Space::new().width(Length::Fill),
-                        keys,
                     ]
+                    .push_maybe(act.key.map(|k| keycap(k, 19.0, look)))
                     .align_y(Alignment::Center),
                 )
                 .height(34)
@@ -4347,6 +4349,29 @@ mod tests {
             assert_eq!(app.popover, Popover::None);
             assert_eq!(app.window.is_some(), stays, "{mods:?}");
         }
+    }
+
+    /// What is written is a key of the keyboard here, and does what it says.
+    #[test]
+    fn a_shortcut_is_written_out_and_only_where_there_is_one() {
+        let shown = |mode, row| {
+            let app = launcher_of(mode, vec![row]);
+            app.context_actions().into_iter().map(|a| (a.label, a.key)).collect::<Vec<_>>()
+        };
+        let mut file = row_of("file", "a.txt", Some(false));
+        file.path = Some("/tmp/a.txt".into());
+        assert_eq!(
+            shown(Mode::Files, file),
+            [("Open File", Some("Enter")), ("Reveal in Folder", Some("Shift+Enter")), ("Copy Path", None)]
+        );
+        assert_eq!(
+            shown(Mode::Apps, app_row("an.app", "/tmp/a.png")),
+            [("Open Application", Some("Enter")), ("Copy .desktop ID", None)]
+        );
+        // Alt+1, beside «Applications».
+        let mut app = launcher_of(Mode::Files, Vec::new());
+        let _ = app.update(Message::Key(keyboard::Key::Character("1".into()), keyboard::Modifiers::ALT, event::Status::Ignored));
+        assert_eq!(app.mode, Mode::Apps);
     }
 
     fn list_cursor(rel_x: f32, rel_y: f32) -> mouse::Cursor {
