@@ -16,8 +16,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// How long lume-bar has to answer.
+/// How long lume-bar has to answer before the caller asks instead.
 const ANSWER_MAX: Duration = Duration::from_millis(500);
+
+/// How long a late answer is waited for: a bar that hung opens its card when it is back.
+const LATE_MAX: Duration = Duration::from_secs(10);
 
 fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(std::env::temp_dir)
@@ -98,28 +101,45 @@ pub fn set_dnd(on: bool) {
     }
 }
 
-/// Asks the shell to restart the computer, which it asks the user first. Whether it does: without a
-/// bar, or with one that hangs or is older than the request (it was updated, and runs still), it is
-/// for the caller to ask. Waits for the answer.
-pub fn ask_restart() -> bool {
-    ask_restart_at(&bar_socket())
+/// Asks the shell to restart the computer, which it asks the user first. `says` hears whether it
+/// does: without a bar, or with one that hangs or is older than the request (it was updated, and runs
+/// still), it is for the caller to ask. It hears `true` after a `false` if the bar answers late, and
+/// asks as well. Waits for the answer.
+pub fn ask_restart(says: impl FnMut(bool)) {
+    ask_restart_at(&bar_socket(), LATE_MAX, says)
 }
 
-fn ask_restart_at(socket: &Path) -> bool {
+fn ask_restart_at(socket: &Path, late: Duration, mut says: impl FnMut(bool)) {
     let asked = UnixStream::connect(socket).and_then(|mut s| {
         s.set_read_timeout(Some(ANSWER_MAX))?;
         s.set_write_timeout(Some(ANSWER_MAX))?;
         s.write_all(b"leave restart\n")?;
         // An older bar says nothing and waits for more: it sees the end.
         s.shutdown(std::net::Shutdown::Write)?;
-        let mut answer = String::new();
-        BufReader::new(s).read_line(&mut answer)?;
-        Ok(answer.trim_end() == "ok")
+        Ok(s)
     });
-    asked.unwrap_or_else(|e| {
-        log::warn!("lume-bar leave restart: {e}");
-        false
-    })
+    let answer = |s: &UnixStream| {
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).map(|_| line.trim_end() == "ok")
+    };
+    let failed = |e| log::warn!("lume-bar leave restart: {e}");
+    let bar = match asked {
+        Ok(bar) => bar,
+        Err(e) => {
+            failed(e);
+            return says(false);
+        }
+    };
+    match answer(&bar) {
+        Ok(asks) => says(asks),
+        Err(e) => {
+            failed(e);
+            says(false);
+            if bar.set_read_timeout(Some(late)).is_ok() && answer(&bar).unwrap_or(false) {
+                says(true);
+            }
+        }
+    }
 }
 
 /// The user changed the displays by hand: the shell's lid policy must not
@@ -152,25 +172,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket = dir.join("bar.sock");
-        assert!(!ask_restart_at(&socket), "no bar");
+        let late = Duration::from_millis(700);
+        let said = || {
+            let mut said = Vec::new();
+            ask_restart_at(&socket, late, |asks| said.push(asks));
+            said
+        };
+        assert_eq!(said(), [false], "no bar");
 
         let bar = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        for (answer, asks) in [("ok\n", true), ("", false)] {
+        for (after, answer, asks) in [
+            (0, "ok\n", &[true][..]),
+            (0, "", &[false]),
+            // It hung, and is back.
+            (800, "ok\n", &[false, true]),
+            (800, "", &[false]),
+        ] {
             let bar = bar.try_clone().unwrap();
             let served = std::thread::spawn(move || {
                 let (mut sock, _) = bar.accept().unwrap();
                 let mut line = String::new();
                 BufReader::new(sock.try_clone().unwrap()).read_line(&mut line).unwrap();
+                std::thread::sleep(Duration::from_millis(after));
                 sock.write_all(answer.as_bytes()).unwrap();
                 line
             });
-            assert_eq!(ask_restart_at(&socket), asks, "{answer:?}");
+            assert_eq!(said(), asks, "{answer:?} after {after} ms");
             assert_eq!(served.join().unwrap(), "leave restart\n");
         }
         // Hung: it takes the connection and nothing more.
         let start = std::time::Instant::now();
-        assert!(!ask_restart_at(&socket));
-        assert!(start.elapsed() < 4 * ANSWER_MAX);
+        assert_eq!(said(), [false]);
+        assert!(start.elapsed() < 2 * (ANSWER_MAX + late));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

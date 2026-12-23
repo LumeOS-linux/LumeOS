@@ -68,6 +68,8 @@ pub struct Page {
     checking: bool,
     apply_epoch: u64,
     active_job: Option<ApplyJob>,
+    /// The shell was asked for its card, and has not said yet whether it opens it.
+    asking: bool,
     confirm_reboot: bool,
     rebooting: bool,
     include_firmware: bool,
@@ -95,7 +97,8 @@ pub enum Msg {
     ToggleLog,
     ToggleIncludeFirmware(bool),
     AskRestart,
-    /// Whether the shell asks: with its card, which says what is unsaved.
+    /// Whether the shell asks: with its card, which says what is unsaved. It may say so late, after
+    /// the page asked.
     ShellAsks(bool),
     CancelRestart,
     ConfirmRestart,
@@ -165,7 +168,17 @@ fn apply_stream(kind: ApplyJobKind) -> impl cosmic::iced::futures::Stream<Item =
 }
 
 fn ask_restart_task() -> Task<Msg> {
-    Task::future(async { Msg::ShellAsks(tokio::task::spawn_blocking(shell_ipc::ask_restart).await.unwrap_or(false)) })
+    use cosmic::iced::futures::{StreamExt, channel::mpsc, stream};
+    let asked = stream::once(async {
+        let (tx, rx) = mpsc::unbounded();
+        std::thread::spawn(move || {
+            shell_ipc::ask_restart(|asks| {
+                let _ = tx.unbounded_send(Msg::ShellAsks(asks));
+            })
+        });
+        rx
+    });
+    Task::stream(asked.flatten())
 }
 
 fn reboot_task() -> Task<Msg> {
@@ -190,6 +203,7 @@ impl Page {
             checking: start_check,
             apply_epoch: 0,
             active_job: None,
+            asking: false,
             confirm_reboot: false,
             rebooting: false,
             include_firmware: false,
@@ -308,14 +322,14 @@ impl Page {
             Msg::ToggleLog => self.log_expanded = !self.log_expanded,
             Msg::ToggleIncludeFirmware(v) => self.include_firmware = v,
             Msg::AskRestart => {
-                if !self.rebooting && !self.applying() {
+                if !self.asking && !self.rebooting && !self.applying() {
+                    self.asking = true;
                     return ask_restart_task();
                 }
             }
             Msg::ShellAsks(asks) => {
-                if !asks && !self.rebooting && !self.applying() {
-                    self.confirm_reboot = true;
-                }
+                self.asking = false;
+                self.confirm_reboot = !asks && !self.rebooting && !self.applying();
             }
             Msg::CancelRestart => {
                 self.confirm_reboot = false;
@@ -652,7 +666,7 @@ impl Page {
         } else {
             accent_button(
                 if self.rebooting { "Restarting…" } else { "Restart Now" },
-                (!busy).then_some(Msg::AskRestart),
+                (!busy && !self.asking).then_some(Msg::AskRestart),
                 look,
             )
         };
@@ -940,4 +954,28 @@ fn truncate_log(log: &str) -> String {
         idx += 1;
     }
     format!("… (earlier output truncated)\n{}", &log[idx..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_page_asks_only_while_the_shell_does_not() {
+        let store = lume_settings_core::store::Store::open(std::env::temp_dir().join("lume-updates-none/settings.json"));
+        let look = Look::new(true, Color::WHITE);
+        let mut ctx = Ctx { store, look, goto: None, page_scroll: Default::default() };
+        let (mut page, _) = Page::new(&ctx);
+        let _ = page.update(Msg::AskRestart, &mut ctx);
+        assert!(page.asking && !page.confirm_reboot);
+        let _ = page.update(Msg::ShellAsks(true), &mut ctx);
+        assert!(!page.asking && !page.confirm_reboot);
+
+        let _ = page.update(Msg::AskRestart, &mut ctx);
+        let _ = page.update(Msg::ShellAsks(false), &mut ctx);
+        assert!(!page.asking && page.confirm_reboot);
+        // The bar was late: one card is enough.
+        let _ = page.update(Msg::ShellAsks(true), &mut ctx);
+        assert!(!page.confirm_reboot);
+    }
 }
