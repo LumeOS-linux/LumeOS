@@ -16,6 +16,7 @@ mod client;
 mod free;
 mod grid;
 mod hints;
+mod nevoa;
 
 use std::collections::HashMap;
 use std::env;
@@ -32,7 +33,7 @@ use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface,
 };
-use cosmic::iced::{Event, Length, Limits, Subscription, event, window};
+use cosmic::iced::{Event, Length, Limits, Size, Subscription, event, window};
 use cosmic::widget::Canvas;
 use cosmic::{Application, Element, executor};
 use lume_a11y::{A11yClient, Rect, WindowSnapshot};
@@ -535,6 +536,9 @@ impl Application for LumeHintsApp {
 
     fn view_window(&self, id: window::Id) -> Element<'_, Self::Message> {
         if self.free_indicator == Some(id) {
+            if nevoa::on() {
+                return nevoa::free(&self.palette, &self.free_band, &self.free_buttons);
+            }
             return Canvas::new(free::FreeIndicator {
                 palette: self.palette,
                 band: &self.free_band,
@@ -547,7 +551,7 @@ impl Application for LumeHintsApp {
         if self.overlay != Some(id) {
             return cosmic::iced::widget::Space::new().into();
         }
-        Canvas::new(HintsCanvas {
+        let canvas = HintsCanvas {
             palette: self.palette,
             mode: self.mode,
             origin_x: self.monitor_bounds.x as f32,
@@ -558,10 +562,11 @@ impl Application for LumeHintsApp {
             pending_action: pending_action_from_modifiers(self.modifiers),
             a11y_loading: self.a11y_loading,
             a11y_note: self.a11y_note.as_deref(),
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        };
+        if nevoa::on() {
+            return nevoa::overlay(canvas);
+        }
+        Canvas::new(canvas).width(Length::Fill).height(Length::Fill).into()
     }
 }
 
@@ -827,6 +832,11 @@ impl LumeHintsApp {
                     .unwrap_or(IcedOutput::Active);
                 let id = window::Id::unique();
                 self.free_indicator = Some(id);
+                let (size, bottom) = if nevoa::on() {
+                    nevoa::free_surface()
+                } else {
+                    (Size::new(free::SURFACE_W as f32, free::SURFACE_H as f32), free::BOTTOM_MARGIN)
+                };
                 let open = get_layer_surface(SctkLayerSurfaceSettings {
                     id,
                     layer: Layer::Overlay,
@@ -836,10 +846,10 @@ impl LumeHintsApp {
                     output: target,
                     namespace: free::NAMESPACE.to_string(),
                     margin: IcedMargin {
-                        bottom: free::BOTTOM_MARGIN,
+                        bottom,
                         ..IcedMargin::default()
                     },
-                    size: Some((Some(free::SURFACE_W), Some(free::SURFACE_H))),
+                    size: Some((Some(size.width as u32), Some(size.height as u32))),
                     exclusive_zone: 0,
                     ..Default::default()
                 });
