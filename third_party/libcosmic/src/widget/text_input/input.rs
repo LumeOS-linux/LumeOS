@@ -871,7 +871,7 @@ where
             // The same text at another size, or in another font or line, is
             // measured again.
             let laid = Some((size, font, line_height));
-            if state.dirty || state.laid != laid {
+            if state.dirty || state.laid.map(|l| l.0) != Some(size) {
                 state.dirty = false;
                 state.laid = laid;
                 let value = if self.is_secure {
