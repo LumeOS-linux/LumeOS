@@ -892,7 +892,7 @@ impl Page {
             mono_value_row("IP Address", &self.active.ip, look),
             mono_value_row("Gateway", &self.active.gateway, look),
             mono_value_row("DNS", &self.active.dns, look),
-            value_row("Security", wifi::display_security(&self.active.security), look),
+            value_row("Security", wifi::security_name(&self.active.security), look),
         ];
         let mut lines = vec![widgets::line_least(header, ACTIVE_H)];
         lines.extend(facts.into_iter().map(|fact| widgets::line_least(fact, FACT_H)));
