@@ -49,6 +49,44 @@ const OPACITY_LOCKED: bool = true;
 const SANDBOX_H: f32 = 184.0;
 const WINDOW_MODES: [&str; 2] = ["Floating (Desktop style)", "Tiled (Auto-split)"];
 
+/// A control lume-comp does nothing with: it is stored, and nobody reads it there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Everything of the tab Focus & Hover (`hypr_focus`).
+    Focus,
+    NumLock,
+    WorkspaceMotion,
+    PopupMotion,
+    GenieMesh,
+}
+
+/// The ones the new look leaves out on lume-comp. The day it reads one, that
+/// one comes off this list and its control is back; what is stored is never
+/// touched.
+///
+/// Two of `Focus` were not seen idle in a running lume-comp: "Default window
+/// mode" and "Keep focus with popovers". They are here because lume-comp does
+/// not read `hypr_focus` (checked in its ee531ac4 and in its main dc1e29cb),
+/// and must come off this list if one day it does.
+pub(crate) const UNREAD: &[Unread] =
+    &[Unread::Focus, Unread::NumLock, Unread::WorkspaceMotion, Unread::PopupMotion, Unread::GenieMesh];
+
+/// Whether a page shows `control`.
+pub(crate) fn shown(control: Unread) -> bool {
+    shows(control, widgets::nevoa(), hypr::is_lume_comp())
+}
+
+fn shows(control: Unread, new: bool, lume_comp: bool) -> bool {
+    !(new && lume_comp && UNREAD.contains(&control))
+}
+
+/// What a stepper in a row of two is of.
+fn said_of<'a>(of: &'a str, look: &Look) -> Element<'a, Msg> {
+    widgets::styled::<Msg>(of, lume_ui::text::Style::Subheadline, false, look.fg_subtle)
+        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+        .into()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Focus,
@@ -573,10 +611,19 @@ impl Page {
         Task::none()
     }
 
+    /// The tab there is to see: the look may change with the page open.
+    fn tab(&self) -> Tab {
+        if shown(Unread::Focus) { self.tab } else { Tab::Decorations }
+    }
+
     pub fn view<'a>(&'a self, ctx: &'a Ctx) -> Element<'a, Msg> {
         let look = &ctx.look;
-        let mut items: Vec<Element<'a, Msg>> = vec![self.tab_switcher(look)];
-        match self.tab {
+        let mut items: Vec<Element<'a, Msg>> = Vec::new();
+        // A tab alone needs no switcher.
+        if shown(Unread::Focus) {
+            items.push(self.tab_switcher(look));
+        }
+        match self.tab() {
             Tab::Focus => items.extend(self.focus_blocks(look)),
             Tab::Decorations => items.extend(self.decorations_blocks(ctx)),
         }
@@ -762,7 +809,13 @@ impl Page {
         if is_lume {
             appearance_rows.push(switch_row(
                 crate::widgets::said("Window titlebars (macOS SSD)", "Window titlebars"),
-                Some("Draw native LumeOS titlebars with traffic-light controls on windows".into()),
+                Some(
+                    crate::widgets::said(
+                        "Draw native LumeOS titlebars with traffic-light controls on windows",
+                        "Draw LumeOS titlebars, with their buttons, on every window",
+                    )
+                    .into(),
+                ),
                 c.ssd_enabled,
                 Msg::SsdEnabled,
                 look,
@@ -911,12 +964,12 @@ impl Page {
                 let pct = |v: f64| (v * 100.0).round() as f32;
                 let (act, inact) = (pct(active), pct(inactive));
                 let suffix = widget::row::with_children(vec![
-                    label("Focused", 11.0, look.fg_subtle),
+                    said_of("Focused", look),
                     stepper(act, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), v, inact), look)
                         .suffix("%")
                         .enabled(blur)
                         .view(),
-                    label("Unfocused", 11.0, look.fg_subtle),
+                    said_of("Unfocused", look),
                     stepper(inact, 50.0..=100.0, 5.0, move |v| Msg::Exception(class.to_string(), act, v), look)
                         .suffix("%")
                         .enabled(blur)
@@ -954,9 +1007,9 @@ impl Page {
             col = col.push(
                 widget::row::with_children(vec![
                     widget::container(label(e.class, 13.0, look.fg)).width(Length::Fill).clip(true).into(),
-                    label("Focused", 11.0, look.fg_subtle),
+                    said_of("Focused", look),
                     stepper(act, 50.0..=100.0, 1.0, move |v| Msg::Exception(c1.clone(), v, inact), look).suffix("%").view(),
-                    label("Unfocused", 11.0, look.fg_subtle),
+                    said_of("Unfocused", look),
                     stepper(inact, 50.0..=100.0, 1.0, move |v| Msg::Exception(c2.clone(), act, v), look).suffix("%").view(),
                     remove.into(),
                 ])
@@ -979,7 +1032,7 @@ impl Page {
     }
 
     pub fn subscription(&self) -> Subscription<Msg> {
-        if self.tab == Tab::Focus && self.sandbox_pending.is_some() {
+        if self.tab() == Tab::Focus && self.sandbox_pending.is_some() {
             lume_ui::anim::frames().map(|_| Msg::SandboxFrame)
         } else {
             Subscription::none()
@@ -1532,6 +1585,48 @@ impl SandboxCanvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_new_look_on_lume_comp_leaves_out_what_nobody_reads() {
+        for &control in UNREAD {
+            assert!(!shows(control, true, true), "{control:?}");
+            assert!(shows(control, false, true) && shows(control, true, false) && shows(control, false, false), "{control:?}");
+        }
+    }
+
+    /// What is left out, with values no control could give, after the pages
+    /// open and their other controls change (Motion has its own test).
+    #[test]
+    fn the_pages_leave_what_is_stored_of_the_ones_left_out() {
+        use crate::pages::{PageScroll, keyboard, mouse};
+        use lume_settings_core::store::Store;
+
+        let file = std::env::temp_dir().join(format!("lume-settings-left-out-{}.json", std::process::id()));
+        let stored = json!({
+            "hypr_focus": {"hover_focus": true, "hover_delay_ms": 7777, "default_floating": false, "mine": 0.23},
+            "hypr_input": {"numlockByDefault": true, "repeatRate": 30, "leftHanded": false},
+        });
+        std::fs::write(&file, stored.to_string()).unwrap();
+        let look = Look::new(true, Color::from_rgb8(0x25, 0x63, 0xEB));
+        let mut ctx = Ctx { store: Store::open(&file), look, goto: None, page_scroll: PageScroll::default() };
+
+        // the tasks (what the compositor is told) are not run
+        let (mut windows, _) = Page::new(&ctx);
+        let _ = windows.update(Msg::SsdEnabled(false), &mut ctx);
+        let _ = windows.update(Msg::Persist(windows.persist_gen), &mut ctx);
+        let (mut keys, _) = keyboard::Page::new(&ctx);
+        let _ = keys.update(keyboard::Msg::RepeatRate(41.0), &mut ctx);
+        let (mut pointer, _) = mouse::Page::new(&ctx);
+        let _ = pointer.update(mouse::Msg::LeftHanded(true), &mut ctx);
+
+        let after = Store::open(&file);
+        assert_eq!(after.get("hypr_decorations").unwrap()["ssdEnabled"], false);
+        let input = after.get("hypr_input").unwrap();
+        assert_eq!((&input["repeatRate"], &input["leftHanded"]), (&json!(41), &json!(true)));
+        assert_eq!(input["numlockByDefault"], true);
+        assert_eq!(after.get("hypr_focus"), stored.get("hypr_focus"));
+        let _ = std::fs::remove_file(&file);
+    }
 
     #[test]
     fn the_preview_has_the_shadows_of_the_settings() {
