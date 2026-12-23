@@ -211,6 +211,9 @@ pub fn popup_opacity(value: Option<&serde_json::Value>, blur_enabled: bool) -> O
     let opacity = if blur_enabled && material_confirmed() { crate::palette::popup_opacity(value, comp_default) } else { None };
     ON.store(opacity.is_some(), Ordering::Relaxed);
     let solid = popups_solid();
+    if SOLID.swap(solid, Ordering::Relaxed) != solid {
+        log::info!("lume-ui: the popups are {}", if solid { "solid: the compositor's glass is not of these values" } else { "of glass" });
+    }
     cosmic::theme::glass_menus::set_solid(solid);
     unless_asked(solid.then_some(crate::palette::is_solid_namespace));
     opacity
@@ -218,6 +221,8 @@ pub fn popup_opacity(value: Option<&serde_json::Value>, blur_enabled: bool) -> O
 
 /// Whether the material was on the popups when it was last asked.
 static ON: AtomicBool = AtomicBool::new(false);
+/// What the popups were last told to be, for the log.
+static SOLID: AtomicBool = AtomicBool::new(false);
 
 /// Whether the popups are solid, with no glass asked under them: the material
 /// is not on them, and what lume-comp would put there is of other values than
