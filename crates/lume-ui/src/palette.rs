@@ -1243,8 +1243,17 @@ const FAINTEST: f32 = 1.0 / 3.0;
 
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else its hue at the nearest lightness that does; `or`, where none does.
-fn readable(ink: Color, under: &[Color], least: f64, or: Color) -> Color {
-    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least);
+///
+/// Over `glass`, `under` is only the worst of what there may be, and `or` the
+/// whole ink: what reads there from its side of it reads on all the rest, and
+/// from the other side it would be lost on some of it. On a popup that worst
+/// is what lume-comp holds the glass to ([`Palette::worst_sheet`]), not white
+/// or black themselves: at 70 % and less, were its `ceiling` and `floor` let
+/// go, some of what is found here would not reach `least`.
+fn readable(ink: Color, under: &[Color], least: f64, or: Color, glass: bool) -> Color {
+    let light = |c: Color| contrast(c, as_light(0.0));
+    let sided = |c: Color, u: Color| !glass || (light(c) > light(u)) == (light(or) > light(u));
+    let reads = |c: Color| under.iter().all(|u| contrast(c, *u) >= least && sided(c, *u));
     if reads(ink) {
         return ink;
     }
@@ -1280,7 +1289,13 @@ fn as_light(v: f32) -> Color {
 
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else as little of the way to `whole` as it takes, or `whole`.
-fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
+///
+/// For an ink on glass of a program's own, `under` is that glass over both
+/// ends of what there may be behind it, black and white. An ink between the
+/// two could read on both and not on what is between them: it has to start on
+/// the side `whole` is on. Where a [`Palette`] writes, it does this by itself
+/// ([`Palette::on_row`], [`Palette::subtle_on`]).
+pub fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
     // As it is drawn, in 8 bits.
     let at = |t: f32| {
         let c = mix(ink, whole, t);
@@ -1300,6 +1315,13 @@ fn toward(ink: Color, whole: Color, under: &[Color], least: f64) -> Color {
         if reads(at(mid)) { far = mid } else { near = mid }
     }
     at(far)
+}
+
+/// [`toward`] on `glass`, the colour and the opacity a program draws over what
+/// it does not know: `ink` as it reads (`least`) with black behind it and with
+/// white. `whole` is the ink of that glass's tone, and `ink` is of the same.
+pub fn on_any_ground(ink: Color, whole: Color, glass: Color, least: f64) -> Color {
+    toward(ink, whole, &[0.0, 1.0].map(|behind| over(as_light(behind), glass, glass.a)), least)
 }
 
 /// The colour of OKLCH lightness `l` and hue `hue`, with `chroma` or as much
@@ -1436,7 +1458,7 @@ impl Palette {
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
     /// every one of them reads. Where it is kept, it goes as little towards the
     /// whole ink as it takes to be read under the pointer too; an accent the
-    /// user picked, lighter or darker.
+    /// user picked, lighter or darker on a page and towards that ink on glass.
     pub fn on_soft(&self, color: Color, plate: Color) -> Color {
         self.on_soft_plate(color, plate, true)
     }
@@ -1506,7 +1528,7 @@ impl Palette {
             return color;
         }
         let under = self.under(plates, pointed || (picked && least >= READS));
-        if picked { readable(color, &under, least, self.fg) } else { toward(color, self.fg, &under, least) }
+        if picked { readable(color, &under, least, self.fg, self.place != Place::Solid) } else { toward(color, self.fg, &under, least) }
     }
 
     /// Between the two tones of the glass.
@@ -1703,6 +1725,25 @@ mod popup_material {
         Palette::of(&set, dark, accent, shell, blur)
     }
 
+    /// As little of the way as it takes: a step less does not read, what reads
+    /// is itself, and where nothing does it is the whole ink.
+    #[test]
+    fn an_ink_goes_no_farther_to_the_whole_one_than_it_takes_to_read() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for dark in [true, false] {
+            let p = Palette::of(&set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
+            let gray = as_light(set.popup_glass.gray.get(dark) / 255.0);
+            let under = [0.0, 1.0].map(|v| over(as_light(v), gray, 0.74));
+            let least = |c: Color| under.iter().map(|u| contrast(c, *u)).fold(f64::MAX, f64::min);
+            let ink = toward(p.success, p.fg, &under, READS);
+            assert!(least(p.success) < READS, "dark {dark}: there is something to do");
+            assert!((READS..READS + 0.15).contains(&least(ink)), "dark {dark}: {ink:?} is {:.2}", least(ink));
+            assert_eq!(toward(ink, p.fg, &under, READS), ink);
+            assert_eq!(toward(p.success, p.fg, &under, 21.0), p.fg);
+            assert_eq!(on_any_ground(p.success, p.fg, Color { a: 0.74, ..gray }, READS), ink, "the same, of the glass");
+        }
+    }
+
     /// The sheet is the token's gray, as opaque as Settings says, and the
     /// rest is the theme's of its tone; half way it is between the two.
     #[test]
@@ -1728,6 +1769,44 @@ mod popup_material {
             let blue = Color::from_rgb8(0x33, 0x74, 0xEE);
             let p = of(shell_dark, blue).with_popup_material(Some(0.7));
             assert_eq!([0.0, 1.0].map(|t| p.popup_look_of(&set, t).accent), [blue; 2]);
+        }
+    }
+
+    /// An accent the user picked, on glass of any opacity: it reads on the
+    /// worst there may be behind it and on the other end as well, or it is the
+    /// whole ink. (At the nearest lightness it was a dark blue at 65 % and less
+    /// in the dark, lost over anything dark.)
+    #[test]
+    fn in_nevoa_a_picked_accent_goes_to_the_whole_ink_on_glass() {
+        let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        for accent in [0x006ECE, 0xFFD60A, 0x222222_u32] {
+            let accent = Color::from_rgb8((accent >> 16) as u8, (accent >> 8) as u8, accent as u8);
+            for (dark, opacity) in [true, false].into_iter().flat_map(|d| [0.92, 0.86, 0.7, 0.65, 0.6, 0.5, 0.3_f32].map(|o| (d, o))) {
+                let base = Palette::of(&set, dark, accent, 1.0, true);
+                let sheet = base.with_popup_material(Some(opacity)).popup_look_of(&set, base.popup_tone()).on_sheet();
+                let gray = set.popup_glass.gray.get(dark) / 255.0;
+                let window = base.on_window(Color { r: gray, g: gray, b: gray, a: opacity });
+                for p in [sheet, sheet.on_card(), window] {
+                    let c = &p.control;
+                    let glass = over(as_light(1.0 - p.far()), p.card.bg, p.card.bg.a);
+                    let best = if p.place == Place::Card { over(glass, p.sheet.card, p.sheet.card.a) } else { glass };
+                    for (what, ink, plate, least) in [
+                        ("mark", p.mark(), Color::TRANSPARENT, SEEN),
+                        ("on_row, a mark", p.on_row(accent, SEEN), Color::TRANSPARENT, SEEN),
+                        ("on_row, words", p.on_row(accent, READS), Color::TRANSPARENT, READS),
+                        ("on_soft", p.on_soft(accent, c.chosen), c.chosen, READS),
+                    ] {
+                        let at = format!("{accent:?} dark {dark} {opacity} {:?} {what}: {ink:?}", p.place);
+                        let worst = p.under(&[plate], what != "mark").into_iter().map(|u| contrast(ink, u)).fold(f64::MAX, f64::min);
+                        assert!(worst >= least || ink == p.fg, "{at} is {worst:.2} over the worst");
+                        let seen = contrast(ink, over(best, plate, plate.a));
+                        assert!(seen >= least, "{at} is {seen:.2} over the other end");
+                        let light = |c: Color| contrast(c, as_light(0.0));
+                        let sided = p.under(&[plate], what != "mark").into_iter().all(|u| (light(ink) > light(u)) == dark);
+                        assert!(sided, "{at} is on the whole ink's side");
+                    }
+                }
+            }
         }
     }
 

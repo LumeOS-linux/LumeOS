@@ -5,9 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# `--show <state>`: the dialog with an invented user, for its pictures. Never
+# in a package: it asks for a password nobody checks.
+demo = ["dep:lume-tokens"]
+
 [dependencies]
 libcosmic.workspace = true
 lume-ui.workspace = true
+lume-tokens = { path = "../../crates/lume-tokens", optional = true }
 lume-wm = { path = "../../crates/lume-wm" }
 lume-shell-core = { path = "../../crates/lume-shell-core" }
 tokio = { version = "1", features = ["rt", "sync", "time", "net", "io-util", "process", "macros"] }

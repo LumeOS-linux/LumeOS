@@ -32,6 +32,7 @@ use cosmic::iced::core::widget::Id as WidgetId;
 use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{IcedMargin, IcedOutput, SctkLayerSurfaceSettings};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, destroy_layer_surface, get_layer_surface, set_input_zone,
+    set_margin, set_size,
     set_keyboard_interactivity,
 };
 use cosmic::iced::platform_specific::shell::commands::motion::{self, Curve, Look as SurfaceLook, Motion};
@@ -280,6 +281,15 @@ pub trait Surface: Default + 'static {
     /// content and 0% idle CPU.
     fn on_warm(&mut self, _shared: &Shared) -> Task<Self::Msg> {
         Task::none()
+    }
+    /// Whether its layer follows a card that no longer fits in it, on
+    /// `Cx::remeasure`. Only for one with an [`Surface::anchor`] whose card
+    /// takes another list while open: a layer blinks as it is resized.
+    const GROWS: bool = false;
+    /// Asked to open, before the host reads its size: what the size depends
+    /// on is made here. False: it has nothing to show and stays closed.
+    fn before_open(&mut self, _shared: &Shared, _screen: &Screen) -> (bool, Task<Self::Msg>) {
+        (true, Task::none())
     }
     /// Called as it opens, with the screen it opens on (reset transient
     /// state, fetch what is read on open).
@@ -812,6 +822,8 @@ struct Host {
     reveal: Option<Reveal>,
     /// The card's left edge in its surface.
     inset: f32,
+    /// The layer's size since the open.
+    layer: (u32, u32),
     /// The animations' setting at the open (the restarted clock's).
     animated: bool,
     /// A menu's motion, not a popup's (Surface::MENU).
@@ -1075,6 +1087,8 @@ trait AnySlot {
     fn layer(&self, id: window::Id, output: WlOutput, open_at: Option<(f32, f32, f32, (u32, u32))>) -> SctkLayerSurfaceSettings;
     fn mirror_layer(&self, id: window::Id, output: WlOutput, open_at: (f32, f32, f32, (u32, u32))) -> SctkLayerSurfaceSettings;
     fn warmed(&mut self, shared: &Shared) -> Task<Message>;
+    fn grows(&self) -> bool;
+    fn before_open(&mut self, shared: &Shared, screen: &Screen) -> (bool, Task<Message>);
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message>;
     fn ipc(&self, verb: &str, arg: &str) -> Option<Event>;
     fn closing(&mut self);
@@ -1202,6 +1216,13 @@ impl<S: Surface> AnySlot for Slot<S> {
     }
     fn warmed(&mut self, shared: &Shared) -> Task<Message> {
         lift(self.surface.on_warm(shared), self.wrap)
+    }
+    fn grows(&self) -> bool {
+        S::GROWS
+    }
+    fn before_open(&mut self, shared: &Shared, screen: &Screen) -> (bool, Task<Message>) {
+        let (opens, task) = self.surface.before_open(shared, screen);
+        (opens, lift(task, self.wrap))
     }
     fn opened(&mut self, shared: &Shared, screen: &Screen) -> Task<Message> {
         lift(self.surface.on_open(shared, screen), self.wrap)
@@ -1605,12 +1626,22 @@ impl Registry {
                         Reach::Only(vec![name])
                     };
                 }
+                // Closed before it was placed (Alt let go at once): it does
+                // not open later, on its own. Another one's opening goes on.
+                if fx.close && self.placing == Some(name) {
+                    self.placing = None;
+                    self.place_gen = self.place_gen.wrapping_add(1);
+                }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
                     (true, false) => self.close(name),
                     _ => Task::none(),
                 };
-                let measure = if fx.remeasure { self.measure_soon(name) } else { Task::none() };
+                let measure = if fx.remeasure {
+                    Task::batch([self.grow(name, shared), self.measure_soon(name)])
+                } else {
+                    Task::none()
+                };
                 // OnDemand, never Exclusive (Exclusive grabs the pointer in
                 // Hyprland). Closing parks it with None anyway.
                 let keyboard = match (fx.keyboard, self.slot_mut(name)) {
@@ -1652,6 +1683,7 @@ impl Registry {
                     self.reach = Reach::Nothing;
                     return Task::none();
                 }
+                self.placing = None;
                 self.open(name, seg, bar, under, shared, env)
             }
             Event::Measured(name, bounds) => {
@@ -1805,6 +1837,7 @@ impl Registry {
         self.reach = Reach::Nothing;
         self.place_gen = self.place_gen.wrapping_add(1);
         let gen_id = self.place_gen;
+        self.placing = Some(name);
         let widget = if name == "island" && widget.is_none() {
             Some(crate::Seg::Island.id())
         } else {
@@ -1877,6 +1910,13 @@ impl Registry {
             .map(|b| b.x + b.width)
             .unwrap_or(screen.width);
 
+        // Before anything makes way for it: it may have nothing to show.
+        let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let (opens, readied) = slot.before_open(shared, &screen);
+        if !opens {
+            return readied;
+        }
+        let Some(slot) = self.slot(name) else { return Task::none() };
         let modal = slot.modal();
         let dissolve = dissolve_ms(name, slot.placement(), modal, slot.menu());
         let applet = is_applet(name, slot.placement(), modal, slot.menu());
@@ -2026,6 +2066,7 @@ impl Registry {
         let host = slot.host_mut();
         host.keyboard_on = own_keys;
         host.inset = inset;
+        host.layer = (sw, sh);
         host.origin = origin;
         host.pivot = Point::new(inset + w / 2.0, pad);
         let card_h = if host.card_h > 0.0 { host.card_h } else { (sh as f32 - pad - below).max(1.0) };
@@ -2077,6 +2118,7 @@ impl Registry {
         }
         let measure = if name == "island" { Task::none() } else { self.measure_soon(name) };
         motions.push(chain(tasks).chain(measure));
+        motions.push(readied);
         motions.push(opened);
         motions.extend(keys);
         Task::batch(motions)
@@ -2522,6 +2564,49 @@ impl Registry {
         Task::batch(NAMES.iter().filter(|n| self.is_open(n)).map(|n| self.measure_soon(n)).collect::<Vec<_>>())
     }
 
+    /// The open layers of `name`, resized and put back in their place when
+    /// its card no longer fits in them ([`Surface::GROWS`]), even if only by its
+    /// height: three windows make a narrower but taller card than four. One
+    /// that fits leaves them as they are.
+    fn grow(&mut self, name: &'static str, shared: &Shared) -> Task<Message> {
+        let Some(slot) = self.slot_mut(name) else { return Task::none() };
+        let host = slot.host();
+        let (Some(screen), Some(id)) = (host.screen.clone(), host.id()) else { return Task::none() };
+        let (had, open) = (host.layer, host.is_open());
+        let size = slot.size(shared, Some(&screen));
+        if !slot.grows() || !open || (size.0 <= had.0 && size.1 <= had.1) {
+            return Task::none();
+        }
+        let (side, below) = bleed();
+        let pad = top_pad(slot.placement());
+        let extras = slot.host().extra_windows.iter().map(|(id, _, _, screen)| (*id, screen.clone()));
+        let layers: Vec<_> = std::iter::once((id, screen)).chain(extras).collect();
+        let mut tasks = Vec::new();
+        for (i, (id, screen)) in layers.into_iter().enumerate() {
+            let Some(at) = slot.anchor(&screen) else { continue };
+            let w = slot.width(shared, &screen);
+            let (sw, sh) = slot.size(shared, Some(&screen));
+            let card_x = at.x.clamp(EDGE, (screen.width - w - EDGE).max(EDGE));
+            let left = (card_x - side).max(0.0).round();
+            let top = (at.y - pad).max(BAR_H).round();
+            let inset = card_x - left;
+            tasks.push(set_margin(id, top as i32, 0, 0, left as i32));
+            tasks.push(set_size(id, Some(sw), Some(sh)));
+            let host = slot.host_mut();
+            if i == 0 {
+                host.inset = inset;
+                host.pivot = Point::new(inset + w / 2.0, pad);
+                host.layer = (sw, sh);
+            } else {
+                // Never measured, unlike the first one's.
+                host.extra_windows[i - 1].2 = inset;
+                let card = Rectangle::new(Point::new(inset, pad), Size::new(w, (sh as f32 - pad - below).max(1.0)));
+                tasks.push(set_input_zone(id, Some(vec![card])));
+            }
+        }
+        chain(tasks)
+    }
+
     fn measure_soon(&self, name: &'static str) -> Task<Message> {
         let Some(slot) = self.slot(name) else { return Task::none() };
         if !slot.host().is_open() {
@@ -2791,6 +2876,8 @@ macro_rules! surfaces {
             /// Bumped on every placement/close so rapid sequential clicks drop
             /// stale in-flight bounds measurements.
             place_gen: u64,
+            /// Whose opening `place_gen` waits for (`Event::Placed`).
+            placing: Option<&'static str>,
             /// Whether overlay layers may mount (deferred by Bar until after its first frame).
             overlays_ready: bool,
             /// The popups go without glass (`follow_material`).
@@ -2809,6 +2896,7 @@ macro_rules! surfaces {
                     reach: Reach::default(),
                     showing: Vec::new(),
                     place_gen: 0,
+                    placing: None,
                     overlays_ready: true,
                     bare: false,
                 }
@@ -3447,6 +3535,9 @@ mod popover_tests {
         zones: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         /// Keyboard modes given (window, taking keys).
         keys: Vec<(window::Id, bool)>,
+        /// Layers put elsewhere (window, top and left) and resized.
+        placed: Vec<(window::Id, i32, i32)>,
+        sized: Vec<(window::Id, Option<u32>, Option<u32>)>,
         /// Glass regions asked for (window, region).
         glass: Vec<(window::Id, Option<Vec<Rectangle>>)>,
         _kept: Vec<cosmic::iced::runtime::Action<cosmic::Action<Message>>>,
@@ -3473,6 +3564,12 @@ mod popover_tests {
                     layer_surface::Action::InputZone { id, zone },
                 ))) => out.zones.push((*id, zone.clone())),
                 RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
+                    layer_surface::Action::Margin { id, margin },
+                ))) => out.placed.push((*id, margin.top, margin.left)),
+                RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
+                    layer_surface::Action::Size { id, width, height },
+                ))) => out.sized.push((*id, *width, *height)),
+                RtAction::PlatformSpecific(ps::Action::Wayland(ps::wayland::Action::LayerSurface(
                     layer_surface::Action::KeyboardInteractivity { id, keyboard_interactivity },
                 ))) => out.keys.push((*id, !matches!(keyboard_interactivity, KeyboardInteractivity::None))),
                 _ => {}
@@ -3480,6 +3577,126 @@ mod popover_tests {
             out._kept.push(action);
         }
         out
+    }
+
+    /// The window switcher opened by the host (`lume-bar msg open switcher`)
+    /// was measured before it had its list: the layer had the empty card's
+    /// width and cut the thumbnails at its edge.
+    #[test]
+    fn the_switcher_opened_by_name_is_as_wide_as_its_card() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+        assert!(!reg.is_open("switcher"), "no window, no card");
+        b.sv.hypr = switcher::tests::desktop(6);
+        let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+        assert!(reg.is_open("switcher"));
+        let slot = reg.slot("switcher").unwrap();
+        assert!(slot.width(&b.shared(), &b.screen) > lume_switcher::geo::EMPTY_W);
+        assert_eq!(slot.host().layer, slot.size(&b.shared(), Some(&b.screen)));
+    }
+
+    /// The switcher asked for by a key: not placed yet, its opening's number.
+    /// Nothing asked of the platform or of the compositor is run.
+    fn alt_tab(reg: &mut Registry, b: &Bench) -> u64 {
+        for msg in reg.switcher.surface.pressed() {
+            let _ = reg.event(Event::Msg(SurfaceMsg::switcher(msg)), &b.shared(), b.env());
+        }
+        assert_eq!(reg.placing, Some("switcher"));
+        assert!(!reg.is_open("switcher"));
+        reg.place_gen
+    }
+
+    fn alt_let_go(reg: &mut Registry, b: &Bench) {
+        let _ = reg.event(Event::Msg(SurfaceMsg::switcher(switcher::Switcher::let_go())), &b.shared(), b.env());
+    }
+
+    fn placed(reg: &mut Registry, b: &Bench, gen_id: u64, name: &'static str) {
+        let _ = reg.event(Event::Placed(gen_id, name, None, None, false), &b.shared(), b.env());
+    }
+
+    /// Alt let go between the key and `Event::Placed`: the switcher came up
+    /// with nobody holding it and stayed till Escape.
+    #[test]
+    fn a_surface_closed_before_it_is_placed_does_not_open() {
+        let mut b = Bench::new();
+        b.sv.hypr = switcher::tests::desktop(3);
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let first = alt_tab(&mut reg, &b);
+        alt_let_go(&mut reg, &b);
+        placed(&mut reg, &b, first, "switcher");
+        assert!(!reg.is_open("switcher"));
+
+        // Asked for again, only the new one counts.
+        let first = alt_tab(&mut reg, &b);
+        alt_let_go(&mut reg, &b);
+        let second = alt_tab(&mut reg, &b);
+        placed(&mut reg, &b, first, "switcher");
+        assert!(!reg.is_open("switcher"), "the one given up");
+        placed(&mut reg, &b, second, "switcher");
+        assert!(reg.is_open("switcher"));
+    }
+
+    /// One that closes leaves the opening of another alone.
+    #[test]
+    fn a_surface_that_closes_does_not_stop_another_from_opening() {
+        let mut b = Bench::new();
+        b.sv.hypr = switcher::tests::desktop(3);
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        let at = alt_tab(&mut reg, &b);
+        placed(&mut reg, &b, at, "switcher");
+        assert!(reg.is_open("switcher"));
+        let _ = reg.event(Event::Request(Request::Open("battery", None)), &b.shared(), b.env());
+        let battery = reg.place_gen;
+        alt_let_go(&mut reg, &b);
+        assert!(!reg.is_open("switcher"));
+        placed(&mut reg, &b, battery, "battery");
+        assert!(reg.is_open("battery"));
+    }
+
+    /// Another list while the switcher is open (Super+Tab over Alt+Tab, the
+    /// minimized windows): its layers take the bigger card, on every monitor,
+    /// and stay as they are for a smaller one.
+    #[test]
+    fn the_switchers_layers_grow_with_its_list() {
+        let mut b = Bench::new();
+        let _runtime = b.rt.enter();
+        let mut reg = Registry::default();
+        b.sv.hypr = switcher::tests::desktop(2);
+        let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+        let id = reg.switcher.host.id().unwrap();
+        let mirror = window::Id::unique();
+        let small = Screen { name: "DP-2".into(), width: 1800.0, height: 1125.0, bar: false, focused: false };
+        reg.switcher.host.extra_windows.push((mirror, small.name.clone(), 0.0, small.clone()));
+        let refresh = |reg: &mut Registry, b: &Bench| {
+            let msg = SurfaceMsg::switcher(reg.switcher.surface.refreshed());
+            asked(reg.event(Event::Msg(msg), &b.shared(), b.env()))
+        };
+
+        let had = reg.switcher.host.layer;
+        b.sv.hypr = switcher::tests::desktop(6);
+        let grown = refresh(&mut reg, &b);
+        let size = reg.slot("switcher").unwrap().size(&b.shared(), Some(&b.screen));
+        assert!(size.0 > had.0);
+        assert_eq!(reg.switcher.host.layer, size);
+        assert_eq!(grown.sized, [(id, Some(size.0), Some(size.1)), (mirror, Some(size.0), Some(size.1))]);
+        // Each in the middle of its own screen, the card's inset with it.
+        let w = reg.switcher.surface.width(&b.shared(), &b.screen);
+        for (i, (screen, inset)) in
+            [(&b.screen, reg.switcher.host.inset), (&small, reg.switcher.host.extra_windows[0].2)].into_iter().enumerate()
+        {
+            let middle = grown.placed[i].2 as f32 + inset + w / 2.0;
+            assert!((middle - screen.width / 2.0).abs() <= 1.0, "{}: {middle}", screen.name);
+        }
+        assert!(grown.zones.iter().any(|(at, _)| *at == mirror), "the copy's clicks follow");
+
+        b.sv.hypr = switcher::tests::desktop(3);
+        let less = refresh(&mut reg, &b);
+        assert!(less.sized.is_empty() && less.placed.is_empty(), "a smaller card resizes nothing");
+        assert_eq!(reg.switcher.host.layer, size);
     }
 
     /// The new look over a lume-comp without its material: a card asks for no

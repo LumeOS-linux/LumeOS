@@ -26,6 +26,7 @@ mod harness;
 mod hover;
 mod icons;
 mod motion;
+mod nevoa;
 mod pager;
 mod stage;
 mod tile;
@@ -96,7 +97,9 @@ const NAMESPACE: &str = "lume_launchpad";
 const PART: &str = "lume_launchpad/part";
 /// The context menu's width and corners.
 const MENU_W: f32 = 216.0;
-const MENU_RADIUS: f32 = 14.0;
+fn menu_radius() -> f32 {
+    if nevoa::is_on() { lume_ui::tokens::now().menu.card_radius } else { 14.0 }
+}
 const PINCH_DISMISS_THRESHOLD: f32 = 0.18;
 
 static SEARCH_INPUT_ID: std::sync::LazyLock<widget::Id> =
@@ -111,6 +114,11 @@ static ICON_CLOSE: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|
     let doc = r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3.2 3.2l7.6 7.6M10.8 3.2l-7.6 7.6"/></svg>"#;
     svg::Handle::from_memory(doc.as_bytes().to_vec())
 });
+
+/// A glyph in `color`.
+fn tinted(color: Color) -> cosmic::style::Svg {
+    cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) }))
+}
 
 fn main() -> cosmic::iced::Result {
     let arg = std::env::args().nth(1).unwrap_or_default();
@@ -192,6 +200,8 @@ pub struct Look {
     pub menu_divider: Color,
     pub modal_shadow: Color,
     pub danger: Color,
+    /// The veil, when it is a sheet of the shell's and not the Launchpad's own.
+    pub sheet: Option<VeilPaint>,
 }
 
 /// Larger than any surface: the compositor keeps what fits.
@@ -218,6 +228,9 @@ impl Look {
 
     /// What lies over the blur. Opaque without it.
     fn veil(&self) -> VeilPaint {
+        if let Some(sheet) = self.sheet {
+            return sheet;
+        }
         let (top, middle, bottom) = match (self.is_glass(), self.dark) {
             (true, dark) => {
                 let tint = if dark { Color::from_rgb8(14, 17, 24) } else { Color::from_rgb8(235, 239, 247) };
@@ -261,11 +274,21 @@ impl Look {
             selected: self.tile_selected,
             selected_edge: self.tile_selected_edge,
             icon_shadow: picture.then_some(self.icon_shadow),
-            ring: Color { a: 0.42, ..self.accent },
+            ring: if nevoa::is_on() { self.tile_selected } else { Color { a: 0.42, ..self.accent } },
+            ring_edge: if nevoa::is_on() { self.accent } else { Color::from_rgba(1.0, 1.0, 1.0, 0.85) },
         }
     }
 
-    fn read(cfg: &LaunchpadConfig) -> Self {
+    fn read(cfg: &LaunchpadConfig, p: &lume_ui::palette::Palette) -> Self {
+        let today = Self::today(cfg);
+        if !nevoa::is_on() {
+            return today;
+        }
+        let glass = today.is_glass().then(|| lume_ui::theme::read().shell_opacity);
+        Self { sheet: Some(nevoa::veil(p, glass)), ..nevoa::look(today, p) }
+    }
+
+    fn today(cfg: &LaunchpadConfig) -> Self {
         let inputs = lume_ui::theme::read();
         let dark = inputs.dark;
         let accent = inputs.accent;
@@ -302,9 +325,11 @@ impl Look {
                 menu_divider: w(0.10),
                 modal_shadow: b(0.56),
                 danger: Color::from_rgb8(0xF8, 0x71, 0x71),
+                sheet: None,
             }
         } else {
             let ink = Color::from_rgba(0.078, 0.094, 0.129, 0.94);
+            let edge = Color::from_rgba(0.06, 0.09, 0.16, 0.14);
             Self {
                 dark: false,
                 blur_active,
@@ -313,7 +338,7 @@ impl Look {
                 fg: ink,
                 sub: Color::from_rgba(0.078, 0.094, 0.129, 0.58),
                 search_bg: Color::from_rgba(1.0, 1.0, 1.0, if blur_active { 0.64 } else { 0.92 }),
-                search_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
+                search_edge: edge,
                 pill_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.38),
                 pill_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.86),
                 pill_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.12),
@@ -327,11 +352,12 @@ impl Look {
                 folder_modal_bg: Color::from_rgba(0.96, 0.97, 0.99, if blur_active { 0.84 } else { 0.97 }),
                 folder_modal_edge: Color::from_rgba(1.0, 1.0, 1.0, 0.82),
                 menu_bg: Color::from_rgba(0.98, 0.98, 0.99, if blur_active { 0.94 } else { 0.99 }),
-                menu_edge: Color::from_rgba(0.06, 0.09, 0.16, 0.14),
+                menu_edge: edge,
                 menu_plate: Color { a: 0.90, ..accent },
                 menu_divider: b(0.09),
                 modal_shadow: Color::from_rgba(0.05, 0.08, 0.14, 0.26),
                 danger: Color::from_rgb8(0xDC, 0x26, 0x26),
+                sheet: None,
             }
         }
     }
@@ -362,6 +388,8 @@ struct ContextEntry {
 
 #[derive(Debug, Clone)]
 struct ContextMenu {
+    /// The app or the folder it is of.
+    of: String,
     position: Point,
     entries: Vec<ContextEntry>,
 }
@@ -396,6 +424,8 @@ pub enum Message {
     WindowRescaled(window::Id, f32),
     TilePress { page: usize, index: usize },
     SearchTileActivate(usize),
+    /// Enter: what is chosen in the search or in the grid.
+    ActivateChosen,
     OpenAppContextMenu { app_id: String, in_folder: Option<String> },
     OpenFolderContextMenu { folder_id: String },
     ContextHover(Option<usize>),
@@ -524,7 +554,7 @@ impl Application for Launchpad {
         lume_ui::scroll::set_display_scale(monitor.scale);
         motion::set_refresh(monitor.hz);
         let metrics = GridMetrics::compute(monitor.width, monitor.height, monitor.scale, config.density);
-        let look = Look::read(&config);
+        let look = Look::read(&config, &lume_ui::theme::current());
         let palette = lume_ui::theme::current();
         let animations_enabled = lume_ui::anim::shell_animations();
 
@@ -646,7 +676,7 @@ impl Application for Launchpad {
         keys: &[&'static str],
         new: &cosmic::cosmic_theme::Theme,
     ) -> Task<Message> {
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         if keys.contains(&"icon_theme") && !new.icon_theme.is_empty() {
             self.send_icon_theme(&new.icon_theme);
@@ -659,7 +689,7 @@ impl Application for Launchpad {
         _keys: &[&'static str],
         _new: &cosmic::cosmic_theme::ThemeMode,
     ) -> Task<Message> {
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.refresh_glass()
     }
@@ -722,13 +752,8 @@ impl Application for Launchpad {
             widget::Space::new().height(self.metrics.bottom_pad).into()
         } else {
             let page_count = self.cached_pages.len();
-            container(PageDots::new(
-                self.pager.clone(),
-                page_count,
-                self.page_stride(),
-                look.dark,
-                Message::GoToPage,
-            ))
+            let paint = if nevoa::is_on() { nevoa::dots(&self.palette) } else { pager::DotsPaint::today(&look) };
+            container(PageDots::new(self.pager.clone(), page_count, self.page_stride(), paint, Message::GoToPage))
             .width(Length::Fill)
             .height(self.metrics.bottom_pad)
             .align_x(Alignment::Center)
@@ -753,11 +778,12 @@ impl Application for Launchpad {
         let chevrons: Element<'_, Message> = if searching || page_count < 2 {
             nothing()
         } else {
-            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - 20.0).max(0.0);
+            let paint = if nevoa::is_on() { nevoa::chevron(&self.palette) } else { pager::ChevronPaint::today(&look) };
+            let mid_y = (self.metrics.top_pad + self.metrics.grid_h * 0.5 - paint.side / 2.0).max(0.0);
             let inset = (self.metrics.side_pad * 0.5 - 20.0).clamp(14.0, 56.0);
             let chevron = |is_next: bool, shown: bool| {
                 let step = if is_next { 1 } else { -1 };
-                Chevron::new(is_next, look.dark, self.animations_enabled, Message::StepPage(step)).shown(shown)
+                Chevron::new(is_next, paint, self.animations_enabled, Message::StepPage(step)).shown(shown)
             };
             container(
                 row![
@@ -1142,19 +1168,17 @@ impl Launchpad {
                 self.show_hidden_sheet = false;
                 if self.sort_mode == LaunchpadSortMode::Custom && self.query.trim().is_empty() {
                     if let Some(item) = self.store.pages.get(page).and_then(|p| p.get(index)) {
-                        let (is_folder, label, app_id, icon_file, wm_class) = match item {
+                        let (is_folder, label, app_id) = match item {
                             LaunchpadItem::App { id } => {
                                 let row = self.by_id.get(id);
                                 (
                                     false,
                                     row.map(|r| r.name.clone()).unwrap_or_else(|| id.clone()),
                                     Some(id.clone()),
-                                    row.and_then(|r| r.icon_file.clone()),
-                                    row.map(|r| r.wm_class.clone()).unwrap_or_default(),
                                 )
                             }
                             LaunchpadItem::Folder { name, .. } => {
-                                (true, name.clone(), None, None, String::new())
+                                (true, name.clone(), None)
                             }
                         };
                         self.drag = Some(DragState::begin(
@@ -1164,8 +1188,6 @@ impl Launchpad {
                                 is_folder,
                                 label,
                                 app_id,
-                                icon_file,
-                                wm_class,
                             },
                             load_cursor(),
                         ));
@@ -1174,6 +1196,8 @@ impl Launchpad {
                 }
                 self.activate_grid_slot(page, index)
             }
+
+            Message::ActivateChosen => self.activate_chosen(),
 
             Message::SearchTileActivate(i) => {
                 if let Some(row) = self.search_rows.get(i).cloned() {
@@ -1229,18 +1253,20 @@ impl Launchpad {
                 });
                 entries.push(ContextEntry {
                     label: "Hide from Launchpad".to_string(),
-                    danger: true,
+                    // It can be shown again.
+                    danger: !nevoa::is_on(),
                     separator_before: false,
-                    action: ContextAction::HideApp(app_id),
+                    action: ContextAction::HideApp(app_id.clone()),
                 });
 
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of: app_id, position: load_cursor(), entries });
                 Task::none()
             }
 
             Message::OpenFolderContextMenu { folder_id } => {
                 self.drag = None;
+                let of = folder_id.clone();
                 let mut entries = vec![ContextEntry {
                     label: "Open Folder".to_string(),
                     danger: false,
@@ -1256,7 +1282,7 @@ impl Launchpad {
                     });
                 }
                 self.menu_plate.reset();
-                self.context_menu = Some(ContextMenu { position: load_cursor(), entries });
+                self.context_menu = Some(ContextMenu { of, position: load_cursor(), entries });
                 Task::none()
             }
 
@@ -1378,8 +1404,6 @@ impl Launchpad {
                             folder_id,
                             app_id: app_id.clone(),
                             label: row.map(|r| r.name.clone()).unwrap_or(app_id),
-                            icon_file: row.and_then(|r| r.icon_file.clone()),
-                            wm_class: row.map(|r| r.wm_class.clone()).unwrap_or_default(),
                         },
                         load_cursor(),
                     ));
@@ -1501,7 +1525,7 @@ impl Launchpad {
             Message::ThemeChanged => {
                 self.config = LaunchpadConfig::read();
                 self.animations_enabled = lume_ui::anim::shell_animations();
-                self.look = Look::read(&self.config);
+                self.look = Look::read(&self.config, &lume_ui::theme::current());
                 self.read_palette();
                 self.recompute_grid();
                 self.refresh_glass()
@@ -1643,8 +1667,8 @@ impl Launchpad {
             .open_folder
             .as_ref()
             .filter(|f| f.motion.is_at_rest())
-            .map(|_| (self.folder_card(), folder::CARD_RADIUS));
-        let menu = self.context_menu.as_ref().map(|menu| (self.context_menu_rect(menu), MENU_RADIUS));
+            .map(|_| (self.folder_card(), folder::card_radius()));
+        let menu = self.context_menu.as_ref().map(|menu| (self.context_menu_rect(menu), menu_radius()));
         let scale = self.monitor.scale;
         folder.into_iter().chain(menu).map(|(card, radius)| PartCard::of(card, radius, scale)).collect()
     }
@@ -1697,6 +1721,10 @@ impl Launchpad {
     /// The look of the cards of the popups' material, and their glass, at
     /// the part's tone; None while they are not of it.
     fn part_look(&self, look: Look) -> Option<(Look, folder::CardGlass)> {
+        if nevoa::is_on() {
+            // Solid ones are framed as those of glass.
+            return Some(nevoa::cards(look, &self.card_palette()));
+        }
         if !self.part {
             return None;
         }
@@ -1705,9 +1733,16 @@ impl Launchpad {
         Some((look.on_material(&p), folder::CardGlass { frame: p.card.frame, contact: g.contact }))
     }
 
+    /// The palette of the folder's card and of the menu: over glass where
+    /// lume-comp gives it, else solid.
+    fn card_palette(&self) -> lume_ui::palette::Palette {
+        let part = self.part.then(|| lume_ui::tone::look_for(PART, &self.palette)).flatten();
+        part.filter(|p| p.glass.is_some()).unwrap_or(self.palette)
+    }
+
     /// Where the context menu's card is.
     fn context_menu_rect(&self, menu: &ContextMenu) -> Rectangle {
-        let total_h = context_menu_height(menu);
+        let total_h = if nevoa::is_on() { nevoa::menu(menu, self.palette).height() } else { context_menu_height(menu) };
         let x = menu.position.x.clamp(12.0, (self.monitor.width - MENU_W - 12.0).max(12.0));
         let y = menu.position.y.clamp(12.0, (self.monitor.height - total_h - 12.0).max(12.0));
         let card = Rectangle::new(Point::new(x, y), Size::new(MENU_W, total_h));
@@ -1878,7 +1913,7 @@ impl Launchpad {
         self.arranged = None;
         self.sort_mode = self.store.sort_mode;
         self.animations_enabled = lume_ui::anim::shell_animations();
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.dock_favorites = dock::favorites();
         self.last_apps_sync = None;
@@ -1989,7 +2024,7 @@ impl Launchpad {
         // Reload live config, theme, font scale, dock pins, and monitor geometry.
         self.config = LaunchpadConfig::read();
         self.animations_enabled = lume_ui::anim::shell_animations();
-        self.look = Look::read(&self.config);
+        self.look = Look::read(&self.config, &lume_ui::theme::current());
         self.read_palette();
         self.dock_favorites = dock::favorites();
         if let Some(scale) = lume_ui::saved_text_scale() {
@@ -2167,6 +2202,26 @@ impl Launchpad {
             self.record_open(app_id);
         }
         self.begin_hide()
+    }
+
+    /// Opens what is chosen in the search or in the grid; nothing while a
+    /// card is over them.
+    fn activate_chosen(&mut self) -> Task<Message> {
+        let covered = self.context_menu.is_some()
+            || self.info_app_id.is_some()
+            || self.show_hidden_sheet
+            || self.open_folder.is_some();
+        if covered || self.window.is_none() || self.entrance.is_closing() {
+            return Task::none();
+        }
+        if !self.query.trim().is_empty() {
+            return match self.search_rows.get(self.search_selected).cloned() {
+                Some(row) => self.launch_app(row.app_id()),
+                None => Task::none(),
+            };
+        }
+        let (page, index) = self.selected.unwrap_or((self.pager.page(), 0));
+        self.activate_grid_slot(page, index)
     }
 
     fn activate_grid_slot(&mut self, page: usize, index: usize) -> Task<Message> {
@@ -2369,6 +2424,12 @@ impl Launchpad {
             }
         }
 
+        // An Enter that something focused took was for it alone: a button does
+        // its own, and the search field asks for the same as this.
+        if matches!(key, keyboard::Key::Named(Named::Enter)) {
+            return if status == event::Status::Ignored { self.activate_chosen() } else { Task::none() };
+        }
+
         // Search mode keyboard navigation.
         if !self.query.trim().is_empty() {
             let n = self.search_rows.len();
@@ -2388,12 +2449,6 @@ impl Launchpad {
                 }
                 keyboard::Key::Named(Named::ArrowUp) if n > 0 => {
                     self.search_selected = self.search_selected.saturating_sub(cols);
-                    return Task::none();
-                }
-                keyboard::Key::Named(Named::Enter) => {
-                    if let Some(row) = self.search_rows.get(self.search_selected).cloned() {
-                        return self.launch_app(row.app_id());
-                    }
                     return Task::none();
                 }
                 keyboard::Key::Named(Named::Backspace) if status == event::Status::Ignored => {
@@ -2464,9 +2519,6 @@ impl Launchpad {
                     self.selected = Some((np, ni));
                     return Task::none();
                 }
-                keyboard::Key::Named(Named::Enter) => {
-                    return self.activate_grid_slot(cur_p, cur_i);
-                }
                 _ => {}
             }
         }
@@ -2495,21 +2547,20 @@ impl Launchpad {
 
     fn top_bar_view(&self, look: Look) -> Element<'_, Message> {
         let search_w = (self.monitor.width * 0.24).clamp(260.0, 380.0);
+        if nevoa::is_on() {
+            let items = nevoa::top_bar(&self.query, search_w, self.sort_mode, self.store.hidden.len(), self.palette);
+            return self.top_bar_frame(items);
+        }
         let sub = look.sub;
         let search_icon = svg(ICON_SEARCH.clone())
             .width(15)
             .height(15)
             .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(sub) })));
 
-        let submit_msg = if !self.search_rows.is_empty() {
-            Message::SearchTileActivate(self.search_selected)
-        } else {
-            Message::Nop
-        };
         let input = widget::text_input::inline_input("Search", self.query.as_str())
             .id(SEARCH_INPUT_ID.clone())
             .on_input(Message::SearchInput)
-            .on_submit(move |_| submit_msg.clone())
+            .on_submit(|_| Message::ActivateChosen)
             .size(lume_ui::text::px(14.5))
             .width(Length::Fill);
 
@@ -2631,8 +2682,12 @@ impl Launchpad {
             }
         }
 
+        self.top_bar_frame(bar_items)
+    }
+
+    fn top_bar_frame<'a>(&self, items: Vec<Element<'a, Message>>) -> Element<'a, Message> {
         container(
-            row(bar_items)
+            row(items)
                 .spacing(12)
                 .align_y(Alignment::Center),
         )
@@ -2728,6 +2783,11 @@ impl Launchpad {
         container(rows_col).width(m.grid_w).height(m.grid_h).into()
     }
 
+    /// The app or the folder whose menu is open, which stays lit.
+    fn menu_of(&self) -> Option<&str> {
+        self.context_menu.as_ref().filter(|_| nevoa::is_on()).map(|menu| menu.of.as_str())
+    }
+
     /// The look and the motion every tile of the grid and the search shares.
     fn tile<'a>(
         &'a self,
@@ -2745,7 +2805,8 @@ impl Launchpad {
             .wrapping(Wrapping::WordOrGlyph)
             .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
             .width(Length::Fixed((m.cell_w - 14.0).max(54.0)));
-        let geometry = TileGeometry { cell: Size::new(m.cell_w, m.cell_h), inset: 3.0, radius: 18.0, gap: 8.0 };
+        let (radius, line) = if nevoa::is_on() { (nevoa::tile_radius(), Some(nevoa::label_line())) } else { (18.0, None) };
+        let geometry = TileGeometry { cell: Size::new(m.cell_w, m.cell_h), inset: 3.0, radius, gap: 8.0, line };
         Tile::new(icon, label, geometry, look.tile_paint(picture), on_press, on_right_press)
             .animate(self.animations_enabled)
             .entrance(Rc::clone(&self.entrance))
@@ -2766,12 +2827,13 @@ impl Launchpad {
                 let label = app.map_or(id.as_str(), |a| a.name.as_str());
                 let on_right_press = Message::OpenAppContextMenu { app_id: id.clone(), in_folder: None };
                 self.tile(self.app_icon_view(app, id, icon_sz, look), label, true, look, on_press, on_right_press)
+                    .held(self.menu_of() == Some(id.as_str()))
             }
             LaunchpadItem::Folder { id, name, apps } => {
                 let icon = folder::closed_folder_icon(apps, icon_sz, &self.by_id, &self.icons, look);
                 let role = self.folder_motion(id).map_or(Role::Plain, |motion| Role::Source(Rc::clone(motion)));
                 let on_right_press = Message::OpenFolderContextMenu { folder_id: id.clone() };
-                self.tile(icon, name, false, look, on_press, on_right_press).role(role)
+                self.tile(icon, name, false, look, on_press, on_right_press).role(role).held(self.menu_of() == Some(id.as_str()))
             }
         }
     }
@@ -2780,7 +2842,7 @@ impl Launchpad {
         let m = self.metrics;
         if self.search_rows.is_empty() {
             return container(
-                lume_ui::text::title3("No matching applications")
+                lume_ui::text::styled("No matching applications", lume_ui::text::Style::Title3, nevoa::is_on())
                     .class(cosmic::style::Text::Color(look.sub)),
             )
             .width(Length::Fill)
@@ -2809,7 +2871,8 @@ impl Launchpad {
                         Message::SearchTileActivate(i),
                         Message::OpenAppContextMenu { app_id: app_id.to_string(), in_folder: None },
                     )
-                    .selected(self.search_selected == i);
+                    .selected(self.search_selected == i)
+                    .held(self.menu_of() == Some(app_id));
                 r_row = r_row.push(tile);
             }
             grid_rows = grid_rows.push(r_row);
@@ -2889,8 +2952,10 @@ impl Launchpad {
             &self.by_id,
             &self.icons,
             look,
+            self.card_palette(),
             glass,
             holes,
+            self.menu_of(),
         )
     }
 
@@ -2902,9 +2967,17 @@ impl Launchpad {
         look: Look,
         part: Option<(Look, folder::CardGlass)>,
     ) -> Element<'a, Message> {
+        let Rectangle { x, y, width: menu_w, height: total_h } = self.context_menu_rect(menu);
+        let dismiss_backdrop = mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill))
+            // Not `None`: the tiles under it do not see the pointer.
+            .interaction(mouse::Interaction::Idle)
+            .on_press(Message::CloseContextMenu);
+        if nevoa::is_on() {
+            let card = mouse_area(nevoa::menu(menu, self.card_palette()).view()).on_press(Message::Nop);
+            return stack![dismiss_backdrop, pin(card).x(x).y(y)].width(Length::Fill).height(Length::Fill).into();
+        }
         let glass = part.map(|(_, glass)| glass);
         let look = part.map_or(look, |(look, _)| look);
-        let Rectangle { x, y, width: menu_w, height: total_h } = self.context_menu_rect(menu);
         let now = Instant::now();
 
         let mut rows_col = column![].spacing(0.0);
@@ -2927,7 +3000,7 @@ impl Launchpad {
             }
             let lit = self.menu_plate.glow.level(i, now) > 0.5;
             let fg = if lit {
-                Color::WHITE
+                self.palette.fg_on_accent
             } else if entry.danger {
                 look.danger
             } else {
@@ -2968,7 +3041,7 @@ impl Launchpad {
             Some(glass) => lume_ui::frame::framed(
                 container(body).width(menu_w).height(total_h),
                 bg,
-                MENU_RADIUS,
+                menu_radius(),
                 glass.frame,
                 glass.contact[0],
             )
@@ -2979,22 +3052,13 @@ impl Launchpad {
                 .height(total_h)
                 .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
                     background: Some(bg.into()),
-                    border: Border { radius: MENU_RADIUS.into(), width: 1.0, color: edge },
+                    border: Border { radius: menu_radius().into(), width: 1.0, color: edge },
                     shadow: Shadow { color: sh, offset: Vector::new(0.0, 14.0), blur_radius: 30.0 },
                     ..Default::default()
                 })))
                 .into(),
         };
         let card = mouse_area(card).on_press(Message::Nop);
-
-        let dismiss_backdrop = mouse_area(
-            container(widget::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        // Not `None`: the tiles under it do not see the pointer.
-        .interaction(mouse::Interaction::Idle)
-        .on_press(Message::CloseContextMenu);
 
         stack![dismiss_backdrop, pin(card).x(x).y(y)]
             .width(Length::Fill)
@@ -3015,6 +3079,17 @@ impl Launchpad {
             .filter(|s| !s.is_empty())
             .unwrap_or("—");
 
+        if nevoa::is_on() {
+            let lines = [
+                ("Desktop ID", app_id.to_string()),
+                ("Category", cat.to_string()),
+                ("WM Class", wm.to_string()),
+                ("Desktop File", desktop.to_string()),
+            ];
+            let file = app.map(|a| a.desktop_file.clone()).filter(|file| !file.is_empty());
+            let icon = self.app_icon_view(app, app_id, 64.0, look);
+            return nevoa::app_info(nevoa::Info { icon, name, sub, lines, file }, self.palette);
+        }
         let icon_shadow = look.icon_shadow;
         let icon = container(self.app_icon_view(app, app_id, 64.0, look)).class(cosmic::style::Container::Custom(
             Box::new(move |_| container::Style {
@@ -3080,7 +3155,7 @@ impl Launchpad {
         let close_btn = mouse_area(
             container(
                 lume_ui::text::styled("Done", lume_ui::text::Style::Callout, true)
-                    .class(cosmic::style::Text::Color(Color::WHITE)),
+                    .class(cosmic::style::Text::Color(self.palette.fg_on_accent)),
             )
             .height(30.0)
             .padding([0.0, 16.0])
@@ -3157,6 +3232,13 @@ impl Launchpad {
     }
 
     fn hidden_sheet_view<'a>(&'a self, look: Look) -> Element<'a, Message> {
+        if nevoa::is_on() {
+            let apps = self.store.hidden.iter().map(|id| {
+                let app = self.by_id.get(id);
+                (folder::mini_app_icon(app, id, 28.0, &self.icons, look), app.map_or(id.as_str(), |a| a.name.as_str()), id.clone())
+            });
+            return nevoa::hidden(apps.collect(), self.palette);
+        }
         let mut items_col = column![].spacing(6.0);
         for id in &self.store.hidden {
             let name = self.by_id.get(id).map(|a| a.name.as_str()).unwrap_or(id.as_str());
@@ -3234,44 +3316,19 @@ impl Launchpad {
 
     fn drag_ghost_view<'a>(&'a self, drag: &'a DragState, look: Look) -> Element<'a, Message> {
         let size = (self.metrics.icon_sz * 1.08).round();
-        let (label, app_id, wm_class, icon_file) = match &drag.payload {
-            DragPayload::GridItem { label, app_id, wm_class, icon_file, .. } => (
-                label.as_str(),
-                app_id.as_deref().unwrap_or(""),
-                wm_class.as_str(),
-                icon_file.as_deref(),
-            ),
-            DragPayload::FolderApp { label, app_id, wm_class, icon_file, .. } => (
-                label.as_str(),
-                app_id.as_str(),
-                wm_class.as_str(),
-                icon_file.as_deref(),
-            ),
-        };
-        let ghost_icon: Element<'a, Message> = if let Some(handle) = bespoke_svg(app_id, wm_class, label) {
-            svg(handle)
-                .width(size)
-                .height(size)
-                .into()
-        } else if let Some(h) = icon_file.and_then(|f| self.icons.get(f)) {
-            image(h.clone()).width(size).height(size).into()
-        } else {
-            let bg = look.folder_tile_bg;
-            let edge = look.folder_tile_edge;
-            let fg = look.fg;
-            container(
-                lume_ui::text::callout(label).class(cosmic::style::Text::Color(fg)),
-            )
-            .width(size)
-            .height(size)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-                background: Some(bg.into()),
-                border: Border { radius: (size * 0.24).into(), width: 1.0, color: edge },
-                ..Default::default()
-            })))
-            .into()
+        let app_icon = |id: &'a str| self.app_icon_view(self.by_id.get(id), id, size, look);
+        let ghost_icon: Element<'a, Message> = match &drag.payload {
+            DragPayload::GridItem { page, index, label, app_id, .. } => {
+                match self.cached_pages.get(*page).and_then(|items| items.get(*index)) {
+                    Some(LaunchpadItem::Folder { apps, .. }) => {
+                        folder::closed_folder_icon(apps, size, &self.by_id, &self.icons, look)
+                    }
+                    Some(LaunchpadItem::App { id }) => app_icon(id),
+                    // The list came again without it.
+                    None => app_icon(app_id.as_deref().unwrap_or(label)),
+                }
+            }
+            DragPayload::FolderApp { app_id, .. } => app_icon(app_id),
         };
 
         let lifted = container(ghost_icon).class(cosmic::style::Container::Custom(Box::new(move |_| {
@@ -3400,7 +3457,7 @@ mod tests {
 
         app.open_folder = Some(folder(FolderMotion::open(false)));
         let scale = app.monitor.scale;
-        let card = PartCard::of(app.folder_card(), folder::CARD_RADIUS, scale);
+        let card = PartCard::of(app.folder_card(), folder::card_radius(), scale);
         let part = stage::material_region(&[card], scale);
         assert!(!part.is_empty());
         assert_eq!(app.material_region(), part);
@@ -3416,10 +3473,11 @@ mod tests {
             separator_before: false,
             action: ContextAction::OpenApp("a".into()),
         };
-        app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: vec![entry] });
+        app.context_menu = Some(ContextMenu { of: "a".into(), position: Point::new(100.0, 120.0), entries: vec![entry] });
         let menu = app.context_menu_rect(app.context_menu.as_ref().unwrap());
+        assert_eq!(app.menu_of(), nevoa::is_on().then_some("a"));
         let _ = app.sync_material();
-        let both = stage::material_region(&[card, PartCard::of(menu, MENU_RADIUS, scale)], scale);
+        let both = stage::material_region(&[card, PartCard::of(menu, menu_radius(), scale)], scale);
         assert_eq!(app.material, both);
         for hover in [Some(0), None, Some(0)] {
             let _ = app.update(Message::ContextHover(hover));
@@ -3438,7 +3496,7 @@ mod tests {
 
         // Its surface gone with a part open (`Launchpad::finish_hide` takes
         // it): the part and its tone go with it.
-        app.context_menu = Some(ContextMenu { position: Point::new(100.0, 120.0), entries: Vec::new() });
+        app.context_menu = Some(ContextMenu { of: "a".into(), position: Point::new(100.0, 120.0), entries: Vec::new() });
         let _ = app.sync_material();
         assert!(!app.material.is_empty());
         lume_ui::tone::set(PART, true, Duration::ZERO);

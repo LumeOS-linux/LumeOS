@@ -268,6 +268,10 @@ package() {
   for b in "${_required_binaries[@]}"; do
     install -Dm755 "${srcdir}/target/release/${b}" "${bindir}/${b}"
   done
+  if grep -q LUME_DEMO_ICON "${bindir}/lume-polkit-agent"; then
+    echo "lume-polkit-agent was built with its demo: it asks for a password nobody checks" >&2
+    return 1
+  fi
 
   # PAM service of the screen locker (lume-lock falls back to swaylock's,
   # then login's, when this file is missing).

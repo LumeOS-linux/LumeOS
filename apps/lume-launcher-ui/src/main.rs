@@ -322,6 +322,11 @@ struct Launcher {
     query: String,
     calc_val: Option<String>,
     rows: Arc<Response>,
+    /// The id of a query nobody typed.
+    quiet_query: Option<u64>,
+    /// The windows told to close from here, and when the last one was.
+    closings: u64,
+    closed_at: Option<Instant>,
     row_bespoke_icons: Vec<Option<svg::Handle>>,
     selected: usize,
     hovered: Option<usize>,
@@ -354,6 +359,11 @@ struct Launcher {
 }
 
 const BAR_WARM_TIMEOUT: Duration = Duration::from_secs(2);
+/// A window told to close is gone by then, or stays.
+const CLOSING_TIME: Duration = Duration::from_secs(1);
+/// After one is closed another row is where it was. The next press or click is
+/// not for that one until the person had the time to see it.
+const SEEING_TIME: Duration = Duration::from_millis(400);
 const ANIM_EPS: f32 = 0.5;
 const SCROLL_TAU: f32 = 0.036;
 const PLATE_TAU: f32 = 0.022;
@@ -1741,6 +1751,8 @@ enum Message {
     RunAction(ActionKind),
     RevealRow(usize),
     CloseWindowRow(usize),
+    /// A window was told to close a while ago: see whether it did.
+    ClosedWindowDue(u64),
     Hover(usize),
     Unhover(usize),
     Activate(usize),
@@ -1794,6 +1806,9 @@ impl Application for Launcher {
                 query: String::new(),
                 calc_val: None,
                 rows: Arc::new(Response::default()),
+                quiet_query: None,
+                closings: 0,
+                closed_at: None,
                 row_bespoke_icons: Vec::new(),
                 selected: 0,
                 hovered: None,
@@ -1868,16 +1883,8 @@ impl Application for Launcher {
             },
             if is_open {
                 event::listen_with(|event, status, id| match event {
-                    Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                        // Filter out plain typing keys already captured by the focused
-                        // text_input so every keystroke doesn't trigger a duplicate
-                        // update() + view_window() rebuild alongside Message::Input.
-                        if status == event::Status::Captured
-                            && !should_forward_captured_key(&key, modifiers)
-                        {
-                            return None;
-                        }
-                        Some(Message::Key(key, modifiers, status))
+                    Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, repeat, .. }) => {
+                        heard(key, modifiers, repeat, status)
                     }
                     Event::Window(window::Event::Focused) => Some(Message::SurfaceFocused(id)),
                     Event::Window(window::Event::Unfocused) => Some(Message::SurfaceUnfocused(id)),
@@ -1993,6 +2000,19 @@ impl Application for Launcher {
                         t.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                // Asked by no one's hand: it moves nothing of what the person has under it.
+                let mut selected = 0;
+                let mut stay = None;
+                if self.quiet_query.take() == Some(resp.id) {
+                    let is = |a: &Row, b: &Row| a.address == b.address && a.name == b.name;
+                    let had = &self.rows.rows;
+                    if had.len() == resp.rows.len() && had.iter().zip(&resp.rows).all(|(a, b)| is(a, b)) {
+                        return Task::none();
+                    }
+                    let at = had.get(self.selected).and_then(|r| r.address.as_ref());
+                    selected = resp.rows.iter().position(|r| at.is_some() && r.address.as_ref() == at).unwrap_or(0);
+                    stay = Some(self.scroll_anim.target());
+                }
                 self.row_bespoke_icons = resp
                     .rows
                     .iter()
@@ -2010,9 +2030,12 @@ impl Application for Launcher {
                 if self.popover == Popover::Actions {
                     self.popover = Popover::None;
                 }
-                self.selected = 0;
+                self.selected = selected;
                 self.hovered = None;
-                self.reset_scroll();
+                match stay {
+                    Some(scroll) => self.stay_at(scroll),
+                    None => self.reset_scroll(),
+                }
                 self.prune_icons();
                 if self.warm_ready || self.window.is_some() {
                     self.decode_missing_icons()
@@ -2126,6 +2149,14 @@ impl Application for Launcher {
             }
             Message::RevealRow(i) => self.reveal_row(i),
             Message::CloseWindowRow(i) => self.close_window_row(i),
+            // Of the last one only: the one before it may still be going.
+            Message::ClosedWindowDue(n) => {
+                if n == self.closings && self.window.is_some() && self.mode == Mode::Running {
+                    self.quiet_query = Some(self.next_id);
+                    self.send_query();
+                }
+                Task::none()
+            }
             Message::Key(key, mods, status) => {
                 if self.window.is_none() {
                     return Task::none();
@@ -3470,6 +3501,28 @@ impl Launcher {
         self.plate_anim.snap_to(self.target_plate_y());
     }
 
+    /// The scroll nearest to `scroll` that shows the selected row, clear of the
+    /// top section header and of the footer's band.
+    fn scroll_showing(&self, scroll: f32) -> f32 {
+        let top = self.target_plate_y();
+        let bottom = top + ROW_H;
+        if top < scroll + SECTION_H {
+            (top - SECTION_H).max(0.0)
+        } else if bottom > scroll + LIST_CLIP_H {
+            (bottom - LIST_CLIP_H).clamp(0.0, self.max_scroll())
+        } else {
+            scroll
+        }
+    }
+
+    /// Other rows under the same eyes: the list stays where it was, as far as it goes.
+    fn stay_at(&mut self, scroll: f32) {
+        let scroll = self.scroll_showing(scroll.clamp(0.0, self.max_scroll()));
+        self.list_expanded = scroll > 0.0;
+        self.scroll_anim.snap_to(scroll);
+        self.plate_anim.snap_to(self.target_plate_y());
+    }
+
     fn target_plate_y(&self) -> f32 {
         let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
         calc_h + self.row_y(self.selected)
@@ -3489,6 +3542,7 @@ impl Launcher {
                     self.needs_default_refresh = true;
                 }
             }
+            "running" if self.just_closed() => return Task::none(),
             "running" => {
                 if let Some(addr) = row.address.clone() {
                     dispatch_wm_action_async(
@@ -3522,19 +3576,53 @@ impl Launcher {
         self.hide()
     }
 
+    fn just_closed(&self) -> bool {
+        self.closed_at.is_some_and(|t| t.elapsed() < SEEING_TIME)
+    }
+
     fn close_window_row(&mut self, index: usize) -> Task<Message> {
+        if self.just_closed() {
+            return Task::none();
+        }
         let Some(row) = self.rows.rows.get(index).cloned() else { return Task::none() };
         if let Some(addr) = row.address.clone() {
             dispatch_wm_action_async(
                 lume_wm::WmAction::CloseWindow { id: addr.clone() },
                 format!("hl.dsp.close({{ window = \"address:{addr}\" }})"),
             );
-            self.send_query();
+            self.drop_row(index);
+            self.closed_at = Some(Instant::now());
         }
+        self.closings += 1;
+        let n = self.closings;
+        let due = cosmic::task::future(async move {
+            tokio::time::sleep(CLOSING_TIME).await;
+            Message::ClosedWindowDue(n)
+        });
         if self.window.is_some() {
-            widget::text_input::focus(INPUT_ID.clone())
+            Task::batch([widget::text_input::focus(INPUT_ID.clone()), due])
         } else {
             Task::none()
+        }
+    }
+
+    /// Its program takes a while to go, or asks first and stays: the row goes
+    /// now, and comes back if the window is there after that.
+    fn drop_row(&mut self, index: usize) {
+        let mut rows = Response::clone(&self.rows);
+        rows.rows.remove(index);
+        let left = rows.rows.len();
+        self.rows = Arc::new(rows);
+        if index < self.row_bespoke_icons.len() {
+            self.row_bespoke_icons.remove(index);
+        }
+        if self.selected > index || self.selected >= left {
+            self.selected = self.selected.saturating_sub(1);
+        }
+        self.hovered = self.hovered.filter(|h| *h < left);
+        self.stay_at(self.scroll_anim.target());
+        if self.popover == Popover::Actions {
+            self.popover = Popover::None;
         }
     }
 
@@ -3561,20 +3649,11 @@ impl Launcher {
             return Task::none();
         }
         let prev_scroll_target = self.scroll_anim.target();
-        let mut next_scroll_target = prev_scroll_target;
         self.selected = s;
         if self.hovered == Some(s) {
             self.hovered = None;
         }
-        let calc_h = if self.calc_val.is_some() { ROW_H + 6.0 } else { 0.0 };
-        let top = calc_h + self.row_y(s);
-        let bottom = top + ROW_H;
-        // Keep selected row clear of top section header and of the footer's band
-        if top < next_scroll_target + SECTION_H {
-            next_scroll_target = (top - SECTION_H).max(0.0);
-        } else if bottom > next_scroll_target + LIST_CLIP_H {
-            next_scroll_target = (bottom - LIST_CLIP_H).clamp(0.0, self.max_scroll());
-        }
+        let next_scroll_target = self.scroll_showing(prev_scroll_target);
         let target_y = self.target_plate_y();
         if next_scroll_target > 0.0 {
             self.list_expanded = true;
@@ -4066,6 +4145,21 @@ fn is_typed(before: &str, after: &str, key: &str) -> bool {
     })
 }
 
+/// What a key says to the launcher. Enter held down is one Enter: what it opens
+/// or closes is chosen once.
+fn heard(key: keyboard::Key, mods: keyboard::Modifiers, repeat: bool, status: event::Status) -> Option<Message> {
+    if repeat && matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) {
+        return None;
+    }
+    // Filter out plain typing keys already captured by the focused text_input so
+    // every keystroke doesn't trigger a duplicate update() + view_window()
+    // rebuild alongside Message::Input.
+    if status == event::Status::Captured && !should_forward_captured_key(&key, mods) {
+        return None;
+    }
+    Some(Message::Key(key, mods, status))
+}
+
 /// Returns `true` when a `KeyPressed` event that was already captured by the
 /// focused `text_input` still needs to reach `Launcher::update(Message::Key)`
 /// (navigation, shortcuts, Enter, Esc, Tab, or mode-pop Backspace). Plain typing
@@ -4104,7 +4198,21 @@ fn spawn(args: &[&str]) {
     }
 }
 
+// A test tells no compositor: it reads here what one would be told.
+#[cfg(test)]
+thread_local!(static TOLD: std::cell::RefCell<Vec<lume_wm::WmAction>> = const { std::cell::RefCell::new(Vec::new()) });
+
+#[cfg(test)]
+fn tell_the_test(action: &lume_wm::WmAction) -> bool {
+    TOLD.with(|t| t.borrow_mut().push(action.clone()));
+    true
+}
+
 fn dispatch_wm_action_async(lume_action: lume_wm::WmAction, hypr_args: String) {
+    #[cfg(test)]
+    if tell_the_test(&lume_action) {
+        return;
+    }
     tokio::spawn(async move {
         if lume_wm::detect_compositor() == lume_wm::CompositorKind::LumeComp {
             let _ = lume_wm::lume_comp::send_action(lume_action).await;
@@ -4637,6 +4745,153 @@ mod tests {
 
     fn press(app: &mut Launcher, named: keyboard::key::Named, mods: keyboard::Modifiers) {
         let _ = app.update(Message::Key(keyboard::Key::Named(named), mods, event::Status::Ignored));
+    }
+
+    #[test]
+    fn a_window_told_to_close_leaves_the_list_and_is_back_if_it_stays() {
+        let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
+        let of = |ns: &[usize]| ns.iter().map(|n| window(*n)).collect::<Vec<_>>();
+        let listed = |app: &Launcher| {
+            app.rows.rows.iter().map(|r| r.address.clone().unwrap().parse().unwrap()).collect::<Vec<usize>>()
+        };
+        let mut app = launcher_of(Mode::Running, of(&[1, 2, 3, 4]));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        while rx.try_recv().is_ok() {}
+        assert!(app.window.is_some());
+
+        // The one chosen goes, and what was under it takes its place.
+        app.selected = 1;
+        app.drop_row(1);
+        assert_eq!((listed(&app), app.selected, app.row_bespoke_icons.len()), (vec![1, 3, 4], 1, 3));
+        // One above it goes, and the same window stays chosen.
+        app.drop_row(0);
+        assert_eq!((listed(&app), app.selected), (vec![3, 4], 0));
+
+        let mut later = |app: &mut Launcher, rows: Vec<Row>| {
+            let _ = {
+                let n = app.closings;
+                app.update(Message::ClosedWindowDue(n))
+            };
+            let asked: serde_json::Value = serde_json::from_str(&rx.try_recv().expect("it asks again")).unwrap();
+            assert_eq!((asked["op"].as_str(), asked["mode"].as_str()), (Some("query"), Some("running")));
+            let id = asked["id"].as_u64().unwrap();
+            let _ = app.update(Message::Results(Arc::new(Response { id, rows, ..Response::default() })));
+        };
+        // They went: nothing moves of what the person did since.
+        app.selected = 1;
+        later(&mut app, of(&[3, 4]));
+        assert_eq!((listed(&app), app.selected), (vec![3, 4], 1));
+        // One asked first, and stayed.
+        later(&mut app, of(&[2, 3, 4]));
+        assert_eq!((listed(&app), app.selected), (vec![2, 3, 4], 2));
+
+        // The last of all, and in another mode nobody asks.
+        let mut app = launcher_of(Mode::Running, of(&[1]));
+        app.drop_row(0);
+        assert_eq!((listed(&app).len(), app.selected), (0, 0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        app.mode = Mode::Apps;
+        while rx.try_recv().is_ok() {}
+        let _ = {
+            let n = app.closings;
+            app.update(Message::ClosedWindowDue(n))
+        };
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn one_press_closes_one_window_however_long_it_is_held() {
+        let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
+        let told = || TOLD.with(|t| std::mem::take(&mut *t.borrow_mut()));
+        let closed = |n: usize| lume_wm::WmAction::CloseWindow { id: n.to_string() };
+        let enter = keyboard::Key::Named(keyboard::key::Named::Enter);
+        let press = |app: &mut Launcher, mods, repeat| {
+            for status in [event::Status::Captured, event::Status::Ignored] {
+                if let Some(m) = heard(enter.clone(), mods, repeat, status) {
+                    let _ = app.update(m);
+                    return;
+                }
+            }
+        };
+        let seen = |app: &mut Launcher| app.closed_at = app.closed_at.map(|t| t - SEEING_TIME);
+        told();
+        let shift = keyboard::Modifiers::SHIFT;
+        let none = keyboard::Modifiers::empty();
+
+        // Held, with the actions shut and open, by their shortcut and by the lit one.
+        for (actions, mods) in [(false, shift), (true, shift), (true, none)] {
+            let mut app = launcher_of(Mode::Running, (1..=6).map(window).collect());
+            app.selected = 1;
+            if actions {
+                let _ = app.update(Message::TogglePopover(Popover::Actions));
+                let kinds: Vec<_> = app.context_actions().into_iter().map(|a| a.kind).collect();
+                app.pop_selected = kinds.iter().position(|k| *k == ActionKind::CloseWindow).unwrap();
+            }
+            press(&mut app, mods, false);
+            for _ in 0..90 {
+                press(&mut app, mods, true);
+            }
+            seen(&mut app);
+            for _ in 0..5 {
+                press(&mut app, mods, true);
+            }
+            assert_eq!(told(), [closed(2)], "actions open: {actions}, {mods:?}");
+            assert_eq!(app.rows.rows.len(), 5);
+        }
+
+        // Pressed again before the list was seen: nothing closes, nothing opens.
+        let mut app = launcher_of(Mode::Running, (1..=6).map(window).collect());
+        press(&mut app, shift, false);
+        press(&mut app, shift, false);
+        press(&mut app, none, false);
+        // The same with the pointer, on what came under it.
+        let _ = app.update(Message::CloseWindowRow(0));
+        let _ = app.update(Message::Activate(0));
+        assert_eq!(told(), [closed(1)]);
+        // Once it was, another press is for another window.
+        seen(&mut app);
+        press(&mut app, shift, false);
+        seen(&mut app);
+        let _ = app.update(Message::CloseWindowRow(0));
+        assert_eq!(told(), [closed(2), closed(3)]);
+
+        // Each asks later, and only the last one's question goes out.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = app.update(Message::BackendReady(BackendTx(tx)));
+        while rx.try_recv().is_ok() {}
+        let _ = app.update(Message::ClosedWindowDue(app.closings - 1));
+        assert!(rx.try_recv().is_err());
+        let _ = app.update(Message::ClosedWindowDue(app.closings));
+        assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_long_list_stays_where_it_was_when_a_window_leaves_it() {
+        let window = |n: usize| Row { address: Some(n.to_string()), ..row_of("running", &format!("window {n}"), None) };
+        let mut app = launcher_of(Mode::Running, (0..40).map(window).collect());
+        let _ = app.select(30);
+        let shows = |app: &Launcher| {
+            let (scroll, top) = (app.scroll_anim.target(), app.target_plate_y());
+            assert!(scroll > 0.0 && top >= scroll && top + ROW_H <= scroll + LIST_CLIP_H, "{scroll} {top}");
+            assert_eq!(app.plate_anim.target_y.get(), top);
+        };
+        let _ = app.close_window_row(30);
+        shows(&app);
+        // The others are not the ones it had: one stayed, above.
+        app.next_id += 1;
+        app.quiet_query = Some(app.next_id - 1);
+        let rows = (0..40).map(window).collect();
+        let _ = app.update(Message::Results(Arc::new(Response { id: app.next_id - 1, rows, ..Response::default() })));
+        assert_eq!(app.selected, 31);
+        shows(&app);
+        // The last one of all, at the end of it.
+        let _ = app.select(39);
+        app.closed_at = None;
+        let _ = app.close_window_row(39);
+        assert_eq!(app.selected, 38);
+        shows(&app);
     }
 
     #[test]

@@ -15,11 +15,14 @@
 //! - Idle: no surface, no timer.
 
 mod agent;
+#[cfg(feature = "demo")]
+mod demo;
 mod dialog;
 mod helper;
 mod manager;
 mod request;
 mod secret;
+mod view;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -80,6 +83,13 @@ enum Message {
     FadedOut(window::Id),
 }
 
+/// What is typed, pasted or gone to with the arrows is in the field and its
+/// list: a button that Tab went to lets go of the focus, and Enter is theirs.
+fn to_the_field() -> Task<Message> {
+    use cosmic::iced::advanced::widget::{operate, operation::focusable};
+    if lume_ui::tokens::now().nevoa() { operate(focusable::unfocus()) } else { Task::none() }
+}
+
 struct App {
     core: Core,
     to_manager: mpsc::UnboundedSender<FromUi>,
@@ -126,7 +136,7 @@ impl App {
         }
         let id = window::Id::unique();
         self.dialog_id = Some(id);
-        let (w, h) = dialog::SURFACE;
+        let (w, h) = dialog::surface();
         tasks.push(get_layer_surface(SctkLayerSurfaceSettings {
             id,
             layer: Layer::Overlay,
@@ -136,7 +146,7 @@ impl App {
             namespace: NAMESPACE.to_string(),
             margin: IcedMargin::default(),
             size: Some((Some(w), Some(h))),
-            exclusive_zone: 0,
+            exclusive_zone: dialog::exclusive_zone(),
             size_limits: Limits::NONE
                 .min_width(1.0)
                 .min_height(1.0)
@@ -256,6 +266,10 @@ impl App {
         } = m
         {
             self.dialog = Some(Dialog::new(serial, shown, picked));
+            #[cfg(feature = "demo")]
+            if let Some(d) = self.dialog.as_mut() {
+                demo::pose(d);
+            }
             return self.open();
         }
         let serial = match &m {
@@ -327,17 +341,21 @@ impl App {
                     let answer = std::mem::replace(&mut d.password, Secret::field());
                     d.checking = answer.chars();
                     d.busy = true;
-                    d.users_open = false;
+                    d.show_users(false);
                     self.send(FromUi::Submit { serial, answer });
                 }
             }
             Msg::Cancel => self.send(FromUi::Cancel { serial }),
             Msg::ToggleDetails => d.details_open = !d.details_open,
-            Msg::ToggleUsers => d.users_open = !d.users_open,
+            Msg::ToggleUsers => {
+                d.show_users(!d.users_open);
+                return view::to_marked(d);
+            }
+            Msg::Over(i, on) => d.pointed(i, on),
             Msg::Pick(i) => {
                 if i < d.shown.identities.len() && !d.busy {
                     d.picked = i;
-                    d.users_open = false;
+                    d.show_users(false);
                     d.password.wipe();
                     d.note = None;
                     // The new user starts from the plain password field, not
@@ -396,7 +414,7 @@ impl Application for App {
             Subscription::run(inbox_stream),
             Subscription::run(tone_stream),
             lume_ui::theme::subscription().map(|p| Message::Theme(Box::new(p))),
-            event::listen_with(|ev, _, id| match ev {
+            event::listen_with(|ev, status, id| match ev {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => {
                     match e {
                         OutputEvent::Created(_) | OutputEvent::InfoUpdate(_) => {
@@ -411,6 +429,9 @@ impl Application for App {
                         }),
                     }
                 }
+                // A button with the focus took it (Enter on Cancel, on
+                // Details): it does not send what is typed as well.
+                Event::Keyboard(_) if status == event::Status::Captured => None,
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
@@ -439,7 +460,25 @@ impl Application for App {
                     return Task::none();
                 }
                 match key {
-                    dialog::Key::Submit => self.on_dialog(Msg::Submit),
+                    // In the list it takes the row the arrows went to.
+                    dialog::Key::Submit => {
+                        let msg = match self.dialog.as_ref().map(Dialog::enter) {
+                            Some(dialog::Enter::Pick(to)) => Msg::Pick(to),
+                            Some(dialog::Enter::CloseUsers) => Msg::ToggleUsers,
+                            _ => Msg::Submit,
+                        };
+                        self.on_dialog(msg)
+                    }
+                    dialog::Key::Up | dialog::Key::Down => {
+                        let Some(d) = self.dialog.as_mut() else {
+                            return Task::none();
+                        };
+                        if d.step(matches!(key, dialog::Key::Down)) {
+                            Task::batch([view::to_marked(d), to_the_field()])
+                        } else {
+                            Task::none()
+                        }
+                    }
                     dialog::Key::Paste => {
                         match self.dialog.as_ref().filter(|d| !d.busy) {
                             // For this request only: the clipboard answers later.
@@ -456,25 +495,24 @@ impl Application for App {
                         }
                     }
                     key => {
-                        if let Some(d) = self.dialog.as_mut() {
-                            d.edit(&key);
-                        }
-                        Task::none()
+                        let edited = self.dialog.as_mut().is_some_and(|d| d.edit(&key));
+                        if edited { to_the_field() } else { Task::none() }
                     }
                 }
             }
             Message::Pasted(serial, text) => {
                 if let (Some(d), Some(t)) = (self.dialog.as_mut(), text)
                     && d.serial == serial
+                    && d.edit(&dialog::Key::Text(t))
                 {
-                    d.edit(&dialog::Key::Text(t));
+                    return to_the_field();
                 }
                 Task::none()
             }
             Message::Escape => {
                 if let Some(d) = self.dialog.as_mut() {
                     if d.users_open {
-                        d.users_open = false;
+                        d.show_users(false);
                     } else {
                         let serial = d.serial;
                         self.send(FromUi::Cancel { serial });
@@ -585,6 +623,8 @@ fn key_message(
     let k = match key.as_ref() {
         Key::Named(Named::Escape) => return Some(Message::Escape),
         Key::Named(Named::Enter) => K::Submit,
+        Key::Named(Named::ArrowUp) => K::Up,
+        Key::Named(Named::ArrowDown) => K::Down,
         Key::Named(Named::Backspace) if ctrl || modifiers.alt() => K::EraseAll,
         Key::Named(Named::Backspace) => K::Erase,
         Key::Named(Named::Insert) if modifiers.shift() => K::Paste,
@@ -676,6 +716,15 @@ fn main() -> cosmic::iced::Result {
     harden();
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("lume-polkit-agent {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    #[cfg(feature = "demo")]
+    if std::env::args().nth(1).as_deref() == Some("--show") {
+        return demo::run();
+    }
+    #[cfg(feature = "demo")]
+    if std::env::args().nth(1).as_deref() == Some("--draw") {
+        demo::draw();
         return Ok(());
     }
 

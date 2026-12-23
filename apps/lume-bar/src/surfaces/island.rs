@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::overlay;
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
@@ -806,6 +807,16 @@ impl Tokens {
         t.shell_edge = g.rim();
         t.ter = g.fg_faint();
         t.toned(look, g)
+    }
+
+    /// The palette of what is on a tab. On the dark island's chosen one the
+    /// accent does not read, lit as its plate is: as on the glass, the ink does.
+    fn on_tab(&self, chosen: bool) -> Look {
+        let mut p = self.p;
+        if chosen && self.dark {
+            p.place = palette::Place::Sheet;
+        }
+        p
     }
 
     /// What is written on the glass, in its tone's colours, also while it turns.
@@ -1874,7 +1885,7 @@ impl Island {
                         .into(),
                 );
                 if let Some(b) = badge.as_ref().filter(|_| t.drawn_anew) {
-                    parts.push(label(b.clone(), LabelKind::Accent, t.p).view());
+                    parts.push(label(b.clone(), LabelKind::Accent, t.on_tab(active)).view());
                 } else if let Some(b) = badge {
                     let b_bg = t.accent_soft;
                     let b_fg = t.ink;
@@ -2508,12 +2519,16 @@ impl Island {
             ));
         }
 
-        let shelf_head = row![
-            ui_text::emphasized("FILE SHELF · PARK FILES ACROSS WORKSPACES", TextStyle::Footnote)
-                .class(cosmic::style::Text::Color(t.ter)),
-            widget::Space::new().width(Length::Fill),
-            row(shelf_header_right).spacing(5).align_y(Alignment::Center),
-        ]
+        let shelf_title = ui_text::emphasized("FILE SHELF · PARK FILES ACROSS WORKSPACES", TextStyle::Footnote)
+            .class(cosmic::style::Text::Color(t.ter));
+        let shelf_buttons = row(shelf_header_right).spacing(5).align_y(Alignment::Center);
+        let shelf_head = if t.drawn_anew {
+            // Larger letters shorten the title, not the buttons.
+            let one_line = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+            row![shelf_title.wrapping(Wrapping::None).ellipsize(one_line).width(Length::Fill), shelf_buttons].spacing(5)
+        } else {
+            row![shelf_title, widget::Space::new().width(Length::Fill), shelf_buttons]
+        }
         .align_y(Alignment::Center);
 
         let shelf_body: Element<'a, Msg> = if self.shelf.is_empty() {
@@ -3019,6 +3034,8 @@ impl Island {
             Msg::ToggleMicMute,
         );
 
+        // Two in a narrow place: larger letters take the room of the symbols.
+        let bare = |face: Face| if t.drawn_anew && ui_text::scale() > 1.0 { Face { mark: None, ..face } } else { face };
         // One line each: the room goes by the length of what they say.
         let (ring_w, camera_w) = if t.drawn_anew {
             (Length::FillPortion(81), Length::FillPortion(97))
@@ -3030,7 +3047,7 @@ impl Island {
                 t,
                 if self.ring_light { BtnKind::Active } else { BtnKind::Normal },
                 false,
-                Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) },
+                bare(Face { tight: true, ..Face::new("Ring Light", TextStyle::Subheadline).symbol("sun_max_fill", 12.5, 5.0) }),
                 Msg::ToggleRingLight,
             ))
             .width(ring_w),
@@ -3038,7 +3055,7 @@ impl Island {
                 t,
                 BtnKind::Normal,
                 false,
-                Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) },
+                bare(Face { tight: true, ..Face::new("Camera Test", TextStyle::Subheadline).mark(Mark::Drawn(VIDEO_SVG), 12.5, 5.0) }),
                 Msg::OpenCameraPreview,
             ))
             .width(camera_w),
@@ -3050,6 +3067,8 @@ impl Island {
             column![
                 ui_text::headline("Mirror & Privacy").class(cosmic::style::Text::Color(t.fg)),
                 ui_text::subheadline("Check camera framing and toggle global PipeWire microphone mute before joining calls.")
+                    // Larger letters take a fourth line, on the button under it.
+                    .ellipsize(if t.drawn_anew { Ellipsize::End(EllipsizeHeightLimit::Lines(3)) } else { Ellipsize::None })
                     .class(cosmic::style::Text::Color(t.sec)),
             ]
             .spacing(4),
@@ -4312,6 +4331,20 @@ mod tests {
                     assert!(its.a > 0.0 && (both.a - card_s.a).abs() < 1e-6, "{both:?}, {card_s:?}");
                 }
             }
+        }
+    }
+
+    /// The accent of a label on the dark island's chosen tab, plate over plate,
+    /// is not read: there the label takes the ink's palette. No other one does.
+    #[test]
+    fn in_nevoa_the_chosen_tab_s_number_is_not_in_the_accent() {
+        if !kit::nevoa() {
+            return;
+        }
+        for dark in [false, true] {
+            let t = Tokens::of(&Look::new(dark, Color::from_rgb8(0x00, 0x6E, 0xCE), 1.0), IslandSkin::Obsidian, None);
+            assert_eq!(t.on_tab(false), t.p, "dark {dark}");
+            assert_eq!(t.on_tab(true).place, if dark { palette::Place::Sheet } else { palette::Place::Solid });
         }
     }
 
