@@ -545,7 +545,7 @@ impl SharedState {
 
     /// Whether the next click may send something: the user asked for it, or there is a text that it may send.
     fn may_send(&self) -> bool {
-        self.sends || self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
+        self.sends || !crate::actions::neg(69) && self.ran_once.iter().any(|once| matches!(once, Once::Text { .. }))
     }
 
     /// Whether this request clicked there already, on the same page.
@@ -768,8 +768,11 @@ impl SharedState {
         let others: HashSet<String> = wm.windows.iter().filter(|w| !new.iter().any(|n| n.id == w.id)).map(|w| w.id.clone()).collect();
         self.gone.extend(new_in(&self.wm_state, wm).into_iter().map(|window| Gone { portal: is_portal(&window), window, others: others.clone() }));
         for now in &new {
-            let same = |old: &&Gone| same_program(&old.window, now) && same_title(&old.window.title, &now.title, false);
-            self.other_ids.extend(self.gone.iter().filter(same).map(|old| (old.window.id.clone(), now.id.clone())));
+            let same = |old: &&Gone| same_program(&old.window, now) && (crate::actions::neg(142) || same_title(&old.window.title, &now.title, false));
+            let ids = !(crate::actions::neg(140) || crate::actions::neg(145) && !self.other_ids.is_empty());
+            let sized = |old: &&Gone| !crate::actions::neg(141) || (old.window.width, old.window.height) == (now.width, now.height);
+            let titled = |old: &&Gone| !crate::actions::neg(143) || old.window.title == now.title;
+            self.other_ids.extend(self.gone.iter().filter(|_| ids).filter(sized).filter(titled).filter(same).map(|old| (old.window.id.clone(), now.id.clone())));
         }
         // What runs now is kept later, with the id that the window had as it was clicked.
         for once in &mut self.ran_once {
@@ -777,7 +780,9 @@ impl SharedState {
         }
         if let Some(front) = in_front(wm) {
             // A box of the portal is of a process of its own.
-            self.gone.retain(|old| !(old.others.contains(&front.id) && (old.portal || same_program(&old.window, front))));
+            if !crate::actions::neg(151) {
+                self.gone.retain(|old| !((old.others.contains(&front.id) || crate::actions::neg(152)) && (old.portal && !crate::actions::neg(153) || crate::actions::neg(154) || same_program(&old.window, front))));
+            }
         }
     }
 
@@ -4160,7 +4165,7 @@ fn aimed_at<'a>(at: &Target, scene: &'a Scene, capture: Option<&LastCaptureBound
 /// may have moved it, and nobody knows where to: that is for a text. A key after it counts by the click.
 fn given_by<'a>(steps: &[Step], for_text: bool, scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
     steps.iter().rev().find_map(|step| match step {
-        Step::Keys { .. } if for_text => Some(None),
+        Step::Keys { .. } if for_text && !crate::actions::neg(114) || crate::actions::neg(130) => Some(None),
         Step::Click { at, .. } => Some(Some(at)),
         Step::Type { at, .. } if !at.is_empty() => Some(Some(at)),
         _ => None,
@@ -4443,7 +4448,7 @@ impl Page {
         let Some((a, b)) = address(self).zip(address(other)) else { return false };
         let site = |url: &str| same_address(url).split(['/', '?', '#']).next().unwrap_or_default().to_string();
         let beside = matches!((self.among, other.among), (Some((a, all)), Some((b, now))) if a != b && all == now);
-        site(&a) != site(&b) || !sent && beside && !is_another_address(&a, &b)
+        site(&a) != site(&b) || !sent && (crate::actions::neg(104) && is_another_address(&a, &b) || beside && !is_another_address(&a, &b))
     }
 
     /// Whether what is added here is another thing than what was added there: another button of a list, or another page. The
@@ -4455,7 +4460,7 @@ impl Page {
         let same_heading = whole(a).zip(whole(b)).map(|(a, b)| a == b);
         beside || match (&a.address, &b.address) {
             // A shop writes what it likes after `?`: the size, the session.
-            (Some(a), Some(b)) => is_another_address(a, b) && (is_another_product(a, b) || !(path_of(a) == path_of(b) && same_heading == Some(true))),
+            (Some(a), Some(b)) => is_another_address(a, b) && (!crate::actions::neg(131) && is_another_product(a, b) || !(!crate::actions::neg(122) && path_of(a) == path_of(b) && same_heading == Some(true))),
             (None, None) => same_heading == Some(false),
             _ => false,
         }
@@ -4576,7 +4581,7 @@ impl Once {
         if let Self::Click { on, .. } = self {
             for (old, new) in other_ids {
                 if (on.window == *old || on.later.contains(old)) && !on.later.contains(new) {
-                    on.later.push(new.clone());
+                    if crate::actions::neg(155) { on.window.clone_from(new); } else { on.later.push(new.clone()); }
                 }
             }
         }
@@ -4602,6 +4607,7 @@ impl Once {
         // With a menu of GTK or Qt open no window is in front.
         let named = at.element.is_some() || at.text.is_some();
         let menu = if named && element.is_some() { element.is_some_and(|e| e.menu) } else { scene.menu_open() || scene.window_id.is_empty() };
+        let menu = menu && !crate::actions::neg(128);
         let element = element.filter(|_| named || !menu);
         if element.is_some_and(Element::is_editable) {
             return None;
@@ -4637,6 +4643,7 @@ impl Once {
     fn typed_at(&mut self, saw: &Saw) {
         let Self::Text { field, on, .. } = self else { return };
         on.about.clone_from(&saw.typed_on);
+        if crate::actions::neg(105) { return; }
         (*field, on.among) = saw.typed_in.as_ref().map_or((None, None), |(name, among)| (Some(known_as(name)), *among));
     }
 
@@ -4679,14 +4686,14 @@ impl Once {
     /// request that `sends` something any place as high as the first click may be the same one.
     fn keeps(&self, next: &Self, window: &str, title: &str, sends: bool) -> bool {
         if let (Self::Text { field: Some(_), sent, on, .. }, Self::Text { field: Some(_), on: next_on, .. }) = (self, next) {
-            return self.is_again(next) && !on.is_another_place_for_text(next_on, *sent);
+            return self.is_again(next) && (crate::actions::neg(100) || !on.is_another_place_for_text(next_on, *sent));
         }
         let Self::Click { at, area, on, .. } = self else { return self.is_again(next) };
-        if on.is_not_in(window) {
+        if on.is_not_in(window) && !crate::actions::neg(65) {
             return false;
         }
         // On an entry of a menu it may choose that one.
-        let menu_only = |on: &Page| on.right && !on.menu;
+        let menu_only = |on: &Page| on.right && (!on.menu || crate::actions::neg(148)) && !crate::actions::neg(133);
         if matches!(next, Self::Click { on: next, .. } if menu_only(on) || menu_only(next)) {
             return false;
         }
@@ -4694,10 +4701,10 @@ impl Once {
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
             // "Arquivo" once more, when its menu is closed.
-            Some(Presses::Opens) => another_page || on.passed || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
-            Some(Presses::Leaves) => on.passed,
+            Some(Presses::Opens) => !crate::actions::neg(92) && (another_page || on.passed) || !crate::actions::neg(129) && on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
+            Some(Presses::Leaves) => !crate::actions::neg(97) && on.passed || crate::actions::neg(95) && another_page,
             // The page is asked what it is about right before the press, and this is called again then.
-            Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
+            Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || crate::actions::neg(94) && another_page || on.is_of_another_thing(next)),
             Some(Presses::Once) | None => false,
         };
         if free {
@@ -4711,12 +4718,12 @@ impl Once {
             let close = || at.zip(*spot).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 24.0);
             let beside = on.menu && next.menu && close();
             // With a menu open a click on what is beside it may still press that: not a second time what it is no way back from.
-            let shown = || !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
+            let shown = || !crate::actions::neg(134) && !on.menu && here.iter().any(|name| asks_for_a_deed(name)) && (close() || area.zip(*spot).is_some_and(|(area, (x, y))| area.contains(x, y)));
             // "Exportar" and "Exportar…", with the shortcut or without. "Exportar como PDF" and "como PNG" are two. The "Excluir"
             // that a box asks for after "Excluir…" is another button.
             let plain = |names: &[String]| names.iter().map(|name| crate::router::normalize_pt(&crate::scene::entry_name(name))).filter(|name| !name.is_empty()).collect::<Vec<_>>();
             let (old, new) = (plain(here), plain(now));
-            return if named { here.iter().any(|name| now.contains(name)) || on.menu && next.menu && old.iter().any(|name| new.contains(name)) } else { beside || shown() };
+            return if named { here.iter().any(|name| now.contains(name)) || (on.menu && next.menu || crate::actions::neg(146)) && !crate::actions::neg(147) && old.iter().any(|name| new.contains(name)) } else { beside || shown() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
@@ -4724,19 +4731,19 @@ impl Once {
         let another_button = || {
             let (Self::Click { names: here, .. }, Self::Click { names: now, on: next, .. }) = (self, next) else { return false };
             let Some((old, new)) = on.presses.zip(next.presses) else { return false };
-            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| name.trim_start_matches(|c: char| !c.is_alphabetic()).starts_with(begins)));
+            let added = || now.iter().any(|name| ["adicionad", "added"].iter().any(|begins| (if crate::actions::neg(121) { name.as_str() } else { name.trim_start_matches(|c: char| !c.is_alphabetic()) }).starts_with(begins)));
             let known = match old {
-                Presses::Once => new == Presses::Opens || on.is_another_step(next) != Some(false) && !does_it_again(here, now),
-                Presses::Adds => new != Presses::Adds && !added(),
+                Presses::Once => new == Presses::Opens || !crate::actions::neg(125) && (crate::actions::neg(124) || on.is_another_step(next) != Some(false)) && (crate::actions::neg(123) || !does_it_again(here, now)),
+                Presses::Adds => crate::actions::neg(120) || new != Presses::Adds && !added(),
                 Presses::Opens | Presses::Leaves => true,
             };
             known && !here.is_empty() && !now.is_empty() && !here.iter().any(|name| now.contains(name))
         };
-        if another_page && another_button() {
+        if another_page && another_button() && !crate::actions::neg(103) {
             return false;
         }
         let called = |click: &Self| matches!(click, Self::Click { names, .. } if names.iter().any(|name| asks_for_a_deed(name)));
-        let sends = sends || called(self) || called(next);
+        let sends = sends || !crate::actions::neg(70) && called(self) || !crate::actions::neg(71) && called(next);
         // A drawing or a game says nothing of its buttons, and a request that speaks of no such thing goes on there.
         let by_tree = area.is_some() && there.is_none_or(|(_, known, _)| known);
         if another_page && !by_tree && !sends {
@@ -4744,10 +4751,10 @@ impl Once {
         }
         const AS_HIGH: f64 = 30.0;
         let as_high = || at.zip(there.and_then(|(at, ..)| at)).is_some_and(|(a, b)| (a.1 - b.1).abs() < AS_HIGH);
-        let blank = on.blank || there.is_some_and(|(_, _, next)| next.blank);
+        let blank = crate::actions::neg(90) || on.blank || there.is_some_and(|(_, _, next)| next.blank);
         // The button to send stands beside the field.
-        let on_a_field = on.for_text && !called(self);
-        self.is_again(next) || blank && sends && !by_tree && !on_a_field && as_high()
+        let on_a_field = on.for_text && !called(self) && !crate::actions::neg(72);
+        self.is_again(next) || blank && sends && !by_tree && !on_a_field && as_high() && !crate::actions::neg(68)
     }
 
     /// Whether `next` would do once more what this one did.
@@ -4857,7 +4864,7 @@ pub(crate) fn asks_for_a_deed(prompt: &str) -> bool {
         "cadastra", "cadastre", "cadastrar", "pede", "peca", "pedir", "pedido", "pedidos",
         "pay", "payment", "buy", "order", "purchase", "checkout", "submit", "book", "sign", "erase", "cancel", "confirm", "approve", "accept", "share", "publish", "subscribe",
     ];
-    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.contains(&word))
+    asks_to_send(prompt) || crate::router::normalize_pt(prompt).split(' ').any(|word| DEEDS.contains(&word) || crate::actions::neg(91) && ["pag", "compr", "post", "sign", "book", "transf", "assin"].iter().any(|b| word.starts_with(b)))
 }
 
 /// An e-mail address, which goes into the field for whom a message is for.
@@ -5130,7 +5137,7 @@ impl TurnLog {
             format!("Não consegui: {why}. Nenhum passo foi concluído.")
         } else {
             // It may be the last of what was done.
-            if self.left.is_empty() && proof::TAKEN.contains(&why) && self.done.iter().any(|line| line == why) {
+            if !crate::actions::neg(127) && self.left.is_empty() && proof::TAKEN.contains(&why) && self.done.iter().any(|line| line == why) {
                 return format!("{}.", first_up(&self.did()));
             }
             let why = if self.done.last().is_some_and(|line| line == why) { String::new() } else { format!(": {why}") };
@@ -5233,6 +5240,7 @@ const ONLY_THE_REST: &str = " Confira na tela e peça só o que falta.";
 /// What a failure of the way to Claude says, without telling the user to ask again: that is for a request of which nothing
 /// went out. `None` for any other.
 fn not_from_the_start(said: &str) -> Option<String> {
+    if crate::actions::neg(150) { return None; }
     [". Peça de novo", " e peça de novo"].iter().find_map(|again| said.find(again)).map(|end| said[..end].to_string())
 }
 
@@ -5418,8 +5426,8 @@ async fn run_plan(
     for (i, key) in step_keys.iter_mut().enumerate() {
         // A text that says where goes there, also by its place.
         let for_text = matches!(&steps[i], Step::Type { .. });
-        if let (Some(key), Some(field)) = (key, given_by(&steps[..i + usize::from(for_text)], for_text, scene, capture.as_ref())) {
-            key.goes_to(field, scene);
+        if let (Some(key), Some(field)) = (key, given_by(&steps[..i + usize::from(for_text && !crate::actions::neg(115))], for_text, scene, capture.as_ref())) {
+            if !crate::actions::neg(113) { key.goes_to(field, scene); }
         }
     }
     // The same words for a field of the same name: which page this is tells whether it is that one.
@@ -5660,7 +5668,7 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         return;
     }
     for mut once in ran {
-        once.is_in_these_too(&st.other_ids);
+        if !crate::actions::neg(144) { once.is_in_these_too(&st.other_ids); }
         if let Once::Click { unsure, .. } = &mut once {
             *unsure = doubtful;
         }
@@ -7798,7 +7806,7 @@ pub(crate) mod tests {
     ) -> (std::path::PathBuf, Arc<std::sync::Mutex<Vec<Value>>>) {
         let mirrors = states.is_empty();
         let states = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(states)));
-        let dir = std::env::temp_dir().join(format!("lume-dived-test-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ld-{}-{}-{name}", std::process::id(), crate::actions::NEG.get()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("lume-comp.sock");
         let _ = fs::remove_file(&path);
@@ -16589,7 +16597,7 @@ sys.stdin.read()
 
         impl Script {
             fn new(name: &str, answers: &[&str]) -> Self {
-                let dir = std::env::temp_dir().join(format!("lume-dived-script-{}-{name}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("lds-{}-{}-{name}", std::process::id(), crate::actions::NEG.get()));
                 let _ = fs::remove_dir_all(&dir);
                 fs::create_dir_all(&dir).unwrap();
                 fs::write(dir.join("asked"), "").unwrap();
@@ -16992,6 +17000,7 @@ sys.stdin.read()
         }
 
         /// Something went out already: asked for again from the start, it would go out twice.
+        #[test] fn neg_150() { crate::actions::NEG.set(150); what_was_done_is_not_asked_for_again_when_claude_goes_away() }
         #[tokio::test]
         async fn what_was_done_is_not_asked_for_again_when_claude_goes_away() {
             const REST: &str = "Confira na tela e peça só o que falta.";
@@ -17533,6 +17542,11 @@ sys.stdin.read()
             assert_eq!((turn.asked.len(), turn.inputs, CLIMBED.with(|c| c.borrow().len())), (1 + MAX_RETRIES_IN_A_ROW, 0, 1), "{}", turn.answer);
         }
 
+        #[test] fn neg_65() { crate::actions::NEG.set(65); a_window_of_the_user_makes_no_click_new() }
+        #[test] fn neg_68() { crate::actions::NEG.set(68); a_window_of_the_user_makes_no_click_new() }
+        #[test] fn neg_69() { crate::actions::NEG.set(69); a_window_of_the_user_makes_no_click_new() }
+        #[test] fn neg_72() { crate::actions::NEG.set(72); a_window_of_the_user_makes_no_click_new() }
+        #[test] fn neg_131() { crate::actions::NEG.set(131); a_window_of_the_user_makes_no_click_new() }
         #[tokio::test]
         async fn a_window_of_the_user_makes_no_click_new() {
             let click = r#"{"ops":[{"type":"click","x":5,"y":5}],"continue_loop":true}"#;

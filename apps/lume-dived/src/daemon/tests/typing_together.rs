@@ -880,3 +880,15 @@ async fn pointing_at_something_says_whether_anything_came_up() {
         assert_eq!((ok, said.as_str()), (true, told), "{name}");
     }
 }
+#[test] fn neg_62() { crate::actions::NEG.set(62); a_button_that_was_pressed_is_known_when_it_is_found_again() }
+#[test] fn neg_70() { crate::actions::NEG.set(70); the_name_of_either_button_holds_the_second_click_back() }
+#[test] fn neg_71() { crate::actions::NEG.set(71); the_name_of_either_button_holds_the_second_click_back() }
+#[test] fn neg_98() { crate::actions::NEG.set(98); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_116() { crate::actions::NEG.set(116); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_118() { crate::actions::NEG.set(118); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_119() { crate::actions::NEG.set(119); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_117() { crate::actions::NEG.set(117); the_enter_of_the_next_step_waits_for_the_text_to_stay() }
+#[test] fn neg_101() { crate::actions::NEG.set(101); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_102() { crate::actions::NEG.set(102); a_field_that_went_empty_is_not_typed_into_again() }
+#[test] fn neg_106() { crate::actions::NEG.set(106); what_a_field_shows_after_it_took_the_text_is_no_reason_to_type_again() }
+#[test] fn neg_108() { crate::actions::NEG.set(108); a_short_text_that_comes_late_is_waited_for() }

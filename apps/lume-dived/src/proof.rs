@@ -100,7 +100,7 @@ impl Act {
         match (self.kind, self.fate) {
             (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
             (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
-            (Kind::Type, _) if self.why.is_some_and(|why| TAKEN.contains(&why)) => (format!("Antes disso, {}.", self.why.unwrap_or_default()), false),
+            (Kind::Type, _) if !crate::actions::neg(149) && self.why.is_some_and(|why| TAKEN.contains(&why)) => (format!("Antes disso, {}.", self.why.unwrap_or_default()), false),
             (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
             (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
             (Kind::Steps, _) if !known => (SOME.into(), false),
@@ -286,7 +286,7 @@ impl Proof {
         if any(|act| matches!(act.fate, None | Some(Fate::Unknown))) {
             return Fate::Unknown;
         }
-        if self.has_lost_sight() {
+        if self.has_lost_sight() && !crate::actions::neg(107) {
             return Fate::Ran;
         }
         // A text after the last press, which nobody could read, is not seen because the press was.
@@ -492,7 +492,7 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
             || ["\" is not visible on this window", "\" did not receive keyboard focus"].iter().any(|end| error.ends_with(end)));
     if sent {
         Fate::Unknown
-    } else if of_the_target || ABOUT_THE_WAY.iter().any(|beginning| error.starts_with(beginning)) {
+    } else if of_the_target || ABOUT_THE_WAY.iter().any(|beginning| error.starts_with(beginning) && !(crate::actions::neg(96) && error == crate::daemon::REPEATED_LATER)) {
         Fate::Nothing
     } else {
         Fate::Refused
@@ -689,6 +689,7 @@ mod tests {
         assert!(Proof::default().may_climb());
     }
 
+    #[test] fn neg_149() { crate::actions::NEG.set(149); a_request_that_broke_off_says_which_text_went_out() }
     #[test]
     fn a_request_that_broke_off_says_which_text_went_out() {
         let after = |kind: Kind, fate: Option<Fate>, sent: u64| {
