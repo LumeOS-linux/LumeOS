@@ -455,9 +455,10 @@ pub fn field(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
     field_of(input, false)
 }
 
-/// The same, on the window's bar or beside its places.
-pub fn field_on_glass(input: TextInput<'_, Message>) -> TextInput<'_, Message> {
-    if nevoa() { lume_ui::shell::field::field(input, false, on_glass()) } else { input }
+/// The same, on the window's bar or beside its places; `wrong` when what is in
+/// it is.
+pub fn field_on_glass(input: TextInput<'_, Message>, wrong: bool) -> TextInput<'_, Message> {
+    if nevoa() { lume_ui::shell::field::field(input, wrong, on_glass()) } else { input }
 }
 
 /// The same as [`field`]; `wrong` when what is in it is.
@@ -563,7 +564,7 @@ pub fn open_field<'a>(query: &'a str, id: widget::Id, width: f32) -> TextInput<'
         .on_submit(|_| Message::SearchSubmit)
         .leading_icon(magnifier.into());
     let input = if query.is_empty() { input } else { input.trailing_icon(clear) };
-    field_on_glass(input).width(width)
+    field_on_glass(input, false).width(width)
 }
 
 /// A glyph in the bar's field, no taller than the line that is typed: the
