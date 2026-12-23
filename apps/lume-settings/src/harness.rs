@@ -1010,12 +1010,14 @@ fn generals_rows_open_with_the_keyboard() {
             repeat: false,
         })
     };
-    let mut b = Bench::new(Section::General);
-    let _ = b.draw();
-    // The sidebar's search.
-    b.focus_next();
-    for row in [About, Storage, DateTime, Applications, Defaults] {
-        b.focus_next();
+    for (i, row) in [About, Storage, DateTime, Applications, Defaults].into_iter().enumerate() {
+        // Enter leaves General: each row is reached from a window of its own.
+        let mut b = Bench::new(Section::General);
+        let _ = b.draw();
+        // The sidebar's search, then the rows down to this one.
+        for _ in 0..i + 2 {
+            b.focus_next();
+        }
         let (msgs, _) = b.send(enter());
         assert!(
             msgs.iter().any(|m| matches!(m, Message::Page(PageMsg::General(pages::general::Msg::Open(s))) if *s == row)),
