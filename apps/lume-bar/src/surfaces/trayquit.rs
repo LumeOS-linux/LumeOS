@@ -13,7 +13,7 @@ use cosmic::Element;
 use cosmic::app::Task;
 use cosmic::iced::alignment::Horizontal;
 use cosmic::iced::core::widget::Id as WidgetId;
-use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::widget::text::{LineHeight, Wrapping};
 use cosmic::iced::{
     Background, Color, ContentFit, Event as IcedEvent, Length, Padding, Subscription, event, keyboard,
 };
@@ -32,6 +32,14 @@ const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
 const ICON_SIZE: f32 = 44.0;
 const BUTTON_H: f32 = 28.0;
+/// The bold 13 px title's line, and the box it is centred in. At iced's 1.2
+/// and in 18 px the leg of «g» in «Log Out?» was cut (seen on the VM): the
+/// box leaves room under the line for g, p, q, y and ç.
+pub(super) const TITLE_LINE: LineHeight = LineHeight::Relative(1.3);
+pub(super) const TITLE_H: f32 = 22.0;
+/// The body's two lines at 11 px and 1.3, with the same room under the last.
+const BODY_LINE: LineHeight = LineHeight::Relative(1.3);
+const BODY_H: f32 = 34.0;
 /// Design system control corner (`SysTray.qml` `buttonRadius: Theme.radiusCtl`).
 const BUTTON_RADIUS: f32 = lume_ui::tokens::RADIUS_CTL;
 const BUTTON_GAP: f32 = 10.0;
@@ -244,25 +252,27 @@ impl Surface for TrayQuit {
             text(format!("Quit {name}?"))
                 .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
+                .line_height(TITLE_LINE)
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg)),
         )
         .width(Length::Fill)
-        .height(18)
+        .height(TITLE_H)
         .center_x(Length::Fill)
-        .center_y(18)
+        .center_y(TITLE_H)
         .clip(true);
 
         let body = container(
             text(format!("{name} will stop running in the background."))
                 .size(lume_ui::text::px(11.0))
+                .line_height(BODY_LINE)
                 .wrapping(Wrapping::Word)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
         .width(Length::Fill)
-        .height(30)
+        .height(BODY_H)
         .center_x(Length::Fill)
         .clip(true);
 

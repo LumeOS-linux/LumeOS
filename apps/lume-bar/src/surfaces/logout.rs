@@ -17,13 +17,12 @@ use cosmic::widget::{self, container, text};
 use lume_shell_core::hypr;
 
 use super::kit;
-use super::trayquit::{cancel_button, destructive_button};
+use super::trayquit::{TITLE_H, TITLE_LINE, cancel_button, destructive_button};
 use super::{Cx, Placement, Screen, Shared, Surface};
 
 const PAD: f32 = 14.0;
 const TOP_PAD: f32 = PAD + 2.0;
 const ICON_SIZE: f32 = 44.0;
-const TITLE_H: f32 = 18.0;
 /// The body's line at 11 px and 1.3 (a larger text size takes more).
 const BODY_LINE: f32 = 15.0;
 /// Room for three lines: the error («Couldn't log out: this lume-comp is too
@@ -102,6 +101,7 @@ impl Surface for LogOut {
             text("Log Out?")
                 .size(lume_ui::text::px(13.0))
                 .font(cosmic::font::bold())
+                .line_height(TITLE_LINE)
                 .wrapping(Wrapping::None)
                 .align_x(Horizontal::Center)
                 .class(cosmic::style::Text::Color(look.fg)),
@@ -204,7 +204,17 @@ mod tests {
 
     #[test]
     fn the_card_is_as_tall_as_what_it_holds() {
-        assert_eq!(CARD_H, 190.0);
+        assert_eq!(CARD_H, 194.0);
+    }
+
+    /// Seen in the VM: the leg of «g» in «Log Out?» was cut at 18 px. The
+    /// title's box keeps room under its line for the descenders.
+    #[test]
+    fn the_title_has_room_under_its_line() {
+        let cosmic::iced::widget::text::LineHeight::Relative(line) = TITLE_LINE else {
+            panic!("the title's line is relative to its size");
+        };
+        assert!(TITLE_H >= lume_ui::text::px(13.0) * line + 4.0);
     }
 
     /// Seen in the VM: the body's second line was cut at 30 px. The error takes three lines.
