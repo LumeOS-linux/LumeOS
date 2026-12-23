@@ -496,17 +496,20 @@ pub fn bar_h() -> f32 {
 /// (`lume_ui::shell::window::page`). As round as it, the soft edge of each
 /// paint would take from the line some more of what the page's own left of it.
 pub fn page_corners() -> cosmic::iced::border::Radius {
-    if nevoa() { [lume_ui::tokens::now().window.page_radius + 2.0, 0.0, 0.0, 0.0].into() } else { 0.0.into() }
+    [over_page_radius(), 0.0, 0.0, 0.0].into()
+}
+
+/// Square where the page is, inside its line.
+fn over_page_radius() -> f32 {
+    let page = lume_ui::tokens::now().window.page_radius;
+    if nevoa() && page > 1.0 { page + 2.0 } else { 0.0 }
 }
 
 /// How far down what has [`page_corners`] leaves uncovered, `x` from its left
 /// and past that: what goes under it there is not to be drawn, or it would be
 /// over the page's line.
 pub fn uncovered(x: f32) -> f32 {
-    if !nevoa() {
-        return 0.0;
-    }
-    let r = lume_ui::tokens::now().window.page_radius + 2.0;
+    let r = over_page_radius();
     let short = (r - x).max(0.0);
     (r - (r * r - short * short).max(0.0).sqrt()).ceil()
 }
