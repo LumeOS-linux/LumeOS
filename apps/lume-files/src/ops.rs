@@ -1554,7 +1554,7 @@ fn item_summary<'a>(heading: &'a str, item: &'a Item, modified: &'a str) -> Elem
     } else {
         item.metadata
             .file_size()
-            .map(cosmic_files::format_size)
+            .map(crate::units::size)
             .unwrap_or_default()
     };
     let meta = match (size.is_empty(), modified.is_empty()) {
