@@ -35,6 +35,16 @@ const SCAN_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
 const SPIN_STEP: Duration = Duration::from_millis(80);
 const PW_INPUT_ID: &str = "wifi-password-input";
 
+/// A password as typed, which `Debug` does not show.
+#[derive(Clone)]
+pub struct Typed(String);
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     /// New AP list from `net::watch_aps()` (or post-scan refresh).
@@ -54,7 +64,7 @@ pub enum Msg {
     /// D-Bus lookup of whether a clicked secured SSID is already saved.
     KnownChecked(String, bool),
     /// Password text input changed.
-    PasswordChanged(String),
+    PasswordChanged(Typed),
     /// Submit password (Enter or Join button).
     SubmitPassword,
     /// Dismiss password modal (Cancel, backdrop click, or Escape).
@@ -169,6 +179,12 @@ impl Wifi {
             let result = net::connect(ssid.clone(), password).await;
             Msg::ConnectDone { ssid, used_password, result }
         })
+    }
+
+    /// Whether a failure brings up the prompt for `ssid`. One of a password whose prompt was
+    /// cancelled meanwhile does not.
+    fn asks_again(&self, ssid: &str, used_password: bool) -> bool {
+        !used_password || self.pending_ssid.as_deref() == Some(ssid)
     }
 
     fn cancel_password(&mut self) {
@@ -445,7 +461,7 @@ impl Wifi {
         let pw_input = text_input("Password", &self.password)
             .id(WidgetId::new(PW_INPUT_ID))
             .secure(true)
-            .on_input(Msg::PasswordChanged)
+            .on_input(|s| Msg::PasswordChanged(Typed(s)))
             .on_submit(Msg::SubmitPassword)
             .size(lume_ui::text::px(13.0))
             .padding([7, 10])
@@ -856,7 +872,7 @@ impl Wifi {
                 return focus_password();
             }
             Msg::PasswordChanged(pw) => {
-                self.password = pw;
+                self.password = pw.0;
             }
             Msg::SubmitPassword => {
                 if self.password.is_empty() || self.connecting_ssid.is_some() {
@@ -884,6 +900,9 @@ impl Wifi {
                     }
                     Err(err) => {
                         log::warn!("wifi connect to {ssid:?} failed: {err}");
+                        if !self.asks_again(&ssid, used_password) {
+                            return Task::none();
+                        }
                         self.pending_ssid = Some(ssid);
                         self.connect_error = used_password;
                         cx.remeasure();
@@ -918,4 +937,24 @@ impl Wifi {
         Task::none()
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cancelled_password_does_not_bring_the_prompt_back() {
+        let mut wifi = Wifi { pending_ssid: Some("Home".into()), ..Wifi::default() };
+        assert!(wifi.asks_again("Home", true));
+        wifi.cancel_password();
+        assert!(!wifi.asks_again("Home", true));
+        // A saved network whose password no longer works asks for one.
+        assert!(wifi.asks_again("Home", false));
+    }
+
+    #[test]
+    fn a_typed_password_is_not_in_debug() {
+        assert_eq!(format!("{:?}", Msg::PasswordChanged(Typed("hunter2-f96".into()))), "PasswordChanged(<redacted>)");
+    }
 }
