@@ -403,7 +403,7 @@ impl Application for App {
             Subscription::run(inbox_stream),
             Subscription::run(tone_stream),
             lume_ui::theme::subscription().map(|p| Message::Theme(Box::new(p))),
-            event::listen_with(|ev, _, id| match ev {
+            event::listen_with(|ev, status, id| match ev {
                 Event::PlatformSpecific(PlatformSpecific::Wayland(WlEvent::Output(e, output))) => {
                     match e {
                         OutputEvent::Created(_) | OutputEvent::InfoUpdate(_) => {
@@ -418,6 +418,9 @@ impl Application for App {
                         }),
                     }
                 }
+                // A button with the focus took it (Enter on Cancel, on
+                // Details): it does not send what is typed as well.
+                Event::Keyboard(_) if status == event::Status::Captured => None,
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     modifiers,
