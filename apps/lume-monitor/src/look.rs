@@ -1,11 +1,20 @@
 //! The window's colours, on light and on dark: the approved design's (F81).
 
 use cosmic::iced::{Color, Shadow, Vector};
+use lume_ui::palette::Palette;
 use lume_ui::relief::Relief;
+use lume_ui::{shell, tokens};
+
+use crate::nevoa;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Look {
     pub dark: bool,
+    /// The new look: its colours are the palette's, and its parts lume-ui's.
+    pub nevoa: bool,
+    pub palette: Palette,
+    /// The window has the keyboard.
+    pub focused: bool,
     pub fg: Color,
     pub sub: Color,
     pub accent: Color,
@@ -14,7 +23,10 @@ pub struct Look {
     pub zebra: Color,
     pub hover: Color,
     pub line: Color,
+    /// Behind a core's graph.
     pub track: Color,
+    /// What the memory's bar has left.
+    pub empty: Color,
     pub grid: Color,
     /// Menus and dialogs.
     pub plate: Color,
@@ -42,10 +54,43 @@ const fn black(a: f32) -> Color {
 }
 
 impl Look {
-    pub fn new(dark: bool, accent: Color) -> Look {
+    pub fn new(palette: Palette, focused: bool) -> Look {
+        let before = Look::before(palette, focused);
+        if !nevoa::on() {
+            return before;
+        }
+        let (p, c) = (&palette, &palette.control);
+        // The graphs' and the memory's colours are the content's: the same.
+        Look {
+            nevoa: true,
+            fg: p.fg,
+            sub: p.fg_subtle,
+            on_accent: c.on_accent,
+            bg: p.window.page,
+            zebra: Color { a: c.fill.a / 2.0, ..c.fill },
+            hover: c.fill,
+            line: c.line,
+            track: c.fill,
+            empty: c.fill_2,
+            grid: c.line,
+            plate: p.sheet.solid,
+            button: c.base,
+            button_hover: c.hover,
+            danger: p.danger,
+            good: p.success,
+            ..before
+        }
+    }
+
+    fn before(palette: Palette, focused: bool) -> Look {
+        let Palette { dark, accent, .. } = palette;
+        let track = if dark { white(0.06) } else { black(0.055) };
         if dark {
             Look {
                 dark,
+                nevoa: false,
+                palette,
+                focused,
                 fg: hex(0xf5_f7_fc),
                 sub: hex(0x98_a0_b0),
                 accent,
@@ -54,7 +99,8 @@ impl Look {
                 zebra: white(0.028),
                 hover: white(0.05),
                 line: white(0.075),
-                track: white(0.06),
+                track,
+                empty: track,
                 grid: white(0.06),
                 plate: hex(0x25_28_2f),
                 button: white(0.15),
@@ -68,6 +114,9 @@ impl Look {
         } else {
             Look {
                 dark,
+                nevoa: false,
+                palette,
+                focused,
                 fg: hex(0x1d_1d_1f),
                 sub: hex(0x63_67_70),
                 accent,
@@ -76,7 +125,8 @@ impl Look {
                 zebra: Color::from_rgba8(16, 28, 56, 0.035),
                 hover: Color::from_rgba8(16, 28, 56, 0.06),
                 line: black(0.09),
-                track: black(0.055),
+                track,
+                empty: track,
                 grid: black(0.06),
                 plate: hex(0xfb_fc_fe),
                 button: black(0.09),
@@ -92,6 +142,19 @@ impl Look {
 
     /// A card of the foot, with the widgets' rim.
     pub fn card(&self) -> Relief {
+        if self.nevoa {
+            let (set, p) = (tokens::now(), &self.palette);
+            let (t, c) = (&set.sheet, &p.sheet);
+            let shadow = |y: f32, blur_radius: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius };
+            return Relief {
+                wire: p.control.line,
+                shadows: [
+                    shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+                    shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
+                ],
+                ..shell::button::raised(set, p, [c.card_solid; 2])
+            };
+        }
         let shadow = |y: f32, blur: f32, a: f32| Shadow { color: black(a), offset: Vector::new(0.0, y), blur_radius: blur };
         let (fill, ring, top, bottom, wire) = if self.dark {
             (hex(0x20_23_29), white(0.035), white(0.13), white(0.03), black(0.35))

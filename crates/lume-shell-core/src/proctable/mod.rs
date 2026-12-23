@@ -71,6 +71,7 @@ pub struct Look {
     pub gpu: bool,
     pub disk: bool,
     pub network: bool,
+    pub fans: bool,
 }
 
 /// The numbers of a process, or of an app: the sum of what is known.
@@ -824,7 +825,7 @@ fn user_name(uid: u32) -> Option<String> {
 mod tests {
     use super::*;
 
-    const ALL: Look = Look { processes: true, memory: true, gpu: true, disk: true, network: true };
+    const ALL: Look = Look { processes: true, memory: true, gpu: true, disk: true, network: true, fans: true };
 
     #[test]
     fn what_is_not_known_stays_unknown_in_a_sum() {

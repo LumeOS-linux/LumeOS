@@ -185,7 +185,7 @@ pub struct Menu<'a, M> {
 /// A row's plate and ink when the pointer or the keyboard is on it.
 fn lit(p: &Palette, closes: bool) -> ([Color; 2], Color) {
     let c = &p.control;
-    if closes { ([c.danger_soft; 2], p.on_soft(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
+    if closes { ([c.danger_soft; 2], p.on_still(p.danger, c.danger_soft)) } else { ([c.top, c.base], p.fg) }
 }
 
 impl<'a, M: Clone + 'static> Menu<'a, M> {
@@ -364,7 +364,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
     let ink = shown(red.unwrap_or(p.fg));
     let mut row_of = widget::row::with_capacity(6).spacing(t.icon_gap).align_y(Alignment::Center);
     if icons {
-        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.accent_text())).into());
+        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.mark())).into());
         let icon = item.icon.or(mark).unwrap_or_else(|| widget::Space::new().into());
         row_of = row_of.push(container(icon).center_x(t.icon_col));
     }
@@ -379,7 +379,7 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
         None => row_of.push(name),
     };
     if item.checked && !left {
-        row_of = row_of.push(row::check_of(t.check, shown(p.accent_text())));
+        row_of = row_of.push(row::check_of(t.check, shown(p.mark())));
     }
     if let Some(key) = item.key {
         row_of = row_of.push(widget::Space::new().width(t.key_gap - t.icon_gap));

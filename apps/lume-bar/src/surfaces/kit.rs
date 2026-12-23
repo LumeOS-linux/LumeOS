@@ -1,6 +1,9 @@
 //! The pieces the status popovers are drawn with (the QML StatusPopover
 //! family): title, section, divider, row, slider, the card. Generic over the
 //! surface's message. To be replaced by lume-ui's shell widgets as they land.
+//!
+//! The new look (`nevoa`) is asked for here and in no card: a card calls the
+//! same pieces in both, and what differs is inside them.
 
 use std::rc::Rc;
 
@@ -10,8 +13,12 @@ use cosmic::iced::core::widget::{Operation, Tree, tree};
 use cosmic::iced::core::{Clipboard, Layout, Rectangle, Shell, Size, Widget, layout, mouse, overlay, renderer};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
 use cosmic::widget::{self, container, svg, text};
+use lume_ui::palette::Place;
+use lume_ui::relief::{Relief, relief};
+use lume_ui::shell::menu_plate::MenuPlate;
 use lume_ui::shell::slider as shell_slider;
-use lume_ui::tokens::menu as tm;
+use lume_ui::text::Style as TextStyle;
+use lume_ui::tokens::{self, menu as tm};
 
 use crate::{Look, symbols};
 
@@ -26,8 +33,57 @@ pub fn icon<M: 'static>(name: &'static str, size: f32, color: Color) -> Element<
         .into()
 }
 
+/// Whether the pieces draw the new look.
+pub(crate) fn nevoa() -> bool {
+    tokens::now().nevoa()
+}
+
+/// `ink` no fainter than `least`, and as it is where that is less.
+pub(crate) fn no_fainter(ink: Color, least: f32) -> Color {
+    Color { a: ink.a.max(least), ..ink }
+}
+
+/// A shadow straight under what casts it.
+fn under(y: f32, blur: f32, color: Color) -> Shadow {
+    Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur }
+}
+
+/// The two shadows of a raised control.
+fn control_shadows(look: &Look) -> [Shadow; 2] {
+    let t = &tokens::now().control;
+    [under(t.shadow_y, t.shadow_blur, look.control.shadow), under(t.contact_y, t.contact_blur, look.control.contact)]
+}
+
+/// A plate from `top` to `base` on `shadows`, with no light along its edge.
+fn plain_relief([top, base]: [Color; 2], shadows: [Shadow; 2]) -> Relief {
+    Relief {
+        fill: [top, lume_ui::palette::mix(top, base, 0.5), base],
+        mid: 0.5,
+        ring: Color::TRANSPARENT,
+        top: Color::TRANSPARENT,
+        bottom: Color::TRANSPARENT,
+        wire: Color::TRANSPARENT,
+        shadows,
+        lens: None,
+    }
+}
+
+/// The new look's raised plate, a button's: the row of a menu under the
+/// pointer, the segment in use, a popover's last row.
+fn raised(look: &Look) -> Relief {
+    plain_relief([look.control.top, look.control.base], control_shadows(look))
+}
+
+/// `r` at `k` of its opacity.
+fn faded(r: Relief, k: f32) -> Relief {
+    let of = |c: Color| Color { a: c.a * k, ..c };
+    Relief { fill: r.fill.map(of), shadows: r.shadows.map(|s| Shadow { color: of(s.color), ..s }), ..r }
+}
+
+/// A popover's title.
 pub fn title<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
-    text(s.to_string()).size(lume_ui::text::px(14.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)).into()
+    let size = if nevoa() { tokens::now().text.style.title3.size } else { 14.0 };
+    text(s.to_string()).size(lume_ui::text::px(size)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)).into()
 }
 
 /// A one-line title in `font` at `size` that steps down to `smaller` when it
@@ -102,9 +158,11 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Fitted<'_, M> {
     }
 }
 
+/// The title of a group of rows. The new look's is in `Look::fg_subtle`.
 pub fn section<M: 'static>(s: &str, color: Color) -> Element<'static, M> {
-    container(text(s.to_string()).size(lume_ui::text::px(11.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(color)))
-        .height(18)
+    let (font, height) = if nevoa() { (TextStyle::Subheadline.font_emphasized(), SECTION_H) } else { (cosmic::font::bold(), 18.0) };
+    container(text(s.to_string()).size(TextStyle::Subheadline.size()).font(font).class(cosmic::style::Text::Color(color)))
+        .height(height)
         .align_y(Alignment::Center)
         .padding([0, PAD as u16])
         .into()
@@ -125,6 +183,21 @@ pub fn divider<M: 'static>(look: &Look) -> Element<'static, M> {
     .into()
 }
 
+/// The new look's measures, of the approved panels: a group's title or a
+/// line of text alone, a network or a device, the last row, and between the
+/// content and a row's side.
+const SECTION_H: f32 = 24.0;
+const ENTRY_H: f32 = 44.0;
+const LINE_H: f32 = 30.0;
+const ROW_MARGIN: f32 = 6.0;
+const ROW_PAD: f32 = 8.0;
+const DISC: f32 = 28.0;
+
+/// The corners of a popover's row in the new look.
+fn row_radius() -> f32 {
+    tokens::now().control.radius
+}
+
 /// A popover's list row on the popups' material (F70): 18, as the approved
 /// preview's Wi-Fi networks.
 pub const GLASS_ROW_RADIUS: f32 = 18.0;
@@ -132,7 +205,14 @@ pub const GLASS_ROW_RADIUS: f32 = 18.0;
 /// A menu's highlight, and its rows: 12 on the popups' material (F70), as the
 /// approved preview's menus (a card of 18, a margin of 6).
 pub fn highlight_radius(look: &Look) -> f32 {
-    if look.glass.is_some() { 12.0 } else { tm::HIGHLIGHT_RADIUS }
+    let own = tokens::now().menu.highlight_radius;
+    if nevoa() {
+        own
+    } else if look.glass.is_some() {
+        12.0
+    } else {
+        own
+    }
 }
 
 /// A menu's separator (tokens::menu): a hairline with `SEP_GAP` above and
@@ -172,7 +252,123 @@ pub fn row_item<M: Clone + 'static>(
     on_press: M,
 ) -> Element<'static, M> {
     let lead = icon_name.map(|n| icon(n, 16.0, look.fg));
+    if nevoa() {
+        return LineRow { lead, checked, ..line_row(look, label) }.on_press_maybe(Some(on_press)).view();
+    }
     row_with(look, lead, label, look.fg, checked, footer, on_press, None)
+}
+
+/// The new look's popover row of one line (its last one, and what is chosen
+/// from a few): raised under the pointer, as a menu's.
+pub fn line_row<M: Clone + 'static>(look: &Look, name: String) -> LineRow<M> {
+    LineRow { look: *look, lead: None, name, detail: None, trailing: None, checked: false, on_press: None }
+}
+
+/// See [`line_row`]. Without a message to send it is off.
+pub struct LineRow<M> {
+    look: Look,
+    lead: Option<Element<'static, M>>,
+    name: String,
+    detail: Option<String>,
+    trailing: Option<Element<'static, M>>,
+    checked: bool,
+    on_press: Option<M>,
+}
+
+#[allow(dead_code)] // The panels take the rest as they come over.
+impl<M: Clone + 'static> LineRow<M> {
+    pub fn symbol(mut self, name: &'static str) -> Self {
+        self.lead = Some(icon(name, 16.0, self.look.fg));
+        self
+    }
+
+    /// What it says at its end.
+    pub fn detail(mut self, s: impl Into<String>) -> Self {
+        self.detail = Some(s.into());
+        self
+    }
+
+    /// What is at its end, after what it says there.
+    pub fn trailing(mut self, e: impl Into<Element<'static, M>>) -> Self {
+        self.trailing = Some(e.into());
+        self
+    }
+
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
+        self.on_press = message;
+        self
+    }
+
+    pub fn view(self) -> Element<'static, M> {
+        let look = &self.look;
+        let wrapping = cosmic::iced::widget::text::Wrapping::None;
+        let mut items: Vec<Element<'static, M>> = self.lead.into_iter().collect();
+        items.push(
+            lume_ui::text::styled(self.name, TextStyle::Row, false)
+                .wrapping(wrapping)
+                .class(cosmic::style::Text::Color(look.fg))
+                .width(Length::Fill)
+                .into(),
+        );
+        if let Some(s) = self.detail {
+            let s = lume_ui::text::styled(s, TextStyle::Callout, false).wrapping(wrapping);
+            items.push(s.class(cosmic::style::Text::Color(look.fg_subtle)).into());
+        }
+        items.extend(self.trailing);
+        if self.checked {
+            items.push(icon("checkmark_alt", 13.5, look.accent));
+        }
+        let content = widget::row::with_children(items).spacing(tm::ICON_GAP).align_y(Alignment::Center);
+        let radius = row_radius();
+        let on = self.on_press.is_some();
+        let button = widget::button::custom(container(content).padding([0.0, ROW_PAD]).height(LINE_H).align_y(Alignment::Center))
+            .width(Length::Fill)
+            .padding(0)
+            .class(bare_button(look.fg, radius))
+            .on_press_maybe(self.on_press);
+        let row = raised_veil(look, button, radius).enabled(on);
+        let shown = if on { 1.0 } else { tokens::now().row.disabled };
+        container(widget::motion(row).opacity(shown)).padding([0.0, ROW_MARGIN]).into()
+    }
+}
+
+/// A row's plate under a [`bare_button`] in the new look: a control's, raised
+/// under the pointer and sunk while it is held.
+fn raised_veil<'a, M: 'a>(look: &Look, row: impl Into<Element<'a, M>>, radius: f32) -> crate::hover::Veil<'a, M> {
+    crate::hover::veil(row, look.control.top, radius).pressed(look.control.pressed).relief(raised(look))
+}
+
+/// What is written on a menu's lit row: white on the accent, or, in the new
+/// look, the same ink as the others.
+pub fn lit_ink(look: &Look) -> Color {
+    if nevoa() { look.fg } else { look.fg_on_accent }
+}
+
+/// The plate of a menu's lit row, as a layer under the rows: the accent, or
+/// the new look's raised control. `closes`: it is the row that closes
+/// something, which the new look has soft in the danger's colour.
+pub fn menu_plate<'a, M: 'a>(
+    look: &Look,
+    plate: &MenuPlate,
+    now: std::time::Instant,
+    x: f32,
+    width: f32,
+    closes: bool,
+) -> Element<'a, M> {
+    let radius = highlight_radius(look);
+    if !nevoa() {
+        return plate.view(now, x, width, radius, look.accent);
+    }
+    let Some((y, h, a)) = plate.rect(now) else {
+        return widget::Space::new().width(0).height(0).into();
+    };
+    let lit = if closes { plain_relief([look.control.danger_soft; 2], Default::default()) } else { raised(look) };
+    cosmic::iced::widget::pin(relief(widget::Space::new().width(width).height(h), faded(lit, a), radius)).x(x).y(y).into()
 }
 
 /// A `row_item` in a menu on the highlight plate (`plated`), measured by
@@ -186,8 +382,23 @@ pub fn plate_item<M: Clone + 'static>(
     on_press: M,
     lit: f32,
 ) -> Element<'static, M> {
-    let lead = icon_name.map(|n| icon(n, 16.0, lume_ui::palette::over(look.fg, look.fg_on_accent, lit)));
+    let lead = icon_name.map(|n| icon(n, 16.0, lume_ui::palette::over(look.fg, lit_ink(look), lit)));
     row_with(look, lead, label, look.fg, checked, false, on_press, Some(lit))
+}
+
+/// A [`plate_item`] that closes something: lit, the new look has it in the
+/// danger's colour.
+#[allow(dead_code)] // For the menus, as they come over.
+pub fn closing_item<M: Clone + 'static>(look: &Look, icon_name: Option<&'static str>, label: String, on_press: M, lit: f32) -> Element<'static, M> {
+    if !nevoa() {
+        return plate_item(look, icon_name, label, false, on_press, lit);
+    }
+    // Over the light glass the danger's colour does not read on its own soft plate.
+    let to = if look.dark || look.place == Place::Solid { look.danger } else { look.fg };
+    let ink = lume_ui::palette::over(look.fg, to, lit);
+    let lead = icon_name.map(|n| icon(n, 16.0, ink));
+    // Its ink is the same all the way: `row_with` takes it no further.
+    row_with(&Look { fg: ink, ..*look }, lead, label, ink, false, false, on_press, Some(lit))
 }
 
 /// A row with a mark in a narrow column before its label (a dock menu's
@@ -202,7 +413,7 @@ pub fn marked_row<M: Clone + 'static>(
     on_press: M,
     plate: Option<f32>,
 ) -> Element<'static, M> {
-    let mark_ink = lume_ui::palette::over(ink, look.fg_on_accent, plate.unwrap_or(0.0));
+    let mark_ink = lume_ui::palette::over(ink, lit_ink(look), plate.unwrap_or(0.0));
     let mark = text(mark.unwrap_or("")).size(lume_ui::text::px(9.0)).class(cosmic::style::Text::Color(mark_ink)).width(10).into();
     row_with(look, Some(mark), label, ink, checked, false, on_press, plate)
 }
@@ -219,7 +430,7 @@ pub type Spans = Vec<(f32, f32, Option<usize>)>;
 #[allow(clippy::too_many_arguments)]
 pub fn plated<'a, M: Clone + 'a>(
     look: &Look,
-    plate: &lume_ui::shell::menu_plate::MenuPlate,
+    plate: &MenuPlate,
     now: std::time::Instant,
     width: f32,
     inset: f32,
@@ -228,10 +439,29 @@ pub fn plated<'a, M: Clone + 'a>(
     on_hover: impl Fn(usize, f32) -> M + 'a,
     on_leave: M,
 ) -> Element<'a, M> {
+    plated_closing(look, plate, now, width, inset, rows, spans, |_| false, on_hover, on_leave)
+}
+
+/// [`plated`], for a menu with rows that close something (`closes`, by the
+/// index their plate answers to): see [`menu_plate`]. Their rows are
+/// [`closing_item`]s.
+#[allow(clippy::too_many_arguments)]
+pub fn plated_closing<'a, M: Clone + 'a>(
+    look: &Look,
+    plate: &MenuPlate,
+    now: std::time::Instant,
+    width: f32,
+    inset: f32,
+    rows: Vec<Element<'a, M>>,
+    spans: Spans,
+    closes: impl Fn(usize) -> bool,
+    on_hover: impl Fn(usize, f32) -> M + 'a,
+    on_leave: M,
+) -> Element<'a, M> {
     let height = spans.last().map_or(0.0, |&(top, h, _)| top + h);
     let content: Element<'a, M> = cosmic::iced::widget::stack![
         widget::Space::new().width(width).height(height),
-        plate.view(now, inset, width - 2.0 * inset, highlight_radius(look), look.accent),
+        menu_plate(look, plate, now, inset, width - 2.0 * inset, plate.row().is_some_and(closes)),
         widget::column::with_children(rows).width(width),
     ]
     .into();
@@ -379,18 +609,21 @@ fn row_with<M: Clone + 'static>(
     // On a plate: no veil of its own, the ink going white as it lights.
     let plated = plate.is_some();
     let lit = plate.unwrap_or(0.0);
-    let ink = |c: Color| lume_ui::palette::over(c, look.fg_on_accent, lit);
+    let to = lit_ink(look);
+    let ink = |c: Color| lume_ui::palette::over(c, to, lit);
     let mut items: Vec<Element<'static, M>> = lead.into_iter().collect();
-    items.push(
-        text(label)
-            .size(lume_ui::text::px(if footer { 12.0 } else { 13.0 }))
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .class(cosmic::style::Text::Color(ink(label_ink)))
-            .width(Length::Fill)
-            .into(),
-    );
+    let mut said = text(label)
+        .size(if footer { TextStyle::Callout } else { TextStyle::Row }.size())
+        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+        .class(cosmic::style::Text::Color(ink(label_ink)))
+        .width(Length::Fill);
+    if nevoa() {
+        said = said.font(TextStyle::Row.font());
+    }
+    items.push(said.into());
     if checked {
-        items.push(icon("checkmark_alt", 15.0 * 0.9, ink(look.accent)));
+        // The new look's plate is no accent: the check keeps its colour on it.
+        items.push(icon("checkmark_alt", 15.0 * 0.9, if nevoa() { look.accent } else { ink(look.accent) }));
     }
     // On a plate, a menu row (tokens::menu); else a LumeOS popover row (`border-radius: 10px`).
     // On the popups' material (F70): a menu's rows round to 12, a popover's to 18.
@@ -419,7 +652,12 @@ fn row_with<M: Clone + 'static>(
 /// A button that draws no background of its own in any state: what is under
 /// it (a [`row_veil`], a menu's plate) shows the pointer.
 pub fn bare_button(fg: Color, radius: f32) -> cosmic::style::Button {
-    let style = move || {
+    inked_button(fg, fg, radius)
+}
+
+/// A [`bare_button`] whose ink is `lit` under the pointer.
+fn inked_button(rest: Color, lit: Color, radius: f32) -> cosmic::style::Button {
+    let style = move |fg: Color| {
         let mut s = widget::button::Style::new();
         s.border_radius = radius.into();
         s.text_color = Some(fg);
@@ -427,10 +665,10 @@ pub fn bare_button(fg: Color, radius: f32) -> cosmic::style::Button {
         s
     };
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, _| style()),
-        disabled: Box::new(move |_| style()),
-        hovered: Box::new(move |_, _| style()),
-        pressed: Box::new(move |_, _| style()),
+        active: Box::new(move |_, _| style(rest)),
+        disabled: Box::new(move |_| style(rest)),
+        hovered: Box::new(move |_, _| style(lit)),
+        pressed: Box::new(move |_, _| style(lit)),
     }
 }
 
@@ -453,6 +691,25 @@ pub fn well_row<M: Clone + 'static>(
     trail: Option<String>,
     on_press: M,
 ) -> Element<'static, M> {
+    if nevoa() {
+        let subtle = |s: String| {
+            lume_ui::text::styled(s, TextStyle::Subheadline, false)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle))
+        };
+        let mut end: Vec<Element<'static, M>> = trail.map(|t| subtle(t).into()).into_iter().collect();
+        if checked {
+            end.push(icon("checkmark_alt", 13.5, look.accent));
+        }
+        let mut row = disc_row(look, icon(icon_name, 14.5, disc_ink(look, active)), label).on(active).on_press_maybe(Some(on_press));
+        if let Some(s) = subtitle {
+            row = row.detail(s);
+        }
+        if !end.is_empty() {
+            row = row.trailing(widget::row::with_children(end).spacing(ROW_MARGIN).align_y(Alignment::Center));
+        }
+        return row.view();
+    }
     let well_bg = if active {
         look.accent
     } else if look.dark {
@@ -474,8 +731,8 @@ pub fn well_row<M: Clone + 'static>(
 
     let mut text_col: Vec<Element<'static, M>> = vec![
         text(label)
-            .size(lume_ui::text::px(13.0))
-            .font(cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() })
+            .size(TextStyle::Row.size())
+            .font(TextStyle::Row.font())
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .class(cosmic::style::Text::Color(look.fg))
             .into(),
@@ -483,7 +740,7 @@ pub fn well_row<M: Clone + 'static>(
     if let Some(sub) = subtitle {
         text_col.push(
             text(sub)
-                .size(lume_ui::text::px(11.0))
+                .size(TextStyle::Subheadline.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -500,7 +757,7 @@ pub fn well_row<M: Clone + 'static>(
     if let Some(t) = trail {
         items.push(
             text(t)
-                .size(lume_ui::text::px(11.5))
+                .size(TextStyle::Compact.size())
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg_subtle))
                 .into(),
@@ -519,6 +776,193 @@ pub fn well_row<M: Clone + 'static>(
     container(row_veil(look, button, 10.0)).padding([0.0, 6.0]).into()
 }
 
+/// What a [`disc_row`]'s symbol is drawn in.
+pub fn disc_ink(look: &Look, on: bool) -> Color {
+    if on { look.control.on_accent } else { look.fg }
+}
+
+/// A network, a device, an output in the new look: `mark` (in [`disc_ink`])
+/// in its disc, and its name.
+pub fn disc_row<'a, M: Clone + 'static>(look: &Look, mark: impl Into<Element<'a, M>>, name: String) -> DiscRow<'a, M> {
+    DiscRow {
+        look: *look,
+        mark: mark.into(),
+        name,
+        plain: false,
+        detail: None,
+        detail_mark: None,
+        trailing: None,
+        on: false,
+        lit: false,
+        height: ENTRY_H,
+        disc: DISC,
+        on_press: None,
+    }
+}
+
+/// See [`disc_row`].
+pub struct DiscRow<'a, M> {
+    look: Look,
+    mark: Element<'a, M>,
+    name: String,
+    plain: bool,
+    detail: Option<(String, Color)>,
+    detail_mark: Option<Element<'a, M>>,
+    trailing: Option<Element<'a, M>>,
+    on: bool,
+    lit: bool,
+    height: f32,
+    disc: f32,
+    on_press: Option<M>,
+}
+
+#[allow(dead_code)] // The panels take the rest as they come over.
+impl<'a, M: Clone + 'static> DiscRow<'a, M> {
+    /// A line under the name.
+    pub fn detail(mut self, s: impl Into<String>) -> Self {
+        self.detail = Some((s.into(), self.look.fg_subtle));
+        self
+    }
+
+    /// The same, when it says what went wrong.
+    pub fn wrong(mut self, s: impl Into<String>) -> Self {
+        self.detail = Some((s.into(), self.look.danger));
+        self
+    }
+
+    /// A small symbol before that line.
+    pub fn detail_mark(mut self, e: impl Into<Element<'a, M>>) -> Self {
+        self.detail_mark = Some(e.into());
+        self
+    }
+
+    /// Its name in the regular weight.
+    pub fn plain(mut self) -> Self {
+        self.plain = true;
+        self
+    }
+
+    /// What is at its end.
+    pub fn trailing(mut self, e: impl Into<Element<'a, M>>) -> Self {
+        self.trailing = Some(e.into());
+        self
+    }
+
+    /// The one in use: its disc in the accent, and a card under it.
+    pub fn on(mut self, on: bool) -> Self {
+        self.on = on;
+        self
+    }
+
+    /// Its disc alone in the accent: one of several in use at once.
+    pub fn lit(mut self, lit: bool) -> Self {
+        self.lit = lit;
+        self
+    }
+
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = height;
+        self
+    }
+
+    pub fn disc(mut self, side: f32) -> Self {
+        self.disc = side;
+        self
+    }
+
+    /// Without one it only shows, with no veil under the pointer.
+    pub fn on_press_maybe(mut self, message: Option<M>) -> Self {
+        self.on_press = message;
+        self
+    }
+
+    pub fn view(self) -> Element<'a, M> {
+        let look = &self.look;
+        let line = |s: String, style: TextStyle, color: Color| {
+            lume_ui::text::styled(s, style, false)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .ellipsize(cosmic::iced::core::text::Ellipsize::End(cosmic::iced::core::text::EllipsizeHeightLimit::Lines(1)))
+                .class(cosmic::style::Text::Color(color))
+        };
+        let mut lines: Vec<Element<'a, M>> = vec![line(self.name, if self.plain { TextStyle::Body } else { TextStyle::Row }, look.fg).into()];
+        if let Some((s, color)) = self.detail {
+            let mut under: Vec<Element<'a, M>> = self.detail_mark.into_iter().collect();
+            under.push(line(s, TextStyle::Subheadline, color).into());
+            lines.push(widget::row::with_children(under).spacing(5).align_y(Alignment::Center).into());
+        }
+        let mark = container(self.mark).center(self.disc);
+        let mut items: Vec<Element<'a, M>> = vec![
+            disc(look, self.disc / 2.0, (self.on || self.lit).then_some(look.accent), mark),
+            container(widget::column::with_children(lines).spacing(1)).width(Length::Fill).clip(true).into(),
+        ];
+        items.extend(self.trailing);
+        let content = widget::row::with_children(items).spacing(10).align_y(Alignment::Center);
+        let content = container(content).padding([0.0, ROW_PAD]).height(self.height).align_y(Alignment::Center);
+        let radius = row_radius();
+        let presses = self.on_press.is_some();
+        let button = widget::button::custom(content)
+            .width(Length::Fill)
+            .padding(0)
+            .class(bare_button(look.fg, radius))
+            .on_press_maybe(self.on_press);
+        let row: Element<'a, M> = row_veil(look, button, radius).enabled(presses).into();
+        let row = if self.on { bubble(look, radius, row) } else { row };
+        container(row).padding([0.0, ROW_MARGIN]).into()
+    }
+}
+
+/// A line across a panel, `SECTION_H` tall: `left`, and what is at its end.
+fn line_with<'a, M: 'a>(left: Element<'a, M>, trailing: Option<Element<'a, M>>) -> Element<'a, M> {
+    let mut items = vec![container(left).width(Length::Fill).into()];
+    items.extend(trailing);
+    container(widget::row::with_children(items).align_y(Alignment::Center))
+        .height(SECTION_H)
+        .align_y(Alignment::Center)
+        .padding([0.0, PAD])
+        .into()
+}
+
+/// The head of a panel in the new look: its title, and what is at its end (a
+/// switch, a percentage).
+#[allow(dead_code)] // For the panels, as they come over.
+pub fn head<'a, M: 'static>(look: &Look, s: &str, trailing: Option<Element<'a, M>>) -> Element<'a, M> {
+    line_with(title(s, look.fg), trailing)
+}
+
+/// The title of a group of rows in the new look, with what is at its end («Scan»).
+#[allow(dead_code)] // For the panels, as they come over.
+pub fn heading<'a, M: 'static>(look: &Look, s: String, trailing: Option<Element<'a, M>>) -> Element<'a, M> {
+    let title = lume_ui::text::styled(s, TextStyle::Subheadline, true).class(cosmic::style::Text::Color(look.fg_subtle));
+    line_with(title.into(), trailing)
+}
+
+/// A line of text alone in a panel of the new look («No other networks»).
+#[allow(dead_code)] // For the panels, as they come over.
+pub fn note<M: 'static>(look: &Look, s: String) -> Element<'static, M> {
+    let text = lume_ui::text::styled(s, TextStyle::Subheadline, false).class(cosmic::style::Text::Color(look.fg_subtle));
+    line_with(text.into(), None)
+}
+
+/// A [`divider`] with the new look's air around it.
+#[allow(dead_code)] // For the panels, as they come over.
+pub fn rule<M: 'static>(look: &Look) -> Element<'static, M> {
+    container(divider(look)).padding(Padding { top: 8.0, right: 0.0, bottom: 4.0, left: 0.0 }).into()
+}
+
+/// What a panel of the new look asks before it goes on (a password, whether
+/// to forget a device): a solid card `width` wide in the middle of it, over
+/// all of it and without darkening it. A click outside sends `on_cancel`. It
+/// is a layer, for a `stack` with the panel's content.
+#[allow(dead_code)] // For the panels, as they come over.
+pub fn ask<'a, M: Clone + 'static>(look: &Look, width: f32, content: impl Into<Element<'a, M>>, on_cancel: M) -> Element<'a, M> {
+    // Solid whatever the panel is of.
+    let solid = Look { place: Place::Solid, glass: None, ..*look };
+    let framed = sheet(width, tokens::now().sheet.radius, &solid, container(content).padding(PAD).into());
+    // The area over the card keeps to itself the clicks nothing in it takes.
+    let card = container(widget::mouse_area(framed)).center(Length::Fill);
+    widget::mouse_area(card).on_press(on_cancel).into()
+}
+
 /// A segmented control on the popups' material (approved 21/12, `#bordas`):
 /// a sunken capsule 32 tall (`PopupGlass::segment`), 4 in, the segments 24
 /// tall and 2 apart, the active one a raised pill (`PopupGlass::pill`)
@@ -534,6 +978,9 @@ pub fn segmented<M: Clone + 'static>(
     look: &Look,
     items: Vec<(Option<&'static str>, String, bool, M)>,
 ) -> Element<'static, M> {
+    if nevoa() {
+        return new_segmented(look, items);
+    }
     let glass = look.glass;
     let track_bg = if look.dark {
         Color::from_rgba(120.0 / 255.0, 120.0 / 255.0, 128.0 / 255.0, 0.24)
@@ -565,11 +1012,11 @@ pub fn segmented<M: Clone + 'static>(
             }
             parts.push(
                 text(label)
-                    .size(lume_ui::text::px(11.5))
+                    .size(TextStyle::Compact.size())
                     .font(if active {
                         cosmic::font::semibold()
                     } else {
-                        cosmic::font::Font { weight: cosmic::iced::font::Weight::Medium, ..cosmic::font::default() }
+                        TextStyle::Compact.font_emphasized()
                     })
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .class(cosmic::style::Text::Color(fg))
@@ -648,6 +1095,38 @@ pub fn segmented<M: Clone + 'static>(
     .into()
 }
 
+/// `lume_ui::shell::segmented` filled, with a symbol before the label, which
+/// it does not take.
+fn new_segmented<M: Clone + 'static>(look: &Look, items: Vec<(Option<&'static str>, String, bool, M)>) -> Element<'static, M> {
+    let t = &tokens::now().segmented;
+    let inner_h = t.height - 2.0 * t.inset;
+    let buttons = items.into_iter().map(|(symbol, label, active, msg)| {
+        let ink = if active { look.fg } else { look.fg_subtle };
+        let mut parts: Vec<Element<'static, M>> = symbol.map(|n| icon(n, 13.0, ink)).into_iter().collect();
+        parts.push(
+            lume_ui::text::styled(label, TextStyle::Control, active)
+                .size(lume_ui::text::px(t.text))
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        );
+        let content = container(widget::row::with_children(parts).spacing(6).align_y(Alignment::Center))
+            .center_x(Length::Fill)
+            .center_y(inner_h);
+        let button = widget::button::custom(content)
+            .width(Length::Fill)
+            .padding(0)
+            .class(inked_button(ink, look.fg, t.thumb_radius))
+            .on_press(msg);
+        if active { relief(button, raised(look), t.thumb_radius).into() } else { button.into() }
+    });
+    let track = widget::row::with_children(buttons.collect::<Vec<Element<'static, M>>>()).spacing(t.gap).width(Length::Fill);
+    let sunken = plain_relief([look.control.fill_2; 2], Default::default());
+    container(relief(container(track).padding(t.inset).width(Length::Fill).height(t.height), sunken, t.radius))
+        .padding([0, PAD as u16])
+        .width(Length::Fill)
+        .into()
+}
+
 /// The Tahoe slider with its two drawn ends (`low` and `high` icons). 30 px tall.
 pub fn slider_ends<M: Clone + 'static>(
     look: &Look,
@@ -672,7 +1151,7 @@ pub fn slider_ends<M: Clone + 'static>(
             container(s).width(Length::Fill).into(),
             end(high, 17.0, 22.0).into(),
         ])
-        .spacing(8)
+        .spacing(if nevoa() { 10 } else { 8 })
         .align_y(Alignment::Center),
     )
     .padding([0, PAD as u16])
@@ -703,6 +1182,9 @@ pub fn track<M: Clone + 'static>(
 pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
     let a = content_alpha.clamp(0.0, 1.0);
     let fade = |c: Color| Color { a: c.a * a, ..c };
+    if nevoa() {
+        return themed_popup_look(base, fade);
+    }
     let mut p = Look::new_with_blur(true, base.accent, 1.0, false);
     p.dark = true;
     p.shell = 1.0;
@@ -743,6 +1225,55 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
     p
 }
 
+/// The new look has no card dark on both themes: `base`, the theme's, with
+/// what is drawn on the card through `fade`.
+fn themed_popup_look(base: &Look, fade: impl Fn(Color) -> Color) -> Look {
+    let mut p = *base;
+    for c in [
+        &mut p.card.divider,
+        &mut p.card.track,
+        &mut p.card.row_hover,
+        &mut p.card.row_pressed,
+        &mut p.fg,
+        &mut p.fg_subtle,
+        &mut p.fg_on_accent,
+        &mut p.accent,
+        &mut p.accent_soft,
+        &mut p.accent_soft_hover,
+        &mut p.accent_outline,
+        &mut p.track_filled,
+        &mut p.plate,
+        &mut p.plate_hover,
+        &mut p.plate_pressed,
+        &mut p.button,
+        &mut p.button_hover,
+        &mut p.button_pressed,
+        &mut p.divider,
+        &mut p.separator,
+        &mut p.selection,
+        &mut p.glyph_bg,
+        &mut p.row_veil,
+        &mut p.row_veil_pressed,
+        &mut p.success,
+        &mut p.danger,
+        &mut p.link,
+        &mut p.control.top,
+        &mut p.control.base,
+        &mut p.control.hover,
+        &mut p.control.pressed,
+        &mut p.control.fill,
+        &mut p.control.fill_2,
+        &mut p.control.ink_3,
+        &mut p.control.shadow,
+        &mut p.control.contact,
+        &mut p.control.line,
+        &mut p.control.on_accent,
+    ] {
+        *c = fade(*c);
+    }
+    p
+}
+
 /// The card around a popover's content, with its shadow and the frame of
 /// a window (`lume_ui::frame`).
 ///
@@ -755,6 +1286,9 @@ pub fn obsidian_popup_look(base: &Look, content_alpha: f32) -> Look {
 /// softer one, the widget's elsewhere.
 pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
     let card = look.card;
+    if nevoa() {
+        return sheet(width, radius, look, content);
+    }
     let framed = lume_ui::frame::framed(
         container(content).width(width).clip(true),
         card.bg,
@@ -768,8 +1302,21 @@ pub fn card_frame<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look,
     }
 }
 
+/// The new look's sheet, as every program of the shell draws it.
+fn sheet<'a, M: 'a>(width: impl Into<Length>, radius: f32, look: &Look, content: Element<'a, M>) -> Element<'a, M> {
+    let width = width.into();
+    lume_ui::shell::sheet::sheet(*look, |_| container(content).width(width).clip(true)).width(width).corners(radius).view()
+}
+
 /// The shadow under a popover's card (the first of the material's two).
 pub fn card_shadow(look: &Look) -> Shadow {
+    if nevoa() {
+        // As much less as the sheet is clearer than the drawing's, for
+        // lume-comp never to take it for the sheet.
+        let (t, c) = (tokens::now(), look.sheet.shadow);
+        let share = look.glass.map_or(1.0, |g| (g.opacity / t.popup_glass.opacity).min(1.0));
+        return under(t.sheet.shadow_y, t.sheet.shadow_blur, Color { a: c.a * share, ..c });
+    }
     match look.glass {
         Some(g) => g.contact[0],
         None => Shadow { color: look.card.shadow, offset: Vector::new(0.0, 10.0), blur_radius: 24.0 },
@@ -781,15 +1328,34 @@ pub fn card_shadow(look: &Look) -> Shadow {
 /// of the same glass, convex, with corners of `radius`. Without the material,
 /// `content` as it is.
 pub fn bubble<'a, M: 'a>(look: &Look, radius: f32, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    if nevoa() {
+        return relief(content, card_relief(look), radius).into();
+    }
     match look.glass {
         Some(g) => lume_ui::relief::relief(content, g.bubble, radius).into(),
         None => content.into(),
     }
 }
 
+/// The new look's card on a sheet (`lume_ui::shell::sheet::card`), for a card
+/// with corners of its own.
+fn card_relief(look: &Look) -> Relief {
+    let (t, c) = (&tokens::now().sheet, &look.sheet);
+    let fill = if look.place == Place::Solid { c.card_solid } else { c.card };
+    let shadows = [
+        under(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+        under(t.card_contact_y, t.card_contact_blur, c.card_contact),
+    ];
+    plain_relief([fill; 2], shadows)
+}
+
 /// `content` in a round well of the popups' glass (an icon's disc), lit in
 /// `lit` when on. Without the material, `content` as it is.
 pub fn disc<'a, M: 'a>(look: &Look, radius: f32, lit: Option<Color>, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    if nevoa() {
+        let fill = lit.unwrap_or(look.control.fill_2);
+        return relief(content, plain_relief([fill; 2], Default::default()), radius).into();
+    }
     match look.glass {
         Some(g) => {
             let relief = lit.map_or(g.disc, |c| g.lit_disc(c));
@@ -802,8 +1368,64 @@ pub fn disc<'a, M: 'a>(look: &Look, radius: f32, lit: Option<Color>, content: im
 /// A popover's column: the content under the 14 px top padding, 8 px of air
 /// at the bottom.
 pub fn column<M: 'static>(mut col: Vec<Element<'static, M>>) -> Element<'static, M> {
-    col.push(gap(8.0));
+    col.push(gap(if nevoa() { ROW_MARGIN } else { 8.0 }));
     widget::column::with_children(col)
         .padding(cosmic::iced::Padding { top: PAD, bottom: 0.0, left: 0.0, right: 0.0 })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn look(dark: bool) -> Look {
+        Look::new_with_blur(dark, Color::from_rgb8(0x3E, 0x86, 0xBE), 1.0, true)
+    }
+
+    /// Each build is asked for its own: today's kit stays as it was, and the
+    /// new look's plate is a control, never the accent.
+    #[test]
+    fn a_menus_lit_row_is_of_its_look() {
+        for dark in [false, true] {
+            let look = look(dark);
+            if nevoa() {
+                assert_eq!(lit_ink(&look), look.fg);
+                assert_eq!(highlight_radius(&look), tokens::now().menu.highlight_radius);
+                let plate = raised(&look);
+                assert_eq!((plate.fill[0], plate.fill[2]), (look.control.top, look.control.base));
+                assert!(plate.lens.is_none() && plate.wire.a == 0.0, "no light along an edge");
+            } else {
+                assert_eq!(lit_ink(&look), look.fg_on_accent);
+                assert_eq!(highlight_radius(&look), 8.0);
+                let glass = Look { glass: Some(lume_ui::palette::PopupGlass::new(0.55, 0.0)), ..look };
+                assert_eq!(highlight_radius(&glass), 12.0);
+            }
+        }
+    }
+
+    /// The cards that were dark on both themes follow the theme in the new
+    /// look, and still come and go with what is on them.
+    #[test]
+    fn the_dark_card_follows_the_theme_only_in_the_new_look() {
+        let light = look(false);
+        let whole = obsidian_popup_look(&light, 1.0);
+        let gone = obsidian_popup_look(&light, 0.0);
+        assert_eq!((gone.fg.a, gone.fg_subtle.a, gone.danger.a), (0.0, 0.0, 0.0));
+        if nevoa() {
+            assert_eq!(whole, light);
+            assert_eq!(gone.card.bg, light.card.bg, "the card itself stays");
+        } else {
+            assert!(whole.dark);
+            assert_eq!(whole.card.bg, Color::from_rgb(0.020, 0.024, 0.035));
+            assert_eq!(whole.fg, Color::WHITE);
+        }
+    }
+
+    #[test]
+    fn a_plate_fades_whole() {
+        let plate = raised(&look(true));
+        assert_eq!(faded(plate, 1.0), plate);
+        let none = faded(plate, 0.0);
+        assert!(none.fill.iter().all(|c| c.a == 0.0) && none.shadows.iter().all(|s| s.color.a == 0.0));
+    }
 }

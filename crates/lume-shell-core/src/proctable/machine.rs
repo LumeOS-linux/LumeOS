@@ -37,6 +37,9 @@ pub struct System {
     pub power: Option<f32>,
     pub cpu_temperature: Option<f32>,
     pub gpu_temperature: Option<f32>,
+    /// Turns a minute of the fastest fan, none when stopped. Only while the
+    /// fans are looked at.
+    pub fan: Option<u32>,
     /// MHz, over the cores.
     pub clock: Option<u32>,
     pub battery: Option<Battery>,
@@ -116,6 +119,7 @@ pub(super) struct Machine {
 struct Sensors {
     cpu_temperature: Option<PathBuf>,
     gpu_temperature: Option<PathBuf>,
+    fans: Vec<PathBuf>,
     power: Option<PathBuf>,
     gpu_clock: Option<PathBuf>,
     gpu: Option<PathBuf>,
@@ -140,6 +144,9 @@ impl Sensors {
         let mut out = Self::default();
         let there = |p: PathBuf| p.exists().then_some(p);
         for dir in children("/sys/class/hwmon") {
+            // `fan1_input`, and not its limits nor its name.
+            let inputs = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path());
+            out.fans.extend(inputs.filter(|p| named(p, "fan") && p.to_string_lossy().ends_with("_input")));
             match value::<String>(dir.join("name")).unwrap_or_default().as_str() {
                 "k10temp" | "zenpower" | "coretemp" | "cpu_thermal" => {
                     out.cpu_temperature = out.cpu_temperature.or_else(|| there(dir.join("temp1_input")));
@@ -258,6 +265,9 @@ impl Machine {
         let degrees = |p: &Option<PathBuf>| p.as_ref().and_then(value::<f32>).map(|v| v / 1000.0).filter(|v| *v > 0.0);
         out.cpu_temperature = degrees(&s.cpu_temperature);
         out.gpu_temperature = degrees(&s.gpu_temperature);
+        if look.fans {
+            out.fan = s.fans.iter().filter_map(value).max();
+        }
         out.power = s.power.as_ref().and_then(value::<f32>).map(|v| v / 1e6);
         let clocks: Vec<u64> = s.clocks.iter().filter_map(value).collect();
         out.clock = (!clocks.is_empty()).then(|| (clocks.iter().sum::<u64>() / clocks.len() as u64 / 1000) as u32);
