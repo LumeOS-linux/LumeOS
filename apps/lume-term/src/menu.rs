@@ -2,7 +2,7 @@
 //! Unified header `⋯` action menu in authentic macOS Tahoe (`NSMenu`) style:
 //! compact 26 px rows with aligned symbolic SF icons, native accent blue hover,
 //! shortcuts spelled out (`Ctrl+Shift+T`), recessed Appearance segmented control
-//! (`Auto | Claro | Escuro`), inline Zoom pill (`− | 100% | +` with reset), and
+//! (`Auto | Light | Dark`), inline Zoom pill (`− | 100% | +` with reset), and
 //! top-right anchored macOS open/dissolve motion.
 
 use cosmic::Element;
@@ -97,7 +97,7 @@ pub(crate) fn popup_placement(win_size: Size, maximized: bool) -> PopupPlacement
 pub(crate) fn card_height(pane_count: usize) -> f32 {
     let sub_lh = lume_ui::text::Style::Subheadline.line_height();
     // Container padding (5 + 5 = 10) + 4 top rows (104) + divider (9) +
-    // "Aparência" label (2 + 3 + sub_lh) + segmented control (30) +
+    // "Appearance" label (2 + 3 + sub_lh) + segmented control (30) +
     // zoom row (30) + divider (9) + 2 bottom rows (52) + 10 gaps (10)
     // = 259 + sub_lh. Multi-pane adds 2 rows (52) + 2 gaps (2) = +54.
     let base = if pane_count > 1 { 313.0 } else { 259.0 };
@@ -476,40 +476,40 @@ fn build_menu_card<'a>(
     };
 
     let mut items: Vec<Element<'a, Message>> = vec![
-        item(MenuItem::TabNew, lume::icons::add(), "Nova aba", Some(KeyBindAction::TabNew)),
+        item(MenuItem::TabNew, lume::icons::add(), "New Tab", Some(KeyBindAction::TabNew)),
         item(
             MenuItem::SplitVertical,
             lume::icons::split(),
-            "Dividir à direita",
+            "Split Right",
             Some(KeyBindAction::PaneSplitVertical),
         ),
         item(
             MenuItem::SplitHorizontal,
             lume::icons::split_h(),
-            "Dividir abaixo",
+            "Split Down",
             Some(KeyBindAction::PaneSplitHorizontal),
         ),
-        item(MenuItem::Find, lume::icons::find(), "Buscar no painel…", Some(KeyBindAction::Find)),
+        item(MenuItem::Find, lume::icons::find(), "Find in Pane…", Some(KeyBindAction::Find)),
     ];
 
     if pane_count > 1 {
         items.push(item(
             MenuItem::PaneToggleMaximized,
             if is_maximized { lume::icons::restore() } else { lume::icons::maximize() },
-            if is_maximized { "Restaurar layout" } else { "Expandir painel" },
+            if is_maximized { "Restore Layout" } else { "Expand Pane" },
             Some(KeyBindAction::PaneToggleMaximized),
         ));
         items.push(item(
             MenuItem::PaneClose,
             lume::icons::close(),
-            "Fechar painel",
+            "Close Pane",
             // Its keys would be the tab's: Ctrl+Shift+W closes that.
             None,
         ));
     }
 
     let sec_label: Element<'a, Message> = widget::container(
-        lume_ui::text::emphasized("Aparência", lume_ui::text::Style::Subheadline)
+        lume_ui::text::emphasized("Appearance", lume_ui::text::Style::Subheadline)
             .class(cosmic::style::Text::Color(fg_sec)),
     )
     .padding(Padding { top: 2.0, right: 9.0, bottom: 3.0, left: 9.0 })
@@ -532,8 +532,8 @@ fn build_menu_card<'a>(
         appearance,
         zoom,
         mac_divider(is_dark),
-        item(MenuItem::Prefs, lume::icons::prefs(), "Configurações…", Some(KeyBindAction::Settings)),
-        item(MenuItem::Shortcuts, icon_keyboard(), "Atalhos de teclado", None),
+        item(MenuItem::Prefs, lume::icons::prefs(), "Settings…", Some(KeyBindAction::Settings)),
+        item(MenuItem::Shortcuts, icon_keyboard(), "Keyboard Shortcuts", None),
     ]);
 
     let content = widget::column::with_children(items).spacing(1);
@@ -1151,8 +1151,8 @@ fn appearance_segmented<'a>(
     let track = widget::container(
         widget::row::with_children(vec![
             seg("Auto", AppTheme::System),
-            seg("Claro", AppTheme::Light),
-            seg("Escuro", AppTheme::Dark),
+            seg("Light", AppTheme::Light),
+            seg("Dark", AppTheme::Dark),
         ])
         .spacing(2),
     )
@@ -1403,7 +1403,7 @@ mod tests {
     }
 
     fn menu<'a>() -> Element<'a, Message> {
-        widget::container(lume_ui::text::body("Nova aba")).into()
+        widget::container(lume_ui::text::body("New Tab")).into()
     }
 
     #[test]
@@ -1510,7 +1510,7 @@ mod tests {
                     let more_in_popup = Point::new((win_size.width - 49.0) - surf_left as f32, 22.5 - surf_top as f32);
                     assert!(!z.contains(more_in_popup), "popup shadow margin must not intercept clicks on ⋯");
 
-                    // The "Dividir à direita" row center (win_w - 137, 95) must lie inside the input_zone.
+                    // The "Split Right" row center (win_w - 137, 95) must lie inside the input_zone.
                     let split_in_popup = Point::new((win_size.width - 137.0) - surf_left as f32, 95.0 - surf_top as f32);
                     assert!(z.contains(split_in_popup), "menu row must lie inside popup input_zone");
                 }
@@ -1669,7 +1669,7 @@ mod tests {
 
     #[test]
     fn tab_tab_enter_and_arrows_navigate_every_menu_control() {
-        // Tab, Tab, Enter matches F20: Nova aba (0) -> Dividir à direita (1) -> PaneSplit(Vertical).
+        // Tab, Tab, Enter matches F20: New Tab (0) -> Split Right (1) -> PaneSplit(Vertical).
         for pane_count in [1, 2] {
             let items = menu_items(pane_count);
             let f1 = step_menu_focus(None, MenuNav::Next, pane_count, AppTheme::Dark);
@@ -1681,7 +1681,7 @@ mod tests {
                 Message::FromMenu(inner) if matches!(*inner, Message::PaneSplit(pane_grid::Axis::Vertical))
             ));
 
-            // Shift+Tab wraps backwards to the last item ("Atalhos de teclado").
+            // Shift+Tab wraps backwards to the last item ("Keyboard Shortcuts").
             let back = step_menu_focus(None, MenuNav::Prev, pane_count, AppTheme::Dark);
             assert_eq!(back.map(|i| items[i]), Some(MenuItem::Shortcuts));
 

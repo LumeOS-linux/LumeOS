@@ -1135,8 +1135,8 @@ impl App {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "sh".to_string());
 
-        let tabs_lbl = if tab_count == 1 { "1 aba".to_string() } else { format!("{tab_count} abas") };
-        let panes_lbl = if pane_count == 1 { "1 painel".to_string() } else { format!("{pane_count} painéis") };
+        let tabs_lbl = if tab_count == 1 { "1 tab".to_string() } else { format!("{tab_count} tabs") };
+        let panes_lbl = if pane_count == 1 { "1 pane".to_string() } else { format!("{pane_count} panes") };
 
         let left = widget::row::with_children(vec![
             status_dot(chrome.status_green),
