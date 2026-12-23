@@ -72,6 +72,12 @@ impl<M> Veil<'_, M> {
         self.enabled = on;
         self
     }
+
+    /// Off too while `off` (an item lit some other way).
+    pub fn unless(mut self, off: bool) -> Self {
+        self.enabled &= !off;
+        self
+    }
 }
 
 impl<'a, M: 'a> From<Veil<'a, M>> for Element<'a, M> {

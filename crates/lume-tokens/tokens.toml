@@ -256,6 +256,14 @@ font = 13.0
 tall_row_h = 30.0
 disabled = 0.4
 sub = 10.0
+# What the rows under it are of: over it, at its sides, under it.
+header_pad = [4.0, 10.0, 5.0]
+# The mark of what is on.
+check = 12.0
+# From the name to its shortcut, at least.
+key_gap = 18.0
+# As wide as a menu is until it is told, for its rows to be as one.
+width = 220.0
 # A row that says two things.
 double_row_h = 44.0
 
@@ -312,6 +320,8 @@ icon = 12.0
 height_inset = 24.0
 radius_inset = 12.0
 icon_inset = 14.0
+# Of a large one with nothing else.
+icon_large = 12.0
 # The two short shadows of a raised control (`palette.control.shadow`, `contact`).
 shadow_y = 1.0
 shadow_blur = 2.0
@@ -629,6 +639,8 @@ title_gap = 6.0
 row_min_h = 46.0
 row_pad = [7.0, 15.0]
 row_gap = 12.0
+# Between a row's title and what is under it.
+detail_gap = 1.0
 
 # A key of the keyboard, and one in a line of hints (`shell::key`).
 [key]
@@ -645,7 +657,11 @@ text_small = 11.5
 # wallpaper under it is a dark one.
 [bar]
 wall_dark_to = 0.46
-# How strong its veil is until the user picks.
+# What the bar is until the user picks, 1.0 for yes: with nothing of its own
+# behind what is on it (or of glass), and with a veil under it; and how
+# strong that is.
+transparent = 0.0
+veil = 0.0
 veil_opacity = 0.22
 item_radius = 7.0
 ws_radius = 6.0
@@ -698,6 +714,8 @@ height = 5.0
 [side]
 title_pad = [10.0, 8.0, 3.0]
 rule_pad = [6.0, 8.0]
+# The line of the accent inside one that something is dragged over.
+drop_w = 2.0
 width = 248.0
 # Of a place inside another, by level.
 indent = 16.0
@@ -1085,6 +1103,7 @@ mono_family = "Adwaita Mono"
 open_opacity = 0.86
 
 [nevoa.control]
+icon_large = 17.0
 height = 30.0
 height_small = 26.0
 height_large = 36.0
@@ -1176,6 +1195,8 @@ card_contact_y = 1.0
 card_contact_blur = 1.5
 
 [nevoa.bar]
+transparent = 1.0
+veil = 1.0
 wall_dark_to = 0.31
 veil_opacity = 0.25
 item_radius = 8.0

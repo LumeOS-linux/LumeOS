@@ -18,6 +18,8 @@ pub enum WellState {
     /// It takes what is typed.
     #[default]
     Focused,
+    /// The keyboard is somewhere else: in a dialog over it.
+    Rest,
     /// What was typed is wrong.
     Error,
     /// What was typed is being looked at.
@@ -28,7 +30,11 @@ pub enum WellState {
 /// typed. The values are `[well]`.
 pub fn well<'a, M: 'a>(content: impl Into<Element<'a, M>>, state: WellState, p: Palette) -> Element<'a, M> {
     let t = &tokens::now().well;
-    let (fill, line) = (p.control.fill, if state == WellState::Error { p.danger } else { p.accent });
+    let (fill, line) = (p.control.fill, match state {
+        WellState::Error => p.danger,
+        WellState::Rest => p.control.line,
+        WellState::Focused | WellState::Busy => p.accent,
+    });
     let well = container(content)
         .center_y(t.height)
         .width(Length::Fill)

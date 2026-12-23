@@ -29,7 +29,7 @@ fn the_popups_of_the_glass_material_keep_what_the_log_says() {
             let p = Palette::of(&set, dark, accent, 0.8, true);
             let mut glass = p;
             glass.popup_opacity = Some(0.55);
-            let mut look = glass.popup_look(if dark { 1.0 } else { 0.0 });
+            let mut look = glass.popup_look_of(&set, if dark { 1.0 } else { 0.0 });
             if !tuning.contains("[tokens.palette.window]") {
                 look.window = bar;
             }
