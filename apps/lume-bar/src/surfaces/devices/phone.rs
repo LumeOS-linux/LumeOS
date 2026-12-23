@@ -8,15 +8,17 @@ use cosmic::iced::widget::{stack, text::Wrapping};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector, mouse};
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_shell_core::phones::{self, BtDevice, Phone, Switch, Which};
-use lume_ui::palette;
+use lume_ui::palette::{self, Palette, Place};
+use lume_ui::shell::button::{self, button};
 use lume_ui::shell::{row, switch};
+use lume_ui::text::Style;
 
 use crate::glyphs;
 use crate::surfaces::kit::{self, PAD};
 use crate::surfaces::Shared;
 
 use super::rings::{hover_veil, menu_icon_disc, spinner};
-use super::{Msg, ago};
+use super::{Msg, ago, look};
 
 pub fn phone_view<'a>(
     shared: &Shared<'a>,
@@ -29,55 +31,64 @@ pub fn phone_view<'a>(
 ) -> Element<'a, Msg> {
     let look = &shared.look;
     let live = device.reachable;
+    let nevoa = kit::nevoa();
     let mut col: Vec<Element<'a, Msg>> = Vec::new();
 
-    // Header: title left, battery % right (20 px tall, PAD inset).
-    let mut header_items: Vec<Element<'a, Msg>> = vec![
-        text(device.title().to_string())
-            .size(lume_ui::text::px(13.0))
-            .font(cosmic::font::bold())
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg))
-            .width(Length::Fill)
-            .into(),
-    ];
-    if live && device.battery >= 0 {
-        header_items.push(
-            text(format!("{}%", device.battery))
+    if nevoa {
+        let pct = (live && device.battery >= 0).then(|| {
+            let pct = lume_ui::text::emphasized(format!("{}%", device.battery), Style::Body);
+            pct.wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg_subtle)).into()
+        });
+        col.push(kit::head(look, device.title(), pct));
+        col.push(look::state(status_line(device, now_ms), look.fg_subtle));
+    } else {
+        // Header: title left, battery % right (20 px tall, PAD inset).
+        let mut header_items: Vec<Element<'a, Msg>> = vec![
+            text(device.title().to_string())
                 .size(lume_ui::text::px(13.0))
-                .font(cosmic::font::semibold())
+                .font(cosmic::font::bold())
                 .wrapping(Wrapping::None)
-                .class(cosmic::style::Text::Color(look.fg_subtle))
+                .class(cosmic::style::Text::Color(look.fg))
+                .width(Length::Fill)
+                .into(),
+        ];
+        if live && device.battery >= 0 {
+            header_items.push(
+                text(format!("{}%", device.battery))
+                    .size(lume_ui::text::px(13.0))
+                    .font(cosmic::font::semibold())
+                    .wrapping(Wrapping::None)
+                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .into(),
+            );
+        }
+        col.push(
+            container(widget::row::with_children(header_items).spacing(8).align_y(Alignment::Center))
+                .padding([0, PAD as u16])
+                .height(20)
                 .into(),
         );
-    }
-    col.push(
-        container(widget::row::with_children(header_items).spacing(8).align_y(Alignment::Center))
-            .padding([0, PAD as u16])
-            .height(20)
-            .into(),
-    );
-    col.push(kit::gap(4.0));
+        col.push(kit::gap(4.0));
 
-    // One status line (wraps up to 2 lines so disconnect reasons stay readable).
-    col.push(
-        container(
-            text(status_line(device, now_ms))
-                .size(lume_ui::text::px(12.0))
-                .wrapping(Wrapping::Word)
-                .class(cosmic::style::Text::Color(look.fg_subtle)),
-        )
-        .padding([0, PAD as u16])
-        .width(Length::Fill)
-        .into(),
-    );
-    col.push(kit::gap(12.0));
+        // One status line (wraps up to 2 lines so disconnect reasons stay readable).
+        col.push(
+            container(
+                text(status_line(device, now_ms))
+                    .size(lume_ui::text::px(12.0))
+                    .wrapping(Wrapping::Word)
+                    .class(cosmic::style::Text::Color(look.fg_subtle)),
+            )
+            .padding([0, PAD as u16])
+            .width(Length::Fill)
+            .into(),
+        );
+        col.push(kit::gap(12.0));
+    }
 
     // --- Connectivity ---
     if live {
-        col.push(kit::divider(look));
-        col.push(kit::gap(8.0));
-        col.push(section_subtle("Connectivity", look.fg_subtle));
+        part(&mut col, look, 8.0);
+        col.push(if nevoa { kit::heading(look, "Connectivity".into(), None) } else { section_subtle("Connectivity", look.fg_subtle) });
 
         col.push(switch_row(
             shared,
@@ -116,33 +127,37 @@ pub fn phone_view<'a>(
                 .on_exit(Msg::AirplaneHover(false))
                 .into(),
         );
-        col.push(kit::gap(6.0));
+        col.push(kit::gap(if nevoa { 2.0 } else { 6.0 }));
     }
 
     // --- Bluetooth (the phone's headsets and watch) ---
     let bt_shown = device.bt_known || device.bt_loading || !device.bt_error.is_empty();
     if bt_shown {
-        col.push(kit::divider(look));
-        col.push(kit::gap(8.0));
+        part(&mut col, look, 8.0);
 
-        let mut bt_header: Vec<Element<'a, Msg>> = vec![
-            text("Bluetooth")
-                .size(lume_ui::text::px(11.0))
-                .font(cosmic::font::semibold())
-                .class(cosmic::style::Text::Color(look.fg_subtle))
-                .width(Length::Fill)
-                .into(),
-        ];
-        if device.bt_loading {
-            bt_header.push(spinner(11.0, look.fg_subtle, spinner_phase));
+        if nevoa {
+            let reading = device.bt_loading.then(|| spinner(11.0, look.fg_subtle, spinner_phase));
+            col.push(kit::heading(look, "Bluetooth".into(), reading));
+        } else {
+            let mut bt_header: Vec<Element<'a, Msg>> = vec![
+                text("Bluetooth")
+                    .size(lume_ui::text::px(11.0))
+                    .font(cosmic::font::semibold())
+                    .class(cosmic::style::Text::Color(look.fg_subtle))
+                    .width(Length::Fill)
+                    .into(),
+            ];
+            if device.bt_loading {
+                bt_header.push(spinner(11.0, look.fg_subtle, spinner_phase));
+            }
+            col.push(
+                container(widget::row::with_children(bt_header).align_y(Alignment::Center))
+                    .padding([0, PAD as u16])
+                    .height(18)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
         }
-        col.push(
-            container(widget::row::with_children(bt_header).align_y(Alignment::Center))
-                .padding([0, PAD as u16])
-                .height(18)
-                .align_y(Alignment::Center)
-                .into(),
-        );
 
         if !device.bt_known && device.bt_error.is_empty() {
             col.push(
@@ -175,38 +190,26 @@ pub fn phone_view<'a>(
                 .into(),
             );
         }
-        col.push(kit::gap(6.0));
+        col.push(kit::gap(if nevoa { 2.0 } else { 6.0 }));
     }
 
     // --- Mirror Screen & Send File ---
     let can_send = device.can_send();
     if live || can_send {
-        col.push(kit::divider(look));
-        col.push(kit::gap(4.0));
+        part(&mut col, look, 4.0);
         if live && device.has_mirror {
-            col.push(
-                row::row("Mirror Screen", *look)
-                    .icon(kit::icon("screen_share", 16.0, look.fg))
-                    .on_press(Msg::Mirror(which))
-                    .view(),
-            );
+            col.push(action(look, Some("screen_share"), "Mirror Screen", String::new(), Some(Msg::Mirror(which))));
         }
         if can_send {
             let label = if device.sending { "Sending…" } else { "Send File…" };
-            let mut r = row::row(label, *look)
-                .icon(kit::icon("send_to_mobile", 16.0, look.fg))
-                .on_press(Msg::PickSend(which));
-            if device.send_queued > 0 {
-                r = r.detail(format!("{} more waiting", device.send_queued));
-            }
-            col.push(r.view());
+            let waiting = if device.send_queued > 0 { format!("{} more waiting", device.send_queued) } else { String::new() };
+            col.push(action(look, Some("send_to_mobile"), label, waiting, Some(Msg::PickSend(which))));
         }
-        col.push(kit::gap(4.0));
+        col.push(kit::gap(if nevoa { 2.0 } else { 4.0 }));
     }
 
     // --- Footer: Refresh / Try Again + age ---
-    col.push(kit::divider(look));
-    col.push(kit::gap(4.0));
+    part(&mut col, look, 4.0);
     let refresh_label = if live || !device.known { "Refresh" } else { "Try Again" };
     let refresh_detail = if device.in_flight {
         "Updating…".to_string()
@@ -216,13 +219,7 @@ pub fn phone_view<'a>(
         let prefix = if live { "Updated " } else { "Last reached " };
         format!("{prefix}{}", ago(device.updated_at, now_ms))
     };
-    let mut footer = row::row(refresh_label, *look)
-        .footer(true)
-        .on_press_maybe((!device.in_flight).then_some(Msg::RefreshPhone(which)));
-    if !refresh_detail.is_empty() {
-        footer = footer.detail(refresh_detail);
-    }
-    col.push(footer.view());
+    col.push(action(look, None, refresh_label, refresh_detail, (!device.in_flight).then_some(Msg::RefreshPhone(which))));
     col.push(kit::gap(8.0));
 
     let body: Element<'a, Msg> = container(widget::column::with_children(col))
@@ -241,22 +238,24 @@ pub fn phone_view<'a>(
         // Position right under the airplane row (header + status + divider + heading + Wi-Fi + Data + Airplane).
         let wifi_h = if wifi_detail(device).is_empty() { 32.0 } else { 40.0 };
         let data_h = if data_detail(device).is_empty() { 32.0 } else { 40.0 };
-        let top_y = PAD + 20.0 + 4.0 + 20.0 + 12.0 + 1.0 + 8.0 + 18.0 + wifi_h + data_h + 32.0 + 2.0;
-        let tip_bg = Color { a: 1.0, ..look.card.bg };
-        let tip_edge = look.card.edge;
-        let tip_shadow = look.card.shadow;
+        let above = if nevoa { 24.0 + 2.0 + 15.0 + 8.0 + 13.0 + 24.0 } else { 20.0 + 4.0 + 20.0 + 12.0 + 1.0 + 8.0 + 18.0 + 2.0 };
+        let top_y = PAD + above + wifi_h + data_h + 32.0;
+        let (tip_bg, tip_edge) = if nevoa { (look.sheet.solid, look.sheet.line) } else { (Color { a: 1.0, ..look.card.bg }, look.card.edge) };
+        let tip_shadow = Shadow { color: look.card.shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 };
+        let (tip_shadow, tip_line) = if nevoa { (Shadow::default(), 1.0) } else { (tip_shadow, 0.5) };
+        let tip_radius = look::row_radius();
         let tip_box = container(
             text(hint)
                 .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .class(cosmic::style::Text::Color(look.fg)),
         )
-        .padding([7, 8])
+        .padding([7, if nevoa { 9 } else { 8 }])
         .width(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(tip_bg.into()),
-            border: Border { radius: 8.0.into(), width: 0.5, color: tip_edge },
-            shadow: Shadow { color: tip_shadow, offset: Vector::new(0.0, 4.0), blur_radius: 10.0 },
+            border: Border { radius: tip_radius.into(), width: tip_line, color: tip_edge },
+            shadow: tip_shadow,
             ..Default::default()
         })));
         layers.push(
@@ -279,6 +278,35 @@ pub fn phone_view<'a>(
     } else {
         stack(layers).into()
     }
+}
+
+/// The line before another part of the view, `air` above what follows it.
+fn part<'a>(col: &mut Vec<Element<'a, Msg>>, look: &crate::Look, air: f32) {
+    if kit::nevoa() {
+        col.push(kit::rule(look));
+    } else {
+        col.extend([kit::divider(look), kit::gap(air)]);
+    }
+}
+
+/// One of the view's last rows: what it does, and `detail` at its end. The
+/// one with no icon is the footer's.
+fn action<'a>(look: &crate::Look, icon: Option<&'static str>, name: &'static str, detail: String, message: Option<Msg>) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        let mut r = kit::line_row(look, name.into()).on_press_maybe(message);
+        if let Some(icon) = icon {
+            r = r.symbol(icon);
+        }
+        return if detail.is_empty() { r.view() } else { r.detail(detail).view() };
+    }
+    let mut r = row::row(name, *look).footer(icon.is_none()).on_press_maybe(message);
+    if let Some(icon) = icon {
+        r = r.icon(kit::icon(icon, 16.0, look.fg));
+    }
+    if !detail.is_empty() {
+        r = r.detail(detail);
+    }
+    r.view()
 }
 
 /// Whether a device's links stand on a line of their own: on another one than this phone and the PC, both are offered beside the
@@ -353,10 +381,8 @@ fn switch_row<'a>(
             .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 0.0 })
             .into()
     } else {
-        switch::switch(checked, move |_| toggle_for_switch.clone(), *look)
-            .mini()
-            .animated(shared.animations)
-            .view()
+        let toggle = switch::switch(checked, move |_| toggle_for_switch.clone(), *look).animated(shared.animations);
+        if kit::nevoa() { toggle.compact().view() } else { toggle.mini().view() }
     };
 
     let content = widget::row::with_children(vec![
@@ -372,9 +398,9 @@ fn switch_row<'a>(
     let button = widget::button::custom(container(content).padding([0, 8]).height(height).align_y(Alignment::Center))
         .width(Length::Fill)
         .padding(0)
-        .class(kit::bare_button(look.fg, 8.0))
+        .class(kit::bare_button(look.fg, look::row_radius()))
         .on_press_maybe((!busy).then_some(on_toggle));
-    container(kit::row_veil(look, button, 8.0).enabled(!busy)).padding([0, 6]).into()
+    container(kit::row_veil(look, button, look::row_radius()).enabled(!busy)).padding([0, 6]).into()
 }
 
 fn bt_row<'a>(
@@ -505,8 +531,8 @@ fn bt_row<'a>(
             .width(Length::Fill)
             .height(if below { 60 } else { 42 })
             .align_y(Alignment::Center),
-        look.card.row_hover,
-        8.0,
+        if kit::nevoa() { look.control.fill } else { look.card.row_hover },
+        look::row_radius(),
     ))
     .padding([0, 6])
     .into()
@@ -540,6 +566,22 @@ fn phone_link<'a>(
     }
 }
 
+/// The question of the new look: what cuts the phone off is in full red.
+fn nevoa_confirm<'a>(look: &crate::Look, title: &'static str, message: String, yes: &'static str) -> Element<'a, Msg> {
+    let p = Palette { place: Place::Solid, ..*look };
+    let answer = |name, message| button(name, p).size(button::Size::Small).width(78.0).on_press(message);
+    let answers = widget::row::with_children(vec![
+        answer("Cancel", Msg::ConfirmReject).view(),
+        answer(yes, Msg::ConfirmAccept).kind(button::Kind::Danger).view(),
+    ]);
+    let content = widget::column::with_children(vec![
+        lume_ui::text::text(title, Style::Headline).class(cosmic::style::Text::Color(p.fg)).into(),
+        lume_ui::text::text(message, Style::Subheadline).wrapping(Wrapping::Word).class(cosmic::style::Text::Color(p.fg_subtle)).into(),
+        container(answers.spacing(8)).padding(Padding { top: 4.0, ..Padding::ZERO }).align_right(Length::Fill).into(),
+    ]);
+    kit::ask(look, 268.0, content.spacing(8), Msg::ConfirmReject)
+}
+
 fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> Element<'a, Msg> {
     let title = match pending {
         Switch::Airplane => "Turn on airplane mode?",
@@ -557,6 +599,10 @@ fn confirm_dialog<'a>(look: &crate::Look, device: &Phone, pending: Switch) -> El
         ),
     };
     let confirm_label = if pending == Switch::Airplane { "Turn On" } else { "Turn Off" };
+
+    if kit::nevoa() {
+        return nevoa_confirm(look, title, message, confirm_label);
+    }
 
     let card_bg = Color { a: 1.0, ..look.card.bg };
     let card_edge = look.card.edge;

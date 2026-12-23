@@ -4,6 +4,7 @@
 //! or a compact generic Bluetooth card).
 
 pub(super) mod buds;
+mod look;
 mod phone;
 mod rings;
 
@@ -349,7 +350,11 @@ impl Surface for Devices {
         let current = current_tab(self.selected.as_ref(), &tabs);
         let mut col: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
         if tabs.len() > 1 {
-            col.push(rings::ring_strip(look, &tabs, current.as_ref(), Self::WIDTH));
+            col.push(if kit::nevoa() {
+                rings::level_strip(look, &tabs, current.as_ref(), Self::WIDTH)
+            } else {
+                rings::ring_strip(look, &tabs, current.as_ref(), Self::WIDTH)
+            });
         }
 
         let now = if self.now_ms > 0 { self.now_ms } else { now_ms() };
@@ -628,6 +633,15 @@ fn spinner_visible(shared: &Shared, current: Option<&TabId>) -> bool {
 /// Generic view for other connected Bluetooth devices with a battery (`DevicesIsland.qml` `btComp`).
 fn generic_bt_view<'a>(look: &Look, d: &bluetooth::Device) -> Element<'a, Msg> {
     let pct = d.battery.map(|b| format!("{b}%")).unwrap_or_default();
+    if kit::nevoa() {
+        return look::view(vec![
+            look::head(look, &d.name, &pct),
+            look::state("Connected · Bluetooth".into(), look.fg_subtle),
+            kit::rule(look),
+            kit::line_row(look, "Disconnect".into()).on_press_maybe(Some(Msg::DisconnectBt(d.mac.clone()))).view(),
+            kit::line_row(look, "Bluetooth Settings…".into()).on_press_maybe(Some(Msg::OpenBluetoothSettings)).view(),
+        ]);
+    }
     let col: Vec<Element<'a, Msg>> = vec![
         container(
             widget::row::with_children(vec![
