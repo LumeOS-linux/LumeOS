@@ -322,8 +322,9 @@ mod tests {
         if !tokens::now().nevoa() {
             return;
         }
-        for accent in [Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
-            for dark in [true, false] {
+        for dark in [true, false] {
+            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE), Color::from_rgb8(0xFF, 0xCC, 0x00), Color::from_rgb8(0x20, 0x20, 0x60)] {
                 let skin = Skin::of(&Look::new(dark, accent, 1.0));
                 let (plate, ink) = skin.button(true, false, Touch::Rest, 28.0);
                 let c = contrast(ink, palette::atop(plate.fill, skin.solid()));
