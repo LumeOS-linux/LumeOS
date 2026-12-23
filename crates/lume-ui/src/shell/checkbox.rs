@@ -50,10 +50,12 @@ impl<'a, M: Clone + 'static> Checkbox<'a, M> {
         let shown = |c: Color| if on { c } else { Color { a: c.a * set.control.dimmed, ..c } };
         let (fill, line) = if self.checked { ([c.accent_top, p.accent], Color::TRANSPARENT) } else { ([c.fill; 2], c.ink_3) };
         let (fill, line) = (fill.map(shown), shown(line));
+        let line_w = if self.checked { 0.0 } else { t.line_w };
         let tick: Element<'a, M> = if self.checked { row::check_icon(shown(c.on_accent)) } else { widget::Space::new().into() };
         let tick = container(tick).center(t.size).class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(button::plate(fill)),
-            border: Border { radius: t.radius.into(), width: t.line_w, color: line },
+            // The border is drawn over the plate: with none to see, none at all.
+            border: Border { radius: t.radius.into(), width: line_w, color: line },
             ..Default::default()
         })));
         let mut all = widget::row::with_capacity(2).spacing(t.gap).align_y(Alignment::Center).push(tick);

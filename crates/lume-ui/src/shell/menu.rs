@@ -10,7 +10,10 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::widget::{self, container};
 
-use crate::palette::Palette;
+use crate::palette::{Palette, Place};
+use crate::relief::Relief;
+use crate::shell::faint::faint;
+use crate::shell::lift::Lift;
 use crate::shell::{button, row, sheet};
 use crate::text::{self, Style};
 use crate::tokens;
@@ -43,7 +46,7 @@ impl<M> Line<'_, M> {
             Line::Item(item) if item.detail.is_some() => t.double_row_h,
             Line::Item(_) => if tall { t.tall_row_h } else { t.row_h },
             Line::Separator => t.sep_h + 2.0 * t.sep_gap,
-            Line::Header(_) => Style::Subheadline.line_height() + t.card_pad,
+            Line::Header(_) => Style::Subheadline.line_height() + t.header_pad[0] + t.header_pad[2],
             Line::Back(..) | Line::Note(_) => t.row_h,
         }
     }
@@ -151,7 +154,7 @@ impl<'a, M> From<Item<'a, M>> for Line<'a, M> {
 
 /// The menu of `lines`. `palette` is the one its surface draws with.
 pub fn menu<'a, M: Clone + 'static>(lines: Vec<Line<'a, M>>, palette: Palette) -> Menu<'a, M> {
-    Menu { lines, palette, width: Length::Shrink, tall: false, marks_left: false, most: None, above: None, lit: None }
+    Menu { lines, palette, width: tokens::now().menu.width.into(), tall: false, marks_left: false, most: None, above: None, lit: None, on_pointer: None, scroll_id: None }
 }
 
 /// See [`menu`].
@@ -165,6 +168,8 @@ pub struct Menu<'a, M> {
     most: Option<f32>,
     above: Option<(Element<'a, M>, f32)>,
     lit: Option<usize>,
+    on_pointer: Option<Box<dyn Fn(usize) -> M + 'a>>,
+    scroll_id: Option<widget::Id>,
 }
 
 /// A row's plate and ink when the pointer or the keyboard is on it.
@@ -215,6 +220,21 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
         self
     }
 
+    /// Told the line the pointer comes onto, by its place in the list: the
+    /// one lit is the last that the pointer or the keyboard went to.
+    #[must_use]
+    pub fn on_pointer(mut self, message: impl Fn(usize) -> M + 'a) -> Self {
+        self.on_pointer = Some(Box::new(message));
+        self
+    }
+
+    /// What its scroll is called, to bring the line of the keyboard in view.
+    #[must_use]
+    pub fn scroll_id(mut self, id: widget::Id) -> Self {
+        self.scroll_id = Some(id);
+        self
+    }
+
     /// How tall it is, to place it before it is drawn.
     pub fn height(&self) -> f32 {
         let lines: f32 = self.lines.iter().map(|l| l.height(self.tall)).sum();
@@ -233,15 +253,29 @@ impl<'a, M: Clone + 'static> Menu<'a, M> {
     pub fn view(self) -> Element<'a, M> {
         let t = &tokens::now().menu;
         let (width, tall) = (self.width, self.tall);
-        let fill = if width == Length::Shrink { Length::Shrink } else { Length::Fill };
         let (left, on, most, above) = (self.marks_left, self.lit, self.most, self.above);
+        let (on_pointer, scroll_id) = (self.on_pointer, self.scroll_id);
         let icons = self.lines.iter().any(|l| matches!(l, Line::Item(i) if i.icon.is_some() || (left && i.checked)));
         let lines = self.lines;
         sheet::sheet(self.palette, |p| {
-            let rows = lines.into_iter().enumerate().map(|(i, line)| one(line, p, Row { icons, left, tall, lit: on == Some(i), width: fill }));
+            let rows = lines.into_iter().enumerate().map(|(i, line)| {
+                let told = on_pointer.as_ref().filter(|_| line.takes()).map(|message| message(i));
+                let row = one(line, p, Row { icons, left, tall, lit: on == Some(i) });
+                match told {
+                    Some(message) => widget::mouse_area(row).on_enter(message).into(),
+                    None => row,
+                }
+            });
             let rows: Element<'a, M> = widget::column::with_children(rows.collect::<Vec<Element<'a, M>>>()).into();
             let rows = match most {
-                Some(most) => container(widget::scrollable(rows)).max_height(most).into(),
+                Some(most) => {
+                    let rows = widget::scrollable(rows);
+                    let rows = match scroll_id {
+                        Some(id) => rows.id(id),
+                        None => rows,
+                    };
+                    container(rows).max_height(most).into()
+                },
                 None => rows,
             };
             match above {
@@ -269,10 +303,9 @@ struct Row {
     left: bool,
     tall: bool,
     lit: bool,
-    width: Length,
 }
 
-fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left, tall, lit: on, width }: Row) -> Element<'a, M> {
+fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left, tall, lit: on }: Row) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let height = line.height(tall);
     let item = match line {
@@ -284,8 +317,9 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
             return container(rule).padding([t.sep_gap, t.text_pad_l]).into();
         }
         Line::Header(text) => {
-            let text = text::emphasized(text, Style::Subheadline).class(cosmic::style::Text::Color(p.fg_subtle));
-            return container(text).padding([t.card_pad / 2.0, t.text_pad_l]).into();
+            let [top, x, bottom] = t.header_pad;
+            let text = text::text(text, Style::Subheadline).class(cosmic::style::Text::Color(p.fg_subtle));
+            return container(text).padding(Padding { top, right: x, bottom, left: x }).into();
         }
         Line::Note(text) => {
             let text = text::text(text, Style::Callout).class(cosmic::style::Text::Color(p.fg_subtle));
@@ -295,66 +329,75 @@ fn one<'a, M: Clone + 'static>(line: Line<'a, M>, p: Palette, Row { icons, left,
             let title = text::emphasized(title, Style::Callout);
             let row = widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center);
             let arrow = crate::symbol::symbol(crate::symbol::sym::CHEVRON_LEFT, t.sub, Style::Row.weight());
-            return pressed_row(row.push(arrow).push(title).into(), Some(message), p, height, width, on, false, p.fg);
+            return pressed_row(row.push(arrow).push(title).into(), Some(message), p, height, on, false, p.fg);
         }
         Line::Item(item) => item,
     };
     let on = on || item.lit;
     let shown = |c: Color| if item.enabled { c } else { Color { a: c.a * t.disabled, ..c } };
-    let (ink, faint) = (shown(p.fg), shown(p.fg_subtle));
-    let mut row_of = widget::row::with_capacity(5).spacing(t.icon_gap).align_y(Alignment::Center);
+    let ink = shown(p.fg);
+    let mut row_of = widget::row::with_capacity(6).spacing(t.icon_gap).align_y(Alignment::Center);
     if icons {
-        let mark = (left && item.checked).then(|| row::check_icon(shown(p.accent_text())).into());
+        let mark = (left && item.checked).then(|| row::check_of(t.check, shown(p.accent_text())).into());
         let icon = item.icon.or(mark).unwrap_or_else(|| widget::Space::new().into());
         row_of = row_of.push(container(icon).center_x(t.icon_col));
     }
     // It has no ink of its own, to take the row's under the pointer.
-    let line = |words: text::Text<'a>| words.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))).width(width);
+    let line = |words: text::Text<'a>| words.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))).width(Length::Fill);
     let name = line(text::text(item.label, Style::Row));
     row_of = match item.detail {
         Some(detail) => {
-            let detail = line(text::subheadline(detail)).class(cosmic::style::Text::Color(faint));
-            row_of.push(widget::column::with_capacity(2).push(name).push(detail).width(width))
+            let detail = faint(line(text::subheadline(detail)));
+            row_of.push(widget::column::with_capacity(2).push(name).push(detail).width(Length::Fill))
         }
         None => row_of.push(name),
     };
-    if let Some(key) = item.key {
-        row_of = row_of.push(text::text(key, Style::Compact).wrapping(Wrapping::None).class(cosmic::style::Text::Color(faint)));
-    }
     if item.checked && !left {
-        row_of = row_of.push(row::check_icon(shown(p.accent_text())));
+        row_of = row_of.push(row::check_of(t.check, shown(p.accent_text())));
+    }
+    if let Some(key) = item.key {
+        row_of = row_of.push(widget::Space::new().width(t.key_gap - t.icon_gap));
+        row_of = row_of.push(faint(text::text(key, Style::Compact).wrapping(Wrapping::None)));
     }
     if item.sub {
-        row_of = row_of.push(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight()).class(cosmic::style::Text::Color(faint)));
+        row_of = row_of.push(faint(crate::symbol::symbol(crate::symbol::sym::CHEVRON_RIGHT, t.sub, Style::Row.weight())));
     }
     let message = item.enabled.then_some(item.message);
-    pressed_row(row_of.into(), message, p, height, width, on, item.closes, ink)
+    pressed_row(row_of.into(), message, p, height, on, item.closes, ink)
 }
 
 /// What is pressed of a menu, `content` on its plate.
 #[allow(clippy::too_many_arguments)]
-fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, width: Length, on: bool, closes: bool, ink: Color) -> Element<'a, M> {
+fn pressed_row<'a, M: Clone + 'static>(content: Element<'a, M>, message: Option<M>, p: Palette, height: f32, on: bool, closes: bool, ink: Color) -> Element<'a, M> {
     let t = &tokens::now().menu;
     let (plate, over) = lit(&p, closes);
     let content = container(content).center_y(height).padding(Padding { left: t.text_pad_l, right: t.text_pad_r, ..Padding::ZERO });
+    // What is fainter than the name: all in red where it closes, all in the
+    // whole ink over the dark glass, where nothing else reads.
+    let over_faint = if closes || (p.dark && p.place != Place::Solid) { over } else { p.fg_subtle };
+    let icon = if message.is_some() { p.fg_subtle } else { Color { a: p.fg_subtle.a * t.disabled, ..p.fg_subtle } };
     let style = move |plate: Option<[Color; 2]>, ink: Color| {
         let mut s = widget::button::Style::new();
         s.background = plate.map(button::plate);
         s.border_radius = t.highlight_radius.into();
         s.text_color = Some(ink);
-        s.icon_color = Some(ink);
+        s.icon_color = Some(if plate.is_some() { over_faint } else { icon });
         s
     };
     let (rest, rest_ink) = if on && message.is_some() { (Some(plate), over) } else { (None, ink) };
-    widget::button::custom(content)
+    // Under the pointer it is a raised control; what closes is flat.
+    let around = button::lifted(tokens::now(), &p);
+    let around = if closes || message.is_none() { Relief { shadows: Default::default(), ..around } } else { around };
+    let button = widget::button::custom(content)
         .padding(0)
-        .width(width)
+        .width(Length::Fill)
         .class(cosmic::style::Button::Custom {
             active: Box::new(move |_, _| style(rest, rest_ink)),
             disabled: Box::new(move |_| style(None, ink)),
             hovered: Box::new(move |_, _| style(Some(plate), over)),
             pressed: Box::new(move |_, _| style(Some(plate), over)),
         })
-        .on_press_maybe(message)
-        .into()
+        .on_press_maybe(message);
+    let row = Lift::new(button, around, t.highlight_radius);
+    if on { row.into() } else { row.under_pointer().into() }
 }

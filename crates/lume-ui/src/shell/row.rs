@@ -201,9 +201,13 @@ impl<'a, M: Clone + 'static> From<Row<'a, M>> for Element<'a, M> {
 /// Renders the row's 14 px checkmark icon in `color`.
 pub(crate) fn check_icon<'a, M: 'a>(color: Color) -> Element<'a, M> {
     // `PopoverRow.qml`: `size: 15`, `popups.rs`: `15.0 * 0.9` (~14 px).
+    check_of(t::CHECK, color)
+}
+
+pub(crate) fn check_of<'a, M: 'a>(size: f32, color: Color) -> Element<'a, M> {
     svg(svg::Handle::from_memory(CHECK_SVG))
-        .width(t::CHECK)
-        .height(t::CHECK)
+        .width(size)
+        .height(size)
         .class(cosmic::style::Svg::Custom(Rc::new(move |_| svg::Style { color: Some(color) })))
         .into()
 }
