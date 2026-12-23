@@ -29,7 +29,8 @@ pub enum SparkSeries {
 /// History sparkline (`Sparkline.qml` inside `MetricTile.qml`):
 /// 2 px rounded stroke and a soft vertical fill clipped cleanly to the tile's
 /// bottom corner radius (`corner_radius`). A line as low as a corner goes up
-/// along it, or, with `ends_at_corners`, stops there.
+/// along it, or, with `ends_at_corners`, stops there, and nothing is drawn
+/// until there is more of it than the corner.
 pub fn sparkline<'a, M: 'a>(
     points: &'a [SamplePoint],
     series: SparkSeries,
@@ -63,6 +64,13 @@ struct SparklineProgram<'a> {
     fill: [f32; 2],
     corner_radius: f32,
     ends_at_corners: bool,
+}
+
+/// Whether the line through `pts`, `line_w` wide, is long enough to come out of
+/// a corner of `radius` by twice its width: before that it is a speck in it,
+/// not a graph.
+fn out_of_the_corner(pts: &[Point], radius: f32, line_w: f32) -> bool {
+    pts.first().zip(pts.last()).is_some_and(|(first, last)| last.x - first.x > radius + 2.0 * line_w)
 }
 
 /// The parts of the line through `pts` that are over `floor`, each cut where
@@ -157,7 +165,7 @@ impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SparklineProgram
             free.push(Point::new(x, raw_y));
         }
 
-        if pts.len() < 2 {
+        if pts.len() < 2 || self.ends_at_corners && !out_of_the_corner(&pts, r, line_w) {
             return vec![frame.into_geometry()];
         }
 
@@ -455,6 +463,22 @@ mod tests {
         assert!(parts[0].iter().all(|p| p.y == 20.0), "flat to its ends: {parts:?}");
         let (first, last) = (parts[0][0].x, parts[0][parts[0].len() - 1].x);
         assert!((first - 10.0).abs() < 0.1 && (last - 90.0).abs() < 0.1, "{first} {last}");
+    }
+
+    #[test]
+    fn a_line_shows_once_it_is_longer_than_the_corner() {
+        let long = |px: f32| [Point::new(100.0 - px, 20.0), Point::new(100.0, 20.0)];
+        assert!(!out_of_the_corner(&[], 12.0, 2.0) && !out_of_the_corner(&long(3.0), 12.0, 2.0) && !out_of_the_corner(&long(15.0), 12.0, 2.0));
+        assert!(out_of_the_corner(&long(17.0), 12.0, 2.0));
+    }
+
+    #[test]
+    fn a_peak_that_has_just_come_shows_in_the_corner() {
+        let mut low: Vec<Point> = (0..50).map(|i| Point::new(i as f32 * 2.0, 20.0)).collect();
+        low.push(Point::new(100.0, 5.0));
+        let parts = over(&low, floor);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!(parts[1].last(), low.last());
     }
 
     #[test]
