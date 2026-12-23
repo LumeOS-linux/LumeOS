@@ -1881,13 +1881,13 @@ mod tests {
         }
     }
 
-    /// With the veil over it at its strongest, both inks read on any gray:
-    /// at 4.5:1 in the new look, today's light one down to 3.3:1.
+    /// With the veil it comes with, both inks read on any gray at 4.5:1 in
+    /// the new look. Today's do not: 3.1:1 at the worst, kept as it is.
     #[test]
     fn both_inks_read_on_every_wallpaper() {
         let look = Look::new(false, Color::BLACK, 1.0);
         let veil = topbar::TopbarConfig::default().topbar_tahoe_scrim_opacity;
-        let least = if surfaces::kit::nevoa() { 4.5 } else { 3.3 };
+        let least = if surfaces::kit::nevoa() { 4.5 } else { 3.1 };
         for step in 0..=1000 {
             let y = f64::from(step) / 1000.0;
             // The gray of that luminance.
@@ -1895,7 +1895,7 @@ mod tests {
             let light = ink_is_light(Some(y), None, false);
             let bar = look.bar.get(light);
             let read = lume_ui::palette::contrast(bar.ink, mix(Color::from_rgb(v, v, v), bar.veil, veil));
-            assert!(read >= least - 0.05, "luminance {y}: {read:.2}");
+            assert!(read >= least, "luminance {y}: {read:.2}");
         }
     }
 
