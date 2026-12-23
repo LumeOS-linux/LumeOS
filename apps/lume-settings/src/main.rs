@@ -186,9 +186,10 @@ enum Message {
     /// A click on a row of the open list.
     SelectClick(usize),
     SelectClose,
-    /// A window is there. A list is scrolled to its chosen row only then:
-    /// before, there is nothing to scroll.
-    SelectOpened(window::Id),
+    /// A list is about to be drawn for the first time. It is scrolled to its
+    /// chosen row only then: before, there is nothing to scroll, and after, its
+    /// first rows were seen.
+    SelectShown(window::Id),
     Scale(f32),
     /// What the compositor says a window is: full screen, maximized.
     Mode(window::Id, lume_ui::window_state::Mode),
@@ -1284,7 +1285,7 @@ impl App {
                 let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
                 return Task::batch([close_old, open]);
             }
-            Message::SelectOpened(id) => {
+            Message::SelectShown(id) => {
                 let open = self.select_popup.as_ref().filter(|pop| pop.id == id);
                 if let Some((pop, chosen)) = open.and_then(|pop| Some((pop, pop.selected?))) {
                     return iced::widget::scrollable::scroll_to(
@@ -1479,7 +1480,7 @@ impl Application for App {
             // The popups' material, only where lume-comp has it (B3 of R-F70).
             let popup_opacity =
                 lume_ui::tone::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY), blur_enabled);
-            return select::popup_view(
+            let list = select::popup_view(
                 pop,
                 &self.ctx.look,
                 shell_opacity,
@@ -1489,6 +1490,7 @@ impl Application for App {
                 Message::SelectClick,
                 Message::SelectClose,
             );
+            return iced::widget::sensor(list).on_show(move |_| Message::SelectShown(id)).into();
         }
         if self.win != Some(id) {
             return widget::Space::new().into();
@@ -1577,7 +1579,6 @@ impl Application for App {
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
-                Event::Window(window::Event::Opened { .. }) => Some(Message::SelectOpened(id)),
                 Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
                     event::wayland::WindowEvent::WindowState(state),
                 ))) => Some(Message::Mode(id, lume_ui::window_state::Mode::from_state(state))),

@@ -1640,18 +1640,24 @@ fn the_click_that_opens_a_list_picks_nothing_from_it() {
     }
 }
 
-/// The value in use is in sight as a long list opens, which it is scrolled to
-/// once its window is there and not before.
+/// The value in use is in sight in the first frame of a long list: it is told
+/// to go there as it is about to be drawn, once.
 #[test]
-fn a_list_goes_to_its_chosen_row_when_its_window_is_there() {
+fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
     let mut b = Bench::new(Section::DateTime);
+    let popup = b.app.win.expect("window id");
     let labels: Vec<String> = (0..60).map(|i| format!("Zone {i}")).collect();
     let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(40) };
-    let popup = window::Id::unique();
+    let size = select::popup_settings(popup, popup, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
     let state = select::PopupState::new(popup, req);
-    let (row, seen) = (state.scroll_offset_for(40), state.scroll_offset_for(0));
-    assert!(row > seen, "the 40th is past the first ones");
+    assert!(state.scroll_offset_for(40) > 0.0, "the 40th is past the first ones");
     b.app.select_popup = Some(state);
-    assert_eq!(b.app.update(Message::SelectOpened(window::Id::unique())).units(), 0, "another window");
-    assert_eq!(b.app.update(Message::SelectOpened(popup)).units(), 1, "the list's");
+    let shown = |messages: &[Message]| messages.iter().filter(|m| matches!(m, Message::SelectShown(id) if *id == popup)).count();
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 1, "the first frame: {messages:?}");
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 0, "the second: {messages:?}");
+    assert_eq!(b.app.update(Message::SelectShown(window::Id::unique())).units(), 0, "another window");
+    assert_eq!(b.app.update(Message::SelectShown(popup)).units(), 1, "the list's");
 }

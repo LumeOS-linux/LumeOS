@@ -2976,7 +2976,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
         viewport: &Rectangle,
     ) {
         let offset = (viewport.y - layout.bounds().y).max(0.0);
-        self.spy.set(offset, viewport.height.max(0.0));
+        self.spy.set(offset, viewport.height.max(0.0), layout.bounds().y);
         self.content.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
     }
 
@@ -2991,7 +2991,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
         viewport: &Rectangle,
     ) {
         let offset = (viewport.y - layout.bounds().y).max(0.0);
-        self.spy.set(offset, viewport.height.max(0.0));
+        self.spy.set(offset, viewport.height.max(0.0), layout.bounds().y);
         self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
     }
 
@@ -3019,7 +3019,7 @@ impl<'a, M> Widget<M, cosmic::Theme, cosmic::Renderer> for ViewportSpy<'a, M> {
 }
 
 /// Zero-layer pass-through wrapper that mirrors `layout.bounds().y` into `cell`
-/// so a virtualized list knows its exact offset inside `PAGE_SCROLL`.
+/// so a virtualized list knows its place in the window (`PageScroll::past`).
 pub fn bounds_y_spy<'a, M: 'a>(content: Element<'a, M>, cell: std::rc::Rc<std::cell::Cell<f32>>) -> Element<'a, M> {
     Element::new(BoundsYSpy { content, cell })
 }
