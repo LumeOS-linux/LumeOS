@@ -2392,6 +2392,206 @@ pub(crate) mod tests {
         tab.prune(later);
     }
 
+    /// `videos_tab` with Videos open.
+    fn videos_open() -> Tab {
+        let mut tab = videos_tab();
+        let req = expand(&mut tab, "/root/Videos");
+        feed(&mut tab, req, videos_children());
+        settle(&mut tab);
+        tab
+    }
+
+    /// Something is written in Videos, open in the tree: only it is read again.
+    fn videos_read_anew(tab: &mut Tab, items: Vec<Item>) {
+        let req = tab.rescan_folder(Path::new("/root/Videos")).expect("it is open");
+        feed(tab, req, items);
+    }
+
+    fn at(tab: &Tab, path: &str) -> usize {
+        tab.position_of(Path::new(path)).expect("it is listed")
+    }
+
+    fn cursor_path(tab: &Tab) -> Option<PathBuf> {
+        tab.path_at(tab.cursor?)
+    }
+
+    #[test]
+    fn an_open_folder_read_anew_leaves_the_choice_on_its_file() {
+        for (chosen, more) in [("/root/Videos/AnyDesk", true), ("/root/Videos/clip.mp4", true), ("/root/vms", true), ("/root/vms", false)] {
+            let mut tab = videos_open();
+            let pos = at(&tab, chosen);
+            tab.click(pos, false, false);
+            let mut items = videos_children();
+            if more {
+                items.push(fake_item("/root/Videos/Album", "Album", true, 0, "inode/directory"));
+            } else {
+                items.truncate(1);
+            }
+            videos_read_anew(&mut tab, items);
+            assert_eq!(tab.selected_paths(), [PathBuf::from(chosen)], "more: {more}");
+            assert_eq!(cursor_path(&tab), Some(chosen.into()), "more: {more}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_file_that_is_gone_leaves_nothing_chosen() {
+        let mut tab = videos_open();
+        let pos = at(&tab, "/root/Videos/AnyDesk");
+        tab.click(pos, false, false);
+        videos_read_anew(&mut tab, videos_children().split_off(1));
+        assert_eq!(tab.selected_paths(), Vec::<PathBuf>::new());
+        // Of two, the other one stays.
+        let (camera, vms) = (at(&tab, "/root/Videos/Camera"), at(&tab, "/root/vms"));
+        tab.click(camera, false, false);
+        tab.click(vms, true, false);
+        videos_read_anew(&mut tab, videos_children().split_off(2));
+        assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")]);
+    }
+
+    #[test]
+    fn closing_a_folder_leaves_the_choice_below_it() {
+        for animated in [true, false] {
+            let _still = (!animated).then(anim::still);
+            let mut tab = videos_open();
+            let vms = at(&tab, "/root/vms");
+            tab.click(vms, false, false);
+            tab.toggle_expand(Path::new("/root/Videos"));
+            assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")], "animated: {animated}");
+            assert_eq!(cursor_path(&tab), Some("/root/vms".into()), "animated: {animated}");
+            settle(&mut tab);
+            assert_eq!(tab.selected_paths(), [PathBuf::from("/root/vms")], "animated: {animated}");
+        }
+    }
+
+    #[test]
+    fn what_leaves_starred_does_not_pass_the_choice_on() {
+        let path = |n: &str| PathBuf::from(format!("/tmp/{n}"));
+        let starred = || {
+            let mut tab = Tab::new_starred(1, View::List);
+            listed(&mut tab, &["a", "b", "c"]);
+            tab
+        };
+        let mut tab = starred();
+        tab.click(0, false, false);
+        tab.remove_paths(&[path("a")]);
+        assert_eq!(tab.selected_paths(), Vec::<PathBuf>::new());
+        let mut tab = starred();
+        tab.click(1, false, false);
+        tab.remove_paths(&[path("a")]);
+        assert_eq!((tab.selected_paths(), cursor_path(&tab)), (vec![path("b")], Some(path("b"))));
+    }
+
+    #[test]
+    fn the_keys_go_on_from_the_same_file_with_nothing_chosen() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d"]);
+        tab.click(1, false, false);
+        tab.clear_selection();
+        let _ = tab.rescan();
+        listed(&mut tab, &["a", "b", "c", "d"]);
+        assert!(tab.selected.is_empty());
+        assert_eq!(cursor_path(&tab), Some("/tmp/c".into()));
+    }
+
+    #[test]
+    fn shift_goes_on_from_where_it_began_after_the_folder_is_read_anew() {
+        let mut tab = Tab::new(1, Location::Path(PathBuf::from("/tmp")), View::List);
+        listed(&mut tab, &["b", "c", "d", "e"]);
+        tab.click(1, false, false);
+        tab.click(2, false, true);
+        let _ = tab.rescan();
+        listed(&mut tab, &["a", "b", "c", "d", "e"]);
+        tab.move_cursor(1, true);
+        assert_eq!(tab.selected_paths(), ["/tmp/c", "/tmp/d", "/tmp/e"].map(PathBuf::from));
+    }
+
+    /// Whatever changes the listing, in any order: what is chosen is what the
+    /// person chose, less what is not listed any more. Never another file.
+    #[test]
+    fn nothing_but_the_person_chooses() {
+        for seed in 1..=60u64 {
+            let mut dice = seed;
+            let mut roll = move |n: usize| {
+                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (dice >> 33) as usize % n
+            };
+            let still = (seed % 2 == 0).then(anim::still);
+            let open = ["/root/m", "/root/q"];
+            let some = |dir: &str, bits: usize| -> Vec<Item> {
+                let mut items: Vec<Item> = ["b", "d", ".f", "h", "n", "p", "t", "z"]
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| bits & (1 << i) != 0)
+                    .map(|(_, n)| fake_item(&format!("{dir}/{n}"), n, false, bits as u64, "text/plain"))
+                    .collect();
+                if dir == "/root" {
+                    items.extend(open.map(|d| fake_item(d, &d[6..], true, 0, "inode/directory")));
+                }
+                items
+            };
+            let mut tab = Tab::new(1, Location::Path(PathBuf::from("/root")), View::List);
+            for step in 0..80 {
+                let told = format!("seed {seed}, step {step}");
+                // The person.
+                if tab.visible.len() > 1 {
+                    let pos = roll(tab.visible.len());
+                    match roll(6) {
+                        0 | 1 => tab.click(pos, false, false),
+                        2 | 3 => tab.click(pos, true, false),
+                        4 => tab.click(pos, false, true),
+                        _ => tab.clear_selection(),
+                    }
+                }
+                let (chosen, cursor) = (tab.selected_paths(), cursor_path(&tab));
+                // Everything else.
+                let mut folders = Vec::new();
+                match roll(7) {
+                    0 | 1 => {
+                        let _ = tab.rescan();
+                        let items = some("/root", roll(256));
+                        let dates = vec![String::new(); items.len()];
+                        let scan = Scan {
+                            tab: 1,
+                            scan_gen: tab.scan_gen,
+                            items,
+                            modified: dates.clone(),
+                            modified_full: dates,
+                            free: None,
+                        };
+                        folders = tab.scanned(scan, Columns::default());
+                    }
+                    2 | 3 => folders.extend(tab.rescan_folder(Path::new(open[roll(2)]))),
+                    4 if !tab.visible.is_empty() => {
+                        if let ToggleExpandOutcome::Expanded(req) = tab.toggle_expand(Path::new(open[roll(2)])) {
+                            folders.push(req);
+                        }
+                    }
+                    5 => settle(&mut tab),
+                    _ => {
+                        tab.show_hidden = roll(2) == 0;
+                        let by = [SortBy::Name, SortBy::Size][roll(2)];
+                        tab.set_sort(SortSpec { by, ascending: roll(2) == 0, folders_first: roll(2) == 0 });
+                    }
+                }
+                while let Some(req) = folders.pop() {
+                    let items = some(req.folder.to_str().unwrap(), roll(256));
+                    feed(&mut tab, req, items);
+                }
+                let mut now = tab.selected_paths();
+                let mut want: Vec<PathBuf> = chosen.into_iter().filter(|p| tab.position_of(p).is_some()).collect();
+                (now.sort(), want.sort());
+                assert_eq!(now, want, "{told}");
+                if want.is_empty()
+                    && let Some(cursor) = cursor
+                    && tab.position_of(&cursor).is_some()
+                {
+                    assert_eq!(cursor_path(&tab), Some(cursor), "{told}");
+                }
+            }
+            drop(still);
+        }
+    }
+
     #[test]
     fn a_closed_folder_leaves_no_rows_behind() {
         let mut tab = videos_tab();

@@ -180,13 +180,18 @@ impl Sim {
         let _ = Application::update(&mut self.app, message);
     }
 
-    fn event(&mut self, event: Event) {
+    /// What the widgets ask for at `event`, not heard yet.
+    fn asked(&mut self, event: Event) -> Vec<Message> {
         let cursor = mouse::Cursor::Available(self.at);
-        let messages = self.ui(|ui, renderer, board| {
+        self.ui(|ui, renderer, board| {
             let mut messages = Vec::new();
             let _ = ui.update(&[event], cursor, renderer, board, &mut messages);
             messages
-        });
+        })
+    }
+
+    fn event(&mut self, event: Event) {
+        let messages = self.asked(event);
         for message in messages {
             match message {
                 Message::FileDrop(to, ..) => self.dropped = Some(to),
@@ -646,6 +651,36 @@ fn a_rubber_band_keeps_the_files_selected_before_it() {
         sim.turn_around();
         sim.send(Message::MarqueeCancel);
         assert_eq!(sim.selected(), was, "{view:?}: Esc");
+    }
+}
+
+/// The listing changes between a press and its being heard: it is still of the
+/// file that was under the pointer.
+#[test]
+fn a_press_is_of_the_file_it_was_on() {
+    for view in [View::List, View::Grid] {
+        for button in [mouse::Button::Left, mouse::Button::Right] {
+            let mut sim = Sim::new(view, false);
+            let (name, at) = sim.middle();
+            sim.point(at);
+            let mut heard = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(button)));
+            heard.extend(sim.asked(Event::Mouse(mouse::Event::ButtonReleased(button))));
+            sim.turn_around();
+            heard.into_iter().for_each(|message| sim.send(message));
+            assert_eq!(sim.selected(), [name.clone()], "{view:?} {button:?}");
+            assert_eq!(sim.app.menu.is_some(), button == mouse::Button::Right, "{view:?} {button:?}");
+
+            // It is gone meanwhile: nothing is chosen in its place.
+            let mut sim = Sim::new(view, false);
+            let (name, at) = sim.middle();
+            sim.point(at);
+            let mut heard = sim.asked(Event::Mouse(mouse::Event::ButtonPressed(button)));
+            heard.extend(sim.asked(Event::Mouse(mouse::Event::ButtonReleased(button))));
+            let left: Vec<String> = (0..200).map(self::name).filter(|n| *n != name).collect();
+            sim.scan(&left);
+            heard.into_iter().for_each(|message| sim.send(message));
+            assert!(sim.selected().is_empty() && sim.app.menu.is_none(), "{view:?} {button:?}: {:?}", sim.selected());
+        }
     }
 }
 
