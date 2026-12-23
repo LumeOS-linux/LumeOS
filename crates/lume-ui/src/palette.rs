@@ -281,6 +281,9 @@ pub enum Place {
     Sheet,
     /// A card on that sheet.
     Card,
+    /// A window's own glass, its bar's and its side's: the compositor holds
+    /// nothing there, whatever is behind ([`crate::sidebar::on_glass`]).
+    Window,
 }
 
 /// A sheet and the card on it (`shell::sheet`).
@@ -1213,6 +1216,8 @@ pub fn accent_text(accent: Color, dark: bool) -> Color {
 pub const READS: f64 = 4.5;
 /// And of a mark, or an icon.
 pub const SEEN: f64 = 3.0;
+/// The least there is left of a plate on a window's glass.
+const FAINTEST: f32 = 1.0 / 3.0;
 
 /// `ink` with a contrast of `least` on all of `under`: itself if it has it,
 /// else its hue at the nearest lightness that does; `or`, where none does.
@@ -1362,6 +1367,50 @@ impl Palette {
         self
     }
 
+    /// The palette to write with on a window's glass, where `tint` is all there
+    /// is over what is behind it. How clear that is was chosen by the user: here
+    /// the inks go as near the whole one as it takes to read on the worst there
+    /// can be, and a plate under them is weakened where even the whole ink would
+    /// not. Itself where nothing shows through, and in `hoje`.
+    #[must_use]
+    pub(crate) fn on_window(mut self, tint: Color) -> Palette {
+        if !self.nevoa || tint.a >= 1.0 || self.place == Place::Window {
+            return self;
+        }
+        self.place = Place::Window;
+        self.card.bg = tint;
+        let was = self;
+        let c = &mut self.control;
+        for plate in [&mut c.top, &mut c.base, &mut c.hover, &mut c.pressed, &mut c.fill, &mut c.fill_2, &mut c.chosen] {
+            *plate = was.weakened(*plate, READS);
+        }
+        // Only a glyph is on this one.
+        self.window.pressed = was.weakened(self.window.pressed, SEEN);
+        let plain = |ink: Color| was.on_plates(ink, &[Color::TRANSPARENT], READS, false);
+        self.fg_subtle = plain(self.fg_subtle);
+        self.control.ink_3 = plain(self.control.ink_3);
+        (self.danger, self.success, self.warn) = (plain(self.danger), plain(self.success), plain(self.warn));
+        self
+    }
+
+    /// `plate`, as strong as the whole ink still reads on it (`least`), and
+    /// never under [`FAINTEST`] of itself: it has to be seen too.
+    fn weakened(&self, plate: Color, least: f64) -> Color {
+        let at = |share: f32| Color { a: plate.a * share, ..plate };
+        let reads = |c: Color| self.under(&[c], false).iter().all(|u| contrast(self.fg, *u) >= least);
+        if reads(plate) {
+            return plate;
+        }
+        let (mut near, mut far) = (FAINTEST, 1.0);
+        if reads(at(near)) {
+            for _ in 0..8 {
+                let mid = (near + far) / 2.0;
+                if reads(at(mid)) { near = mid } else { far = mid }
+            }
+        }
+        at(near)
+    }
+
     /// The ink of what is written in `color` on `plate`, soft: over glass, not
     /// every one of them reads. Where it is kept, it goes as little towards the
     /// whole ink as it takes to be read under the pointer too; an accent the
@@ -1397,14 +1446,14 @@ impl Palette {
         match self.place {
             // A page's, and `hoje`'s.
             Place::Solid => self.accent_text(),
-            Place::Sheet => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base], SEEN, false),
+            Place::Sheet | Place::Window => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill, c.top, c.base], SEEN, false),
             Place::Card => self.on_plates(self.accent, &[Color::TRANSPARENT, c.fill], SEEN, false),
         }
     }
 
     fn on_soft_plate(&self, color: Color, plate: Color, pointed: bool) -> Color {
         let reads = match self.place {
-            Place::Solid => true,
+            Place::Solid | Place::Window => true,
             Place::Sheet => self.dark && color != self.accent,
             Place::Card => !self.dark,
         };
@@ -1433,7 +1482,7 @@ impl Palette {
 
     /// `color` as it reads (`least`) on every one of `plates`, at rest and, if
     /// it is `pointed` at, under the pointer, where this palette writes.
-    fn on_plates(&self, color: Color, plates: &[Color], least: f64, pointed: bool) -> Color {
+    pub(crate) fn on_plates(&self, color: Color, plates: &[Color], least: f64, pointed: bool) -> Color {
         let picked = self.picked && color == self.accent;
         // Today's are as they are, and so are the drawing's on a page. A sheet
         // that is turning is read when it gets there.
@@ -1457,6 +1506,7 @@ impl Palette {
             // The page, and a card on it.
             Place::Solid => vec![page, over(page, self.sheet.card_solid, self.sheet.card_solid.a)],
             Place::Sheet => vec![self.worst_sheet()],
+            Place::Window => vec![over(as_light(self.far()), self.card.bg, self.card.bg.a)],
             Place::Card => vec![over(self.worst_sheet(), self.sheet.card, self.sheet.card.a)],
         };
         let on = |ground: Color| {
@@ -1491,6 +1541,12 @@ impl Palette {
     /// the card. Faded on its own, the ink would let the plate through too.
     pub fn off(&self, ink: Color, share: f32) -> Color {
         over(Color { a: 1.0, ..self.card.bg }, ink, ink.a * share)
+    }
+
+    /// The accent of an edge: of what has the focus, or takes what is dropped.
+    /// On a window's glass it is seen as a mark is ([`Palette::mark`]).
+    pub(crate) fn edge_accent(&self) -> Color {
+        if self.place == Place::Window { self.mark() } else { self.accent }
     }
 
     /// The accent as the colour of text: on the popups' material

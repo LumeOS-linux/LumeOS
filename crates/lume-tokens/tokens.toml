@@ -1162,7 +1162,8 @@ tahoe_tick_drop = 11.0
 tahoe_knob_edge_w = 1.0
 
 [nevoa.scrollbar]
-ink = 0.7
+# 0.7 as drawn; on the light page that is 2.96, and a scroller is seen at 3.
+ink = 0.72
 
 [nevoa.stepper]
 height = 30.0

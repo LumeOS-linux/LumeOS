@@ -15,7 +15,7 @@ use cosmic::widget::{self, svg};
 use lume_tokens::Set;
 
 use crate::HeaderTab;
-use crate::palette::Palette;
+use crate::palette::{Palette, READS};
 use crate::relief::relief;
 use crate::shell::focus;
 use crate::shell::{button, window};
@@ -59,10 +59,12 @@ impl Look {
     fn new(p: &Palette, glow: f32, focused: bool) -> Look {
         let c = &p.control;
         let glow = glow.clamp(0.0, 1.0);
+        let plate = [c.top, c.base].map(|c| Color { a: c.a * glow, ..c });
+        let faint = p.on_plates(p.fg_subtle, &plate, READS, true);
         Look {
-            plate: [c.top, c.base].map(|c| Color { a: c.a * glow, ..c }),
+            plate,
             raised: focused && glow > 0.99,
-            ink: crate::palette::mix(p.fg_subtle, p.fg, if focused { glow } else { 0.0 }),
+            ink: crate::palette::mix(faint, p.fg, if focused { glow } else { 0.0 }),
             veil: c.fill,
         }
     }
@@ -111,6 +113,8 @@ impl<'a, M: Clone + 'static> Tabs<'a, M> {
         if !set.nevoa() {
             return crate::header_tabs_inner(self.items, self.edges, self.max_width, self.over_glass.then_some(p.dark), self.wrap);
         }
+        // A strip of their own is on the page.
+        let p = if self.shared { p } else { crate::sidebar::on_glass(&p) };
         let closable = self.items.len() > 1;
         let items = self.items.into_iter().enumerate().map(|(i, item)| {
             let tab = one(set, &p, item, closable, self.shared, self.focused);

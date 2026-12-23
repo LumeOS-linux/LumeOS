@@ -9,18 +9,20 @@ use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Color, Length, Padding};
 use cosmic::widget::{self, container};
 
-use crate::palette::Palette;
+use crate::palette::{Palette, READS};
 use crate::relief::Relief;
 use crate::shell::button::{self, lifted};
 use crate::shell::focus;
 use crate::shell::stop;
 use crate::shell::lift::Lift;
+use crate::sidebar::on_glass;
 use crate::text::{self, Style};
 use crate::tokens;
 
 /// The places one under the other, one stop of Tab. A sidebar with more than
 /// one of these, or that scrolls, is in a [`stop::stop`] of its own.
 pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -> Element<'a, M> {
+    let palette = on_glass(&palette);
     let items = items.into_iter().map(|i| i.view(palette)).collect::<Vec<Element<'a, M>>>();
     stop::stop(widget::column::with_children(items).spacing(tokens::now().side.between), &palette)
 }
@@ -28,7 +30,7 @@ pub fn list<'a, M: Clone + 'static>(items: Vec<Item<'a, M>>, palette: Palette) -
 /// What the places under it are.
 pub fn title<'a, M: 'a>(words: impl Into<Cow<'a, str>>, palette: Palette) -> Element<'a, M> {
     let [top, x, bottom] = tokens::now().side.title_pad;
-    let words = text::styled(words.into(), Style::Subheadline, true).class(cosmic::style::Text::Color(palette.fg_subtle));
+    let words = text::styled(words.into(), Style::Subheadline, true).class(cosmic::style::Text::Color(on_glass(&palette).fg_subtle));
     container(words).padding(Padding { top, right: x, bottom, left: x }).into()
 }
 
@@ -120,14 +122,15 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
     }
 
     pub fn view(self, p: Palette) -> Element<'a, M> {
-        let set = tokens::now();
+        let (set, p) = (tokens::now(), on_glass(&p));
         let (t, c) = (&set.side, p.control);
         let line = |words: text::Text<'a>| words.wrapping(Wrapping::None).ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1))).width(Length::Fill);
         let name = line(text::styled(self.label, Style::Row, self.chosen));
         let height = if self.under.is_some() { t.double_item_h } else { t.item_h };
         let name: Element<'a, M> = match self.under {
             Some(under) => {
-                let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(p.fg_subtle));
+                let ink = if self.chosen { p.subtle_on(c.top) } else { p.on_row(p.fg_subtle, READS) };
+                let under = line(text::mono(under, Style::Footnote)).class(cosmic::style::Text::Color(ink));
                 widget::column::with_capacity(2).push(name).push(under).width(Length::Fill).into()
             }
             None => name.into(),
@@ -150,7 +153,7 @@ impl<'a, M: Clone + 'static> Item<'a, M> {
             s.icon_color = Some(p.fg);
             if drop {
                 s.background = Some(Background::Color(c.chosen));
-                (s.border_width, s.border_color) = (t.drop_w, p.accent);
+                (s.border_width, s.border_color) = (t.drop_w, p.edge_accent());
             } else if focused {
                 button::ring(&mut s, set, &p);
             }

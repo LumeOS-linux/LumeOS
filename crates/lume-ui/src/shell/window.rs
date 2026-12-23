@@ -25,7 +25,7 @@ use crate::lights::{self, Light};
 use crate::palette::{Palette, atop};
 use crate::shell::{button, focus, stop};
 use crate::text::{self, Style};
-use crate::{tokens, unified};
+use crate::{sidebar, tokens, unified};
 
 macro_rules! glyph {
     ($path:literal) => {
@@ -155,8 +155,9 @@ impl<'a, M: Clone + 'static> Bar<'a, M> {
             let menu = lights::window_menu_button(p.dark, menu);
             return crate::header_bar_framed(lights, controls(self.start), center, controls(self.end), menu, drag, zoom);
         }
+        let tone = sidebar::sheet(&p, self.state.active);
+        let p = sidebar::over_glass(&p, tone);
         let ink = if self.state.active { p.fg } else { p.fg_subtle };
-        let tone = crate::sidebar::sheet(&p, self.state.active);
         let mut items = vec![disc_button(MENU, "Window Menu", ink, Veils::of(&p, None), &p, menu)];
         items.extend(self.start);
         let middle: Element<'a, M> = match (self.tabs, self.title) {
@@ -241,6 +242,7 @@ pub fn control<'a, M: Clone + 'static>(glyph: widget::icon::Handle, name: impl I
     if !set.nevoa() {
         return crate::header_button(glyph, open, on_press);
     }
+    let palette = sidebar::on_glass(&palette);
     let icon = widget::icon::icon(glyph).size(set.window.glyph.round() as u16);
     let (ink, rest, veils) = if open { Veils::open(&palette) } else { (palette.fg, None, Veils::of(&palette, None)) };
     let name = name.into();
@@ -318,7 +320,7 @@ pub fn page<'a, M: 'a>(content: impl Into<Element<'a, M>>, beside: bool, p: &Pal
         return paged.into();
     }
     // What the bar and the sidebar are on goes on round its corner.
-    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(crate::sidebar::sheet_declared(p), 0.0)).into()
+    widget::container(paged).width(Length::Fill).height(Length::Fill).class(filled(sidebar::sheet_declared(p), 0.0)).into()
 }
 
 /// `content` in the middle of a square of `size`, pressed from anywhere in it.

@@ -930,7 +930,8 @@ mod tests {
         let mut bench = Bench::new(menu::menu(vec![line(0), line(1), line(2)], look()).into(), 600.0);
         let mut survey = Survey::new(Along::Rows);
         bench.operate(&mut survey);
-        assert_eq!(survey.count, 1, "one stop");
+        assert_eq!(survey.count, 2, "the places the arrows go to");
+        assert_eq!(bench.at().1, 1, "one stop");
         bench.tab(false);
         assert!(bench.key(Named::ArrowDown).1);
         assert_eq!(bench.key(Named::Enter).0, vec![2], "not the one that is off");
