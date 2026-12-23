@@ -1100,12 +1100,13 @@ pub const SLIDER_COMPACT_W: f32 = 216.0;
 
 /// The number of a slider, at the end of `room`; in the new look on one line,
 /// and wider than that when it is.
-fn slider_number<'a, M: 'a>(value: String, ink: Color, room: f32) -> Element<'a, M> {
+pub fn slider_number<'a, M: 'a>(value: String, ink: Color, room: f32) -> Element<'a, M> {
     let number = text::<M>(value, 12.0, ink, Weight::Normal);
     if !nevoa() {
         return widget::container(number).align_right(Length::Fixed(room)).into();
     }
-    let least = widget::Space::new().width(room).height(0);
+    // With a height of nothing by name a column drops it.
+    let least = widget::Space::new().width(room);
     widget::column::with_children(vec![number.wrapping(Wrapping::None).into(), least.into()]).align_x(Alignment::End).into()
 }
 

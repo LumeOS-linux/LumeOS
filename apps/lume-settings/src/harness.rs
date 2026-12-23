@@ -1794,6 +1794,26 @@ fn the_rows_of_a_card_are_as_tall_as_the_tokens_say_in_the_new_look() {
     }
 }
 
+/// The number of a slider has its room whatever it says, so that a card's
+/// sliders end together, and one that does not fit is still on one line.
+#[test]
+fn the_number_of_a_slider_keeps_its_room() {
+    use cosmic::iced::advanced::{layout::Limits, widget::Tree};
+    if !widgets::nevoa() {
+        return;
+    }
+    let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+    let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia headless renderer");
+    let lay = |says: &str| {
+        let mut number: cosmic::Element<'_, ()> = crate::widgets::slider_number(says.into(), Color::BLACK, 60.0);
+        let mut tree = Tree::new(&number);
+        number.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(650.0, 900.0))).size()
+    };
+    let (short, wide) = (lay("0"), lay("1000000000 px/s"));
+    assert_eq!([short.width, lay("9%").width, lay("10%").width], [60.0; 3]);
+    assert!(wide.width > 60.0 && wide.height == short.height, "{wide:?}, and {short:?}");
+}
+
 /// Where what is in a card begins, from the card's side: what is asked for,
 /// today, less than the card's own room too, as the lists ask; in the new look
 /// never less than the rows'.
