@@ -1,6 +1,6 @@
-//! Asked before the session ends. The System Menu's Log Out always: nothing asks the windows to
-//! close first. Restart and Shut Down, there and in the power menu, only when a program says that
-//! it couldn't save something ([`unsaved`]); then all three say whose work would be lost. The card
+//! Asked before the session ends, always: Log Out, Restart and Shut Down, in the System Menu and in
+//! the power menu. Nothing asks the windows to close first. When a program says that it couldn't
+//! save something ([`unsaved`]) the card says whose work would be lost. The card
 //! of the tray's quit (`trayquit`), in the middle of the screen; Cancel is the default, Enter and
 //! Escape press it. Super+Shift+E logs out at once, or opens this when something is unsaved.
 //!
@@ -137,10 +137,18 @@ impl Way {
             Way::ShutDown => "power",
         }
     }
+
+    /// The power actions that end the session, which are asked first; sleeping loses nothing.
+    pub(super) fn of(action: PowerAction) -> Option<Way> {
+        match action {
+            PowerAction::Reboot => Some(Way::Restart),
+            PowerAction::PowerOff => Some(Way::ShutDown),
+            PowerAction::Suspend | PowerAction::Hibernate => None,
+        }
+    }
 }
 
-/// Leaves this way, from another surface, which closes: asks first when something is unsaved, and
-/// to log out always.
+/// Asks to leave this way, from another surface, which closes.
 pub(super) fn leave(way: Way, cx: &mut Cx<'_, '_>) {
     let way = match way {
         Way::LogOut => "log-out",
@@ -178,7 +186,7 @@ fn of<'a>(all: &'a [Unsaved], app: &str) -> Vec<&'a str> {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    /// Asked for from another surface or the socket: the card opens if it has to.
+    /// Asked for from another surface or the socket.
     Leave(Way),
     /// What is unsaved, before the card opens.
     First(Way, Vec<Unsaved>),
@@ -269,12 +277,6 @@ impl Surface for LogOut {
     fn update(&mut self, msg: Msg, cx: &mut Cx<'_, '_>) -> Task<Msg> {
         match msg {
             Msg::Leave(way) => return cosmic::task::future(async move { Msg::First(way, read().await) }),
-            Msg::First(Way::Restart, unsaved) if unsaved.is_empty() => {
-                return after_exit(cx.shared.animations, power::act(PowerAction::Reboot));
-            }
-            Msg::First(Way::ShutDown, unsaved) if unsaved.is_empty() => {
-                return after_exit(cx.shared.animations, power::act(PowerAction::PowerOff));
-            }
             Msg::First(way, unsaved) => {
                 if self.first(way, unsaved, Instant::now()) {
                     cx.open();
@@ -368,10 +370,10 @@ impl Surface for LogOut {
         let on_press = (!self.asking).then_some(Msg::Confirm);
         let confirm = if !self.unsaved.is_empty() {
             destructive_button(look, self.way.anyway(), on_press)
-        } else if self.way == Way::LogOut {
-            destructive_button(look, self.way.verb(), on_press)
-        } else {
+        } else if self.all_saved() {
             neutral_button(look, self.way.verb(), on_press, false)
+        } else {
+            destructive_button(look, self.way.verb(), on_press)
         };
         let cancel = cancel_button(look, Msg::Cancel, true);
         let buttons: Element<'_, Msg> = if fit.stacked {
@@ -431,13 +433,15 @@ impl LogOut {
         self.fit.filter(|_| self.open).unwrap_or_else(|| Fit::new(lines, text::scale(), screen))
     }
 
-    /// Asked to leave this way. Whether the card has to open.
+    /// Asked to leave this way. Whether the card has to open: it isn't yet.
     fn first(&mut self, way: Way, unsaved: Vec<Unsaved>, now: Instant) -> bool {
         // Super+Shift+E with the card open, for Restart maybe: it says the new thing, as tall as
         // it is, and what the button does may be another thing now.
         let (open, fit) = (self.open, self.fit);
         let lines = if open { self.lines } else { lines_for(unsaved.len()) };
-        *self = Self { way, lines, open, fit, asked_at: open.then_some(now), ready: !open, ..Self::default() };
+        *self = Self { way, lines, open, fit, ready: !open, ..Self::default() };
+        // The click that chose it, made twice, is no answer.
+        self.asked_at = Some(now);
         self.show(unsaved, now);
         !open
     }
@@ -497,6 +501,11 @@ impl LogOut {
         !more
     }
 
+    /// What the card warned about is saved meanwhile.
+    fn all_saved(&self) -> bool {
+        self.way != Way::LogOut && self.was_unsaved && self.unsaved.is_empty()
+    }
+
     fn title(&self) -> String {
         let rest = if self.unsaved.is_empty() { "?" } else { " Without Saving?" };
         format!("{}{rest}", self.way.verb())
@@ -505,7 +514,7 @@ impl LogOut {
     fn body(&self, chars: usize) -> String {
         if !self.unsaved.is_empty() {
             lost(&self.unsaved, self.lines.max(LINES), chars)
-        } else if self.way != Way::LogOut && self.was_unsaved {
+        } else if self.all_saved() {
             "Everything is saved now.".into()
         } else {
             BODY.into()
@@ -824,6 +833,27 @@ mod tests {
         assert!((card.way, card.open, card.ready) == (Way::LogOut, true, false));
         assert!(!card.confirmed(at(1400)));
         assert!(card.confirmed(at(1500)));
+    }
+
+    #[test]
+    fn it_always_asks_and_not_the_click_that_chose_it() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (way, title) in [(Way::LogOut, "Log Out?"), (Way::Restart, "Restart?"), (Way::ShutDown, "Shut Down?")] {
+            let mut card = LogOut::default();
+            assert!(card.first(way, vec![], at(0)), "{title}");
+            assert_eq!((card.title().as_str(), card.body(LINE_CHARS).as_str()), (title, BODY));
+            card.pressed = Some((at(499), vec![]));
+            assert!(!card.confirmed(at(550)), "{title}: the second half of a double click");
+            card.pressed = Some((at(500), vec![]));
+            assert!(card.confirmed(at(550)), "{title}");
+        }
+    }
+
+    #[test]
+    fn sleeping_is_not_asked() {
+        let asked = [PowerAction::Suspend, PowerAction::Hibernate, PowerAction::Reboot, PowerAction::PowerOff].map(Way::of);
+        assert_eq!(asked, [None, None, Some(Way::Restart), Some(Way::ShutDown)]);
     }
 
     #[test]

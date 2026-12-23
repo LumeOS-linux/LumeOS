@@ -234,6 +234,8 @@ struct Slide {
 pub(super) struct Picker {
     pub selected: usize,
     pub hovered: Option<usize>,
+    /// The tile that a button or a finger went down on.
+    pressed: Option<usize>,
     slide: Option<Slide>,
 }
 
@@ -324,6 +326,16 @@ impl Picker {
     pub(super) fn stop(&mut self) {
         self.slide = None;
         self.hovered = None;
+        self.pressed = None;
+    }
+
+    fn press(&mut self, index: usize) {
+        self.pressed = Some(index);
+    }
+
+    /// Whether the button let go over `index` chooses it: it went down on it, and stayed on it.
+    fn release(&mut self, index: usize) -> bool {
+        self.pressed.take() == Some(index)
     }
 
     /// Tracks pointer enter/exit without letting an out-of-order exit clear a
@@ -331,8 +343,13 @@ impl Picker {
     pub(super) fn set_hover(&mut self, index: usize, on: bool) {
         if on {
             self.hovered = Some(index);
-        } else if self.hovered == Some(index) {
+            return;
+        }
+        if self.hovered == Some(index) {
             self.hovered = None;
+        }
+        if self.pressed == Some(index) {
+            self.pressed = None;
         }
     }
 }
@@ -353,6 +370,7 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
     tiles: Vec<Tile<'a, M>>,
     on_hover: fn(usize, bool) -> M,
     on_press: fn(usize) -> M,
+    on_release: Option<fn(usize) -> M>,
     on_frame: fn(Instant) -> M,
 ) -> Element<'a, M> {
     let row_w = tiles.len() as f32 * TILE_W + tiles.len().saturating_sub(1) as f32 * GAP;
@@ -414,11 +432,15 @@ pub(super) fn picker_card<'a, M: Clone + 'static>(
             .width(TILE_W)
             .height(TILE_H);
         let area = if tile.usable {
-            mouse_area(body)
+            let area = mouse_area(body)
                 .interaction(mouse::Interaction::Pointer)
                 .on_enter(on_hover(i, true))
                 .on_exit(on_hover(i, false))
-                .on_press(on_press(i))
+                .on_press(on_press(i));
+            match on_release {
+                Some(on_release) => area.on_release(on_release(i)),
+                None => area,
+            }
         } else {
             mouse_area(body)
         };
@@ -459,6 +481,7 @@ pub enum Msg {
     Frame(Instant),
     Hover(usize, bool),
     Press(usize),
+    Release(usize),
     CanHibernate(bool),
 }
 
@@ -495,15 +518,12 @@ impl PowerOsd {
         self.picker.snap(index);
         cx.close();
         let action = OPTIONS[index].action;
-        // These two ask first when something is unsaved (surfaces/logout.rs).
-        match action {
-            PowerAction::Reboot => leave(Way::Restart, cx),
-            PowerAction::PowerOff => leave(Way::ShutDown, cx),
-            PowerAction::Suspend | PowerAction::Hibernate => {
-                return after_exit(cx.shared.animations, power::act(action));
-            }
+        // Asked first (surfaces/logout.rs).
+        if let Some(way) = Way::of(action) {
+            leave(way, cx);
+            return Task::none();
         }
-        Task::none()
+        after_exit(cx.shared.animations, power::act(action))
     }
 }
 
@@ -541,7 +561,12 @@ impl Surface for PowerOsd {
             }
             Msg::Frame(now) => self.picker.tick(now),
             Msg::Hover(i, on) => self.picker.set_hover(i, on),
-            Msg::Press(i) => return self.activate(i, cx),
+            Msg::Press(i) => self.picker.press(i),
+            Msg::Release(i) => {
+                if self.picker.release(i) {
+                    return self.activate(i, cx);
+                }
+            }
             Msg::Close => {
                 self.closing = true;
                 cx.close();
@@ -586,7 +611,7 @@ impl Surface for PowerOsd {
                 Tile { label: opt.label, usable, graphic: kit::icon(opt.icon, ICON_SIZE, ink) }
             })
             .collect();
-        picker_card("Power", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Msg::Frame)
+        picker_card("Power", &self.picker, colors, tiles, Msg::Hover, Msg::Press, Some(Msg::Release), Msg::Frame)
     }
 
     fn subscription(&self, open: bool) -> Subscription<Msg> {
@@ -619,6 +644,31 @@ mod tests {
         assert_eq!(bare.wire.a > 0.0, set.nevoa());
         assert_eq!(bare.fill, off.fill);
         assert_eq!(relief(PlateOf::Rest).shadows[0].color, p.control.shadow);
+    }
+
+    #[test]
+    fn a_tile_is_chosen_by_a_click_that_stays_on_it() {
+        let mut picker = Picker::default();
+        assert!(!picker.release(2), "it went down elsewhere");
+        picker.press(2);
+        assert!(picker.release(2));
+        assert!(!picker.release(2), "once");
+        picker.press(1);
+        assert!(!picker.release(2), "let go over its neighbour");
+        assert!(!picker.release(1));
+        // Out of the tile with the button down, and back: thought better of.
+        picker.set_hover(3, true);
+        picker.press(3);
+        picker.set_hover(3, false);
+        picker.set_hover(3, true);
+        assert!(!picker.release(3));
+        // The neighbour's late exit takes nothing from it.
+        picker.press(3);
+        picker.set_hover(2, false);
+        assert!(picker.release(3));
+        picker.press(3);
+        picker.stop();
+        assert!(!picker.release(3), "closed meanwhile");
     }
 
     #[test]

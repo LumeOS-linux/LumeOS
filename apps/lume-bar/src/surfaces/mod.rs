@@ -3618,6 +3618,21 @@ mod popover_tests {
         assert_eq!(reg.placing, Some("battery"));
     }
 
+    /// With nothing unsaved too: Restart and Shut Down did as told at once.
+    #[test]
+    fn leaving_is_always_asked() {
+        for way in [logout::Way::LogOut, logout::Way::Restart, logout::Way::ShutDown] {
+            let b = Bench::new();
+            let _runtime = b.rt.enter();
+            let shared = b.shared();
+            let mut reg = Registry::default();
+            reg.set_overlays_ready(false);
+            let first = logout::Msg::First(way, Vec::new());
+            let _ = reg.handle(Event::Msg(SurfaceMsg::logout(first)), &shared, b.env());
+            assert_eq!(reg.placing, Some("logout"), "{way:?}");
+        }
+    }
+
     /// The window switcher opened by the host (`lume-bar msg open switcher`)
     /// was measured before it had its list: the layer had the empty card's
     /// width and cut the thumbnails at its edge.

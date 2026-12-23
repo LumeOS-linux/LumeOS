@@ -203,8 +203,7 @@ impl SystemMenu {
         // Asked first: nothing saves the windows' work (surfaces/logout.rs).
         let way = match action {
             SysAction::LogOut => Some(Way::LogOut),
-            SysAction::Power(PowerAction::Reboot) => Some(Way::Restart),
-            SysAction::Power(PowerAction::PowerOff) => Some(Way::ShutDown),
+            SysAction::Power(action) => Way::of(action),
             _ => None,
         };
         if let Some(way) = way {
