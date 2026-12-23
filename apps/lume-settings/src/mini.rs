@@ -26,6 +26,8 @@ pub enum Shows {
     Window,
     /// Nothing, over the Dock.
     Dock,
+    /// The bar alone: the page puts the rest over it.
+    Bar,
 }
 
 /// The wallpaper of the light theme and of the dark one, cut to `w` × `h`
@@ -263,6 +265,7 @@ impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for Desktop<'_, M> {
             match self.shows {
                 Shows::Window => self.window(&mut pen, self.screen),
                 Shows::Dock => self.dock(&mut pen, self.screen, at.height / k),
+                Shows::Bar => {}
             }
             self.bar(&mut pen, self.screen);
         });

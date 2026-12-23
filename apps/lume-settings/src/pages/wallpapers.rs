@@ -924,7 +924,9 @@ impl Page {
         let seg_btn = |label: &'static str, sym_name: &'static str, active: bool, lock: bool| -> Element<'a, Msg> {
             let ink = if active { look.fg } else { look.fg_subtle };
             let mut parts: Vec<Element<'a, Msg>> = Vec::with_capacity(2);
-            if let Some(sym) = lume_ui::symbol::Symbol::named(sym_name) {
+            if crate::widgets::nevoa() && !lock {
+                parts.push(crate::icons::glyph("window", 12.0, ink));
+            } else if let Some(sym) = lume_ui::symbol::Symbol::named(sym_name) {
                 parts.push(
                     lume_ui::symbol::symbol(sym, 12.0, Weight::Medium)
                         .class(cosmic::style::Text::Color(ink))
@@ -982,7 +984,17 @@ impl Page {
                 } else {
                     says.into()
                 };
-                return widget::mouse_area(says).interaction(mouse::Interaction::Pointer).on_press(Msg::PreviewMode(lock)).into();
+                let bare = move || widget::button::Style { text_color: Some(ink), icon_color: Some(ink), ..widget::button::Style::new() };
+                return widget::button::custom(says)
+                    .padding(0)
+                    .on_press(Msg::PreviewMode(lock))
+                    .class(cosmic::style::Button::Custom {
+                        active: Box::new(move |_, _| bare()),
+                        disabled: Box::new(move |_| bare()),
+                        hovered: Box::new(move |_, _| bare()),
+                        pressed: Box::new(move |_, _| bare()),
+                    })
+                    .into();
             }
             let btn = widget::button::custom(
                 widget::container(widget::row::with_children(parts).spacing(5).align_y(Alignment::Center))
