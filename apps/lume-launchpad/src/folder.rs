@@ -298,7 +298,13 @@ pub fn open_folder_modal<'a>(
             })))
             .into() }
     } else {
-        let heading = lume_ui::text::styled(folder.name.as_str(), lume_ui::text::Style::Title1, true)
+        let title = lume_ui::text::Style::Title1;
+        let mut font = title.font_emphasized();
+        if new {
+            font.weight = cosmic::iced::font::Weight::Semibold;
+        }
+        let heading = lume_ui::text::styled(folder.name.as_str(), title, true)
+            .font(font)
             .class(cosmic::style::Text::Color(look.fg))
             .align_x(Horizontal::Center);
         if folder.read_only {
