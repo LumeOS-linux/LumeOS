@@ -1589,7 +1589,9 @@ impl Look {
             selection: c.base,
             selection_edge: Color::TRANSPARENT,
             selection_shadow: c.shadow,
-            sel_sub: p.fg_subtle,
+            // Over the dark glass only the whole ink reads on a raised plate, as
+            // on lume-ui's buttons.
+            sel_sub: if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle },
             selection_relief: Some(kit::raised(p)),
             header_rule: c.line,
             hover: c.fill,
@@ -2603,16 +2605,17 @@ impl Application for Launcher {
                     None => today(),
                 };
                 let gap = if look.kit.is_some() { 12 } else { 10 };
+                // It is on the chosen row's plate.
+                let (sub, kind) = if look.kit.is_some() { (look.sel_sub, look.sel_sub) } else { (look.sub, look.kind) };
 
                 let calc_row = container(
                     row![
                         eq_badge,
                         lume_ui::text::styled(format!("= {val}"), lume_ui::text::Style::Body, true)
                             .class(cosmic::style::Text::Color(look.fg)),
-                        lume_ui::text::callout("Calculator · Enter to copy")
-                            .class(cosmic::style::Text::Color(look.sub)),
+                        lume_ui::text::callout("Calculator · Enter to copy").class(cosmic::style::Text::Color(sub)),
                         widget::Space::new().width(Length::Fill),
-                        lume_ui::text::callout("Result").class(cosmic::style::Text::Color(look.kind)),
+                        lume_ui::text::callout("Result").class(cosmic::style::Text::Color(kind)),
                     ]
                     .spacing(gap)
                     .align_y(Alignment::Center),
@@ -4831,39 +4834,41 @@ mod tests {
 
     /// Whatever is written on the card reads at 4.5:1 over `under`: titles,
     /// subtitles, kinds, sections and shortcuts, on the sheet, on the row
-    /// under the pointer, on the chosen one and on the buttons and keys.
+    /// under the pointer, on the chosen one and on the buttons and keys; the
+    /// chip of the mode, the badge of a sum and the action in red.
     fn reads(p: &Palette, under: Color, case: &str) {
         use lume_ui::palette::{atop, contrast};
-        let look = Look::kit(p);
+        let (look, c) = (Look::kit(p), &p.control);
         let sheet = atop(look.plate, under);
         let check = |what: &str, ink: Color, ground: Color| {
             let r = contrast(atop(ink, ground), ground);
             assert!(r >= 4.5, "{case}, {what}: {r:.2}");
         };
-        // A raised plate, from its top to its foot: the chosen row's, a
-        // button's, a key's and that of a menu's lit line.
-        let [top, foot] = [p.control.top, p.control.base].map(|c| atop(c, sheet));
-        let pointed = atop(p.control.hover, sheet);
-        for (place, ground) in [
-            ("the sheet", sheet),
-            ("a row under the pointer", atop(look.hover, sheet)),
-            ("a plate's top", top),
-            ("its foot", foot),
-        ] {
+        for (place, ground) in [("the sheet", sheet), ("a row under the pointer", atop(look.hover, sheet))] {
             for (what, ink) in
-                [("title", look.fg), ("subtitle", look.sub), ("kind", look.kind), ("chosen subtitle", look.sel_sub)]
+                [("title", look.fg), ("subtitle", look.sub), ("kind", look.kind), ("section", look.section)]
             {
                 check(&format!("{what} on {place}"), ink, ground);
             }
             check(&format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground));
         }
-        check("a section's title", look.section, sheet);
-        // As lume-ui's button writes it: in the whole ink over the dark glass.
+        // A raised plate: the chosen row's, a button's, a key's, and that of a
+        // menu's lit line. lume-ui writes a shortcut on one in the whole ink
+        // over the dark glass.
         let shortcut = if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle };
-        for (place, ground) in [("a button's top", top), ("its foot", foot), ("a button under the pointer", pointed)] {
-            check(&format!("the shortcut on {place}"), shortcut, ground);
-            check(&format!("the name on {place}"), p.fg, ground);
+        for (place, plate) in [("a plate's top", c.top), ("its foot", c.base), ("a button under the pointer", c.hover)]
+        {
+            let ground = atop(plate, sheet);
+            for (what, ink) in [("name", look.fg), ("chosen subtitle and kind", look.sel_sub), ("shortcut", shortcut)] {
+                check(&format!("{what} on {place}"), ink, ground);
+            }
+            check(&format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground));
         }
+        check("the chip of the mode", p.fg, atop(c.chosen, sheet));
+        check("the = of a sum", c.on_accent, p.accent);
+        // A menu's red line has the plate and the ink of a button that stops.
+        let red = lume_ui::shell::button::Look::new(lume_ui::shell::button::Kind::Stop, p);
+        check("Close Window", red.ink, atop(red.rest[0], sheet));
     }
 
     /// Both themes, in the accent each comes with and in the one Gabriel has.
@@ -4895,20 +4900,17 @@ mod tests {
         }
     }
 
-    /// With the new glass: at the look's opacity and at his, over the least
-    /// light, or the least dark, that lume-comp leaves under a sheet.
+    /// With the new glass: at the look's opacity and at his, with the sheet
+    /// over the worst there is under it, black for the light one and white for
+    /// the dark one. There the sheet alone keeps lume-comp's floor and ceiling.
     #[test]
     fn the_new_look_reads() {
         let set = lume_ui::tokens::now();
         if !set.nevoa() {
             return;
         }
-        let gray = |y: f32| {
-            let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
-            Color::from_rgb(v, v, v)
-        };
         for (dark, accent) in themes() {
-            let under = gray(if dark { set.popup_glass.ceiling } else { set.popup_glass.floor });
+            let under = if dark { Color::WHITE } else { Color::BLACK };
             for opacity in [set.popup_glass.opacity, 0.92] {
                 let p = Palette::new(dark, accent, 1.0).with_popup_material(Some(opacity));
                 let p = p.popup_look(p.popup_tone()).on_sheet();
