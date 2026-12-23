@@ -343,7 +343,8 @@ impl App {
         } else {
             // In the middle of the window: there are three buttons more at the
             // right end than at the left one.
-            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { p.fg } else { p.fg_subtle }));
+            let over = sidebar::on_glass(p);
+            let title = one_line(title, Style::Subheadline, true).class(ink(if self.lights.active { over.fg } else { over.fg_subtle }));
             bar.tabs(container(title).center_x(Length::Fill).padding(Padding { left: 3.0 * set.button + set.gap, ..Padding::ZERO }))
         };
         let more = window::control(icons::more(), self.menu_active(), *p, Message::MenuToggle);
@@ -373,7 +374,7 @@ impl App {
     fn nevoa_sessions<'a>(&'a self, tabs: &'a Tabs, p: &Palette) -> Element<'a, Message> {
         let (set, active, focused) = (tokens::now(), tabs.active(), self.lights.active);
         let count = tabs.iter().count();
-        let faint = p.control.ink_3;
+        let faint = sidebar::on_glass(p).control.ink_3;
         let head = widget::row::with_children(vec![
             text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
             text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
