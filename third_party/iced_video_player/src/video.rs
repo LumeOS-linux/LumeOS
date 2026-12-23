@@ -78,6 +78,18 @@ mod tests {
     }
 
     #[test]
+    fn what_is_shown_is_the_frame_there_and_not_where_it_was_sent() {
+        let mut video = card();
+        video.set_paused(true);
+        video.seek(Duration::from_millis(1010), true).unwrap();
+        let since = Instant::now();
+        while video.shown() != Some(Duration::from_secs(1)) {
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", video.shown());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn variable_framerate_is_valid() {
         assert!(is_valid_framerate(0.0));
     }
@@ -104,6 +116,11 @@ impl Frame {
         } else {
             None
         }
+    }
+    /// lume: when it starts, counted from the start of the media.
+    pub fn start(&self) -> Option<Duration> {
+        let segment = self.0.segment()?.downcast_ref::<gst::ClockTime>()?;
+        segment.to_stream_time(self.0.buffer()?.pts()?).map(Duration::from)
     }
     pub fn readable(&self) -> Option<gst::BufferMap<gst::buffer::Readable>> {
         self.0.buffer().map(|x| x.map_readable().ok()).flatten()
@@ -620,6 +637,12 @@ impl Video {
                 .query_position::<gst::ClockTime>()
                 .map_or(0, |pos| pos.nseconds()),
         )
+    }
+
+    /// lume: when the frame on screen starts, as `position` counts. That one
+    /// follows the clock: paused, it can be of the frame before.
+    pub fn shown(&self) -> Option<Duration> {
+        self.read().frame.lock().ok()?.start()
     }
 
     /// Get the media duration.

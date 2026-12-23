@@ -62,6 +62,7 @@ Every upstream license is preserved verbatim in its corresponding `third_party/<
 ### 5. `third_party/iced_video_player`
 - **Power & idle efficiency:** Eliminated unnecessary redraws when playback is paused and removed `RedrawRequest::At` high-frequency timers during audio-only playback.
 - **Seeking back from the end:** a seek ends the end of the stream, so that playing from the new position does not start the video over.
+- **The frame on screen:** `Video::shown` says when it starts, for stepping from what is seen.
 
 ---
 

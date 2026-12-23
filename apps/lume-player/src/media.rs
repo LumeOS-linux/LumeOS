@@ -36,6 +36,9 @@ pub struct Media {
     failed: bool,
     /// The last position known, in seconds: what it said, or was sent to.
     at: Cell<f64>,
+    /// Where it was sent last, and the frame that was on screen then: until
+    /// there is another one, it is on its way.
+    sent: Option<(f64, Option<Duration>)>,
 }
 
 impl Media {
@@ -55,6 +58,7 @@ impl Media {
             paused: false,
             failed: false,
             at: Cell::new(0.0),
+            sent: None,
         };
         media.read_tracks();
         media.set_volume(volume);
@@ -107,11 +111,20 @@ impl Media {
     /// The pipeline does not know until a seek or a step has settled, and
     /// `Video::position` is 0 then: it is where it was sent.
     pub fn position(&self) -> f64 {
-        match self.video.pipeline().query_position::<gst::ClockTime>() {
-            Some(at) => self.at.set(Duration::from(at).as_secs_f64()),
+        match self.asked() {
+            Some(at) => self.at.set(at),
             None => log::debug!("the pipeline does not say where it is: {:.3} s", self.at.get()),
         }
         self.at.get()
+    }
+
+    fn asked(&self) -> Option<f64> {
+        self.video.pipeline().query_position::<gst::ClockTime>().map(|at| Duration::from(at).as_secs_f64())
+    }
+
+    fn send(&mut self, to: f64) {
+        self.at.set(to);
+        self.sent = Some((to, self.video.shown()));
     }
 
     /// Seeks to `secs` (clamped). `exact` decodes up to the very frame,
@@ -123,7 +136,7 @@ impl Media {
         }
         let to = Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or_default();
         match self.video.seek(to, exact) {
-            Ok(()) => self.at.set(to.as_secs_f64()),
+            Ok(()) => self.send(to.as_secs_f64()),
             Err(err) => log::warn!("seek to {secs:.2}s failed: {err}"),
         }
     }
@@ -151,6 +164,9 @@ impl Media {
             return;
         }
         self.paused = paused;
+        if !paused {
+            self.sent = None;
+        }
         self.video.set_paused(paused);
     }
 
@@ -186,11 +202,11 @@ impl Media {
         if !self.has_video() {
             return;
         }
-        let from = self.position();
         self.set_paused(true);
         if !self.video.eos() {
+            let to = self.middle() + self.frame();
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
-            self.at.set((from + self.frame()).min(self.duration().max(from)));
+            self.send(to.min(self.duration()));
         }
     }
 
@@ -199,9 +215,18 @@ impl Media {
         if !self.has_video() {
             return;
         }
-        let from = self.position();
         self.set_paused(true);
-        self.seek(frame_before(from, self.frame(), self.duration()), true);
+        self.seek((self.middle() - self.frame()).max(0.0), true);
+    }
+
+    /// The middle of the frame on screen, or of the one on its way there: from
+    /// that to the middle of another, rounding does not count.
+    fn middle(&self) -> f64 {
+        let shown = self.video.shown();
+        match self.sent {
+            Some((to, before)) if !self.video.eos() && (before == shown || self.asked().is_none()) => to,
+            _ => shown.map_or_else(|| self.position(), |start| start.as_secs_f64() + self.frame() / 2.0),
+        }
     }
 
     /// How long a frame is shown.
@@ -229,16 +254,6 @@ impl Media {
             Err(err) => log::warn!("failed to set playbin flags: {err}"),
         }
     }
-}
-
-/// A time in the middle of the frame before the one at `from`: at its very
-/// start, rounding could give the one before that. Matroska rounds to the
-/// millisecond, so `from` may be that much before its frame. The last frame
-/// stays on screen at the end, so that is the one shown there.
-fn frame_before(from: f64, frame: f64, duration: f64) -> f64 {
-    let from = if duration > 0.0 { from.min(duration - frame / 2.0) } else { from };
-    let shown = ((from + 0.001) / frame).floor();
-    ((shown - 0.5) * frame).max(0.0)
 }
 
 /// Whether nothing is left to be seen from `secs` on: a frame before the end
@@ -271,39 +286,15 @@ fn language_name(code: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{at_end, frame_before};
+    use super::at_end;
 
     #[test]
     fn the_end_is_where_nothing_is_left() {
         assert!(at_end(525.0, 525.0) && at_end(530.0, 525.0));
         // The frame before, as `step_back` asks for it.
         for fps in [24.0, 30.0, 120.0, 240.0] {
-            assert!(!at_end(frame_before(525.0, 1.0 / fps, 525.0), 525.0), "{fps}");
+            assert!(!at_end(525.0 - 0.5 / fps, 525.0), "{fps}");
         }
         assert!(!at_end(520.0, 525.0) && !at_end(0.0, 0.1) && !at_end(0.0, 0.0));
-    }
-
-    #[test]
-    fn stepping_back_goes_through_every_frame() {
-        for fps in [10.0, 24000.0 / 1001.0, 30.0, 60.0, 240.0] {
-            let frame = 1.0 / fps;
-            let shown = |at: f64| (at / frame) as i32;
-            let long = 2000.0 * frame;
-            let mut at = 1000.0 * frame;
-            for n in (0..1000).rev() {
-                at = frame_before(at, frame, long);
-                assert_eq!(shown(at), n, "{fps}");
-            }
-            assert_eq!(frame_before(at, frame, long), 0.0);
-            // From inside of a frame, as when it is paused while playing.
-            assert_eq!(shown(frame_before(500.7 * frame, frame, long)), 499, "{fps}");
-            // From its start, rounded to the millisecond, as in Matroska.
-            for n in 1..1000 {
-                let start = (f64::from(n) * frame * 1000.0).round() / 1000.0;
-                assert_eq!(shown(frame_before(start, frame, long)), n - 1, "{fps}");
-            }
-            // From the end, where the last one is on screen, 1999.
-            assert_eq!(shown(frame_before(long, frame, long)), 1998, "{fps}");
-        }
     }
 }
