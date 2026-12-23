@@ -2457,7 +2457,6 @@ impl Application for Launcher {
         // tone (libcosmic's takes the system theme's, and paints a plate
         // under the pointer).
         let input = if look.glass.is_some() || look.kit.is_some() { input.style(glass_input(look)) } else { input };
-        let input = if let Some(p) = look.kit { input.caret_color(p.accent) } else { input };
 
         let right_hint: Element<'_, Message> = if !self.query.is_empty() {
             let sub = look.sub;
