@@ -3,7 +3,7 @@
 //! the window is the one of something else (F89: "Reload" at 24,88, wrong 10 times out of 10).
 
 use super::*;
-use crate::actions::{BUTTON_HELD, MENU_OPEN, MENU_OPENED};
+use crate::actions::{BUTTON_HELD, MENU_OF_ANOTHER, MENU_OPEN, MENU_OPENED};
 use crate::actions::tests::{TOUCHED, WHILE_READING, describe_screen};
 use crate::scene::tests::{element, entry};
 use crate::scene::{Element, Scene, WindowMapping};
@@ -121,6 +121,16 @@ async fn an_entry_is_looked_for_in_the_menu_only() {
         assert!(reply.ok && clicked == [(60.0, 220.0)], "{name}: {reply:?} {clicked:?}");
         assert!(question.contains("menu that is open") && question.contains("anywhere else do not count"), "{name}: {question}");
     }
+    // Chromium: the button of the bar has the exact name, and the entry has its shortcut in it
+    let (reply, clicked, question) = print("menu-only-shortcut", listed(vec![page(), entry("Print… Ctrl+P", 24.0, 148.0)]), None).await;
+    assert!(reply.ok && clicked == [(60.0, 220.0)] && question.contains("menu that is open"), "{reply:?} {clicked:?} {question}");
+    // the one that is called just so
+    let exact = listed(vec![page(), entry("Print", 24.0, 88.0), entry("Print… Ctrl+P", 24.0, 148.0)]);
+    let (reply, clicked, question) = print("menu-only-exact", exact, None).await;
+    assert!(reply.ok && clicked == [(60.0, 220.0)] && question.contains("menu that is open"), "{reply:?} {clicked:?} {question}");
+    let two = listed(vec![page(), entry("Print Ctrl+P", 24.0, 88.0), entry("Print… Ctrl+Shift+P", 24.0, 148.0)]);
+    let (reply, clicked, question) = print("menu-only-two", two, None).await;
+    assert!(!reply.ok && clicked.is_empty() && question.is_empty() && reply.error.unwrap_or_default().contains("Qual delas?"), "{clicked:?} {question}");
     // without a menu nothing is said of one, and the button is the button
     let (reply, clicked, question) = print("menu-only-none", listed(vec![page()]), None).await;
     assert!(reply.ok && clicked == [(320.0, 310.0)] && question.is_empty(), "{reply:?} {clicked:?} {question}");
@@ -347,7 +357,40 @@ async fn a_button_that_the_user_holds_is_waited_for() {
     assert_eq!(reply.error.as_deref(), Some(BUTTON_HELD));
     assert!((600..2500).contains(&began.elapsed().as_millis()) && targets(&seen).len() > 1, "{:?}", began.elapsed());
     assert_eq!(proof::fate_of_failure(BUTTON_HELD, false), Fate::Refused);
-    assert!(in_plain_words(BUTTON_HELD).contains("botão do mouse"));
+    assert!(in_plain_words(BUTTON_HELD).contains("usando o mouse ou há um menu aberto em outra janela"));
+}
+
+#[tokio::test]
+async fn a_pointer_that_lume_comp_does_not_give_is_told_by_what_holds_it() {
+    let ask = |raw: Value| ClientRequest::McpSteps { steps: vec![raw], reason: None, coord_space: Some("global".into()) };
+    let steps = [
+        json!({ "type": "click", "x": 100, "y": 100 }),
+        json!({ "type": "click", "x": 100, "y": 100, "button": "right" }),
+        json!({ "type": "hover", "x": 100, "y": 100 }),
+    ];
+    for (name, popup, why) in [
+        ("another", Some(Some("2")), FRONT_CHANGED),
+        // closed a moment ago, or a button that is down: which of the two, lume-comp does not say
+        ("none", Some(None), BUTTON_HELD),
+        ("untold", None, BUTTON_HELD),
+    ] {
+        for (i, step) in steps.iter().enumerate() {
+            let screen = WmState { popup_window: popup.map(|of| of.map(String::from)), ..alone("grabbed", "firefox", PLACE) };
+            let (sock, _) = fake_comp_showing(&format!("held-by-{name}-{i}"), "ok", vec![Some(screen)]);
+            let shared = acting(&sock);
+            let before = shared.lock().await.sent();
+            let began = Instant::now();
+            let reply = dispatch_request(ask(step.clone()), &shared).await;
+            assert!(!reply.ok && reply.error.as_deref() == Some(why), "{name} {i}: {reply:?}");
+            assert_eq!(began.elapsed() < Duration::from_millis(500), why == FRONT_CHANGED, "{name} {i}: only a button is waited for, {:?}", began.elapsed());
+            assert_eq!(shared.lock().await.sent(), before, "{name} {i}: nothing went out");
+            assert!(shared.lock().await.front.acted.is_none(), "{name} {i}");
+            if why == FRONT_CHANGED {
+                // the menu is still there when it looks again
+                assert_eq!(dispatch_request(ask(step.clone()), &shared).await.error.as_deref(), Some(MENU_OF_ANOTHER), "{name} {i}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -390,9 +433,59 @@ async fn an_old_picture_is_not_tried_for_ever() {
     let mut said = Vec::new();
     for _ in 0..5 {
         said.push(dispatch_request(at_200("capture"), &shared).await.error.unwrap());
+        // a model that insists; in one answer it would be one try
+        shared.lock().await.guard(Actor::Agent).a_while_later();
     }
     assert!(said[..3].iter().all(|said| said == PICTURE_OLD) && said[3..].iter().all(|said| said.starts_with("stopped: the windows changed 3 times")), "{said:?}");
     assert_eq!(inputs(&seen), 0);
+}
+
+/// R-INSTALA, P3: three points of one answer, all on a picture that is old by then, and a new picture.
+#[tokio::test]
+async fn an_old_picture_in_one_answer_is_one_try_and_a_new_one_goes_on() {
+    let [_, out, dropped] = dragged("behind");
+    let (sock, seen) = fake_comp_showing("old-burst", "ok", vec![Some(out)]);
+    let shared = acting(&sock);
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    after_inputs(&sock, 0, dropped);
+    for _ in 0..5 {
+        assert_eq!(dispatch_request(at_200("capture"), &shared).await.error.as_deref(), Some(PICTURE_OLD));
+        shared.lock().await.guard(Actor::Agent).at_once_again();
+    }
+    a_picture();
+    assert!(dispatch_request(a_look(), &shared).await.ok);
+    let reply = dispatch_request(at_200("capture"), &shared).await;
+    assert!(reply.ok && inputs(&seen) == 1, "{reply:?}");
+}
+
+/// R-INSTALA, P2: the menus of Chrome, which only the app lists.
+#[tokio::test]
+async fn a_menu_that_only_the_app_lists_is_counted_by_looks_and_given_back_too() {
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    for told in [None, Some(None)] {
+        let name = format!("menu-listed-{}", told.is_some());
+        let (sock, seen) = fake_comp_showing(&name, "ok", vec![Some(WmState { popup_window: told, ..here() })]);
+        let shared = acting(&sock);
+        describe_screen(Some(with_menu()));
+        for _ in 0..5 {
+            assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN), "{name}: one try");
+            shared.lock().await.guard(Actor::Agent).at_once_again();
+        }
+        let mut tries = 1;
+        while tries < 10 {
+            shared.lock().await.looks += 1;
+            if steps_of(&shared, vec![key("Down")]).await.error.is_some_and(|why| why.starts_with("stopped: ")) {
+                break;
+            }
+            tries += 1;
+        }
+        assert_eq!((tries, inputs(&seen)), (3, 0), "{name}: with the menu there all the time it ends");
+        // it is gone, and the list says so
+        describe_screen(Some(listed(vec![element("Apagar tudo", 20.0, 80.0, false)])));
+        assert!(steps_of(&shared, vec![key("Down")]).await.ok && inputs(&seen) == 1, "{name}");
+        describe_screen(None);
+    }
 }
 
 async fn steps_of(shared: &Arc<Mutex<SharedState>>, steps: Vec<Value>) -> DaemonReply {
@@ -551,7 +644,7 @@ async fn the_keyboard_that_a_menu_gives_back_is_no_proof_that_the_entry_was_chos
         assert_eq!(report.fates, [if seen_to_work { Fate::Seen } else { Fate::Ran }], "{name}");
         // nor is it one when a later look finds it so
         let there = in_a_menu().windows.iter().map(|w| (w.id.clone(), w.pid)).collect();
-        let mut waiting = Some(Waiting { before: Arc::new(nobody()), app: None, site: false, window: None, there });
+        let mut waiting = Some(Waiting { before: Arc::new(nobody()), app: None, site: false, window: None, there, in_menu: false });
         shared.lock().await.proof.add(crate::proof::Act::new(crate::proof::Kind::Click, "clicar".into(), Some(Fate::Ran)));
         assert_eq!(settle(&shared, &mut waiting, &after).await, seen_to_work, "{name}");
         WHILE_READING.set(None);
@@ -605,9 +698,9 @@ async fn with_a_menu_open_nothing_but_an_entry_or_escape_goes_out() {
         }
     }
     // it says what is wrong and what helps, and the request goes on
-    assert!(MENU_OPEN.contains("a menu is open") && MENU_OPEN.contains("Escape, which closes it"));
+    assert!(MENU_OPEN.contains("a menu or a list is open") && MENU_OPEN.contains("Escape, which closes it"));
     assert_eq!(proof::fate_of_failure(MENU_OPEN, false), Fate::Nothing);
-    assert!(in_plain_words(MENU_OPEN).contains("menu aberto"));
+    assert!(in_plain_words(MENU_OPEN).contains("um menu ou uma lista está aberta") && in_plain_words(MENU_OPENED).contains("ficou aberto"));
 }
 
 /// The suggestions of the address bar are a list and no menu, and so is what a page draws by itself.
@@ -725,6 +818,8 @@ async fn a_button_held_and_a_window_in_doubt_have_one_end() {
         let lease = turn_that_waits(&shared).await;
         let epoch = shared.lock().await.turn_gen;
         after_inputs(&sock, 3, showing(&["grabbed", "2"], Some("2")));
+        // it did something a moment ago; with only tries that were turned down there is no doubt, and it ends at once
+        shared.lock().await.front.acted = Some((Instant::now(), Brings::This("grabbed".into())));
         let click = ClientRequest::McpSteps { steps: vec![json!({ "type": "click", "x": 100, "y": 100 })], reason: None, coord_space: Some("global".into()) };
         let step = async { (in_task(epoch, dispatch_request(click, &shared)).await, Instant::now()) };
         let stop = async {
@@ -792,4 +887,377 @@ async fn a_batch_that_stops_after_a_click_in_a_menu_does_not_say_that_it_was_cho
         WHILE_READING.set(None);
         describe_screen(None);
     }
+}
+
+/// Runs one plan of the quick way through its whole loop, with a list that changes once so many batches went out. The
+/// second question is where the entry is. Gives back how it ended, and how often anybody was asked.
+async fn whole_loop(name: &str, plan: Value, first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
+    let found = json!({ "found": true, "x": 200, "y": 200 }).to_string();
+    loop_of(name, "exporta o relatório", &[&plan.to_string(), &found, r#"{"say":"O menu ainda está aberto.","done":false}"#], first, later).await
+}
+
+/// The same with what is asked and what the model says each time.
+async fn loop_of(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>) -> (bool, String, usize) {
+    loop_over(name, prompt, says, first, later, None).await
+}
+
+/// And with the windows as lume-comp tells them once that much was sent.
+async fn loop_over(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>, turns: Option<(usize, WmState)>) -> (bool, String, usize) {
+    fn follows(seen: Arc<std::sync::Mutex<Vec<Value>>>, mut later: Vec<(usize, Scene)>) {
+        WHILE_READING.set(Some(Box::new(move || {
+            while later.first().is_some_and(|(sent, _)| inputs(&seen) >= *sent) {
+                describe_screen(Some(later.remove(0).1));
+            }
+            follows(seen, later);
+        })));
+    }
+    let (sock, seen) = fake_comp_showing(name, "ok", vec![Some(here())]);
+    if let Some((sent, state)) = turns {
+        TURNS.lock().unwrap().push((sock.clone(), sent, state));
+    }
+    let shared = acting(&sock);
+    a_picture();
+    describe_screen(Some(first));
+    follows(Arc::clone(&seen), later);
+    let cli = answers_in_order(name, says);
+    let mut events = {
+        let mut st = shared.lock().await;
+        st.config.claude_bin = Some(cli.bin.clone());
+        // an app that starts and shows no window
+        let app = Path::new(&cli.bin).with_file_name("notas");
+        crate::model_cli::tests::script_at(&app, "#!/bin/sh\nexit 0\n");
+        st.config.app_aliases = vec![lume_dive_core::config::AppAlias { spoken: "notas".into(), command: app.to_string_lossy().into_owned() }];
+        st.events_tx.subscribe()
+    };
+    assert!(start_prompt_turn(&shared, prompt.into(), None, Some(DiveEngine::Claude)).await.ok);
+    let (ok, answer) = finished(&mut events).await;
+    WHILE_READING.set(None);
+    let _ = TOUCHED.take();
+    describe_screen(None);
+    let asked = fs::read_to_string(Path::new(&cli.bin).with_file_name("asked")).unwrap_or_default().trim().parse().unwrap_or(0);
+    (ok, answer, asked)
+}
+
+/// R-PILHA2, N3: a menu that is still open is not the request carried out, whoever opened it.
+#[tokio::test]
+async fn a_menu_that_is_still_open_ends_no_request_as_done() {
+    const EXPANDED: u64 = 1 << 10;
+    let file = |states: u64| Element { role: "menu", states, ..element("Arquivo", 20.0, 80.0, false) };
+    let page = || listed(vec![file(0)]);
+    let open = |more: Vec<Element>| listed([vec![file(EXPANDED), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)], more].concat());
+    let click = |target: &str| json!({ "type": "click", "target": target });
+    let plan = |ops: Value| json!({ "say": "Pronto.", "ops": ops, "continue_loop": false });
+    let both = || plan(json!([click("Arquivo"), click("Exportar")]));
+    let done = || listed(vec![file(0), element("Relatório exportado", 300.0, 300.0, false)]);
+    let expanded = |mut screen: Scene| {
+        screen.elements.iter_mut().filter(|e| e.name == "Exportar").for_each(|e| e.states |= EXPANDED);
+        screen
+    };
+    for (name, plan, first, later, works) in [
+        ("submenu", both(), page(), vec![(1, open(vec![])), (2, open(vec![entry("PDF", 200.0, 148.0)]))], false),
+        ("greyed-out", both(), page(), vec![(1, open(vec![]))], false),
+        ("one-click", plan(json!([click("Exportar")])), open(vec![]), vec![(1, expanded(open(vec![entry("PDF", 200.0, 148.0)])))], false),
+        ("chosen", both(), page(), vec![(1, open(vec![])), (2, done())], true),
+    ] {
+        let (ok, answer, asked) = whole_loop(&format!("menu-loop-{name}"), plan, first, later).await;
+        assert_eq!(ok, works, "{name}: {asked} {answer}");
+        assert!(works || asked > 2 && !answer.contains("Pronto"), "{name}: the model has to look: {asked} {answer}");
+    }
+}
+
+const OURS: &str = "Abri o menu e não escolhi nenhuma opção. Ele está aberto; o Esc o fecha.";
+
+/// An open menu that nobody lists: that of GTK and Qt, which takes the keyboard from its window.
+fn hidden() -> Scene {
+    let mut screen = listed(vec![]);
+    (screen.window_id, screen.title) = Default::default();
+    screen
+}
+
+/// The windows with that menu open, as lume-comp tells them.
+fn gtk() -> WmState {
+    WmState { popup_window: Some(Some("1".into())), ..in_a_menu() }
+}
+
+/// What the Dive opened is told of as it is, after one more look, and never as the request carried out. What was asked
+/// does not count: the sentences are those of the reviews, and all of them get the same.
+#[tokio::test]
+async fn an_open_menu_ends_every_request_in_the_same_way() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
+    for (i, prompt) in [
+        "abre o menu Arquivo",
+        "clica em Opções no menu Ferramentas",
+        "clica em Abrir no menu Arquivo",
+        "abre o menu Arquivo e me diz o que tem",
+        "abre o menu Arquivo e plimba",
+        "no menu exporta",
+        "clica com o botão direito no arquivo",
+        "mostra as opções",
+        "exporta o relatório",
+        "open the File menu",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (kind, screen, turns) in [("listed", open(), None), ("gtk", hidden(), Some((1, gtk())))] {
+            let name = format!("menu-same-{i}-{kind}");
+            let (ok, answer, asked) = loop_over(&name, prompt, &[&opens, r#"{"say":"Exportei.","done":true}"#], listed(vec![file()]), vec![(1, screen)], turns).await;
+            assert_eq!((ok, asked, answer), (true, 2, format!("{OURS} O modelo respondeu: Exportei.")), "{kind}: {prompt}");
+        }
+    }
+}
+
+/// The other ways that a request ends with a menu that came up.
+#[tokio::test]
+async fn the_look_at_an_open_menu_may_choose_in_it() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let done = || listed(vec![file(), element("Relatório exportado", 300.0, 300.0, false)]);
+    let click = |target: &str| json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": target }], "continue_loop": false }).to_string();
+    let (opens, chooses) = (click("Arquivo"), click("Exportar"));
+    let found = r#"{"found":true,"x":200,"y":200}"#;
+    for (name, says, later, works, told, looks) in [
+        ("chooses", vec![&opens[..], &chooses[..], found], vec![(1, open()), (2, done())], true, false, 3),
+        ("no-verdict", vec![&opens[..], r#"{"say":"Exportei."}"#], vec![(1, open())], true, true, 2),
+        ("cannot", vec![&opens[..], r#"{"say":"Está cinza.","done":false}"#], vec![(1, open())], false, true, 2),
+    ] {
+        let (ok, answer, asked) = loop_of(&format!("menu-look-{name}"), "exporta o relatório", &says, listed(vec![file()]), later).await;
+        assert_eq!((ok, asked, answer.starts_with(OURS)), (works, looks, told), "{name}: {answer}");
+    }
+}
+
+/// R-INSTALA on 62aad051, L1: what was done before the menu opened is told too, and a press that nobody saw work is no
+/// success because a menu opened after it.
+#[tokio::test]
+async fn an_open_menu_does_not_hide_what_was_done_before_it() {
+    let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }, element("Negrito", 300.0, 80.0, false)], more].concat());
+    let entries = || vec![entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)];
+    let on = || element("Negrito ligado", 300.0, 300.0, false);
+    let click = |target: &str| json!({ "type": "click", "target": target });
+    let plan = |ops: Value, more: bool| json!({ "say": "Pronto.", "ops": ops, "continue_loop": more }).to_string();
+    let (first, menu) = (plan(json!([click("Negrito")]), true), plan(json!([click("Arquivo")]), false));
+    let both = plan(json!([click("Negrito"), click("Arquivo")]), false);
+    let nothing = || r#"{"say":"","done":true}"#.to_string();
+    let open = || page(entries());
+    for (name, says, later, turns, sure, told) in [
+        ("seen-gtk", vec![first.clone(), menu.clone(), nothing()], vec![(1, page(vec![on()])), (2, hidden())], Some((2, gtk())), true, "Fiz: "),
+        ("one-plan-gtk", vec![both.clone(), nothing()], vec![(2, hidden())], Some((2, gtk())), false, "Fiz, sem ver o efeito: "),
+        ("seen", vec![first.clone(), menu.clone(), nothing()], vec![(1, page(vec![on()])), (2, page([vec![on()], entries()].concat()))], None, true, "Fiz: "),
+        ("in-doubt", vec![first, menu, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
+        ("one-plan", vec![both, nothing()], vec![(2, open())], None, false, "Fiz, sem ver o efeito: "),
+        // the menu itself is what it did, also when the model wanted more
+        ("only-gtk", vec![plan(json!([click("Arquivo")]), true), nothing()], vec![(1, hidden())], Some((1, gtk())), true, ""),
+    ] {
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let (ok, answer, asked) = loop_over(&format!("menu-after-{name}"), "põe em negrito e abre o menu Arquivo", &says, page(vec![]), later, turns).await;
+        assert_eq!((ok, asked), (sure, says.len()), "{name}: {answer}");
+        // one of the two is told, and the click on the menu is in the fact already
+        assert!(answer.matches("clicar").count() == usize::from(!told.is_empty()) && !answer.contains("Arquivo"), "{name}: {answer}");
+        assert!(answer.contains(told) && answer.ends_with(OURS) && (answer == OURS) == told.is_empty(), "{name}: {answer}");
+    }
+}
+
+/// L2: the menu of before is no answer once an app or a window was asked for.
+#[tokio::test]
+async fn a_menu_is_not_told_of_after_something_else_was_opened() {
+    let page = |more: Vec<Element>| listed([vec![Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) }], more].concat());
+    let opens = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Arquivo" }], "continue_loop": false }).to_string();
+    for (name, plan) in [("app", json!({ "say": "Abrindo.", "open": { "app": "notas" } })), ("window", json!({ "say": "Indo.", "window": { "type": "focus_window", "id": "1" } }))] {
+        let says = [&opens[..], &plan.to_string(), r#"{"say":"Abri.","done":true}"#];
+        let (_, answer, asked) = loop_of(&format!("menu-then-{name}"), "exporta o relatório", &says, page(vec![]), vec![(1, page(vec![entry("Abrir", 24.0, 88.0)]))]).await;
+        assert!(asked >= 2 && !answer.contains("menu"), "{name}: {asked} {answer}");
+    }
+}
+
+/// L3: the right button on a field opens a menu, and nothing is written there.
+#[tokio::test]
+async fn the_menu_of_the_right_button_on_a_field_is_a_menu() {
+    let plan = json!({ "say": "Pronto.", "ops": [{ "type": "click", "target": "Buscar", "button": "right" }], "continue_loop": false }).to_string();
+    let says = [&plan[..], r#"{"say":"","done":true}"#];
+    let page = listed(vec![field()]);
+    let (ok, answer, asked) = loop_over("menu-right-field", "cola aqui com o botão direito", &says, page, vec![(1, hidden())], Some((1, gtk()))).await;
+    assert_eq!((ok, asked, &answer[..]), (true, 2, OURS));
+}
+
+fn field() -> Element {
+    Element { role: "entry", ..element("Buscar", 20.0, 80.0, false) }
+}
+
+/// J2: what comes up under a field while the Dive types, or once it clicked there, is a list of suggestions.
+#[tokio::test]
+async fn suggestions_under_a_field_are_no_menu() {
+    let page = || listed(vec![field()]);
+    for (name, op) in [("types", json!({ "type": "type_text", "text": "sapato", "target": "Buscar" })), ("clicks", json!({ "type": "click", "target": "Buscar" }))] {
+        let plan = json!({ "say": "Pronto.", "ops": [op], "continue_loop": false }).to_string();
+        let sent = if name == "types" { 2 } else { 1 };
+        let name = format!("menu-suggests-{name}");
+        let (_, answer, _) = loop_over(&name, "busca sapato", &[&plan, r#"{"say":"Busquei.","done":true}"#], page(), vec![(sent, hidden())], Some((sent, gtk()))).await;
+        assert!(!answer.contains("menu"), "{name}: {answer}");
+    }
+}
+
+/// D2: the menu that is open in the end counts, and not that this plan opened it.
+#[tokio::test]
+async fn pointing_at_an_entry_or_scrolling_in_a_menu_carries_nothing_out() {
+    let file = || Element { role: "menu", ..element("Arquivo", 20.0, 80.0, false) };
+    let page = || listed(vec![file()]);
+    let open = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let wider = || listed(vec![file(), entry("Abrir", 24.0, 88.0), entry("Exportar", 24.0, 148.0), entry("PDF", 200.0, 148.0)]);
+    let plan = |op: Value, more: bool| json!({ "say": "Pronto.", "ops": [op], "continue_loop": more }).to_string();
+    let opens = plan(json!({ "type": "click", "target": "Arquivo" }), false);
+    let hover = |more| plan(json!({ "type": "hover", "x": 200, "y": 200 }), more);
+    let scroll = plan(json!({ "type": "scroll", "x": 200, "y": 200, "dy": 100 }), false);
+    let says_so = r#"{"say":"Exportei.","done":true}"#;
+    for (name, says, first, later, looks) in [
+        ("hover", vec![opens.clone(), hover(false), says_so.into()], page(), vec![(1, open()), (2, wider())], 2),
+        ("hover-more", vec![opens.clone(), hover(true), says_so.into()], page(), vec![(1, open()), (2, wider())], 3),
+        ("scroll", vec![opens.clone(), scroll, says_so.into()], page(), vec![(1, open())], 2),
+        ("was-open", vec![hover(false), says_so.into()], open(), vec![(1, wider())], 2),
+    ] {
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let (ok, answer, asked) = loop_of(&format!("menu-debt-{name}"), "exporta o relatório", &says, first, later).await;
+        let fact = if name == "was-open" { "Há um menu aberto na tela, e não escolhi nenhuma opção" } else { OURS };
+        assert!(ok && asked == looks && answer.contains(fact), "{name}: {ok} {asked} {answer}");
+        assert!(name != "was-open" || !answer.contains("Abri o menu"), "{name}: {answer}");
+    }
+}
+
+/// The menu of GTK and Qt takes the keyboard from its window, and nothing is listed. A window that closed leaves none,
+/// and where lume-comp says that there is no menu, the bar or the launcher has it.
+#[test]
+fn whether_a_menu_is_open_is_told_by_the_list_or_by_lume_comp() {
+    let page = || listed(vec![element("Apagar tudo", 20.0, 80.0, false)]);
+    let mut titled = hidden();
+    titled.title = "Notas".into();
+    let gone = WmState { windows: vec![], focused_window: None, ..WmState::default() };
+    let told = |popup: Option<&str>| WmState { popup_window: Some(popup.map(String::from)), ..in_a_menu() };
+    for (name, screen, now, is) in [
+        ("listed", with_menu(), here(), MenuNow::Open),
+        ("hidden-told", hidden(), told(Some("1")), MenuNow::Open),
+        ("hidden-none", hidden(), told(None), MenuNow::No),
+        ("hidden-old-comp", hidden(), in_a_menu(), MenuNow::Maybe),
+        ("closed", hidden(), gone, MenuNow::No),
+        ("nothing", page(), here(), MenuNow::No),
+        ("no-id", titled, gtk(), MenuNow::No),
+        // lume-comp tells of no menu that leaves the keyboard to its window
+        ("listed-untold", with_menu(), WmState { popup_window: Some(None), ..here() }, MenuNow::Open),
+    ] {
+        assert_eq!(menu_now(&screen, "1", &now), is, "{name}");
+        // a menu that was open before the request began: nobody saw the window under it
+        assert_eq!(menu_now(&screen, "", &now), if is == MenuNow::Maybe { MenuNow::No } else { is }, "{name}, from before");
+        // what comes up while the Dive types are suggestions, unless the app lists a menu
+        for writes in [false, true] {
+            let log = TurnLog { writes, under: "1".into(), ..TurnLog::default() };
+            assert_eq!(log.menu_on(&screen, &now), if writes && !screen.menu_open() { MenuNow::No } else { is }, "{name}, {writes}");
+        }
+    }
+}
+
+/// R-INSTALA, A4: the Escape that did not go out is still to come.
+#[tokio::test]
+async fn the_last_escape_is_not_spent_when_the_window_in_front_changed() {
+    let (sock, seen) = fake_comp_showing("menu-escape-kept", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    {
+        let mut st = shared.lock().await;
+        for _ in 0..3 {
+            st.guard(Actor::Agent).fails();
+        }
+        st.looked = Some("another".into());
+    }
+    let escape = || vec![json!({ "type": "key", "key": "Escape" })];
+    let held = steps_of(&shared, escape()).await;
+    assert!(!held.ok && !held.error.unwrap_or_default().starts_with("stopped") && inputs(&seen) == 0);
+    let sent = steps_of(&shared, escape()).await;
+    assert!(sent.ok && inputs(&seen) == 1, "{sent:?}");
+    // and it is only one
+    assert!(steps_of(&shared, escape()).await.error.is_some_and(|why| why.starts_with("stopped: 3 attempts")));
+    describe_screen(None);
+}
+
+/// Its turn comes back three times at most: one that can never go out has an end before the one of all batches.
+#[tokio::test]
+async fn an_escape_that_never_goes_out_is_tried_three_times() {
+    let (sock, seen) = fake_comp_showing("menu-escape-never", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    for _ in 0..3 {
+        shared.lock().await.guard(Actor::Agent).fails();
+    }
+    let mut tries = 0;
+    loop {
+        {
+            // the user goes to another window each time
+            let mut st = shared.lock().await;
+            st.looks += 1;
+            st.looked = Some("another".into());
+        }
+        let why = steps_of(&shared, vec![json!({ "type": "key", "key": "Escape" })]).await.error.unwrap();
+        if why.starts_with("stopped: ") {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 10, "it has no end: {why}");
+    }
+    assert_eq!((tries, inputs(&seen)), (3, 0));
+    describe_screen(None);
+}
+
+/// After the last try one Escape goes out, so that the menu does not stay on the screen.
+#[tokio::test]
+async fn one_escape_goes_out_after_the_last_try_and_gives_no_more_of_them() {
+    let key = |key: &str| json!({ "type": "key", "key": key });
+    let (sock, seen) = fake_comp_showing("menu-last-escape", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    describe_screen(Some(with_menu()));
+    let three = async || {
+        for _ in 0..3 {
+            assert_eq!(steps_of(&shared, vec![key("Down")]).await.error.as_deref(), Some(MENU_OPEN));
+            shared.lock().await.looks += 1;
+        }
+    };
+    three().await;
+    let stopped = |reply: DaemonReply| reply.error.is_some_and(|why| why.starts_with("stopped: "));
+    assert!(stopped(steps_of(&shared, vec![key("Down")]).await));
+    assert!(stopped(steps_of(&shared, vec![key("Escape"), key("Down")]).await), "only by itself");
+    assert_eq!(inputs(&seen), 0);
+    assert!(steps_of(&shared, vec![key("Escape")]).await.ok && inputs(&seen) == 1);
+    // it went out and closed nothing: three more tries, and no other Escape after them
+    three().await;
+    for last in ["Escape", "Down"] {
+        assert!(stopped(steps_of(&shared, vec![key(last)]).await), "{last}");
+    }
+    assert_eq!(inputs(&seen), 1);
+    // without a menu there is nothing to close
+    describe_screen(Some(listed(vec![])));
+    let (sock, seen) = fake_comp_showing("menu-last-none", "ok", vec![Some(here())]);
+    let shared = acting(&sock);
+    for _ in 0..3 {
+        shared.lock().await.guard(Actor::Agent).fails();
+    }
+    assert!(stopped(steps_of(&shared, vec![key("Escape")]).await) && inputs(&seen) == 0);
+    describe_screen(None);
+}
+
+/// R-PILHA2, n2: a try that lume-comp turned down is nothing that the Dive did.
+#[tokio::test]
+async fn a_try_while_the_button_is_held_does_not_make_the_next_window_the_dives() {
+    let (sock, seen) = fake_comp_showing("holds-no-act", "ok", vec![Some(showing(&["grabbed", "2"], Some("grabbed")))]);
+    let shared = acting(&sock);
+    shared.lock().await.config.claude_bin = Some(FakeCli::mute("holds-no-act").bin);
+    turn_that_waits(&shared).await;
+    let epoch = shared.lock().await.turn_gen;
+    for (before, now) in [(None, None), (Some(Duration::from_secs(20)), Some(20))] {
+        {
+            let mut st = shared.lock().await;
+            st.front.acted = before.map(|ago| (Instant::now() - ago, Brings::This("grabbed".into())));
+        }
+        assert!(in_task(epoch, dispatch_to(&shared, &key(), &Pinned::anywhere("grabbed"))).await.is_err());
+        let st = shared.lock().await;
+        assert_eq!(st.front.acted.as_ref().map(|(at, _)| at.elapsed().as_secs()), now, "{before:?}");
+    }
+    assert_eq!(inputs(&seen), 2);
 }

@@ -1014,6 +1014,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "reads fonts/Inter and fonts/NotoSans of upstream, which are not in this repository"]
     fn a_changed_file_is_read_again() {
         let dir = std::env::temp_dir().join(format!("cosmic-text-faces-ch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

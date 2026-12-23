@@ -84,12 +84,29 @@ pub struct Act {
     /// by the page, so it goes in through [`of_the_page`], and it goes to that model only: not to the
     /// user, and not to the trace.
     pub target: Option<String>,
+    /// It is the press that a menu opened after.
+    opened_a_menu: bool,
 }
 
 impl Act {
     pub fn new(kind: Kind, what: String, fate: Option<Fate>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None }
+        Self { id: NEXT.fetch_add(1, Ordering::Relaxed), kind, what, fate, why: None, target: None, opened_a_menu: false }
+    }
+
+    /// What it was, as the last thing before the request broke off, and whether that is certain.
+    fn told(&self) -> (String, bool) {
+        let known = !matches!(self.fate, None | Some(Fate::Unknown));
+        match (self.kind, self.fate) {
+            (Kind::TypeAndEnter, _) if known => ("Antes disso, digitei o texto e apertei Enter.".into(), true),
+            (Kind::TypeAndEnter, _) => ("Talvez o texto já tenha ido.".into(), false),
+            (Kind::Type, _) if known => ("Antes disso, escrevi o texto.".into(), true),
+            (Kind::Type, _) => ("Antes disso, escrevi o texto, ou só parte dele.".into(), false),
+            (Kind::Steps, _) if !known => (SOME.into(), false),
+            (_, Some(Fate::Seen)) => (format!("A última coisa que fiz foi {}.", self.what), true),
+            (_, Some(Fate::Ran)) => (format!("A última coisa que fiz foi {}, mas não vi o efeito.", self.what), false),
+            _ => (perhaps(&self.what), false),
+        }
     }
 }
 
@@ -113,11 +130,33 @@ pub fn of_the_page(name: &str) -> String {
     format!("\"{name}\"")
 }
 
+const SOME: &str = "Talvez parte do pedido já tenha sido feita.";
+
+/// "clicar em x" as something that may have been done.
+fn perhaps(what: &str) -> String {
+    const DONE: [(&str, &str); 6] = [("clicar", "clicado"), ("apertar", "apertado"), ("abrir", "aberto"), ("fechar", "fechado"), ("digitar", "digitado"), ("trazer", "trazido")];
+    let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
+    match DONE.iter().find(|(says, _)| *says == verb) {
+        Some((_, done)) => format!("Talvez eu já tenha {done} {rest}."),
+        None => format!("Talvez isto já tenha sido feito: {what}."),
+    }
+}
+
 /// The actions of one request, in the order they came. It is of the turn: a request that climbs to a
 /// slower model takes it along.
 #[derive(Debug, Default)]
 pub struct Proof {
     acts: Vec<Act>,
+    /// How much had gone out when the newest action began, and when the request did.
+    sent_before: u64,
+    sent_at_first: u64,
+}
+
+impl From<u64> for Proof {
+    /// Of a request that begins when `sent` things went out so far.
+    fn from(sent: u64) -> Self {
+        Self { sent_before: sent, sent_at_first: sent, ..Self::default() }
+    }
 }
 
 impl Proof {
@@ -128,6 +167,42 @@ impl Proof {
         let id = act.id;
         self.acts.push(act);
         id
+    }
+
+    /// An action is about to begin, with `sent` things that went out before it.
+    pub fn sent_before(&mut self, sent: u64) {
+        self.sent_before = sent;
+    }
+
+    /// After the request broke off for another window: what went out before that, a text above all, and how to go
+    /// on. `sent` is how much went out so far. It says nothing of what nobody knows.
+    pub fn how_to_go_on(&self, sent: u64) -> String {
+        match self.what_went(sent) {
+            None => "Para continuar, peça de novo na janela certa.".into(),
+            Some((what, true)) => format!("{what} Para continuar, peça só o que falta, na janela certa."),
+            Some((what, false)) => format!("{what} Para continuar, confira na tela e peça só o que falta, na janela certa."),
+        }
+    }
+
+    /// The same without how to go on, and whether it is certain. `None` when nothing went out.
+    pub fn what_went(&self, sent: u64) -> Option<(String, bool)> {
+        let out = |act: &&Act| match act.fate {
+            Some(Fate::Nothing | Fate::Refused) => false,
+            // Still on its way, or it never left.
+            None => sent != self.sent_before,
+            Some(_) => true,
+        };
+        let last = |wanted: fn(Kind) -> bool| self.acts.iter().rposition(|act| wanted(act.kind) && out(&act));
+        let (text, press) = (last(|kind| matches!(kind, Kind::Type | Kind::TypeAndEnter)), last(Kind::presses));
+        // A click on Send, or an Enter of its own, comes after the text.
+        let after = press.filter(|press| text.is_none_or(|text| *press > text));
+        let said: Vec<(String, bool)> = [text, after].into_iter().flatten().map(|at| self.acts[at].told()).collect();
+        if said.is_empty() {
+            let looks_only = self.acts.iter().any(|act| out(&act)) && self.acts.iter().filter(out).all(|act| matches!(act.kind, Kind::Hover | Kind::Scroll));
+            return if sent == self.sent_at_first || looks_only { None } else { Some((SOME.into(), false)) };
+        }
+        let sure = said.iter().all(|(_, sure)| *sure);
+        Some((said.into_iter().map(|(said, _)| said).collect::<Vec<_>>().join(" "), sure))
     }
 
     /// The result of the action reached whoever asked for it.
@@ -170,6 +245,25 @@ impl Proof {
         if let Some(at) = self.acts.iter().position(|act| act.id == id) {
             self.acts.splice(at..=at, acts);
         }
+    }
+
+    /// A menu came up after the last press.
+    pub fn opened_a_menu(&mut self) {
+        if let Some(act) = self.acts.iter_mut().rfind(|act| act.kind.presses() && act.fate != Some(Fate::Nothing)) {
+            act.opened_a_menu = true;
+        }
+    }
+
+    /// What was done but to open a menu, told as in [`Proof::line`], and whether all of that was seen to work. A scroll
+    /// that nobody saw is no doubt.
+    pub fn beside_the_menu(&self) -> (Option<String>, bool) {
+        let other = |act: &Act| !act.opened_a_menu;
+        let sure = |act: &Act| match act.fate {
+            Some(Fate::Seen | Fate::Nothing) => true,
+            Some(Fate::Ran) => matches!(act.kind, Kind::Hover | Kind::Scroll),
+            _ => false,
+        };
+        (self.line_of(other), self.acts.iter().filter(|act| other(act)).all(sure))
     }
 
     pub fn acts(&self) -> &[Act] {
@@ -255,8 +349,12 @@ impl Proof {
     /// What was done, for the user to read under an answer of the model. What was seen to work comes
     /// first. `None` when nothing went out.
     pub fn line(&self) -> Option<String> {
+        self.line_of(|_| true)
+    }
+
+    fn line_of(&self, told: fn(&Act) -> bool) -> Option<String> {
         let list = |wanted: fn(Option<Fate>) -> bool| {
-            let mut all: Vec<&str> = self.acts.iter().filter(|act| wanted(act.fate)).map(|act| act.what.as_str()).collect();
+            let mut all: Vec<&str> = self.acts.iter().filter(|act| told(act) && wanted(act.fate)).map(|act| act.what.as_str()).collect();
             all.dedup();
             let skipped = all.len().saturating_sub(6);
             let list = all[skipped..].join("; ");
@@ -323,7 +421,7 @@ pub fn acts(request: &ClientRequest) -> bool {
 /// about how it was tried is closed, and it holds the fixed beginnings of what the Dive writes. A
 /// reason nobody put here is a rule.
 pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
-    const ABOUT_THE_WAY: [&str; 43] = [
+    const ABOUT_THE_WAY: [&str; 45] = [
         // the step as the model wrote it
         "ops must have ",
         "click needs ",
@@ -362,12 +460,14 @@ pub fn fate_of_failure(error: &str, sent: bool) -> Fate {
         "refused: another window came to the front before this step",
         // the windows are not the ones it saw: a look is all it takes
         "the window in front is not the one you last saw",
+        "that window is not one this request works in, so nothing was sent",
         "the windows are not the ones of the picture",
         "the window changed its size since",
         "the click was done, but another window came in front",
+        "the pointer was over something else than the window of this step",
         // a menu that is open: the point of the entry is another way
         "the click opened a menu, and what comes next",
-        "a menu is open over the window",
+        "a menu or a list is open over the window",
         "the open menu has more than one entry with that name",
         "a step of this plan already ran for this request",
         "NOT done: ",
@@ -571,6 +671,52 @@ mod tests {
             assert!(!of(&[(kind, Some(Fate::Refused))]).may_climb());
         }
         assert!(Proof::default().may_climb());
+    }
+
+    #[test]
+    fn a_request_that_broke_off_says_which_text_went_out() {
+        let after = |kind: Kind, fate: Option<Fate>, sent: u64| {
+            let mut proof = of(&[(Kind::Click, Some(Fate::Seen)), (kind, fate)]);
+            proof.sent_before(3);
+            proof.how_to_go_on(sent)
+        };
+        for (kind, fate, sent, says) in [
+            (Kind::TypeAndEnter, Some(Fate::Seen), 5, "Antes disso, digitei o texto e apertei Enter. Para continuar, peça só o que falta, na janela certa."),
+            (Kind::TypeAndEnter, Some(Fate::Ran), 5, "Antes disso, digitei o texto e apertei Enter. Para continuar, peça só"),
+            (Kind::TypeAndEnter, Some(Fate::Unknown), 5, "Talvez o texto já tenha ido. Para continuar, confira na tela e peça só o que falta, na janela certa."),
+            (Kind::TypeAndEnter, None, 5, "Talvez o texto já tenha ido. Para continuar, confira"),
+            (Kind::Type, Some(Fate::Ran), 4, "Antes disso, escrevi o texto. Para continuar, peça só"),
+            (Kind::Type, Some(Fate::Unknown), 4, "Antes disso, escrevi o texto, ou só parte dele. Para continuar, confira"),
+            (Kind::Steps, None, 4, "Talvez parte do pedido já tenha sido feita. Para continuar, confira"),
+            (Kind::Key, Some(Fate::Seen), 4, "A última coisa que fiz foi x. Para continuar, peça só"),
+            (Kind::Key, Some(Fate::Ran), 4, "A última coisa que fiz foi x, mas não vi o efeito. Para continuar, confira"),
+            (Kind::Key, None, 4, "Talvez isto já tenha sido feito: x. Para continuar, confira"),
+            // it never left, and only the click before it is told
+            (Kind::TypeAndEnter, None, 3, "A última coisa que fiz foi x. Para continuar, peça só"),
+            (Kind::TypeAndEnter, Some(Fate::Nothing), 5, "A última coisa que fiz foi x. Para"),
+            (Kind::Steps, None, 3, "A última coisa que fiz foi x. Para"),
+        ] {
+            assert!(after(kind, fate, sent).starts_with(says), "{kind:?} {fate:?} {sent}: {}", after(kind, fate, sent));
+        }
+        // a press after the text is told too, and the least certain of the two counts
+        for (first, second, says) in [
+            ((Kind::Type, Fate::Ran), (Kind::Click, Fate::Seen), "Antes disso, escrevi o texto. A última coisa que fiz foi x. Para continuar, peça só"),
+            ((Kind::Type, Fate::Ran), (Kind::Key, Fate::Ran), "Antes disso, escrevi o texto. A última coisa que fiz foi x, mas não vi o efeito. Para continuar, confira"),
+            ((Kind::Type, Fate::Unknown), (Kind::Click, Fate::Seen), "Antes disso, escrevi o texto, ou só parte dele. A última coisa que fiz foi x. Para continuar, confira"),
+            ((Kind::Click, Fate::Ran), (Kind::Type, Fate::Ran), "Antes disso, escrevi o texto. Para continuar, peça só"),
+        ] {
+            let told = of(&[(first.0, Some(first.1)), (second.0, Some(second.1))]).how_to_go_on(5);
+            assert!(told.starts_with(says), "{first:?} {second:?}: {told}");
+        }
+        // nothing went out, or only looks
+        const AGAIN: &str = "Para continuar, peça de novo na janela certa.";
+        assert_eq!(of(&[(Kind::Click, Some(Fate::Refused))]).how_to_go_on(0), AGAIN);
+        assert_eq!(of(&[(Kind::Scroll, Some(Fate::Seen))]).how_to_go_on(4), AGAIN);
+        assert_eq!(Proof::from(7).how_to_go_on(7), AGAIN);
+        // something did, and nobody knows what
+        assert!(Proof::from(7).how_to_go_on(8).starts_with("Talvez parte do pedido já tenha sido feita. Para continuar, confira"));
+        assert_eq!(perhaps("clicar em \"Salvar\""), "Talvez eu já tenha clicado em \"Salvar\".");
+        assert_eq!(perhaps("seguir com o passo"), "Talvez isto já tenha sido feito: seguir com o passo.");
     }
 
     #[test]
