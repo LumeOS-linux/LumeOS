@@ -1234,6 +1234,26 @@ fn lume_btn<'a>(t: Tokens, kind: BtnKind, small: bool, face: Face, on_press: Msg
     .into()
 }
 
+/// With nothing playing: where the sound goes, Whisper and the Control Center.
+/// In the new look, where a large letter leaves no room, the output's name
+/// gives way.
+fn quick<'a>(t: Tokens, sink: &str, voice_on: bool) -> Element<'a, Msg> {
+    const GAP: f32 = 8.0;
+    let (whisper, stop) = if voice_on { ("Stop Whisper", "stop_fill") } else { ("Whisper", "mic_fill") };
+    let sink = Face::new(truncate_chars(sink, 16), TextStyle::Subheadline).symbol("headphones", 12.5, 6.0);
+    let sink = lume_btn(t, BtnKind::Normal, false, sink, Msg::OpenSurface("sound"));
+    let whisper = Face::new(whisper, TextStyle::Subheadline).symbol(stop, 12.0, 6.0);
+    let whisper = lume_btn(t, if voice_on { BtnKind::Danger } else { BtnKind::Normal }, false, whisper, Msg::ToggleWhisper);
+    let center = Face::new("Control Center", TextStyle::Subheadline).symbol("grid_view", 12.0, 6.0);
+    let center = lume_btn(t, BtnKind::Normal, false, center, Msg::OpenSurface("cc"));
+    let line = if t.drawn_anew {
+        row![container(lume_ui::shell::fit::Line::new(GAP).word(sink).push(whisper)).width(Length::Fill), center]
+    } else {
+        row![sink, whisper, widget::Space::new().width(Length::Fill), center]
+    };
+    line.spacing(GAP).align_y(Alignment::Center).into()
+}
+
 fn transport_btn<'a>(t: Tokens, bytes: &'static [u8], size: f32, play: bool, on_press: Msg) -> Element<'a, Msg> {
     let c = &t.p.control;
     let (side, r, bg, [hover, held], edge, edge_h, fg, sh) = if play {
@@ -2492,33 +2512,7 @@ impl Island {
                     .width(Length::Fill),
                 ]
                 .spacing(10),
-                row![
-                    lume_btn(
-                        t,
-                        BtnKind::Normal,
-                        false,
-                        Face::new(truncate_chars(&cur_sink_label, 16), TextStyle::Subheadline).symbol("headphones", 12.5, 6.0),
-                        Msg::OpenSurface("sound"),
-                    ),
-                    lume_btn(
-                        t,
-                        if voice_on { BtnKind::Danger } else { BtnKind::Normal },
-                        false,
-                        Face::new(if voice_on { "Stop Whisper" } else { "Whisper" }, TextStyle::Subheadline)
-                            .symbol(if voice_on { "stop_fill" } else { "mic_fill" }, 12.0, 6.0),
-                        Msg::ToggleWhisper,
-                    ),
-                    widget::Space::new().width(Length::Fill),
-                    lume_btn(
-                        t,
-                        BtnKind::Normal,
-                        false,
-                        Face::new("Control Center", TextStyle::Subheadline).symbol("grid_view", 12.0, 6.0),
-                        Msg::OpenSurface("cc"),
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                quick(t, &cur_sink_label, voice_on),
             ]
             .spacing(12);
             blocks.push(sub_card(t, CARD_RADIUS, 12, summary.into()));
@@ -4635,6 +4629,43 @@ mod tests {
 
     /// At 13 px it is as tall as it was, and it grows with the letters: a
     /// surface's height at rest is not of its motion.
+    /// With nothing playing, the Control Center and Whisper say their whole
+    /// names, at the size as built and at 18: it is the output's that is cut.
+    #[test]
+    fn in_nevoa_at_a_large_letter_the_control_center_says_its_name() {
+        use cosmic::iced::core::{layout, renderer::Headless, widget::Tree};
+        kit::again_at_18(module_path!(), "in_nevoa_at_a_large_letter_the_control_center_says_its_name");
+        if !kit::nevoa() {
+            return;
+        }
+        let new = <cosmic::Renderer as Headless>::new(cosmic::font::default(), 14.0.into(), Some("tiny-skia"));
+        let renderer = cosmic::iced::futures::executor::block_on(new).expect("tiny-skia");
+        let t = Tokens::of(&Look::new(false, Color::BLACK, 1.0), IslandSkin::Obsidian, None);
+        // The sheet's sides and the card's.
+        const ROOM: f32 = EXPANDED_W - 2.0 * 14.0 - 2.0 * 12.0;
+        for voice_on in [false, true] {
+            let wide = |room: f32| {
+                let mut e = quick(t, "Galaxy Buds3 Pro", voice_on);
+                let mut tree = Tree::new(&e);
+                let all = e.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, Size::new(room, 200.0)));
+                let ([left, center], line) = (all.children().first_chunk().unwrap(), &all.children()[0].children()[0]);
+                let [sink, whisper] = line.children().first_chunk().unwrap();
+                assert!(sink.bounds().width + 8.0 <= whisper.bounds().x + 0.01, "{sink:?} {whisper:?}");
+                assert!(left.bounds().x + line.bounds().x + whisper.bounds().x + whisper.bounds().width + 8.0 <= center.bounds().x + 0.01);
+                assert!(center.bounds().x + center.bounds().width <= room + 0.01, "{center:?} in {room}");
+                [sink, whisper, center].map(|n| n.size().width)
+            };
+            let ([sink, whisper, center], whole) = (wide(ROOM), wide(2000.0));
+            println!("quick, voice {voice_on}, letter {}: {sink} {whisper} {center} of {whole:?}", lume_ui::text::scale());
+            assert_eq!([whisper, center], [whole[1], whole[2]]);
+            // Its symbol and a good part of its name.
+            assert!(sink > 72.0, "{sink}");
+            if lume_ui::text::scale() <= 1.0 {
+                assert_eq!(sink, whole[0]);
+            }
+        }
+    }
+
     #[test]
     fn in_nevoa_the_mirror_grows_only_for_larger_letters() {
         if !kit::nevoa() {
