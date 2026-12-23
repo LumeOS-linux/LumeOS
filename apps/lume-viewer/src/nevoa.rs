@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! The viewer in the new look (the set `nevoa` of the tokens): the window's
+//! bar with its buttons at the right end, plain buttons in it, the image on
+//! the window's page, and the properties, the menu and the notices in the
+//! shell's components. What it does is main.rs's; here is only how it is
+//! drawn, and [`on`], the one place that asks which look it is. In `hoje`
+//! nothing of this is called.
+
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Shadow, Vector};
+use cosmic::{Element, widget};
+use lume_ui::palette::{Palette, accent_text};
+use lume_ui::relief::{Relief, relief};
+use lume_ui::shell::label::{self, label};
+use lume_ui::shell::{button, menu, sheet, window};
+use lume_ui::symbol::{Symbol, sym, symbol};
+use lume_ui::text::{self, Style};
+use lume_ui::tokens;
+
+use crate::view::{ViewerLook, fill_color, hairline};
+use crate::{App, Message, actions, props, stage};
+
+/// Whether this is the look in use.
+pub fn on() -> bool {
+    tokens::now().nevoa()
+}
+
+/// The bar and the line under it.
+pub fn bar_h() -> f32 {
+    window::height() + RULE
+}
+
+const RULE: f32 = 1.0;
+/// A button of the bar, and its icon.
+const ITEM: f32 = 30.0;
+const ICON: f32 = 13.0;
+const ZOOM_W: f32 = 50.0;
+/// From this width of the window up, the zoom is in the bar; and the place
+/// among the images, from this one.
+const ZOOM_FROM: f32 = 560.0;
+const COUNT_FROM: f32 = 440.0;
+/// The menu, from the window's corner: under its button, or in full screen.
+const MENU_W: f32 = 272.0;
+const MENU_AT: (f32, f32) = (6.0, 130.0);
+const MENU_FULL: f32 = 12.0;
+const SMALL: f32 = 24.0;
+const CLOSE: f32 = 26.0;
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let p = app.look;
+    let mut body = widget::row::with_capacity(3).push(stage_view(app)).height(Length::Fill);
+    if !app.fullscreen && app.props.open {
+        body = body.push(hairline(p.control.line, Length::Fixed(RULE), Length::Fill)).push(pane(app));
+    }
+    let body = widget::container(body).width(Length::Fill).height(Length::Fill);
+    let whole: Element<'_, Message> = if app.fullscreen {
+        body.into()
+    } else {
+        widget::column::with_children(vec![bar(app), window::page(body, false, &p)]).into()
+    };
+    let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(p.window.page, p.fg));
+    if app.menu_open {
+        cosmic::iced::widget::Stack::with_children(vec![whole.into(), menu_view(app)]).into()
+    } else {
+        whole.into()
+    }
+}
+
+fn framed(event: window::Event) -> Message {
+    match event {
+        window::Event::Lights(e) => Message::Lights(e),
+        window::Event::Menu => Message::WindowMenu,
+        window::Event::Drag => Message::Drag,
+        window::Event::Zoom => Message::ToggleMaximize,
+    }
+}
+
+/// Flat until the pointer is on it. `open`: what it opens is open. Without a
+/// message it is off.
+fn plain<'a>(content: Element<'a, Message>, size: (f32, f32), open: bool, message: Option<Message>, p: Palette) -> Element<'a, Message> {
+    let set = tokens::now();
+    let (radius, chosen) = (set.control.radius_small, p.control.chosen);
+    let ink = match (&message, open) {
+        (None, _) => p.off(p.fg, set.control.disabled),
+        (_, true) => accent_text(p.accent, p.dark),
+        _ => p.fg,
+    };
+    let style = move |fill: Option<Color>| widget::button::Style {
+        background: fill.map(Background::Color),
+        border_radius: radius.into(),
+        text_color: Some(ink),
+        icon_color: Some(ink),
+        ..Default::default()
+    };
+    let rest = open.then_some(chosen);
+    let content = widget::container(content).center(Length::Fill);
+    if message.is_none() {
+        // Its press is its own: it must not move the window.
+        let off = widget::container(content).width(size.0).height(size.1).class(cosmic::theme::Container::custom(move |_| {
+            widget::container::Style { text_color: Some(ink), icon_color: Some(ink), ..Default::default() }
+        }));
+        return widget::mouse_area(off).on_press(Message::Nop).into();
+    }
+    widget::button::custom(content)
+        .on_press_maybe(message)
+        .width(size.0)
+        .height(size.1)
+        .padding(0)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(rest)),
+            disabled: Box::new(move |_| style(rest)),
+            hovered: Box::new(move |_, _| style(Some(p.control.fill_2))),
+            pressed: Box::new(move |_, _| style(Some(p.control.fill))),
+        })
+        .into()
+}
+
+fn icon<'a>(of: Symbol, size: f32) -> Element<'a, Message> {
+    symbol(of, size, text::WEIGHT_ROW).into()
+}
+
+fn bar(app: &App) -> Element<'_, Message> {
+    let p = app.look;
+    let button = |of: Symbol, open: bool, message: Option<Message>| plain(icon(of, ICON), (ITEM, ITEM), open, message, p);
+    let (at, total) = (app.nav.index(), app.nav.images().len());
+    let has_image = app.viewport.image().is_some();
+
+    let turn = widget::row::with_children(vec![
+        button(sym::CHEVRON_LEFT, false, at.is_some_and(|i| i > 0).then_some(Message::Prev)),
+        button(sym::CHEVRON_RIGHT, false, at.is_some_and(|i| i + 1 < total).then_some(Message::Next)),
+    ])
+    .spacing(2);
+
+    let ink = if app.lights.active { p.fg } else { p.fg_subtle };
+    let name = text::emphasized(app.title(), Style::Body)
+        .wrapping(Wrapping::None)
+        .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)))
+        .class(cosmic::theme::Text::Color(ink));
+    let mut title = widget::row::with_capacity(2).push(name).spacing(8).align_y(Alignment::Center);
+    if let Some(i) = at
+        && total > 1
+        && shows(app.window.width, COUNT_FROM)
+    {
+        title = title.push(label(format!("{} / {total}", i + 1), label::Kind::Neutral, Palette { fg: p.fg_subtle, ..p }));
+    }
+
+    let mut bar = window::bar(app.lights, p, framed)
+        .maximized(app.core.window.is_maximized)
+        .start(turn)
+        .tabs(widget::container(title).center_x(Length::Fill).center_y(Length::Fill));
+    if shows(app.window.width, ZOOM_FROM) {
+        let percent = text::text(format!("{:.0}%", app.percent()), Style::Callout).font(text::tabular(Style::Callout.font()));
+        bar = bar.end(widget::row::with_children(vec![
+            button(sym::MINUS, false, has_image.then_some(Message::ZoomOut)),
+            plain(percent.wrapping(Wrapping::None).into(), (ZOOM_W, ITEM), false, has_image.then_some(Message::ZoomToggle), p),
+            button(sym::PLUS, false, has_image.then_some(Message::ZoomIn)),
+        ]));
+    }
+    bar.end(widget::row::with_children(vec![
+        button(sym::INFO_CIRCLE, app.props.open, Some(Message::Props(props::Message::Toggle))),
+        button(sym::ELLIPSIS, app.menu_open, Some(Message::MenuToggle)),
+    ]))
+    .view()
+}
+
+/// Whether what takes a window `from` this wide is shown (0: not known yet).
+fn shows(width: f32, from: f32) -> bool {
+    width <= 0.0 || width >= from
+}
+
+/// In full screen the image is on black, and what is said there is the dark
+/// theme's.
+fn on_stage(app: &App) -> Palette {
+    let p = app.look;
+    if app.fullscreen { Palette::new_with_blur(true, p.accent, 1.0, false) } else { p }
+}
+
+fn empty<'a>(title: String, says: &'a str, p: Palette) -> Element<'a, Message> {
+    let radius = tokens::now().sheet.card_radius;
+    let photo = widget::container(symbol(sym::PHOTO, 26.0, text::WEIGHT_BODY).class(cosmic::theme::Text::Color(p.fg_subtle)))
+        .center(56)
+        .class(cosmic::theme::Container::custom(move |_| widget::container::Style {
+            background: Some(Background::Color(p.control.fill)),
+            border: Border { radius: radius.into(), ..Default::default() },
+            ..Default::default()
+        }));
+    let words = widget::column::with_children(vec![
+        photo.into(),
+        text::emphasized(title, Style::Title3).class(cosmic::theme::Text::Color(p.fg)).align_x(Alignment::Center).into(),
+        text::text(says, Style::Callout).class(cosmic::theme::Text::Color(p.fg_subtle)).align_x(Alignment::Center).into(),
+    ]);
+    widget::container(words.spacing(10).align_x(Alignment::Center)).center(Length::Fill).padding(24).into()
+}
+
+fn stage_view(app: &App) -> Element<'_, Message> {
+    let p = on_stage(app);
+    // The canvas is always there, as in the other look: its bounds are known
+    // before the first image arrives.
+    let mut layers = vec![stage::view(&app.viewport, &app.canvas_cache).map(Message::Stage)];
+    if let Some(says) = &app.error {
+        let name = app.current().map(|path| crate::file_name(path)).unwrap_or_default();
+        layers.push(empty(format!("Could not open {name}"), says, p));
+    } else if app.nav.current().is_none() {
+        layers.push(empty("No image open".into(), "Open an image from Files to view it here", p));
+    }
+    if let Some((says, undo)) = app.actions.notice() {
+        let at = widget::container(notice(says, undo, app.look)).width(Length::Fill).height(Length::Fill);
+        layers.push(at.align_x(Alignment::Center).align_y(Alignment::End).padding(18).into());
+    }
+    let ground = if app.fullscreen { ViewerLook::from_palette(&p, true).stage_bg } else { p.window.page };
+    widget::container(cosmic::iced::widget::Stack::with_children(layers).width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .class(fill_color(ground, p.fg))
+        .into()
+}
+
+fn notice(says: &str, undo: bool, p: Palette) -> Element<'_, Message> {
+    let card = sheet::sheet(p, |p| {
+        let mut row = widget::row::with_capacity(3).push(text::text(says, Style::Row)).spacing(10).align_y(Alignment::Center);
+        if undo {
+            row = row.push(button::button("Undo", p).size(button::Size::Small).on_press(Message::Actions(actions::Message::Undo)));
+        }
+        row.push(plain(icon(sym::XMARK, 10.5), (SMALL, SMALL), false, Some(Message::Actions(actions::Message::Dismiss)), p))
+    })
+    .corners(tokens::now().sheet.card_radius)
+    .padding(Padding { top: 7.0, right: 8.0, bottom: 7.0, left: 16.0 });
+    // A press on it does not reach the image.
+    widget::mouse_area(card).on_press(Message::Nop).into()
+}
+
+fn menu_view(app: &App) -> Element<'_, Message> {
+    let has_image = app.viewport.image().is_some();
+    let animated = app.viewport.image().is_some_and(|i| i.frames.len() > 1);
+    let item = |label: &'static str, of: Symbol, key: &'static str, message: Message| {
+        let item = menu::item(label, message).icon(icon(of, ICON));
+        if key.is_empty() { item } else { item.key(key) }
+    };
+    let mut lines: Vec<menu::Line<'_, Message>> = Vec::new();
+    if has_image && !animated {
+        lines.push(item("Rotate Left", sym::ROTATE_LEFT, "Ctrl+Shift+R", Message::Rotate(false)).into());
+        lines.push(item("Rotate Right", sym::ROTATE_RIGHT, "Ctrl+R", Message::Rotate(true)).into());
+        lines.push(menu::separator());
+    }
+    if has_image {
+        lines.push(item("Copy Image", sym::DOC_ON_DOC, "Ctrl+C", Message::Actions(actions::Message::Copy)).into());
+        lines.push(item("Set as Wallpaper", sym::PHOTO_ON_RECTANGLE, "", Message::Actions(actions::Message::SetWallpaper)).into());
+        lines.push(item("Move to Trash", sym::TRASH, "Delete", Message::Actions(actions::Message::Trash)).closes().into());
+        lines.push(menu::separator());
+    }
+    let (screen, of) = if app.fullscreen {
+        ("Exit Full Screen", sym::ARROW_DOWN_RIGHT_AND_ARROW_UP_LEFT)
+    } else {
+        ("Full Screen", sym::ARROW_UP_LEFT_AND_ARROW_DOWN_RIGHT)
+    };
+    lines.push(item(screen, of, "F11", Message::Fullscreen).into());
+    lines.push(item("Properties", sym::INFO_CIRCLE, "Alt+Enter", Message::Props(props::Message::Toggle)).into());
+
+    // A press on the card stays there; anywhere else closes the menu.
+    let card = widget::mouse_area(menu::menu(lines, app.look).width(MENU_W)).on_press(Message::Nop);
+    let (top, right) = if app.fullscreen { (MENU_FULL, MENU_FULL) } else { (bar_h() + MENU_AT.0, MENU_AT.1) };
+    let at = widget::container(card).padding(Padding { top, right, ..Padding::ZERO }).width(Length::Fill).height(Length::Fill);
+    widget::mouse_area(at.align_x(Alignment::End)).on_press(Message::MenuClose).into()
+}
+
+fn pane(app: &App) -> Element<'_, Message> {
+    let p = app.look;
+    let head = widget::row::with_children(vec![
+        text::emphasized("Properties", Style::Title3).width(Length::Fill).into(),
+        plain(icon(sym::XMARK, 11.0), (CLOSE, CLOSE), false, Some(Message::Props(props::Message::Toggle)), p),
+    ])
+    .align_y(Alignment::Center);
+    let head = widget::container(head).padding(Padding { top: 12.0, right: 14.0, bottom: 8.0, left: 20.0 });
+    let dims = app.viewport.image().map(|i| (i.width, i.height));
+    let animated = app.viewport.image().is_some_and(|i| i.frames.len() > 1);
+    let body: Element<'_, Message> = match app.props.groups(dims, animated) {
+        Some(groups) => {
+            let groups = groups.into_iter().map(|(title, rows)| group(title, rows, p));
+            let groups = widget::column::with_children(groups.collect::<Vec<_>>()).spacing(16);
+            let groups = widget::container(groups).padding(Padding { top: 4.0, right: 14.0, bottom: 18.0, left: 14.0 });
+            lume_ui::scroll::thin(groups.width(Length::Fill)).class(cosmic::style::iced::Scrollable::Minimal).height(Length::Fill).into()
+        }
+        None if app.current().is_none() => {
+            let says = text::text("No image open", Style::Callout).class(cosmic::theme::Text::Color(p.fg_subtle));
+            widget::container(says).padding([4, 20]).height(Length::Fill).into()
+        }
+        None => widget::Space::new().width(Length::Fill).height(Length::Fill).into(),
+    };
+    widget::column::with_children(vec![head.into(), body]).width(props::PANE_WIDTH).height(Length::Fill).into()
+}
+
+/// What is known of the image, a name and a value to a row.
+fn group<'a>(title: &'static str, rows: Vec<(&'static str, String)>, p: Palette) -> Element<'a, Message> {
+    let set = tokens::now();
+    let of = p.on_card();
+    let mut column = widget::column::with_capacity(2 * rows.len());
+    for (i, (name, value)) in rows.into_iter().enumerate() {
+        if i > 0 {
+            column = column.push(hairline(p.control.line, Length::Fill, Length::Fixed(RULE)));
+        }
+        let words = widget::column::with_children(vec![
+            text::subheadline(name).class(cosmic::theme::Text::Color(of.fg_subtle)).into(),
+            text::text(value, Style::Callout).wrapping(Wrapping::WordOrGlyph).class(cosmic::theme::Text::Color(of.fg)).into(),
+        ]);
+        column = column.push(widget::container(words.spacing(2)).padding([8, 14]).width(Length::Fill));
+    }
+    let (t, c) = (&set.sheet, &p.sheet);
+    let shadow = |y: f32, blur: f32, color: Color| Shadow { color, offset: Vector::new(0.0, y), blur_radius: blur };
+    let plate = Relief {
+        wire: p.control.line,
+        shadows: [
+            shadow(t.card_shadow_y, t.card_shadow_blur, c.card_shadow),
+            shadow(t.card_contact_y, t.card_contact_blur, c.card_contact),
+        ],
+        ..button::raised(set, &p, [c.card_solid; 2])
+    };
+    let title = text::emphasized(title, Style::Footnote).class(cosmic::theme::Text::Color(p.fg_subtle));
+    widget::column::with_children(vec![
+        widget::container(title).padding(set.group.title_pad).into(),
+        relief(column, plate, set.group.radius).into(),
+    ])
+    .spacing(set.group.title_gap)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bar at the window's least width: everything but the title fits,
+    /// and the title keeps some room.
+    #[test]
+    fn the_bar_fits_every_width_down_to_the_least() {
+        let t = &lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set.window;
+        let fixed = |w: f32| {
+            let zoom = if shows(w, ZOOM_FROM) { 2.0 * ITEM + ZOOM_W + t.gap } else { 0.0 };
+            2.0 * t.pad_x + 4.0 * t.button + 2.0 * ITEM + 2.0 + 2.0 * ITEM + 4.0 * t.gap + zoom
+        };
+        for w in [crate::view::MIN_WIDTH, COUNT_FROM - 1.0, COUNT_FROM, ZOOM_FROM - 1.0, ZOOM_FROM, 1100.0] {
+            let left = w - fixed(w);
+            // The place takes about 60 with its gap.
+            let name = if shows(w, COUNT_FROM) { left - 60.0 } else { left };
+            assert!(name >= 24.0, "at {w}: {name} for the name");
+        }
+    }
+}

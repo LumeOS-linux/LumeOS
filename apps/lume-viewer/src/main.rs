@@ -16,6 +16,7 @@
 
 mod actions;
 mod dbus;
+mod nevoa;
 mod props;
 mod stage;
 mod view;
@@ -802,7 +803,7 @@ fn window_size(event: &window::Event) -> Option<Size> {
 fn stage_room(window: Size, fullscreen: bool, props_open: bool) -> Size {
     let mut stage = window;
     if !fullscreen {
-        stage.height -= view::STRIP_H + 1.0;
+        stage.height -= if nevoa::on() { nevoa::bar_h() } else { view::STRIP_H + 1.0 };
         if props_open {
             stage.width -= props::PANE_WIDTH + 1.0;
         }
@@ -828,8 +829,9 @@ mod tests {
     #[test]
     fn the_stage_is_the_window_less_the_strip_and_the_pane() {
         let w = Size::new(1100.0, 760.0);
-        assert_eq!(stage_room(w, false, false), Size::new(1100.0, 760.0 - 53.0));
-        assert_eq!(stage_room(w, false, true), Size::new(1100.0 - props::PANE_WIDTH - 1.0, 760.0 - 53.0));
+        let bar = if nevoa::on() { nevoa::bar_h() } else { 53.0 };
+        assert_eq!(stage_room(w, false, false), Size::new(1100.0, 760.0 - bar));
+        assert_eq!(stage_room(w, false, true), Size::new(1100.0 - props::PANE_WIDTH - 1.0, 760.0 - bar));
         // Full screen: no strip, and the pane is not shown there.
         assert_eq!(stage_room(w, true, true), w);
         assert_eq!(stage_room(w, true, false), w);
