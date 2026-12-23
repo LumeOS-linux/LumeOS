@@ -272,9 +272,19 @@ impl<'a, Message, Theme, R> Framed<'a, Message, Theme, R> {
     /// dark), inside the line instead of the rim: a card of the popups'
     /// material (approved 21/12, `#bordas`). The line keeps to its pixel.
     /// None: the rim, as without the material.
+    ///
+    /// The frame of `hoje`: `nevoa` draws a card with [`crate::shell::sheet`],
+    /// and asked for here it stops a test, and a program has the line alone.
     #[must_use]
-    pub fn lens(mut self, tone: impl Into<Option<f32>>) -> Self {
-        self.lens = tone.into();
+    pub fn lens(self, tone: impl Into<Option<f32>>) -> Self {
+        let tone = tone.into();
+        let old = tone.is_some() && crate::tokens::now().nevoa();
+        debug_assert!(!old, "a card of today's frame in the new look: draw it with lume_ui::shell::sheet");
+        self.lit(if old { None } else { tone })
+    }
+
+    fn lit(mut self, tone: Option<f32>) -> Self {
+        self.lens = tone;
         self
     }
 
@@ -784,6 +794,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn in_nevoa_nobody_draws_the_frame_of_today() {
+        let card = |tone: Option<f32>| {
+            std::panic::catch_unwind(move || {
+                let content: cosmic::Element<'_, ()> = cosmic::widget::Space::new().into();
+                framed(content, Color::WHITE, 24.0, FrameColors::line(Color::BLACK), Shadow::default()).lens(tone).lens
+            })
+        };
+        assert_eq!(card(Some(1.0)).ok(), (!crate::tokens::now().nevoa()).then_some(Some(1.0)));
+        assert_eq!(card(None).ok(), Some(None));
+    }
+
     /// On the popups' material: the line, one physical pixel, and inside it
     /// the lens's light instead of the rim, in the frame's layer.
     #[test]
@@ -796,7 +818,7 @@ mod tests {
             let px = 1.0 / scale;
             for tone in [0.0, 0.4, 1.0] {
                 let mut framed: cosmic::iced::Element<'_, (), (), Recorder> =
-                    Framed::new(cosmic::iced::Element::new(Filler), bg, 36.0, colors, Shadow::default()).lens(tone).into();
+                    Framed::new(cosmic::iced::Element::new(Filler), bg, 36.0, colors, Shadow::default()).lit(tone).into();
                 let mut r = Recorder::default();
                 let mut tree = Tree::new(&framed);
                 let node = framed.as_widget_mut().layout(&mut tree, &r, &layout::Limits::new(Size::ZERO, size));
