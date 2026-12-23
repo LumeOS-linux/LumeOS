@@ -2215,6 +2215,7 @@ impl Registry {
 
     fn close_one(&mut self, name: &str) -> Task<Message> {
         let Some(s) = self.slot_mut(name) else { return Task::none() };
+        let hold = s.host_mut().hold.take();
         if s.host().reveal.is_none() {
             return Task::none();
         }
@@ -2224,7 +2225,6 @@ impl Registry {
         s.host_mut().reveal = None;
         s.host_mut().quiet = false;
         let name = s.name();
-        let hold = s.host_mut().hold.take();
         if hold.is_some() && s.host().popover_anim.is_none() {
             let host = s.host_mut();
             host.popover_anim = Some(PopoverAnim::open(compositor_moves(), 0, 0, host.popover_gen));

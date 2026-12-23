@@ -1498,7 +1498,7 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
         let (ix, iy) = (((w - iw) / 2.0).round(), ((h - ih) / 2.0).round());
         let boxed = (radius - ix.max(iy)).max(0.0);
         let r = if super::kit::nevoa() { window_corner(boxed, iw, e.width) } else { boxed };
-        stack([
+        let mut layers = vec![
             base.into(),
             pin(image(t.handle.clone())
                 .width(iw)
@@ -1509,8 +1509,17 @@ impl<'a> Host<'a, Msg> for BarHost<'a, '_> {
             .x(ix)
             .y(iy)
             .into(),
-        ])
-        .into()
+        ];
+        if pic.line.a > 0.0 {
+            // Not fainter with a far or a minimized window: there it is all
+            // that tells a white one from the card.
+            let line = Color { a: pic.line.a * landed, ..pic.line };
+            let edge = container(widget::Space::new().width(iw).height(ih)).class(cosmic::style::Container::Custom(Box::new(move |_| {
+                container::Style { border: Border { radius: r.into(), width: 1.0, color: line }, ..Default::default() }
+            })));
+            layers.push(pin(edge).x(ix).y(iy).into());
+        }
+        stack(layers).into()
     }
 
     fn stack(&self, layers: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
