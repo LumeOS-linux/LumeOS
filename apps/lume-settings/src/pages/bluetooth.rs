@@ -223,6 +223,16 @@ fn device_glyph(icon: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn sample_known(name: &str, n: u8, connected: bool, battery: Option<u8>) -> Known {
+    Known { mac: format!("00:11:22:33:44:{n:02}"), name: name.into(), icon: "input-keyboard".into(), paired: true, connected, battery: battery.map(Into::into), charging: false, rssi: None }
+}
+
+#[cfg(test)]
+pub(crate) fn sample_adapter() -> AdapterInfo {
+    AdapterInfo { powered: true, ..AdapterInfo::default() }
+}
+
 fn mono_font(weight: Weight) -> Font {
     Font { family: Family::Monospace, weight, ..cosmic::font::default() }
 }

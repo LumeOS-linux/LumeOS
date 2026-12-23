@@ -1661,3 +1661,48 @@ fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
     assert_eq!(b.app.update(Message::SelectShown(window::Id::unique())).units(), 0, "another window");
     assert_eq!(b.app.update(Message::SelectShown(popup)).units(), 1, "the list's");
 }
+
+/// Every page whole, at the least width, with the looser rows.
+#[test]
+#[ignore = "photos"]
+fn looser_rows_photos() {
+    use lume_settings_core::wifi::{ActiveConnection, SavedNetwork, WifiNetwork, WifiSnapshot};
+    let out = "/tmp/lume-settings-folhas";
+    let _ = std::fs::remove_dir_all(out);
+    std::fs::create_dir_all(out).unwrap();
+    for (rows, tuning) in [
+        ("antes", "[tokens]\nvisual = \"nevoa\"\npalette.window.page.light = \"white\"\npalette.sheet.solid.light = \"white\"\n"),
+        ("folga", "[tokens]\nvisual = \"nevoa\"\npalette.window.page.light = \"white\"\npalette.sheet.solid.light = \"white\"\ngroup.row_pad = [12.0, 18.0]\ngroup.row_min_h = 48.0\ngroup.title_gap = 8.0\n"),
+    ] {
+        lume_tokens::install(lume_tokens::live::tried(tuning).unwrap().set);
+        for letter in [13, 18] {
+            lume_ui::text::set_scale(letter as f32 / 13.0);
+            for info in crate::sections::ALL {
+                let mut b = Bench::with_look(info.section, false);
+                b.size = Size::new(900.0, 2400.0);
+                b.app.ctx.look = Look::new(false, Color::from_rgb8(0x00, 0x6E, 0xCE));
+                match info.section {
+                    Section::Wifi => {
+                        let net = |ssid: &str, signal, in_use| WifiNetwork { ssid: ssid.into(), signal, security: "WPA2".into(), in_use };
+                        let snap = WifiSnapshot {
+                            radio_enabled: Some(true),
+                            available: Some(vec![net("Home", 90, true), net("Coffee Shop Guest", 60, false), net("Library Reading Room 5 GHz", 40, false)]),
+                            saved: Some(vec![SavedNetwork { name: "Home".into(), autoconnect: true }, SavedNetwork { name: "Office Floor Two".into(), autoconnect: false }]),
+                            active: Some(ActiveConnection { ssid: "Home".into(), ip: "192.0.2.10/24".into(), gateway: "192.0.2.1".into(), dns: "192.0.2.1".into(), security: "wpa-psk".into() }),
+                        };
+                        let _ = b.app.update(Message::Page(PageMsg::Wifi(pages::wifi::Msg::Snapshot(Box::new(snap)))));
+                    }
+                    Section::Bluetooth => {
+                        let known = |name: &str, n: u8, on, battery| pages::bluetooth::sample_known(name, n, on, battery);
+                        let _ = b.app.update(Message::Page(PageMsg::Bluetooth(pages::bluetooth::Msg::Adapter(pages::bluetooth::sample_adapter()))));
+                        let all = vec![known("Travel Keyboard", 1, true, Some(80)), known("Living Room Headphones", 2, false, None)];
+                        let _ = b.app.update(Message::Page(PageMsg::Bluetooth(pages::bluetooth::Msg::Devices(all))));
+                    }
+                    other => populate_for_pixel_check(&mut b, other),
+                }
+                std::fs::write(format!("{out}/{}-{rows}-{letter}.rgba", info.id), b.screenshot()).unwrap();
+            }
+        }
+    }
+    lume_ui::text::set_scale(1.0);
+}
