@@ -63,6 +63,11 @@ pub(crate) enum Unread {
 /// The ones the new look leaves out on lume-comp. The day it reads one, that
 /// one comes off this list and its control is back; what is stored is never
 /// touched.
+///
+/// Two of `Focus` were not seen idle in a running lume-comp: "Default window
+/// mode" and "Keep focus with popovers". They are here because lume-comp does
+/// not read `hypr_focus` (checked in its ee531ac4 and in its main dc1e29cb),
+/// and must come off this list if one day it does.
 pub(crate) const UNREAD: &[Unread] =
     &[Unread::Focus, Unread::NumLock, Unread::WorkspaceMotion, Unread::PopupMotion, Unread::GenieMesh];
 
@@ -1587,6 +1592,40 @@ mod tests {
             assert!(!shows(control, true, true), "{control:?}");
             assert!(shows(control, false, true) && shows(control, true, false) && shows(control, false, false), "{control:?}");
         }
+    }
+
+    /// What is left out, with values no control could give, after the pages
+    /// open and their other controls change (Motion has its own test).
+    #[test]
+    fn the_pages_leave_what_is_stored_of_the_ones_left_out() {
+        use crate::pages::{PageScroll, keyboard, mouse};
+        use lume_settings_core::store::Store;
+
+        let file = std::env::temp_dir().join(format!("lume-settings-left-out-{}.json", std::process::id()));
+        let stored = json!({
+            "hypr_focus": {"hover_focus": true, "hover_delay_ms": 7777, "default_floating": false, "mine": 0.23},
+            "hypr_input": {"numlockByDefault": true, "repeatRate": 30, "leftHanded": false},
+        });
+        std::fs::write(&file, stored.to_string()).unwrap();
+        let look = Look::new(true, Color::from_rgb8(0x25, 0x63, 0xEB));
+        let mut ctx = Ctx { store: Store::open(&file), look, goto: None, page_scroll: PageScroll::default() };
+
+        // the tasks (what the compositor is told) are not run
+        let (mut windows, _) = Page::new(&ctx);
+        let _ = windows.update(Msg::SsdEnabled(false), &mut ctx);
+        let _ = windows.update(Msg::Persist(windows.persist_gen), &mut ctx);
+        let (mut keys, _) = keyboard::Page::new(&ctx);
+        let _ = keys.update(keyboard::Msg::RepeatRate(41.0), &mut ctx);
+        let (mut pointer, _) = mouse::Page::new(&ctx);
+        let _ = pointer.update(mouse::Msg::LeftHanded(true), &mut ctx);
+
+        let after = Store::open(&file);
+        assert_eq!(after.get("hypr_decorations").unwrap()["ssdEnabled"], false);
+        let input = after.get("hypr_input").unwrap();
+        assert_eq!((&input["repeatRate"], &input["leftHanded"]), (&json!(41), &json!(true)));
+        assert_eq!(input["numlockByDefault"], true);
+        assert_eq!(after.get("hypr_focus"), stored.get("hypr_focus"));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

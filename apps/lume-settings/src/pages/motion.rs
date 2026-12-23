@@ -38,11 +38,13 @@ use lume_settings_core::hypr_studio::{
     BezierAnim, CURVE_PRESETS, FocusConfig, MinimizeStyle, MotionConfig, MotionPreset, STYLES,
     ShortcutOverrides, cubic_bezier, eval_spring, save_lume_motion_config, write_gui_overrides,
 };
+use lume_settings_core::store::Store;
 use lume_shell_core::hypr;
 use lume_ui::shell::button::{Kind, Size as ButtonSize, button};
 use lume_ui::text::Style as TextStyle;
 use lume_ui::tokens;
 use lume_shell_core::monitors::lume_wm;
+use serde_json::Value;
 
 use super::Ctx;
 use super::decorations::{Unread, shown};
@@ -111,6 +113,9 @@ impl Scene {
         }
     }
 }
+
+/// Where `MotionConfig` is in settings.json.
+const MOTION_KEY: &str = "hypr_motion";
 
 /// Local copy-safe preset identifier mapped to `MotionPreset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +254,55 @@ fn bezier_matches(a: &BezierAnim, b: &BezierAnim) -> bool {
         && approx_eq(a.pts[3], b.pts[3], 0.02)
 }
 
+/// `next` with what the page does not show as it was in `cfg`.
+fn with_hidden_of(cfg: &MotionConfig, mut next: MotionConfig, shown: impl Fn(Unread) -> bool) -> MotionConfig {
+    if !shown(Unread::WorkspaceMotion) {
+        next.workspace = cfg.workspace.clone();
+    }
+    if !shown(Unread::PopupMotion) {
+        next.popup = cfg.popup.clone();
+    }
+    if !shown(Unread::GenieMesh) {
+        next.genie.grid = cfg.genie.grid;
+    }
+    next
+}
+
+/// Puts back in `next` what `stored` has (or has not) of a control the page
+/// does not show: reading it clamps and rounds, and nobody changed it here.
+fn keep_hidden(stored: &Value, next: &mut Value, shown: impl Fn(Unread) -> bool) {
+    let put = |was: Option<&Value>, now: &mut Value, key: &str| {
+        let Some(now) = now.as_object_mut() else { return };
+        match was {
+            Some(was) => now.insert(key.to_string(), was.clone()),
+            None => now.remove(key),
+        };
+    };
+    if !shown(Unread::WorkspaceMotion) {
+        put(stored.get("workspace"), next, "workspace");
+    }
+    if !shown(Unread::PopupMotion) {
+        put(stored.get("popup"), next, "popup");
+    }
+    if !shown(Unread::GenieMesh) {
+        put(stored.get("genie").and_then(|g| g.get("grid")), &mut next["genie"], "grid");
+    }
+}
+
+/// Stores `cfg`, what the page does not show left as it is in the file.
+fn save(cfg: &MotionConfig, store: &mut Store, shown: impl Fn(Unread) -> bool) {
+    let done = store.write_with(|all| {
+        let mut next = cfg.to_json();
+        keep_hidden(all.get(MOTION_KEY).unwrap_or(&Value::Null), &mut next, shown);
+        all.insert(MOTION_KEY.to_string(), next);
+    });
+    if let Err(e) = done {
+        log::warn!("settings.json {MOTION_KEY}: {e}");
+    }
+}
+
 fn config_matches_preset(cfg: &MotionConfig, preset: PresetId) -> bool {
-    let target = MotionConfig::from_preset(preset.to_preset());
+    let target = with_hidden_of(cfg, MotionConfig::from_preset(preset.to_preset()), shown);
     if !target.enabled {
         return !cfg.enabled;
     }
@@ -376,7 +428,7 @@ impl Page {
     /// and applies live to the active compositor.
     fn commit_now(&mut self, ctx: &mut Ctx) -> Task<Msg> {
         self.apply_gen = self.apply_gen.wrapping_add(1);
-        self.cfg.save(&mut ctx.store);
+        save(&self.cfg, &mut ctx.store, shown);
         if let Err(e) = save_lume_motion_config(&self.cfg) {
             log::warn!("save_lume_motion_config failed: {e}");
         }
@@ -497,7 +549,7 @@ impl Page {
                 }
             }
             Msg::ApplyPreset(preset) => {
-                self.cfg = MotionConfig::from_preset(preset.to_preset());
+                self.cfg = with_hidden_of(&self.cfg, MotionConfig::from_preset(preset.to_preset()), shown);
                 self.replay();
                 return self.commit_now(ctx);
             }
@@ -2830,6 +2882,43 @@ mod tests {
             assert!(STYLES.contains(style));
             assert_eq!(effect_of(style), i);
         }
+    }
+
+    /// Values no control of the page could give, and digits an `f32` would lose.
+    #[test]
+    fn what_the_page_leaves_out_is_stored_as_it_was() {
+        let file = std::env::temp_dir().join(format!("lume-settings-motion-kept-{}.json", std::process::id()));
+        let motion = serde_json::json!({
+            "enabled": true,
+            "workspace": {"style": "slidevert", "dur_ms": 3333, "pts": [0.23, 7.0, 0.32, 1.0], "note": "mine"},
+            "genie": {"style": "genie", "duration_ms": 300, "curve": 0.95, "grid": 64},
+        });
+        std::fs::write(&file, serde_json::json!({ MOTION_KEY: motion, "other": 0.23 }).to_string()).unwrap();
+        let mut store = Store::open(&file);
+        let hidden = |control| !super::super::decorations::UNREAD.contains(&control);
+
+        let mut cfg = MotionConfig::load(&store);
+        cfg.open.dur_ms = 240;
+        cfg.genie.duration_ms = 200;
+        save(&cfg, &mut store, hidden);
+        // a set of the page is only of what it shows
+        let set = with_hidden_of(&cfg, MotionConfig::from_preset(MotionPreset::Elastic), hidden);
+        assert_eq!((&set.workspace, &set.popup, set.genie.grid), (&cfg.workspace, &cfg.popup, cfg.genie.grid));
+        assert_ne!(set.open, cfg.open);
+        save(&set, &mut store, hidden);
+
+        let after = Store::open(&file);
+        let kept = after.get(MOTION_KEY).unwrap();
+        assert_eq!(kept["workspace"], motion["workspace"]);
+        assert_eq!(kept.get("popup"), None);
+        assert_eq!(kept["genie"]["grid"], 64);
+        assert_eq!(after.get("other").unwrap(), 0.23);
+        assert_eq!(MotionConfig::load(&after).open, set.open);
+
+        // all of it shown: all of it written, as before
+        save(&set, &mut store, |_| true);
+        assert_eq!(store.get(MOTION_KEY), Some(&set.to_json()));
+        let _ = std::fs::remove_file(&file);
     }
 
     /// Before, the dot was kept by the playhead's place alone: at rest
