@@ -38,6 +38,7 @@ bad()  { printf '  \033[31mNO\033[0m    %s\n' "$*"; BAD=$((BAD + 1)); }
 die()  { printf '\033[31mStopped:\033[0m %s\n' "$*" >&2; exit 1; }
 BAD=0
 TMPS=()       # directories to remove at the end
+HALF_DONE=70  # the exit code when not even undoing it worked; install.sh knows it
 CHANGING=0    # 1 from the first change of an installation to its last
 
 # Whatever ends the script early comes through here: a command that failed
@@ -53,7 +54,7 @@ finish() {
         (( rc )) || rc=1
         printf '\033[31mStopped:\033[0m the installation failed (the reason is above). Putting everything back...\n' >&2
         if rollback; then echo "Everything was put back: the login screen is the old one, as before." >&2
-        else echo "NOT everything was put back, see above. Do not restart before asking for help." >&2; fi
+        else echo "NOT everything was put back, see above. Do not restart before asking for help." >&2; rc=$HALF_DONE; fi
     fi
     exit "$rc"
 }
