@@ -202,7 +202,7 @@ impl App {
     }
 
     fn paused(&self) -> bool {
-        self.media.as_ref().is_none_or(|m| m.video.paused() || m.video.eos())
+        self.media.as_ref().is_none_or(|m| m.paused() || m.video.eos())
     }
 
     fn has_video(&self) -> bool {
@@ -292,7 +292,7 @@ impl App {
             if !paused && media.video.eos() {
                 media.seek(0.0, false);
             }
-            media.video.set_paused(paused);
+            media.set_paused(paused);
         }
         self.publish();
     }
@@ -581,6 +581,9 @@ impl App {
                     return self.load();
                 } else {
                     // The last frame stays, paused (Celluloid).
+                    if let Some(media) = &mut self.media {
+                        media.set_paused(true);
+                    }
                     self.publish();
                     return self.show_controls();
                 }
@@ -619,8 +622,8 @@ impl App {
                 self.preview.exit();
                 if let Some(media) = &mut self.media {
                     if !self.dragging {
-                        self.paused_on_scrub = media.video.paused();
-                        media.video.set_paused(true);
+                        self.paused_on_scrub = media.paused();
+                        media.set_paused(true);
                     }
                     self.dragging = true;
                     self.position = secs;
@@ -708,7 +711,7 @@ impl App {
                 if self.menu.is_some() {
                     self.preview.exit();
                 }
-                return self.show_controls();
+                return Task::batch([self.show_controls(), nevoa::show_chosen(self)]);
             }
             Message::PointerMoved(x) => {
                 self.cursor_x = x;

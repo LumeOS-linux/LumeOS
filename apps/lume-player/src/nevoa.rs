@@ -7,8 +7,10 @@
 
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::gradient::Linear;
+use cosmic::iced::widget::scrollable::{self, RelativeOffset};
 use cosmic::iced::widget::text::Wrapping;
 use cosmic::iced::{Alignment, Background, Border, Color, ContentFit, Gradient, Length, Padding, Radians, Shadow, Vector};
+use cosmic::app::Task;
 use cosmic::{Element, widget};
 use lume_ui::palette::{Palette, atop};
 use lume_ui::relief::{Relief, relief};
@@ -16,7 +18,9 @@ use lume_ui::shell::slider::tahoe;
 use lume_ui::shell::{button, menu, sheet, window};
 use lume_ui::text::{self, Style};
 use lume_ui::{sidebar, tokens};
+use std::sync::LazyLock;
 
+use crate::media::Media;
 use crate::queue::Repeat;
 use crate::view::{SPEEDS, black, clock, fill, trim};
 use crate::{App, Menu, Message, VOLUME_MAX, preview};
@@ -206,7 +210,7 @@ fn time<'a>(secs: f64, style: Style) -> Element<'a, Message> {
 
 /// The seek bar between what has played and the whole. Over a picture it
 /// tells where the pointer is, for the preview.
-fn seek<'a>(app: &App, p: Palette) -> Element<'a, Message> {
+fn seek<'a>(app: &App, with_whole: bool, p: Palette) -> Element<'a, Message> {
     let whole = app.duration.max(0.0);
     let at = app.position.min(whole);
     let slider = move || {
@@ -227,7 +231,11 @@ fn seek<'a>(app: &App, p: Palette) -> Element<'a, Message> {
     } else {
         slider().into()
     };
-    widget::row::with_children(vec![time(app.position, Style::Callout), slider, time(whole, Style::Callout)])
+    let mut row = vec![time(app.position, Style::Callout), slider];
+    if with_whole {
+        row.push(time(whole, Style::Callout));
+    }
+    widget::row::with_children(row)
         .spacing(SEEK_GAP)
         .width(Length::Fill)
         .align_y(Alignment::Center)
@@ -267,6 +275,8 @@ struct Room {
     volume: bool,
     speed: bool,
     tracks: bool,
+    /// How long the whole of it is, after the seek bar.
+    whole: bool,
 }
 
 const BAR_PAD: f32 = 10.0;
@@ -276,6 +286,9 @@ const VOLUME_GAP: f32 = 6.0;
 const SPEED_PAD: f32 = 9.0;
 /// The seek bar is not shorter than this while there is something to leave out.
 const SEEK_LEAST: f32 = 96.0;
+/// With nothing else to leave out, one shorter than this takes the place of
+/// the whole's time.
+const SEEK_USABLE: f32 = 40.0;
 
 impl Room {
     /// In a window `width` wide, with `several` files, the times and the
@@ -293,7 +306,9 @@ impl Room {
         let tracks = tracks && takes(ITEM);
         let speed = takes(speed + 2.0 * SPEED_PAD);
         let volume = takes(VOLUME_W + VOLUME_GAP);
-        Room { volume, speed, tracks }
+        // The seek bar with all of that left out.
+        let alone = bar - buttons * (ITEM + GAP) - seek + SEEK_LEAST;
+        Room { volume, speed, tracks, whole: alone >= SEEK_USABLE }
     }
 }
 
@@ -314,7 +329,7 @@ fn controls(app: &App, width: f32) -> Element<'_, Message> {
         if several {
             row = row.push(item(glyph::NEXT, 16, false, Message::Next));
         }
-        row = row.push(widget::container(seek(app, p)).padding([0.0, BAR_PAD]));
+        row = row.push(widget::container(seek(app, room.whole, p)).padding([0.0, BAR_PAD]));
         row = row.push(item(volume_glyph(app.volume, app.muted), 16, false, Message::ToggleMute));
         if room.volume {
             row = row.push(widget::container(volume(app, VOLUME_W, p)).padding(Padding { left: VOLUME_GAP, ..Padding::ZERO }));
@@ -387,7 +402,7 @@ fn menu_layer(app: &App, of: Menu) -> Element<'_, Message> {
         let menu = menu::menu(lines(app, of), p).width(MENU_W);
         // A film with many subtitles: its menu scrolls in the room there is.
         let room = size.height - OVER_CONTROLS - MARGIN;
-        let menu = if menu.height() > room { menu.scroll((room - 2.0 * tokens::now().menu.card_pad).max(0.0)) } else { menu };
+        let menu = if menu.height() > room { menu.scroll_id(MENU_SCROLL.clone()).scroll((room - 2.0 * tokens::now().menu.card_pad).max(0.0)) } else { menu };
         widget::container(menu)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -399,6 +414,36 @@ fn menu_layer(app: &App, of: Menu) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+static MENU_SCROLL: LazyLock<widget::Id> = LazyLock::new(widget::Id::unique);
+
+/// Brings the subtitle that is on into the view of its menu, just opened.
+pub fn show_chosen(app: &App) -> Task<Message> {
+    if !on() || app.menu != Some(Menu::Tracks) {
+        return Task::none();
+    }
+    let Some(chosen) = app.media.as_ref().and_then(chosen_line) else { return Task::none() };
+    let menu = menu::menu(lines(app, Menu::Tracks), app.look);
+    let y = |line| menu.line_y(line) - menu.line_y(0);
+    scrollable::snap_to(MENU_SCROLL.clone(), RelativeOffset { x: None, y: Some(share(y(chosen), y(chosen + 1), y(usize::MAX))) })
+}
+
+/// The line of the menu of tracks the subtitle that is on has, as [`lines`]
+/// puts them.
+fn chosen_line(media: &Media) -> Option<usize> {
+    let at = media.text.iter().position(|t| Some(t.id) == media.current_text)?;
+    // «Audio», its tracks and a separator; «Subtitles» and «Off».
+    let audio = if media.audio.len() > 1 { media.audio.len() + 2 } else { 0 };
+    Some(audio + 2 + at)
+}
+
+/// How far to scroll lines `all` tall for one from `top` to `bottom` to be in
+/// view, whatever the height they are seen in: the first is at the top, the
+/// last at the bottom, and the others in between.
+fn share(top: f32, bottom: f32, all: f32) -> f32 {
+    let rest = all - (bottom - top);
+    if rest > 0.0 { (top / rest).clamp(0.0, 1.0) } else { 0.0 }
 }
 
 fn lines<'a>(app: &App, of: Menu) -> Vec<menu::Line<'a, Message>> {
@@ -480,7 +525,7 @@ fn player_pane(app: &App) -> Element<'_, Message> {
     let column = column
         .push(cover(app))
         .push(names(app))
-        .push(widget::container(seek(app, p)).padding([0, 10]))
+        .push(widget::container(seek(app, true, p)).padding([0, 10]))
         .push(transport(app))
         .push(volume.spacing(6).align_y(Alignment::Center));
     let column = widget::container(column).padding([20, 24]).max_width(PLAYER_MAX_W);
@@ -649,19 +694,35 @@ mod tests {
         let (time, speed) = (44.0, 34.0);
         let at = |w: f32| Room::new(w, true, time, speed, true);
         let order = |r: Room| usize::from(r.tracks) + usize::from(r.speed) + usize::from(r.volume);
-        assert_eq!(at(1024.0), Room { volume: true, speed: true, tracks: true });
-        assert_eq!(at(540.0), Room { volume: false, speed: true, tracks: true });
-        assert_eq!(at(360.0), Room { volume: false, speed: false, tracks: false });
+        assert_eq!(at(1024.0), Room { volume: true, speed: true, tracks: true, whole: true });
+        assert_eq!(at(540.0), Room { volume: false, speed: true, tracks: true, whole: true });
+        assert_eq!(at(360.0), Room { volume: false, speed: false, tracks: false, whole: false });
         for w in 360..1024 {
             let r = at(w as f32);
             assert!(order(r) <= order(at((w + 1) as f32)), "{w}");
             assert!((!r.volume || r.speed) && (!r.speed || r.tracks), "{w}: {r:?}");
         }
-        // What is always there fits the least window, with some seek bar.
+        // The time of the whole goes last, and only for a film of an hour:
+        // the seek bar left can be used.
         let bar = 360.0 - 2.0 * MARGIN - 2.0 * BAR_PAD;
-        assert!(bar - 5.0 * (ITEM + GAP) - 2.0 * (time + SEEK_GAP) - 2.0 * BAR_PAD >= 16.0);
+        assert!(bar - 5.0 * (ITEM + GAP) - (time + SEEK_GAP) - 2.0 * BAR_PAD >= SEEK_USABLE);
+        assert!(Room::new(360.0, true, 28.0, 18.0, true).whole);
         // A single file has no tracks and no neighbours: the volume stays longer.
         assert!(Room::new(520.0, false, 28.0, 18.0, false).volume);
+    }
+
+    /// Whatever its place and the height the lines are seen in.
+    #[test]
+    fn the_subtitle_that_is_on_is_in_view() {
+        let (line, header, all) = (27.0, 24.0, 24.0 + 30.0 * 27.0);
+        for seen in [60.0, 200.0, 500.0] {
+            for i in 0..30 {
+                let top = header + line * i as f32;
+                let scrolled = share(top, top + line, all) * (all - seen);
+                assert!(scrolled <= top + 0.01 && top + line <= scrolled + seen + 0.01, "{i} in {seen}");
+            }
+        }
+        assert_eq!(share(0.0, 27.0, 27.0), 0.0);
     }
 
     #[test]

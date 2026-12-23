@@ -15,6 +15,9 @@ const GST_PLAY_FLAG_VIDEO: i32 = 1 << 0;
 const GST_PLAY_FLAG_AUDIO: i32 = 1 << 1;
 const GST_PLAY_FLAG_TEXT: i32 = 1 << 2;
 
+/// The system's sans serif, at the size subtitles have for the picture's.
+const SUBTITLE_FONT: &str = "Sans";
+
 /// An audio or subtitle stream of the file, as playbin numbers them.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -29,6 +32,9 @@ pub struct Media {
     pub current_audio: i32,
     /// `None`: subtitles off.
     pub current_text: Option<i32>,
+    /// What was asked for, not what the pipeline is in: it takes a while to
+    /// get there, longer after a seek, and says the old state until then.
+    paused: bool,
 }
 
 impl Media {
@@ -45,7 +51,9 @@ impl Media {
             text: Vec::new(),
             current_audio: 0,
             current_text: None,
+            paused: false,
         };
+        media.video.pipeline().set_property("subtitle-font-desc", SUBTITLE_FONT);
         media.read_tracks();
         media.set_volume(volume);
         media.video.set_muted(muted);
@@ -118,27 +126,34 @@ impl Media {
         }
     }
 
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.video.set_paused(paused);
+    }
+
+    // Playbin changes the track a while after it is told to, and until then
+    // gives the one before: what is chosen is what was asked for.
     pub fn set_audio(&mut self, id: i32) {
-        let pipeline = self.video.pipeline();
-        pipeline.set_property("current-audio", id);
-        self.current_audio = pipeline.property("current-audio");
+        self.video.pipeline().set_property("current-audio", id);
+        self.current_audio = id;
     }
 
     pub fn set_text(&mut self, id: Option<i32>) {
         if let Some(id) = id {
-            let pipeline = self.video.pipeline();
-            pipeline.set_property("current-text", id);
-            self.current_text = Some(pipeline.property("current-text"));
-        } else {
-            self.current_text = None;
+            self.video.pipeline().set_property("current-text", id);
         }
+        self.current_text = id;
         self.update_flags();
     }
 
     /// One frame forward (paused), as mpv's `.`.
     pub fn step_forward(&mut self) {
         if self.has_video() {
-            self.video.set_paused(true);
+            self.set_paused(true);
             self.video.pipeline().send_event(gst::event::Step::new(gst::format::Buffers::from_u64(1), 1.0, true, false));
         }
     }
@@ -146,7 +161,7 @@ impl Media {
     /// One frame back (paused), as mpv's `,`: an exact seek a frame earlier.
     pub fn step_back(&mut self) {
         if self.has_video() {
-            self.video.set_paused(true);
+            self.set_paused(true);
             let fps = self.video.framerate();
             let frame = if fps.is_finite() && fps > 0.0 { 1.0 / fps } else { 1.0 / 30.0 };
             let to = (self.position() - frame - 0.001).max(0.0);
