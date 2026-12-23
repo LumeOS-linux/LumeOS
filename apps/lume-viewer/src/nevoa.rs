@@ -16,7 +16,7 @@ use lume_ui::shell::label::{self, label};
 use lume_ui::shell::{button, menu, sheet, window};
 use lume_ui::symbol::{Symbol, sym, symbol};
 use lume_ui::text::{self, Style};
-use lume_ui::tokens;
+use lume_ui::{sidebar, tokens};
 
 use crate::view::{ViewerLook, fill_color, hairline};
 use crate::{App, Message, actions, props, stage};
@@ -49,6 +49,10 @@ const CLOSE: f32 = 26.0;
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let p = app.look;
+    // With the frame that draws the bar, and before it is made.
+    if let Some(id) = app.core.main_window_id() {
+        sidebar::declare_bar(id, app.lights.active);
+    }
     let mut body = widget::row::with_capacity(3).push(stage_view(app)).height(Length::Fill);
     if !app.fullscreen && app.props.open {
         body = body.push(hairline(p.control.line, Length::Fixed(RULE), Length::Fill)).push(pane(app));
@@ -59,7 +63,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
     } else {
         widget::column::with_children(vec![bar(app), window::page(body, false, &p)]).into()
     };
-    let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(p.window.page, p.fg));
+    // Nothing under the bar: it would cover the glass there.
+    let whole = widget::container(whole).width(Length::Fill).height(Length::Fill).class(fill_color(Color::TRANSPARENT, p.fg));
     if app.menu_open {
         cosmic::iced::widget::Stack::with_children(vec![whole.into(), menu_view(app)]).into()
     } else {

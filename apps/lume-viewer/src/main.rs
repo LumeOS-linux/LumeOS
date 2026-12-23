@@ -58,6 +58,7 @@ fn main() -> cosmic::iced::Result {
         .size(Size::new(1100.0, 760.0))
         .size_limits(Limits::NONE.min_width(view::MIN_WIDTH).min_height(260.0));
     let settings = lume_ui::settings(settings);
+    lume_ui::sidebar::init(<App as Application>::APP_ID);
     cosmic::app::run::<App>(settings, Flags { path })
 }
 
@@ -748,13 +749,27 @@ impl Application for App {
             Message::WindowMode(mode) => {
                 if mode.fullscreen != self.fullscreen {
                     self.fullscreen = mode.fullscreen;
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
                     self.menu_open = false;
                 }
             }
-            Message::Look(look) => self.look = look,
+            Message::Look(look) => {
+                self.look = look;
+                lume_ui::sidebar::reload();
+            }
             Message::Nop => {}
         }
         Task::none()
+    }
+
+    fn style(&self) -> Option<iced::theme::Style> {
+        // In the new look the bar, which may be clear, and the page paint all
+        // of the window.
+        nevoa::on().then_some(iced::theme::Style {
+            background_color: cosmic::iced::Color::TRANSPARENT,
+            text_color: self.look.fg,
+            icon_color: self.look.fg,
+        })
     }
 
     fn view(&self) -> Element<'_, Message> {
