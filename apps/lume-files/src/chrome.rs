@@ -77,24 +77,27 @@ pub fn sidebar_bg(theme: &cosmic::Theme) -> Color {
     if dark(theme) { Color::from_rgb8(0x1E, 0x20, 0x28) } else { Color::from_rgb8(0xEB, 0xF0, 0xF7) }
 }
 
-fn button_style(theme: &cosmic::Theme, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
+fn button_style(theme: &cosmic::Theme, shown: bool, bg: f32, icon: f32, radius: f32) -> widget::button::Style {
     let mut s = widget::button::Style::new();
-    s.background = (bg > 0.0).then(|| Background::Color(veil_in(theme, bg, look::on_glass)));
+    s.background = (bg > 0.0).then(|| {
+        let veil = veil_in(theme, bg, look::on_glass);
+        Background::Color(if shown && look::nevoa() { look::veil_on_place(&look::on_glass(), veil) } else { veil })
+    });
     s.border_radius = radius.into();
     s.icon_color = Some(icon_a(theme, icon));
     s.text_color = Some(fg_a(theme, icon));
     s
 }
 
-/// A place's button in the sidebar, libadwaita's flat one: nothing at rest (`checked`: 10 %), 7 % of the
-/// text color on hover, 16 % pressed.
-pub fn flat(checked: bool, radius: f32) -> cosmic::style::Button {
-    let rest = if checked { 0.10 } else { 0.0 };
+/// A place's button in the sidebar, libadwaita's flat one: nothing at rest,
+/// 7 % of the text color on hover, 16 % pressed. `shown`: it is on the plate
+/// of the place shown.
+pub fn flat(shown: bool, radius: f32) -> cosmic::style::Button {
     cosmic::style::Button::Custom {
-        active: Box::new(move |_, t| button_style(t, rest, 1.0, radius)),
-        disabled: Box::new(move |t| button_style(t, 0.0, DISABLED, radius)),
-        hovered: Box::new(move |_, t| button_style(t, rest + 0.07, 1.0, radius)),
-        pressed: Box::new(move |_, t| button_style(t, rest + 0.16, 1.0, radius)),
+        active: Box::new(move |_, t| button_style(t, shown, 0.0, 1.0, radius)),
+        disabled: Box::new(move |t| button_style(t, shown, 0.0, DISABLED, radius)),
+        hovered: Box::new(move |_, t| button_style(t, shown, 0.07, 1.0, radius)),
+        pressed: Box::new(move |_, t| button_style(t, shown, 0.16, 1.0, radius)),
     }
 }
 

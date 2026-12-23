@@ -42,6 +42,23 @@ pub fn on_glass() -> Palette {
     lume_ui::sidebar::on_glass(&palette())
 }
 
+/// `veil`, under the pointer, on the place shown, which is on a plate already:
+/// as strong as its name is still read on the two, down to none.
+pub fn veil_on_place(p: &Palette, veil: Color) -> Color {
+    use lume_ui::palette::{Place, READS, contrast, over};
+    if p.place != Place::Window {
+        return veil;
+    }
+    let behind = f32::from(u8::from(p.dark));
+    let glass = over(Color::from_rgb(behind, behind, behind), p.card.bg, p.card.bg.a);
+    let plate = over(glass, p.control.top, p.control.top.a);
+    /// The steps it is weakened by.
+    const STEPS: u8 = 8;
+    let share = |step: u8| Color { a: veil.a * f32::from(step) / f32::from(STEPS), ..veil };
+    let reads = |veil: &Color| contrast(p.fg, over(plate, *veil, veil.a)) >= READS;
+    (1..=STEPS).rev().map(share).find(reads).unwrap_or(Color::TRANSPARENT)
+}
+
 /// The accent of a line or of a mark there; the palette's own where nothing
 /// shows through.
 fn glass_accent(p: &Palette) -> Color {
@@ -523,6 +540,42 @@ pub fn closed_field<'a>(content: impl Into<Element<'a, Message>>, width: f32, me
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As `lume_ui::sidebar::on_glass` leaves it: the plate as strong as the
+    /// name still reads on, over white behind a dark window.
+    #[test]
+    fn the_place_shown_is_read_under_the_pointer_too() {
+        use lume_ui::palette::{Place, READS, contrast, over};
+        // The new look's own, whichever this was built with.
+        let mut solid = Palette::new(true, Color::from_rgb8(0xAB, 0xB1, 0xFF), 1.0);
+        solid.fg = Color::from_rgb8(0xF4, 0xF4, 0xF2);
+        let white = |a: f32| Color { a, ..Color::WHITE };
+        (solid.control.top, solid.control.fill, solid.control.fill_2) = (white(0.15), white(0.07), white(0.13));
+        assert_eq!(veil_on_place(&solid, solid.control.fill), solid.control.fill, "solid: as it was");
+        for percent in [86.0_f32, 70.0] {
+            let mut p = solid;
+            (p.place, p.card.bg) = (Place::Window, Color { a: percent / 100.0, ..Color::from_rgb8(31, 31, 31) });
+            let glass = over(Color::WHITE, p.card.bg, p.card.bg.a);
+            let reads = |plate: Color, veil: Color| contrast(p.fg, over(over(glass, plate, plate.a), veil, veil.a));
+            let mut top = p.control.top;
+            while reads(top, Color::TRANSPARENT) < READS {
+                top.a -= 0.001;
+            }
+            p.control.top = top;
+            for veil in [p.control.fill, p.control.fill_2] {
+                let shown = veil_on_place(&p, veil);
+                assert!(reads(top, shown) >= READS, "{percent} %: {:.2}", reads(top, shown));
+            }
+            // At the drawing's opacity it still tells the pointer is there, and
+            // pressed; at 70 %, the two together would not read.
+            let [hover, pressed] = [p.control.fill, p.control.fill_2].map(|veil| veil_on_place(&p, veil).a);
+            if percent > 80.0 {
+                assert!(hover == p.control.fill.a && pressed > hover, "{hover} {pressed}");
+            } else {
+                assert!(hover < 0.01 && pressed < 0.02, "{hover} {pressed}");
+            }
+        }
+    }
 
     #[test]
     fn only_what_destroys_is_red() {

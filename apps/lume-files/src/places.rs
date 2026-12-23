@@ -753,7 +753,7 @@ fn row<'a>(
     let button = widget::button::custom(content)
         .width(Length::Fill)
         .padding([0.0, 8.0, 0.0, 8.0])
-        .class(crate::chrome::flat(false, row_radius()))
+        .class(crate::chrome::flat(active, row_radius()))
         .on_press(on_press);
 
     if let Some(bm_path) = &place.bookmark {
