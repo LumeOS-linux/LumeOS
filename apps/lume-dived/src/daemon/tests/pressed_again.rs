@@ -284,15 +284,22 @@ async fn a_text_after_a_click_is_for_the_field_of_that_click() {
     }
     // a key between the click and the text goes on to the next field, which nobody knows when it is planned
     let tab = json!({ "type": "key", "key": "Tab" });
-    let batch = json!([target("Buscar"), tab, write(true)]);
+    // asked for otherwise the second time, or the screen that is the same holds it back already
+    let batches = [json!([target("Buscar"), tab, write(true)]), json!([point(220.0, 110.0), tab, write(true)])];
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
-    let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &[batch.clone(), batch]).await;
+    let (seen, said, _) = follows("back-tab", "manda bom dia", pages, &batches).await;
     assert_eq!(texts(&seen).len(), 1, "{said}");
     // the text says itself where it goes, by its place
-    let place = json!({ "type": "type_text", "x": 220.0, "y": 210.0, "text": "bom dia", "submit": true });
+    let place = |x: f64| json!({ "type": "type_text", "x": x, "y": 210.0, "text": "bom dia", "submit": true });
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &sent)];
-    let (seen, said, _) = follows("back-own-place", "manda bom dia", pages, &[place.clone(), place]).await;
+    let (seen, said, _) = follows("back-own-place", "manda bom dia", pages, &[place(220.0), place(230.0)]).await;
     assert_eq!(texts(&seen).len(), 1, "{said}");
+    // a key after a key counts by the click: the focus that the plan was made with is no answer
+    let form = |search, code, more: &[(&'static str, &'static str, f64, f64)]| ("Pagamento", [&[(search, "Buscar", 200.0, 100.0), (code, "CVV", 200.0, 200.0)][..], more].concat());
+    let batches = [json!([target("CVV"), tab, enter]), json!([point(220.0, 210.0), tab, enter])];
+    let pages = vec![form("text", "entry", &[]), form("text", "entry", &[]), form("entry", "text", &sent)];
+    let (seen, said, _) = follows("back-keys", "paga com este cartão", pages, &batches).await;
+    assert_eq!(seen.lock().unwrap().iter().filter(|r| r["ops"].to_string().contains("Return")).count(), 1, "{said}");
     // another field is still another one
     let pages = vec![page("entry", "text", &[]), page("text", "entry", &[]), page("entry", "text", &[]), page("entry", "text", &[])];
     let steps = [json!([target("Mensagem"), write(true)]), json!([target("Buscar"), write(true)])];

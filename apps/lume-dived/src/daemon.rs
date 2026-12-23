@@ -3897,8 +3897,8 @@ const IN_PLAIN_WORDS: &[(&str, &str)] = &[
     ("key needs ", NOT_UNDERSTOOD),
     ("key_combo needs ", NOT_UNDERSTOOD),
     ("unknown step type ", NOT_UNDERSTOOD),
-    (REPEATED, "o passo seguinte seria repetir o que já foi feito"),
-    (REPEATED_LATER, "o passo seguinte seria repetir o que já foi feito"),
+    (REPEATED, LIKE_BEFORE),
+    (REPEATED_LATER, LIKE_BEFORE),
     ("the text was typed, and its field is empty now", proof::TAKEN[0]),
     (crate::actions::GONE, proof::TAKEN[1]),
     (NOT_IN_FRONT, "a janela não veio para a frente"),
@@ -3910,6 +3910,8 @@ const ONLY_LOOKED: &str = "O Dive está no modo que só olha, então não fez na
 const WRITTEN_IN_PART: &str = "escrevi o texto, mas o campo não mostra tudo o que escrevi";
 const NOT_WHOLE: &str = "escrevi o texto, mas não enviei, porque o campo não mostra tudo o que escrevi";
 const LEFT_WRITTEN: &str = "escrevi o texto, mas não enviei, porque não deu para ver se ele ficou inteiro";
+/// What is told of a step that another one of the request may have done already.
+const LIKE_BEFORE: &str = "o passo seguinte parecia repetir o que já foi feito; se é outro, peça só ele";
 const ON_SCREEN: &str = "Marquei na tela.";
 const INTERRUPTED: &str = "o pedido foi interrompido";
 const NOT_UNDERSTOOD: &str = "o modelo pediu um passo que o Dive não entende";
@@ -4049,10 +4051,10 @@ fn aimed_at<'a>(at: &Target, scene: &'a Scene, capture: Option<&LastCaptureBound
 }
 
 /// The field that has the keyboard after `steps`, as far as they say: `None` when none of them gives it to anything. A key
-/// may have moved it, and nobody knows where to.
-fn given_by<'a>(steps: &[Step], scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
+/// may have moved it, and nobody knows where to: that is for a text. A key after it counts by the click.
+fn given_by<'a>(steps: &[Step], for_text: bool, scene: &'a Scene, capture: Option<&LastCaptureBounds>) -> Option<Option<&'a Element>> {
     steps.iter().rev().find_map(|step| match step {
-        Step::Keys { .. } => Some(None),
+        Step::Keys { .. } if for_text => Some(None),
         Step::Click { at, .. } => Some(Some(at)),
         Step::Type { at, .. } if !at.is_empty() => Some(Some(at)),
         _ => None,
@@ -4303,6 +4305,11 @@ struct Page {
     for_text: bool,
     /// Something was pressed on another page since.
     passed: bool,
+    /// It was in an open menu. What the tree has there is behind it, so such an entry is known by its name alone.
+    menu: bool,
+    /// It only opens a menu, and the one it was in has closed since.
+    opener: bool,
+    reopened: bool,
 }
 
 impl Page {
@@ -4326,7 +4333,7 @@ impl Page {
         let same_heading = whole(a).zip(whole(b)).map(|(a, b)| a == b);
         beside || match (&a.address, &b.address) {
             // A shop writes what it likes after `?`: the size, the session.
-            (Some(a), Some(b)) => is_another_address(a, b) && !(path_of(a) == path_of(b) && same_heading == Some(true)),
+            (Some(a), Some(b)) => is_another_address(a, b) && (is_another_product(a, b) || !(path_of(a) == path_of(b) && same_heading == Some(true))),
             (None, None) => same_heading == Some(false),
             _ => false,
         }
@@ -4348,6 +4355,17 @@ fn is_a_notice(heading: &str) -> bool {
 /// An address without what comes after `?` and `#`.
 fn path_of(url: &str) -> String {
     same_address(url.split(['?', '#']).next().unwrap_or_default())
+}
+
+/// Whether both addresses say which thing they are about, and not the same one. A number of the session or a size does not.
+fn is_another_product(a: &str, b: &str) -> bool {
+    let which = |url: &str| -> Vec<(String, String)> {
+        let query = url.split('#').next().and_then(|url| url.split_once('?')).map_or("", |(_, query)| query);
+        let pairs = query.split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_lowercase(), v.to_string()));
+        pairs.filter(|(k, v)| ["id", "produto", "product", "sku", "cod"].contains(&k.as_str()) && !v.is_empty()).collect()
+    };
+    let there = which(b);
+    which(a).iter().any(|(k, v)| there.iter().any(|(other, w)| other == k && w != v))
 }
 
 /// Whether a button called `now` may do once more what the one called `before` did: "Enviar", and "Reenviar" or "Tentar
@@ -4441,21 +4459,28 @@ impl Once {
     /// does nothing.
     fn click(at: &Target, scene: &Scene, capture: Option<&LastCaptureBounds>) -> Option<Self> {
         let (point, element) = aimed_at(at, scene, capture);
+        // With a menu of GTK or Qt open no window is in front.
+        let named = at.element.is_some() || at.text.is_some();
+        let menu = if named && element.is_some() { element.is_some_and(|e| e.menu) } else { scene.menu_open() || scene.window_id.is_empty() };
+        let element = element.filter(|_| named || !menu);
         if element.is_some_and(Element::is_editable) {
             return None;
         }
         let names = element.map(|e| e.name.as_str()).into_iter().chain(at.text.as_deref());
         Some(Self::Click {
             names: names.map(known_as).filter(|n| !n.is_empty()).collect(),
-            at: element.map(|e| e.rect.center()).or(point),
-            area: element.map(|e| e.rect),
+            // The list has every entry at the corner of its menu.
+            at: element.filter(|_| !menu).map(|e| e.rect.center()).or(point),
+            area: element.filter(|_| !menu).map(|e| e.rect),
             unsure: false,
             to_type: false,
             on: Page {
                 window: scene.window_id.clone(),
                 title: scene.title.clone(),
-                presses: element.map(|e| Presses::of(e.role, &e.name)),
-                blank: scene.elements.is_empty(),
+                presses: element.map(|e| if e.menu && e.may_open_a_menu() { Presses::Opens } else { Presses::of(e.role, &e.name) }),
+                blank: scene.elements.is_empty() && !menu,
+                menu,
+                opener: element.is_some_and(|e| e.role == "menu" || e.menu && e.may_open_a_menu()),
                 ..Page::default()
             },
         })
@@ -4486,14 +4511,16 @@ impl Once {
             blank: aim.blank && known.is_none(),
             about: Some(aim.about.clone().unwrap_or_default()),
             among: aim.among,
+            menu: aim.menu.is_some(),
+            opener: on.opener || known.is_some_and(|(role, ..)| role == "menu"),
             ..Page::default()
         };
-        let name = if aim.name.is_empty() { known.map(|(_, name, _)| known_as(name)).unwrap_or_default() } else { known_as(&aim.name) };
+        let name = if let Some(name) = &aim.menu { known_as(name) } else if aim.name.is_empty() { known.map(|(_, name, _)| known_as(name)).unwrap_or_default() } else { known_as(&aim.name) };
         if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
         *at = Some(aim.point);
-        *area = area.or(known.map(|(_, _, area)| area));
+        *area = area.filter(|_| aim.menu.is_none()).or(known.map(|(_, _, area)| area));
     }
 
     /// An app under any of its names, and an address however it is written.
@@ -4520,7 +4547,8 @@ impl Once {
         let another_page = !on.title.is_empty() && !title.is_empty() && is_another_title(&on.title, title);
         let there = if let Self::Click { at, area, on, .. } = next { Some((*at, area.is_some(), on)) } else { None };
         let free = match on.presses {
-            Some(Presses::Opens) => another_page || on.passed,
+            // "Arquivo" once more, when its menu is closed.
+            Some(Presses::Opens) => another_page || on.passed || on.opener && (on.reopened || !on.menu && there.is_some_and(|(_, _, next)| !next.menu)),
             Some(Presses::Leaves) => on.passed,
             // The page is asked what it is about right before the press, and this is called again then.
             Some(Presses::Adds) => there.is_some_and(|(_, _, next)| next.about.is_none() || on.is_of_another_thing(next)),
@@ -4528,6 +4556,14 @@ impl Once {
         };
         if free {
             return false;
+        }
+        // An entry of a menu is where a menu came up, over whatever is there: its name tells, and its place only without one.
+        if let (Self::Click { names: here, .. }, Self::Click { names: now, at: spot, on: next, .. }) = (self, next)
+            && (on.menu || next.menu)
+        {
+            let named = !here.is_empty() && !now.is_empty();
+            let close = || at.zip(*spot).is_some_and(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) < 24.0);
+            return if named { here.iter().any(|name| now.contains(name)) } else { on.menu && next.menu && close() };
         }
         // Another page has other buttons where the first one was. One that may have sent something leaves only what opens, or
         // at another address what is called otherwise: "Continuar", and then "Finalizar". One that added leaves no other one
@@ -5219,8 +5255,8 @@ async fn run_plan(
     let mut step_keys: Vec<Option<Once>> = steps.iter().map(|s| Once::of(s, scene, capture.as_ref())).collect();
     for (i, key) in step_keys.iter_mut().enumerate() {
         // A text that says where goes there, also by its place.
-        let behind = i + usize::from(matches!(&steps[i], Step::Type { .. }));
-        if let (Some(key), Some(field)) = (key, given_by(&steps[..behind], scene, capture.as_ref())) {
+        let for_text = matches!(&steps[i], Step::Type { .. });
+        if let (Some(key), Some(field)) = (key, given_by(&steps[..i + usize::from(for_text)], for_text, scene, capture.as_ref())) {
             key.goes_to(field, scene);
         }
     }
@@ -5470,6 +5506,9 @@ async fn spend(shared: &Arc<Mutex<SharedState>>, turn: u64, ran: Vec<Once>, doub
         }
         if let Once::Click { on: here, .. } = &once {
             for old in &mut st.ran_once {
+                if let Once::Click { on, .. } = old {
+                    on.reopened |= on.menu && !here.menu && !is_other_window(&on.window, &here.window);
+                }
                 if let Once::Click { on, .. } = old
                     && on.window == here.window
                     && !on.title.is_empty()
@@ -17085,9 +17124,11 @@ sys.stdin.read()
             let shop = "http://loja.test/p/feijao?id=1";
             for (first, now, kept) in [
                 ((shop, "Feijão", 0), (shop, "Avaliações", 0), true), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=1&added=1#topo", "Adicionado", 0), true),
-                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Feijão", 0), ("http://loja.test/p/feijao?id=2", "Arroz", 0), false),
-                // the same page under another session or size: nothing tells it from another thing, and two of one are worse
-                ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), true),
+                ((shop, "Produto", 0), ("http://loja.test/p/arroz", "Produto", 0), false), ((shop, "Produto", 0), ("http://loja.test/p/feijao?id=2", "Produto", 0), false),
+                // the same page under another session or size
+                (("http://loja.test/p/feijao?id=1&sid=8", "Produto", 0), ("http://loja.test/p/feijao?id=1&sid=9", "Produto", 0), true), (("http://loja.test/p/camisa?variant=1", "Camisa", 0), ("http://loja.test/p/camisa?variant=2", "Camisa", 0), true),
+                // the page of a list, and only one that says which
+                (("http://loja.test/p?p=1", "Loja", 0), ("http://loja.test/p?p=2", "Loja", 0), true), ((shop, "Produto", 0), ("http://loja.test/p/feijao?sku=2", "Produto", 0), true),
                 (("", "Arroz", 0), ("", "Arroz integral", 0), false), (("", "Arroz", 0), ("", "Arroz adicionado ao carrinho", 0), true), (("", "", 0), ("", "Arroz", 0), true),
                 ((shop, "Produtos", 0), (shop, "Produtos", 1), false), ((shop, "Feijão", 0), ("", "Arroz", 0), true),
             ] {

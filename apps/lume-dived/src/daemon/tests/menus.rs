@@ -903,6 +903,12 @@ async fn loop_of(name: &str, prompt: &str, says: &[&str], first: Scene, later: V
 
 /// And with the windows as lume-comp tells them once that much was sent.
 async fn loop_over(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>, turns: Option<(usize, WmState)>) -> (bool, String, usize) {
+    let (ok, answer, asked, _) = loop_seen(name, prompt, says, first, later, turns).await;
+    (ok, answer, asked)
+}
+
+/// And where it clicked.
+async fn loop_seen(name: &str, prompt: &str, says: &[&str], first: Scene, later: Vec<(usize, Scene)>, turns: Option<(usize, WmState)>) -> (bool, String, usize, Vec<(f64, f64)>) {
     fn follows(seen: Arc<std::sync::Mutex<Vec<Value>>>, mut later: Vec<(usize, Scene)>) {
         WHILE_READING.set(Some(Box::new(move || {
             while later.first().is_some_and(|(sent, _)| inputs(&seen) >= *sent) {
@@ -935,7 +941,41 @@ async fn loop_over(name: &str, prompt: &str, says: &[&str], first: Scene, later:
     let _ = TOUCHED.take();
     describe_screen(None);
     let asked = fs::read_to_string(Path::new(&cli.bin).with_file_name("asked")).unwrap_or_default().trim().parse().unwrap_or(0);
-    (ok, answer, asked)
+    let clicked = points(&seen);
+    (ok, answer, asked, clicked)
+}
+
+/// J1: what a menu covers, or what is beside its opener, is not the entry. The name is, wherever the menu came up.
+#[tokio::test]
+async fn an_entry_is_not_what_is_behind_its_menu() {
+    let wide = |y: f64| {
+        let mut file = element("relatório.pdf", 20.0, y, false);
+        (file.rect.w, file.rect.h) = (400.0, 30.0);
+        file
+    };
+    let bar = || Element { role: "menu", ..element("Arquivo", 20.0, 10.0, false) };
+    let plan = |op: Value| json!({ "ops": [op], "continue_loop": true }).to_string();
+    let (right, by_name) = (plan(json!({ "type": "click", "button": "right", "target": "relatório.pdf" })), |name: &str| plan(json!({ "type": "click", "target": name })));
+    let point = |x: f64, y: f64| plan(json!({ "type": "click", "x": x, "y": y }));
+    let found = |x: u32, y: u32| json!({ "found": true, "x": x, "y": y }).to_string();
+    let end = || r#"{"say":"","done":true}"#.to_string();
+    let open = |y: f64| listed(vec![bar(), wide(y), entry("Renomear", 24.0, 88.0), entry("Exportar", 24.0, 148.0)]);
+    let page = |y: f64| listed(vec![bar(), wide(y)]);
+    let after = |y: f64| listed(vec![bar(), wide(y), element("Feito", 500.0, 500.0, false)]);
+    for (name, prompt, says, first, later, turns, clicks) in [
+        // the first entry of a submenu, as high as the one that opened it, in a menu that nobody lists
+        ("submenu-gtk", "compartilha o relatório por e-mail", vec![right.clone(), point(100.0, 200.0), point(300.0, 200.0), end()], page(400.0), vec![(1, hidden())], Some((1, gtk())), 3),
+        // the entry came up over the row that got the right button
+        ("over-its-row", "renomeia o relatório", vec![right.clone(), by_name("Renomear"), found(200, 215), end()], page(200.0), vec![(1, open(200.0)), (2, after(200.0))], None, 2),
+        // the same one once more is, and its menu opens again
+        ("same-entry", "exporta o relatório", vec![by_name("Arquivo"), by_name("Exportar"), found(200, 300), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0))], None, 3),
+        // two entries of one menu, each with its own trip
+        ("two-entries", "renomeia e exporta o relatório", vec![by_name("Arquivo"), by_name("Renomear"), found(200, 240), by_name("Arquivo"), by_name("Exportar"), found(200, 300), end()], page(400.0), vec![(1, open(400.0)), (2, after(400.0)), (3, open(400.0)), (4, page(400.0))], None, 4),
+    ] {
+        let says: Vec<&str> = says.iter().map(String::as_str).collect();
+        let (_, answer, _, clicked) = loop_seen(&format!("menu-behind-{name}"), prompt, &says, first, later, turns).await;
+        assert_eq!(clicked.len(), clicks, "{name}: {answer} {clicked:?}");
+    }
 }
 
 /// R-PILHA2, N3: a menu that is still open is not the request carried out, whoever opened it.

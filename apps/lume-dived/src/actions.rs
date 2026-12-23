@@ -161,7 +161,7 @@ impl Presses {
             things || asks_for_a_deed(&name.split(' ').filter(|word| !THINGS.contains(word)).collect::<Vec<_>>().join(" "))
         };
         let is = |names: &[&str]| names.contains(&name.as_str());
-        if is(OPENS) {
+        if is(OPENS) || role == "menu" {
             Self::Opens
         } else if is(LEAVES) {
             Self::Leaves
@@ -597,6 +597,8 @@ pub struct Aim {
     pub page: String,
     /// What is known there when the step named only a place: role, name and area.
     pub under: Option<(&'static str, String, Rect)>,
+    /// It was in an open menu, by what the step calls it: what the tree has there is behind the menu.
+    pub menu: Option<String>,
     /// Nobody knows what that window shows.
     pub blank: bool,
     /// What is there takes a text.
@@ -694,12 +696,15 @@ impl Hand {
         }
     }
 
-    fn aims(&mut self, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
-        let element = aimed.element.as_ref();
+    fn aims(&mut self, at: &Target, aimed: &Aimed, wm: &WmState, scene: Option<&Scene>) {
+        // No window has the keyboard for other reasons too, and lume-comp knows of the menus of GTK and Qt.
+        let open = aimed.in_menu && (wm.popup_window != Some(None) || scene.is_some_and(Scene::menu_open));
+        let menu = open.then(|| at.text.clone().unwrap_or_default());
+        let element = aimed.element.as_ref().filter(|_| menu.is_none());
         let scene = scene.filter(|scene| scene.window_id == aimed.window.id);
         // Something as large as a page says nothing of what was pressed in it.
         let small = |e: &&Element| e.rect.w * e.rect.h < 60_000.0;
-        let under = scene.filter(|_| element.is_none()).and_then(|scene| scene.elements_at(aimed.point.0, aimed.point.1).into_iter().find(small));
+        let under = scene.filter(|_| element.is_none() && menu.is_none()).and_then(|scene| scene.elements_at(aimed.point.0, aimed.point.1).into_iter().find(small));
         self.saw.aim = Some(Aim {
             point: aimed.point,
             role: element.map_or("", |e| e.role),
@@ -708,10 +713,11 @@ impl Hand {
             window: aimed.window.id.clone(),
             page: wm.windows.iter().find(|w| w.id == aimed.window.id).map(|w| w.title.clone()).unwrap_or_default(),
             under: under.map(|e| (e.role, e.name.clone(), e.rect)),
-            blank: element.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
+            blank: element.is_none() && menu.is_none() && scene.is_none_or(|scene| scene.elements.is_empty()),
             editable: element.or(under).is_some_and(Element::is_editable),
             about: None,
             among: None,
+            menu,
         });
     }
 }
@@ -2899,12 +2905,12 @@ async fn shown_now(shared: &Arc<Mutex<SharedState>>) -> Option<WordsShown> {
 
 /// Keeps where a step is about to press, and whether this request pressed it already. The model may have decided on
 /// another screen, and the user came back to this one meanwhile.
-async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, aimed: &Aimed) -> bool {
+async fn aims_again(shared: &Arc<Mutex<SharedState>>, hand: &mut Hand, at: &Target, aimed: &Aimed) -> bool {
     let client = { shared.lock().await.scene_client.clone() };
     let scene = client.latest().await;
     #[cfg(test)]
     let scene = tests::screen().or(scene);
-    hand.aims(aimed, &shared.lock().await.wm_state, scene.as_deref());
+    hand.aims(at, aimed, &shared.lock().await.wm_state, scene.as_deref());
     let Some(aim) = &mut hand.saw.aim else { return false };
     // What sends or goes on is another button only at another address, and that is told by pages alone.
     const AT_MOST: Duration = Duration::from_millis(100);
@@ -2945,7 +2951,7 @@ async fn run_step(
     match step {
         Step::Click { at, button, count } => {
             let mut aimed = resolve(shared, at, space).await?;
-            if aims_again(shared, hand, &aimed).await {
+            if aims_again(shared, hand, at, &aimed).await {
                 return Err(REPEATED.into());
             }
             let name = name_of(&aimed, at);
@@ -3006,7 +3012,7 @@ async fn run_step(
             let mut own = None;
             if !at.is_empty() {
                 let mut aimed = resolve(shared, at, space).await?;
-                let pressed = aims_again(shared, hand, &aimed).await;
+                let pressed = aims_again(shared, hand, at, &aimed).await;
                 if pressed && !hand.saw.aim.as_ref().is_some_and(|aim| aim.editable) {
                     return Err(REPEATED.into());
                 }
