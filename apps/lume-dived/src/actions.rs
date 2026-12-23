@@ -1948,6 +1948,30 @@ fn is_beside(field: &Element, button: &Element) -> bool {
     row && field.x - (button.x + button.w) < APART && button.x - (field.x + field.w) < APART
 }
 
+/// Whether a field is close enough to a button for what is written in it to be what the button sends: beside it, above
+/// it, or below.
+fn is_close(field: &Element, button: &Element) -> bool {
+    let apart = |a: f64, long: f64, b: f64, wide: f64| (b - (a + long)).max(a - (b + wide)).max(0.0);
+    let (field, button) = (field.rect, button.rect);
+    let (x, y) = (apart(field.x, field.w, button.x, button.w), apart(field.y, field.h, button.y, button.h));
+    x < 240.0 && y < 160.0
+}
+
+/// Whether a text waits in a field close to `button`. A search and a filter have one too: they take one line, say what
+/// they are for, and hold little. A field that does not say how much it holds may hold a text.
+async fn has_draft(client: &SceneClient, scene: &Scene, button: &Element) -> bool {
+    const LITTLE: i32 = 20;
+    let fields = scene.elements.iter().filter(|e| e.is_editable() && !e.offscreen && e.role != "password" && is_close(e, button));
+    let look = futures_util::future::join_all(fields.map(async |field| {
+        let field_is = as_target(field, true);
+        if risk::is_search(&field_is) {
+            return false;
+        }
+        client.letters_in(field).await.is_none_or(|letters| letters >= LITTLE || letters > i32::from(!field_is.one_line) && risk::is_for_others(&field_is))
+    }));
+    look.await.into_iter().any(|draft| draft)
+}
+
 /// What only the user can say yes to, if this is such a thing, and whether it is free only because the user asked
 /// for it. `element` goes with whether it is part of a page, see [`SceneClient::in_page`].
 fn decide(press: Press, element: Option<(&Element, bool)>, link: Link, around: &Around) -> Result<(Option<Kind>, bool), String> {
@@ -2417,6 +2441,24 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                     if hides {
                         return Err(no_page(front));
                     }
+                    if let Some(words) = client.words_at(&scene, &wm, point).await {
+                        let text = client.text_around(&words).await.unwrap_or_default();
+                        let near: Vec<&str> = text.near.iter().map(String::as_str).collect();
+                        let danger = client.is_marked_dangerous(&words).await;
+                        let (asked_for, _) = decide(Press::Click, Some((&words, true)), Link::Unknown, &Around { near: &near, dialog: text.dialog, form: text.form, twins: 1, danger, ..around })?;
+                        // Still the same words at the same place.
+                        if client.words_at(&scene, &wm, point).await.is_none_or(|now| now.obj != words.obj || now.name != words.name) {
+                            return Err(TARGET_CHANGED.into());
+                        }
+                        if let Some(kind) = asked_for {
+                            if !first {
+                                return Err(ONE_AT_A_TIME.into());
+                            }
+                            let at = Setting { element: Some(&words), in_page: true, near: text.near.clone(), heads: text.heads.clone(), dialog: text.dialog, ..Setting::new(kind, front, &scene) };
+                            asks = Some(confirm::subject(&client, at).await?);
+                        }
+                        continue;
+                    }
                     #[cfg(test)]
                     if let Some(done) = tests::agreed_click(shared, &front.id).await {
                         spends.push(done);
@@ -2465,7 +2507,8 @@ async fn gated(shared: &Arc<Mutex<SharedState>>, ops: &[DiveInputOp], only: &Pin
                 let name = risk::plain(&element.name);
                 let twins = scene.elements.iter().filter(|e| !e.offscreen && !e.is_editable() && risk::plain(&e.name) == name).count();
                 let writes = scene.elements.iter().any(|e| is_beside(e, &element) && risk::is_for_others(&as_target(e, true)));
-                let around = Around { near: &near, dialog: text.dialog, form: text.form, menu: text.menu, inside: &inside, twins, writes, ..around };
+                let (draft, danger) = tokio::join!(has_draft(&client, &scene, &element), client.is_marked_dangerous(&element));
+                let around = Around { near: &near, dialog: text.dialog, alert: text.alert && in_page, form: text.form, menu: text.menu, tools: text.tools, inside: &inside, twins, writes, draft, danger, ..around };
                 let spent = shared.lock().await.turn_guard.told.contains(&name);
                 let (asked_for, agreed) = decide(Press::Click, Some((&element, in_page)), link, &Around { spent, ..around })?;
                 if agreed {
@@ -4014,6 +4057,11 @@ pub(crate) mod tests {
                     if what == "Name" && p.starts_with("/in/") {
                         return reply(h, &Variant::from(desk.lock().unwrap().inside));
                     }
+                    if let ("CharacterCount", Some(w)) = (what.as_str(), &one)
+                        && w.readable
+                    {
+                        return reply(h, &Variant::from(w.text.chars().count() as i32));
+                    }
                     let name = match (what.as_str(), &one) {
                         ("Name", Some(w)) => w.name,
                         ("Name", None) if p == "/frame" => desk.lock().unwrap().title,
@@ -4590,11 +4638,6 @@ pub(crate) mod tests {
                 let click = |row: usize, button, count| [DiveInputOp::PointerClick { x: Some(150.0), y: Some(115.0 + 40.0 * row as f64), button, count }];
                 for (row, button, count) in [(0, DiveMouseButton::Left, 2), (1, DiveMouseButton::Left, 2), (2, DiveMouseButton::Left, 2), (0, DiveMouseButton::Right, 1), (3, DiveMouseButton::Right, 1)] {
                     later(&shared).await;
-                    if row == 1 {
-                        // a picture is in no list of what can be pressed: only by a yes
-                        assert!(dispatch_ops(&shared, &click(row, button, count)).await.unwrap_err().contains(NO_NAME));
-                        shared.lock().await.turn_guard.told.push(unnamed_in("1"));
-                    }
                     assert_eq!(dispatch_ops(&shared, &click(row, button, count)).await.err(), None, "{row} {button:?} {count}");
                     let sent = desk.lock().unwrap().sent.last().unwrap().clone();
                     assert_eq!((sent["type"].as_str(), sent["count"].as_u64()), (Some("pointer_click"), Some(count.into())));
@@ -4828,13 +4871,17 @@ pub(crate) mod tests {
                 set(&[]);
                 desk.lock().unwrap().widgets[0].about = SILENT;
                 assert_eq!(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err(), None);
-                later(&shared).await;
-                desk.lock().unwrap().focus = Some(1);
                 // an ordinary page, where everything answers, is as free as ever
                 desk.lock().unwrap().widgets[0].about = &[("tag", "button")];
-                for op in [&text, &click] {
+                for op in [&click, &text] {
+                    later(&shared).await;
+                    desk.lock().unwrap().focus = Some(1);
                     assert_eq!(dispatch_ops(&shared, std::slice::from_ref(op)).await.err(), None, "{op:?}");
                 }
+                // what was typed waits, and the button beside it may send it
+                later(&shared).await;
+                desk.lock().unwrap().widgets[1].text = "a".into();
+                assert!(is_asked_why(dispatch_ops(&shared, std::slice::from_ref(&click)).await.err(), "sends something"));
             });
         }
 
@@ -4972,7 +5019,7 @@ pub(crate) mod tests {
         fn a_drawing_of_a_program_is_clicked_only_by_a_yes() {
             let desk = Desk::new(None, vec![widget("Início", BUTTON, ""), widget("", CANVAS, ""), widget("", PARAGRAPH, "texto")]);
             on("a_drawing_of_a_program_is_clicked_only_by_a_yes", desk, async |shared, desk| {
-                for step in [click_at(1), says_at(1, "the magenta block"), click_at(2)] {
+                for step in [click_at(1), says_at(1, "the magenta block")] {
                     asks(&shared, "joga essa partida", &[]).await;
                     assert!(is_asked_why(does(&shared, step.clone()).await, UNKNOWN_TARGET), "{step}");
                     asks(&shared, "joga essa partida", &[unnamed_in("1")]).await;
@@ -4985,6 +5032,26 @@ pub(crate) mod tests {
                     assert!(does(&shared, says_at(1, said)).await.unwrap().starts_with(ONLY_THE_USER), "{said}");
                 }
                 assert_eq!(desk.lock().unwrap().acted.len(), sent);
+            });
+        }
+
+        #[test]
+        fn words_cells_and_pictures_are_clicked_by_what_they_say() {
+            const CELL: u32 = 56;
+            const IMAGE: u32 = 27;
+            let widgets = vec![widget("B2", CELL, ""), widget("", PARAGRAPH, "um texto qualquer"), widget("Foto da praia", IMAGE, ""), widget("Comprar agora", PARAGRAPH, ""), widget("", BUTTON, ""), widget("", CANVAS, ""), widget("", IMAGE, ""), widget("Menu", BUTTON, "")];
+            on("words_cells_and_pictures_are_clicked_by_what_they_say", Desk { app: "google-chrome", paged: true, ..Desk::new(None, widgets) }, async |shared, desk| {
+                for row in 0..3 {
+                    asks(&shared, "preenche a planilha", &[]).await;
+                    assert_eq!(does(&shared, click_at(row)).await, None, "{row}");
+                }
+                assert_eq!(desk.lock().unwrap().acted.len(), 3);
+                // what they say counts, and a control or a drawing that says nothing is still asked about
+                for row in 3..7 {
+                    asks(&shared, "preenche a planilha", &[]).await;
+                    assert!(does(&shared, click_at(row)).await.unwrap().starts_with(ONLY_THE_USER), "{row}");
+                }
+                assert_eq!(desk.lock().unwrap().acted.len(), 3);
             });
         }
 
@@ -5219,6 +5286,44 @@ pub(crate) mod tests {
                 let report = run(&shared, &[json!({ "type": "click", "target": "Lia" }), message]).await;
                 assert_eq!(report.error, None);
                 assert_eq!(desk.lock().unwrap().acted, ["clicked Lia", "sent bom dia"]);
+            });
+        }
+
+        #[test]
+        fn a_button_beside_a_text_that_waits_is_asked_about() {
+            let desk = Desk { app: "google-chrome", paged: true, ..Desk::new(None, vec![widget("Nachricht", ENTRY, ""), widget("Fertig", BUTTON, ""), widget("Entfernen", BUTTON, "")]) };
+            on("a_button_beside_a_text_that_waits_is_asked_about", desk, async |shared, desk| {
+                let field = |name, text: &str| desk.lock().unwrap().widgets[0] = Widget { text: text.into(), ..widget(name, ENTRY, "") };
+                // empty, a search, and a short text in a field that says what else it is
+                for (name, text) in [("Nachricht", ""), ("Buscar", "uma busca bem comprida de verdade"), ("Stadt", "Köln")] {
+                    field(name, text);
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    assert_eq!(does(&shared, click_at(1)).await, None, "{name} {text}");
+                }
+                for (name, text) in [("Nachricht", "ich komme morgen um zehn Uhr"), ("Mensagem", "oi")] {
+                    field(name, text);
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    let error = does(&shared, click_at(1)).await;
+                    assert!(is_asked_why(error.clone(), "sends something") && !error.unwrap().contains("komme"), "{name} {text}");
+                }
+                // one that does not say how much it holds may hold a text, unless it is there to search
+                for (name, asked) in [("Stadt", true), ("Buscar", false)] {
+                    desk.lock().unwrap().widgets[0] = Widget { readable: false, ..widget(name, ENTRY, "") };
+                    asks(&shared, "revisa o que escrevi", &[]).await;
+                    assert_eq!(is_asked_why(does(&shared, click_at(1)).await, "sends something"), asked, "{name}");
+                }
+                // however many fields stand before the one that holds it
+                let before = desk.lock().unwrap().widgets.clone();
+                let fields = |n| vec![widget("Stadt", ENTRY, ""); n];
+                desk.lock().unwrap().widgets = [fields(4), vec![before[1].clone()], fields(3), vec![widget("Nachricht", ENTRY, "ich komme morgen um zehn Uhr")]].concat();
+                asks(&shared, "revisa o que escrevi", &[]).await;
+                assert!(is_asked_why(does(&shared, click_at(4)).await, "sends something"));
+                desk.lock().unwrap().widgets = before;
+                // how the page marks it
+                field("Nachricht", "");
+                desk.lock().unwrap().widgets[2].about = &[("tag", "button"), ("class", "btn btn-danger")];
+                asks(&shared, "vê os arquivos", &[]).await;
+                assert!(is_asked_why(does(&shared, click_at(2)).await, "erases something"));
             });
         }
 
