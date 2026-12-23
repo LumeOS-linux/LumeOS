@@ -350,8 +350,10 @@ impl cosmic::Application for App {
             return Space::new().into();
         }
         let look = &self.look;
-        // With the frame that draws the strip. The new look's is solid.
-        if !look.nevoa {
+        // With the frame that draws the strip, and before the bar is made.
+        if look.nevoa {
+            sidebar::declare_bar(id, self.focused);
+        } else {
             sidebar::declare_top(id, self.strip_height(), self.focused);
         }
         let says = grid::Says {
