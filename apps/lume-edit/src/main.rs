@@ -458,9 +458,19 @@ impl App {
             return self.update(Message::SaveAsDialog);
         }
         if self.doc().saving.is_none() && self.doc_mut().asks_to_save() {
+            self.quitting_answered();
             return Task::none();
         }
         self.start_save(self.active, None, false)
+    }
+
+    /// Saving answers the notice that quitting would lose something: what
+    /// comes of the save is said in its place. Asked to quit again, it asks
+    /// again.
+    fn quitting_answered(&mut self) {
+        if !self.leaving {
+            self.unkept = None;
+        }
     }
 
     /// Writes the text of tab `index` on a thread, to `to` or to its file:
@@ -473,6 +483,7 @@ impl App {
         if let Some(saving) = &mut doc.saving {
             saving.close |= close;
         }
+        self.quitting_answered();
         save.map_or_else(Task::none, |save| self.write(index, save))
     }
 
@@ -1271,6 +1282,7 @@ impl App {
                 if !taken && !self.files_of_others(index).contains(&path) {
                     return self.start_save(index, Some(path), close);
                 }
+                self.quitting_answered();
                 let why = "it’s open in another tab. Save there, or choose another name";
                 self.unsaved.push(Unsaved { tab: id, path, why: Arc::new(std::io::Error::other(why)) });
                 return self.activate(index);
@@ -1575,7 +1587,10 @@ impl App {
             Message::Sidebar(msg) => return self.sidebar.update(msg),
             Message::Session(msg) => {
                 match msg {
-                    session::Msg::Written(_, Ok(session::Outcome::Written)) => self.unkept = None,
+                    // Not one written before the disk was found full.
+                    session::Msg::Written(seq, Ok(session::Outcome::Written)) if self.session.is_news(seq) => {
+                        self.unkept = None;
+                    }
                     // Typed since it was said that all is kept.
                     session::Msg::Written(_, Err(why)) if self.leaving => self.unkept = Some(why),
                     _ => {}
@@ -1810,6 +1825,71 @@ mod tests {
         assert!(matches!(app.banner(), Banner::Unkept(ErrorKind::StorageFull, false)));
         assert!(!app.leaving && !app.session.quitting());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The notice that quitting would lose something gives way to what comes
+    /// of a save, and does not come back by itself.
+    #[test]
+    fn saving_is_an_answer_to_the_notice_of_quitting() {
+        let dir = std::env::temp_dir().join(format!("lume-edit-answer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::fs::canonicalize(&dir).unwrap().join("note.txt");
+        std::fs::write(&path, "as it was\n").unwrap();
+        let asked = |texts: &[&str]| {
+            let mut app = app_with_typed(texts);
+            app.session.broken = Some(ErrorKind::StorageFull);
+            let _ = app.update(Message::Quit);
+            assert!(matches!(app.banner(), Banner::Unkept(ErrorKind::StorageFull, false)));
+            app
+        };
+        let save_as = |app: &App, path: &Path, taken| Message::SaveTo {
+            id: app.docs[0].draft_id.clone(),
+            path: path.into(),
+            close: false,
+            taken,
+        };
+        let late = || Message::Session(session::Msg::Written(u64::MAX, Err(ErrorKind::StorageFull)));
+
+        // Save As on the disk that is full: it says why, and still quits only
+        // after asking.
+        let mut app = asked(&["typed\n"]);
+        let to = path.with_file_name("other.txt");
+        let _ = app.update(save_as(&app, &to, false));
+        let id = app.docs[0].draft_id.clone();
+        app.docs[0].saving = None;
+        let save = app.docs[0].begin_save(Some(to.clone())).unwrap();
+        let _ = app.saved(&id, &save, Err(Arc::new(ErrorKind::StorageFull.into())));
+        assert!(matches!(app.banner(), Banner::Unsaved(u) if u.path == to));
+        // The draft that is tried then does not fit either.
+        let _ = app.update(late());
+        assert!(matches!(app.banner(), Banner::Unsaved(_)));
+        let _ = app.update(Message::Quit);
+        assert!(matches!(app.banner(), Banner::Unkept(..)) && !app.session.quitting());
+
+        // Save As over the file of another tab: refused, and it says so.
+        let mut app = asked(&["typed\n"]);
+        let _ = app.update(save_as(&app, &path, true));
+        assert!(matches!(app.banner(), Banner::Unsaved(u) if u.path == path));
+
+        // Ctrl+S on a file another program changed: it asks about that.
+        let mut app = app_with_typed(&[""]);
+        let mut doc = Doc::open(&app.config, path.clone()).unwrap();
+        doc.tab.editor.lock().unwrap().set_changed(true);
+        doc.refresh();
+        app.docs = vec![doc];
+        app.session.broken = Some(ErrorKind::StorageFull);
+        let _ = app.update(Message::Quit);
+        assert!(matches!(app.banner(), Banner::Unkept(..)));
+        std::fs::write(&path, "of another program\n").unwrap();
+        app.docs[0].disk_changed = true;
+        let _ = app.save();
+        assert!(matches!(app.banner(), Banner::SaveOver));
+
+        // One written before the disk was full says nothing of now.
+        let mut app = asked(&["typed\n"]);
+        let _ = app.update(Message::Session(session::Msg::Written(1, Ok(session::Outcome::Written))));
+        assert!(matches!(app.banner(), Banner::Unkept(..)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -152,11 +152,26 @@ impl State {
 
     /// Flushes drafts and session at once, with the app staying a while.
     pub fn save_now(&mut self, docs: &[Doc], active: usize, zoom: i8) -> Result<(), io::ErrorKind> {
+        let done = self.write_now(Snapshot::capture(docs, active, zoom));
+        if done.is_err() {
+            // One that is still heard of was written before.
+            self.heard = LATEST_SEQ.load(Ordering::Acquire).max(self.heard);
+        }
+        done
+    }
+
+    fn write_now(&self, snapshot: Snapshot) -> Result<(), io::ErrorKind> {
         #[cfg(test)]
         if let Some(why) = self.broken {
+            LATEST_SEQ.fetch_add(1, Ordering::AcqRel);
             return Err(why);
         }
-        write_newest(self.dir(), Snapshot::capture(docs, active, zoom)).map_err(|e| e.kind())
+        write_newest(self.dir(), snapshot).map_err(|e| e.kind())
+    }
+
+    /// Whether the one of this number is newer than any heard of.
+    pub fn is_news(&self, seq: u64) -> bool {
+        seq > self.heard
     }
 
     /// Synchronously flushes drafts and session right before exiting. On an
