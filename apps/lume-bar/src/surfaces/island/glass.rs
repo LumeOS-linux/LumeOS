@@ -211,7 +211,11 @@ impl IslandGlass {
 
     /// The secondary ink on [`Self::open_sheet`], and the faint one.
     pub(crate) fn open_muted(&self) -> (Color, Color) {
-        if self.opacity < SECONDARY_READS { (self.fg(), self.fg()) } else { (self.fg_muted(), self.fg_faint()) }
+        if self.secondary_reads() { (self.fg_muted(), self.fg_faint()) } else { (self.fg(), self.fg()) }
+    }
+
+    pub(crate) fn secondary_reads(&self) -> bool {
+        self.opacity >= SECONDARY_READS
     }
 
     pub(crate) fn dark(&self) -> bool {
