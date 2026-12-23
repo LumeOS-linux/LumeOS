@@ -5,11 +5,13 @@
 
 use cosmic::Element;
 use cosmic::iced::widget::{Stack, pin, stack};
-use cosmic::iced::{Background, Border, Color, Length, Point, Vector, mouse};
+use cosmic::iced::{Alignment, Background, Border, Color, Length, Padding, Point, Size, Vector, mouse};
 use cosmic::widget::{self, container};
 use lume_ui::palette::{FrameColors, Palette};
 use lume_ui::shell::menu::{self, Line};
-use lume_ui::shell::sheet;
+use lume_ui::shell::{button, field, sheet};
+use lume_ui::symbol::{self, sym};
+use lume_ui::text::{self, Style};
 use lume_ui::tokens;
 
 use crate::{BADGE, BADGE_DASH, Row};
@@ -27,7 +29,14 @@ pub fn on() -> bool {
 /// pointer itself (`Desktop::menu_drag`): on the way to a submenu the rows
 /// crossed do not light, and a press on one does not choose it, so nothing in
 /// it hears the pointer.
-pub fn menu<'a, M: Clone + 'static>(rows: &'a [Row], width: f32, lit: impl Fn(usize) -> bool, nothing: M, palette: Palette) -> Element<'a, M> {
+pub fn menu<'a, M: Clone + 'static>(list: &'a [Row], width: f32, lit: impl Fn(usize) -> bool, nothing: M, palette: Palette) -> Element<'a, M> {
+    let menu = rows(list, lit, nothing, palette).width(width).view();
+    let over = widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).interaction(mouse::Interaction::Idle);
+    stack![menu, over].into()
+}
+
+/// The shell's menu of `rows`.
+pub fn rows<'a, M: Clone + 'static>(rows: &'a [Row], lit: impl Fn(usize) -> bool, nothing: M, palette: Palette) -> menu::Menu<'a, M> {
     let lines = rows.iter().enumerate().map(|(i, row)| -> Line<'a, M> {
         let item = |label: &'a str| menu::item(label, nothing.clone()).lit(lit(i));
         match row {
@@ -37,9 +46,7 @@ pub fn menu<'a, M: Clone + 'static>(rows: &'a [Row], width: f32, lit: impl Fn(us
             Row::Sep => menu::separator(),
         }
     });
-    let menu = menu::menu(lines.collect(), palette).marks_left().width(width).view();
-    let over = widget::mouse_area(widget::Space::new().width(Length::Fill).height(Length::Fill)).interaction(mouse::Interaction::Idle);
-    stack![menu, over].into()
+    menu::menu(lines.collect(), palette).marks_left()
 }
 
 /// Where the shade of a name is drawn around it: close, and a little further.
@@ -97,4 +104,38 @@ pub fn target<'a, M: 'a>(content: impl FnOnce(Color) -> Element<'a, M>, lit: boo
     }
     let none = cosmic::iced::Shadow::default();
     lume_ui::frame::framed(content, palette.danger, radius, FrameColors::line(palette.sheet.line), none).into()
+}
+
+/// The gallery's «+» on the preview under the pointer.
+pub fn plus<'a, M: 'a>(palette: Palette) -> Element<'a, M> {
+    let c = palette.control;
+    let plus = symbol::symbol(sym::PLUS, Style::Subheadline.size(), Style::Row.weight()).class(cosmic::style::Text::Color(c.on_accent));
+    let raised = button::raised(tokens::now(), &palette, [c.accent_top, palette.accent]);
+    lume_ui::relief::relief(container(plus).center(BADGE), raised, BADGE / 2.0).into()
+}
+
+/// What the gallery's widgets are looked for with.
+pub fn search<'a, M: Clone + 'static>(hint: &'a str, query: &'a str, on_input: fn(String) -> M, palette: Palette) -> Element<'a, M> {
+    let glyph = |s| symbol::symbol(s, Style::Subheadline.size(), Style::Row.weight()).class(cosmic::style::Text::Color(palette.fg_subtle));
+    let lens = container(glyph(sym::MAGNIFYINGGLASS)).padding(Padding { right: 7.0, ..Padding::ZERO });
+    let mut input = widget::text_input::text_input(hint, query).on_input(on_input).width(Length::Fill).leading_icon(lens.into());
+    if !query.is_empty() {
+        let clear = widget::mouse_area(container(glyph(sym::XMARK)).center(18));
+        input = input.trailing_icon(clear.interaction(mouse::Interaction::Pointer).on_press(on_input(String::new())).into());
+    }
+    field::field(input, false, palette).into()
+}
+
+/// How tall a notice over the desktop is.
+pub const NOTICE_H: f32 = 56.0;
+
+/// Something said over the desktop, and what puts it back: a sheet nothing
+/// shows through.
+pub fn notice<'a, M: Clone + 'static>(said: &'a str, undo: Option<(&'a str, M)>, size: Size, palette: Palette) -> Element<'a, M> {
+    let set = tokens::now();
+    let said = text::body(said).width(Length::Fill);
+    let undo = undo.map(|(label, message)| button::button(label, palette).size(button::Size::Small).on_press(message).view());
+    let row = widget::row::with_capacity(2).spacing(set.dialog.button_gap).align_y(Alignment::Center).push(said).push_maybe(undo);
+    let pad = Padding { left: 18.0, right: 14.0, ..Padding::ZERO };
+    sheet::sheet(palette, |_| container(row).padding(pad).width(size.width).center_y(size.height)).menu().view()
 }

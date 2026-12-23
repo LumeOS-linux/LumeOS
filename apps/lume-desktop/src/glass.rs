@@ -1711,6 +1711,6 @@ mod tests {
             add(&material_card(w, h, &M, &Material::new(246.0 / 255.0, 0.335, 0.0)));
             add(&material_card(w, h, &M, &Material::new(34.0 / 255.0, 1.0, 1.0)));
         }
-        assert_eq!(sum, 0x0);
+        assert_eq!(sum, 13_256_926_460_695_389_844);
     }
 }

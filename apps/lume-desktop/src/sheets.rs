@@ -480,3 +480,125 @@ fn days(look: &Look, initials: [&str; 7], d: &Shown, (x, y, w, h): (f64, f64, f6
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glass::Own;
+    use resvg::usvg;
+
+    const SIZES: [(What, f64, f64); 9] = [
+        (What::Clock, 170.0, 170.0),
+        (What::Clock, 360.0, 170.0),
+        (What::Calendar, 170.0, 170.0),
+        (What::Calendar, 360.0, 170.0),
+        (What::Calendar, 360.0, 360.0),
+        (What::System, 170.0, 170.0),
+        (What::System, 360.0, 170.0),
+        (What::Battery, 170.0, 170.0),
+        (What::Battery, 360.0, 170.0),
+    ];
+
+    /// The longest words there are: a Wednesday in September in Portuguese,
+    /// everything full, long names.
+    fn full() -> Shown {
+        let cell = |device, name: &str| Cell { device, pct: 100, name: name.into() };
+        Shown {
+            year: 2026,
+            month0: 8,
+            day: 30,
+            weekday: 3,
+            hour: 20,
+            minute: 48,
+            cpu: 100,
+            mem: 100,
+            gpu: Some(100),
+            history: vec![0, 100, 40, 100],
+            history_min: 2,
+            own: Some(Own { pct: 100, charging: true, full: false }),
+            devices: vec![cell(Device::Mouse, "A mouse of a rather <long> name & more"), cell(Device::Mouse, "MX"), cell(Device::Other, "Pen 2"), cell(Device::Headset, "")],
+            events: Vec::new(),
+        }
+    }
+
+    fn looks() -> Vec<Look> {
+        let blue = Color::from_rgb8(0x00, 0x6E, 0xCE);
+        let mut out = Vec::new();
+        for (dark, tone) in [(false, 0.0), (true, 1.0)] {
+            let p = Palette::new(dark, blue, 0.92);
+            let glass = p.with_popup_material(Some(0.86)).popup_look(tone);
+            out.extend([Look::desk(p, p), Look::desk(glass, glass), Look::preview(p.on_sheet()), Look::preview(glass.on_sheet())]);
+        }
+        out
+    }
+
+    /// All that a widget shows is inside its margin, but for what goes round
+    /// its corner by a hair.
+    #[test]
+    fn every_widget_is_drawn_whole_inside_its_sheet() {
+        if !crate::nevoa::on() {
+            return;
+        }
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        // Without SF Pro the words are in a wider face: whole, then, but nearer.
+        let sf = db.faces().any(|f| f.families.iter().any(|(name, _)| name == "SF Pro Text"));
+        let room = if sf { 9.0 } else { 2.0 };
+        let opt = usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
+        let empty = Shown { own: None, devices: Vec::new(), gpu: None, history: Vec::new(), cpu: 0, mem: 0, ..full() };
+        for look in looks() {
+            for (what, w, h) in SIZES {
+                usvg::Tree::from_str(&card(w, h, &look), &opt).expect("a card");
+                for d in [&full(), &empty] {
+                    for lang in [Lang { words_pt: true, dates_pt: true }, Lang::default()] {
+                        let drawn = parts(what, w, h, &look, d, lang);
+                        assert!(!drawn.base.contains("NaN") && !drawn.base.contains("dasharray"), "{what:?}");
+                        let tree = usvg::Tree::from_str(&drawn.base, &opt).unwrap_or_else(|e| panic!("{e}: {}", drawn.base));
+                        let b = tree.root().abs_bounding_box();
+                        let (lo, right, down) = (MARGIN + 9.0, MARGIN + w - room, MARGIN + h - 9.0);
+                        let inside = f64::from(b.left()) >= lo && f64::from(b.top()) >= lo && f64::from(b.right()) <= right && f64::from(b.bottom()) <= down;
+                        assert!(inside, "{what:?} {w}x{h} {lang:?}: {b:?}");
+                        for piece in &drawn.pieces {
+                            usvg::Tree::from_str(&piece.svg, &opt).expect("a piece");
+                            assert!(piece.x >= PAD - 2.0 && piece.x + piece.w <= w - PAD + 2.0 && piece.y >= PAD && piece.y + piece.h <= h - PAD + 2.0, "{piece:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_words_begin_with_a_capital_and_today_is_in_the_accent() {
+        if !crate::nevoa::on() {
+            return;
+        }
+        let en = Lang::default();
+        for look in looks() {
+            let of = |what, w: f64, h: f64| parts(what, w, h, &look, &full(), en).base;
+            assert!(of(What::System, 360.0, 170.0).contains(">System<") && of(What::Battery, 170.0, 170.0).contains(">Batteries<"));
+            let month = of(What::Calendar, 360.0, 170.0);
+            assert!(month.contains(">Wednesday<") && month.contains(">September<"));
+            assert_eq!(month.matches(&look.accent.fill()).count(), 1, "today's plate");
+            assert!(month.contains(&look.on_accent.fill()));
+            assert!(of(What::Clock, 170.0, 170.0).contains(&look.mark.stroke()), "the minutes' hand");
+        }
+    }
+
+    /// A tick draws again only the numbers and their bars.
+    #[test]
+    fn only_the_pieces_change_with_the_load() {
+        if !crate::nevoa::on() {
+            return;
+        }
+        for look in looks() {
+            for (w, n) in [(170.0, 4), (360.0, 7)] {
+                let at = |cpu, mem| parts(What::System, w, 170.0, &look, &Shown { cpu, mem, ..full() }, Lang::default());
+                let (a, b) = (at(3, 40), at(97, 41));
+                assert_eq!(a.base, b.base);
+                assert_eq!((a.pieces.len(), b.pieces.len()), (n, n));
+                assert_ne!(a.pieces, b.pieces);
+            }
+        }
+    }
+}
