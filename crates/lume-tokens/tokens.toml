@@ -792,7 +792,8 @@ disc = 26.0
 glyph = 15.0
 # The ring of the keyboard's focus is this far out of the disc.
 focus_gap = 1.0
-# The page's corner beside a sidebar.
+# The page's corner beside a sidebar. In `nevoa` it is straight, and
+# `shell::window` draws it so.
 page_radius = 16.0
 
 # A tab (`shell::tabs`): as wide as its name, or an equal share of its strip.
@@ -1284,6 +1285,7 @@ focus_w = 2.0
 
 [nevoa.window]
 bar_h = 40.0
+page_radius = 0.0
 
 [nevoa.tab]
 height = 26.0

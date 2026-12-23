@@ -157,8 +157,8 @@ impl App {
 
     fn nevoa_bar(&self, p: &Palette, beside: f32) -> Element<'_, Message> {
         let doc = self.doc();
-        // What the bar draws takes it by itself; this is what is put in it.
-        let (solid, p) = (*p, &on_glass(p));
+        // All of it is over the page, with the sidebar open or not.
+        let solid = *p;
         let of_name = if self.active_window() { p.fg } else { p.fg_subtle };
         let mut name = widget::row::with_capacity(2).push(one_line(&doc.title, Style::Body, true).class(ink(of_name)));
         if doc.dirty {
