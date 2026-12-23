@@ -181,6 +181,9 @@ pub fn asks_to_lose<'a, M: Clone + 'static>(
     (label, loses): (&'a str, M),
     look: &Look,
 ) -> Element<'a, M> {
+    if let Some(p) = &look.nevoa {
+        return crate::nevoa::asks_to_lose(what.into(), stay, elsewhere, (label, loses), p);
+    }
     let mut buttons: Vec<Element<'a, M>> = Vec::with_capacity(3);
     buttons.extend(stay.map(|(id, m)| widget::button::standard("Cancel").id(id).on_press(m).into()));
     buttons.extend(elsewhere.map(|m| widget::button::standard("Save As…").on_press(m).into()));

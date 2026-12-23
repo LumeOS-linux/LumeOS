@@ -328,11 +328,26 @@ fn dotted<'a, M: 'a>(color: Color) -> Element<'a, M> {
 
 /// What the window has to say of the document, over the text.
 pub fn notice<'a, M: Clone + 'static>(what: Cow<'a, str>, buttons: Vec<(&'a str, M)>, p: &Palette) -> Element<'a, M> {
+    notice_with(what, buttons.into_iter().map(|(label, press)| button(label, *p).on_press(press)), p)
+}
+
+/// See [`crate::chrome::asks_to_lose`].
+pub fn asks_to_lose<'a, M: Clone + 'static>(
+    what: Cow<'a, str>,
+    stay: Option<(widget::Id, M)>,
+    elsewhere: Option<M>,
+    (label, loses): (&'a str, M),
+    p: &Palette,
+) -> Element<'a, M> {
+    let stay = stay.map(|(id, m)| button("Cancel", *p).id(id).on_press(m));
+    let elsewhere = elsewhere.map(|m| button("Save As…", *p).on_press(m));
+    let quit = button(label, *p).kind(Means::Danger).on_press(loses);
+    notice_with(what, stay.into_iter().chain(elsewhere).chain([quit]), p)
+}
+
+fn notice_with<'a, M: Clone + 'static>(what: Cow<'a, str>, buttons: impl Iterator<Item = button::Button<'a, M>>, p: &Palette) -> Element<'a, M> {
     let glyph = symbol(sym::EXCLAMATIONMARK_TRIANGLE, 14.0, Weight::Medium).class(ink(p.fg_subtle));
-    let mut said = dialog::notice(what, *p).icon(glyph);
-    for (label, press) in buttons {
-        said = said.action(button(label, *p).size(Size::Small).on_press(press));
-    }
+    let said = buttons.fold(dialog::notice(what, *p).icon(glyph), |said, button| said.action(button.size(Size::Small)));
     container(said.view()).padding([6.0, SIDE]).into()
 }
 
