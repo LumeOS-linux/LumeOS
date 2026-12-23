@@ -517,7 +517,7 @@ impl Wifi {
         let input = widget::text_input::text_input("Password", self.password.as_str())
             .id(WidgetId::new(PW_INPUT_ID))
             .password()
-            .on_input(Msg::PasswordChanged)
+            .on_input(|s| Msg::PasswordChanged(Typed(s)))
             .on_submit(|_| Msg::SubmitPassword)
             .width(Length::Fill);
         let name = styled(ssid.as_str(), TextStyle::Title3, true).wrapping(Wrapping::None).class(cosmic::style::Text::Color(look.fg));
