@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 
 static LAST_CURSOR_XY: AtomicU64 = AtomicU64::new(0);
 static DRAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Where the left button was last pressed.
+static PRESSED_XY: AtomicU64 = AtomicU64::new(0);
 /// Where the pointer was when the surface came under it: where it was clicked
 /// to open, if it was.
 static CAME_UNDER: Mutex<Option<Point>> = Mutex::new(None);
@@ -64,7 +66,10 @@ fn store_cursor(pos: Point) {
 }
 
 fn load_cursor() -> Point {
-    let packed = LAST_CURSOR_XY.load(Ordering::Relaxed);
+    unpack(LAST_CURSOR_XY.load(Ordering::Relaxed))
+}
+
+fn unpack(packed: u64) -> Point {
     Point::new(
         f32::from_bits((packed >> 32) as u32),
         f32::from_bits((packed & 0xFFFF_FFFF) as u32),
@@ -439,7 +444,8 @@ pub enum Message {
     Pinch(f32),
     Key(keyboard::Key, keyboard::Modifiers, event::Status),
     PointerMoved(Point),
-    PointerReleased(mouse::Button),
+    /// `carried`: let go too far from where it was pressed to be a click.
+    PointerReleased { button: mouse::Button, carried: bool },
     /// The surface has this size, and the view was made for another.
     Surface(Size),
     WindowRescaled(window::Id, f32),
@@ -1129,11 +1135,11 @@ impl Launchpad {
                 Task::none()
             }
 
-            Message::PointerReleased(mouse::Button::Left) => {
+            Message::PointerReleased { button: mouse::Button::Left, carried } => {
                 let Some(drag) = self.drag.take() else {
                     return Task::none();
                 };
-                if !drag.active {
+                if !(drag.active || carried) {
                     // Treated as a normal click!
                     match drag.payload {
                         DragPayload::GridItem { page, index, .. } => {
@@ -1190,7 +1196,7 @@ impl Launchpad {
                 Task::none()
             }
 
-            Message::PointerReleased(_) => Task::none(),
+            Message::PointerReleased { .. } => Task::none(),
 
             Message::TilePress { page, index } => {
                 self.context_menu = None;
@@ -3765,9 +3771,17 @@ fn heard(event: Event, status: event::Status, id: window::Id) -> Option<Message>
                 None
             }
         }
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            PRESSED_XY.store(LAST_CURSOR_XY.load(Ordering::Relaxed), Ordering::Relaxed);
+            None
+        }
         // Always: a quick click's press and release come together, and
-        // then nobody has been told yet that something is held.
-        Event::Mouse(mouse::Event::ButtonReleased(btn)) => Some(Message::PointerReleased(btn)),
+        // then nobody has been told yet that something is held. Nor how far
+        // it was taken, which is measured here.
+        Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+            let carried = load_cursor().distance(unpack(PRESSED_XY.load(Ordering::Relaxed))) >= pager::DRAG_THRESHOLD_PX;
+            Some(Message::PointerReleased { button, carried })
+        }
         Event::Mouse(mouse::Event::Pinched { delta, .. }) => Some(Message::Pinch(delta)),
         Event::Window(window::Event::Rescaled(scale)) => {
             Some(Message::WindowRescaled(id, scale))
