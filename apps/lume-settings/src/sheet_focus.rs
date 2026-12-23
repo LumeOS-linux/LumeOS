@@ -5,6 +5,7 @@
 //! take the keyboard says which it is; the buttons have no name of their own.
 
 use cosmic::Element;
+use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::widget::operation::focusable::{self, Focusable, unfocus};
 use cosmic::iced::advanced::widget::operation::{Outcome, then};
@@ -21,24 +22,32 @@ pub fn turned() -> Task<cosmic::Action<Message>> {
 }
 
 /// Where the keyboard starts in a sheet that came: in one with no field, on the
-/// first of the two buttons it ends with, the one that changes nothing.
+/// first button of the row it ends with, the one that changes nothing.
 pub fn start() -> Task<cosmic::Action<Message>> {
     operate(first::<()>()).discard()
 }
 
 pub(crate) fn first<T: Send + 'static>() -> impl Operation<T> {
-    then(Inside::default(), |all: Inside| Nth { at: if all.field { usize::MAX } else { all.total.saturating_sub(2) }, seen: 0 })
+    then(Inside::default(), |all: Inside| Nth { at: if all.field { usize::MAX } else { all.foot }, seen: 0 })
 }
 
 /// What a sheet has that takes the keyboard, the page under it left out.
 #[derive(Debug, Clone, Copy, Default)]
 struct Inside {
     total: usize,
+    /// The first of the row the last one is in, and the middle of that row.
+    foot: usize,
+    row: Option<f32>,
     field: bool,
 }
 
 impl Operation<Inside> for Inside {
-    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, _: &mut dyn Focusable) {
+    fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+        let middle = bounds.center_y();
+        if self.row.is_none_or(|row| (row - middle).abs() > 1.0) {
+            self.foot = self.total;
+        }
+        self.row = Some(middle);
         self.total += 1;
     }
 
@@ -106,7 +115,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Under<'_> {
         let child = &mut tree.children[0];
         let content = self.content.as_widget_mut();
         if self.covered {
-            if held.0.is_none() {
+            // A sheet of another page may come with no frame in between.
+            if held.0.is_none_or(|(page, _)| page != self.page) {
                 let mut count = focusable::count();
                 content.operate(child, layout, renderer, &mut cosmic::iced::advanced::widget::operation::black_box(&mut count));
                 let at = if let Outcome::Some(all) = count.finish() { all.focused } else { None };
@@ -170,6 +180,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Under<'_> {
     ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
     }
+
+    fn drag_destinations(&self, tree: &Tree, layout: Layout<'_>, renderer: &cosmic::Renderer, rectangles: &mut DndDestinationRectangles) {
+        self.content.as_widget().drag_destinations(&tree.children[0], layout, renderer, rectangles);
+    }
 }
 
 impl<'a> From<Under<'a>> for Element<'a, Message> {
@@ -228,5 +242,38 @@ impl<T> Operation<T> for Nth {
 
     fn traverse(&mut self, on: &mut dyn FnMut(&mut dyn Operation<T>)) {
         on(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::Point;
+
+    struct Button;
+
+    impl Focusable for Button {
+        fn is_focused(&self) -> bool {
+            false
+        }
+        fn focus(&mut self) {}
+        fn unfocus(&mut self) {}
+    }
+
+    /// The buttons in the middle of a sheet are not where it starts.
+    #[test]
+    fn a_sheet_starts_in_the_row_it_ends_with() {
+        let button = |x: f32, y: f32, high: f32| Rectangle::new(Point::new(x, y), Size::new(80.0, high));
+        let start = |all: &[Rectangle]| {
+            let mut inside = Inside::default();
+            for bounds in all {
+                Operation::<Inside>::focusable(&mut inside, None, *bounds, &mut Button);
+            }
+            inside.foot
+        };
+        let (copy, restart) = (button(0.0, 100.0, 28.0), button(90.0, 100.0, 28.0));
+        assert_eq!(start(&[copy, restart, button(0.0, 200.0, 32.0)]), 2, "one alone");
+        assert_eq!(start(&[copy, button(0.0, 200.0, 32.0), button(90.0, 202.0, 28.0)]), 1, "two, of two heights");
+        assert_eq!(start(&[button(0.0, 200.0, 32.0)]), 0);
     }
 }

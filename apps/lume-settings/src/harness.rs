@@ -1918,10 +1918,14 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
     };
     let enter = || key(Key::Named(Named::Enter), keyboard::key::Code::Enter);
     let space = || key(Key::Character(" ".into()), keyboard::key::Code::Space);
-    for (section, which, cancels) in [
-        (Section::Updates, "reiniciar", "CancelRestart"),
-        (Section::Bluetooth, "esquecer", ""),
-        (Section::Displays, "telas", "Revert"),
+    // How many buttons the sheet ends with, and what the first of them says.
+    for (section, which, foot, cancels) in [
+        (Section::Updates, "reiniciar", 2, "CancelRestart"),
+        (Section::Bluetooth, "esquecer", 2, "CancelForget"),
+        (Section::Bluetooth, "parear-mostra", 1, "PromptDismiss"),
+        (Section::Displays, "telas", 2, "Revert"),
+        (Section::Wifi, "rede", 2, "CloseDetails"),
+        (Section::Wifi, "rede-aberta", 1, "CloseDetails"),
     ] {
         let mut b = Bench::new(section);
         let _ = b.draw();
@@ -1939,9 +1943,9 @@ fn a_sheet_starts_on_the_button_that_changes_nothing() {
         }
         let _ = b.operate::<()>(sheet_focus::first());
         let all = b.operate(count()).unwrap();
-        assert_eq!(all.focused, Some(all.total - 2), "{which}");
+        assert_eq!(all.focused, Some(all.total - foot), "{which}");
         let (msgs, _) = b.send(enter());
-        assert!(!msgs.is_empty() && format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
+        assert!(format!("{msgs:?}").contains(cancels), "{which}: {msgs:?}");
     }
     // The field has it.
     let mut b = Bench::new(Section::Wifi);
