@@ -26,8 +26,9 @@ pub(super) const SHAPE: Shape = Shape {
     dot_focused: 12.0,
     separator_inset: 0.18,
     tip_air: 16.5,
-    menu_air: 7.0,
-    peek_air: 7.0,
+    menu_air: 9.5,
+    peek_air: 9.5,
+    plate_spare: 2.5,
     head_gap: 10.0,
     foot_gap: 0.0,
 };

@@ -119,6 +119,8 @@ struct Shape {
     tip_air: f32,
     menu_air: f32,
     peek_air: f32,
+    /// How much less of that air there is over the plate than over the icon.
+    plate_spare: f32,
     /// In the windows' card: from the head to the tiles, from a picture to its foot.
     head_gap: f32,
     foot_gap: f32,
@@ -131,6 +133,7 @@ const TODAY: Shape = Shape {
     tip_air: 25.0,
     menu_air: 14.0,
     peek_air: 24.0,
+    plate_spare: 0.0,
     head_gap: 0.0,
     foot_gap: 7.0,
 };
@@ -566,9 +569,10 @@ impl Dock {
     /// which does not grow (the owner, 21/12: "sem aumento na barra, só o
     /// magnify"), or the fullest icon over it, where the magnification takes it
     /// past the plate's top. The same through a hover and on every output; what
-    /// the layer keeps room for, and what the peek card and the menus keep off.
+    /// the layer keeps room for, and what the peek card and the menus keep off
+    /// (the plate by [`Shape::plate_spare`] less).
     fn reach(&self) -> f32 {
-        self.plate_h().max(dot_room() + self.icon_size() * (1.0 + self.magnify_scale()))
+        (self.plate_h() - shape().plate_spare).max(dot_room() + self.icon_size() * (1.0 + self.magnify_scale()))
     }
 
     fn thumb_h(&self) -> f32 {
@@ -4476,6 +4480,15 @@ mod tests {
         // Two pixels around the bubble are the glass's.
         near(bottom(dock.name_rect(&up, 0)) + 2.0, 85.0, "the name");
         assert_eq!((dot_room(), shape().dot_off, shape().dot_focused), (13.0, 4.0, 12.0));
+        // As drawn: 9.5 over the icon under the pointer, whose top is 68.5 off the edge there, and
+        // 7 over the plate; an icon that grows more takes them up with it, one that does not grow no lower.
+        up.peek = Some(("app0".into(), 600.0));
+        for (scale, off) in [(core::MAGNIFY, 78.0), (0.6, 8.0 + 13.0 + 38.0 * 1.6 + 9.5), (0.0, 78.0)] {
+            dock.cfg.magnify_scale = scale;
+            let bottom = |r: Rectangle| dock.layer_h() - r.y - r.height;
+            let (menu, card) = (dock.menu_rect(&up.output, &dock.apps[0], 600.0), dock.peek(&up).expect("it runs").3);
+            assert!((bottom(menu) - off).abs() < 1e-3 && (bottom(card) - off).abs() < 1e-3, "{scale}: {menu:?} {card:?}, not {off}");
+        }
     }
 
     /// An app with no icon is read whatever is behind the Dock: its plate
