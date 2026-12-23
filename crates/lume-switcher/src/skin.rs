@@ -334,7 +334,7 @@ impl Skin {
 
     /// The new look's card, whole.
     pub fn sheet<'a, M: 'a>(&self, width: f32, content: Element<'a, M>) -> Element<'a, M> {
-        lume_ui::shell::sheet::sheet(self.look, |_| content).width(width).view()
+        lume_ui::shell::sheet::sheet(self.look, |_| container(content).width(width).clip(true)).width(width).view()
     }
 
     /// The selection ring; today's glows.
