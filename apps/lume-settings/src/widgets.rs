@@ -1543,15 +1543,16 @@ pub fn ghost_button<'a, M: Clone + 'static>(
 }
 
 /// The mark of the one in use, of several: a ring, thick in the accent when it
-/// is this one. As big as a box to tick, and its line the same.
-pub fn radio<'a, M: Clone + 'static>(on: bool, on_press: M, look: &Look) -> Element<'a, M> {
+/// is this one. As big as a box to tick, and its line the same. `name` is of
+/// what it chooses, which is written beside it.
+pub fn radio<'a, M: Clone + 'static>(on: bool, name: impl Into<Cow<'a, str>>, on_press: M, look: &Look) -> Element<'a, M> {
     const ON_W: f32 = 5.5;
     let t = &tokens::now().checkbox;
     let radius = t.size / 2.0;
     let (width, color) = if on { (ON_W, chosen_ink(look)) } else { (t.line_w, look.palette.control.ink_3) };
     let mark = plain(widget::Space::new(), Color::TRANSPARENT, Border { radius: radius.into(), width, color }).width(t.size).height(t.size);
     let button = widget::button::custom(mark).padding(0).class(veil_class(radius.into(), look)).on_press(on_press);
-    focus::ring(button, radius, &look.palette).into()
+    focus::named(button, name, radius, &look.palette).no_tip().into()
 }
 
 /// TextButton with `settingsStyle`: 24 px (19 `compact`), a demibold 11 px
