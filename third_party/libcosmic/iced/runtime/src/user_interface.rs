@@ -318,9 +318,17 @@ where
 
                     // Asked of the overlay as this event left it: by the time
                     // the base hears of the event, it may be another or gone.
+                    // Of moves that end in the same place, asked once: a long
+                    // menu goes through all of its rows to answer.
+                    if events.get(i + 1).is_some_and(|next| {
+                        same_move(event, next) && at(i) == at(i + 1)
+                    }) {
+                        continue;
+                    }
+
                     let answer =
                         beneath(overlay, Layout::new(&layout), at(i), renderer);
-                    base_cursors.push(answer.0);
+                    base_cursors.resize(i + 1, answer.0);
                     answered = Some((at(i), answer));
                 }
 
@@ -683,29 +691,28 @@ fn settled(
     events: &[Event],
     mut cursors: Vec<mouse::Cursor>,
 ) -> Vec<mouse::Cursor> {
-    #[derive(PartialEq)]
-    enum Moving {
-        Pointer,
-        Finger(touch::Finger),
-    }
-
-    let moving = |event: &Event| match event {
-        Event::Mouse(mouse::Event::CursorMoved { .. }) => Some(Moving::Pointer),
-        Event::Touch(touch::Event::FingerMoved { id, .. }) => {
-            Some(Moving::Finger(*id))
-        }
-        _ => None,
-    };
-
     for i in (1..cursors.len().min(events.len())).rev() {
-        let last = moving(&events[i]);
-
-        if last.is_some() && last == moving(&events[i - 1]) {
+        if same_move(&events[i - 1], &events[i]) {
             cursors[i - 1] = cursors[i];
         }
     }
 
     cursors
+}
+
+/// Whether both are moves of the pointer, or both of the same finger.
+fn same_move(one: &Event, next: &Event) -> bool {
+    match (one, next) {
+        (
+            Event::Mouse(mouse::Event::CursorMoved { .. }),
+            Event::Mouse(mouse::Event::CursorMoved { .. }),
+        ) => true,
+        (
+            Event::Touch(touch::Event::FingerMoved { id: one, .. }),
+            Event::Touch(touch::Event::FingerMoved { id: next, .. }),
+        ) => one == next,
+        _ => false,
+    }
 }
 
 /// Where the pointer is for what is beneath `overlay`, and what it does there.
