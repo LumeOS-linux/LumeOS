@@ -3,7 +3,10 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Display server kind for a desktop session entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -17,13 +20,6 @@ impl SessionKind {
         match self {
             Self::Wayland => "wayland",
             Self::X11 => "x11",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Wayland => "Wayland",
-            Self::X11 => "X11",
         }
     }
 }
@@ -68,12 +64,34 @@ impl SessionEntry {
                 env.push(format!("XDG_SESSION_DESKTOP={first}"));
             }
         }
+        env.push(format!("DESKTOP_SESSION={}", self.id));
         env
     }
 
-    /// Compact display title for the session pill button.
-    pub fn short_label(&self) -> &str {
-        &self.name
+    /// The command for `StartSession`: the session through the login-shell
+    /// wrapper when it is installed. greetd joins the words with spaces and
+    /// hands them to `/bin/sh -c`, so each one is quoted here.
+    pub fn launch_cmd(&self, wrapper: &Path) -> Vec<String> {
+        let wrapped = wrapper.is_file().then(|| wrapper.to_string_lossy().into_owned());
+        wrapped.iter().chain(self.cmd.iter()).map(|w| shell_quote(w)).collect()
+    }
+
+    /// Its name without what is in parentheses: "LumeOS (lume-comp)" is
+    /// "LumeOS" on the screen.
+    pub fn menu_label(&self) -> &str {
+        self.name.split(" (").next().filter(|s| !s.is_empty()).unwrap_or(&self.name)
+    }
+}
+
+/// Runs the session as SDDM does (the user's login shell, output to a log).
+pub const LOGIN_WRAPPER: &str = "/usr/local/lib/lumeos/lume-login-session";
+
+fn shell_quote(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
     }
 }
 
@@ -310,7 +328,11 @@ fn is_desktop_field_code(token: &str) -> bool {
 }
 
 /// Returns the state file path used to persist the last selected session ID.
+/// (`$LUME_GREETER_LAST_SESSION`, from lume-greeter-session, first).
 pub fn last_session_state_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("LUME_GREETER_LAST_SESSION").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
     if let Ok(state_home) = std::env::var("XDG_STATE_HOME")
         && !state_home.trim().is_empty()
     {
@@ -329,9 +351,21 @@ pub fn load_last_session() -> Option<String> {
     load_last_session_at(&last_session_state_path())
 }
 
-/// Loads the last selected session ID from a specific path.
+/// More than any account or session is called.
+const MAX_NAME_BYTES: u64 = 256;
+
+/// Loads the last selected session ID from a specific path. What is damaged counts as nothing.
 pub fn load_last_session_at(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
+    // Only the file itself: no link, and no pipe, which would hold the login screen.
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    if file.take(MAX_NAME_BYTES + 1).read_to_string(&mut raw).ok()? as u64 > MAX_NAME_BYTES {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         None
@@ -345,12 +379,56 @@ pub fn save_last_session(session_id: &str) {
     let _ = save_last_session_at(&last_session_state_path(), session_id);
 }
 
-/// Persists the selected session ID to a specific path.
+/// Who logged in last, kept next to the session: the account the login screen
+/// starts on.
+pub fn load_last_user() -> Option<String> {
+    load_last_session_at(&last_session_state_path().with_file_name("last-user"))
+}
+
+/// A session that is over sooner than this never got to a desktop.
+const NO_SESSION: Duration = Duration::from_secs(10);
+
+/// Who is logging in now. Whether they are the last one, [`settle_login`] says when they are back.
+pub fn save_login(username: &str) {
+    let _ = save_last_session_at(&last_session_state_path().with_file_name("login"), username);
+}
+
+/// To be called once, as the login screen starts. Returns whose session ended as soon as it began:
+/// an account without a desktop here. It doesn't become the one the login screen starts on.
+pub fn settle_login() -> Option<String> {
+    settle_login_at(&last_session_state_path().with_file_name("login"), SystemTime::now())
+}
+
+fn settle_login_at(login: &Path, now: SystemTime) -> Option<String> {
+    let name = load_last_session_at(login);
+    let began = fs::symlink_metadata(login).and_then(|m| m.modified()).ok();
+    let _ = fs::remove_file(login);
+    let name = name?;
+    // A clock that was set back says nothing about the session.
+    if began.and_then(|t| now.duration_since(t).ok()).is_some_and(|lasted| lasted < NO_SESSION) {
+        return Some(name);
+    }
+    let _ = save_last_session_at(&login.with_file_name("last-user"), &name);
+    None
+}
+
+/// Persists the selected session ID to a specific path, whole or not at all.
 pub fn save_last_session_at(path: &Path, session_id: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{session_id}\n"))
+    let new = path.with_extension("new");
+    let _ = fs::remove_file(&new);
+    let saved = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new)
+        .and_then(|mut file| file.write_all(format!("{session_id}\n").as_bytes()))
+        .and_then(|()| fs::rename(&new, path));
+    if saved.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    saved
 }
 
 #[cfg(test)]
@@ -382,6 +460,7 @@ Type=Application
                 "XDG_SESSION_TYPE=wayland",
                 "XDG_CURRENT_DESKTOP=LumeOS:Wayland",
                 "XDG_SESSION_DESKTOP=LumeOS",
+                "DESKTOP_SESSION=lumeos-comp",
             ]
         );
     }
@@ -452,6 +531,67 @@ Type=Application
         ));
         save_last_session_at(&path, "lumeos-comp").unwrap();
         assert_eq!(load_last_session_at(&path).as_deref(), Some("lumeos-comp"));
+        assert!(!path.with_extension("new").exists());
+
+        // Damaged: too long, not text, not a file.
+        std::fs::write(&path, "a".repeat(1 << 20)).unwrap();
+        assert_eq!(load_last_session_at(&path), None);
+        std::fs::write(&path, [0xff, 0xfe, 0]).unwrap();
+        assert_eq!(load_last_session_at(&path), None);
+        assert_eq!(load_last_session_at(path.parent().unwrap()), None);
+
+        // A link, even to a good one, and a pipe, which nobody writes to.
+        let dir = path.parent().unwrap();
+        let (good, link, pipe) = (dir.join("good"), dir.join("link"), dir.join("pipe"));
+        save_last_session_at(&good, "lumeos-comp").unwrap();
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        assert_eq!(load_last_session_at(&link), None);
+        let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        // SAFETY: a path that lives for the whole call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (sender, ended) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(load_last_session_at(&pipe)));
+        assert_eq!(ended.recv_timeout(std::time::Duration::from_secs(10)), Ok(None));
+
+        // What can't be saved leaves nothing behind.
+        let taken = dir.join("taken");
+        fs::create_dir_all(taken.join("full")).unwrap();
+        assert!(save_last_session_at(&taken, "x").is_err());
+        assert!(!taken.with_extension("new").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_session_that_ends_at_once_is_not_the_last_one() {
+        let dir = std::env::temp_dir().join(format!("lume-greeter-settle-{}", std::process::id()));
+        let (login, last) = (dir.join("login"), dir.join("last-user"));
+        save_last_session_at(&last, "ana").unwrap();
+        let back_after = |secs: i64| {
+            save_last_session_at(&login, "bia").unwrap();
+            let began = fs::metadata(&login).unwrap().modified().unwrap();
+            let gap = Duration::from_secs(secs.unsigned_abs());
+            let ended = settle_login_at(&login, if secs < 0 { began - gap } else { began + gap });
+            assert!(!login.exists());
+            (ended, load_last_session_at(&last).unwrap())
+        };
+        assert_eq!(back_after(1), (Some("bia".into()), "ana".into()));
+        assert_eq!(back_after(9), (Some("bia".into()), "ana".into()));
+        assert_eq!(back_after(10), (None, "bia".into()));
+        save_last_session_at(&last, "ana").unwrap();
+        assert_eq!(back_after(-60), (None, "bia".into()));
+        // Nobody logged in since.
+        assert_eq!(settle_login_at(&login, SystemTime::now()), None);
+        assert_eq!(load_last_session_at(&last).as_deref(), Some("bia"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn launch_command_is_quoted_and_wrapped_only_when_installed() {
+        let e = parse_desktop_session("x", "[Desktop Entry]\nName=X\nExec=/opt/my\\ app --a='b;c'\n", SessionKind::Wayland).unwrap();
+        assert_eq!(e.launch_cmd(Path::new("/nonexistent")), ["'/opt/my app'", "'--a=b;c'"]);
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(e.launch_cmd(&me).len(), 3);
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert!(e.session_env().contains(&"DESKTOP_SESSION=x".to_string()));
     }
 }

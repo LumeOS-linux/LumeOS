@@ -176,7 +176,7 @@ assert_grep '/usr/lib/systemd/user' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop ta
 assert_not_grep 'install-greeter\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-greeter.sh"
 assert_not_grep 'install-themes\.sh' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop does not ship broken install-themes.sh"
 assert_not_grep 'pkgdir.*/etc/greetd/config\.toml' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop never clobbers /etc/greetd/config.toml"
-assert_grep 'greetd\.config\.toml' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop installs /usr/share/lumeos/greeter/greetd.config.toml"
+assert_not_grep '^[^#]*(greetd\.config\.toml|lume-greeter-session)' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop sets no login screen up: it does not have all of it"
 assert_grep 'data/xdg/lumeos-mimeapps\.list' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop uses F28 data/xdg/lumeos-mimeapps.list"
 assert_grep 'data/xdg/lumeos-mimeapps\.viewer\.list' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop appends F28 viewer mimeapps fragment"
 assert_grep 'data/polkit/org\.lumeos\.update\.policy' "${PKG_DESKTOP}" "PKGBUILD.lumeos-desktop installs F29 Polkit update policy"
@@ -367,7 +367,6 @@ if bash -c '
     usr/bin/lume-desktop
     usr/bin/lume-hints
     usr/bin/lume-session-comp
-    usr/bin/lume-greeter-session
     usr/bin/lume-doctor
     usr/bin/lume-lock-session
     usr/bin/lume-firstboot-setup
@@ -391,7 +390,6 @@ if bash -c '
     etc/xdg/xdg-desktop-portal/lumeos-portals.conf
     etc/xdg/lumeos-mimeapps.list
     usr/share/lumeos/wallpaper.jpg
-    usr/share/lumeos/greeter/greetd.config.toml
     usr/share/Kvantum/KvLibadwaita/KvLibadwaitaDark.kvconfig
     usr/share/licenses/lumeos-desktop/LICENSE
   )
@@ -425,10 +423,10 @@ if bash -c '
     fail "pkgdir must not own /etc/greetd/config.toml"
   fi
 
-  if [[ ! -e "${desk_full_pkg}/usr/share/lumeos/greeter/install-greeter.sh" ]]; then
-    ok "pkgdir omits broken install-greeter.sh"
+  if [[ ! -e "${desk_full_pkg}/usr/share/lumeos/greeter" && ! -e "${desk_full_pkg}/usr/bin/lume-greeter-session" ]]; then
+    ok "pkgdir sets no login screen up"
   else
-    fail "pkgdir unexpectedly shipped install-greeter.sh"
+    fail "pkgdir has a part of the login screen, which would not open"
   fi
 
   if [[ ! -e "${desk_full_pkg}/usr/share/lumeos/themes/install-themes.sh" ]]; then
@@ -437,8 +435,6 @@ if bash -c '
     fail "pkgdir unexpectedly shipped install-themes.sh"
   fi
 
-  assert_grep '^command = "/usr/bin/lume-greeter-session"$' "${desk_full_pkg}/usr/share/lumeos/greeter/greetd.config.toml" \
-    "packaged greetd.config.toml invokes /usr/bin/lume-greeter-session"
   assert_grep '^Exec=/usr/bin/lume-session-comp$' "${desk_full_pkg}/usr/share/wayland-sessions/lumeos-comp.desktop" \
     "packaged lumeos-comp.desktop invokes /usr/bin/lume-session-comp"
   assert_grep '^ExecStart=/usr/bin/lume-files --portal$' "${desk_full_pkg}/usr/lib/systemd/user/xdg-desktop-portal-lume-files.service" \
@@ -464,7 +460,6 @@ if bash -c '
   fi
 
   leaks="$(grep -RnE '/usr/local/bin|/home/[^/]+/\.local/bin|%h/\.local/bin|@BINDIR@|@SCRIPTDIR@' \
-    "${desk_full_pkg}/usr/share/lumeos/greeter" \
     "${desk_full_pkg}/usr/share/wayland-sessions" \
     "${desk_full_pkg}/usr/share/applications" \
     "${desk_full_pkg}/usr/share/dbus-1" \

@@ -5,15 +5,21 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Room for any password the UI accepts, JSON-escaped (6 bytes per byte).
+const FRAME_CAPACITY: usize = 8 * 1024;
+/// Longest password the UI accepts, in bytes.
+pub const MAX_PASSWORD_BYTES: usize = 1024;
 const MAX_AUTH_STEPS: usize = 16;
 
 /// Environment variable pointing to the active `greetd` Unix domain socket.
 pub const GREETD_SOCK_ENV: &str = "GREETD_SOCK";
 
-/// Request sent from the greeter to `greetd`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Request sent from the greeter to `greetd`. No `Debug` derive: a response
+/// carries the password.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     CreateSession {
@@ -28,6 +34,25 @@ pub enum Request {
         env: Vec<String>,
     },
     CancelSession,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::CreateSession { .. } => "CreateSession",
+            Self::PostAuthMessageResponse { .. } => "PostAuthMessageResponse(..)",
+            Self::StartSession { .. } => "StartSession",
+            Self::CancelSession => "CancelSession",
+        })
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        if let Self::PostAuthMessageResponse { response: Some(secret) } = self {
+            secret.zeroize();
+        }
+    }
 }
 
 /// Error category returned by `greetd`.
@@ -106,7 +131,10 @@ where
     W: AsyncWriteExt + Unpin,
     T: Serialize,
 {
-    let json = serde_json::to_vec(payload)
+    // The frame may hold the password: sized up front, so growing never leaves
+    // a copy behind, and wiped when dropped.
+    let mut json = Zeroizing::new(Vec::with_capacity(FRAME_CAPACITY));
+    serde_json::to_writer(&mut *json, payload)
         .map_err(|e| format!("Failed to serialize greetd IPC message: {e}"))?;
     if json.len() > MAX_FRAME_BYTES {
         return Err(format!("greetd IPC payload too large: {} bytes", json.len()));
@@ -156,7 +184,7 @@ where
 pub async fn authenticate_and_start(
     socket_path: &Path,
     username: String,
-    password: String,
+    password: Zeroizing<String>,
     cmd: Vec<String>,
     env: Vec<String>,
 ) -> Result<(), String> {
@@ -167,7 +195,8 @@ pub async fn authenticate_and_start(
     let mut client = GreetdClient::connect(socket_path).await?;
     let mut response = client.send(&Request::CreateSession { username }).await?;
     let mut password_sent = false;
-    let mut last_error_msg: Option<String> = None;
+    // What the PAM modules said (pam_faillock's lockout notice comes as info).
+    let mut said: Vec<String> = Vec::new();
 
     for _ in 0..MAX_AUTH_STEPS {
         match response {
@@ -194,32 +223,34 @@ pub async fn authenticate_and_start(
                 description,
             } => {
                 client.cancel_best_effort().await;
-                return Err(format_greetd_error(error_type, &description, last_error_msg.as_deref()));
+                return Err(format_greetd_error(error_type, &description, &said));
             }
             Response::AuthMessage {
                 auth_message_type,
                 auth_message,
             } => match auth_message_type {
-                AuthMessageType::Secret | AuthMessageType::Visible => {
+                AuthMessageType::Secret => {
                     if password_sent {
                         client.cancel_best_effort().await;
-                        return Err("Incorrect password".to_string());
+                        return Err("This account needs a second step; sign in on a text console (Ctrl+Alt+F3)".to_string());
                     }
                     password_sent = true;
                     response = client
                         .send(&Request::PostAuthMessageResponse {
-                            response: Some(password.clone()),
+                            response: Some(password.as_str().to_owned()),
                         })
                         .await?;
                 }
-                AuthMessageType::Info => {
-                    response = client
-                        .send(&Request::PostAuthMessageResponse { response: None })
-                        .await?;
+                // An echo-on prompt is not asking for the password: never
+                // answer it with one.
+                AuthMessageType::Visible => {
+                    client.cancel_best_effort().await;
+                    return Err("This account needs a second step; sign in on a text console (Ctrl+Alt+F3)".to_string());
                 }
-                AuthMessageType::Error => {
-                    if !auth_message.trim().is_empty() {
-                        last_error_msg = Some(auth_message.trim().to_string());
+                AuthMessageType::Info | AuthMessageType::Error => {
+                    let line = auth_message.trim();
+                    if !line.is_empty() {
+                        said.push(line.to_string());
                     }
                     response = client
                         .send(&Request::PostAuthMessageResponse { response: None })
@@ -233,19 +264,11 @@ pub async fn authenticate_and_start(
     Err("Authentication exceeded maximum conversation steps".to_string())
 }
 
-fn format_greetd_error(
-    error_type: ErrorType,
-    description: &str,
-    last_pam_error: Option<&str>,
-) -> String {
+fn format_greetd_error(error_type: ErrorType, description: &str, said: &[String]) -> String {
     match error_type {
         ErrorType::AuthError => {
-            if let Some(msg) = last_pam_error
-                && !msg.is_empty()
-            {
-                return msg.to_string();
-            }
-            "Incorrect password".to_string()
+            // Anything else a module says next to a refusal is not worth more.
+            refusal_text(said).unwrap_or_else(|| INCORRECT.to_string())
         }
         ErrorType::Error => {
             if description.trim().is_empty() {
@@ -255,6 +278,33 @@ fn format_greetd_error(
             }
         }
     }
+}
+
+/// The password was refused, and nothing more is known.
+pub const INCORRECT: &str = "Incorrect password";
+
+/// Why an account is refused whatever its password, when the PAM modules said
+/// so; in the words of Linux-PAM or of its Portuguese translation, which one it
+/// is depends on the system. pam_faillock: "The account is locked due to 5
+/// failed logins." and "(1 minute left to unlock)".
+fn refusal_text(said: &[String]) -> Option<String> {
+    let all = said.join(" ");
+    let low = all.to_lowercase();
+    if low.contains("account has expired") || low.contains("conta expirou") || low.contains("usuário expirou") {
+        return Some("This account has expired".to_string());
+    }
+    if !low.contains("locked") && !low.contains("bloquead") {
+        return None;
+    }
+    let minutes = low
+        .split('(')
+        .find(|part| part.contains("left to unlock") || part.contains("para desbloquear"))
+        .and_then(|part| part.split(|c: char| !c.is_ascii_digit()).find(|n| !n.is_empty()));
+    Some(match minutes {
+        Some("1") => "Too many attempts. Try again in 1 minute".to_string(),
+        Some(n) => format!("Too many attempts. Try again in {n} minutes"),
+        None => "Too many attempts. Try again in a moment".to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -337,7 +387,7 @@ mod tests {
         let result = authenticate_and_start(
             &sock_path,
             "alice".to_string(),
-            "s3cr3t".to_string(),
+            Zeroizing::new("s3cr3t".to_string()),
             vec!["/usr/bin/lume-session-comp".to_string()],
             vec!["XDG_SESSION_TYPE=wayland".to_string()],
         )
@@ -399,7 +449,7 @@ mod tests {
         let err = authenticate_and_start(
             &sock_path,
             "alice".to_string(),
-            "wrong".to_string(),
+            Zeroizing::new("wrong".to_string()),
             vec!["lume-session-comp".to_string()],
             vec![],
         )
@@ -430,7 +480,7 @@ mod tests {
         let res = authenticate_and_start(
             &sock_path,
             "alice".to_string(),
-            String::new(),
+            Zeroizing::new(String::new()),
             vec!["weston".to_string()],
             vec![],
         )
@@ -439,5 +489,64 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         server.await.unwrap();
         assert!(res.is_ok());
+    }
+
+    #[test]
+    fn requests_never_print_the_password() {
+        let r = Request::PostAuthMessageResponse { response: Some("hunter2".into()) };
+        assert!(!format!("{r:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn the_longest_password_never_grows_its_frame() {
+        let worst = "\u{1}".repeat(MAX_PASSWORD_BYTES);
+        let r = Request::PostAuthMessageResponse { response: Some(worst) };
+        assert!(serde_json::to_vec(&r).unwrap().len() <= FRAME_CAPACITY);
+    }
+
+    #[test]
+    fn lockouts_say_how_long() {
+        let said = ["The account is locked due to 5 failed logins.".to_string(), "(1 minute left to unlock)".to_string()];
+        assert_eq!(format_greetd_error(ErrorType::AuthError, "", &said), "Too many attempts. Try again in 1 minute");
+        assert_eq!(format_greetd_error(ErrorType::AuthError, "", &said[..1]), "Too many attempts. Try again in a moment");
+        assert_eq!(format_greetd_error(ErrorType::AuthError, "x", &["Welcome".to_string()]), "Incorrect password");
+    }
+
+    /// The very lines of Linux-PAM's pt_BR catalogue.
+    #[test]
+    fn refusals_are_understood_in_portuguese_too() {
+        let of = |said: &[&str]| {
+            let said: Vec<String> = said.iter().map(|s| s.to_string()).collect();
+            format_greetd_error(ErrorType::AuthError, "", &said)
+        };
+        let locked = "Conta bloqueada devido a 3 falhas de login.";
+        assert_eq!(of(&[locked, "(1 minuto restante para desbloquear)"]), "Too many attempts. Try again in 1 minute");
+        assert_eq!(of(&[locked, "(10 minutos restante para desbloquear)"]), "Too many attempts. Try again in 10 minutes");
+        assert_eq!(of(&[locked, "(minutos restantes para desbloquear: 7)"]), "Too many attempts. Try again in 7 minutes");
+        assert_eq!(of(&[locked]), "Too many attempts. Try again in a moment");
+        let expired = "This account has expired";
+        assert_eq!(of(&["Your account has expired; please contact your system administrator."]), expired);
+        assert_eq!(of(&["Sua conta expirou; entre em contato com o administrador do sistema."]), expired);
+        assert_eq!(of(&["Sua senha não expirou."]), "Incorrect password");
+    }
+
+    /// The password goes only to a prompt that hides it.
+    #[tokio::test]
+    async fn visible_prompts_never_get_the_password() {
+        let sock_path = unique_sock_path("visible");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _: Request = read_frame(&mut stream).await.unwrap();
+            let ask = Response::AuthMessage { auth_message_type: AuthMessageType::Visible, auth_message: "Code:".into() };
+            write_frame(&mut stream, &ask).await.unwrap();
+            let next: Request = read_frame(&mut stream).await.unwrap();
+            write_frame(&mut stream, &Response::Success).await.unwrap();
+            next
+        });
+        let res = authenticate_and_start(&sock_path, "alice".into(), Zeroizing::new("s3cr3t".into()), vec!["x".into()], vec![]).await;
+        let _ = std::fs::remove_file(&sock_path);
+        assert_eq!(server.await.unwrap(), Request::CancelSession);
+        assert!(res.is_err());
     }
 }

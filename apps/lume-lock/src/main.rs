@@ -35,6 +35,7 @@ mod wallpaper;
 mod auth;
 mod cli;
 mod layout;
+mod nevoa;
 mod ready;
 mod style;
 
@@ -60,6 +61,7 @@ use cosmic::iced::widget::{column, row, stack};
 use cosmic::iced::{self, Alignment, ContentFit, Event, Length, Padding, Subscription, keyboard, mouse, touch, window};
 use cosmic::widget::{self, container, image, svg, text};
 use cosmic::{Application, Element, executor};
+use lume_ui::palette::Palette;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::cli::Flags;
@@ -173,9 +175,12 @@ enum Message {
     SessionLockFinished,
     SessionLockFocused(window::Id),
     SessionUnlocked,
-    WallpaperLoaded(Option<image::Handle>),
+    /// The picture, and how light it is behind the clock.
+    WallpaperLoaded(Option<(image::Handle, f32)>),
     AvatarLoaded(Option<image::Handle>),
     ForceExit,
+    /// The theme and the accent, when they could be read.
+    Look(Option<Palette>),
 }
 
 struct LockApp {
@@ -196,6 +201,11 @@ struct LockApp {
     user: UserEntry,
     avatar: Option<image::Handle>,
     wallpaper: Option<image::Handle>,
+    /// Of the visual `nevoa`, and `None` in today's, which has colours of its own.
+    look: Option<Palette>,
+    /// One at a time: it may never end.
+    reading_look: bool,
+    wall_dark: bool,
 
     password: Zeroizing<String>,
     /// The active keyboard layout ("BR"), when the keymap says.
@@ -270,13 +280,24 @@ impl LockApp {
         })
     }
 
+    /// Follows the theme, in the visual that has one.
+    fn read_look(&mut self) -> Task<Message> {
+        if self.look.is_none() || self.reading_look {
+            return Task::none();
+        }
+        self.reading_look = true;
+        Task::perform(nevoa::read_look(), |look| cosmic::Action::App(Message::Look(look)))
+    }
+
     fn load_images(&self, wallpaper_override: Option<PathBuf>) -> Task<Message> {
         let home = self.user.home.clone();
         let wall = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let path = auth::resolve_wallpaper(wallpaper_override.as_deref(), &home)?;
-                    wallpaper::load_wallpaper_image(&path, wallpaper::MAX_WALLPAPER_DIMENSION)
+                    let picture = wallpaper::load_wallpaper_image(&path, wallpaper::MAX_WALLPAPER_DIMENSION)?;
+                    let light = nevoa::light_behind_clock(picture.width, picture.height, &picture.rgba);
+                    Some((picture, light))
                 })
                 .await
                 .ok()
@@ -284,7 +305,7 @@ impl LockApp {
             },
             |decoded| {
                 cosmic::Action::App(Message::WallpaperLoaded(
-                    decoded.map(|d| image::Handle::from_rgba(d.width, d.height, d.rgba)),
+                    decoded.map(|(d, light)| (image::Handle::from_rgba(d.width, d.height, d.rgba), light)),
                 ))
             },
         );
@@ -306,7 +327,73 @@ impl LockApp {
         Task::batch([wall, avatar])
     }
 
+    /// The screen in the visual `nevoa`.
+    fn nevoa_view(&self, look: Palette, is_active: bool) -> Element<'_, Message> {
+        let busy = self.authenticating || self.unlocking;
+        let said = match &self.error_message {
+            Some(why) => nevoa::Said::Wrong(why),
+            None if busy => nevoa::Said::Busy,
+            None if self.caps_lock => nevoa::Said::CapsLock,
+            None => nevoa::Said::Hint("Press Enter to unlock"),
+        };
+        let screen = nevoa::Screen {
+            look,
+            wallpaper: self.wallpaper.as_ref(),
+            wall_dark: self.wall_dark,
+            date: &self.clock.date_text,
+            time: &self.clock.time_text,
+            status: &self.system_status,
+            desktop: None,
+            name: &self.user.display_name,
+            initials: &self.user.initials,
+            picture: self.avatar.as_ref(),
+            said,
+        };
+        if !is_active {
+            return nevoa::other_screen(screen);
+        }
+        let input = self.password_input(busy).size(nevoa::input_text()).padding(0).style(nevoa::input_style(look));
+        let field = nevoa::Field {
+            input: input.into(),
+            layout: self.layout.as_deref(),
+            caps_lock: self.caps_lock,
+            empty: self.password.is_empty(),
+            covered: false,
+            phase: self.spinner_phase,
+            submit: Message::Submit,
+        };
+        let foot = widget::Space::new().height(72).into();
+        let around = nevoa::Around { people: None, desktop: None, foot };
+        let column = nevoa::screen(screen, field, around);
+        stack![nevoa::backdrop(screen, true), column].width(Length::Fill).height(Length::Fill).into()
+    }
+
+    /// The password field, in either visual, without its looks.
+    fn password_input(&self, busy: bool) -> widget::TextInput<'_, Message> {
+        let placeholder = if busy { "Verifying…" } else { "Enter Password" };
+        let input = widget::TextInput::new(placeholder, self.password.as_str())
+            .id(PASSWORD_INPUT_ID.clone())
+            .password()
+            .width(Length::Fill);
+        if busy {
+            return input;
+        }
+        // No paste into the password of a locked session: on_paste
+        // takes over Ctrl+V / Shift+Insert / drops, and its message
+        // leaves the field as it was.
+        input
+            .on_input(|v| Message::PasswordChanged(Typed(Zeroizing::new(v))))
+            .on_paste(|mut v| {
+                v.zeroize();
+                Message::PasteRefused
+            })
+            .on_submit(|_| Message::Submit)
+    }
+
     fn render_monitor_view(&self, is_active: bool) -> Element<'_, Message> {
+        if let Some(look) = self.look {
+            return self.nevoa_view(look, is_active);
+        }
         let backdrop = self.view_backdrop();
         let vignette = vignette(is_active);
         if !is_active {
@@ -430,26 +517,7 @@ impl LockApp {
         let name_label = text(&self.user.display_name).size(19.0).font(semibold_font()).class(white_text(0.96));
 
         let busy = self.authenticating || self.unlocking;
-        let placeholder = if busy { "Verifying…" } else { "Enter Password" };
-        let mut input = widget::TextInput::new(placeholder, self.password.as_str())
-            .id(PASSWORD_INPUT_ID.clone())
-            .password()
-            .width(Length::Fill)
-            .size(14.5)
-            .padding([8, 12])
-            .style(frosted_input_style());
-        if !busy {
-            // No paste into the password of a locked session: on_paste
-            // takes over Ctrl+V / Shift+Insert / drops, and its message
-            // leaves the field as it was.
-            input = input
-                .on_input(|v| Message::PasswordChanged(Typed(Zeroizing::new(v))))
-                .on_paste(|mut v| {
-                    v.zeroize();
-                    Message::PasteRefused
-                })
-                .on_submit(|_| Message::Submit);
-        }
+        let input = self.password_input(busy).size(14.5).padding([8, 12]).style(frosted_input_style());
 
         let submit_control: Element<'_, Message> = if busy {
             let dots = match self.spinner_phase % 3 {
@@ -549,7 +617,7 @@ impl Application for LockApp {
 
     fn init(core: Core, flags: Self::Flags) -> (Self, Task<Self::Message>) {
         let user = users::current_user();
-        let app = Self {
+        let mut app = Self {
             core,
             ready_fd: flags.ready_fd.map(ready::ReadyFd::new),
             outputs: HashMap::new(),
@@ -561,6 +629,9 @@ impl Application for LockApp {
             user,
             avatar: None,
             wallpaper: None,
+            look: nevoa::on().then(nevoa::first_look),
+            reading_look: false,
+            wall_dark: true,
             password: Zeroizing::new(String::new()),
             layout: None,
             authenticating: false,
@@ -575,7 +646,8 @@ impl Application for LockApp {
         // a suspend never waits on a wallpaper decode.
         let images = app.load_images(flags.wallpaper);
         let timeout = Task::perform(tokio::time::sleep(LOCK_CONFIRM_MAX), |_| cosmic::Action::App(Message::LockTimeout));
-        (app, Task::batch([request_session_lock(), images, timeout]))
+        let look = app.read_look();
+        (app, Task::batch([request_session_lock(), look, images, timeout]))
     }
 
     fn subscription(&self) -> Subscription<Self::Message> {
@@ -617,15 +689,15 @@ impl Application for LockApp {
         match message {
             Message::ClockTick => {
                 let now = ClockSnapshot::now();
-                if now != self.clock {
-                    self.clock = now;
-                }
+                // Once a minute: it may get dark while it is locked.
+                let look = if now == self.clock { Task::none() } else { self.read_look() };
+                self.clock = now;
                 self.refresh_layout();
                 self.status_poll_counter = self.status_poll_counter.wrapping_add(1);
                 if self.status_poll_counter.is_multiple_of(30) {
                     self.system_status = SystemStatus::read();
                 }
-                Task::none()
+                look
             }
             Message::SpinnerTick => {
                 self.spinner_phase = self.spinner_phase.wrapping_add(1);
@@ -739,14 +811,20 @@ impl Application for LockApp {
                     Task::none()
                 }
             }
-            Message::WallpaperLoaded(handle) => {
-                if handle.is_some() {
-                    self.wallpaper = handle;
+            Message::WallpaperLoaded(loaded) => {
+                if let Some((handle, light)) = loaded {
+                    self.wallpaper = Some(handle);
+                    self.wall_dark = nevoa::wall_is_dark(Some(light));
                 }
                 Task::none()
             }
             Message::AvatarLoaded(handle) => {
                 self.avatar = handle;
+                Task::none()
+            }
+            Message::Look(look) => {
+                self.reading_look = false;
+                self.look = look.or(self.look);
                 Task::none()
             }
         }
