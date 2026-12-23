@@ -359,7 +359,7 @@ impl App {
             Some((entity, name)) => tab_dnd::drop_zone(tab_dnd::drag_source(tab, pane, *entity, i, name.clone(), look), 1000 + i as u64, i),
             None => tab,
         });
-        let lit = self.tab_drop.is_some().then_some(p.accent);
+        let lit = self.tab_drop.is_some().then(|| sidebar::on_glass(p).mark());
         let (width, radius) = (tokens::now().side.drop_w, tokens::now().sheet.card_radius);
         container(strip)
             .center_y(TABS_H)
@@ -374,7 +374,8 @@ impl App {
     fn nevoa_sessions<'a>(&'a self, tabs: &'a Tabs, p: &Palette) -> Element<'a, Message> {
         let (set, active, focused) = (tokens::now(), tabs.active(), self.lights.active);
         let count = tabs.iter().count();
-        let faint = sidebar::on_glass(p).control.ink_3;
+        let over = sidebar::on_glass(p);
+        let faint = over.control.ink_3;
         let head = widget::row::with_children(vec![
             text::emphasized("SESSIONS", Style::Footnote).class(ink(faint)).width(Length::Fill).into(),
             text::mono(count.to_string(), Style::Footnote).class(ink(faint)).into(),
@@ -385,7 +386,7 @@ impl App {
             let name = tabs.text(tab).unwrap_or(NEW_TAB_TITLE);
             let folder = self.tab_cwds.get(&tab).map_or_else(|| "~".to_string(), |folder| lume::shorten_home(folder));
             let item = side::item(name, Message::TabActivate(tab))
-                .icon(dot(if tab == active { p.success } else { p.accent }))
+                .icon(dot(if tab == active { over.success } else { over.mark() }))
                 .under(folder)
                 .chosen(tab == active)
                 .focused(focused)
@@ -402,7 +403,7 @@ impl App {
             .direction(lume_ui::thin_scrollbar())
             .class(cosmic::style::iced::Scrollable::Minimal)
             .height(Length::Fill);
-        let new = button("New Session", *p).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
+        let new = button("New Session", over).strong().icon(icons::add()).width(Length::Fill).on_press(Message::TabNew);
         container(widget::column::with_children(vec![head.into(), list.into(), new.view()]).spacing(set.side.between))
             .width(SIDE_W)
             .height(Length::Fill)
