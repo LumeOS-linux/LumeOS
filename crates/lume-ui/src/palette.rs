@@ -1943,23 +1943,48 @@ mod popup_material {
         }
     }
 
-    /// The same on a page and on a card of it, with nothing seen through.
+    /// In every accent Settings offers, the factory's, the owner's and the ends
+    /// of what may be typed: on a page and its card, and in a popup over what
+    /// it reads worst on.
     #[test]
-    fn in_nevoa_the_mark_is_seen_on_the_chosen_row_of_a_page() {
+    fn in_nevoa_the_mark_is_seen_on_the_chosen_row_in_any_accent() {
+        // The floor and the ceiling of a sheet are of the set built in.
+        if lume_tokens::values::VISUAL != "nevoa" {
+            return;
+        }
         let set = lume_tokens::live::tried("[tokens]\nvisual = \"nevoa\"\n").unwrap().set;
+        let picked = [
+            0x0088FF, 0x3E86BE, 0x009688, 0x4CAF50, 0xFF7043, 0xE53935, 0xE91E63, 0x7E57C2, 0x607D8B, 0x006ECE, 0x0000FF, 0x001040, 0xFFD60A,
+            0x808080, 0xFFFFFF, 0x000000_u32,
+        ];
+        let picked = picked.map(|h| Color::from_rgb8((h >> 16) as u8, (h >> 8) as u8, h as u8));
+        let mut least = (f64::MAX, String::new());
         for dark in [false, true] {
-            for accent in [plain(set.palette.accent.get(dark)), Color::from_rgb8(0x00, 0x6E, 0xCE)] {
-                let p = Palette::of(&set, dark, accent, 1.0, false);
-                let (c, page) = (&p.control, p.sheet.solid);
-                for ground in [page, over(page, p.sheet.card_solid, p.sheet.card_solid.a)] {
-                    for (what, plate) in [("chosen", c.row_on), ("pointed", c.row_on_hover), ("pressed", c.row_on_pressed)] {
+            for accent in [plain(set.palette.accent.get(dark))].into_iter().chain(picked) {
+                let page = Palette::of(&set, dark, accent, 1.0, true);
+                let solid = page.sheet.solid;
+                let mut places = vec![(page, solid), (page, over(solid, page.sheet.card_solid, page.sheet.card_solid.a))];
+                for opacity in [0.92, 0.86_f32] {
+                    let sheet = page.with_popup_material(Some(opacity)).popup_look_of(&set, page.popup_tone()).on_sheet();
+                    for behind in [Color::WHITE, Color::BLACK] {
+                        let glass = over(behind, sheet.card.bg, sheet.card.bg.a);
+                        places.extend([(sheet, glass), (sheet.on_card(), over(glass, sheet.sheet.card, sheet.sheet.card.a))]);
+                    }
+                }
+                for (p, ground) in places {
+                    let c = &p.control;
+                    for (what, plate) in [("alone", Color::TRANSPARENT), ("chosen", c.row_on), ("pointed", c.row_on_hover), ("pressed", c.row_on_pressed)] {
                         let seen = contrast(p.mark(), over(ground, plate, plate.a));
-                        println!("MARK dark {dark} {accent:?} {what}: {seen:.2}");
-                        assert!(seen >= SEEN, "dark {dark} {accent:?} {what}: {seen:.2}");
+                        let at = format!("dark {dark} {accent:?} {:?} {what}: {:?} {seen:.2}", p.place, p.mark());
+                        assert!(seen >= SEEN, "{at}");
+                        if seen < least.0 {
+                            least = (seen, at);
+                        }
                     }
                 }
             }
         }
+        println!("MARK the least: {}", least.1);
     }
 
     #[test]
