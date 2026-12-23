@@ -62,6 +62,7 @@ button:not(.flat):not(.suggested-action):not(.destructive-action):hover {
 /* The head of a column is a button, and no plate. */
 columnview > header > button:not(.flat):not(.suggested-action):not(.destructive-action),
 treeview.view > header > button:not(.flat):not(.suggested-action):not(.destructive-action) {
+  color: var(--lume-ink-2);
   border-color: var(--lume-solid-line);
   background: var(--lume-page);
 }
