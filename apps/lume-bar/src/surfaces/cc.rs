@@ -39,6 +39,8 @@
 //!   exposes `settings dnd(bool)`, no state to show or toggle from, so the
 //!   tile does nothing until the `notifications` piece is Rust's.
 
+pub(super) mod nevoa;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
@@ -100,6 +102,17 @@ const DISC_RADIUS: f32 = 13.0;
 /// tiles as capsules and their discs round.
 const GLASS_PANEL_RADIUS: f32 = 36.0;
 const GLASS_MODULE_RADIUS: f32 = 24.0;
+
+/// Whether the cards are laid out as on the popups' material, which the new
+/// look keeps without it too.
+fn as_glass(look: &Look) -> bool {
+    look.glass.is_some() || kit::nevoa()
+}
+
+/// Secondary words on a card.
+fn subtle(look: &Look) -> Color {
+    if kit::nevoa() { look.fg_subtle } else { look.subtle_on_bubble() }
+}
 
 fn tile_radius(look: &Look) -> f32 {
     if look.glass.is_some() { TILE_H / 2.0 } else { TILE_RADIUS }
@@ -877,7 +890,7 @@ impl Surface for ControlCenter {
     ];
 
     fn max_height(&self, screen: &Screen) -> f32 {
-        Self::MAX_HEIGHT.min((screen.height - super::TOP - super::BLEED).max(AUDIO_VIEW_H))
+        Self::MAX_HEIGHT.min((screen.height - super::TOP - super::bleed().1).max(AUDIO_VIEW_H))
     }
 
     fn on_warm(&mut self, _: &Shared) -> Task<Msg> {
@@ -903,7 +916,16 @@ impl Surface for ControlCenter {
         if SETTLED.load(Ordering::Acquire) >= self.persist_seq {
             self.settings = CcSettings::load();
         }
-        cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) })
+        let outputs = cosmic::task::future(async { Msg::BrightnessOutputs(brightness::outputs().await) });
+        // `--preview cc` has no pointer to get to its other views with.
+        if lume_shell_core::observer::on() {
+            match std::env::var("LUME_PREVIEW_VIEW").as_deref() {
+                Ok("edit") => self.edit_mode = true,
+                Ok("audio") => self.view = View::Audio,
+                _ => {}
+            }
+        }
+        outputs
     }
 
     fn on_close(&mut self) {
@@ -1273,7 +1295,7 @@ impl ControlCenter {
         }
 
         // LumeOS Now Playing media card (`htmlTahoeControlCenter` `.cc-media-card`).
-        push_section(&mut sections, &mut prev_bled, false, false, -6.0, media_card(look, shared));
+        push_section(&mut sections, &mut prev_bled, false, false, if kit::nevoa() { 0.0 } else { -6.0 }, media_card(look, shared));
 
         if !self.settings.is_hidden("displayCard") {
             let level = self.bright_drag.unwrap_or_else(|| match self.primary_output() {
@@ -1284,9 +1306,9 @@ impl ControlCenter {
             });
             let pct = format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32);
             let heading = widget::row::with_children(vec![
-                text("Display").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                nevoa::lined(text("Display"), 15.0).size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
+                nevoa::lined(text(pct), 15.0).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1300,7 +1322,7 @@ impl ControlCenter {
                     level,
                     // On the glass both suns are the right one's size (as both
                     // speakers below): [icon] [track] [icon] alike.
-                    kit::icon("light_mode", if look.glass.is_some() { 19.0 } else { 14.0 }, look.fg),
+                    kit::icon("light_mode", if as_glass(look) { 19.0 } else { 14.0 }, look.fg),
                     kit::icon("light_mode", 19.0, look.fg),
                     None,
                     Msg::BrightnessDrag,
@@ -1318,9 +1340,9 @@ impl ControlCenter {
             // popover); AudioView is reached by `lume-bar msg cc audio`.
             let vol_pct = if a.muted { "Muted".to_string() } else { format!("{}%", (level.clamp(0.0, 1.0) * 100.0).round() as i32) };
             let heading = widget::row::with_children(vec![
-                text("Sound").size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
+                nevoa::lined(text("Sound"), 15.0).size(lume_ui::text::px(12.0)).font(cosmic::font::bold()).class(cosmic::style::Text::Color(look.fg)).into(),
                 widget::Space::new().width(Length::Fill).into(),
-                text(vol_pct).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(look.subtle_on_bubble())).into(),
+                nevoa::lined(text(vol_pct), 15.0).size(lume_ui::text::px(11.5)).class(cosmic::style::Text::Color(subtle(look))).into(),
             ])
             .align_y(Alignment::Center)
             .into();
@@ -1331,10 +1353,10 @@ impl ControlCenter {
             };
             // On the glass the outputs' button is the glyph alone, as the sun of
             // Display (the approved preview): no disc around it.
-            let glass = look.glass.is_some();
+            let glass = as_glass(look);
             let out_btn = mouse_area(
                 container(kit::icon("speaker_3_fill", if glass { 18.0 } else { 13.0 }, look.fg))
-                    .width(24)
+                    .width(if kit::nevoa() { 18 } else { 24 })
                     .height(24)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center)
@@ -1500,6 +1522,9 @@ impl ControlCenter {
         tile_hot: bool,
         tile_pressed: bool,
     ) -> Element<'a, Msg> {
+        if kit::nevoa() {
+            return nevoa::edited_tile(shared, slot, badge_hot, grip_hot, tile_hot, tile_pressed);
+        }
         let look = &shared.look;
         let toggled = tile_toggled(slot.id, shared);
         let subtitle = tile_subtitle(slot.id, shared);
@@ -1623,14 +1648,14 @@ impl ControlCenter {
         let look = &shared.look;
         let hidden = self.settings.hidden_controls();
 
-        let title: Element<'a, Msg> = text("Add Controls")
+        let title: Element<'a, Msg> = nevoa::lined(text("Add Controls"), 16.0)
             .size(lume_ui::text::px(12.0))
             .font(cosmic::font::bold())
             .class(cosmic::style::Text::Color(look.fg))
             .into();
 
         let body: Element<'a, Msg> = if hidden.is_empty() {
-            text("Every control is in Control Center. Use \u{2212} to remove one.")
+            nevoa::lined(text("Every control is in Control Center. Use \u{2212} to remove one."), 14.0)
                 .size(lume_ui::text::px(11.0))
                 .wrapping(Wrapping::Word)
                 .width(Length::Fill)
@@ -1640,6 +1665,9 @@ impl ControlCenter {
             let chips: Vec<Element<'a, Msg>> = hidden
                 .into_iter()
                 .map(|key| {
+                    if kit::nevoa() {
+                        return nevoa::add_chip(shared, key);
+                    }
                     let row = widget::row::with_children(vec![
                         control_icon(key, shared, 15.0, look.fg),
                         text(control_label(key))
@@ -1671,6 +1699,9 @@ impl ControlCenter {
     }
 
     fn tile_view<'a>(&'a self, shared: &Shared<'a>, slot: TileSlot) -> Element<'a, Msg> {
+        if kit::nevoa() {
+            return nevoa::tile(shared, slot);
+        }
         let look = &shared.look;
         let toggled = tile_toggled(slot.id, shared);
         let subtitle = tile_subtitle(slot.id, shared);
@@ -1825,8 +1856,9 @@ impl ControlCenter {
         .class(cc_circle_button_class(look))
         .on_press(Msg::Back);
 
+        let back_btn = if kit::nevoa() { nevoa::back(look) } else { back_btn.into() };
         let header = widget::row::with_children(vec![
-            back_btn.into(),
+            back_btn,
             container(
                 text("Audio")
                     .size(lume_ui::text::px(16.0))
@@ -1841,7 +1873,7 @@ impl ControlCenter {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let section = container(text("Output").size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
+        let section = container(nevoa::lined(text("Output"), 16.0).size(lume_ui::text::px(13.0)).class(cosmic::style::Text::Color(look.fg_subtle)))
             .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: 5.0 });
 
         // Pin the default sink at the top of the list (AudioView.qml).
@@ -1867,6 +1899,9 @@ impl ControlCenter {
                 .map(|s| {
                     let is_current = s.name == a.default;
                     let (ic_name, is_f7) = sink_icon(&s.name, &shared.sv.bt);
+                    if kit::nevoa() {
+                        return nevoa::output(look, ic_name, s.description.clone(), is_current, Msg::SetSink(s.name.clone()));
+                    }
                     let ic_size = if is_f7 { (23.0 * F7_SCALE).round() } else { 22.0 };
                     let mut items: Vec<Element<'a, Msg>> = vec![
                         kit::icon(ic_name, ic_size, look.fg),
@@ -1920,6 +1955,9 @@ impl ControlCenter {
 /// The "−" removal badge drawn at `(-5, -5)` on tiles and group cards while editing
 /// (`CcCard.qml` lines 373-397 / `CcGroupCard.qml` lines 87-111).
 fn remove_badge<'a>(look: &Look, hovered: bool) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return nevoa::remove_badge(look, hovered);
+    }
     let base = if hovered { palette::over(look.hover, look.fg, 0.08) } else { look.hover };
     let edge = palette::over(base, look.fg, if look.dark { 0.14 } else { 0.12 });
     let fg = look.fg;
@@ -1947,6 +1985,9 @@ fn remove_badge<'a>(look: &Look, hovered: bool) -> Element<'a, Msg> {
 /// The "Edit Controls" / "Done" capsule: 24 px tall, fully round, an 11 px
 /// demi-bold label; accent fill with white text (`fgOnAccent`) while editing.
 fn edit_controls<'a>(look: &Look, editing: bool) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return nevoa::edit_controls(look, editing);
+    }
     let (label, fg, fill, hover, pressed, edge) = if editing {
         (
             "Done",
@@ -2039,6 +2080,9 @@ fn media_card<'a>(look: &Look, shared: &Shared<'a>) -> Element<'a, Msg> {
         Some(p) => ("Media Player", "Open Dynamic Island", p.playing),
         None => ("Not Playing", "Open Dynamic Island", false),
     };
+    if kit::nevoa() {
+        return nevoa::media(look, title, artist, playing);
+    }
     let art_bg = Color::from_rgb8(0xFF, 0x5E, 0x62);
     let glass = look.glass.is_some();
     let art = container(kit::icon("music_note", 16.0, Color::WHITE))
@@ -2180,6 +2224,9 @@ fn group_card_section<'a>(
 
 /// Inner plate matching `CcGroupCard.qml` (Display / Sound slider cards).
 fn group_card<'a>(look: &Look, heading: Element<'a, Msg>, body: Element<'a, Msg>) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return nevoa::module(look, heading, body);
+    }
     let bg = tile_bg(look);
     let edge = tile_edge(look, bg);
     let glass = look.glass.is_some();
@@ -2224,11 +2271,14 @@ fn cc_slider<'a>(
     let s = shell_slider::tahoe::slider(0.0..=1.0, value.clamp(0.0, 1.0), on_change, *look)
         .step(0.01_f32)
         .on_release(on_release);
-    if look.glass.is_some() {
+    if as_glass(look) {
         // The approved preview's slider: [icon] [track] [icon], both icons
         // off the track in slots alike, centred on it; the left one's click
         // still mutes. Only the track takes the drag, 24 tall.
-        let slot = |icon: Element<'a, Msg>| -> Element<'a, Msg> { container(icon).width(24).center_x(24).into() };
+        // The new look's track starts 10 from the glyph itself.
+        let slot = |icon: Element<'a, Msg>| -> Element<'a, Msg> {
+            if kit::nevoa() { icon } else { container(icon).width(24).center_x(24).into() }
+        };
         return widget::row::with_children(vec![slot(left), container(s).width(Length::Fill).into(), slot(right_icon)])
             .spacing(10)
             .height(shell_slider::tahoe::GLASS_TOUCH_H)
@@ -2311,17 +2361,22 @@ fn tile_subtitle(id: TileId, shared: &Shared<'_>) -> String {
                 "Not Connected".into()
             }
         }
-        TileId::PowerMode => capitalize_profile(&shared.sv.power.profile),
+        TileId::PowerMode => profile_name(&shared.sv.power.profile),
         _ => String::new(),
     }
 }
 
-fn capitalize_profile(profile: &str) -> String {
-    let p = if profile.is_empty() { "balanced" } else { profile };
-    let mut chars = p.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
+/// The power profile in words: the system's own names are ids ("power-saver").
+/// One we do not know is shown as it came, with a capital.
+fn profile_name(profile: &str) -> String {
+    match profile {
+        "power-saver" => "Power Saver".into(),
+        "" | "balanced" => "Balanced".into(),
+        "performance" => "Performance".into(),
+        other => {
+            let mut chars = other.chars();
+            chars.next().map(|c| c.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
+        }
     }
 }
 
@@ -2780,6 +2835,19 @@ mod tests {
         assert_eq!(hit_test_grid(Point::new(242.0, 27.0), &slots), Some(GridHit::Resize(TileId::PowerMode, 2, 1)));
         // Empty column 3.
         assert_eq!(hit_test_grid(Point::new(275.0, 27.0), &slots), None);
+    }
+
+    #[test]
+    fn the_power_profile_is_said_in_words() {
+        for (id, words) in [
+            ("power-saver", "Power Saver"),
+            ("balanced", "Balanced"),
+            ("performance", "Performance"),
+            ("", "Balanced"),
+            ("custom", "Custom"),
+        ] {
+            assert_eq!(profile_name(id), words);
+        }
     }
 
     #[test]

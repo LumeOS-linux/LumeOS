@@ -14,6 +14,7 @@
 //!   lume-settings --close     close a running one
 //!   lume-settings --status    "shown <section>" of a running one
 
+mod by_pointer;
 mod color_picker;
 mod demo;
 #[cfg(test)]
@@ -54,6 +55,8 @@ const SIDEBAR_W: f32 = 248.0;
 const SEARCH_H: f32 = widgets::TOOLBAR_H;
 const ITEM_H: f32 = 32.0;
 const NAV_PAD_X: f32 = 8.0;
+/// From the search field to what it found.
+const SEARCH_GAP: f32 = 10.0;
 const STRIP_H: f32 = 54.0;
 const PAGE_TOP: f32 = 0.0;
 
@@ -180,10 +183,16 @@ enum Message {
     SelectOpen(select::OpenRequest),
     SelectHover(Option<usize>),
     SelectPick(usize),
+    /// A click on a row of the open list.
+    SelectClick(usize),
     SelectClose,
+    /// A list is about to be drawn for the first time. It is scrolled to its
+    /// chosen row only then: before, there is nothing to scroll, and after, its
+    /// first rows were seen.
+    SelectShown(window::Id),
     Scale(f32),
-    /// A window went into full screen, or not.
-    Fullscreen(window::Id, bool),
+    /// What the compositor says a window is: full screen, maximized.
+    Mode(window::Id, lume_ui::window_state::Mode),
     Frame,
     /// The loop went round since a title was asked for (`private_title`).
     Titled(window::Id),
@@ -215,6 +224,7 @@ struct App {
     /// The account row: the user's name (passwd) and initials.
     account: (String, String),
     lights: lume_ui::lights::State,
+    maximized: bool,
     /// What the window is called, and whether a secret may be drawn in it.
     title: private_title::Title,
 }
@@ -438,6 +448,7 @@ impl App {
         });
         self.win = Some(id);
         self.title = private_title::Title::default();
+        self.maximized = false;
         let title = self.name_window(id, private_title::PLAIN);
         lume_ui::sidebar::set_fullscreen(false);
         self.set_status();
@@ -630,6 +641,13 @@ impl App {
     fn sidebar_item(&self, info: &'static Info, active_listed: bool) -> Element<'_, Message> {
         let look = self.ctx.look;
         let active = info.section == self.section || (info.section == self.section.sidebar_row() && !active_listed);
+        if widgets::nevoa() {
+            let place = lume_ui::shell::side::item(info.label, Message::Select(info.section))
+                .icon(widgets::tile_state(info, 24.0, 6.5, look.dark, active))
+                .chosen(active)
+                .focused(self.frame_lights().active);
+            return by_pointer::by_pointer(place.view(look.palette));
+        }
         let ink = if active { Color::WHITE } else { look.fg };
         let weight = if active { Weight::Semibold } else { Weight::Medium };
         let label = text::<Message>(info.label, 13.0, ink, weight).wrapping(iced::widget::text::Wrapping::None);
@@ -673,30 +691,53 @@ impl App {
     /// LumeOS account card at the top of the sidebar (matches settings-lume.html `.s-profile`).
     fn account_row(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
-        let look = self.ctx.look;
+        let look = self.ctx.look.on_glass();
         let (name, initials) = (&self.account.0, &self.account.1);
-        let avatar = widgets::squircle_gradient(
-            0x2563EB,
-            0x14B8A6,
-            34.0,
-            text::<Message>(initials.as_str(), 14.0, Color::WHITE, Weight::Bold).into(),
-        );
+        let avatar = if widgets::nevoa() {
+            lume_ui::shell::avatar::avatar(initials.as_str(), 0, self.ctx.look.palette)
+        } else {
+            widgets::squircle_gradient(
+                0x2563EB,
+                0x14B8A6,
+                34.0,
+                text::<Message>(initials.as_str(), 14.0, Color::WHITE, Weight::Bold).into(),
+            )
+        };
         let subtitle = if lume_shell_core::hypr::is_lume_comp() {
             "LumeOS 1.0"
         } else {
             "LumeOS 1.0 · Hyprland"
         };
+        // Read on the veil under the pointer too.
+        let faint = look.palette.on_row(look.fg_subtle, lume_ui::palette::READS);
         let names = widget::column::with_children(vec![
             text::<Message>(name.as_str(), 13.0, look.fg, Weight::Semibold).wrapping(iced::widget::text::Wrapping::None).into(),
-            text::<Message>(subtitle, 11.0, look.fg_subtle, Weight::Normal).into(),
+            text::<Message>(subtitle, 11.0, faint, Weight::Normal).into(),
         ])
         .spacing(1)
         .width(Length::Fill);
+        let chev_ink = if widgets::nevoa() {
+            // As it is on the solid sidebar, and a mark that is seen on glass:
+            // `on_row` takes a whole ink.
+            look.palette.on_row(look::mix(look.fg, look.sidebar_bg, 0.45), lume_ui::palette::SEEN)
+        } else {
+            Color { a: 0.45, ..look.fg }
+        };
         let chev = symbol(sym::CHEVRON_RIGHT, 10.5, Weight::Semibold)
-            .class(cosmic::style::Text::Color(Color { a: 0.45, ..look.fg }));
-        let inner = widget::row::with_children(vec![avatar.into(), names.into(), chev.into()])
+            .class(cosmic::style::Text::Color(chev_ink));
+        let inner = widget::row::with_children(vec![avatar, names.into(), chev.into()])
             .spacing(10)
             .align_y(Alignment::Center);
+        if widgets::nevoa() {
+            // On the sidebar itself, with a veil under the pointer.
+            let row = widget::container(inner).width(Length::Fill).padding([8, 9]);
+            let row = widgets::hover_bg(row, look.palette.control.fill, lume_ui::tokens::now().side.radius);
+            return widget::container(
+                widget::mouse_area(row).interaction(iced::mouse::Interaction::Pointer).on_press(Message::Select(Section::About)),
+            )
+            .padding([4.0, NAV_PAD_X])
+            .into();
+        }
         let bg = lume_ui::sidebar::plate(look.card_bg, self.lights.active);
         let edge = look.card_edge;
         let card = widget::container(inner)
@@ -719,8 +760,16 @@ impl App {
     /// The search field (canonical `TOOLBAR_H` = 28 px, `RADIUS_TOOLBAR` = 9 px).
     fn search_field(&self) -> Element<'_, Message> {
         use lume_ui::symbol::{sym, symbol};
-        let look = self.ctx.look;
+        let look = self.ctx.look.on_glass();
         let subtle = Color { a: 0.45, ..look.fg };
+        if widgets::nevoa() {
+            let input = widget::text_input("Search settings…", &self.query)
+                .id(SEARCH_ID.clone())
+                .on_input(Message::Query)
+                .on_submit(|_| Message::SearchSubmit);
+            let clear = (!self.query.is_empty()).then(|| Message::Query(String::new()));
+            return widget::container(widgets::search_box(input, clear, &look)).padding([0.0, NAV_PAD_X]).into();
+        }
         let input_px = widgets::scaled_px(widgets::FONT_CTL);
         let line = widgets::line_px(input_px);
         let input = widget::text_input("Search settings…", &self.query)
@@ -762,7 +811,8 @@ impl App {
 
     fn sidebar(&self) -> Element<'_, Message> {
         let look = self.ctx.look;
-        // Top header band: LumeOS window controls (matches `.win-lights`).
+        // Top header band: LumeOS window controls (matches `.win-lights`). In
+        // the new look they are in the bar over the sidebar and the page.
         let top_bar = widget::row::with_children(vec![
             lume_ui::lights::view(self.lights, look.dark, Message::Lights),
             widget::Space::new().width(Length::Fill).into(),
@@ -774,12 +824,13 @@ impl App {
         )
         .on_press(Message::Drag);
 
+        let top: Element<'_, Message> = if widgets::nevoa() { widget::Space::new().height(2).into() } else { top.into() };
         let mut col = widget::column::with_capacity(4).push(top).push(self.search_field());
         let searching = !self.query.trim().is_empty();
         if !searching {
             col = col.push(self.account_row());
         } else {
-            col = col.push(widget::Space::new().height(10));
+            col = col.push(widget::Space::new().height(SEARCH_GAP));
         }
 
         let groups = sections::filtered(&self.query);
@@ -787,7 +838,7 @@ impl App {
         let mut nav = widget::column::with_capacity(groups.len() * 2 + 1).spacing(2);
         if groups.is_empty() {
             nav = nav.push(
-                widget::container(text::<Message>("No Results", 12.5, look.fg_subtle, Weight::Normal))
+                widget::container(text::<Message>("No Results", 12.5, look.on_glass().fg_subtle, Weight::Normal))
                     .center_x(Length::Fill)
                     .padding([16, 0, 0, 0]),
             );
@@ -806,7 +857,12 @@ impl App {
             }
         }
         // The window's only see-through part, over the compositor's blur.
-        let bg = lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active);
+        let bg = if widgets::nevoa() {
+            // Of one sheet with the bar over it.
+            lume_ui::sidebar::sheet(&look.palette, self.frame_lights().active)
+        } else {
+            lume_ui::sidebar::plate(look.sidebar_bg, self.lights.active)
+        };
 
         let faded_list = widgets::edge_fade_scroll(
             widget::container(nav).padding([4.0, NAV_PAD_X, 12.0, NAV_PAD_X]).width(Length::Fill),
@@ -826,6 +882,102 @@ impl App {
                 ..Default::default()
             })))
             .into()
+    }
+
+    /// The section's page, scrolled, with `padding` around it.
+    fn page_body(&self, padding: [f32; 4]) -> Element<'_, Message> {
+        let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
+            Some(v) => v.map(Message::Page),
+            None => widget::Space::new().into(),
+        };
+        let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
+        let page = widget::container(page).center_x(Length::Fill);
+        lume_ui::shell::fast_wheel::fast_wheel(
+            widgets::viewport_spy(
+                widget::container(page)
+                    .padding(padding)
+                    .width(Length::Fill)
+                    .into(),
+                self.ctx.page_scroll.clone(),
+            ),
+        )
+        .id(PAGE_SCROLL.clone())
+        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    /// The window's focus as its frame shows it. An open list of choices is a
+    /// part of the window: in the new look it does not dim it, though the
+    /// compositor gives the list the focus.
+    fn frame_lights(&self) -> lume_ui::lights::State {
+        let active = self.lights.active || (widgets::nevoa() && self.select_popup.is_some());
+        lume_ui::lights::State { active, ..self.lights }
+    }
+
+    /// The window in the new look: one bar along its top, and under it the
+    /// sidebar and the page.
+    fn framed(&self) -> Element<'_, Message> {
+        use lume_ui::lights::{self, Light};
+        use lume_ui::shell::window::{self as frame, Event as Bar};
+        use lume_ui::symbol::{sym, symbol};
+        let p = self.ctx.look.palette;
+        // What is written on the bar; the bar and the page make their own.
+        let ink = self.ctx.look.on_glass().palette;
+        let t = lume_ui::tokens::now();
+        let arrow = |glyph, on: bool, message: Message| -> Element<'_, Message> {
+            let color = if on { ink.fg } else { ink.off(ink.fg, t.control.disabled) };
+            let glyph = widget::container(symbol(glyph, 13.0, Weight::Medium).class(cosmic::style::Text::Color(color))).center(t.control.height);
+            if !on {
+                return glyph.into();
+            }
+            widget::mouse_area(widgets::hover_bg(glyph, ink.control.fill_2, t.control.radius_small))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .on_press(message)
+                .into()
+        };
+        let nav = widget::row::with_children(vec![
+            arrow(sym::CHEVRON_LEFT, !self.back.is_empty(), Message::Back),
+            arrow(sym::CHEVRON_RIGHT, !self.forward.is_empty(), Message::Forward),
+        ])
+        .spacing(2);
+        let name = |section: Section, color: Color, strong: bool| {
+            lume_ui::text::styled(section.info().label, lume_ui::text::Style::Title3, strong)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .class(cosmic::style::Text::Color(color))
+        };
+        let here = name(self.section, if self.frame_lights().active { ink.fg } else { ink.fg_subtle }, true);
+        let title: Element<'_, Message> = match self.section.parent() {
+            Some(parent) => widget::row::with_children(vec![
+                widget::mouse_area(name(parent, ink.fg_subtle, false))
+                    .interaction(iced::mouse::Interaction::Pointer)
+                    .on_press(Message::Select(parent))
+                    .into(),
+                symbol(sym::CHEVRON_RIGHT, 10.0, Weight::Medium).class(cosmic::style::Text::Color(ink.fg_subtle)).into(),
+                here.into(),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            None => here.into(),
+        };
+        // The arrows begin a gap past where the page does.
+        let aside = SIDEBAR_W - t.window.pad_x - t.window.button - t.window.gap;
+        let bar = frame::bar(self.frame_lights(), p, |event| match event {
+            Bar::Lights(e) => Message::Lights(e),
+            Bar::Menu => Message::WindowMenu,
+            Bar::Drag => Message::Drag,
+            Bar::Zoom => Message::Lights(lights::Event::Press(Light::Zoom)),
+        })
+        .maximized(self.maximized)
+        .start(widget::Space::new().width(aside))
+        .start(nav)
+        .tabs(title);
+        // What a page leaves over its first block is its own.
+        let page = frame::page(self.page_body([0.0, 26.0, 26.0, 26.0]), true, &p);
+        let under = widget::row::with_children(vec![self.sidebar(), page]).width(Length::Fill).height(Length::Fill);
+        widget::column::with_children(vec![bar.into(), under.into()]).into()
     }
 
     fn content(&self) -> Element<'_, Message> {
@@ -918,25 +1070,7 @@ impl App {
         const TOP_FADE_H: f32 = 84.0;
         let header_with_fade = widgets::top_fade_header(header, look.content_bg, TOP_FADE_H);
 
-        let page: Element<'_, Message> = match self.pages.view(self.section, &self.ctx) {
-            Some(v) => v.map(Message::Page),
-            None => widget::Space::new().into(),
-        };
-        let page = widget::container(page).max_width(widgets::PAGE_MAX_W).width(Length::Fill);
-        let page = widget::container(page).center_x(Length::Fill);
-        let body = lume_ui::shell::fast_wheel::fast_wheel(
-            widgets::viewport_spy(
-                widget::container(page)
-                    .padding([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET])
-                    .width(Length::Fill)
-                    .into(),
-                self.ctx.page_scroll.clone(),
-            ),
-        )
-        .id(PAGE_SCROLL.clone())
-        .locked(self.select_popup.is_some() || self.pages.has_modal(self.section))
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let body = self.page_body([STRIP_H + PAGE_TOP + 10.0, 26.0, 32.0, 26.0 - SIDEBAR_INSET]);
 
         let content_stack = Stack::new()
             .push(body)
@@ -1144,26 +1278,30 @@ impl App {
                 let close_old = self.close_select_popup();
                 let popup_id = window::Id::unique();
                 let settings = select::popup_settings(parent, popup_id, &req);
-                let initial_sel = req.selected;
                 let active_id = req.select_id;
                 let state = select::PopupState::new(popup_id, req);
-                let scroll_task = initial_sel.map_or_else(Task::none, |idx| {
-                    iced::widget::scrollable::scroll_to(
-                        state.scroll_id.clone(),
-                        iced::widget::scrollable::AbsoluteOffset {
-                            x: Some(0.0),
-                            y: Some(state.scroll_offset_for(idx)),
-                        },
-                    )
-                });
                 select::set_active_select(Some(active_id));
                 self.select_popup = Some(state);
                 let open = cosmic::iced::platform_specific::shell::commands::popup::get_popup(settings);
-                return Task::batch([close_old, open.chain(scroll_task)]);
+                return Task::batch([close_old, open]);
+            }
+            Message::SelectShown(id) => {
+                let open = self.select_popup.as_ref().filter(|pop| pop.id == id);
+                if let Some((pop, chosen)) = open.and_then(|pop| Some((pop, pop.selected?))) {
+                    return iced::widget::scrollable::scroll_to(
+                        pop.scroll_id.clone(),
+                        iced::widget::scrollable::AbsoluteOffset { x: Some(0.0), y: Some(pop.scroll_offset_for(chosen)) },
+                    );
+                }
             }
             Message::SelectHover(hovered) => {
                 if let Some(pop) = &mut self.select_popup {
                     pop.hovered = hovered;
+                }
+            }
+            Message::SelectClick(idx) => {
+                if self.select_popup.as_ref().is_some_and(|pop| pop.takes_clicks(std::time::Instant::now())) {
+                    return self.update(Message::SelectPick(idx));
                 }
             }
             Message::SelectPick(idx) => {
@@ -1181,9 +1319,10 @@ impl App {
             Message::SelectClose => {
                 return self.close_select_popup();
             }
-            Message::Fullscreen(id, on) => {
+            Message::Mode(id, mode) => {
                 if self.win == Some(id) {
-                    lume_ui::sidebar::set_fullscreen(on);
+                    lume_ui::sidebar::set_fullscreen(mode.fullscreen);
+                    self.maximized = mode.maximized;
                 }
             }
             Message::Scale(scale) => {
@@ -1274,6 +1413,7 @@ impl Application for App {
             demo_scroll: None,
             account: account(),
             lights: lume_ui::lights::State::default(),
+            maximized: false,
             title: private_title::Title::default(),
         };
         app.set_status();
@@ -1340,15 +1480,17 @@ impl Application for App {
             // The popups' material, only where lume-comp has it (B3 of R-F70).
             let popup_opacity =
                 lume_ui::tone::popup_opacity(self.ctx.store.get(lume_ui::palette::POPUP_TRANSPARENCY_KEY), blur_enabled);
-            return select::popup_view(
+            let list = select::popup_view(
                 pop,
                 &self.ctx.look,
                 shell_opacity,
                 blur_enabled,
                 popup_opacity,
                 Message::SelectHover,
-                Message::SelectPick,
+                Message::SelectClick,
+                Message::SelectClose,
             );
+            return iced::widget::sensor(list).on_show(move |_| Message::SelectShown(id)).into();
         }
         if self.win != Some(id) {
             return widget::Space::new().into();
@@ -1356,10 +1498,13 @@ impl Application for App {
         profile::mark("view");
         let look = self.ctx.look;
         lume_ui::sidebar::apply(APP_ID, |key| self.ctx.store.get(key));
-        lume_ui::sidebar::declare(id, SIDEBAR_W, self.lights.active);
-        let main: Element<'_, Message> = widget::container(
-            widget::row::with_children(vec![self.sidebar(), self.content()]).width(Length::Fill).height(Length::Fill),
-        )
+        lume_ui::sidebar::declare(id, SIDEBAR_W, self.frame_lights().active);
+        let inside: Element<'_, Message> = if widgets::nevoa() {
+            self.framed()
+        } else {
+            widget::row::with_children(vec![self.sidebar(), self.content()]).width(Length::Fill).height(Length::Fill).into()
+        };
+        let main: Element<'_, Message> = widget::container(inside)
         .width(Length::Fill)
         .height(Length::Fill)
         .class(cosmic::style::Container::Custom(Box::new(move |_| iced::widget::container::Style {
@@ -1434,7 +1579,10 @@ impl Application for App {
             event::listen_with(|event, _, id| match event {
                 Event::Window(window::Event::CloseRequested | window::Event::Closed) => Some(Message::CloseRequested(id)),
                 Event::Window(window::Event::Rescaled(scale)) => Some(Message::Scale(scale)),
-                event => lume_ui::sidebar::fullscreen_event(&event).map(|on| Message::Fullscreen(id, on)),
+                Event::PlatformSpecific(event::PlatformSpecific::Wayland(event::wayland::Event::Window(
+                    event::wayland::WindowEvent::WindowState(state),
+                ))) => Some(Message::Mode(id, lume_ui::window_state::Mode::from_state(state))),
+                _ => None,
             }),
             if self.animating() { lume_ui::anim::frames().map(|_| Message::Frame) } else { Subscription::none() },
             if self.win.is_some() && self.title.waits_for_a_frame() {

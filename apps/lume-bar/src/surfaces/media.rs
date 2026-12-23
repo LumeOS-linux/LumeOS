@@ -22,8 +22,11 @@ use cosmic::iced::{
 };
 use cosmic::widget::{self, container, mouse_area, svg, text};
 use lume_shell_core::media::{self, Command, Loop, Player};
+use lume_ui::text::Style;
 use lume_ui::{anim, palette};
 
+use super::clipboard::picker::Skin;
+use super::kit::nevoa;
 use super::{Cx, Placement, Screen, Shared, Surface};
 use crate::{F7_SCALE, Look, symbols};
 
@@ -348,7 +351,7 @@ impl Surface for Media {
 
         let mut meta_col: Vec<Element<'a, Msg>> = vec![
             text(title_str.to_string())
-                .size(lume_ui::text::px(14.0))
+                .size(if nevoa() { Style::Headline.size() } else { lume_ui::text::px(14.0) })
                 .font(cosmic::font::semibold())
                 .wrapping(Wrapping::None)
                 .class(cosmic::style::Text::Color(look.fg))
@@ -364,10 +367,11 @@ impl Surface for Media {
             );
         }
         if !identity_str.is_empty() && identity_str != artist_str {
-            let source_fg = palette::over(look.card.bg, look.fg_subtle, 0.7);
+            let (source_fg, source_px) =
+                if nevoa() { (look.fg_subtle, Style::Footnote.size()) } else { (palette::over(look.card.bg, look.fg_subtle, 0.7), lume_ui::text::px(9.0)) };
             meta_col.push(
                 text(identity_str.to_string())
-                    .size(lume_ui::text::px(9.0))
+                    .size(source_px)
                     .wrapping(Wrapping::None)
                     .class(cosmic::style::Text::Color(source_fg))
                     .into(),
@@ -406,7 +410,8 @@ impl Surface for Media {
             frac,
             enabled: can_seek,
             animated: shared.animations,
-            track_color: look.card.track,
+            rest_h: if nevoa() { lume_ui::tokens::now().level.height } else { TRACK_IDLE_H },
+            track_color: if nevoa() { look.control.fill_2 } else { look.card.track },
             fill_color: look.fg,
             on_drag: Msg::SeekDrag,
             on_release: Msg::SeekRelease,
@@ -591,15 +596,19 @@ fn fmt_time_us(us: i64) -> String {
 }
 
 fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
-    let mat = palette::over(look.card.bg, look.accent, if look.dark { 0.26 } else { 0.18 });
-    let edge = palette::over(look.card.bg, look.accent, if look.dark { 0.40 } else { 0.30 });
+    let (mat, edge, edge_w, radius) = if nevoa() {
+        (look.control.chosen, look.control.line, 1.0, Skin::of(look).picture)
+    } else {
+        let mix = |dark: f32, light: f32| palette::over(look.card.bg, look.accent, if look.dark { dark } else { light });
+        (mix(0.26, 0.18), mix(0.40, 0.30), 0.5, COVER_RADIUS)
+    };
 
     let inner: Element<'a, Msg> = match art {
         Some(path) => widget::image(widget::image::Handle::from_path(path))
             .width(COVER_SIZE)
             .height(COVER_SIZE)
             .content_fit(ContentFit::Cover)
-            .border_radius([COVER_RADIUS; 4])
+            .border_radius([radius; 4])
             .into(),
         None => {
             let accent = look.accent;
@@ -624,7 +633,7 @@ fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
         .clip(true)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
             background: Some(mat.into()),
-            border: Border { radius: COVER_RADIUS.into(), ..Default::default() },
+            border: Border { radius: radius.into(), ..Default::default() },
             ..Default::default()
         })));
 
@@ -632,7 +641,7 @@ fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
         .width(COVER_SIZE)
         .height(COVER_SIZE)
         .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-            border: Border { radius: COVER_RADIUS.into(), width: 0.5, color: edge },
+            border: Border { radius: radius.into(), width: edge_w, color: edge },
             ..Default::default()
         })));
 
@@ -642,12 +651,12 @@ fn cover_view<'a>(look: &Look, art: Option<&PathBuf>) -> Element<'a, Msg> {
 fn source_button<'a>(look: &Look) -> Element<'a, Msg> {
     let fg = look.fg;
     let fg_sub = look.fg_subtle;
-    let hover = look.hover;
-    let pressed = palette::over(hover, if look.dark { Color::WHITE } else { Color::BLACK }, 0.07);
+    let (hover, pressed) = veils(look);
+    let radius = Skin::of(look).button;
     let make = move |bg: Option<Color>, ic: Color| {
         let mut s = widget::button::Style::new();
         s.background = bg.map(Background::Color);
-        s.border_radius = 13.0.into();
+        s.border_radius = radius.into();
         s.icon_color = Some(ic);
         s.text_color = Some(ic);
         s
@@ -674,6 +683,14 @@ fn source_button<'a>(look: &Look) -> Element<'a, Msg> {
     })
     .on_press(Msg::CycleSource(1))
     .into()
+}
+
+/// A round button's veil under the pointer, and pressed.
+fn veils(look: &Look) -> (Color, Color) {
+    if nevoa() {
+        return (look.control.fill_2, look.control.fill);
+    }
+    (look.hover, palette::over(look.hover, if look.dark { Color::WHITE } else { Color::BLACK }, 0.07))
 }
 
 enum BtnIcon {
@@ -709,11 +726,14 @@ fn island_btn<'a>(
     };
 
     let radius = size / 2.0;
-    let accent_soft = palette::over(look.card.bg, look.accent, if look.dark { 0.22 } else { 0.10 });
-    let accent_hover = palette::over(look.card.bg, look.accent, if look.dark { 0.30 } else { 0.18 });
-    let accent_pressed = palette::over(look.card.bg, look.accent, if look.dark { 0.36 } else { 0.24 });
-    let hover = look.hover;
-    let pressed = palette::over(hover, if look.dark { Color::WHITE } else { Color::BLACK }, 0.07);
+    let (hover, pressed) = veils(look);
+    let [accent_soft, accent_hover, accent_pressed] = if nevoa() {
+        let chosen = look.control.chosen;
+        [chosen, palette::atop(look.control.fill, chosen), chosen]
+    } else {
+        let mix = |dark: f32, light: f32| palette::over(look.card.bg, look.accent, if look.dark { dark } else { light });
+        [mix(0.22, 0.10), mix(0.30, 0.18), mix(0.36, 0.24)]
+    };
 
     let disc_bg = move |bg: Option<Color>| {
         let mut s = widget::button::Style::new();
@@ -755,6 +775,7 @@ struct Scrubber<M> {
     frac: f32,
     enabled: bool,
     animated: bool,
+    rest_h: f32,
     track_color: Color,
     fill_color: Color,
     on_drag: fn(f32) -> M,
@@ -938,7 +959,7 @@ impl<M: Clone + 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Scrubber
         let state = tree.state.downcast_ref::<ScrubberState>();
         let bounds = layout.bounds();
         let hot = state.hot_progress(Instant::now());
-        let h = TRACK_IDLE_H + (TRACK_HOT_H - TRACK_IDLE_H) * hot;
+        let h = self.rest_h + (TRACK_HOT_H - self.rest_h) * hot;
         let y = bounds.y + (bounds.height - h) / 2.0;
         let radius = h / 2.0;
 

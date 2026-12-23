@@ -111,12 +111,31 @@ pub async fn probe() -> Option<Target> {
         hypr::request("j/cursorpos"),
         hypr::request("j/monitors"),
     );
-    let w: RawWindow = serde_json::from_str(&window.ok()?).ok()?;
+    target(serde_json::from_str(&window.ok()?).ok()?, cursor.ok(), monitors.ok())
+}
+
+/// The window at `address`, as [`probe`] gives the focused one: for a menu
+/// that has taken the keyboard, when lume-comp has no focused window to tell.
+pub async fn probe_window(address: &str) -> Option<Target> {
+    let (windows, cursor, monitors) = tokio::join!(
+        hypr::request("j/clients"),
+        hypr::request("j/cursorpos"),
+        hypr::request("j/monitors"),
+    );
+    target(find(&windows.ok()?, address)?, cursor.ok(), monitors.ok())
+}
+
+fn find(windows: &str, address: &str) -> Option<RawWindow> {
+    let all: Vec<serde_json::Value> = serde_json::from_str(windows).ok()?;
+    all.into_iter().filter_map(|v| serde_json::from_value::<RawWindow>(v).ok()).find(|w| w.address == address)
+}
+
+fn target(w: RawWindow, cursor: Option<String>, monitors: Option<String>) -> Option<Target> {
     if w.address.is_empty() {
         return None;
     }
-    let c: RawCursor = cursor.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let all: Vec<serde_json::Value> = monitors.ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let c: RawCursor = cursor.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let all: Vec<serde_json::Value> = monitors.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let monitors: Vec<RawMonitor> = all.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect();
     let m = monitors.iter().find(|m| m.id == w.monitor)?;
     let fullscreen = match &w.fullscreen {
@@ -245,6 +264,21 @@ mod tests {
 
     fn target() -> Target {
         Target { address: "0xabc".into(), workspace: 3, ..Default::default() }
+    }
+
+    /// As lume-comp tells it with a menu open: no window has the focus.
+    #[test]
+    fn a_window_is_found_by_its_address_with_no_focus_anywhere() {
+        let windows = r#"[
+            {"address":"win-1","floating":true,"workspace":{"id":1,"name":"1"},"monitor":0,"focusHistoryID":1},
+            {"address":"win-2","floating":false,"workspace":{"id":2,"name":"2"},"monitor":0,"focusHistoryID":2}
+        ]"#;
+        let monitors = r#"[{"id":0,"name":"DP-1","x":0,"y":0,"activeWorkspace":{"id":2,"name":"2"}}]"#;
+        let t = super::target(find(windows, "win-2").unwrap(), None, Some(monitors.into())).unwrap();
+        assert_eq!((t.address.as_str(), t.workspace, t.floating, t.monitor.as_str()), ("win-2", 2, false, "DP-1"));
+        // Gone meanwhile, or none was asked for.
+        assert!(find(windows, "win-3").is_none() && find(windows, "").is_none());
+        assert!(super::target(RawWindow::default(), None, Some(monitors.into())).is_none());
     }
 
     #[test]

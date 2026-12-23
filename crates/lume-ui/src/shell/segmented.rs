@@ -18,7 +18,7 @@ use crate::tokens;
 /// The control with `items`: what each says, whether it is the one in use,
 /// and what pressing it sends.
 pub fn segmented<'a, M: Clone + 'static>(items: Vec<(Cow<'a, str>, bool, M)>, palette: Palette) -> Segmented<'a, M> {
-    Segmented { items, palette, small: false, fill: false, enabled: true }
+    Segmented { items, palette, small: false, fill: false, enabled: true, icons: Vec::new(), focused: None }
 }
 
 /// See [`segmented`].
@@ -29,6 +29,8 @@ pub struct Segmented<'a, M> {
     small: bool,
     fill: bool,
     enabled: bool,
+    icons: Vec<widget::icon::Handle>,
+    focused: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,7 +85,7 @@ impl Drawn {
             edge: shown(edge),
             shadows: if enabled { shadows } else { Default::default() },
             ink: written(p.fg),
-            faint: written(p.fg_subtle),
+            faint: written(p.subtle_on(track)),
         }
     }
 }
@@ -102,6 +104,21 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
         self
     }
 
+    /// An icon before each name, in the same order: symbolic, for they take
+    /// the names' ink.
+    #[must_use]
+    pub fn icons(mut self, icons: Vec<widget::icon::Handle>) -> Self {
+        self.icons = icons;
+        self
+    }
+
+    /// The item the keyboard is on, where the program moves it itself.
+    #[must_use]
+    pub fn focused(mut self, item: Option<usize>) -> Self {
+        self.focused = item;
+        self
+    }
+
     #[must_use]
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -113,9 +130,13 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
         let (t, m, d) = (&set.segmented, Measures::of(set, self.small), Drawn::new(set, &p, self.enabled));
         let width = if self.fill { Length::FillPortion(1) } else { Length::Shrink };
         let enabled = self.enabled;
-        let items = self.items.into_iter().map(|(label, active, message)| {
+        let mut icons = self.icons.into_iter();
+        let marked = self.focused.filter(|_| enabled);
+        let items = self.items.into_iter().enumerate().map(|(i, (label, active, message))| {
+            let marked = marked == Some(i);
             let label = text::styled(label, Style::Control, active).size(Pixels(text::px(m.text))).wrapping(Wrapping::None);
-            let content = container(label)
+            let icon = icons.next().map(|icon| widget::icon::icon(icon).size(t.icon));
+            let content = container(widget::row::with_capacity(2).spacing(t.icon_gap).align_y(Alignment::Center).push_maybe(icon).push(label))
                 .center_y(m.height - 2.0 * t.inset)
                 .center_x(if self.fill { Length::Fill } else { Length::Shrink })
                 .padding([0.0, m.pad_x]);
@@ -129,7 +150,7 @@ impl<'a, M: Clone + 'static> Segmented<'a, M> {
                     s.border_width = if d.edge.a > 0.0 { 1.0 } else { 0.0 };
                     s.border_color = d.edge;
                 }
-                if focused {
+                if focused || marked {
                     button::ring(&mut s, set, &p);
                 }
                 s

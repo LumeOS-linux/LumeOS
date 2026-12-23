@@ -14,11 +14,13 @@ use cosmic::iced::widget::{stack, svg};
 use cosmic::iced::{Alignment, Background, Border, Color, Event, Length, Padding, Rectangle, Size, Vector, mouse};
 use cosmic::widget::{self, container, text};
 use lume_ui::palette;
+use lume_ui::shell::level::{Kind, level};
+use lume_ui::text::Style;
 
 use crate::Look;
 use crate::surfaces::kit;
 
-use super::{Msg, TabId, TabInfo};
+use super::{Msg, TabId, TabInfo, look};
 
 /// A single ring + glyph + charging bolt + percentage label (`DevicesIsland.qml`).
 pub fn ring_strip<'a>(
@@ -167,6 +169,57 @@ pub fn ring_strip<'a>(
     widget::column::with_children(vec![strip_row.into(), kit::divider(look)]).into()
 }
 
+/// The new look's strip: each device's symbol, its percentage and a short
+/// bar, the one shown on a soft tile.
+pub fn level_strip<'a>(look: &Look, tabs: &[TabInfo], current: Option<&TabId>, card_width: f32) -> Element<'a, Msg> {
+    let n = tabs.len().max(1) as f32;
+    let tab_w = ((card_width - 20.0 - 6.0 * (n - 1.0)) / n).clamp(32.0, 64.0);
+    let radius = look::row_radius();
+    let (chosen, under) = (look.control.fill, look.control.fill_2);
+
+    let tile = |tab: &TabInfo| {
+        let on = current == Some(&tab.id);
+        let ink = if tab.live { look.fg } else { look.fg_subtle };
+        let said = match tab.level {
+            0.. => format!("{}%", tab.level),
+            _ if tab.live => "—".into(),
+            _ => "Offline".into(),
+        };
+        let said = lume_ui::text::styled(said, Style::Subheadline, on)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .class(cosmic::style::Text::Color(ink));
+        let bolt = tab.charging.then(|| kit::icon("bolt_fill", 11.0, look.success));
+        let full = if look::is_low(tab.level, tab.charging) { Kind::Stop } else { Kind::Good };
+        let symbol = kit::icon(tab.icon, if tab.icon == "airpods" { 26.0 } else { 22.0 }, ink);
+        let content = widget::column::with_children(vec![
+            container(symbol).center_y(28).into(),
+            container(widget::row::with_capacity(2).push(said).push_maybe(bolt).spacing(2).align_y(Alignment::Center)).center_y(16).into(),
+            container(level(tab.level.max(0) as f32 / 100.0, full, *look)).width((tab_w - 8.0).min(40.0)).into(),
+        ]);
+        let content = content.spacing(5).align_x(Alignment::Center);
+        let plate = move |fill: Option<Color>| {
+            let mut s = widget::button::Style::new();
+            s.background = fill.map(Background::Color);
+            s.border_radius = radius.into();
+            s
+        };
+        let rest = on.then_some(chosen);
+        widget::button::custom(container(content).padding(Padding { top: 7.0, ..Padding::ZERO }).height(76).center_x(tab_w))
+            .padding(0)
+            .class(cosmic::style::Button::Custom {
+                active: Box::new(move |_, _| plate(rest)),
+                disabled: Box::new(move |_| plate(rest)),
+                hovered: Box::new(move |_, _| plate(Some(if on { under } else { chosen }))),
+                pressed: Box::new(move |_, _| plate(Some(under))),
+            })
+            .on_press(Msg::Select(tab.id.clone()))
+            .into()
+    };
+    let strip = widget::row::with_children(tabs.iter().map(tile).collect::<Vec<_>>()).spacing(6).align_y(Alignment::Center);
+    let strip = container(strip).padding(Padding { top: 10.0, right: 10.0, bottom: 3.0, left: 10.0 }).center_x(Length::Fill);
+    widget::column::with_children(vec![strip.into(), kit::divider(look)]).into()
+}
+
 fn hex_rgb(c: Color) -> String {
     format!(
         "#{:02x}{:02x}{:02x}",
@@ -251,12 +304,19 @@ pub fn menu_icon_disc<'a, M: 'static>(
     icon_name: &'static str,
     icon_size: f32,
 ) -> Element<'a, M> {
+    let nevoa = kit::nevoa();
     let bg = if on {
         look.accent
+    } else if nevoa {
+        look.control.fill_2
     } else {
         palette::over(look.card.bg, look.fg, if look.dark { 0.14 } else { 0.10 })
     };
-    let fg = if on { Color::WHITE } else { look.fg };
+    let fg = match (nevoa, on) {
+        (true, _) => kit::disc_ink(look, on),
+        (false, true) => Color::WHITE,
+        (false, false) => look.fg,
+    };
     let radius = size / 2.0;
     container(kit::icon(icon_name, icon_size, fg))
         .width(size)

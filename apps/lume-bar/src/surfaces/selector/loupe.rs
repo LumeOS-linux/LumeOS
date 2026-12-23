@@ -6,13 +6,12 @@ use cosmic::Element;
 use cosmic::iced::advanced::layout::{self, Layout};
 use cosmic::iced::advanced::renderer::{self, Renderer as _};
 use cosmic::iced::advanced::widget::{Tree, Widget};
-use cosmic::iced::core::text::Wrapping;
 use cosmic::iced::widget::{column, pin};
 use cosmic::iced::{Alignment, Background, Border, Color, Length, Point, Rectangle, Size, mouse};
-use cosmic::widget::{container, text};
+use cosmic::widget::container;
 
 use super::Msg;
-use super::toolbar::overlay;
+use super::skin::{Say, Skin};
 use crate::Look;
 
 /// Capture pixels sampled per axis (`SelectorWindow.qml:629`).
@@ -84,6 +83,7 @@ pub(super) fn view<'a>(
 ) -> Element<'a, Msg> {
     let (cx, cy) = capture_center(pointer, k, frame_w, frame_h);
     let pos = loupe_pos(pointer, sw, sh);
+    let skin = Skin::of(look);
 
     let canvas: Element<'a, Msg> = Element::new(LoupeCanvas {
         pixels,
@@ -92,28 +92,19 @@ pub(super) fn view<'a>(
         cx,
         cy,
         accent: look.accent,
+        aim: skin.aim(),
     });
 
     // `coords` pill (`SelectorWindow.qml:669-688`): 22 px capsule, surface @ 0.92,
     // 1 px `Theme.outline`, 11 px semibold text.
-    let bg = Color { a: 0.92, ..look.card.bg };
-    let border_color = overlay(look, 0.14);
     let coords: Element<'a, Msg> = container(
-        text(format!("{cx}, {cy}"))
-            .size(lume_ui::text::px(11.0))
-            .font(cosmic::font::semibold())
-            .wrapping(Wrapping::None)
-            .class(cosmic::style::Text::Color(look.fg)),
+        skin.say(format!("{cx}, {cy}"), Say::Place, look.fg),
     )
     .height(COORDS_H)
     .padding([0, 8])
     .align_x(Alignment::Center)
     .align_y(Alignment::Center)
-    .class(cosmic::style::Container::Custom(Box::new(move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border { radius: (COORDS_H / 2.0).into(), width: 1.0, color: border_color },
-        ..Default::default()
-    })))
+    .class(skin.place(COORDS_H).class())
     .into();
 
     let body = column![canvas, coords].spacing(COORDS_GAP).align_x(Alignment::Center);
@@ -129,6 +120,8 @@ struct LoupeCanvas<'a> {
     cx: i32,
     cy: i32,
     accent: Color,
+    /// Around the middle pixel, inside and outside.
+    aim: [Color; 2],
 }
 
 impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for LoupeCanvas<'_> {
@@ -212,19 +205,24 @@ impl Widget<Msg, cosmic::Theme, cosmic::Renderer> for LoupeCanvas<'_> {
         }
 
         // Centre pixel reticle (`SelectorWindow.qml:653-661`).
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: Rectangle {
-                    x: ox + HALF_N as f32 * LOUPE_CELL - 1.0,
-                    y: oy + HALF_N as f32 * LOUPE_CELL - 1.0,
-                    width: LOUPE_CELL + 2.0,
-                    height: LOUPE_CELL + 2.0,
+        for (out, color) in [1.0, 2.0].into_iter().zip(self.aim) {
+            if color.a <= 0.0 {
+                continue;
+            }
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: ox + HALF_N as f32 * LOUPE_CELL - out,
+                        y: oy + HALF_N as f32 * LOUPE_CELL - out,
+                        width: LOUPE_CELL + 2.0 * out,
+                        height: LOUPE_CELL + 2.0 * out,
+                    },
+                    border: Border { radius: 0.0.into(), width: 1.0, color },
+                    ..renderer::Quad::default()
                 },
-                border: Border { radius: 0.0.into(), width: 1.0, color: Color::WHITE },
-                ..renderer::Quad::default()
-            },
-            Background::Color(Color::TRANSPARENT),
-        );
+                Background::Color(Color::TRANSPARENT),
+            );
+        }
 
         // 2 px accent frame over the pixels (`SelectorWindow.qml:662-667`).
         renderer.fill_quad(

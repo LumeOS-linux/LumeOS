@@ -781,19 +781,24 @@ fn is_built_in(name: &str) -> bool {
     })
 }
 
-/// Human label for an output matching `Hypr.qml`'s `monitorName` + `Config.monitorLabels`.
+/// A short name of an output: the first word of what the monitor says it is.
 fn monitor_display_name(name: &str, description: &str) -> String {
-    match name {
-        "HDMI-A-1" => return "Samsung".to_string(),
-        "DP-2" => return "Baixo".to_string(),
-        _ => {}
-    }
     if is_built_in(name) {
         return "laptop".to_string();
     }
     let first = description.split_whitespace().next().unwrap_or("");
     let src = if first.is_empty() { name } else { first };
     src.chars().take(8).collect()
+}
+
+/// Two outputs that would be called the same say their connector too.
+fn tell_apart(outputs: &mut [OutputInfo]) {
+    let said: Vec<String> = outputs.iter().map(|o| o.label.clone()).collect();
+    for o in outputs {
+        if said.iter().filter(|label| **label == o.label).count() > 1 {
+            o.label = format!("{} {}", o.label, o.name);
+        }
+    }
 }
 
 /// Chrome `--app` windows inherit another launcher's `--class` on normal browser
@@ -916,6 +921,7 @@ pub fn parse_targets(
         targets_map.insert(m.name.clone(), list);
     }
 
+    tell_apart(&mut outputs);
     Ok((outputs, targets_map))
 }
 
@@ -1623,6 +1629,18 @@ mod tests {
     }
 
     #[test]
+    fn two_monitors_of_one_maker_are_told_apart() {
+        let monitor = |name: &str, says: &str| format!(r#"{{"name": "{name}", "description": "{says}", "width": 2560, "height": 1440, "scale": 1.0}}"#);
+        let labels = |monitors: &[String]| -> Vec<String> {
+            let (outputs, _) = parse_targets(&format!("[{}]", monitors.join(",")), "[]", 0).unwrap();
+            outputs.into_iter().map(|o| o.label).collect()
+        };
+        let (dell, other, lg) = (monitor("DP-1", "Dell U2723QE"), monitor("DP-2", "Dell P2419H"), monitor("HDMI-A-1", "LG HDR 4K"));
+        assert_eq!(labels(&[dell.clone(), other, lg.clone()]), ["Dell DP-1", "Dell DP-2", "LG"]);
+        assert_eq!(labels(&[dell, lg]), ["Dell", "LG"]);
+    }
+
+    #[test]
     fn targets_ranking_and_target_at() {
         let monitors_json = r#"[
             {
@@ -1678,7 +1696,7 @@ mod tests {
         // DPMS-off eDP-1 is skipped.
         assert_eq!(outputs.len(), 2);
         assert_eq!(outputs[0].label, "Samsung");
-        assert_eq!(outputs[1].label, "Baixo");
+        assert_eq!(outputs[1].label, "Dell", "whatever its connector");
         assert_eq!((outputs[1].logical_w, outputs[1].logical_h), (1920.0, 1080.0));
 
         let hdmi = &map["HDMI-A-1"];

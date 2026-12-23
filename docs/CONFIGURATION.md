@@ -45,6 +45,33 @@ Every writer in LumeOS reads `settings.json` before writing, preserves unknown k
 | `cc_hidden_tiles` | `string[]` | `[]` | Control Center cards hidden by the user |
 | `cc_tile_pos` / `cc_tile_spans` | `object` | `{}` | Custom grid placement and column/row spans for Control Center tiles |
 
+### The Bluetooth helper
+
+`phone_bt_cmd` and `tablet_bt_cmd` (`string[]`, a program and its first arguments) name the program that moves headphones between the phone, the tablet and this PC. LumeOS does not ship one; without it the phone's Bluetooth list is not shown and the Buds cannot be brought over.
+
+It is run with these arguments after its own, and its answer is the last line it writes to standard output, a JSON object:
+
+| Arguments | Run for | Fields read when `ok` is `true` | Time limit |
+| :--- | :--- | :--- | :--- |
+| `list` | the phone's Bluetooth list | `devices`: `mac`, `name`, `kind`, `with`, `withName`, `battery`, `charging`, `batteryAt`, `pcPaired`, `connected` | 60 s |
+| `pc <mac>` / `phone <mac>` | Move to PC / Move to Phone | none | 110 s |
+| `onde` | where the Buds are | `with`, `battery` | 45 s |
+| `para pc` | Bring Here | none | 110 s |
+
+When something fails, `ok` is `false`. For `para pc`, an optional `code` says why, and the Buds' card shows it in words:
+
+| `code` | Meaning |
+| :--- | :--- |
+| `buds_off` | The Buds are off |
+| `out_of_reach` | The Buds are out of reach |
+| `holder_silent` | The device they are on did not answer |
+
+Any other `code`, or none, shows only that the swap failed. For `para pc`, `error` is free text that goes to the log and is never shown.
+
+```json
+{"ok": false, "code": "out_of_reach", "error": "page timeout"}
+```
+
 ### Minimal Example
 
 ```json

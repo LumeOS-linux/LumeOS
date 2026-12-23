@@ -894,6 +894,8 @@ impl<T: Application> Cosmic<T> {
                 keyboard_nav::Action::Escape => return self.app.on_escape(),
                 keyboard_nav::Action::Search => return self.app.on_search(),
 
+                // lume: not where the app has its own F11.
+                keyboard_nav::Action::Fullscreen if !self.app.core().f11_maximizes() => {}
                 keyboard_nav::Action::Fullscreen => return self.app.core().toggle_maximize(None),
             },
 

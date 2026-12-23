@@ -409,10 +409,28 @@ fn bt_cmd_from_settings() -> Vec<String> {
         .unwrap_or_default()
 }
 
+const NO_HELPER: &str = "bt helper not configured";
+const NO_ANSWER: &str = "bt helper gave no answer";
+
+/// What the card says of a swap that failed, and under it why, where that is known for certain.
+/// The helper says it with a `code` (docs/CONFIGURATION.md, "The Bluetooth helper"); its `error` is
+/// only for the log.
+fn swap_failed(answer: &Value) -> String {
+    let why = match (answer["code"].as_str(), answer["error"].as_str()) {
+        (Some("buds_off"), _) => "The buds are off.",
+        (Some("out_of_reach"), _) => "The buds are out of reach.",
+        (Some("holder_silent"), _) => "The device they are on did not answer.",
+        (_, Some(NO_HELPER)) => "Moving the buds isn’t set up on this PC.",
+        (_, Some(NO_ANSWER)) => "There was no answer. Try again.",
+        _ => return "The swap failed".into(),
+    };
+    format!("The swap failed\n{why}")
+}
+
 async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
     let cmd_vec = bt_cmd_from_settings();
     let Some((prog, base)) = cmd_vec.split_first() else {
-        return serde_json::json!({ "ok": false, "error": "bt helper not configured" });
+        return serde_json::json!({ "ok": false, "error": NO_HELPER });
     };
     let mut cmd = Command::new(prog);
     cmd.args(base)
@@ -426,7 +444,7 @@ async fn run_bt_helper(args: &[&str], timeout_secs: u64) -> Value {
     };
     let last = out.trim().lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
     serde_json::from_str::<Value>(last)
-        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": "bt helper gave no answer" }))
+        .unwrap_or_else(|_| serde_json::json!({ "ok": false, "error": NO_ANSWER }))
 }
 
 fn apply_data(state: &mut State, data: &Value, pending_noise: Option<i32>) {
@@ -487,14 +505,6 @@ async fn sleep_opt(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
-    }
-}
-
-fn capitalize_first(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
     }
 }
 
@@ -983,8 +993,8 @@ async fn run_service(
                 bring_task = None;
                 state.bringing = false;
                 if res["ok"].as_bool() != Some(true) {
-                    let err = res["error"].as_str().filter(|s| !s.is_empty()).unwrap_or("the swap failed");
-                    state.bring_error = capitalize_first(err);
+                    log::warn!("buds: the swap failed: code {}, error {}", res["code"], res["error"]);
+                    state.bring_error = swap_failed(&res);
                     publish_state(&state);
                     start_locate(&mut state, &mut locate_task, false);
                 } else {
@@ -998,6 +1008,21 @@ async fn run_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_swap_says_why_only_where_it_is_known() {
+        let says = |answer: Value| swap_failed(&answer);
+        assert_eq!(says(serde_json::json!({ "ok": false, "error": NO_ANSWER })), "The swap failed\nThere was no answer. Try again.");
+        assert!(says(serde_json::json!({ "ok": false, "error": NO_HELPER })).ends_with("set up on this PC."));
+        for (code, why) in [("buds_off", "are off."), ("out_of_reach", "out of reach."), ("holder_silent", "did not answer.")] {
+            let said = says(serde_json::json!({ "ok": false, "code": code, "error": "raw words" }));
+            assert!(said.ends_with(why) && !said.contains("raw"), "{code}: {said}");
+        }
+        // No code, one from a later helper, one that is no text: the helper's words are not shown.
+        for answer in [serde_json::json!({}), serde_json::json!({ "error": "raw words" }), serde_json::json!({ "code": "new", "error": "raw words" }), serde_json::json!({ "code": 7 })] {
+            assert_eq!(says(answer), "The swap failed");
+        }
+    }
 
     fn pid_alive(pid: u32) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))

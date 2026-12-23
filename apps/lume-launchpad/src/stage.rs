@@ -1218,7 +1218,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for FolderStage<'_> {
             // outside it.
             let framing = glass.map(|(colors, contact)| {
                 let radius = lerp(frame.origin.width * ICON_RADIUS, card_radius);
-                (lume_ui::frame::FrameGeometry::new(now, radius, style.scale_factor as f32, false), colors, contact)
+                let g = lume_ui::frame::FrameGeometry::new(now, radius, style.scale_factor as f32, false);
+                (g.framed_in(colors), colors, contact)
             });
             match &framing {
                 Some((g, _, contact)) => {

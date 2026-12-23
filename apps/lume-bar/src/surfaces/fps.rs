@@ -29,10 +29,14 @@ use cosmic::iced::advanced::text::{self, Renderer as _, paragraph::Plain};
 use cosmic::iced::advanced::widget::{Tree, Widget, tree};
 use cosmic::iced::advanced::{Clipboard, Shell, mouse};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::Anchor;
-use cosmic::iced::{Background, Border, Color, Event, Font, Length, Pixels, Point, Rectangle, Size, window};
+use cosmic::iced::{Background, Border, Color, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, window};
+use cosmic::widget::container;
 use lume_shell_core::fps::{BARS, Meter, thread_cpu_ms};
+use lume_ui::shell::sheet::sheet;
+use lume_ui::text::Style;
+use lume_ui::tokens;
 
-use super::{Geometry, Overlay, OverlayCx, Screen, Shared};
+use super::{Geometry, Overlay, OverlayCx, Screen, Shared, bleed, kit};
 use crate::{BAR_H, Look};
 
 const CARD_W: f32 = 232.0;
@@ -92,6 +96,15 @@ impl Overlay for Fps {
 
     fn geometry(&self, screen: &Screen) -> Geometry {
         let top = if screen.bar { BAR_H as i32 } else { 0 } + GAP;
+        if kit::nevoa() {
+            // The card where it was, the layer with room for its shadow.
+            let (side, below) = bleed();
+            return Geometry {
+                anchor: Anchor::TOP | Anchor::LEFT,
+                margin: (top - GAP, 0, 0, 0),
+                size: ((GAP as f32 + CARD_W + side) as u32, (GAP as f32 + CARD_H + below) as u32),
+            };
+        }
         Geometry {
             anchor: Anchor::TOP | Anchor::LEFT,
             margin: (top, 0, 0, GAP),
@@ -122,13 +135,22 @@ impl Overlay for Fps {
 
     fn view<'a>(&'a self, output: &str, shared: &Shared<'a>) -> Element<'a, Msg> {
         let hz = shared.sv.hypr.monitors.iter().find(|m| m.name == output).map_or(0.0, |m| m.refresh);
-        Element::new(Hud {
-            output: output.to_string(),
-            hz: if hz > 1.0 { hz } else { 60.0 },
-            cpu: shared.sv.sys.cpu,
-            gpu: shared.sv.sys.gpu,
-            look: shared.look,
-        })
+        let nevoa = kit::nevoa();
+        let hud = |look| {
+            Element::new(Hud {
+                output: output.to_string(),
+                hz: if hz > 1.0 { hz } else { 60.0 },
+                cpu: shared.sv.sys.cpu,
+                gpu: shared.sv.sys.gpu,
+                look,
+                nevoa,
+            })
+        };
+        if !nevoa {
+            return hud(shared.look);
+        }
+        let card = sheet(shared.look, hud).corners(tokens::now().sheet.card_radius);
+        container(card).padding(Padding { top: GAP as f32, left: GAP as f32, ..Padding::ZERO }).into()
     }
 
     fn ipc(&self, verb: &str, arg: &str) -> Option<Msg> {
@@ -148,6 +170,8 @@ struct Hud {
     cpu: u8,
     gpu: Option<u8>,
     look: Look,
+    /// On the new look's sheet, which draws the card.
+    nevoa: bool,
 }
 
 type Line = Plain<<cosmic::Renderer as text::Renderer>::Paragraph>;
@@ -222,12 +246,16 @@ impl Hud {
             None => format!("CPU {}%", self.cpu),
         };
         let shell = s.shell_stalled().map_or_else(|| "shell ok".to_string(), |ms| format!("shell stalled {ms:.0} ms"));
-        set(&mut s.fps, &big, 26.0, BIG_H, cosmic::font::semibold());
+        // The new look's figures keep their width; its longest line fits.
+        let (semibold, font) = (cosmic::font::semibold(), font);
+        let (big_font, font) = if self.nevoa { (lume_ui::text::tabular(semibold), lume_ui::text::tabular(font)) } else { (semibold, font) };
+        let small = if self.nevoa { Style::Footnote.token(tokens::now()).size } else { 11.0 };
+        set(&mut s.fps, &big, 26.0, BIG_H, big_font);
         set(&mut s.unit, "fps", 12.0, 15.0, font);
         set(&mut s.screen, &format!("{} · {:.0} Hz", self.output, self.hz), 11.0, SMALL_H, font);
-        set(&mut s.time, &time, 11.0, SMALL_H, font);
-        set(&mut s.usage, &usage, 11.0, SMALL_H, font);
-        set(&mut s.shell, &shell, 11.0, SMALL_H, font);
+        set(&mut s.time, &time, small, SMALL_H, font);
+        set(&mut s.usage, &usage, small, SMALL_H, font);
+        set(&mut s.shell, &shell, small, SMALL_H, font);
     }
 }
 
@@ -288,17 +316,21 @@ impl<M: 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Hud {
         let s = tree.state.downcast_ref::<HudState>();
         let look = &self.look;
         let b = layout.bounds();
-        let amber = if look.dark { Color::from_rgb8(0xFF, 0xC2, 0x66) } else { Color::from_rgb8(0xB2, 0x6A, 0x00) };
+        let amber = if self.nevoa {
+            look.warn
+        } else if look.dark { Color::from_rgb8(0xFF, 0xC2, 0x66) } else { Color::from_rgb8(0xB2, 0x6A, 0x00) };
         let stats = s.meter.stats();
 
-        renderer.fill_quad(
-            renderer::Quad {
-                bounds: b,
-                border: Border { color: look.card.edge, width: 1.0, radius: RADIUS.into() },
-                ..renderer::Quad::default()
-            },
-            Background::Color(look.card.bg),
-        );
+        if !self.nevoa {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: b,
+                    border: Border { color: look.card.edge, width: 1.0, radius: RADIUS.into() },
+                    ..renderer::Quad::default()
+                },
+                Background::Color(look.card.bg),
+            );
+        }
         let mut rect = |x: f32, y: f32, width: f32, height: f32, color: Color| {
             renderer.fill_quad(
                 renderer::Quad {
@@ -314,7 +346,7 @@ impl<M: 'static> Widget<M, cosmic::Theme, cosmic::Renderer> for Hud {
 
         // The sweep: a bar per frame, the full height being 3 periods; one
         // past 1.5 (a missed vblank) in red; a gap ahead of the next one.
-        rect(PAD_X, GRAPH_Y + GRAPH_H * 2.0 / 3.0, INNER, 1.0, Color { a: 0.10, ..look.fg });
+        rect(PAD_X, GRAPH_Y + GRAPH_H * 2.0 / 3.0, INNER, 1.0, if self.nevoa { look.sheet.line } else { Color { a: 0.10, ..look.fg } });
         let step = INNER / BARS as f32;
         let (bars, head) = s.meter.bars();
         let (full, late) = (s.meter.period() as f32 * 3.0, s.meter.late() as f32);

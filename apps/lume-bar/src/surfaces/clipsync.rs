@@ -7,16 +7,19 @@ use std::time::Duration;
 
 use cosmic::Element;
 use cosmic::app::Task;
-use cosmic::iced::widget::text::Wrapping;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::{Alignment, Border, Color, ContentFit, Length, Padding, Subscription};
 use cosmic::widget::{self, container, text};
 use lume_shell_core::clipsync;
 use lume_ui::palette;
 use lume_ui::shell::{edge_fade, fast_wheel, row, switch};
+use lume_ui::text::Style;
 
-use super::kit::{self, PAD};
+use super::kit::{self, PAD, nevoa};
 use super::{Cx, Screen, Shared, Surface};
 
+/// What does not fit on its line ends in "…".
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 /// Icon/thumbnail column width shared by Devices and History (`ClipsyncView.qml`).
 const SLOT: f32 = 30.0;
 /// Circular icon disc diameter (`MenuIconDisc.qml`).
@@ -271,47 +274,47 @@ impl Surface for Clipsync {
         let mut col: Vec<Element<'static, Msg>> = Vec::new();
 
         // --- Header: title + status ---
-        col.push(
-            container(kit::title("Clipsync", look.fg))
-                .padding([0, PAD as u16])
-                .height(20)
-                .align_y(Alignment::Center)
-                .into(),
-        );
-        col.push(kit::gap(4.0));
+        if nevoa() {
+            col.push(kit::head(look, "Clipsync", None));
+        } else {
+            col.push(
+                container(kit::title("Clipsync", look.fg))
+                    .padding([0, PAD as u16])
+                    .height(20)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+            col.push(kit::gap(4.0));
+        }
         col.push(
             container(
                 text(self.status_line())
                     .size(lume_ui::text::px(12.0))
-                    .wrapping(Wrapping::None)
+                    .ellipsize(ONE_LINE)
                     .class(cosmic::style::Text::Color(look.fg_subtle)),
             )
             .padding([0, PAD as u16])
             .width(Length::Fill)
-            .height(18)
+            .height(if nevoa() { Style::Callout.line_height() } else { 18.0 })
             .clip(true)
             .into(),
         );
-        col.push(kit::gap(12.0));
 
         // --- Devices ---
-        col.push(kit::divider(look));
-        col.push(kit::gap(8.0));
-        col.push(section_heading("Devices", look.fg_subtle));
+        part(&mut col, look, "Devices", (12.0, 8.0));
 
         for id in self.hub.device_ids() {
             let sync_on = self.sync_on(&id);
             let on = sync_on && self.hub.is_active(&id);
             col.push(device_row(look, &id, sync_on, on, shared.animations));
         }
-        col.push(kit::gap(6.0));
 
         // --- History ---
-        col.push(kit::divider(look));
-        col.push(kit::gap(8.0));
-        col.push(section_heading("History", look.fg_subtle));
+        part(&mut col, look, "History", (6.0, 2.0));
 
-        if self.items.is_empty() {
+        if self.items.is_empty() && nevoa() {
+            col.push(kit::note(look, "Nothing yet".into()));
+        } else if self.items.is_empty() {
             let quiet = palette::over(look.card.bg, look.fg_subtle, 0.8);
             col.push(
                 container(text("Nothing yet").size(lume_ui::text::px(11.0)).class(cosmic::style::Text::Color(quiet)))
@@ -355,6 +358,9 @@ impl Surface for Clipsync {
             );
         }
 
+        if nevoa() {
+            col.push(kit::gap(4.0));
+        }
         kit::column(col)
     }
 }
@@ -362,6 +368,21 @@ impl Surface for Clipsync {
 fn watch_stream() -> impl cosmic::iced::futures::Stream<Item = Msg> {
     use cosmic::iced::futures::StreamExt;
     clipsync::watch().map(|(hub, items)| Msg::Changed(hub, items))
+}
+
+/// The hairline over a group of rows, and its title, with `air` above: today's, and the new look's over the rule's own.
+fn part(col: &mut Vec<Element<'static, Msg>>, look: &crate::Look, title: &str, (air, new_air): (f32, f32)) {
+    if nevoa() {
+        col.extend([kit::gap(new_air), kit::rule(look), kit::heading(look, title.into(), None)]);
+    } else {
+        col.extend([kit::gap(air), kit::divider(look), kit::gap(8.0), section_heading(title, look.fg_subtle)]);
+    }
+}
+
+/// The corners of a row's veil, and of a picture in its place for an icon.
+fn corners() -> (f32, f32) {
+    let r = lume_ui::tokens::now().control.radius;
+    if nevoa() { (r, r) } else { (8.0, 7.0) }
 }
 
 fn section_heading<M: 'static>(label: &str, color: Color) -> Element<'static, M> {
@@ -379,6 +400,11 @@ fn icon_disc<M: 'static>(
     on: bool,
     dimmed: bool,
 ) -> Element<'static, M> {
+    if nevoa() {
+        let ink = if dimmed { palette::over(look.card.bg, look.fg, 0.5) } else { kit::disc_ink(look, on) };
+        let glyph = container(kit::icon(icon_name, 14.0, ink)).center(DISC);
+        return container(kit::disc(look, DISC / 2.0, on.then_some(look.accent), glyph)).center(SLOT).into();
+    }
     let alpha = if look.dark { 0.14 } else { 0.10 } * if dimmed { 0.5 } else { 1.0 };
     let bg = if on { look.accent } else { palette::over(look.card.bg, look.fg, alpha) };
     let fg = if on {
@@ -418,12 +444,12 @@ fn device_row(look: &crate::Look, id: &str, sync_on: bool, on: bool, animations:
         widget::column::with_children(vec![
             text(clipsync::name_of(id).to_string())
                 .size(lume_ui::text::px(13.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(subtitle)
                 .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
         ]),
@@ -466,7 +492,7 @@ fn history_row(
             .width(SLOT)
             .height(SLOT)
             .content_fit(ContentFit::Cover)
-            .border_radius(7.0)
+            .border_radius(corners().1)
             .opacity(if dimmed { 0.5_f32 } else { 1.0_f32 })
             .into(),
         None => icon_disc(look, item_icon(item), false, dimmed),
@@ -476,12 +502,12 @@ fn history_row(
         widget::column::with_children(vec![
             text(primary_text(item))
                 .size(lume_ui::text::px(13.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg))
                 .into(),
             text(secondary_text(item, now))
                 .size(lume_ui::text::px(11.0))
-                .wrapping(Wrapping::None)
+                .ellipsize(ONE_LINE)
                 .class(cosmic::style::Text::Color(fg_subtle))
                 .into(),
         ]),
@@ -509,9 +535,9 @@ fn history_row(
         let button = widget::button::custom(inner)
             .width(Length::Fill)
             .padding(0)
-            .class(kit::bare_button(fg, 8.0))
+            .class(kit::bare_button(fg, corners().0))
             .on_press(Msg::Recopy(item.id));
-        kit::row_veil(look, button, 8.0).into()
+        kit::row_veil(look, button, corners().0).into()
     } else {
         inner.into()
     };

@@ -5869,6 +5869,7 @@ dependencies = [
  "gstreamer-tag",
  "libcosmic",
  "log",
+ "lume-tokens",
  "lume-ui",
  "tokio",
  "url",
@@ -5898,6 +5899,7 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-shell-core",
+ "lume-tokens",
  "lume-ui",
  "tokio",
 ]
@@ -6018,6 +6020,7 @@ dependencies = [
  "libcosmic",
  "log",
  "lume-settings-core",
+ "lume-tokens",
  "lume-ui",
  "notify",
  "tokio",

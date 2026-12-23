@@ -18,7 +18,7 @@ use crate::surfaces::kit::{self, PAD};
 use crate::{Look, symbols};
 
 use super::rings::menu_icon_disc;
-use super::{Msg, bt_icon, buds_sink_name};
+use super::{Msg, bt_icon, buds_sink_name, look};
 
 pub fn buds_view<'a>(
     shared: &Shared<'a>,
@@ -29,6 +29,7 @@ pub fn buds_view<'a>(
     compact: bool,
 ) -> Element<'a, Msg> {
     let look = &shared.look;
+    let nevoa = kit::nevoa();
     let buds = &shared.sv.buds;
     let connected = buds.connected;
     let holder = match buds.where_at.as_str() {
@@ -48,7 +49,9 @@ pub fn buds_view<'a>(
     } else {
         ""
     };
-    col.push(
+    col.push(if nevoa {
+        look::head(look, title, state_txt)
+    } else {
         container(
             widget::row::with_children(vec![
                 text(title.to_string())
@@ -69,8 +72,8 @@ pub fn buds_view<'a>(
         )
         .padding([0, PAD as u16])
         .height(20)
-        .into(),
-    );
+        .into()
+    });
 
     // Disconnected status line.
     if !connected {
@@ -91,31 +94,38 @@ pub fn buds_view<'a>(
             "Not connected".into()
         };
         let color = if show_err { look.danger } else { look.fg_subtle };
-        col.push(
-            container(
-                text(line)
-                    .size(lume_ui::text::px(12.0))
-                    .wrapping(Wrapping::None)
-                    .class(cosmic::style::Text::Color(color)),
+        // Why it failed is under it, in the ink of what only explains.
+        let (line, why) = match line.split_once('\n') {
+            Some((line, why)) => (line.to_string(), Some(why.to_string())),
+            None => (line, None),
+        };
+        if nevoa {
+            col.push(look::state_and_why(line, color, why.map(|why| (why, look.fg_subtle))));
+        } else {
+            let said = |s: String, color: Color| {
+                text(s).size(lume_ui::text::px(12.0)).wrapping(Wrapping::Word).class(cosmic::style::Text::Color(color))
+            };
+            let said = container(
+                widget::column::with_capacity(2).push(said(line, color)).push_maybe(why.map(|why| said(why, look.fg_subtle))),
             )
             .padding(Padding { top: 4.0, right: PAD, bottom: 0.0, left: PAD })
-            .height(22)
-            .into(),
-        );
+            .width(Length::Fill);
+            col.push(widget::row::with_children(vec![strut(22.0), said.into()]).into());
+        }
     }
 
-    col.push(kit::gap(10.0));
+    // The new look's line under the name has its own air.
+    if connected || !nevoa {
+        col.push(kit::gap(10.0));
+    }
 
     // Connected: battery strip + Noise Control + PipeWire volume/output.
     if connected {
-        let case_detail = if buds.case_level >= 0 {
-            case_age(buds.case_at, now_ms)
-        } else {
-            "Put buds in case".into()
-        };
+        let case_detail = case_says(buds.case_level, buds.case_at, now_ms);
         col.push(
             container(
                 widget::row::with_children(vec![
+                    strut(70.0),
                     bud_battery_col(
                         look,
                         BudPart::Left,
@@ -144,12 +154,11 @@ pub fn buds_view<'a>(
                 .width(Length::Fill),
             )
             .padding([0, PAD as u16])
-            .height(70)
             .into(),
         );
 
         col.push(divider_band(look));
-        col.push(section_22("Noise Control", look.fg_subtle));
+        col.push(section_22(look, "Noise Control"));
         col.push(noise_option(look, 0, "nosign", "Off", buds.noise_mode == 0));
         col.push(noise_option(look, 2, "hearing", "Ambient", buds.noise_mode == 2));
         col.push(noise_option(look, 1, "noise_control_on", "Noise Reduction", buds.noise_mode == 1));
@@ -168,7 +177,7 @@ pub fn buds_view<'a>(
             let sink_for_default = sink_name.to_string();
 
             col.push(divider_band(look));
-            col.push(section_22("Volume", look.fg_subtle));
+            col.push(section_22(look, "Volume"));
             col.push(
                 container(slider::slider_row(
                     v,
@@ -184,13 +193,17 @@ pub fn buds_view<'a>(
                 .into(),
             );
             col.push(kit::gap(4.0));
-            col.push(
+            let to_default = Msg::SetDefaultSink(sink_for_default);
+            col.push(if nevoa {
+                let r = kit::line_row(look, "Use as audio output".into()).symbol("speaker_3_fill");
+                r.checked(is_default).on_press_maybe(Some(to_default)).view()
+            } else {
                 row::row("Use as audio output", *look)
                     .icon(kit::icon("speaker_3_fill", 16.0, look.fg))
                     .checked(is_default)
-                    .on_press(Msg::SetDefaultSink(sink_for_default))
-                    .view(),
-            );
+                    .on_press(to_default)
+                    .view()
+            });
         }
     }
 
@@ -248,9 +261,11 @@ pub fn buds_view<'a>(
 
     // Footer: Disconnect / Bring Here + Bluetooth Settings…
     if !compact {
-        col.push(kit::gap(4.0));
-        col.push(divider_band(look));
-        col.push(kit::gap(2.0));
+        if nevoa {
+            col.push(kit::rule(look));
+        } else {
+            col.extend([kit::gap(4.0), divider_band(look), kit::gap(2.0)]);
+        }
 
         let action_label = if connected {
             "Disconnect".to_string()
@@ -269,13 +284,15 @@ pub fn buds_view<'a>(
         } else {
             Some(Msg::BringBudsHere)
         };
-        col.push(row::row(action_label, *look).footer(true).on_press_maybe(action_msg).view());
-        col.push(
-            row::row("Bluetooth Settings…", *look)
-                .footer(true)
-                .on_press(Msg::OpenBluetoothSettings)
-                .view(),
-        );
+        let last = |name: String, message| {
+            if nevoa {
+                kit::line_row(look, name).on_press_maybe(message).view()
+            } else {
+                row::row(name, *look).footer(true).on_press_maybe(message).view()
+            }
+        };
+        col.push(last(action_label, action_msg));
+        col.push(last("Bluetooth Settings…".into(), Some(Msg::OpenBluetoothSettings)));
     }
     col.push(kit::gap(6.0));
 
@@ -283,6 +300,11 @@ pub fn buds_view<'a>(
         .padding(Padding { top: PAD, right: 0.0, bottom: 0.0, left: 0.0 })
         .width(Length::Fill)
         .into()
+}
+
+/// Keeps a row `height` tall where what is in it needs less, and lets it grow where a text takes another line.
+fn strut<'a>(height: f32) -> Element<'a, Msg> {
+    widget::Space::new().height(height).into()
 }
 
 #[derive(Clone, Copy)]
@@ -350,7 +372,8 @@ fn bud_battery_col<'a>(
         container(
             text(sub)
                 .size(lume_ui::text::px(10.0))
-                .wrapping(Wrapping::None)
+                .wrapping(Wrapping::Word)
+                .align_x(Alignment::Center)
                 .class(cosmic::style::Text::Color(look.fg_subtle)),
         )
         .padding(Padding { top: 2.0, right: 2.0, bottom: 0.0, left: 2.0 })
@@ -368,6 +391,11 @@ fn noise_option<'a>(
     label: &'static str,
     selected: bool,
 ) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        let mark = kit::icon(icon_name, 14.0, kit::disc_ink(look, selected));
+        let r = kit::disc_row(look, mark, label.into()).plain().height(36.0).on(selected);
+        return r.on_press_maybe(Some(Msg::SetBudsNoise(mode))).view();
+    }
     let disc = menu_icon_disc(look, 24.0, selected, icon_name, 14.0);
     let content = widget::row::with_children(vec![
         disc,
@@ -390,6 +418,9 @@ fn noise_option<'a>(
 }
 
 fn divider_band<'a>(look: &Look) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return kit::rule(look);
+    }
     container(kit::divider(look))
         .height(9)
         .align_y(Alignment::Center)
@@ -397,7 +428,11 @@ fn divider_band<'a>(look: &Look) -> Element<'a, Msg> {
         .into()
 }
 
-fn section_22<'a>(label: &'static str, color: Color) -> Element<'a, Msg> {
+fn section_22<'a>(look: &Look, label: &'static str) -> Element<'a, Msg> {
+    if kit::nevoa() {
+        return kit::heading(look, label.into(), None);
+    }
+    let color = look.fg_subtle;
     container(
         text(label)
             .size(lume_ui::text::px(11.0))
@@ -428,6 +463,11 @@ fn place_label(place: i32) -> &'static str {
         3 | 4 => "In case",
         _ => "",
     }
+}
+
+/// What stands under the case: how old its reading is, or how to have one.
+pub(super) fn case_says(level: i32, case_at_ms: i64, now_ms: i64) -> String {
+    if level < 0 { "Put buds in case".into() } else { case_age(case_at_ms, now_ms) }
 }
 
 fn case_age(case_at_ms: i64, now_ms: i64) -> String {

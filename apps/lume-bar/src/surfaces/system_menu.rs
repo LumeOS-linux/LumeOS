@@ -29,6 +29,50 @@ const AFTER_CLOSE: Duration = Duration::from_millis(40);
 /// before the machine suspends.
 const AFTER_FADE: Duration = Duration::from_millis(240);
 
+/// The card of this menu and of the program's.
+pub(super) fn card_w() -> f32 {
+    if kit::nevoa() { 276.0 } else { CARD_W }
+}
+
+/// What a menu's row is written with.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Inks {
+    pub text: Color,
+    pub icon: Color,
+    pub key: Color,
+}
+
+/// The new look's, for the menus of the bar and of the tray: the plate is a control's, so only what closes something
+/// changes with it, to the danger's colour.
+pub(super) fn inks(look: &Look, enabled: bool, lit: f32, closes: bool) -> Inks {
+    let share = lume_ui::tokens::now().menu.disabled;
+    let on_glass = look.place != lume_ui::palette::Place::Solid;
+    // Over the light glass the danger's colour does not read on its own soft plate.
+    let danger = if look.dark || !on_glass { look.danger } else { look.fg };
+    let ink = |rest: Color, to: Color| {
+        // Lit, it is that very colour: `over` rounds on its way there.
+        let c = palette::mix(rest, if closes { danger } else { to }, lit);
+        if enabled { c } else { Color { a: c.a * share, ..c } }
+    };
+    let key = if look.dark && on_glass { look.fg } else { look.fg_subtle };
+    Inks { text: ink(look.fg, look.fg), icon: ink(look.fg_subtle, look.fg_subtle), key: ink(look.fg_subtle, key) }
+}
+
+/// The same with today's: white on the accent.
+fn bar_inks(look: &Look, enabled: bool, lit: f32) -> Inks {
+    let fade = |c: Color| if enabled { c } else { palette::over(look.plate, c, 0.40) };
+    Inks {
+        text: fade(palette::over(look.fg, look.fg_on_accent, lit)),
+        icon: fade(palette::over(look.fg_subtle, look.fg_on_accent, lit)),
+        key: fade(palette::over(Color { a: 0.46, ..look.fg }, Color { a: 0.78, ..look.fg_on_accent }, lit)),
+    }
+}
+
+/// Of a row of the system's menu or of the program's.
+pub(super) fn row_inks(look: &Look, enabled: bool, lit: f32) -> Inks {
+    if kit::nevoa() { inks(look, enabled, lit, false) } else { bar_inks(look, enabled, lit) }
+}
+
 static INFO_CIRCLE_SVG: std::sync::LazyLock<svg::Handle> = std::sync::LazyLock::new(|| {
     svg::Handle::from_memory(
         &br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6.2"/><line x1="8" y1="7.2" x2="8" y2="11.2"/><circle cx="8" cy="4.9" r="0.7" fill="currentColor" stroke="none"/></svg>"##[..],
@@ -96,7 +140,7 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
         item(IconKind::InfoCircle, "About This System", None, SysAction::About, true),
         Row::Sep,
         item(IconKind::Symbol("gear_alt_fill"), "System Settings…", None, SysAction::Settings, true),
-        item(IconKind::Symbol("speedometer"), "Task Manager…", Some("⌃ ⇧ ⎋"), SysAction::TaskManager, true),
+        item(IconKind::Symbol("speedometer"), "Task Manager…", Some("Ctrl+Shift+Esc"), SysAction::TaskManager, true),
         Row::Sep,
         item(IconKind::Symbol("moon_zzz_fill"), "Sleep", None, SysAction::Power(PowerAction::Suspend), true),
     ];
@@ -119,7 +163,7 @@ fn build_rows(can_hibernate: bool) -> Vec<Row> {
         ),
         item(IconKind::Symbol("power"), "Shut Down…", None, SysAction::Power(PowerAction::PowerOff), true),
         Row::Sep,
-        item(IconKind::Symbol("lock_fill"), "Lock Screen", Some("⌘ ⇧ N"), SysAction::LockScreen, true),
+        item(IconKind::Symbol("lock_fill"), "Lock Screen", Some("Super+Shift+N"), SysAction::LockScreen, true),
         item(IconKind::Symbol("login"), "Log Out", None, SysAction::LogOut, true),
     ]);
     rows
@@ -187,6 +231,10 @@ impl Surface for SystemMenu {
     const KEYBOARD: bool = true;
     const MENU: bool = true;
     const RADIUS: f32 = CARD_RADIUS;
+
+    fn width(&self, _shared: &Shared, _screen: &Screen) -> f32 {
+        card_w()
+    }
 
     fn max_height(&self, _screen: &Screen) -> f32 {
         let h = if self.rows.is_empty() {
@@ -280,7 +328,7 @@ impl Surface for SystemMenu {
                 }
             }
         }
-        let list = kit::plated(look, &self.plate, now, CARD_W, PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
+        let list = kit::plated(look, &self.plate, now, card_w(), PAD, rows, spans, Msg::HoverRow, Msg::LeaveRows);
         lume_ui::pace::paced(container(list).padding([PAD, 0.0]).width(Length::Fill), self.plate.running(now), |_| Msg::Frame)
     }
 
@@ -312,10 +360,7 @@ fn menu_row<'a>(
     enabled: bool,
     lit: f32,
 ) -> Element<'a, Msg> {
-    let fade = |c: Color| if enabled { c } else { palette::over(look.plate, c, 0.40) };
-    let ink = fade(palette::over(look.fg, look.fg_on_accent, lit));
-    let ic_ink = fade(palette::over(look.fg_subtle, look.fg_on_accent, lit));
-    let kbd_ink = fade(palette::over(Color { a: 0.46, ..look.fg }, Color { a: 0.78, ..look.fg_on_accent }, lit));
+    let Inks { text: ink, icon: ic_ink, key: kbd_ink } = row_inks(look, enabled, lit);
 
     let glyph: Element<'a, Msg> = match icon {
         IconKind::InfoCircle => svg(INFO_CIRCLE_SVG.clone())
@@ -362,5 +407,42 @@ fn menu_row<'a>(
             .into()
     } else {
         body.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shortcuts_are_the_ones_of_lume_comp() {
+        let shown: Vec<_> = build_rows(true)
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Item { title, kbd: Some(kbd), .. } => Some((title, kbd)),
+                _ => None,
+            })
+            .collect();
+        // `match_key` of lume-comp: ToggleProcs and LockSession.
+        assert_eq!(shown, [("Task Manager…", "Ctrl+Shift+Esc"), ("Lock Screen", "Super+Shift+N")]);
+    }
+
+    #[test]
+    fn a_lit_row_keeps_its_ink_unless_it_closes_something() {
+        for dark in [true, false] {
+            let look = Look::of(lume_ui::tokens::now(), dark, Color::from_rgb8(0x41, 0x49, 0xBE), 1.0, false);
+            let (rest, lit) = (inks(&look, true, 0.0, false), inks(&look, true, 1.0, false));
+            assert_eq!((rest.text, rest.icon), (lit.text, lit.icon), "dark {dark}");
+            let closing = inks(&look, true, 1.0, true);
+            assert!([closing.text, closing.icon, closing.key].iter().all(|ink| *ink == look.danger), "dark {dark}");
+            if kit::nevoa() {
+                let plate = palette::atop(look.control.danger_soft, look.sheet.solid);
+                let c = palette::contrast(closing.text, plate);
+                assert!(c >= palette::READS, "on its own plate, dark {dark}: {c:.2}");
+            }
+            assert_eq!(inks(&look, true, 0.0, true), rest, "only under the pointer");
+            let off = inks(&look, false, 0.0, false);
+            assert!((off.text.a - rest.text.a * lume_ui::tokens::now().menu.disabled).abs() < 0.001);
+        }
     }
 }

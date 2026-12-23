@@ -15,6 +15,9 @@ use lume_shell_core::{tailscale, vpn};
 use lume_ui::palette;
 use lume_ui::shell::{edge_fade, fast_wheel, row, switch};
 
+use lume_ui::text::{Style as TextStyle, styled};
+
+use super::bluetooth::quiet_button;
 use super::kit::{self, PAD};
 use super::{Cx, Screen, Shared, Surface, run};
 use crate::Look;
@@ -308,6 +311,9 @@ impl Surface for Vpn {
 
     fn view<'a>(&'a self, shared: &Shared<'a>) -> Element<'a, Msg> {
         let look = &shared.look;
+        if kit::nevoa() {
+            return self.panel(look, shared.animations);
+        }
         let mut col: Vec<Element<'static, Msg>> = Vec::new();
 
         // --- header: title + manual refresh ---
@@ -359,24 +365,8 @@ impl Surface for Vpn {
                     .into(),
             );
         } else {
-            let rows: Vec<Element<'static, Msg>> = self.conns.iter().map(|c| self.vpn_row(look, shared.animations, c)).collect();
-            let list_col = widget::column::with_children(rows).width(Length::Fill);
-            let total_h = self.conns.len() as f32 * VPN_ROW_H;
-            if total_h > MAX_LIST_H {
-                let (above, below) = match self.vpn_scroll {
-                    Some(vp) => (vp.above(20.0), vp.below(20.0)),
-                    None => (0.0, 1.0),
-                };
-                let scroller = fast_wheel::fast_wheel(list_col)
-                    .width(Length::Fill)
-                    .height(MAX_LIST_H)
-                    .step(80.0)
-                    .animations(shared.animations)
-                    .on_scroll(Msg::VpnScroll);
-                col.push(row::hover_gate(edge_fade::edge_fade_strength(scroller, look.card.bg, above, below, 20.0)));
-            } else {
-                col.push(row::hover_gate(list_col));
-            }
+            let rows = self.conns.iter().map(|c| self.vpn_row(look, shared.animations, c)).collect();
+            col.push(self.list(look, shared.animations, rows));
         }
 
         // --- Tailscale section (hidden when not installed / daemon absent) ---
@@ -394,7 +384,92 @@ impl Surface for Vpn {
     }
 }
 
+/// How far each of its connections is.
+struct Going {
+    connecting: bool,
+    disconnecting: bool,
+    /// Where its switch is.
+    wanted: bool,
+}
+
 impl Vpn {
+    /// The approved panel: the connections, and Tailscale when there is one.
+    fn panel(&self, look: &Look, animations: bool) -> Element<'static, Msg> {
+        let line = styled(self.status_line(), TextStyle::Callout, false)
+            .wrapping(Wrapping::None)
+            .class(cosmic::style::Text::Color(look.fg_subtle));
+        let mut col = vec![
+            kit::head(look, "VPN", Some(quiet_button(look, "arrow_clockwise", 14.0, 26.0, Msg::Refresh))),
+            container(line).padding(Padding { top: 2.0, right: PAD, bottom: 8.0, left: PAD }).into(),
+            kit::rule(look),
+        ];
+        if self.conns.is_empty() {
+            col.push(kit::note(look, "No VPN connections".into()));
+        } else {
+            col.push(self.list(look, animations, self.conns.iter().map(|c| self.connection(look, animations, c)).collect()));
+        }
+        if let Some(ts) = &self.tailscale {
+            col.push(kit::rule(look));
+            self.push_tailscale(&mut col, look, animations, ts);
+        }
+        if !self.vpn_error.is_empty() {
+            col.push(error_line(look, &self.vpn_error));
+        }
+        col.push(kit::gap(4.0));
+        kit::column(col)
+    }
+
+    /// The connections, in a scroll when there are many.
+    fn list(&self, look: &Look, animations: bool, rows: Vec<Element<'static, Msg>>) -> Element<'static, Msg> {
+        let list = widget::column::with_children(rows).width(Length::Fill);
+        if self.conns.len() as f32 * VPN_ROW_H <= MAX_LIST_H {
+            return row::hover_gate(list);
+        }
+        let (above, below) = self.vpn_scroll.map_or((0.0, 1.0), |vp| (vp.above(20.0), vp.below(20.0)));
+        let scroller = fast_wheel::fast_wheel(list)
+            .width(Length::Fill)
+            .height(MAX_LIST_H)
+            .step(80.0)
+            .animations(animations)
+            .on_scroll(Msg::VpnScroll);
+        row::hover_gate(edge_fade::edge_fade_strength(scroller, look.card.bg, above, below, 20.0))
+    }
+
+    fn going(&self, c: &vpn::Conn) -> Going {
+        let pending = self.pending.get(&c.uuid).copied();
+        let disconnecting = pending == Some(Pending::Down);
+        Going {
+            connecting: !disconnecting && (c.activating || (pending == Some(Pending::Up) && !c.active)),
+            disconnecting,
+            wanted: match pending {
+                Some(Pending::Up) => true,
+                Some(Pending::Down) => false,
+                None => c.active || c.activating,
+            },
+        }
+    }
+
+    fn connection(&self, look: &Look, animations: bool, c: &vpn::Conn) -> Element<'static, Msg> {
+        let going = self.going(c);
+        let toggle = c.uuid.clone();
+        let on = switch::switch(going.wanted, move |_| Msg::ToggleVpn(toggle.clone()), *look).animated(animations).view();
+        let row = kit::disc_row(look, kit::icon(kind_icon(c), 14.0, kit::disc_ink(look, c.active)), c.name.clone())
+            .plain()
+            .height(VPN_ROW_H)
+            .disc(26.0)
+            .trailing(on)
+            .on_press_maybe(Some(Msg::ToggleVpn(c.uuid.clone())));
+        // Lit by its disc alone: several may be on.
+        let row = row.lit(c.active);
+        let working = |row: kit::DiscRow<'static, Msg>, words: &str| row.detail(words).detail_mark(kit::icon("asterisk", 10.0, look.fg_subtle));
+        match () {
+            () if going.disconnecting => working(row, "Disconnecting…").view(),
+            () if going.connecting => working(row, "Connecting…").view(),
+            () if c.active && !c.device.is_empty() => row.detail(c.device.clone()).view(),
+            () => row.view(),
+        }
+    }
+
     fn status_line(&self) -> String {
         let active_count = self.conns.iter().filter(|c| c.active).count();
         if let Some(active) = self.conns.iter().find(|c| c.active) {
@@ -417,17 +492,8 @@ impl Vpn {
 
     fn vpn_row(&self, look: &Look, animations: bool, c: &vpn::Conn) -> Element<'static, Msg> {
         let on = c.active;
-        let pending = self.pending.get(&c.uuid).copied();
-        let disconnecting = pending == Some(Pending::Down);
-        let connecting = !disconnecting && (c.activating || (pending == Some(Pending::Up) && !on));
-        let want_on = match pending {
-            Some(Pending::Up) => true,
-            Some(Pending::Down) => false,
-            None => on || c.activating,
-        };
-
-        let disc_icon = if c.kind == "wireguard" { "key" } else { "lock_shield_fill" };
-        let disc = icon_disc(look, on, disc_icon);
+        let Going { connecting, disconnecting, wanted: want_on } = self.going(c);
+        let disc = icon_disc(look, on, kind_icon(c));
 
         let mut text_col: Vec<Element<'static, Msg>> = vec![
             text(c.name.clone())
@@ -508,7 +574,7 @@ impl Vpn {
             sub_label
         };
 
-        let mut conn_sw = switch::switch(ts.running, Msg::TsSetUp, *look).compact().animated(animations);
+        let mut conn_sw = sized(switch::switch(ts.running, Msg::TsSetUp, *look)).animated(animations);
         if self.ts_busy {
             conn_sw = conn_sw.disabled();
         }
@@ -578,7 +644,7 @@ impl Vpn {
                 24.0,
                 "None".into(),
                 String::new(),
-                none_selected.then_some(("checkmark_alt", look.accent)),
+                none_selected.then_some(("checkmark_alt", kit::check_ink(look, false))),
                 false,
                 (!self.ts_busy && !none_selected).then_some(Msg::TsSetExitNode(None)),
             ));
@@ -592,7 +658,7 @@ impl Vpn {
                     24.0,
                     node.name.clone(),
                     detail,
-                    selected.then_some(("checkmark_alt", look.accent)),
+                    selected.then_some(("checkmark_alt", kit::check_ink(look, false))),
                     !node.online || self.ts_busy,
                     enabled.then(|| Msg::TsSetExitNode(Some(node.ip.clone()))),
                 ));
@@ -622,7 +688,7 @@ impl Vpn {
                 menu_rows.push(quiet_sub_line(look, msg));
             } else {
                 for node in ts.peers.iter().take(MAX_DEVICES) {
-                    let dot = if node.online { look.accent } else { look.fg_subtle };
+                    let dot = if node.online { kit::check_ink(look, false) } else { look.fg_subtle };
                     let copied = !node.id.is_empty() && self.copied_id == node.id;
                     let detail = if copied { "Copied".to_string() } else { node.ip.clone() };
                     let copy_val = if !node.ip.is_empty() {
@@ -654,6 +720,15 @@ impl Vpn {
     }
 }
 
+fn kind_icon(c: &vpn::Conn) -> &'static str {
+    if c.kind == "wireguard" { "key" } else { "lock_shield_fill" }
+}
+
+/// A row's switch: whole in the new look, small in today's.
+fn sized(s: switch::Switch<'static, Msg>) -> switch::Switch<'static, Msg> {
+    if kit::nevoa() { s } else { s.compact() }
+}
+
 /// 9 px vertical slot holding a centred 1 px hairline divider (`VpnView.qml`).
 fn section_divider(look: &Look) -> Element<'static, Msg> {
     container(kit::divider(look)).height(9).align_y(Alignment::Center).into()
@@ -661,6 +736,10 @@ fn section_divider(look: &Look) -> Element<'static, Msg> {
 
 /// 26 × 26 circular icon plate (`MenuIconDisc.qml`).
 fn icon_disc(look: &Look, on: bool, icon_name: &'static str) -> Element<'static, Msg> {
+    if kit::nevoa() {
+        let mark = container(kit::icon(icon_name, 14.0, kit::disc_ink(look, on))).center(26);
+        return kit::disc(look, 13.0, on.then_some(look.accent), mark);
+    }
     let fill = if on {
         look.accent
     } else {
@@ -690,7 +769,7 @@ fn ts_switch_row(
     enabled: bool,
     on_toggle: fn(bool) -> Msg,
 ) -> Element<'static, Msg> {
-    let mut sw = switch::switch(checked, on_toggle, *look).compact().animated(animations);
+    let mut sw = sized(switch::switch(checked, on_toggle, *look)).animated(animations);
     if !enabled {
         sw = sw.disabled();
     }
@@ -762,7 +841,7 @@ fn ts_menu_row(
     }
     if let Some((icon_name, color)) = trailing {
         let c = if dim { palette::over(look.card.bg, color, 0.5) } else { color };
-        tail_items.push(kit::icon(icon_name, 15.0, c));
+        tail_items.push(kit::icon(icon_name, if kit::nevoa() { 13.0 } else { 15.0 }, c));
     }
 
     let mut row_items: Vec<Element<'static, Msg>> = vec![
@@ -787,12 +866,13 @@ fn ts_menu_row(
         .align_y(Alignment::Center);
 
     let enabled = on_press.is_some();
+    let radius = if kit::nevoa() { lume_ui::tokens::now().control.radius } else { 8.0 };
     let button = widget::button::custom(inner)
         .width(Length::Fill)
         .padding(0)
-        .class(kit::bare_button(fg, 8.0))
+        .class(kit::bare_button(fg, radius))
         .on_press_maybe(on_press);
-    container(kit::row_veil(look, button, 8.0).enabled(enabled)).padding([0, 6]).into()
+    container(kit::row_veil(look, button, radius).enabled(enabled)).padding([0, 6]).into()
 }
 
 fn quiet_sub_line(look: &Look, msg: &'static str) -> Element<'static, Msg> {

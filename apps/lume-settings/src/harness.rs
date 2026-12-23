@@ -190,6 +190,7 @@ impl Bench {
             demo_scroll: None,
             account: ("Gabriel".into(), "G".into()),
             lights: lume_ui::lights::State::default(),
+            maximized: false,
             title: private_title::Title::default(),
         };
         let _ = app.pages.show(section, &app.ctx);
@@ -733,6 +734,13 @@ fn libcosmic_button_layers_for_borderless_bordered_and_full_image() {
     assert_eq!(l5[1].quads, 1);
 }
 
+/// The focus's stops before the sidebar's search: the bar of the new look has
+/// the window's menu and its three buttons. To be none: they are to leave
+/// Tab in every program (`shell::window`).
+fn stops_of_the_frame() -> usize {
+    if widgets::nevoa() { 4 } else { 0 }
+}
+
 #[test]
 fn tab_and_enter_activates_button_in_settings() {
     let mut b = Bench::new(Section::Shortcuts);
@@ -749,9 +757,9 @@ fn tab_and_enter_activates_button_in_settings() {
     //   5..10. category pills (`All`, `Windows`, ...)
     // Tab 3 times to land directly on `+ New Shortcut` (without hitting Enter
     // on the sidebar search field, which triggers `Message::SearchSubmit`).
-    b.focus_next();
-    b.focus_next();
-    b.focus_next();
+    for _ in 0..stops_of_the_frame() + 3 {
+        b.focus_next();
+    }
     let enter = || {
         Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(Named::Enter),
@@ -992,9 +1000,9 @@ fn applications_virtual_list_scroll_search_tab_enter_and_return() {
 
     // 2. Tab + Enter reaches and activates the first virtualized application row.
     // Focus order: 1. sidebar search, 2. page search, 3. first app button.
-    b.focus_next();
-    b.focus_next();
-    b.focus_next();
+    for _ in 0..stops_of_the_frame() + 3 {
+        b.focus_next();
+    }
     let enter = Event::Keyboard(keyboard::Event::KeyPressed {
         key: Key::Named(Named::Enter),
         modified_key: Key::Named(Named::Enter),
@@ -1103,7 +1111,7 @@ fn shortcuts_virtual_list_scroll_search_tab_enter_and_return() {
     };
     // Skip sidebar search (1), page search (2), + New Shortcut (3), Reset All (4),
     // and the 6 category pills (5..10) -> focus 11 lands on the first shortcut row pill!
-    for _ in 0..11 {
+    for _ in 0..stops_of_the_frame() + 11 {
         b.focus_next();
     }
     let (msgs, _) = b.send(enter());
@@ -1596,4 +1604,60 @@ fn a_secret_is_only_drawn_under_the_private_title() {
         assert_eq!(seen(&mut b).1, drawn);
     }
     assert_eq!(seen(&mut b).0, PRIVATE);
+}
+
+/// A list opens as its field is pressed, and near the screen's end it may do so
+/// under the pointer: neither that click's release nor the second click of a
+/// double one is a choice.
+#[test]
+fn the_click_that_opens_a_list_picks_nothing_from_it() {
+    let button = |event: fn(mouse::Button) -> mouse::Event| Event::Mouse(event(mouse::Button::Left));
+    let mut b = Bench::new(Section::Multitasking);
+    let id = b.app.win.expect("window id");
+    let labels: Vec<String> = ["Left", "Center", "Right"].map(String::from).into();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(1) };
+    let size = select::popup_settings(id, id, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
+    b.app.select_popup = Some(select::PopupState::new(id, req));
+    let [row, edge] = select::PopupState::first_row_and_edge();
+    b.cursor = mouse::Cursor::Available(row);
+    let chosen = |messages: &[Message]| messages.iter().any(|m| matches!(m, Message::SelectClick(0)));
+
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    assert!(!chosen(&messages), "the release of the press that opened it: {messages:?}");
+
+    b.send(button(mouse::Event::ButtonPressed));
+    let (messages, _) = b.send(button(mouse::Event::ButtonReleased));
+    if widgets::nevoa() {
+        assert!(chosen(&messages), "a click on a row: {messages:?}");
+        assert!(b.app.select_popup.is_some(), "too soon to be a choice");
+        b.cursor = mouse::Cursor::Available(edge);
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(!messages.iter().any(|m| matches!(m, Message::SelectClose)), "the menu's edge is the menu's: {messages:?}");
+        b.cursor = mouse::Cursor::Available(Point::new(2.0, 2.0));
+        let (messages, _) = b.send(button(mouse::Event::ButtonPressed));
+        assert!(messages.iter().any(|m| matches!(m, Message::SelectClose)), "a click on the shadow closes it: {messages:?}");
+    }
+}
+
+/// The value in use is in sight in the first frame of a long list: it is told
+/// to go there as it is about to be drawn, once.
+#[test]
+fn a_list_goes_to_its_chosen_row_before_it_is_drawn() {
+    let mut b = Bench::new(Section::DateTime);
+    let popup = b.app.win.expect("window id");
+    let labels: Vec<String> = (0..60).map(|i| format!("Zone {i}")).collect();
+    let req = select::OpenRequest { select_id: u64::MAX, trigger: Rectangle::default(), labels, selected: Some(40) };
+    let size = select::popup_settings(popup, popup, &req).positioner.size.expect("the popup's size");
+    b.size = Size::new(size.0 as f32, size.1 as f32);
+    let state = select::PopupState::new(popup, req);
+    assert!(state.scroll_offset_for(40) > 0.0, "the 40th is past the first ones");
+    b.app.select_popup = Some(state);
+    let shown = |messages: &[Message]| messages.iter().filter(|m| matches!(m, Message::SelectShown(id) if *id == popup)).count();
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 1, "the first frame: {messages:?}");
+    let (messages, _) = b.frame(16);
+    assert_eq!(shown(&messages), 0, "the second: {messages:?}");
+    assert_eq!(b.app.update(Message::SelectShown(window::Id::unique())).units(), 0, "another window");
+    assert_eq!(b.app.update(Message::SelectShown(popup)).units(), 1, "the list's");
 }

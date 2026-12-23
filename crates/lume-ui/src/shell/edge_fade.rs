@@ -7,6 +7,8 @@
 //! the list in a [`Stack`], never an alpha mask — masking a list puts its text
 //! into an offscreen texture and loses subpixel crispness. All pointer and
 //! wheel events pass straight through the covers to the list underneath.
+//!
+//! In the new look there is no cover over a clear plate ([`covered`]).
 
 use std::f32::consts::PI;
 
@@ -46,10 +48,28 @@ pub fn edge_fade_strength<'a, M: 'a>(
     bottom: f32,
     height: f32,
 ) -> Element<'a, M> {
+    faded(crate::tokens::now().nevoa(), list, plate, top, bottom, height)
+}
+
+/// Whether the plate's colour hides a list's end: a clear one laid over the
+/// glass it is already on is a band of its own, more opaque than the sheet and
+/// square over its round corners. Today's look keeps what it draws.
+fn covered(nevoa: bool, plate: Color) -> bool {
+    !nevoa || plate.a >= 1.0
+}
+
+fn faded<'a, M: 'a>(
+    nevoa: bool,
+    list: impl Into<Element<'a, M>>,
+    plate: Color,
+    top: f32,
+    bottom: f32,
+    height: f32,
+) -> Element<'a, M> {
     // Always keep `list` at index 0 of a `Stack` so toggling `top`/`bottom`
     // never changes the root widget type and resets the list's scroll state.
     let mut stack = Stack::new().push(list);
-    let h = height.max(0.0);
+    let h = if covered(nevoa, plate) { height.max(0.0) } else { 0.0 };
     let top = top.clamp(0.0, 1.0);
     let bottom = bottom.clamp(0.0, 1.0);
 
@@ -98,6 +118,20 @@ fn fade_gradient(plate: Color, strength: f32, at_top: bool) -> Gradient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list and its covers.
+    fn layers(nevoa: bool, alpha: f32) -> usize {
+        let plate = Color::from_rgba(0.97, 0.97, 0.97, alpha);
+        let list = widget::Space::new();
+        faded::<()>(nevoa, list, plate, 1.0, 0.5, DEFAULT_HEIGHT).as_widget().children().len()
+    }
+
+    #[test]
+    fn in_nevoa_a_clear_plate_does_not_cover_the_list() {
+        assert_eq!((layers(true, 0.86), layers(true, 0.99)), (1, 1), "on glass the list alone");
+        assert_eq!(layers(true, 1.0), 3, "a solid plate hides its ends");
+        assert_eq!((layers(false, 0.55), layers(false, 1.0)), (3, 3), "today's look as it was");
+    }
 
     #[test]
     fn gradient_keeps_plate_rgb_and_direction() {

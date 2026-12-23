@@ -24,9 +24,11 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use cosmic::iced::platform_specific::shell::commands::blur::unless_asked;
 
 use crate::palette::{Palette, is_tinted_namespace};
 
@@ -183,6 +185,7 @@ fn ask_comp() -> bool {
     let Some(line) = ask_tones() else { return false };
     WINDOW_GLASS.store(if has_window_glass(&line) { HAS } else { HAS_NOT }, Ordering::Relaxed);
     told_default(popup_default(&line));
+    lume_tokens::glass_heard(hash(&line).as_deref());
     has_material(&line)
 }
 
@@ -205,10 +208,35 @@ fn sound(opacity: Option<f32>) -> Option<f32> {
 /// `popup_tones`), so that the two never differ; one that says nothing leaves
 /// the material off then, and a clear card would have no glass under it.
 pub fn popup_opacity(value: Option<&serde_json::Value>, blur_enabled: bool) -> Option<f32> {
-    if !blur_enabled || !material_confirmed() {
-        return None;
+    let opacity = if blur_enabled && material_confirmed() { crate::palette::popup_opacity(value, comp_default) } else { None };
+    ON.store(opacity.is_some(), Ordering::Relaxed);
+    let solid = popups_solid();
+    if SOLID.swap(solid, Ordering::Relaxed) != solid {
+        log::info!("lume-ui: the popups are {}", if solid { "solid: the compositor's glass is not of these values" } else { "of glass" });
     }
-    crate::palette::popup_opacity(value, comp_default)
+    cosmic::theme::glass_menus::set_solid(solid);
+    unless_asked(solid.then_some(crate::palette::is_solid_namespace));
+    opacity
+}
+
+/// Whether the material was on the popups when it was last asked.
+static ON: AtomicBool = AtomicBool::new(false);
+/// What the popups were last told to be, for the log.
+static SOLID: AtomicBool = AtomicBool::new(false);
+
+/// Whether the popups are solid, with no glass asked under them: the material
+/// is not on them, and what lume-comp would put there is of other values than
+/// this program's. In `nevoa` that is whenever it is off (another hash, none,
+/// a refusal or no answer); in `hoje`, only where it told another hash.
+///
+/// Popups, and the layers of [`crate::palette::is_solid_namespace`], open
+/// without it by themselves. Who asks for a region itself asks this.
+pub fn popups_solid() -> bool {
+    solid(crate::tokens::now().nevoa(), lume_tokens::glass_foreign(), ON.load(Ordering::Relaxed))
+}
+
+fn solid(nevoa: bool, foreign: bool, on: bool) -> bool {
+    (nevoa || foreign) && !on
 }
 
 fn comp_default() -> Option<f32> {
@@ -241,13 +269,12 @@ pub fn window_glass_confirmed() -> bool {
     WINDOW_GLASS.load(Ordering::Relaxed) == HAS
 }
 
+/// `ok` and `window_glass`, and no hash: under a window lume-comp's glass is
+/// what is behind, blurred, with no colour of its own. The program lays its
+/// own over it, so there are no two sets of values to disagree.
 fn has_window_glass(answer: &str) -> bool {
-    says_window_glass(answer) && has_material(answer)
-}
-
-fn says_window_glass(answer: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(answer.trim())
-        .is_ok_and(|v| v.get("window_glass").and_then(serde_json::Value::as_bool) == Some(true))
+    let is = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_bool) == Some(true);
+    serde_json::from_str::<serde_json::Value>(answer.trim()).is_ok_and(|v| is(&v, "ok") && is(&v, "window_glass"))
 }
 
 /// lume-comp's answer to `popup_tones`; None: there is none, or it did not.
@@ -274,9 +301,13 @@ fn ask_tones() -> Option<String> {
 /// none and the popups are solid.
 pub fn has_material(answer: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(answer.trim()) else { return false };
-    // Something that is no hash is not this one's.
-    let theirs = v.get("popup_glass").map(|t| t.as_str().unwrap_or_default());
-    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && lume_tokens::glass_agrees(theirs)
+    v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) && lume_tokens::glass_agrees(hash(answer).as_deref())
+}
+
+/// The hash in lume-comp's answer. Something that is no hash is not this one's.
+fn hash(answer: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
+    v.get("popup_glass").map(|t| t.as_str().unwrap_or_default().to_string())
 }
 
 #[cfg(test)]
@@ -285,15 +316,26 @@ mod tests {
     use crate::palette::TONE_TURN;
     use cosmic::iced::Color;
 
+    /// A window needs no hash, only the word; a popup needs the hash. The
+    /// answers are of a lume-comp of the same values, of others, and of one of
+    /// before the hash, as the one of 22/12.
     #[test]
-    fn only_a_lume_comp_that_says_so_has_glass_for_windows() {
+    fn a_window_s_glass_is_told_by_itself_and_a_popup_s_by_the_hash() {
         let stamp = lume_tokens::values::popup_glass::STAMP;
-        assert!(has_window_glass(&format!("{{\"ok\":true,\"window_glass\":true,\"popup_glass\":\"{stamp}\"}}\n")));
-        assert!(!has_window_glass(r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#), "other values");
-        assert!(says_window_glass("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n"));
-        assert!(!says_window_glass(r#"{"ok":true,"tones":[]}"#));
-        assert!(!has_window_glass(r#"{"ok":false,"error":"unknown op"}"#));
-        assert!(!has_window_glass(""));
+        let nevoa = lume_tokens::values::VISUAL == "nevoa";
+        for (answer, window, popup) in [
+            (format!(r#"{{"ok":true,"window_glass":true,"popup_glass":"{stamp}"}}"#), true, true),
+            (r#"{"ok":true,"window_glass":true,"popup_glass":"0123456789abcdef"}"#.into(), true, false),
+            ("{\"ok\":true,\"window_glass\":true,\"tones\":[]}\n".into(), true, !nevoa),
+            (format!(r#"{{"ok":true,"popup_glass":"{stamp}"}}"#), false, true),
+            (r#"{"ok":true,"tones":[]}"#.into(), false, !nevoa),
+            (r#"{"ok":true,"window_glass":false}"#.into(), false, !nevoa),
+            (r#"{"ok":false,"window_glass":true}"#.into(), false, false),
+            (r#"{"window_glass":true}"#.into(), false, false),
+            (String::new(), false, false),
+        ] {
+            assert_eq!((has_window_glass(&answer), has_material(&answer)), (window, popup), "{answer}");
+        }
     }
 
     #[test]
@@ -364,6 +406,77 @@ mod tests {
         assert!(!has_material(r#"{"ok":false,"error":"invalid request: unknown variant `popup_tones`"}"#));
         assert!(!has_material(""));
         assert!(!has_material("garbage"));
+    }
+
+    #[test]
+    fn popups_are_solid_where_the_glass_is_not_theirs() {
+        assert!(solid(true, false, false), "nevoa: no hash, a refusal, no answer");
+        assert!(solid(true, true, false) && solid(false, true, false), "another hash");
+        assert!(!solid(true, false, true), "the same hash");
+        assert!(!solid(false, false, false) && !solid(false, false, true), "today's, as it was");
+        assert_eq!(hash(r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#).as_deref(), Some("0123456789abcdef"));
+        assert_eq!(hash(r#"{"ok":true,"popup_glass":7}"#).as_deref(), Some(""));
+        assert_eq!(hash(r#"{"ok":true,"tones":[]}"#), None);
+    }
+
+    #[test]
+    fn a_solid_popup_opens_with_no_glass_and_launchpad_keeps_its_own() {
+        use cosmic::iced::Rectangle;
+        use cosmic::iced::platform_specific::shell::commands::blur::at_open;
+        let solid = Some(crate::palette::is_solid_namespace as fn(&str) -> bool);
+        let whole = Some(vec![Rectangle { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }]);
+        // An application's menu, and the bar's, the launcher's.
+        assert_eq!(at_open(solid, None, None), Some(Vec::new()));
+        for popup in ["lume_control_centre", "lume_launcher_rs", "lume_volume_osd"] {
+            assert_eq!(at_open(solid, None, Some(popup)), Some(Vec::new()), "{popup}");
+            assert_eq!(at_open(None, None, Some(popup)), None, "{popup}: lume-comp's, as it was");
+        }
+        // What has a glass of its own.
+        assert_eq!(at_open(solid, whole.clone(), Some("lume_launchpad")), whole);
+        for own in ["lume_launchpad", "lume_dock", "lume_island", "lume_bar"] {
+            assert_eq!(at_open(solid, None, Some(own)), None, "{own}");
+        }
+    }
+
+    /// Every surface of the material, with the hash the same, another and none.
+    #[test]
+    fn each_surface_follows_the_hash() {
+        use cosmic::iced::platform_specific::shell::commands::blur::at_open;
+        let own = lume_tokens::values::popup_glass::STAMP;
+        let nevoa = lume_tokens::values::VISUAL == "nevoa";
+        for (answer, solid_now) in [
+            (format!(r#"{{"ok":true,"popup_glass":"{own}"}}"#), false),
+            (r#"{"ok":true,"popup_glass":"0123456789abcdef"}"#.to_string(), true),
+            (r#"{"ok":true,"tones":[]}"#.to_string(), nevoa),
+            (r#"{"ok":false,"error":"unknown op"}"#.to_string(), nevoa),
+            (String::new(), nevoa),
+        ] {
+            let foreign = hash(&answer).is_some_and(|h| h != own);
+            assert_eq!(solid(nevoa, foreign, has_material(&answer)), solid_now, "{answer}");
+            let without = solid_now.then_some(crate::palette::is_solid_namespace as fn(&str) -> bool);
+            let empty = solid_now.then(Vec::new);
+            for popup in [
+                "lume_control_centre",
+                "lume_notification_center",
+                "lume_notification_popup",
+                "lume_volume_osd",
+                "lume_brightness_osd",
+                "lume_clip_toast",
+                "lume_system_menu",
+                "lume_app_menu",
+                "lume_wifi_island",
+                "lume_launcher_rs",
+                "lume_polkit_popover",
+                "lume_desktop_menu",
+                crate::palette::WIDGET_NAMESPACE,
+            ] {
+                assert_eq!(at_open(without, None, Some(popup)), empty, "{popup}: {answer}");
+            }
+            assert_eq!(at_open(without, None, None), empty, "an application's menu: {answer}");
+            for its_own in ["lume_launchpad", "lume_dock", "lume_island", "lume_bar"] {
+                assert_eq!(at_open(without, None, Some(its_own)), None, "{its_own}: {answer}");
+            }
+        }
     }
 
     #[test]

@@ -34,7 +34,7 @@ pub fn sparkline<'a, M: 'a>(
     series: SparkSeries,
     span_ms: f64,
     color: Color,
-    fill_top: f32,
+    fill: [f32; 2],
     corner_radius: f32,
     height: f32,
 ) -> Element<'a, M> {
@@ -43,7 +43,7 @@ pub fn sparkline<'a, M: 'a>(
         series,
         span_ms,
         color,
-        fill_top,
+        fill,
         corner_radius,
     })
     .width(Length::Fill)
@@ -56,7 +56,8 @@ struct SparklineProgram<'a> {
     series: SparkSeries,
     span_ms: f64,
     color: Color,
-    fill_top: f32,
+    /// How much of the colour is under the line, at the top and at the bottom.
+    fill: [f32; 2],
     corner_radius: f32,
 }
 
@@ -165,8 +166,8 @@ impl<M> canvas::Program<M, cosmic::Theme, cosmic::Renderer> for SparklineProgram
         });
 
         let grad = Linear::new(Point::new(0.0, 0.0), Point::new(0.0, h))
-            .add_stop(0.0, Color { a: self.fill_top, ..self.color })
-            .add_stop(1.0, Color { a: 0.0, ..self.color });
+            .add_stop(0.0, Color { a: self.fill[0], ..self.color })
+            .add_stop(1.0, Color { a: self.fill[1], ..self.color });
         frame.fill(&area, Fill::from(Gradient::Linear(grad)));
 
         let line = Path::new(|b| {
