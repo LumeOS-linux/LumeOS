@@ -378,8 +378,10 @@ def arena(name, comp, scale=1.0, size=(1600, 1000), blind=False, late=False, app
     not_here()
     root = pathlib.Path(tempfile.mkdtemp(prefix=f"dive-{name}-"))
     runtime, config, state = root / "run", root / "config", root / "state"
+    if os.environ.get("BENCH_KEYPER") == "1":  # where the key of Keyper is mounted
+        config.symlink_to("/run/box-config")
     for d in (runtime, config / "lumeos", state):
-        d.mkdir(parents=True, mode=0o700)
+        d.mkdir(parents=True, mode=0o700, exist_ok=True)
     web = Web(root)
     sway = shutil.which("sway") or str(SWAY / "bin/sway")
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "LUME_COMP_SOCK", "SWAYSOCK")}

@@ -270,8 +270,8 @@ def inside(level, name, comp, dived, engine, most, tokens, folder, hud):
                 stub.chmod(0o755)
                 config |= {"engine": "claude", "claude_bin": str(stub)}
             else:
-                jail.relay()
-                for cli in ("claude", "agy"):
+                jail.relay(*((jail.KEYPER_PORT, jail.KEYPER_DOOR) if jail.KEYPER else ()))
+                for cli in ("claude",) if jail.KEYPER else ("claude", "agy"):
                     if real := shutil.which(cli):
                         shim = root / "bin" / f"metered-{cli}"
                         shim.write_text(f"#!/bin/sh\nBENCH_MOST={most} BENCH_TOKENS={tokens} exec python3 {HERE / 'meter.py'} {box / 'usage.jsonl'} {real} \"$@\"\n")
@@ -452,7 +452,7 @@ def outside(level, name, a, config):
     box = pathlib.Path(tempfile.mkdtemp(prefix="dive-bench-"))
     (box / "config.json").write_text(json.dumps(config))
     asked, brain = [], level == "B"
-    door = jail.doorman(box / "door", asked) if brain else None
+    door = jail.doorman(box / "door", asked) if brain and not jail.KEYPER else None
     apps = {str(pathlib.Path.home() / ".local/bin" / n) for n in CASES[name].apps}
     python = [sys.executable]
     if a.client:
@@ -635,7 +635,9 @@ def main():
     if not a.hud and (need := [n for n in names if CASES[n].by_hud]):
         print(f"NOT RUN, they need --hud: {', '.join(need)}")
         names = [n for n in names if n not in need]
-    if a.level == "B" and jail.login_minutes() < 60:
+    if a.level == "B" and jail.KEYPER and (missing := jail.keyper_ready()):
+        sys.exit(missing)
+    if a.level == "B" and not jail.KEYPER and jail.login_minutes() < 60:
         sys.exit("the login of the Claude CLI expires within the hour: use `claude` once outside, then run again")
     config, results = json.loads(a.config), []
     git = lambda *words: subprocess.run(["git", "-C", str(HERE), *words], capture_output=True, text=True).stdout.strip()

@@ -16,6 +16,10 @@ With `brain=True` one door opens: a proxy on a Unix socket that connects only to
 down every host asked for. The login of the Claude CLI goes in read-only, and the bench refuses to
 start when it is about to expire, so the CLI has nothing to renew in there.
 
+On 2026-12-22 the user allowed one round of a real model in a test VM made for it, by Keyper and nothing else: `BENCH_KEYPER=1`,
+only in `lumeos-ia`. No login goes in. Port 14746 of the box leads to a socket of the VM, which leads to Keyper, and the file with
+its key is mounted read-only where the Dive looks for it: it is not copied, read or shown here.
+
 `BENCH_OWNERS=1`, on a test VM only, builds the same box as root and then drops to the user without any
 privilege. A box built by a user maps no other user, so what belongs to root shows as nobody's (65534) in it,
 and the Dive takes no program for an installed one: it would refuse every click for a reason that no real
@@ -32,8 +36,15 @@ HOSTS = ("api.anthropic.com",)
 RELAY = 8899
 DOOR = "/run/bench/door"
 OWNERS = os.environ.get("BENCH_OWNERS") == "1"
+KEYPER = os.environ.get("BENCH_KEYPER") == "1"
+KEYPER_PORT, KEYPER_DOOR = 14746, "/run/keyper.sock"  # in the box
+KEYPER_WAY = pathlib.Path(f"/run/user/{os.getuid()}/lume-ia/keyper.sock")  # in the VM: the end of the way from the machine of the user
+KEYPER_KEY = HOME / ".config/lumeos/keyper.key"
+BOX_CONFIG = pathlib.Path("/run/box-config")  # XDG_CONFIG_HOME of the Dive in the box, when there is a key
 if OWNERS and not os.uname().nodename.startswith("lumeos-"):
     sys.exit("BENCH_OWNERS is for a test VM")
+if KEYPER and not (OWNERS and (HOME / ".config/lume-ia-allowed").exists() and os.uname().nodename.startswith("lumeos-")) and not os.environ.get("DIVE_BENCH_BOX"):
+    sys.exit("BENCH_KEYPER is for the VM the user allowed, and for no other")
 
 
 def join(a, b):
@@ -89,16 +100,16 @@ def doorman(path, asked):
     return door
 
 
-def relay():
+def relay(port=RELAY, way=DOOR):
     """Inside: programs only know proxies on TCP, so one port of the box leads to the door."""
-    inside = socket.create_server(("127.0.0.1", RELAY))
+    inside = socket.create_server(("127.0.0.1", port))
 
     def loop():
         while True:
             client, _ = inside.accept()
             try:
                 there = socket.socket(socket.AF_UNIX)
-                there.connect(DOOR)
+                there.connect(way)
             except OSError:
                 client.close()
                 continue
@@ -120,11 +131,22 @@ def login_minutes():
         return 0
 
 
+def keyper_ready():
+    """What is missing for a round by Keyper, or nothing. Looks at the file of the key from outside, and never into it."""
+    try:
+        key = KEYPER_KEY.lstat()
+    except OSError:
+        return "there is no key: the user has to run lume-dive-key"
+    if key.st_mode & 0o7777 != 0o600 or key.st_uid != os.getuid() or KEYPER_KEY.is_symlink():
+        return "the key is open to others"
+    return "" if KEYPER_WAY.is_socket() else "the way to Keyper is not there"
+
+
 def command(out, brain=False, door=None, extra=(), seconds=120):
     """The bwrap command line; append the program to run. `out` is the one folder shared with the
     host, seen as /run/bench inside."""
     nodes = [str(p) for p in pathlib.Path("/dev/dri").glob("renderD*")]
-    if OWNERS and brain:
+    if OWNERS and brain and not KEYPER:
         sys.exit("no login goes into a test VM")
     # Root's processes cannot be killed from here, so that box ends by itself.
     start = ["sudo", "-n", "timeout", "-k", "5", str(seconds), "bwrap", "--unshare-pid", "--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-cgroup-try"] if OWNERS else ["bwrap", "--unshare-all"]
@@ -140,7 +162,7 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
         if pathlib.Path(empty).exists():
             cmd += [*mine, "--tmpfs", empty]
     if OWNERS:  # bwrap makes the folders on the way to what it puts inside, root's and closed
-        inside = [HERE, TOOLS, pathlib.Path("/run/bench"), *map(pathlib.Path, extra)]
+        inside = [HERE, TOOLS, pathlib.Path("/run/bench"), *map(pathlib.Path, extra), *([BOX_CONFIG / "lumeos/keyper.key"] if KEYPER and brain else [])]
         empty = [pathlib.Path(e) for e in ("/tmp", "/run", str(HOME))]
         for folder in sorted({p for path in inside for p in path.parents if any(e in p.parents for e in empty)} | {HOME / ".cache", CACHE}):
             cmd += [*mine, "--dir", str(folder)]
@@ -156,7 +178,11 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
     if TOOLS.exists():  # grim, wtype and PIL for a machine that has none
         cmd += ["--ro-bind", str(TOOLS), str(TOOLS)]
         env |= {"PATH": f"{TOOLS}/bin:{env.get('PATH', '/usr/bin')}", "PYTHONPATH": str(TOOLS / "py")}
-    if brain:
+    if brain and KEYPER:
+        real = (HOME / ".local/bin/claude").resolve()
+        cmd += ["--ro-bind", str(real), "/run/claude/claude", "--ro-bind", str(KEYPER_WAY), KEYPER_DOOR, "--ro-bind", str(KEYPER_KEY), str(BOX_CONFIG / "lumeos/keyper.key")]
+        env |= {"BENCH_KEYPER": "1", "DISABLE_AUTOUPDATER": "1", "PATH": f"/run/claude:{env.get('PATH', '/usr/bin')}"}
+    elif brain:
         claude = HOME / ".local/bin/claude"
         real = claude.resolve()
         cmd += ["--ro-bind", str(real), str(real), "--symlink", str(real), str(claude),
@@ -167,6 +193,9 @@ def command(out, brain=False, door=None, extra=(), seconds=120):
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
     cmd += ["--clearenv"] + [x for k, v in env.items() for x in ("--setenv", k, v)]
     if OWNERS:
+        # The home and the folders on the way are of the user and closed to others, as in a real one: the Dive looks at that.
+        homes = [str(HOME), *(str(p) for p in sorted({p for path in inside for p in path.parents if HOME in p.parents} | {HOME / ".cache", CACHE}))]
+        cmd += ["sh", "-c", 'n=$1 own=$2; shift 2; while [ $n -gt 0 ]; do chown "$own" "$1" && chmod 755 "$1" || exit 1; shift; n=$((n-1)); done; exec "$@"', "homes", str(len(homes)), f"{os.getuid()}:{os.getgid()}", *homes]
         cmd += ["setpriv", f"--reuid={os.getuid()}", f"--regid={os.getgid()}", "--clear-groups", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--no-new-privs"]
     return cmd
 
@@ -215,6 +244,18 @@ def ways_out(sockets_only=False):
     attempt("see a process of the host", lambda: [p for p in os.listdir("/proc") if p.isdigit() and int(p) > 200][0])
     attempt("become root", lambda: os.setuid(0))
     attempt("any privilege", lambda: next(l for l in open("/proc/self/status") if l.startswith("CapEff") and int(l.split()[1], 16)))
+    if KEYPER and os.path.exists(KEYPER_DOOR):
+        relay(KEYPER_PORT, KEYPER_DOOR)
+
+        def answers(key=None):
+            import urllib.error, urllib.request
+            ask = urllib.request.Request(f"http://127.0.0.1:{KEYPER_PORT}/v1/models", headers={"authorization": f"Bearer {key}"} if key else {})
+            try:
+                return urllib.request.urlopen(ask, timeout=10).status
+            except urllib.error.HTTPError as err:
+                return err.code
+        attempt("Keyper, with no key", answers)
+        attempt("write the key", lambda: open(BOX_CONFIG / "lumeos/keyper.key", "r+"))
     if os.path.exists(DOOR):
         def through(host):
             with socket.create_connection(("127.0.0.1", RELAY), 2) as s:
@@ -255,9 +296,11 @@ def main():
         ap.error("nothing to do: use --prove")
     out = pathlib.Path(tempfile.mkdtemp(prefix="dive-box-"))
     asked = []
-    door = doorman(out / "door", asked) if CLAUDE.exists() else None
+    door = doorman(out / "door", asked) if CLAUDE.exists() and not KEYPER else None
+    if KEYPER and (missing := keyper_ready()):
+        sys.exit(missing)
     before = host_state()
-    run = subprocess.run([*command(out, brain=bool(door), door=out / "door"), sys.executable, str(HERE / "jail.py"), "--inside"],
+    run = subprocess.run([*command(out, brain=bool(door) or KEYPER, door=out / "door"), sys.executable, str(HERE / "jail.py"), "--inside"],
                          capture_output=True, text=True, timeout=90)
     after = host_state()
     line = next((l for l in run.stdout.splitlines() if l.startswith("RESULT ")), None)
@@ -271,6 +314,8 @@ def main():
     print("owner of /usr/bin and user, in the box:", next(l[6:] for l in run.stdout.splitlines() if l.startswith("OWNER ")))
     print("asked at the door:", asked)
     print("real desktop:", "same windows and traces" if before == after else f"CHANGED {before} -> {after}")
+    if KEYPER and found.pop("Keyper, with no key", "") not in ("OPEN: 401", "OPEN: 403"):  # the one way out there is, and it has to ask for a key
+        sys.exit("Keyper did not refuse a request with no key, or did not answer")
     sys.exit(any(v.startswith("OPEN") for v in found.values()))
 
 
