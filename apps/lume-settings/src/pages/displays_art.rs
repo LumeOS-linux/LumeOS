@@ -611,15 +611,69 @@ fn menu_bar(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, mb: f32, corn
     }
 }
 
+/// Where a Dock is on a screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Foot,
+    Left,
+    Right,
+}
+
 /// The Dock at the foot of the main screen.
 fn small_dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, pal: &Palette) {
+    dock(frame, inner, Side::Foot, 0.0, pal);
+}
+
+/// A Dock on `side` of `inner`, `lift` away from where it is.
+fn dock(frame: &mut Frame<cosmic::Renderer>, inner: Rectangle, side: Side, lift: f32, pal: &Palette) {
     let icon = (inner.width * 0.018).clamp(2.5, 7.0);
     let (pitch, pad) = (icon * 1.3, icon * 0.45);
-    let (w, h) = (pitch * 8.0 - (pitch - icon) + 2.0 * pad, icon + 2.0 * pad);
-    let (x, y) = (inner.x + (inner.width - w) / 2.0, inner.y + inner.height - h - icon * 0.5);
-    frame.fill(&rr(x, y, w, h, h * 0.3), pal.card);
+    let (long, thick) = (pitch * 8.0 - (pitch - icon) + 2.0 * pad, icon + 2.0 * pad);
+    let gap = icon * 0.5 + lift;
+    let mid = inner.center();
+    let (x, y, w, h) = match side {
+        Side::Foot => (mid.x - long / 2.0, inner.y + inner.height - thick - gap, long, thick),
+        Side::Left => (inner.x + gap, mid.y - long / 2.0, thick, long),
+        Side::Right => (inner.x + inner.width - thick - gap, mid.y - long / 2.0, thick, long),
+    };
+    frame.fill(&rr(x, y, w, h, thick * 0.3), pal.card);
     for (i, info) in crate::sections::ALL.iter().take(8).enumerate() {
-        frame.fill(&rr(x + pad + pitch * i as f32, y + pad, icon, icon, icon * 0.27), info.color());
+        let along = pitch * i as f32;
+        let (dx, dy) = if side == Side::Foot { (along, 0.0) } else { (0.0, along) };
+        frame.fill(&rr(x + pad + dx, y + pad + dy, icon, icon, icon * 0.27), info.color());
+    }
+}
+
+/// A screen of the Dock's page, in the new look: its wallpaper (`Under`), and
+/// over it the bar, the Dock if it has one there, and the corners, cut out of
+/// `ground`, what the screen is on. With `ring`, an edge in it.
+pub struct Plain {
+    pub ground: Color,
+    pub dock: Option<(Side, f32)>,
+    pub ring: Option<Color>,
+}
+
+pub fn plain_screen(frame: &mut Frame<cosmic::Renderer>, r: Rectangle, s: &Plain, pal: &Palette, wall: Option<&Wall>, pass: Pass) {
+    let corner = (r.height * 0.09).min(10.0);
+    if pass == Pass::Under {
+        match wall {
+            Some(wall) => wall_in(frame, wall, r, 1.0),
+            None => frame.fill(&Path::rectangle(r.position(), r.size()), pal.well()),
+        }
+        return;
+    }
+    menu_bar(frame, r, menu_bar_h(r), corner, pal);
+    if let Some((side, lift)) = s.dock {
+        dock(frame, r, side, lift, pal);
+    }
+    // A pixel past the wallpaper, whose edge is between two.
+    let around = Path::new(|b| {
+        rr_in(b, r.x - 1.0, r.y - 1.0, r.width + 2.0, r.height + 2.0, 0.0);
+        rr_in(b, r.x, r.y, r.width, r.height, corner);
+    });
+    frame.fill(&around, Fill { rule: fill::Rule::EvenOdd, ..Fill::from(s.ground) });
+    if let Some(ring) = s.ring {
+        frame.stroke(&rr(r.x, r.y, r.width, r.height, corner), Stroke::default().with_color(ring).with_width(2.0));
     }
 }
 

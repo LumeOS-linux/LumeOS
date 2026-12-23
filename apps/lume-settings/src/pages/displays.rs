@@ -49,6 +49,7 @@ use lume_shell_core::hypr;
 use lume_shell_core::monitor_heuristics;
 use lume_shell_core::monitor_solver;
 use lume_shell_core::monitors::{self, Monitor, Spec};
+use lume_ui::text::Style;
 
 const CONFIRM_SECONDS: u32 = 15;
 /// The arrangement's table (inside the card's 10 px padding).
@@ -1635,14 +1636,7 @@ impl Page {
             "Live display arrangement showing where the Dock sits on each display"
         };
 
-        let header = widget::column::with_children(vec![
-            text::<Msg>(heading, 13.5, look.fg, Weight::Semibold).into(),
-            text::<Msg>(subtitle, 11.5, look.fg_subtle, Weight::Normal).into(),
-        ])
-        .spacing(2)
-        .width(Length::Fill);
-
-        let canvas_el: Element<'a, Msg> = Canvas::new(DockTopologyCanvas {
+        let topology = |new: Option<Stage>| DockTopologyCanvas {
             monitors: self.hypr_monitors.clone(),
             dock_cfg: dock_cfg.clone(),
             active_outputs: active_outputs.clone(),
@@ -1654,10 +1648,29 @@ impl Page {
             card_bg: look.card_bg,
             card_edge: look.card_edge,
             content_bg: look.content_bg,
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(TOPOLOGY_CANVAS_H))
-        .into();
+            new,
+        };
+        if widgets::nevoa() {
+            let stage = |pass| {
+                Canvas::new(topology(Some(Stage::of(look, self.wall.clone(), pass))))
+                    .width(Length::Fill)
+                    .height(TOPOLOGY_CANVAS_H)
+            };
+            let stage = stack![stage(art::Pass::Under), stage(art::Pass::Over)].into();
+            let banner = self.dock_sim_banner(dock_cfg, &active_outputs, stacked.as_ref(), look);
+            return self.new_topology_card(dock_cfg, &active_outputs, stacked.as_ref(), [heading, subtitle.to_string()], stage, banner, look);
+        }
+        let header = widget::column::with_children(vec![
+            text::<Msg>(heading, 13.5, look.fg, Weight::Semibold).into(),
+            text::<Msg>(subtitle, 11.5, look.fg_subtle, Weight::Normal).into(),
+        ])
+        .spacing(2)
+        .width(Length::Fill);
+
+        let canvas_el: Element<'a, Msg> = Canvas::new(topology(None))
+            .width(Length::Fill)
+            .height(Length::Fixed(TOPOLOGY_CANVAS_H))
+            .into();
 
         let stage_edge = look.card_edge;
         let stage_frame = container(canvas_el)
@@ -1844,6 +1857,83 @@ impl Page {
         )
     }
 
+    /// The card in the new look: the screens on a plate, what the pointer
+    /// does, the presets as buttons and what the two colours are.
+    #[allow(clippy::too_many_arguments)]
+    fn new_topology_card<'a>(
+        &'a self,
+        cfg: &DockConfig,
+        outputs: &[String],
+        stacked: Option<&(String, String, f32, f32)>,
+        [heading, subtitle]: [String; 2],
+        stage: Element<'a, Msg>,
+        banner: Element<'a, Msg>,
+        look: &Look,
+    ) -> Element<'a, Msg> {
+        use lume_ui::shell::button::{Kind, Size as Tall, button};
+        let set = lume_ui::tokens::now();
+        let plate = Border { radius: set.control.radius.into(), ..Border::default() };
+        let header = widget::column::with_children(vec![
+            widgets::styled::<Msg>(heading, Style::Headline, false, look.fg).into(),
+            widgets::styled::<Msg>(subtitle, Style::Subheadline, false, look.fg_subtle).into(),
+        ])
+        .spacing(set.group.detail_gap);
+
+        // The one in use, when the edge is split at all.
+        let split = stacked.is_some_and(|(upper, ..)| {
+            outputs.contains(upper) && dock_position_for(cfg, &self.hypr_monitors, upper) == DockPosition::Bottom && cfg.split_edge
+        });
+        let ends = [cfg.edge_handle_a.min(cfg.edge_handle_b).round(), cfg.edge_handle_a.max(cfg.edge_handle_b).round()];
+        let preset = |p: EdgePreset| -> Element<'a, Msg> {
+            let (a, b, inside) = p.bounds(&self.hypr_monitors);
+            let on = split && (ends[0] - a).abs() <= 1.0 && (ends[1] - b).abs() <= 1.0 && cfg.edge_dock_inside == inside;
+            button(p.label(), look.palette)
+                .size(Tall::Small)
+                .kind(if on { Kind::Chosen } else { Kind::Neutral })
+                .width(Length::FillPortion(1))
+                .on_press_maybe(cfg.split_edge.then_some(Msg::DockEdgePreset(p)))
+                .view()
+        };
+        let line = |of: Vec<Element<'a, Msg>>| widget::row::with_children(of).spacing(6).width(Length::Fill).into();
+        let presets = widget::column::with_children(vec![
+            widgets::styled::<Msg>("Shared edge zone presets", Style::Subheadline, true, look.fg_subtle).into(),
+            line(vec![preset(EdgePreset::CenterDock), preset(EdgePreset::CenterPass), preset(EdgePreset::LeftDock)]),
+            line(vec![preset(EdgePreset::RightDock), preset(EdgePreset::NonOverlap)]),
+        ])
+        .spacing(6);
+
+        let is = |tone: Tone, name: &'static str, does: String| -> Element<'a, Msg> {
+            let side = 10.0;
+            let mark = plain(widget::Space::new(), tone.mark(look), Border { radius: (side * 0.3).into(), ..Border::default() });
+            widget::row::with_children(vec![
+                mark.width(side).height(side).into(),
+                widgets::styled::<Msg>(name, Style::Callout, true, look.fg).into(),
+                widgets::styled::<Msg>(does, Style::Callout, false, look.fg_subtle).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        let lower = stacked.map_or("lower display", |(_, lower, ..)| lower.as_str());
+        let legend = widget::row::with_children(vec![
+            is(Tone::Dock, "Dock Trigger Zone", "— reveals Dock".into()),
+            is(Tone::Pass, "Pass-Through Zone", format!("— crosses freely to {lower}")),
+        ])
+        .spacing(16);
+
+        let col = widget::column::with_children(vec![
+            header.into(),
+            plain(stage, look.palette.control.fill, plate).width(Length::Fill).into(),
+            banner,
+            presets.into(),
+            fill(look.row_divider, Length::Fill, 1),
+            legend.into(),
+        ])
+        .spacing(12)
+        .width(Length::Fill);
+        widgets::card_pad(col, 14.0, look)
+    }
+
     fn dock_sim_banner<'a>(
         &'a self,
         dock_cfg: &DockConfig,
@@ -1854,7 +1944,7 @@ impl Page {
         let a = dock_cfg.edge_handle_a.min(dock_cfg.edge_handle_b).round();
         let b = dock_cfg.edge_handle_a.max(dock_cfg.edge_handle_b).round();
 
-        let (badge_text, badge_color, desc, readout) = if let Some((upper, lower, ov_start, ov_end)) = stacked {
+        let (badge_text, tone, desc, readout) = if let Some((upper, lower, ov_start, ov_end)) = stacked {
             let show_upper = active_outputs.iter().any(|o| o == upper);
             let pos = dock_position_for(dock_cfg, &self.hypr_monitors, upper);
             let upper_w = self
@@ -1867,21 +1957,21 @@ impl Page {
             if !show_upper {
                 (
                     "Pass-Through".to_string(),
-                    Color::from_rgb8(0x16, 0xA3, 0x4A),
+                    Tone::Pass,
                     format!("Dock disabled on {upper} — 100% of bottom edge crosses freely to {lower}."),
                     "100% Pass".to_string(),
                 )
             } else if pos.is_vertical() {
                 (
                     "Sidebar Mode".to_string(),
-                    Color::from_rgb8(0xD9, 0x77, 0x06),
+                    Tone::Apart,
                     format!("{upper} Dock sits on the {} — 100% of bottom edge crosses freely to {lower}.", pos.as_key()),
                     "100% Pass".to_string(),
                 )
             } else if !dock_cfg.split_edge {
                 (
                     "Full Edge".to_string(),
-                    Color::from_rgb8(0xD9, 0x77, 0x06),
+                    Tone::Apart,
                     format!("Split edge disabled — entire bottom edge of {upper} summons the Dock."),
                     "0%–100%".to_string(),
                 )
@@ -1900,21 +1990,21 @@ impl Page {
                     if in_dock {
                         (
                             format!("Dock Trigger · {}%", pct.round() as i32),
-                            look.accent,
+                            Tone::Dock,
                             format!("Cursor at {}% catches pointer & reveals {upper} Dock.", pct.round() as i32),
                             range_str,
                         )
                     } else if in_overlap {
                         (
                             format!("Pass → {lower} · {}%", pct.round() as i32),
-                            Color::from_rgb8(0x16, 0xA3, 0x4A),
+                            Tone::Pass,
                             format!("Cursor at {}% crosses straight down into {lower}.", pct.round() as i32),
                             range_str,
                         )
                     } else {
                         (
                             format!("Edge Free · {}%", pct.round() as i32),
-                            Color::from_rgb8(0x16, 0xA3, 0x4A),
+                            Tone::Pass,
                             format!("Cursor at {}% is outside {lower} overlap (stops naturally).", pct.round() as i32),
                             range_str,
                         )
@@ -1922,7 +2012,7 @@ impl Page {
                 } else {
                     (
                         "Ready".to_string(),
-                        look.accent,
+                        Tone::Dock,
                         format!("Hover across the seam between {upper} and {lower} to simulate cursor behavior."),
                         range_str,
                     )
@@ -1931,7 +2021,7 @@ impl Page {
         } else {
             (
                 "Active".to_string(),
-                look.accent,
+                Tone::Dock,
                 "No vertically stacked monitors detected — bottom edge behaves as a single Dock edge.".to_string(),
                 if dock_cfg.edge_dock_inside {
                     format!("Dock {}%–{}%", a as i32, b as i32)
@@ -1941,6 +2031,27 @@ impl Page {
             )
         };
 
+        if widgets::nevoa() {
+            let set = lume_ui::tokens::now();
+            let page = look.palette.window.page;
+            let chip = plain(
+                widgets::styled::<Msg>(badge_text, Style::Footnote, true, tone.ink(look, page)).wrapping(Wrapping::None),
+                page,
+                Border { radius: set.control.radius_tiny.into(), ..Border::default() },
+            )
+            .padding([2, 8]);
+            let says = widgets::styled::<Msg>(desc, Style::Callout, false, look.fg).wrapping(Wrapping::WordOrGlyph).width(Length::Fill);
+            let read = lume_ui::text::mono(readout, Style::Caption)
+                .wrapping(Wrapping::None)
+                .class(cosmic::style::Text::Color(look.fg_subtle));
+            let line = widget::row::with_children(vec![chip.into(), says.into(), read.into()]).spacing(10).align_y(Alignment::Center);
+            return plain(line, look.palette.control.fill, Border { radius: set.control.radius.into(), ..Border::default() })
+                .padding([8, 12])
+                .width(Length::Fill)
+                .into();
+        }
+
+        let badge_color = tone.color(look);
         let pill_bg = Color {
             a: if look.dark { 0.22 } else { 0.13 },
             ..badge_color
@@ -2175,6 +2286,85 @@ fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
     Path::rounded_rectangle(Point::new(x, y), Size::new(w.max(0.5), h.max(0.5)), Radius::from(r))
 }
 
+/// What a stretch of the shared edge does, and its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    /// It calls the Dock.
+    Dock,
+    /// It lets the pointer through.
+    Pass,
+    /// The Dock is elsewhere, or takes it all.
+    Apart,
+}
+
+impl Tone {
+    /// Today's.
+    fn color(self, look: &Look) -> Color {
+        match self {
+            Tone::Dock => look.accent,
+            Tone::Pass => Color::from_rgb8(0x16, 0xA3, 0x4A),
+            Tone::Apart => Color::from_rgb8(0xD9, 0x77, 0x06),
+        }
+    }
+
+    /// The new look's, for something drawn: seen on a card.
+    fn mark(self, look: &Look) -> Color {
+        match self {
+            Tone::Dock => widgets::chosen_ink(look),
+            Tone::Pass => look.palette.success,
+            Tone::Apart => look.palette.warn,
+        }
+    }
+
+    /// The new look's, for words on `plate`.
+    fn ink(self, look: &Look, plate: Color) -> Color {
+        match self {
+            Tone::Dock => look.palette.on_soft(look.accent, plate),
+            _ => self.mark(look),
+        }
+    }
+}
+
+/// The new look's screens: over what they are, and in which colours.
+#[derive(Clone, PartialEq)]
+struct Stage {
+    pal: art::Palette,
+    wall: Option<art::Wall>,
+    pass: art::Pass,
+    /// The stage's plate on the card, whole.
+    ground: Color,
+    dock: Color,
+    through: Color,
+    /// A name's plate, and what is written in it of the main screen's.
+    page: Color,
+    main: Color,
+    knob: Color,
+    shade: Color,
+}
+
+impl Stage {
+    fn of(look: &Look, wall: Option<art::Wall>, pass: art::Pass) -> Stage {
+        let c = &look.palette.control;
+        let page = look.palette.window.page;
+        Stage {
+            pal: art::Palette::of(look),
+            wall,
+            pass,
+            ground: crate::look::mix(Color { a: 1.0, ..c.fill }, look.card_bg, c.fill.a),
+            dock: Tone::Dock.mark(look),
+            through: Tone::Pass.mark(look),
+            page,
+            main: Tone::Dock.ink(look, page),
+            knob: c.knob_base,
+            shade: c.shadow,
+        }
+    }
+}
+
+/// The room of what is written beside a screen, and how far from it.
+const BESIDE: f32 = 176.0;
+const BESIDE_GAP: f32 = 16.0;
+
 #[derive(Clone, PartialEq)]
 struct DockTopologyCanvas {
     monitors: Vec<hypr::Monitor>,
@@ -2188,6 +2378,8 @@ struct DockTopologyCanvas {
     card_bg: Color,
     card_edge: Color,
     content_bg: Color,
+    /// The new look's, `None` in today's.
+    new: Option<Stage>,
 }
 
 struct SeamGeometry {
@@ -2202,6 +2394,13 @@ struct SeamGeometry {
 }
 
 impl DockTopologyCanvas {
+    /// Whether the screens are one over the other, with room at their side
+    /// for what is written of each.
+    fn beside(&self) -> bool {
+        let spans: Vec<(f32, f32)> = self.monitors.iter().map(|m| (m.y as f32, m.y as f32 + m.logical_size().1)).collect();
+        self.new.is_some() && spans.iter().enumerate().all(|(i, a)| spans[..i].iter().all(|b| a.1 <= b.0 || b.1 <= a.0))
+    }
+
     fn monitor_rects(&self, size: Size) -> Vec<(&hypr::Monitor, Rectangle)> {
         if self.monitors.is_empty() {
             return Vec::new();
@@ -2221,12 +2420,13 @@ impl DockTopologyCanvas {
         let span_h = (max_y - min_y).max(1.0);
         let pad_x = 22.0;
         let pad_y = 18.0;
-        let avail_w = (size.width - pad_x * 2.0).max(40.0);
+        let beside = if self.beside() { BESIDE + BESIDE_GAP } else { 0.0 };
+        let avail_w = (size.width - pad_x * 2.0 - beside).max(40.0);
         let avail_h = (size.height - pad_y * 2.0).max(40.0);
         let scale = (avail_w / span_w).min(avail_h / span_h);
         let used_w = span_w * scale;
         let used_h = span_h * scale;
-        let ox = (size.width - used_w) * 0.5;
+        let ox = (size.width - used_w - beside) * 0.5;
         let oy = (size.height - used_h) * 0.5;
 
         self.monitors
@@ -2412,6 +2612,128 @@ impl DockTopologyCanvas {
     }
 }
 
+/// What a screen is for the Dock: where it has it, if it does.
+fn dock_tag(primary: bool, dock: Option<DockPosition>, split: bool) -> &'static str {
+    match (primary, dock) {
+        (true, None) => "Primary · Dock Off",
+        (false, None) => "Secondary · No Dock",
+        (true, Some(DockPosition::Bottom)) if split => "Primary · Bottom (Split Edge)",
+        (true, Some(DockPosition::Bottom)) => "Primary · Dock: Bottom",
+        (true, Some(DockPosition::Left)) => "Primary · Left Sidebar",
+        (true, Some(DockPosition::Right)) => "Primary · Right Sidebar",
+        (false, Some(DockPosition::Bottom)) => "Secondary · Dock: Bottom",
+        (false, Some(DockPosition::Left)) => "Secondary · Left Sidebar",
+        (false, Some(DockPosition::Right)) => "Secondary · Right Sidebar",
+    }
+}
+
+impl DockTopologyCanvas {
+    /// The screens in the new look, what is written of each beside it or on
+    /// it, and the edge two of them share.
+    fn paint(&self, frame: &mut Frame<cosmic::Renderer>, size: Size, stage: &Stage, held: Option<u8>) {
+        let rects = self.monitor_rects(size);
+        let seam = self.active_seam(size);
+        let primary = primary_monitor_name(&self.monitors);
+        let beside = self.beside();
+        // What the pointer on the edge does: the Dock of this one, or on to that.
+        let does = seam.as_ref().zip(self.hover_pct).and_then(|(s, pct)| {
+            let at = pct / 100.0 * s.upper_logical_w;
+            let calls = dock_trigger_spans(&self.dock_cfg, &self.monitors, &s.upper_name, s.upper_logical_w);
+            if calls.iter().any(|&(from, to)| at >= from && at <= to) {
+                Some((s.upper_name.as_str(), stage.dock))
+            } else {
+                (pct >= s.overlap_start_pct && pct <= s.overlap_end_pct).then_some((s.lower_name.as_str(), stage.through))
+            }
+        });
+        for (m, rect) in &rects {
+            let split = seam.as_ref().is_some_and(|s| s.upper_name == m.name);
+            let dock = self.active_outputs.contains(&m.name).then(|| dock_position_for(&self.dock_cfg, &self.monitors, &m.name));
+            let side = dock.map(|at| match at {
+                DockPosition::Bottom => (art::Side::Foot, if split { SEAM_H / 2.0 } else { 0.0 }),
+                DockPosition::Left => (art::Side::Left, 0.0),
+                DockPosition::Right => (art::Side::Right, 0.0),
+            });
+            let ring = does.filter(|(name, _)| *name == m.name).map(|(_, color)| color);
+            art::plain_screen(frame, *rect, &art::Plain { ground: stage.ground, dock: side, ring }, &stage.pal, stage.wall.as_ref(), stage.pass);
+            if stage.pass == art::Pass::Over {
+                let main = primary == Some(m.name.as_str());
+                self.write_of(frame, m, *rect, dock_tag(main, dock, split), if main { stage.main } else { stage.pal.fg }, beside, stage);
+            }
+        }
+        if let (Some(s), art::Pass::Over) = (seam, stage.pass) {
+            self.paint_seam(frame, &s, stage, held);
+        }
+    }
+
+    /// The name of a screen, its mode and what it is for the Dock.
+    #[allow(clippy::too_many_arguments)]
+    fn write_of(&self, frame: &mut Frame<cosmic::Renderer>, m: &hypr::Monitor, r: Rectangle, tag: &str, ink: Color, beside: bool, stage: &Stage) {
+        let set = lume_ui::tokens::now();
+        let px = |style: Style| style.token(set).size;
+        let (lw, lh) = m.logical_size();
+        let mode = format!("{}×{} @ {:.2}× ({}×{})", m.width, m.height, m.scale, lw.round() as i32, lh.round() as i32);
+        let tag_w = art::text_w(tag, px(Style::Footnote), Style::Footnote.emphasized_weight()) + 16.0;
+        let mid = r.center_y();
+        let x = if beside {
+            r.x + r.width + BESIDE_GAP
+        } else {
+            // On the wallpaper: a plate of the card's under the words.
+            let (w, h) = (BESIDE + 20.0, 70.0);
+            if w > r.width - 8.0 || h > r.height - 16.0 {
+                return;
+            }
+            let x = r.center_x() - w / 2.0;
+            frame.fill(&art::rr(x, mid - h / 2.0, w, h, set.control.radius), stage.pal.card);
+            x + 10.0
+        };
+        art::label(frame, &m.name, Point::new(x, mid - 18.5), px(Style::Headline), stage.pal.fg, Style::Headline.weight(), Horizontal::Left);
+        frame.fill_text(canvas::Text {
+            content: mode,
+            position: Point::new(x, mid - 2.0),
+            color: stage.pal.fg_subtle,
+            size: Pixels(px(Style::Caption)),
+            font: Style::Caption.font_mono(),
+            align_x: Horizontal::Left.into(),
+            align_y: Vertical::Center,
+            ..canvas::Text::default()
+        });
+        let h = 17.0;
+        frame.fill(&art::rr(x, mid + 18.0 - h / 2.0, tag_w, h, 7.0), stage.page);
+        art::label(frame, tag, Point::new(x + 8.0, mid + 18.0), px(Style::Footnote), ink, Style::Footnote.emphasized_weight(), Horizontal::Left);
+    }
+
+    /// The shared edge: what each stretch of it does, and its two handles.
+    fn paint_seam(&self, frame: &mut Frame<cosmic::Renderer>, s: &SeamGeometry, stage: &Stage, held: Option<u8>) {
+        let (xa, xb) = self.handle_positions(s);
+        let (out, within) = if self.dock_cfg.edge_dock_inside { (stage.through, stage.dock) } else { (stage.dock, stage.through) };
+        let top = s.y - SEAM_H / 2.0;
+        frame.fill(&art::rr(s.x, top, s.width, SEAM_H, SEAM_H / 2.0), out);
+        if xb - xa > 1.0 {
+            // Square where the other colour goes on, round at the edge's ends.
+            let end = |at: f32, of: f32| if (at - of).abs() < 0.5 { SEAM_H / 2.0 } else { 0.0 };
+            let (left, right) = (end(xa, s.x), end(xb, s.x + s.width));
+            let round = Radius { top_left: left, bottom_left: left, top_right: right, bottom_right: right };
+            frame.fill(&Path::rounded_rectangle(Point::new(xa, top), Size::new(xb - xa, SEAM_H), round), within);
+        }
+        if let Some(pct) = self.hover_pct {
+            let at = Point::new(s.x + pct.clamp(0.0, 100.0) / 100.0 * s.width, s.y);
+            frame.fill(&Path::circle(at, 5.0), stage.pal.card);
+            frame.fill(&Path::circle(at, 3.5), stage.pal.fg);
+        }
+        for (i, x) in [(0u8, xa), (1, xb)] {
+            let (w, h) = if held == Some(i) { (16.0, 24.0) } else { (14.0, 22.0) };
+            let x = x.clamp(s.x + w / 2.0, s.x + s.width - w / 2.0);
+            let (left, top) = (x - w / 2.0, s.y - h / 2.0);
+            frame.fill(&art::rr(left - 0.5, top + 0.5, w + 1.0, h + 1.0, 5.5), stage.shade);
+            frame.fill(&art::rr(left, top, w, h, 5.0), stage.knob);
+            frame.fill(&art::rr(x - 1.0, s.y - 5.0, 2.0, 10.0, 1.0), stage.dock);
+        }
+    }
+}
+
+/// How thick the shared edge is drawn in the new look.
+const SEAM_H: f32 = 12.0;
+
 /// The topology's state: the handle held (0 = A, 1 = B), and the drawing,
 /// kept until the monitors, the dock, the hover, the look or the hold change.
 #[derive(Default)]
@@ -2430,6 +2752,10 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Msg>> {
+        // Two canvases in the new look: the events are the upper one's.
+        if self.new.as_ref().is_some_and(|stage| stage.pass == art::Pass::Under) {
+            return None;
+        }
         let seam = self.active_seam(bounds.size());
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -2506,16 +2832,23 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<cosmic::Renderer>> {
         let dragging = state.dragging;
+        if let Some(stage) = self.new.as_ref().filter(|_| !self.monitors.is_empty()) {
+            return vec![state.drawn.draw(renderer, bounds.size(), (self.clone(), dragging), |frame| self.paint(frame, bounds.size(), stage, dragging))];
+        }
         vec![state.drawn.draw(renderer, bounds.size(), (self.clone(), dragging), |frame| {
             let w = bounds.width;
             let h = bounds.height;
 
             // Clean Tahoe blueprint backdrop
-            frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.content_bg);
-            frame.fill(
-                &Path::circle(Point::new(w * 0.5, 0.0), w * 0.42),
-                Color { a: if self.dark { 0.12 } else { 0.08 }, ..self.accent },
-            );
+            if self.new.is_none() {
+                frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.content_bg);
+                frame.fill(
+                    &Path::circle(Point::new(w * 0.5, 0.0), w * 0.42),
+                    Color { a: if self.dark { 0.12 } else { 0.08 }, ..self.accent },
+                );
+            } else if self.new.as_ref().is_some_and(|stage| stage.pass == art::Pass::Under) {
+                return;
+            }
 
             let rects = self.monitor_rects(bounds.size());
             if rects.is_empty() {
@@ -2620,19 +2953,7 @@ impl canvas::Program<Msg, cosmic::Theme, cosmic::Renderer> for DockTopologyCanva
                     ..canvas::Text::default()
                 });
 
-                let tag = if !has_dock {
-                    if is_primary { "Primary · Dock Off" } else { "Secondary · No Dock" }
-                } else {
-                    match (is_primary, pos) {
-                        (true, DockPosition::Bottom) if is_seam_upper => "Primary · Bottom (Split Edge)",
-                        (true, DockPosition::Bottom) => "Primary · Dock: Bottom",
-                        (true, DockPosition::Left) => "Primary · Left Sidebar",
-                        (true, DockPosition::Right) => "Primary · Right Sidebar",
-                        (false, DockPosition::Bottom) => "Secondary · Dock: Bottom",
-                        (false, DockPosition::Left) => "Secondary · Left Sidebar",
-                        (false, DockPosition::Right) => "Secondary · Right Sidebar",
-                    }
-                };
+                let tag = dock_tag(is_primary, has_dock.then_some(pos), is_seam_upper);
                 let tag_w = (tag.len() as f32 * 5.2 + 16.0).min((rect.width - 18.0).max(60.0));
                 let tag_h = 16.0;
                 let tx = cx - tag_w * 0.5;
