@@ -4829,14 +4829,76 @@ mod tests {
         }
     }
 
-    /// Every ink of the list, on the sheet, on the row under the pointer, on
-    /// the chosen one and on a file's disc there: 4.5:1, in both themes, in
-    /// the accent it comes with and in the one Gabriel has. The sheet is solid,
-    /// or of glass (as the look has it, and at his opacity) over the least
-    /// light, or the least dark, that lume-comp leaves under one.
+    /// Whatever is written on the card reads at 4.5:1 over `under`: titles,
+    /// subtitles, kinds, sections and shortcuts, on the sheet, on the row
+    /// under the pointer, on the chosen one and on the buttons and keys.
+    fn reads(p: &Palette, under: Color, case: &str) {
+        use lume_ui::palette::{atop, contrast};
+        let look = Look::kit(p);
+        let sheet = atop(look.plate, under);
+        let check = |what: &str, ink: Color, ground: Color| {
+            let r = contrast(atop(ink, ground), ground);
+            assert!(r >= 4.5, "{case}, {what}: {r:.2}");
+        };
+        // A raised plate, from its top to its foot: the chosen row's, a
+        // button's, a key's and that of a menu's lit line.
+        let [top, foot] = [p.control.top, p.control.base].map(|c| atop(c, sheet));
+        let pointed = atop(p.control.hover, sheet);
+        for (place, ground) in [
+            ("the sheet", sheet),
+            ("a row under the pointer", atop(look.hover, sheet)),
+            ("a plate's top", top),
+            ("its foot", foot),
+        ] {
+            for (what, ink) in
+                [("title", look.fg), ("subtitle", look.sub), ("kind", look.kind), ("chosen subtitle", look.sel_sub)]
+            {
+                check(&format!("{what} on {place}"), ink, ground);
+            }
+            check(&format!("a letter on its disc on {place}"), look.fg, atop(look.glyph_bg, ground));
+        }
+        check("a section's title", look.section, sheet);
+        // As lume-ui's button writes it: in the whole ink over the dark glass.
+        let shortcut = if p.dark && p.place != lume_ui::palette::Place::Solid { p.fg } else { p.fg_subtle };
+        for (place, ground) in [("a button's top", top), ("its foot", foot), ("a button under the pointer", pointed)] {
+            check(&format!("the shortcut on {place}"), shortcut, ground);
+            check(&format!("the name on {place}"), p.fg, ground);
+        }
+    }
+
+    /// Both themes, in the accent each comes with and in the one Gabriel has.
+    fn themes() -> impl Iterator<Item = (bool, Color)> {
+        let own = |dark| if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+        [false, true].into_iter().flat_map(move |dark| [(dark, own(dark)), (dark, Color::from_rgb8(0x00, 0x6E, 0xCE))])
+    }
+
+    /// The first one Gabriel sees: under a compositor that does not tell its
+    /// glass, the card is solid whatever Settings says, and reads.
+    #[test]
+    fn the_new_look_reads_on_the_solid_sheet() {
+        if !lume_ui::tokens::now().nevoa() {
+            return;
+        }
+        for (dark, accent) in themes() {
+            for shell_opacity in [1.0, 0.92, 0.5] {
+                let p = palette_of(&lume_ui::theme::Inputs {
+                    dark,
+                    accent,
+                    shell_opacity,
+                    blur_enabled: true,
+                    popup_opacity: None,
+                });
+                assert!(lume_ui::tone::look_for(NAMESPACE, &p).is_none(), "no material");
+                assert_eq!(Look::kit(&p).plate.a, 1.0, "dark {dark}, shell {shell_opacity}: the sheet is solid");
+                reads(&p, Color::BLACK, &format!("dark {dark}, {accent:?}"));
+            }
+        }
+    }
+
+    /// With the new glass: at the look's opacity and at his, over the least
+    /// light, or the least dark, that lume-comp leaves under a sheet.
     #[test]
     fn the_new_look_reads() {
-        use lume_ui::palette::{atop, contrast};
         let set = lume_ui::tokens::now();
         if !set.nevoa() {
             return;
@@ -4845,30 +4907,13 @@ mod tests {
             let v = if y <= 0.003_130_8 { y * 12.92 } else { 1.055 * y.powf(1.0 / 2.4) - 0.055 };
             Color::from_rgb(v, v, v)
         };
-        for dark in [false, true] {
-            let own = if dark { Color::from_rgb8(0xAB, 0xB1, 0xFF) } else { Color::from_rgb8(0x41, 0x49, 0xBE) };
+        for (dark, accent) in themes() {
             let under = gray(if dark { set.popup_glass.ceiling } else { set.popup_glass.floor });
-            for accent in [own, Color::from_rgb8(0x00, 0x6E, 0xCE)] {
-                for opacity in [None, Some(set.popup_glass.opacity), Some(0.92)] {
-                    let p = Palette::new(dark, accent, 1.0).with_popup_material(opacity);
-                    let p = p.popup_look(p.popup_tone()).on_sheet();
-                    let look = Look::kit(&p);
-                    assert_eq!(look.plate.a < 1.0, opacity.is_some(), "with no glass the sheet is solid");
-                    let sheet = atop(look.plate, under);
-                    for (what, ground) in [
-                        ("the sheet", sheet),
-                        ("a row under the pointer", atop(look.hover, sheet)),
-                        ("the chosen row's top", atop(p.control.top, sheet)),
-                        ("its foot", atop(p.control.base, sheet)),
-                    ] {
-                        for (name, ink) in [("name", look.fg), ("subtitle", look.sub), ("kind", look.kind)] {
-                            let r = contrast(ink, ground);
-                            assert!(r >= 4.5, "dark {dark}, opacity {opacity:?}, {name} on {what}: {r:.2}");
-                        }
-                        let r = contrast(look.fg, atop(look.glyph_bg, ground));
-                        assert!(r >= 4.5, "dark {dark}, opacity {opacity:?}, a letter on its disc on {what}: {r:.2}");
-                    }
-                }
+            for opacity in [set.popup_glass.opacity, 0.92] {
+                let p = Palette::new(dark, accent, 1.0).with_popup_material(Some(opacity));
+                let p = p.popup_look(p.popup_tone()).on_sheet();
+                assert!(Look::kit(&p).plate.a < 1.0);
+                reads(&p, under, &format!("dark {dark}, {accent:?}, opacity {opacity}"));
             }
         }
     }
