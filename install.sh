@@ -1269,14 +1269,13 @@ install_greeter() {
     warn "Greeter skipped: its package could not be made"
     return 0
   fi
-  if [[ $EUID -eq 0 ]]; then
-    "${pkg}/install-greeter.sh"
-  elif has_cmd sudo; then
-    sudo "${pkg}/install-greeter.sh"
-  else
-    warn "Root privileges required to install greetd/lume-greeter; run: sudo ${pkg}/install-greeter.sh"
-    return 0
+  local as_root=()
+  if [[ $EUID -ne 0 ]]; then
+    has_cmd sudo || { warn "Root privileges required to install greetd/lume-greeter; run: sudo ${pkg}/install-greeter.sh"; return 0; }
+    as_root=(sudo)
   fi
+  # It undoes what it did when it fails, and says why.
+  "${as_root[@]}" "${pkg}/install-greeter.sh" || warn "The login screen was not installed; the one in use stays"
   rm -rf "$pkg"
 }
 
