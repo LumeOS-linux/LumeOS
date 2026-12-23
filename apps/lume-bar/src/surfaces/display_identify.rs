@@ -69,7 +69,7 @@ impl IdentifyEntry {
             let name = style::emphasized(self.label.as_str(), Style::Title3).wrapping(Wrapping::WordOrGlyph).align_x(Alignment::Center);
             let mut labels = widget::row::with_capacity(2).spacing(6).push(label(self.name.as_str(), Kind::Neutral, p).mono());
             if self.is_primary {
-                labels = labels.push(label("Primary", Kind::Accent, p));
+                labels = labels.push(label("Primary", Kind::Accent, p).strong());
             }
             let specs = style::mono(self.specs(), Style::Subheadline).class(cosmic::style::Text::Color(p.fg_subtle));
             let col = widget::column::with_children(vec![
@@ -86,8 +86,7 @@ impl IdentifyEntry {
 
 /// A display's number, as large as it is told apart from across the room.
 pub(super) fn numeral<'a, M: 'a>(number: usize, ink: Color) -> Element<'a, M> {
-    // TODO(F95): the clock's style, 92/94; the largest there is until then.
-    style::emphasized(number.to_string(), Style::LargeTitle).class(cosmic::style::Text::Color(ink)).into()
+    style::text(number.to_string(), Style::Clock).class(cosmic::style::Text::Color(ink)).into()
 }
 
 /// `content` in the middle of a tile. With a `line`, the tile is the one
