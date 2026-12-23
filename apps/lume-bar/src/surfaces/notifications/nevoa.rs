@@ -232,8 +232,8 @@ pub fn icon_plate<'a, M: 'a>(content: impl Into<Element<'a, M>>, side: f32, fill
 }
 
 /// What the `depth`-th card behind another is shaded with, a third of the
-/// `shadow` of a sheet for each step, two at most: as opaque as the front one, it is told from it by its line, its
-/// own shadow and this.
+/// `shadow` of a sheet for each step, two at most: as opaque as the front
+/// one, it is told from it by its line, its own shadow and this.
 pub fn depth_shade(shadow: Color, depth: usize) -> Color {
     Color { a: shadow.a * depth.min(2) as f32 / 3.0, ..shadow }
 }
