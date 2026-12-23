@@ -1835,7 +1835,7 @@ mod popup_material {
     #[test]
     fn the_hints_lines_are_the_drawing_s_and_today_s_are_the_pill_s_edge() {
         let set = tokens::now();
-        for (dark, drawn) in [(true, [92, 93, 95]), (false, [181, 182, 181])] {
+        for (dark, drawn) in [(true, [92, 93, 95]), (false, [186, 187, 187])] {
             let p = Palette::of(set, dark, plain(set.palette.accent.get(dark)), 1.0, false);
             if !set.nevoa() {
                 assert_eq!(p.hint_line(), p.pill_edge);
