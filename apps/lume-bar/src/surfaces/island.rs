@@ -3066,8 +3066,12 @@ impl Island {
         let right_col = column![
             column![
                 ui_text::headline("Mirror & Privacy").class(cosmic::style::Text::Color(t.fg)),
-                ui_text::subheadline("Check camera framing and toggle global PipeWire microphone mute before joining calls.")
-                    // Larger letters take a fourth line, on the button under it.
+                ui_text::subheadline(if t.drawn_anew {
+                    "Check your framing and mute the microphone before a call."
+                } else {
+                    "Check camera framing and toggle global PipeWire microphone mute before joining calls."
+                })
+                    // A fourth line would be on the button under it.
                     .ellipsize(if t.drawn_anew { Ellipsize::End(EllipsizeHeightLimit::Lines(3)) } else { Ellipsize::None })
                     .class(cosmic::style::Text::Color(t.sec)),
             ]
