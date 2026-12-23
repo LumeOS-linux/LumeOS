@@ -232,11 +232,12 @@ impl Media {
 }
 
 /// A time in the middle of the frame before the one at `from`: at its very
-/// start, rounding could give the one before that. The last frame stays on
-/// screen at the end, so that is the one shown there.
+/// start, rounding could give the one before that. Matroska rounds to the
+/// millisecond, so `from` may be that much before its frame. The last frame
+/// stays on screen at the end, so that is the one shown there.
 fn frame_before(from: f64, frame: f64, duration: f64) -> f64 {
     let from = if duration > 0.0 { from.min(duration - frame / 2.0) } else { from };
-    let shown = (from / frame + 0.01).floor();
+    let shown = ((from + 0.001) / frame).floor();
     ((shown - 0.5) * frame).max(0.0)
 }
 
@@ -296,6 +297,11 @@ mod tests {
             assert_eq!(frame_before(at, frame, long), 0.0);
             // From inside of a frame, as when it is paused while playing.
             assert_eq!(shown(frame_before(500.7 * frame, frame, long)), 499, "{fps}");
+            // From its start, rounded to the millisecond, as in Matroska.
+            for n in 1..1000 {
+                let start = (f64::from(n) * frame * 1000.0).round() / 1000.0;
+                assert_eq!(shown(frame_before(start, frame, long)), n - 1, "{fps}");
+            }
             // From the end, where the last one is on screen, 1999.
             assert_eq!(shown(frame_before(long, frame, long)), 1998, "{fps}");
         }
