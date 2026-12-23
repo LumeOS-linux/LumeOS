@@ -481,7 +481,7 @@ fn a_bench_with_a_folder() -> (Bench, usize) {
 
 /// However the events come together, what was pressed and let go of opens, and
 /// nothing else: not what it is let go over, nor what it was pressed on if it
-/// is taken away.
+/// is taken away. That is a drag, and moves what a slow one does.
 #[test]
 fn a_click_is_what_was_pressed_however_it_comes() {
     for cut in CUTS {
@@ -491,10 +491,17 @@ fn a_click_is_what_was_pressed_however_it_comes() {
         press_to(&mut b, on, (on.0 + 3.0, on.1), cut);
         assert!(b.app.open_folder.is_some() && b.app.drag.is_none(), "a click, {cut:?}");
 
-        // From the folder to the app and from the app to the folder.
-        for (from, to) in [(on, off), (off, on), (on, (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1))] {
+        // A folder takes the place of the app; an app is not in a folder yet,
+        // having to rest over it; nor does either move within its own place.
+        let kept = b.app.store.pages.clone();
+        let mut moved = kept.clone();
+        let item = moved[0].remove(folder);
+        moved[0].insert(if folder < app { app - 1 } else { app }, item);
+        let nudged = (on.0 + pager::DRAG_THRESHOLD_PX + 1.0, on.1);
+        for (from, to, order) in [(on, off, &moved), (off, on, &kept), (on, nudged, &kept)] {
             let (mut b, _) = a_bench_with_a_folder();
             press_to(&mut b, from, to, cut);
+            assert_eq!(b.app.store.pages, *order, "{from:?} to {to:?}, {cut:?}");
             assert!(b.app.open_folder.is_none() && b.app.drag.is_none() && !b.entrance_closing(), "{from:?} to {to:?}, {cut:?}");
         }
     }
