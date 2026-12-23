@@ -1057,7 +1057,7 @@ impl Switcher {
     /// The pointer pressed a window's button. A press that is not for it asks
     /// for nothing, and puts nothing off.
     fn by_button(&mut self, i: usize, kind: QuickAction, cx: &mut Cx<'_, '_>) -> Task<Msg> {
-        if self.is_deaf() {
+        if !self.active || self.is_deaf() {
             return Task::none();
         }
         let list = self.list;
@@ -1065,7 +1065,13 @@ impl Switcher {
             QuickAction::Close => self.close_entry(i, cx),
             QuickAction::Minimize => self.minimize_entry(i, cx),
         };
-        if self.list == list || !self.active {
+        if !self.active {
+            // That was the last one: the next press is not for what is under
+            // the card either.
+            cx.close_holding(NEXT_PRESS);
+            return task;
+        }
+        if self.list == list {
             return task;
         }
         self.deaf = Some(Instant::now() + NEXT_PRESS);

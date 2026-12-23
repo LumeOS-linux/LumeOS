@@ -341,6 +341,7 @@ pub struct Cx<'s, 'a> {
     keyboard: Option<bool>,
     open: bool,
     snap: bool,
+    hold: Option<Duration>,
     outbox: Vec<Message>,
 }
 
@@ -378,6 +379,13 @@ impl Cx<'_, '_> {
     pub fn snap_close(&mut self) {
         self.close = true;
         self.snap = true;
+    }
+    /// Close this surface as ever, but what is clicked where it was goes to
+    /// nobody for `hold`: the second press of a double click on what closed
+    /// it is not for what is under it.
+    pub fn close_holding(&mut self, hold: Duration) {
+        self.close = true;
+        self.hold = Some(hold);
     }
     /// The card changed size: give its new bounds the input.
     pub fn remeasure(&mut self) {
@@ -880,6 +888,8 @@ struct Host {
     popover_anim: Option<std::rc::Rc<PopoverAnim>>,
     /// Its input is off while it leaves on its own (`Surface::leaving`).
     quiet: bool,
+    /// How long it keeps its clicks once closed ([`Cx::close_holding`]).
+    hold: Option<Duration>,
     popover_gen: u64,
 }
 
@@ -932,6 +942,7 @@ pub struct Slot<S: Surface> {
 struct Fx {
     close: bool,
     snap: bool,
+    hold: Option<Duration>,
     remeasure: bool,
     keyboard: Option<bool>,
     open: bool,
@@ -1039,11 +1050,12 @@ impl<S: Surface> Slot<S> {
 
     fn update(&mut self, msg: S::Msg, shared: &Shared) -> (Task<Message>, Fx) {
         let mut cx =
-            Cx { shared, close: false, remeasure: false, keyboard: None, open: false, snap: false, outbox: Vec::new() };
+            Cx { shared, close: false, remeasure: false, keyboard: None, open: false, snap: false, hold: None, outbox: Vec::new() };
         let task = self.surface.update(msg, &mut cx);
         let fx = Fx {
             close: cx.close,
             snap: cx.snap,
+            hold: cx.hold,
             remeasure: cx.remeasure,
             keyboard: cx.keyboard,
             open: cx.open,
@@ -1659,6 +1671,9 @@ impl Registry {
                     self.placing = None;
                     self.place_gen = self.place_gen.wrapping_add(1);
                 }
+                if let Some(s) = self.slot_mut(name) {
+                    s.host_mut().hold = fx.hold;
+                }
                 let close = match (fx.close, fx.snap) {
                     (true, true) => self.snap_close(name),
                     (true, false) => self.close(name),
@@ -2209,9 +2224,15 @@ impl Registry {
         s.host_mut().reveal = None;
         s.host_mut().quiet = false;
         let name = s.name();
-        if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0) {
+        let hold = s.host_mut().hold.take();
+        if hold.is_some() && s.host().popover_anim.is_none() {
+            let host = s.host_mut();
+            host.popover_anim = Some(PopoverAnim::open(compositor_moves(), 0, 0, host.popover_gen));
+        }
+        if let Some(anim) = s.host().popover_anim.as_ref().filter(|a| a.fade_out > 0 || hold.is_some()) {
             anim.start_close(Instant::now());
             let out = Duration::from_millis(anim.fade_out);
+            let stays = hold.unwrap_or_default().max(out);
             let going = vec![(name, anim.close_gen)];
             let gone = if anim.by_compositor {
                 // Not on screen yet (a card coming out of another): it goes
@@ -2220,16 +2241,21 @@ impl Registry {
                 let exit = if unseen { Motion::to(GONE) } else { Motion::to(GONE).over(out, Curve::InOutQuad) };
                 let mut windows = s.host().window_ids().into_iter().map(|id| motion::surface_motion(id, exit));
                 let first = windows.next().unwrap_or_else(cosmic::iced::Task::none);
-                Task::batch([gone_after(first, out + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
+                // Held, it is over with the time, not with the motion.
+                let (seen, end) = match hold {
+                    Some(_) => (first.discard(), cosmic::iced::Task::future(tokio::time::sleep(stays))),
+                    None => (Task::none(), first),
+                };
+                Task::batch([seen, gone_after(end, stays + EXIT_GRACE, going), Task::batch(windows.map(|w| w.discard()))])
             } else {
-                let drawn = cosmic::iced::Task::future(tokio::time::sleep(out + FRAME));
-                gone_after(drawn, out + EXIT_GRACE, going)
+                let drawn = cosmic::iced::Task::future(tokio::time::sleep(stays + FRAME));
+                gone_after(drawn, stays + EXIT_GRACE, going)
             };
             // What is typed from now on is for the window underneath.
             let keys = keys_off(s).unwrap_or_else(Task::none);
             // Nor what is clicked: fading, or never seen, it is still over
             // there in the Overlay layer (R-F36).
-            let clicks = Task::batch(no_input(s.host()));
+            let clicks = if hold.is_some() { Task::none() } else { Task::batch(no_input(s.host())) };
             return Task::batch([keys, clicks, self.scrim_release(), gone]);
         }
         s.host_mut().popover_anim = None;
@@ -4077,6 +4103,60 @@ mod popover_tests {
         let close = asked(reg.close("sound"));
         assert!(close.zones.contains(&(snd, Some(Vec::new()))), "unseen: {:?}", close.zones);
         TEST_MOVES.set(None);
+    }
+
+    /// The switcher closed by its last window's button goes as ever, and holds
+    /// its clicks a while: the second press of a double click fell on what is
+    /// under the card. Closed any other way it holds nothing.
+    #[test]
+    fn the_last_window_closed_by_its_button_keeps_the_next_press() {
+        for (moves, animated) in [(true, true), (false, true), (true, false)] {
+            let mut b = Bench::new();
+            let _runtime = b.rt.enter();
+            TEST_MOVES.set(Some(moves));
+            b.sv.hypr = switcher::tests::desktop(1);
+            let up = || {
+                let mut reg = Registry::default();
+                let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+                assert!(reg.is_open("switcher"));
+                if !animated {
+                    reg.switcher.host.popover_anim = None;
+                }
+                let id = reg.switcher.host.id().unwrap();
+                (reg, id)
+            };
+            let on = |reg: &mut Registry, msg| asked(reg.handle(Event::Msg(SurfaceMsg::switcher(msg)), &b.shared(), b.env()));
+
+            let (mut reg, id) = up();
+            let last = on(&mut reg, switcher::Msg::CloseWindow(0));
+            let gone = |a: &Asked| a.zones.contains(&(id, Some(Vec::new())));
+            assert!(!reg.is_open("switcher") && !gone(&last), "{:?}", last.zones);
+            assert_eq!(last.motions.iter().any(|(at, m)| *at == id && m.to.opacity == Some(0.0)), moves, "it goes now");
+            assert_eq!(reg.switcher.host.id(), Some(id), "still there for the press");
+            let again = on(&mut reg, switcher::Msg::CloseWindow(0));
+            assert!(!gone(&again) && reg.switcher.host.hold.is_none(), "which asks for nothing");
+            // Asked for again meanwhile, the end of that one is not its end.
+            let ended = reg.switcher.host.popover_anim.as_ref().unwrap().close_gen;
+            let _ = asked(reg.open("switcher", None, None, false, &b.shared(), b.env()));
+            let _ = asked(reg.handle(Event::PopoverClosed("switcher", ended), &b.shared(), b.env()));
+            assert!(reg.is_open("switcher") && reg.switcher.host.id().is_some());
+            let shut = asked(reg.close("switcher"));
+            let now = reg.switcher.host.id();
+            assert!(now.is_none_or(|id| shut.zones.contains(&(id, Some(Vec::new())))), "{:?}", shut.zones);
+            // Held and over, its layer goes.
+            let (mut reg, _) = up();
+            let _ = on(&mut reg, switcher::Msg::CloseWindow(0));
+            let ended = reg.switcher.host.popover_anim.as_ref().unwrap().close_gen;
+            let _ = asked(reg.handle(Event::PopoverClosed("switcher", ended), &b.shared(), b.env()));
+            assert_eq!(reg.switcher.host.id(), None);
+
+            for msg in [switcher::Msg::Close, switcher::Msg::CloseSelected] {
+                let (mut reg, id) = up();
+                let shut = on(&mut reg, msg);
+                assert!(shut.zones.contains(&(id, Some(Vec::new()))), "{:?}", shut.zones);
+            }
+            TEST_MOVES.set(None);
+        }
     }
 
     /// R-F36 3ª volta: a card that asked for the keys while open (Wi-Fi's
